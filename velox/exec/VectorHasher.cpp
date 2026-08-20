@@ -71,6 +71,32 @@ inline T VectorHasher::valueAt(const char* group, int32_t offset) {
   }()
 
 namespace {
+
+// Packs a timestamp as seconds * 2^64 + nanos for exact distinct value ids.
+// The packing is injective and preserves timestamp order as signed int128_t.
+int128_t timestampAsInt128(Timestamp timestamp) {
+  return HugeInt::build(
+      static_cast<uint64_t>(timestamp.getSeconds()), timestamp.getNanos());
+}
+
+// Converts 'timestamp' to milliseconds for range value ids. Returns false if
+// the conversion would drop sub-millisecond precision or overflow int64_t.
+// Computes the same value as Timestamp::toMillis() without throwing.
+bool tryTimestampToMillis(Timestamp timestamp, int64_t& millis) {
+  if (timestamp.getNanos() % Timestamp::kNanosecondsInMillisecond != 0) {
+    return false;
+  }
+  const auto seconds = static_cast<int128_t>(timestamp.getSeconds());
+  const int128_t result = seconds * Timestamp::kMillisecondsInSecond +
+      timestamp.getNanos() / Timestamp::kNanosecondsInMillisecond;
+  if (result < std::numeric_limits<int64_t>::min() ||
+      result > std::numeric_limits<int64_t>::max()) {
+    return false;
+  }
+  millis = static_cast<int64_t>(result);
+  return true;
+}
+
 template <bool typeProvidesCustomComparison, TypeKind Kind>
 uint64_t hashOne(DecodedVector& decoded, vector_size_t index) {
   if constexpr (
@@ -234,6 +260,35 @@ void VectorHasher::makeValueIdForOneRow(
   } else {
     result[row] = multiplier_ == 1 ? id : result[row] + multiplier_ * id;
   }
+}
+
+template <>
+bool VectorHasher::tryMapToRange(
+    const Timestamp* values,
+    const SelectivityVector& rows,
+    uint64_t* result) {
+  VELOX_DCHECK(isRange_);
+  if (!isRange_) {
+    return false;
+  }
+
+  bool inRange = true;
+  rows.testSelected([&](vector_size_t row) {
+    const auto value = values[row];
+    int64_t millis;
+    if (!tryTimestampToMillis(value, millis)) [[unlikely]] {
+      inRange = false;
+      return false;
+    }
+
+    if (!tryMapInt64ToRange(millis, row, result)) {
+      inRange = false;
+      return false;
+    }
+    return true;
+  });
+
+  return inRange;
 }
 
 template <typename T>
@@ -653,21 +708,50 @@ void VectorHasher::analyze(
 }
 
 uint64_t VectorHasher::valueId(int128_t value) {
-  if (isRange_) {
+  if (isRange_ || distinctOverflow_) {
     return kUnmappable;
   }
 
   auto nextId = uniqueHugeintValues_.size() + 1;
   auto [iterator, inserted] = uniqueHugeintValues_.emplace(value, nextId);
   if (!inserted) {
+    // A hash join build may merge hashers above kMaxDistinct. Their values
+    // keep their ids.
     return iterator->second;
   }
 
   hasHugeintValue_ = true;
+  // Callers pass an unmappable value to analyzeValue(), which does not count a
+  // value that is already in the map, so the limit is checked here.
+  if (uniqueHugeintValues_.size() > kMaxDistinct) {
+    setDistinctOverflow();
+    return kUnmappable;
+  }
   if (uniqueHugeintValues_.size() >= rangeSize_) {
     return kUnmappable;
   }
   return iterator->second;
+}
+
+template <>
+uint64_t VectorHasher::valueId(Timestamp value) {
+  if (isRange_) {
+    int64_t millis;
+    if (!tryTimestampToMillis(value, millis)) [[unlikely]] {
+      setRangeOverflow();
+      return kUnmappable;
+    }
+    return valueId(millis);
+  }
+
+  // Only a new value can extend the range stats. Values already in the map
+  // were accounted for in the range stats when they were inserted.
+  const auto numDistinctBefore = uniqueHugeintValues_.size();
+  const auto id = valueId(timestampAsInt128(value));
+  if (uniqueHugeintValues_.size() != numDistinctBefore) {
+    updateTimestampRange(value);
+  }
+  return id;
 }
 
 uint64_t VectorHasher::lookupValueId(int128_t value) const {
@@ -682,6 +766,16 @@ uint64_t VectorHasher::lookupValueId(int128_t value) const {
   return kUnmappable;
 }
 
+template <>
+uint64_t VectorHasher::lookupValueId(Timestamp timestamp) const {
+  if (isRange_) {
+    int64_t millis;
+    return tryTimestampToMillis(timestamp, millis) ? lookupValueId(millis)
+                                                   : kUnmappable;
+  }
+  return lookupValueId(timestampAsInt128(timestamp));
+}
+
 void VectorHasher::analyzeValue(int128_t value) {
   hasHugeintValue_ = true;
   if (!distinctOverflow_) {
@@ -691,6 +785,24 @@ void VectorHasher::analyzeValue(int128_t value) {
       setDistinctOverflow();
     }
   }
+}
+
+void VectorHasher::updateTimestampRange(Timestamp timestamp) {
+  if (rangeOverflow_) {
+    return;
+  }
+
+  int64_t millis;
+  if (!tryTimestampToMillis(timestamp, millis)) [[unlikely]] {
+    setRangeOverflow();
+  } else {
+    updateRange(millis);
+  }
+}
+
+void VectorHasher::analyzeValue(Timestamp value) {
+  updateTimestampRange(value);
+  analyzeValue(timestampAsInt128(value));
 }
 
 template <>
@@ -988,13 +1100,24 @@ void VectorHasher::merge(const VectorHasher& other, size_t maxNumDistinct) {
   if (typeKind_ == TypeKind::BOOLEAN) {
     return;
   }
-  if (other.empty()) {
-    return;
+  if (!other.empty()) {
+    if (empty()) {
+      copyStatsFrom(other);
+    } else {
+      mergeStatsFrom(other, maxNumDistinct);
+    }
   }
-  if (empty()) {
-    copyStatsFrom(other);
-    return;
+  // A hasher collects up to kMaxDistinct values, so 'this' or 'other' alone may
+  // be over 'maxNumDistinct'. Checking the union makes the result independent
+  // of which hasher saw the values.
+  if (numDistinct() > maxNumDistinct) {
+    setDistinctOverflow();
   }
+}
+
+void VectorHasher::mergeStatsFrom(
+    const VectorHasher& other,
+    size_t maxNumDistinct) {
   if (hasRange_ && other.hasRange_ && !rangeOverflow_ &&
       !other.rangeOverflow_) {
     min_ = std::min(min_, other.min_);
@@ -1009,7 +1132,7 @@ void VectorHasher::merge(const VectorHasher& other, size_t maxNumDistinct) {
     setDistinctOverflow();
     return;
   }
-  if (typeKind_ == TypeKind::HUGEINT) {
+  if (usesInt128DistinctValues()) {
     hasHugeintValue_ |= other.hasHugeintValue_;
 
     for (const auto& entry : other.uniqueHugeintValues_) {

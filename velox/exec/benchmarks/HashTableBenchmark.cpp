@@ -26,9 +26,11 @@
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/init/Init.h>
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <memory>
 
 #include "velox/common/process/Profiler.h"
+#include "velox/common/time/Timer.h"
 
 DEFINE_int64(custom_size, 0, "Custom number of entries");
 DEFINE_int32(custom_hit_rate, 0, "Percentage of hits in custom test");
@@ -53,11 +55,13 @@ struct HashTableBenchmarkParams {
       int64_t size,
       int32_t hitrate,
       int32_t keySpacing = 1,
-      int32_t _numWays = 10)
+      int32_t _numWays = 10,
+      TypePtr buildType = ROW("k1", BIGINT()))
       : title(std::move(title)),
         buildSize(size),
         size(100 * (size / _numWays) / hitrate),
         numWays(_numWays),
+        buildType(std::move(buildType)),
         insertPct(hitrate),
         keySpacing(keySpacing) {}
 
@@ -102,6 +106,10 @@ struct HashTableBenchmarkParams {
 struct HashTableBenchmarkRun {
   HashTableBenchmarkParams params;
 
+  // __rdtsc clocks per inserted row for creating, filling and preparing the
+  // build tables from already generated input.
+  float buildClocks{0};
+
   // __rdtsc clocks per hashed probe row. Same for Velox and F14 cases.
   float hashClocks{0};
 
@@ -120,7 +128,8 @@ struct HashTableBenchmarkRun {
   std::string toString() const {
     std::stringstream out;
     out << params.toString();
-    out << " hash/row=" << hashClocks << " probe clocks=" << probeClocks;
+    out << " build/row=" << buildClocks << " hash/row=" << hashClocks
+        << " probe clocks=" << probeClocks;
     if (f14ProbeClocks != -1) {
       out << " f14Probe=" << f14ProbeClocks << " ("
           << (100 * f14ProbeClocks / probeClocks) << "%)";
@@ -140,7 +149,8 @@ struct HashTableBenchmarkRun {
 // payload is shuffled so as not to correlate with the probe
 // order. Tests the presence/correctness of the hit for each key and
 // measures the time for computing hashes/value ids vs the time spent
-// probing the table. Covers kArray, kNormalizedKey and kHash hash
+// probing the table. Also measures the time for building the table from
+// already generated input. Covers kArray, kNormalizedKey and kHash hash
 // modes.
 class HashTableBenchmark : public VectorTestBase {
  public:
@@ -167,39 +177,51 @@ class HashTableBenchmark : public VectorTestBase {
         }
       }
     }
-    int32_t startOffset = 0;
-    std::vector<std::unique_ptr<BaseHashTable>> otherTables;
-    for (auto way = 0; way < params_.numWays; ++way) {
-      std::vector<RowVectorPtr> batches;
-      std::vector<std::unique_ptr<VectorHasher>> keyHashers;
-      for (auto channel = 0; channel < params_.numKeys; ++channel) {
-        keyHashers.emplace_back(
-            std::make_unique<VectorHasher>(
-                params_.buildType->childAt(channel), channel));
-      }
-      auto table = HashTable<true>::createForJoin(
-          std::move(keyHashers),
-          dependentTypes,
-          pool_.get(),
-          {.allowDuplicates = true, .minTableSizeForParallelJoinBuild = 1'000});
-
+    // Generates the input of all build tables first so that 'buildClocks'
+    // covers only the build.
+    std::vector<std::vector<RowVectorPtr>> wayBatches(params_.numWays);
+    for (auto& batches : wayBatches) {
       makeRows(params_.size, 1, sequence, params_.buildType, batches);
-      copyVectorsToTable(batches, startOffset, table.get());
       sequence += params_.size;
-      if (!topTable_) {
-        topTable_ = std::move(table);
-      } else {
-        otherTables.push_back(std::move(table));
-      }
       batches_.insert(batches_.end(), batches.begin(), batches.end());
-      startOffset += params_.size;
     }
-    topTable_->prepareJoinTable(
-        std::move(otherTables),
-        BaseHashTable::kNoSpillInputStartPartitionBit,
-        1'000'000,
-        false,
-        executor_.get());
+
+    uint64_t buildClocks{0};
+    {
+      ClockTimer timer(buildClocks);
+      int32_t startOffset = 0;
+      std::vector<std::unique_ptr<BaseHashTable>> otherTables;
+      for (const auto& batches : wayBatches) {
+        std::vector<std::unique_ptr<VectorHasher>> keyHashers;
+        for (auto channel = 0; channel < params_.numKeys; ++channel) {
+          keyHashers.emplace_back(
+              std::make_unique<VectorHasher>(
+                  params_.buildType->childAt(channel), channel));
+        }
+        auto table = HashTable<true>::createForJoin(
+            std::move(keyHashers),
+            dependentTypes,
+            pool_.get(),
+            {.allowDuplicates = true,
+             .minTableSizeForParallelJoinBuild = 1'000});
+
+        copyVectorsToTable(batches, startOffset, table.get());
+        if (!topTable_) {
+          topTable_ = std::move(table);
+        } else {
+          otherTables.push_back(std::move(table));
+        }
+        startOffset += params_.size;
+      }
+      topTable_->prepareJoinTable(
+          std::move(otherTables),
+          BaseHashTable::kNoSpillInputStartPartitionBit,
+          1'000'000,
+          false,
+          executor_.get());
+    }
+    buildClocksPerRow_ = static_cast<float>(buildClocks) /
+        bits::countBits(isInTable_.data(), 0, params_.numWays * params_.size);
     LOG(INFO) << "Made table " << topTable_->toString();
 
     if (topTable_->hashMode() == BaseHashTable::HashMode::kNormalizedKey) {
@@ -227,6 +249,7 @@ class HashTableBenchmark : public VectorTestBase {
   HashTableBenchmarkRun run() {
     HashTableBenchmarkRun result;
     result.params = params_;
+    result.buildClocks = buildClocksPerRow_;
     testProbe();
     result.hashClocks = hashClocksPerRow_;
     result.probeClocks = clocksPerRow_;
@@ -366,6 +389,15 @@ class HashTableBenchmark : public VectorTestBase {
             size,
             [&](vector_size_t row) {
               return params_.keySpacing * (sequence + row);
+            },
+            nullptr);
+
+      case TypeKind::TIMESTAMP:
+        return vectorMaker_->flatVector<Timestamp>(
+            size,
+            [&](vector_size_t row) {
+              return Timestamp::fromMillis(
+                  params_.keySpacing * (sequence + row));
             },
             nullptr);
 
@@ -583,6 +615,9 @@ class HashTableBenchmark : public VectorTestBase {
   std::unique_ptr<HashTable<true>> topTable_;
   HashTableBenchmarkParams params_;
 
+  // Timing set by makeData().
+  float buildClocksPerRow_{0};
+
   // Timing set by test*Probe().
   float hashClocksPerRow_{0};
   float clocksPerRow_{0};
@@ -609,13 +644,39 @@ class HashTableBenchmark : public VectorTestBase {
   std::unique_ptr<F14TestTable> f14Table_;
 };
 
+// Adds 'run' to the runs of its benchmark. Folly runs a benchmark many times.
+// The first run includes one-time costs, such as faulting in newly allocated
+// memory, so the reported result is the median of the runs.
 void combineResults(
-    std::vector<HashTableBenchmarkRun>& results,
+    std::vector<std::vector<HashTableBenchmarkRun>>& results,
     HashTableBenchmarkRun run) {
-  if (!results.empty() && results.back().params.title == run.params.title) {
-    return;
+  if (results.empty() ||
+      results.back().front().params.title != run.params.title) {
+    results.emplace_back();
   }
-  results.push_back(run);
+  results.back().push_back(std::move(run));
+}
+
+// Returns the first of 'runs' with the clocks replaced by their medians over
+// 'runs'.
+HashTableBenchmarkRun medianRun(
+    const std::vector<HashTableBenchmarkRun>& runs) {
+  auto median = [&](float HashTableBenchmarkRun::* clocks) {
+    std::vector<float> values;
+    values.reserve(runs.size());
+    for (const auto& run : runs) {
+      values.push_back(run.*clocks);
+    }
+    auto middle = values.begin() + values.size() / 2;
+    std::nth_element(values.begin(), middle, values.end());
+    return *middle;
+  };
+  auto result = runs.front();
+  result.buildClocks = median(&HashTableBenchmarkRun::buildClocks);
+  result.hashClocks = median(&HashTableBenchmarkRun::hashClocks);
+  result.probeClocks = median(&HashTableBenchmarkRun::probeClocks);
+  result.f14ProbeClocks = median(&HashTableBenchmarkRun::f14ProbeClocks);
+  return result;
 }
 } // namespace
 
@@ -640,7 +701,7 @@ int main(int argc, char** argv) {
     process::Profiler::start("/tmp/hashprof", reportInit, report);
   }
   auto bm = std::make_unique<HashTableBenchmark>();
-  std::vector<HashTableBenchmarkRun> results;
+  std::vector<std::vector<HashTableBenchmarkRun>> results;
 
   std::vector<HashTableBenchmarkParams> params = {
       HashTableBenchmarkParams("Hit10K", 10000, 100),
@@ -648,6 +709,10 @@ int main(int argc, char** argv) {
 
       HashTableBenchmarkParams("HitVid10K", 10000, 100, 1000),
       HashTableBenchmarkParams("MissVid10K", 10000, 5, 1000),
+      HashTableBenchmarkParams(
+          "TimestampHit10K", 10000, 100, 1, 10, ROW("k1", TIMESTAMP())),
+      HashTableBenchmarkParams(
+          "TimestampHitVid10K", 10000, 100, 1000, 10, ROW("k1", TIMESTAMP())),
 
       HashTableBenchmarkParams("Hit4M", 4000000, 100),
       HashTableBenchmarkParams("Miss4M", 4000000, 5),
@@ -679,8 +744,8 @@ int main(int argc, char** argv) {
   }
   folly::runBenchmarks();
   std::cout << "*** Results:" << std::endl;
-  for (auto& result : results) {
-    std::cout << result.toString() << std::endl;
+  for (const auto& runs : results) {
+    std::cout << medianRun(runs).toString() << std::endl;
   }
   return 0;
 }

@@ -17,6 +17,7 @@
 
 #include <folly/container/F14Map.h>
 #include <folly/container/F14Set.h>
+#include <folly/hash/Hash.h>
 
 #include <type_traits>
 
@@ -369,13 +370,14 @@ class VectorHasher {
   }
 
   // Merges the value ids information of 'other' into 'this'. Ranges
-  // and distinct values are unioned.
+  // and distinct values are unioned. Sets distinct overflow if the union has
+  // more than 'maxNumDistinct' values.
   void merge(const VectorHasher& other, size_t maxNumDistinct);
 
   // true if no values have been added.
   bool empty() const {
     const bool hasSeenValue =
-        typeKind_ == TypeKind::HUGEINT ? hasHugeintValue_ : hasRange_;
+        hasRange_ || (usesInt128DistinctValues() && hasHugeintValue_);
     return !hasSeenValue && numDistinct() == 0;
   }
 
@@ -398,9 +400,19 @@ class VectorHasher {
     return size == 0 ? word : word + (1L << (size * 8));
   }
 
+  bool usesInt128DistinctValues() const {
+    return typeKind_ == TypeKind::HUGEINT || typeKind_ == TypeKind::TIMESTAMP;
+  }
+
+  // Updates the range stats with 'timestamp' in milliseconds. Sets range
+  // overflow if 'timestamp' has sub-millisecond precision or its milliseconds
+  // overflow int64_t. VectorHasher.cpp defines this and is its only caller. It
+  // is declared inline so that GCC inlines it in -fPIC builds.
+  inline void updateTimestampRange(Timestamp timestamp);
+
   size_t numDistinct() const {
-    return typeKind_ == TypeKind::HUGEINT ? uniqueHugeintValues_.size()
-                                          : uniqueValues_.size();
+    return usesInt128DistinctValues() ? uniqueHugeintValues_.size()
+                                      : uniqueValues_.size();
   }
 
   void clearDistinctValues() {
@@ -419,12 +431,13 @@ class VectorHasher {
     return value;
   }
 
-  inline int64_t toInt64(Timestamp timestamp) const {
-    return timestamp.toMillis();
-  }
-
   // Sets the data statistics from 'other'. Does not set the mapping mode.
   void copyStatsFrom(const VectorHasher& other);
+
+  // Unions the data statistics of 'other' into 'this'. Neither may be empty.
+  // Sets distinct overflow when an added value takes the union over
+  // 'maxNumDistinct'.
+  void mergeStatsFrom(const VectorHasher& other, size_t maxNumDistinct);
 
   template <TypeKind Kind>
   bool makeValueIds(const SelectivityVector& rows, uint64_t* result);
@@ -525,11 +538,23 @@ class VectorHasher {
 
   void analyzeValue(int128_t value);
 
+  void analyzeValue(Timestamp value);
+
   template <typename T>
   bool tryMapToRangeSimd(
       const T* values,
       const SelectivityVector& rows,
       uint64_t* result);
+
+  bool
+  tryMapInt64ToRange(int64_t int64Value, vector_size_t row, uint64_t* result) {
+    if (int64Value > max_ || int64Value < min_) {
+      return false;
+    }
+    const auto hash = int64Value - min_ + 1;
+    result[row] = multiplier_ == 1 ? hash : result[row] + multiplier_ * hash;
+    return true;
+  }
 
   template <typename T>
   bool tryMapToRange(
@@ -553,14 +578,10 @@ class VectorHasher {
 
       bool inRange = true;
       rows.testSelected([&](vector_size_t row) {
-        auto int64Value = toInt64(values[row]);
-        if (int64Value > max_ || int64Value < min_) {
+        if (!tryMapInt64ToRange(toInt64(values[row]), row, result)) {
           inRange = false;
           return false;
         }
-        auto hash = int64Value - min_ + 1;
-        result[row] =
-            multiplier_ == 1 ? hash : result[row] + multiplier_ * hash;
         return true;
       });
 
@@ -676,8 +697,9 @@ class VectorHasher {
   // True if 'min_' and 'max_' are initialized.
   bool hasRange_ = false;
 
-  // True if at least one HUGEINT value has been observed. This stays true even
-  // after distinct values overflow and uniqueHugeintValues_ is cleared.
+  // True if at least one value stored in uniqueHugeintValues_ has been
+  // observed. This map is also reused for exact timestamp value ids. The flag
+  // stays true even after distinct values overflow and the set is cleared.
   bool hasHugeintValue_ = false;
 
   // True when range or distinct mapping is not possible or practical.
@@ -692,8 +714,12 @@ class VectorHasher {
   folly::F14FastSet<UniqueValue, UniqueValueHasher, UniqueValueComparer>
       uniqueValues_;
 
-  // Table for mapping distinct hugeint values to small ints.
-  folly::F14FastMap<int128_t, uint32_t> uniqueHugeintValues_;
+  // Table for mapping distinct 128-bit values to small ints. Used for HUGEINT
+  // and exact timestamp value ids. Uses folly::hasher because std::hash may
+  // hash only the low 64 bits. Keys that differ only in the high bits, such as
+  // timestamps that differ only in seconds, would then all collide.
+  folly::F14FastMap<int128_t, uint32_t, folly::hasher<int128_t>>
+      uniqueHugeintValues_;
 
   // Memory for unique string values.
   std::vector<std::string> uniqueValuesStorage_;
@@ -713,6 +739,22 @@ bool VectorHasher::makeValueIdsForRows<TypeKind::VARCHAR>(
 
 template <>
 void VectorHasher::analyzeValue(StringView value);
+
+// Maps timestamps to value ids by milliseconds in range mode and by exact
+// (seconds, nanos) value in distinct mode. VectorHasher.cpp defines these and
+// is their only caller. They are declared inline so that GCC inlines them into
+// its per-row loops in -fPIC builds.
+template <>
+inline uint64_t VectorHasher::valueId(Timestamp value);
+
+template <>
+inline uint64_t VectorHasher::lookupValueId(Timestamp timestamp) const;
+
+template <>
+inline bool VectorHasher::tryMapToRange(
+    const Timestamp* values,
+    const SelectivityVector& rows,
+    uint64_t* result);
 
 template <>
 inline uint64_t VectorHasher::valueId(StringView value) {
@@ -772,27 +814,8 @@ inline uint64_t VectorHasher::lookupValueId(StringView value) const {
 }
 
 template <>
-inline uint64_t VectorHasher::lookupValueId(Timestamp timestamp) const {
-  return timestamp.getNanos() % 1'000'000 != 0
-      ? kUnmappable
-      : lookupValueId(timestamp.toMillis());
-}
-
-template <>
 inline uint64_t VectorHasher::valueId(bool value) {
   return value ? 2 : 1;
-}
-template <>
-inline uint64_t VectorHasher::valueId(Timestamp value) {
-  if (value.getNanos() % Timestamp::kNanosecondsInMillisecond != 0)
-      [[unlikely]] {
-    // The timestamp is in nanosecond or microsecond precision. The values are
-    // not mappable to milliseconds without precision loss.
-    setRangeOverflow();
-    setDistinctOverflow();
-    return kUnmappable;
-  }
-  return valueId(value.toMillis());
 }
 
 template <>
