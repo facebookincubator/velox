@@ -271,6 +271,7 @@ void CastExpr::applyCastKernel(
                 "Unicode characters are not supported for conversion to integer types");
           }
         }
+        inputRowValue = hooks_->removeWhiteSpacesForIntegral(inputRowValue);
       }
     }
 

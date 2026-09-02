@@ -44,8 +44,8 @@ class SparkCastHooks : public exec::CastHooks {
   Expected<std::optional<Timestamp>> castDoubleToTimestamp(
       double value) const override;
 
-  /// 1) Removes all leading and trailing UTF8 white-spaces before cast. 2) Uses
-  /// non-standard cast mode to cast from string to date.
+  /// 1) Removes the leading and trailing bytes 0x00 through 0x20 before cast.
+  /// 2) Uses non-standard cast mode to cast from string to date.
   Expected<int32_t> castStringToDate(
       const StringView& dateString) const override;
 
@@ -70,10 +70,12 @@ class SparkCastHooks : public exec::CastHooks {
   // strings with different letter cases to double.
   Expected<double> castStringToDouble(const StringView& data) const override;
 
-  /// When casting from string to integral, floating-point, decimal, date, and
-  /// timestamp types, Spark hook trims all leading and trailing UTF8
-  /// whitespaces before cast.
+  /// Removes the leading and trailing bytes 0x00 through 0x20.
   StringView removeWhiteSpaces(const StringView& view) const override;
+
+  /// Returns the input as is.
+  StringView removeWhiteSpacesForIntegral(
+      const StringView& view) const override;
 
   // Supports Spark boolean to timestamp cast.
   Expected<Timestamp> castBooleanToTimestamp(bool seconds) const override;

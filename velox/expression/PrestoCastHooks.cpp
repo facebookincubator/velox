@@ -26,6 +26,7 @@
 #include "velox/common/base/VeloxException.h"
 #include "velox/expression/PrestoCastHooks.h"
 #include "velox/functions/lib/string/StringImpl.h"
+#include "velox/type/Conversions.h"
 #include "velox/type/TimestampConversion.h"
 #include "velox/type/Type.h"
 #include "velox/type/tz/TimeZoneMap.h"
@@ -198,6 +199,11 @@ Expected<double> PrestoCastHooks::castStringToDouble(
 
 StringView PrestoCastHooks::removeWhiteSpaces(const StringView& view) const {
   return view;
+}
+
+StringView PrestoCastHooks::removeWhiteSpacesForIntegral(
+    const StringView& view) const {
+  return StringView(util::trimWhiteSpace(view.data(), view.size()));
 }
 
 const TimestampToStringOptions& PrestoCastHooks::timestampToStringOptions()

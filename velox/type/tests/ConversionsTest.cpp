@@ -476,15 +476,8 @@ TEST_F(ConversionsTest, toIntegralTypes) {
             "1",
             "+1",
             "-100",
-            "\u000f100",
-            "\u000f100\u000f",
-            // unicode space's interspaced with control chars
-            " -100\u000f",
-            " \u000f+100",
-            "\u001f101\u000e",
-            " \u001f-102\u000f ",
         },
-        {1, 1, -100, 100, 100, -100, 100, 101, -102},
+        {1, 1, -100},
         /*truncate*/ false);
 
     // When TRUNCATE = false, invalid cases.
@@ -513,11 +506,12 @@ TEST_F(ConversionsTest, toIntegralTypes) {
          "1,234,567",
          "infinity",
          "nan",
-         // Unicode spaces and control chars and unicode at the end
-         // Should fail conversion since we do not support unicode digits
-         " \u001f-103٢\u000f ",
-         // All spaces
-         "   \u000f "},
+         // Unicode digits are not supported.
+         "-103٢",
+         // The Converter does not remove control characters such as 0x0F and
+         // 0x1F at either end. Casts remove them with CastHooks.
+         "\u000f100",
+         "100\u001f"},
         {},
         /*truncate*/ false,
         false,
