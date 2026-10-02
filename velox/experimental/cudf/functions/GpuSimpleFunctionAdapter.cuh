@@ -37,9 +37,15 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
+#include <new>
 #include <string>
 #include <type_traits>
 #include <utility>
+
+namespace facebook::velox::memory {
+class MemoryPool;
+} // namespace facebook::velox::memory
 
 namespace facebook::velox::cudf_velox::gpu_sfi {
 
@@ -78,6 +84,11 @@ struct SignatureType {
     return lowercase(SimpleTypeTrait<T>::name);
   }
   static void collectVariables(std::vector<std::string>&) {}
+  /// The physical type the kernel is compiled for, which name() cannot
+  /// always express.
+  static constexpr TypeKind kind() {
+    return SimpleTypeTrait<T>::typeKind;
+  }
 };
 
 template <typename P, typename S>
@@ -89,6 +100,9 @@ struct SignatureType<ShortDecimal<P, S>> {
     variables.push_back(P::name());
     variables.push_back(S::name());
   }
+  static constexpr TypeKind kind() {
+    return TypeKind::BIGINT;
+  }
 };
 
 template <typename P, typename S>
@@ -99,6 +113,9 @@ struct SignatureType<LongDecimal<P, S>> {
   static void collectVariables(std::vector<std::string>& variables) {
     variables.push_back(P::name());
     variables.push_back(S::name());
+  }
+  static constexpr TypeKind kind() {
+    return TypeKind::HUGEINT;
   }
 };
 
@@ -112,6 +129,9 @@ struct SignatureType<Variadic<T>> {
   static void collectVariables(std::vector<std::string>& variables) {
     SignatureType<T>::collectVariables(variables);
   }
+  static constexpr TypeKind kind() {
+    return SignatureType<T>::kind();
+  }
 };
 
 /// Every variable named anywhere in the signature, in declaration order. May
@@ -123,41 +143,16 @@ std::vector<std::string> signatureVariables() {
   return variables;
 }
 
-// Naming initialize() on a class that derives from both this and a function
-// struct is ambiguous exactly when the struct declares one too, whatever its
-// signature: a template, the overload that takes a MemoryPool*, or one no
-// registered type set matches.
-struct InitializeProbe {
-  void initialize();
-};
-
-template <typename Fn>
-struct InitializeProbeDerived : Fn, InitializeProbe {};
-
-template <typename Fn, typename = void>
-struct declaresInitialize : std::true_type {};
-
-template <typename Fn>
-struct declaresInitialize<
-    Fn,
-    std::void_t<decltype(&InitializeProbeDerived<Fn>::initialize)>>
-    : std::false_type {};
-
 } // namespace detail
-
-/// Opts a function that declares initialize() in to registration. GPU SFI does
-/// not run initialize() yet, so call() sees a default-constructed instance.
-/// Specialize it to std::true_type next to the registration, and only for a
-/// function whose call() is correct on such an instance, such as one whose
-/// initialize() only caches what call() otherwise computes.
-template <typename Fn>
-struct GpuRunsWithoutInitialize : std::false_type {};
 
 /// Resolves which entry point a simple function defines and adapts it to one
 /// device-callable signature, mirroring core::UDFHolder's dispatch. Returning
 /// false marks the output row null, as a Velox simple function does.
 template <typename Fn, typename TReturn, typename... TArgs>
 struct GpuUDFHolder {
+  /// The instance type, as UDFHolder::udf_struct_t names it.
+  using udf_struct_t = Fn;
+
   using exec_return_type = typename GpuExec::resolver<TReturn>::out_type;
 
   template <typename T>
@@ -221,10 +216,6 @@ struct GpuUDFHolder {
       exec_return_type&,
       exec_nullable_arg_type<TArgs>...>::value;
 
-  /// True when the struct declares initialize(), which Velox runs once per
-  /// call site before call(). See GpuRunsWithoutInitialize.
-  static constexpr bool hasInitialize = detail::declaresInitialize<Fn>::value;
-
   static constexpr bool hasCall = hasCallVoid || hasCallBool;
   static constexpr bool hasCallNullFree =
       hasCallNullFreeVoid || hasCallNullFreeBool;
@@ -243,10 +234,96 @@ struct GpuUDFHolder {
   /// which case the caller can skip null rows entirely.
   static constexpr bool isDefaultNullBehavior = !hasCallNullable;
 
-  __device__ static bool invoke(
-      exec_return_type& out,
-      const exec_arg_type<TArgs>&... args) {
-    Fn fn;
+  /// True when the struct declares the template initialize() Velox calls once
+  /// per compiled call site, detected as core::UDFHolder detects it.
+  template <typename U, typename = void>
+  struct hasTemplateInitialize : std::false_type {};
+
+  template <typename U>
+  struct hasTemplateInitialize<
+      U,
+      std::void_t<decltype(std::declval<U>().initialize(
+          std::declval<const std::vector<TypePtr>&>(),
+          std::declval<const core::QueryConfig&>(),
+          static_cast<const exec_arg_type<TArgs>*>(nullptr)...))>>
+      : std::true_type {};
+
+  static constexpr bool hasInitialize = hasTemplateInitialize<Fn>::value;
+
+  // A template initialize() can take the MemoryPool* by deducing its first
+  // argument type, as RoundFunction's does for round(x) over INTEGER, so the
+  // same position is also probed with an unrelated pointer.
+  struct InitializeProbeArgument {};
+
+  template <typename U, typename = void>
+  struct hasAnyArgumentInitialize : std::false_type {};
+
+  template <typename U>
+  struct hasAnyArgumentInitialize<
+      U,
+      std::void_t<decltype(std::declval<U>().initialize(
+          std::declval<const std::vector<TypePtr>&>(),
+          std::declval<const core::QueryConfig&>(),
+          std::declval<const InitializeProbeArgument*>(),
+          static_cast<const exec_arg_type<TArgs>*>(nullptr)...))>>
+      : std::true_type {};
+
+  template <typename U, typename = void>
+  struct hasMemoryPoolInitialize : std::false_type {};
+
+  template <typename U>
+  struct hasMemoryPoolInitialize<
+      U,
+      std::void_t<decltype(std::declval<U>().initialize(
+          std::declval<const std::vector<TypePtr>&>(),
+          std::declval<const core::QueryConfig&>(),
+          std::declval<memory::MemoryPool*>(),
+          static_cast<const exec_arg_type<TArgs>*>(nullptr)...))>>
+      : std::true_type {};
+
+  /// True when the struct declares the initialize() overload that takes a
+  /// MemoryPool* after config for these argument types. Unlike core::UDFHolder,
+  /// a template that only deduces MemoryPool there does not count.
+  static constexpr bool hasPoolInitialize =
+      !hasAnyArgumentInitialize<Fn>::value &&
+      hasMemoryPoolInitialize<Fn>::value;
+
+  // TODO(gpu-sfi-initialize): Run the initialize() overload that takes a
+  // memory::MemoryPool* when no pool-free one matches, as UDFHolder does.
+  // Registration rejects such a function until then.
+
+  /// Passes null for every constant argument value, as Velox does for a
+  /// non-constant argument; no registered function reads them.
+  /// TODO(gpu-sfi-initialize): Pass constant argument values through.
+  static uint8_t initializeInstance(
+      void* storage,
+      const std::vector<TypePtr>& inputTypes,
+      const core::QueryConfig& config) {
+    auto* fn = new (storage) Fn{};
+    if constexpr (hasInitialize) {
+      try {
+        fn->initialize(
+            inputTypes,
+            config,
+            static_cast<const exec_arg_type<TArgs>*>(nullptr)...);
+      } catch (const GpuHostFailureStop& failure) {
+        return static_cast<uint8_t>(failure.kind);
+      }
+    }
+    return static_cast<uint8_t>(GpuErrorKind::kNone);
+  }
+
+  /// The instance is trivially copyable and small, so it reaches the device by
+  /// value as a kernel argument.
+  static_assert(
+      std::is_trivially_copyable_v<Fn>,
+      "A GPU simple function's instance is memcpy'd to the device, so any "
+      "state initialize() sets has to be trivially copyable. A member holding "
+      "a pointer, a std::string or a std::optional of a non-trivial type "
+      "cannot cross that boundary.");
+
+  __device__ static bool
+  invoke(Fn fn, exec_return_type& out, const exec_arg_type<TArgs>&... args) {
     if constexpr (hasCallBool) {
       return fn.call(out, args...);
     } else if constexpr (hasCallVoid) {
@@ -261,9 +338,9 @@ struct GpuUDFHolder {
   }
 
   __device__ static bool invokeNullable(
+      Fn fn,
       exec_return_type& out,
       exec_nullable_arg_type<TArgs>... args) {
-    Fn fn;
     if constexpr (hasCallNullableBool) {
       return fn.callNullable(out, args...);
     } else {
@@ -278,7 +355,10 @@ struct GpuUDFHolder {
         detail::SignatureType<TReturn>::name(),
         {detail::SignatureType<TArgs>::name()...},
         (detail::isVariadicArg<TArgs>::value || ...),
-        detail::signatureVariables<TReturn, TArgs...>()};
+        detail::signatureVariables<TReturn, TArgs...>(),
+        /*variableConstraints=*/{},
+        {detail::SignatureType<TArgs>::kind()...},
+        detail::SignatureType<TReturn>::kind()};
   }
 };
 
@@ -330,8 +410,12 @@ __device__ inline auto slotNullableArg(
 
 /// Evaluates one row. The row is null until the body returns a value, since a
 /// failed check in the body ends the thread without coming back here.
+/// `initializeError` is the class of the check the instance's initialize()
+/// failed, or kNone.
 template <typename Holder, typename TOut, typename... TIn, std::size_t... I>
 __device__ void evaluateRow(
+    typename Holder::udf_struct_t fn,
+    GpuErrorKind initializeError,
     TOut* out,
     bool* valid,
     const GpuArgView* arguments,
@@ -341,17 +425,26 @@ __device__ void evaluateRow(
   valid[row] = false;
   TOut result{};
 
-  bool ok;
   if constexpr (Holder::isDefaultNullBehavior) {
     // call() and callNullFree() are never shown a null.
     if ((slotIsNull<TIn>(arguments, I, row) || ...)) {
       return;
     }
-    ok = Holder::invoke(result, slotArg<TIn>(arguments, numArgs, I, row)...);
+  }
+
+  bool ok = false;
+  if (initializeError != GpuErrorKind::kNone) {
+    // Velox raises a failed initialize() on every row it would call the
+    // function for, which are the rows that reach here. Each ends as a failed
+    // check does, without running the body on what initialize() left.
+    gpuRaiseAndStop(initializeError);
+  } else if constexpr (Holder::isDefaultNullBehavior) {
+    ok =
+        Holder::invoke(fn, result, slotArg<TIn>(arguments, numArgs, I, row)...);
   } else {
     // callNullable() asked to see nulls, which arrive as null pointers.
     ok = Holder::invokeNullable(
-        result, slotNullableArg<TIn>(arguments, numArgs, I, row)...);
+        fn, result, slotNullableArg<TIn>(arguments, numArgs, I, row)...);
   }
 
   if (ok) {
@@ -362,6 +455,8 @@ __device__ void evaluateRow(
 
 template <typename Holder, typename TOut, typename... TIn>
 __global__ void simpleFunctionKernel(
+    typename Holder::udf_struct_t fn,
+    GpuErrorKind initializeError,
     TOut* out,
     bool* valid,
     uint8_t* declinedRows,
@@ -381,7 +476,14 @@ __global__ void simpleFunctionKernel(
   // The body may end this thread, so nothing after this call may wait on the
   // rest of the warp or block.
   evaluateRow<Holder, TOut, TIn...>(
-      out, valid, arguments, numArgs, row, std::index_sequence_for<TIn...>{});
+      fn,
+      initializeError,
+      out,
+      valid,
+      arguments,
+      numArgs,
+      row,
+      std::index_sequence_for<TIn...>{});
 }
 
 } // namespace detail
@@ -394,11 +496,20 @@ struct GpuSimpleFunctionAdapter {
 
   static std::unique_ptr<cudf::column> launch(
       const std::vector<GpuArgView>& arguments,
+      const GpuFunctionInstance& instance,
       cudf::size_type numRows,
       cudf::data_type outputType,
       uint8_t* declinedRows,
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) {
+    // Retypes the instance in the only translation unit that can name its
+    // type. The registered size comes from the same instantiation.
+    using Fn = typename Holder::udf_struct_t;
+    Fn fn{};
+    if (instance.data != nullptr && instance.size == sizeof(Fn)) {
+      std::memcpy(&fn, instance.data, sizeof(Fn));
+    }
+
     auto out = cudf::make_fixed_width_column(
         outputType, numRows, cudf::mask_state::UNALLOCATED, stream, mr);
     if (numRows == 0) {
@@ -421,6 +532,8 @@ struct GpuSimpleFunctionAdapter {
         TOut,
         typename GpuExec::resolver<TArgs>::in_type...>
         <<<detail::gridSize(numRows), detail::kBlockSize, 0, stream.get()>>>(
+            fn,
+            static_cast<GpuErrorKind>(instance.initializeError),
             out->mutable_view().template data<TOut>(),
             valid.data(),
             declinedRows,
@@ -443,22 +556,36 @@ struct GpuSimpleFunctionAdapter {
 /// Registers a Velox simple function to run on GPU. Func<GpuExec> is
 /// instantiated here, so each dialect registers its own implementation under a
 /// shared name by naming its own type.
+///
+/// `constraints` gives Velox's constraint on a signature variable, such as a
+/// decimal result scale computed from the argument scales.
 template <template <class> typename Func, typename TReturn, typename... TArgs>
 bool registerGpuFunction(
     const std::vector<std::string>& aliases,
+    std::vector<std::pair<std::string, std::string>> constraints = {},
     bool overwrite = true) {
   using Fn = Func<GpuExec>;
   using Holder = GpuUDFHolder<Fn, TReturn, TArgs...>;
   using Adapter = GpuSimpleFunctionAdapter<Holder, TReturn, TArgs...>;
 
   static_assert(
-      !Holder::hasInitialize || GpuRunsWithoutInitialize<Fn>::value,
-      "Function declares initialize(), which GPU SFI does not run, so call() "
-      "would see a default-constructed instance. Specialize "
-      "GpuRunsWithoutInitialize for it only if call() is correct on one.");
+      Holder::hasInitialize || !Holder::hasPoolInitialize,
+      "Function's initialize() for these argument types takes a MemoryPool*, "
+      "which GPU SFI does not run yet, so call() would see a "
+      "default-constructed instance.");
+
+  auto signature = Holder::signature();
+  signature.variableConstraints = std::move(constraints);
 
   return registerGpuKernel(
-      aliases, Holder::signature(), &Adapter::launch, overwrite);
+      aliases,
+      std::move(signature),
+      &Adapter::launch,
+      GpuFunctionInstanceSpec{
+          Holder::hasInitialize ? &Holder::initializeInstance : nullptr,
+          static_cast<int32_t>(sizeof(Fn)),
+          static_cast<int32_t>(alignof(Fn))},
+      overwrite);
 }
 
 } // namespace facebook::velox::cudf_velox::gpu_sfi

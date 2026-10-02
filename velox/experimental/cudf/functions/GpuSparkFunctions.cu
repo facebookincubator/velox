@@ -36,11 +36,6 @@ namespace facebook::velox::cudf_velox::gpu_sfi {
 
 using namespace facebook::velox::functions;
 
-// RoundFunction's initialize() only caches 10^decimals for a constant decimals
-// argument, which call() computes per row when the cache is empty.
-template <>
-struct GpuRunsWithoutInitialize<RoundFunction<GpuExec>> : std::true_type {};
-
 void registerSparkGpuFunctions(const std::string& prefix) {
   // --- Arithmetic ---------------------------------------------------------
   // The checked_* variants are not registered: they need error reporting.
@@ -54,6 +49,13 @@ void registerSparkGpuFunctions(const std::string& prefix) {
   registerGpuFunction<RoundFunction, double, double, int32_t>(
       {prefix + "round"});
   registerGpuFunction<RoundFunction, float, float, int32_t>({prefix + "round"});
+
+  // --- Decimal -------------------------------------------------------------
+  // Not registered. sparksql/DecimalUtil.h, which every Spark decimal struct
+  // reaches, includes velox/type/Type.h, which device code cannot parse, and
+  // boost::multiprecision for int256, which has no device form. The checked_*
+  // variants also return Status, which GpuUDFHolder rejects.
+  // TODO(gpu-sfi-checks).
 }
 
 } // namespace facebook::velox::cudf_velox::gpu_sfi

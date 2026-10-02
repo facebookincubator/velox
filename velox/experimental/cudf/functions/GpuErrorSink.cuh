@@ -17,7 +17,6 @@
 #pragma once
 
 #include <cstdint>
-#include <cstdlib>
 
 /// Where a failed VELOX_CHECK in a device-compiled Velox function body records
 /// its row. A check site sits several frames below the kernel and is passed
@@ -62,13 +61,20 @@ __device__ inline void gpuEnterBlock(uint8_t* blockDeclinedRows) {
   __syncthreads();
 }
 
+/// Thrown in host code by a failed check, so that initialize() stops there as
+/// at the real macro's throw. The caller of initialize() catches it.
+struct GpuHostFailureStop {
+  /// The class of the check that failed.
+  GpuErrorKind kind;
+};
+
 /// Records a failed check, VELOX_CHECK, VELOX_USER_FAIL, VELOX_UNREACHABLE and
 /// every other form, and ends this thread, as the real macro's throw ends the
 /// row's evaluation on the CPU. Running on would let the body use the data the
 /// check rejected, and a body may end a value-returning path in a failure. The
 /// row is declined with `kind`, and its value and validity are not written. A
 /// kernel must therefore not run a warp- or block-wide operation after calling
-/// into a body.
+/// into a body. In host code it throws GpuHostFailureStop.
 [[noreturn]] __host__ __device__ inline void gpuRaiseAndStop(
     GpuErrorKind kind) {
 #ifdef __CUDA_ARCH__
@@ -81,10 +87,7 @@ __device__ inline void gpuEnterBlock(uint8_t* blockDeclinedRows) {
   asm volatile("exit;" ::: "memory");
   __builtin_unreachable();
 #else
-  // The host pass of a translation unit compiled behind the shadow never runs
-  // a function body; only registration code is host code there.
-  (void)kind;
-  std::abort();
+  throw GpuHostFailureStop{kind};
 #endif
 }
 
