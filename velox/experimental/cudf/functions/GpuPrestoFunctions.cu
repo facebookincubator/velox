@@ -18,6 +18,7 @@
 // velox/functions/prestosql/registration/*.cpp registers them on the CPU.
 // Compiled with the gpu_shadows/ include path ahead of the Velox source root.
 
+#include "velox/experimental/cudf/functions/GpuDecimalRegistration.cuh"
 #include "velox/experimental/cudf/functions/GpuRegistrationHelpers.cuh"
 
 // Bitwise.h calls bits::countBits without including BitUtil.h.
@@ -28,15 +29,11 @@
 #include "velox/functions/prestosql/Arithmetic.h"
 #include "velox/functions/prestosql/Bitwise.h"
 #include "velox/functions/prestosql/Comparisons.h"
+#include "velox/functions/prestosql/detail/DecimalMathFunctions.h"
 
 namespace facebook::velox::cudf_velox::gpu_sfi {
 
 using namespace facebook::velox::functions;
-
-// RoundFunction's initialize() only caches 10^decimals for a constant decimals
-// argument, which call() computes per row when the cache is empty.
-template <>
-struct GpuRunsWithoutInitialize<RoundFunction<GpuExec>> : std::true_type {};
 
 void registerPrestoGpuFunctions(const std::string& prefix) {
   // --- Arithmetic ---------------------------------------------------------
@@ -171,6 +168,35 @@ void registerPrestoGpuFunctions(const std::string& prefix) {
   registerGpuFunction<GpuOrFunction, bool, Variadic<bool>>({"or"});
   registerGpuFunction<GpuNotFunction, bool, bool>({prefix + "not"});
   registerGpuFunction<GpuIsNullFunction, bool, bool>({"is_null"});
+
+  // --- Decimal -------------------------------------------------------------
+  // The storage-width combinations DecimalFunctions.cpp registers for each,
+  // with Velox's result precision and scale constraints. initialize() derives
+  // the rescale factors from the argument types.
+  registerGpuDecimalBinary<functions::detail::DecimalPlusFunction>(
+      {prefix + "plus"}, plusMinusConstraints());
+  registerGpuDecimalBinary<functions::detail::DecimalMinusFunction>(
+      {prefix + "minus"}, plusMinusConstraints());
+  registerGpuDecimalBinary<functions::detail::DecimalMultiplyFunction>(
+      {prefix + "multiply"}, multiplyConstraints());
+  registerGpuDecimalDivide<functions::detail::DecimalDivideFunction>(
+      {prefix + "divide"});
+  registerGpuDecimalModulus<functions::detail::DecimalModulusFunction>(
+      {prefix + "mod"});
+
+  registerGpuDecimalToInteger<functions::detail::DecimalFloorFunction>(
+      {prefix + "floor"}, roundToIntegerConstraints());
+  registerGpuDecimalToInteger<functions::detail::DecimalCeilFunction>(
+      {prefix + "ceil"}, roundToIntegerConstraints());
+  registerGpuDecimalToInteger<functions::detail::DecimalRoundFunction>(
+      {prefix + "round"}, roundToIntegerConstraints());
+  registerGpuDecimalToInteger<functions::detail::DecimalTruncateFunction>(
+      {prefix + "truncate"}, truncateToIntegerConstraints());
+
+  registerGpuDecimalRoundWithDigits<functions::detail::DecimalRoundFunction>(
+      {prefix + "round"});
+  registerGpuDecimalTruncateWithDigits<
+      functions::detail::DecimalTruncateFunction>({prefix + "truncate"});
 
   // eq and neq are absent because their call() bodies are host-only.
 }

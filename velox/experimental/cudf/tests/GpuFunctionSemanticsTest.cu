@@ -244,6 +244,7 @@ TEST(GpuFunctionSemanticsTest, launchReadsArgumentsBeforeReturning) {
   delayStream(stream.value(), std::chrono::milliseconds{200});
   auto result = Adapter::launch(
       arguments,
+      GpuFunctionInstance{},
       static_cast<cudf::size_type>(values.size()),
       cudf::data_type{cudf::type_id::FLOAT64},
       /*declinedRows=*/nullptr,
@@ -259,15 +260,8 @@ TEST(GpuFunctionSemanticsTest, launchReadsArgumentsBeforeReturning) {
   EXPECT_THAT(got, testing::ElementsAre(-1.5, 2.25, -0.5, -8.0));
 }
 
-// Declares no initialize().
-struct WithoutInitialize {
-  void call(double& result, double input) {
-    result = input;
-  }
-};
-
-// Declares an initialize() that no registered type set matches, as none
-// matches the overload that also takes a MemoryPool*.
+// Declares an initialize() that the registered types do not match, so Velox
+// runs none.
 struct WithUnmatchedInitialize {
   void initialize(int32_t /*unused*/) {}
 
@@ -276,19 +270,52 @@ struct WithUnmatchedInitialize {
   }
 };
 
-// GPU SFI does not run initialize() yet, so registration needs to know whether
-// a function declares one, whatever its signature.
+// Declares only the initialize() overload that takes a MemoryPool*.
+struct WithPoolInitialize {
+  void initialize(
+      const std::vector<TypePtr>& /*inputTypes*/,
+      const core::QueryConfig& /*config*/,
+      memory::MemoryPool* /*pool*/,
+      const double* /*input*/) {}
+
+  void call(double& result, double input) {
+    result = input;
+  }
+};
+
+// Registration runs the initialize() Velox runs without a pool, and rejects a
+// function whose only match is the overload that takes a MemoryPool*. Velox
+// runs none for an arity that no initialize() matches, such as round(x) over
+// DOUBLE. Over INTEGER, RoundFunction's template deduces MemoryPool for its
+// number, which is no pool overload, and round() returns an integer unchanged.
 TEST(GpuFunctionSemanticsTest, detectsInitialize) {
-  static_assert(
-      GpuUDFHolder<functions::RoundFunction<GpuExec>, double, double, int32_t>::
-          hasInitialize);
-  static_assert(
-      GpuUDFHolder<WithUnmatchedInitialize, double, double>::hasInitialize);
-  static_assert(
-      !GpuUDFHolder<functions::NegateFunction<GpuExec>, double, double>::
-          hasInitialize);
-  static_assert(
-      !GpuUDFHolder<WithoutInitialize, double, double>::hasInitialize);
+  using Round =
+      GpuUDFHolder<functions::RoundFunction<GpuExec>, double, double, int32_t>;
+  static_assert(Round::hasInitialize);
+  static_assert(!Round::hasPoolInitialize);
+
+  using UnaryRound =
+      GpuUDFHolder<functions::RoundFunction<GpuExec>, double, double>;
+  static_assert(!UnaryRound::hasInitialize);
+  static_assert(!UnaryRound::hasPoolInitialize);
+
+  using UnaryIntegerRound =
+      GpuUDFHolder<functions::RoundFunction<GpuExec>, int32_t, int32_t>;
+  static_assert(!UnaryIntegerRound::hasInitialize);
+  static_assert(!UnaryIntegerRound::hasPoolInitialize);
+
+  using Unmatched = GpuUDFHolder<WithUnmatchedInitialize, double, double>;
+  static_assert(!Unmatched::hasInitialize);
+  static_assert(!Unmatched::hasPoolInitialize);
+
+  using Pool = GpuUDFHolder<WithPoolInitialize, double, double>;
+  static_assert(!Pool::hasInitialize);
+  static_assert(Pool::hasPoolInitialize);
+
+  using Negate =
+      GpuUDFHolder<functions::NegateFunction<GpuExec>, double, double>;
+  static_assert(!Negate::hasInitialize);
+  static_assert(!Negate::hasPoolInitialize);
 }
 
 // ---------------------------------------------------------------------------
