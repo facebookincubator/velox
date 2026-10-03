@@ -80,6 +80,7 @@
 
 #include <cuda/std/chrono>
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <limits>
@@ -4076,6 +4077,12 @@ bool FunctionExpression::canEvaluate(
   if (expr->isFieldAccessKind() || expr->isDereferenceKind()) {
     return !expr->inputs().empty() && !expr->inputs()[0]->isInputKind() &&
         expr->inputs()[0]->type()->kind() == TypeKind::ROW;
+  }
+
+  // Column references above only pass the packed integer through; a cast or
+  // a registered operator would read it as a number.
+  if (hasCustomComparisonOperand(expr)) {
+    return false;
   }
 
   const auto opName = exprRegistryName(expr);
