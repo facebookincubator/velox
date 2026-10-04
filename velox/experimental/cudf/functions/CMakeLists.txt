@@ -80,6 +80,17 @@ set_target_properties(
   PROPERTIES CUDA_SEPARABLE_COMPILATION OFF POSITION_INDEPENDENT_CODE ON
 )
 
+# Host half of the time zone conversions, compiled against real Velox: the
+# device table of a zone is built from the tz::TimeZone the CPU resolves, and
+# the session zone is read from QueryConfig. A shadow translation unit reaches
+# it only through the POD-only GpuTimeZone.h and GpuTimeZoneDatabase.h.
+add_library(velox_cudf_gpu_sfi_host GpuTimeZone.cpp GpuTimeZoneDatabase.cpp)
+
+target_link_libraries(
+  velox_cudf_gpu_sfi_host
+  PRIVATE cudf::cudf velox_core velox_exception velox_functions_lib velox_type_tz
+)
+
 # cudf is PUBLIC because GpuFunctionRegistry.h, which consumers include, names
 # cudf types in GpuLaunchFn.
 target_link_libraries(velox_cudf_gpu_simple_functions PUBLIC cudf::cudf PRIVATE velox_expression)
