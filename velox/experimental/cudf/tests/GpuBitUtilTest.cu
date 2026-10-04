@@ -18,6 +18,7 @@
 // against a bit-by-bit count on the host. It runs on the device, where a call
 // can compile cleanly and still return something other than on the host.
 
+#include "velox/experimental/cudf/functions/GpuErrorSink.cuh"
 #include "velox/experimental/cudf/tests/MapOnDevice.h"
 
 // Resolves to the GPU shadow, which this target puts ahead of the real header.
@@ -45,6 +46,10 @@ struct Range {
 
 __global__ void
 countBitsOnDevice(const Range* ranges, int32_t* counts, int numRanges) {
+  // countBits reads this thread's error byte, so the kernel clears it, as
+  // GpuErrorSink.cuh requires of a kernel that runs Velox code.
+  gpu_sfi::gpuErrorBytes[threadIdx.x] =
+      static_cast<uint8_t>(gpu_sfi::GpuErrorKind::kNone);
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < numRanges) {
     counts[i] =
@@ -84,8 +89,11 @@ TEST(GpuBitUtilTest, countBits) {
 
   const auto launch = [](const Range* in, int32_t* out, int count) {
     constexpr int kBlockSize{256};
-    countBitsOnDevice<<<(count + kBlockSize - 1) / kBlockSize, kBlockSize>>>(
-        in, out, count);
+    // One error byte per thread, in dynamic shared memory.
+    countBitsOnDevice<<<
+        (count + kBlockSize - 1) / kBlockSize,
+        kBlockSize,
+        kBlockSize>>>(in, out, count);
   };
   const auto counts = mapOnDevice<Range, int32_t>(ranges, launch);
   ASSERT_EQ(counts.size(), expected.size());
