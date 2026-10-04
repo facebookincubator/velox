@@ -403,6 +403,12 @@ void registerCudf() {
     registerJitEvaluator(CudfConfig::getInstance().jitExpressionPriority);
   }
 
+  // The GPU SFI registrations say which calls depend on the session time zone,
+  // and the selection needs that whether or not the evaluator is enabled: with
+  // it off, such a call must stay on the CPU rather than go to an evaluator
+  // that reads TIMESTAMP as UTC. So the sensitivity is registered regardless;
+  // only the evaluator is optional.
+  registerGpuSfiSessionTimeZoneSensitivity();
   if (CudfConfig::getInstance().gpuSfiExpressionEnabled) {
     // Evaluates the functions registerPrestoFunctions() or
     // registerSparkFunctions() register, so each dialect gets its own.

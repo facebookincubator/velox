@@ -376,6 +376,14 @@ struct GpuUDFHolder {
       !hasAnyArgumentInitialize<Fn>::value &&
       hasMemoryPoolInitialize<Fn>::value;
 
+  /// True when the result for a TIMESTAMP argument depends on the session time
+  /// zone: the struct runs initialize(), where Velox hands it the QueryConfig,
+  /// over a TIMESTAMP argument. InitSessionTimezone's descendants are the
+  /// common case; DateTruncFunction reads the zone into a member of its own,
+  /// which a test on the base class alone would miss.
+  static constexpr bool dependsOnSessionTimeZone =
+      hasInitialize && (std::is_same_v<exec_arg_type<TArgs>, Timestamp> || ...);
+
   // TODO(gpu-sfi-initialize): Run the initialize() overload that takes a
   // memory::MemoryPool* when no pool-free one matches, as UDFHolder does.
   // Registration rejects such a function until then.
@@ -745,6 +753,7 @@ bool registerGpuFunction(
           Holder::hasInitialize ? &Holder::initializeInstance : nullptr,
           static_cast<int32_t>(sizeof(Fn)),
           static_cast<int32_t>(alignof(Fn))},
+      Holder::dependsOnSessionTimeZone,
       overwrite);
 }
 
