@@ -19,10 +19,12 @@
 // A kernel cannot throw. A failed check, conditional or not, records that its
 // row was declined and ends its thread, as the real macro's throw ends the
 // row's evaluation; see GpuErrorSink.cuh. The condition is evaluated on every
-// row. The message is dropped: the host re-evaluates a declined row through
-// Velox, which produces the real message and error code. What travels with the
-// row is its class, user or runtime, which decides whether a TRY may swallow
-// it.
+// row. The message is not formatted there: the host re-evaluates a declined row
+// through Velox, which produces the real message and error code. What travels
+// with the row is its class, user or runtime, which decides whether a TRY may
+// swallow it. On the host side of the translation unit, where initialize() runs
+// real function bodies, a failed check throws the Velox error with its message,
+// as the real macro does.
 //
 // Every macro the real header defines is defined here, so that a body reaches
 // no wrongly defined one;
@@ -45,24 +47,13 @@
 
 #include "velox/experimental/cudf/functions/GpuErrorSink.cuh"
 
-namespace facebook::velox::gpu_shadow_detail {
-
-// Uses the message arguments, which are not formatted on the device, so that a
-// local computed only for a check is not reported as unused (nvcc warning
-// #550-D for a FOLLY_ALWAYS_INLINE helper). Called only on the failure path,
-// since the condition already uses the operands.
-template <typename... Ts>
-__host__ __device__ constexpr void useArgs(const Ts&...) {}
-
-} // namespace facebook::velox::gpu_shadow_detail
-
 // An unconditional failure: VELOX_FAIL and the error-specific forms. Like the
-// real macros, it does not return.
-#define VELOX_GPU_SHADOW_FAIL_KIND(kind, ...)                      \
-  do {                                                             \
-    ::facebook::velox::gpu_shadow_detail::useArgs(__VA_ARGS__);    \
-    ::facebook::velox::cudf_velox::gpu_sfi::gpuRaiseAndStop(kind); \
-  } while (0)
+// real macros, it does not return. The message arguments are passed on, so
+// that a local computed only for a check is not reported as unused (nvcc
+// warning #550-D for a FOLLY_ALWAYS_INLINE helper).
+#define VELOX_GPU_SHADOW_FAIL_KIND(kind, ...)              \
+  ::facebook::velox::cudf_velox::gpu_sfi::gpuRaiseAndStop( \
+      kind __VA_OPT__(, ) __VA_ARGS__)
 
 // A condition that must hold, in the two error classes. A failure does not
 // return, as the real macro throws.
@@ -84,7 +75,7 @@ __host__ __device__ constexpr void useArgs(const Ts&...) {}
       cond __VA_OPT__(, ) __VA_ARGS__)
 
 // The binary-comparison forms. The operands are used by the condition, so only
-// the message arguments go to useArgs.
+// the message arguments go to gpuRaiseAndStop.
 #define VELOX_GPU_SHADOW_CHECK_OP(a, b, op, ...) \
   VELOX_GPU_SHADOW_CHECK((a)op(b) __VA_OPT__(, ) __VA_ARGS__)
 
@@ -222,11 +213,6 @@ __host__ __device__ constexpr void useArgs(const Ts&...) {}
 #define VELOX_DEBUG_ONLY
 
 #else // NDEBUG
-
-// Kept for bodies that reference their arguments through it; the debug macros
-// below do not use it, as in the real release forms.
-#define VELOX_GPU_SHADOW_NOOP_CHECK(...) \
-  ::facebook::velox::gpu_shadow_detail::useArgs(__VA_ARGS__)
 
 #define VELOX_DCHECK(...)
 #define VELOX_DCHECK_EQ(...)

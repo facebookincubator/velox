@@ -165,12 +165,11 @@ velox_add_cudf_test(
 velox_add_cudf_test(
   NAME velox_cudf_decimal_arithmetic_device_test
   SOURCES DecimalArithmeticDeviceTest.cu
-  LIBS cudf::cudf Folly::folly
+  LIBS cudf::cudf Folly::folly velox_cudf_gpu_sfi_host
 )
 velox_cudf_use_gpu_shadows(velox_cudf_decimal_arithmetic_device_test)
 
-# Host-only checks of the GpuExec type resolver, GpuTimestamp and the
-# custom-type view.
+# Host-only checks of the GpuExec type resolver and the custom-type view.
 velox_add_cudf_test(
   NAME velox_cudf_gpu_types_test
   SOURCES GpuTypesTest.cpp
@@ -223,7 +222,7 @@ velox_add_cudf_test(
 velox_add_cudf_test(
   NAME velox_cudf_gpu_function_semantics_test
   SOURCES StreamDelay.cu GpuFunctionSemanticsTest.cu
-  LIBS cudf::cudf fmt::fmt
+  LIBS velox_cudf_gpu_sfi_host velox_type_tz cudf::cudf fmt::fmt
 )
 set_target_properties(
   velox_cudf_gpu_function_semantics_test
