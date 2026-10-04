@@ -35,9 +35,16 @@
 
 #include <cuda/std/bit>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace facebook::velox::bits {
+
+// Declared, not defined: the std::hash and folly::hasher specialisations in
+// StringView.h and Timestamp.h name them, and no shadow translation unit
+// hashes either type. A call would fail to link.
+uint64_t hashBytes(uint64_t seed, const char* data, size_t size);
+uint64_t hashMix(uint64_t upper, uint64_t lower) noexcept;
 
 // Counts the set bits in [begin, end), as velox::bits::countBits does. A
 // negative bound yields 0 rather than shifting a negative operand.
