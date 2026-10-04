@@ -16,9 +16,11 @@
 
 // Runs each device-annotated decimal routine on the GPU and checks that it
 // returns what the host returns. Built against gpu_shadows/, since the real
-// Exceptions.h reaches folly code nvcc rejects; the checks are no-ops here, so
-// an overflow is observable only as the seam's flag, never as a throw.
+// Exceptions.h reaches folly code nvcc rejects. An overflow there ends the
+// device thread where the host throws, so it is observable only as the seam's
+// flag.
 
+#include "velox/experimental/cudf/functions/GpuErrorSink.cuh"
 #include "velox/experimental/cudf/tests/MapOnDevice.h"
 
 #include "velox/functions/prestosql/detail/DecimalMathFunctions.h"
@@ -77,6 +79,7 @@ void PrintTo(const Outcome& outcome, std::ostream* os) {
 template <typename In, typename Out, typename Routine>
 __global__ void
 applyOnDevice(Routine routine, const In* in, Out* out, int count) {
+  cudf_velox::gpu_sfi::gpuEnterBlock(/*blockDeclinedRows=*/nullptr);
   for (int i = 0; i < count; ++i) {
     out[i] = routine(in[i]);
   }
@@ -93,8 +96,7 @@ void expectDeviceMatchesHost(
   SCOPED_TRACE(name);
   const auto outcomes = cudf_velox::mapOnDevice<In, Out>(
       inputs, [&](const In* in, Out* out, int count) {
-        // One byte of dynamic shared memory per thread for the error sink.
-        applyOnDevice<<<1, 1, sizeof(uint8_t)>>>(routine, in, out, count);
+        applyOnDevice<<<1, 1>>>(routine, in, out, count);
       });
   for (size_t i = 0; i < inputs.size(); ++i) {
     SCOPED_TRACE(i);
@@ -122,14 +124,22 @@ struct Arithmetic {
   }
   template <typename T>
   __device__ std::array<Outcome, 3> operator()(Operands<T> o) const {
-    T wrapped;
-    const bool sumOverflow = addWithOverflow(o.a, o.b, &wrapped);
-    const bool differenceOverflow = subWithOverflow(o.a, o.b, &wrapped);
-    const bool productOverflow = mulWithOverflow(o.a, o.b, &wrapped);
+    T sum;
+    T difference;
+    T product;
+    const bool sumOverflow = addWithOverflow(o.a, o.b, &sum);
+    const bool differenceOverflow = subWithOverflow(o.a, o.b, &difference);
+    const bool productOverflow = mulWithOverflow(o.a, o.b, &product);
+    // A checked routine that overflows ends the thread, so each runs only
+    // where its seam reports no overflow.
     return {
-        Outcome{sumOverflow, checkedPlus(o.a, o.b)},
-        Outcome{differenceOverflow, checkedMinus(o.a, o.b)},
-        Outcome{productOverflow, checkedMultiply(o.a, o.b)}};
+        Outcome{sumOverflow, sumOverflow ? sum : checkedPlus(o.a, o.b)},
+        Outcome{
+            differenceOverflow,
+            differenceOverflow ? difference : checkedMinus(o.a, o.b)},
+        Outcome{
+            productOverflow,
+            productOverflow ? product : checkedMultiply(o.a, o.b)}};
   }
 };
 

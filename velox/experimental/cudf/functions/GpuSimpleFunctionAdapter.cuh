@@ -19,6 +19,7 @@
 // velox/functions/Registerer.h does on the CPU. Include only from a translation
 // unit compiled with the gpu_shadows/ include path.
 
+#include "velox/experimental/cudf/functions/GpuErrorSink.cuh"
 #include "velox/experimental/cudf/functions/GpuExec.h"
 #include "velox/experimental/cudf/functions/GpuFunctionRegistry.h"
 #include "velox/experimental/cudf/functions/GpuVariadicView.h"
@@ -242,11 +243,6 @@ struct GpuUDFHolder {
   /// which case the caller can skip null rows entirely.
   static constexpr bool isDefaultNullBehavior = !hasCallNullable;
 
-  /// True when the function cannot decline a row, so output validity is the
-  /// AND of the input masks.
-  static constexpr bool alwaysSucceeds =
-      isDefaultNullBehavior && !hasCallBool && !hasCallNullFreeBool;
-
   __device__ static bool invoke(
       exec_return_type& out,
       const exec_arg_type<TArgs>&... args) {
@@ -332,8 +328,8 @@ __device__ inline auto slotNullableArg(
   }
 }
 
-/// Evaluates one row. `valid` is null only when no argument can be null and the
-/// function cannot decline a row.
+/// Evaluates one row. The row is null until the body returns a value, since a
+/// failed check in the body ends the thread without coming back here.
 template <typename Holder, typename TOut, typename... TIn, std::size_t... I>
 __device__ void evaluateRow(
     TOut* out,
@@ -342,49 +338,48 @@ __device__ void evaluateRow(
     int32_t numArgs,
     cudf::size_type row,
     std::index_sequence<I...>) {
+  valid[row] = false;
   TOut result{};
 
+  bool ok;
   if constexpr (Holder::isDefaultNullBehavior) {
     // call() and callNullFree() are never shown a null.
     if ((slotIsNull<TIn>(arguments, I, row) || ...)) {
-      if (valid != nullptr) {
-        valid[row] = false;
-      }
       return;
     }
-    bool const ok =
-        Holder::invoke(result, slotArg<TIn>(arguments, numArgs, I, row)...);
-    if (ok) {
-      out[row] = result;
-    }
-    if (valid != nullptr) {
-      valid[row] = ok;
-    }
+    ok = Holder::invoke(result, slotArg<TIn>(arguments, numArgs, I, row)...);
   } else {
     // callNullable() asked to see nulls, which arrive as null pointers.
-    bool const ok = Holder::invokeNullable(
+    ok = Holder::invokeNullable(
         result, slotNullableArg<TIn>(arguments, numArgs, I, row)...);
-    if (ok) {
-      out[row] = result;
-    }
-    if (valid != nullptr) {
-      valid[row] = ok;
-    }
   }
+
+  if (ok) {
+    out[row] = result;
+  }
+  valid[row] = ok;
 }
 
 template <typename Holder, typename TOut, typename... TIn>
 __global__ void simpleFunctionKernel(
     TOut* out,
     bool* valid,
+    uint8_t* declinedRows,
     const GpuArgView* arguments,
     int32_t numArgs,
     cudf::size_type numRows) {
-  auto const row = static_cast<cudf::size_type>(
-      blockIdx.x * static_cast<unsigned>(blockDim.x) + threadIdx.x);
+  auto const blockFirstRow = static_cast<std::size_t>(blockIdx.x) *
+      static_cast<std::size_t>(blockDim.x);
+  // Before the bounds check, since every thread of the block takes part in its
+  // barrier.
+  gpuEnterBlock(
+      declinedRows == nullptr ? nullptr : declinedRows + blockFirstRow);
+  auto const row = static_cast<cudf::size_type>(blockFirstRow + threadIdx.x);
   if (row >= numRows) {
     return;
   }
+  // The body may end this thread, so nothing after this call may wait on the
+  // rest of the warp or block.
   evaluateRow<Holder, TOut, TIn...>(
       out, valid, arguments, numArgs, row, std::index_sequence_for<TIn...>{});
 }
@@ -401,6 +396,7 @@ struct GpuSimpleFunctionAdapter {
       const std::vector<GpuArgView>& arguments,
       cudf::size_type numRows,
       cudf::data_type outputType,
+      uint8_t* declinedRows,
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) {
     auto out = cudf::make_fixed_width_column(
@@ -414,18 +410,11 @@ struct GpuSimpleFunctionAdapter {
     auto deviceArguments = cudf::detail::make_device_uvector(
         arguments, stream, cudf::get_current_device_resource_ref());
 
-    // Validity only has to be recorded when something can produce a null: an
-    // argument that carries a mask, or a function that can decline a row.
-    auto const anyNullable = std::any_of(
-        arguments.begin(), arguments.end(), [](const GpuArgView& argument) {
-          return argument.nullMask != nullptr;
-        });
-    auto const needsValidity = anyNullable || !Holder::alwaysSucceeds;
-
+    // Recorded for every launch: any body can end its thread at a failed
+    // check, which leaves its row without a value even when no argument is
+    // nullable and the launch does not collect.
     rmm::device_uvector<bool> valid(
-        needsValidity ? numRows : 0,
-        stream,
-        cudf::get_current_device_resource_ref());
+        numRows, stream, cudf::get_current_device_resource_ref());
 
     detail::simpleFunctionKernel<
         Holder,
@@ -433,21 +422,20 @@ struct GpuSimpleFunctionAdapter {
         typename GpuExec::resolver<TArgs>::in_type...>
         <<<detail::gridSize(numRows), detail::kBlockSize, 0, stream.get()>>>(
             out->mutable_view().template data<TOut>(),
-            needsValidity ? valid.data() : nullptr,
+            valid.data(),
+            declinedRows,
             deviceArguments.data(),
             static_cast<int32_t>(arguments.size()),
             numRows);
 
-    if (needsValidity) {
-      auto validColumn = cudf::column_view(
-          cudf::data_type{cudf::type_id::BOOL8},
-          numRows,
-          valid.data(),
-          nullptr,
-          0);
-      auto [mask, nullCount] = cudf::bools_to_mask(validColumn, stream, mr);
-      out->set_null_mask(std::move(*mask), nullCount);
-    }
+    auto validColumn = cudf::column_view(
+        cudf::data_type{cudf::type_id::BOOL8},
+        numRows,
+        valid.data(),
+        nullptr,
+        0);
+    auto [mask, nullCount] = cudf::bools_to_mask(validColumn, stream, mr);
+    out->set_null_mask(std::move(*mask), nullCount);
     return out;
   }
 };

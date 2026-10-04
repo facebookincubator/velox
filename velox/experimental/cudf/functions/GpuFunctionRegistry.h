@@ -53,10 +53,16 @@ struct GpuArgView {
 
 /// Evaluates one registered function over a row range. Instantiated behind the
 /// shadow boundary, once per function and argument types.
+///
+/// `declinedRows` is one byte per row, zeroed by the caller, where the launch
+/// records the class of a check the row failed as a GpuErrorKind; null turns
+/// collection off. A row whose body failed a check is null whether or not the
+/// launch collects, since the body produced no value for it.
 using GpuLaunchFn = std::unique_ptr<cudf::column> (*)(
     const std::vector<GpuArgView>& arguments,
     cudf::size_type numRows,
     cudf::data_type outputType,
+    uint8_t* declinedRows,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr);
 
