@@ -38,8 +38,7 @@ Expected<std::shared_ptr<DateTimeFormatter>> getDateTimeFormatter(
     case DateTimeFormatterType::LENIENT_SIMPLE:
       return buildSimpleDateTimeFormatter(format, /*lenient=*/true);
     default:
-      return buildJodaDateTimeFormatter(
-          std::string_view(format.data(), format.size()));
+      return buildJodaDateTimeFormatter(format);
   }
 }
 

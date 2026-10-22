@@ -411,6 +411,19 @@ TEST_F(JodaDateTimeFormatterTest, invalidJodaBuild) {
   // Unclosed literal sequence
   EXPECT_TRUE(buildJodaDateTimeFormatter("'abcd").hasError());
 
+  // A trailing escaped quote pair ('') with no quote left to close the
+  // literal is still unterminated, not an implicit close at end of pattern.
+  VELOX_ASSERT_THROW(
+      getJodaDateTimeFormatter("yyyy-MM-dd'abc''"),
+      "No closing single quote for literal");
+  // One more trailing quote closes it: abc followed by a literal '.
+  EXPECT_NO_THROW(getJodaDateTimeFormatter("yyyy-MM-dd'abc'''"));
+  // A lone opening quote with nothing after it is unterminated too, not an
+  // implicit empty literal.
+  VELOX_ASSERT_THROW(
+      getJodaDateTimeFormatter("yyyy-MM-dd'"),
+      "No closing single quote for literal");
+
   // Empty format string
   EXPECT_TRUE(buildJodaDateTimeFormatter("").hasError());
 }
@@ -466,6 +479,9 @@ TEST_F(JodaDateTimeFormatterTest, parseJodaEra) {
   EXPECT_EQ(
       fromTimestampString("2012-01-01"),
       parseJoda("AD 0 AD 2015 2 2012 AD", "G y G Y y Y G").timestamp);
+
+  // C overwrites the year from Y without clearing isYearOfEra.
+  EXPECT_EQ(fromTimestampString("0-01-01"), parseJoda("1 0", "Y C").timestamp);
 
   // Invalid cases
   EXPECT_THROW(parseJoda("FG", "G"), VeloxUserError);

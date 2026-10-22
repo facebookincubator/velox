@@ -26,6 +26,16 @@ namespace facebook::velox::functions {
 
 enum class DateTimeFormatterType {
   JODA,
+  // Like JODA, but matches Spark: microsecond-precision fractions (capped
+  // at 9 pattern letters), two-digit years as 2000 + value, and a missing
+  // year defaulting to 1970. Y, w, e, E and C are rejected, matching Spark.
+  // Rejects unquoted [ and ] (Spark optional sections) and reserved {, }, #.
+  // Known gaps, tracked in #19982: field widths, length caps on G/M/y,
+  // x/X/L/V (rejected here, though Spark accepts some forms), Z/ZZ/ZZZ
+  // offset exactness, year sign/range rules, text width (SHORT/FULL/NARROW),
+  // case sensitivity, yy's input width, conflicting fields (e.g. day-of-year
+  // vs. month/day), and zone names (z/zz/zzz; zzzz is rejected outright).
+  SPARK_ISO,
   MYSQL,
   // Corresponding to java.text.SimpleDateFormat in lenient mode. It is used by
   // the 'date_format', 'from_unixtime', 'unix_timestamp' and
@@ -227,6 +237,11 @@ Expected<std::shared_ptr<DateTimeFormatter>> buildMysqlDateTimeFormatter(
     const std::string_view& format);
 
 Expected<std::shared_ptr<DateTimeFormatter>> buildJodaDateTimeFormatter(
+    const std::string_view& format);
+
+/// Like buildJodaDateTimeFormatter, but matches Spark's parsing rules; see
+/// the SPARK_ISO comment above.
+Expected<std::shared_ptr<DateTimeFormatter>> buildSparkIsoDateTimeFormatter(
     const std::string_view& format);
 
 Expected<std::shared_ptr<DateTimeFormatter>> buildSimpleDateTimeFormatter(
