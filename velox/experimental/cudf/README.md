@@ -47,6 +47,8 @@ before configuring.
 
 Velox-cuDF provides several configuration properties to control GPU execution behavior, memory management, and debugging. These configurations are available when compiled with cuDF support and can be set via Velox's configuration system. For a complete list of cuDF-specific configuration properties and their descriptions, see the [Cudf-specific Configuration section](https://velox-lib.io/docs/configs.html#cudf-specific-configuration-experimental) in the Velox configuration documentation.
 
+## Limitations and compatibility
+
 ### Spark numeric casts and decimal comparisons
 
 `registerSparkFunctions` enables `spark_legacy_cast` for Boolean, integral,
