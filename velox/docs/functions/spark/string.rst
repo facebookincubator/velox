@@ -599,13 +599,13 @@ String Functions
         SELECT substring('Spark SQL', -10, 3); -- "Sp"
         SELECT substring('Spark SQL', -20, 3); -- ""
 
-.. spark:function:: substring_index(string, delim, count) -> [same as string]
+.. spark:function:: substring_index(string, delim, count) -> varchar
 
     Returns the substring from ``string`` before ``count`` occurrences of the delimiter ``delim``.
-    Here the ``string`` can be VARCHAR or VARBINARY and return type matches type of ``string``.
     If ``count`` is positive, returns everything to the left of the final delimiter
     (counting from the left). If ``count`` is negative, returns everything to the right
-    of the final delimiter (counting from the right). If ``count`` is 0, returns empty string.
+    of the final delimiter (counting from the right). If ``count`` is 0 or ``delim`` is empty,
+    returns empty string.
     If ``delim`` is not found or found fewer times than ``count``, returns the original input string.
     ``delim`` is case-sensitive. It also takes into account overlapping strings. ::
 
@@ -614,6 +614,7 @@ String Functions
         SELECT substring_index('Spark.SQL', '.', -1); -- "SQL"
         SELECT substring_index('TEST.Spark.SQL', '.',2); -- "TEST.Spark"
         SELECT substring_index('TEST.Spark.SQL', '', 0); -- ""
+        SELECT substring_index('TEST.Spark.SQL', '', -1); -- ""
         SELECT substring_index('TEST.Spark.SQL', '.', -2); -- "Spark.SQL"
         SELECT substring_index('TEST.Spark.SQL', '.', 10); -- "TEST.Spark.SQL"
         SELECT substring_index('TEST.Spark.SQL', '.', -12); -- "TEST.Spark.SQL"
