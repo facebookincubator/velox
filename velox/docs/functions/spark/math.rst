@@ -46,6 +46,11 @@ Mathematical Functions
 
     Returns inverse hyperbolic tangent of ``x``.
 
+    Results can differ from Spark's in the last bits, because Spark computes
+    ``0.5 * (log1p(x) - log1p(-x))`` and Velox calls ``std::atanh``. For
+    example, ``atanh(0.3)`` returns ``0.3095196042031117`` in Spark and
+    ``0.30951960420311175`` in Velox.
+
 .. spark:function:: add(x, y) -> [same as x]
 
     Returns the result of adding x to y. The types of x and y must be the same.
