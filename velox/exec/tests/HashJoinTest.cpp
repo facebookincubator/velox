@@ -1802,20 +1802,8 @@ TEST_P(MultiThreadedHashJoinTest, nullAwareAntiJoinWithFilter) {
       .referenceQuery(
           "SELECT t.* FROM t WHERE NOT EXISTS (SELECT * FROM u WHERE t0 = u0 AND t1 <> u1)")
       .checkSpillStats(false)
-      .verifier([&](const std::shared_ptr<Task>& task, bool /*unused*/) {
-        // Verify spilling is not triggered in case of null-aware anti-join
-        // with filter.
-        const auto statsPair = taskSpilledStats(*task);
-        ASSERT_EQ(statsPair.first.spilledRows, 0);
-        ASSERT_EQ(statsPair.first.spilledBytes, 0);
-        ASSERT_EQ(statsPair.first.spilledPartitions, 0);
-        ASSERT_EQ(statsPair.first.spilledFiles, 0);
-        ASSERT_EQ(statsPair.second.spilledRows, 0);
-        ASSERT_EQ(statsPair.second.spilledBytes, 0);
-        ASSERT_EQ(statsPair.second.spilledPartitions, 0);
-        ASSERT_EQ(statsPair.second.spilledFiles, 0);
-        verifyTaskSpilledRuntimeStats(*task, false);
-        ASSERT_EQ(maxHashBuildSpillLevel(*task), -1);
+      .verifier([](const std::shared_ptr<Task>& task, bool /*unused*/) {
+        verifyNoSpill(*task);
       })
       .run();
 }
@@ -1858,20 +1846,8 @@ TEST_P(MultiThreadedHashJoinTest, nullAwareAntiJoinWithFilterAndEmptyBuild) {
         .referenceQuery(
             "SELECT t.* FROM t WHERE NOT EXISTS (SELECT * FROM u WHERE u0 < 0 AND u.u0 = t.t0)")
         .checkSpillStats(false)
-        .verifier([&](const std::shared_ptr<Task>& task, bool /*unused*/) {
-          // Verify spilling is not triggered in case of null-aware anti-join
-          // with filter.
-          const auto statsPair = taskSpilledStats(*task);
-          ASSERT_EQ(statsPair.first.spilledRows, 0);
-          ASSERT_EQ(statsPair.first.spilledBytes, 0);
-          ASSERT_EQ(statsPair.first.spilledPartitions, 0);
-          ASSERT_EQ(statsPair.first.spilledFiles, 0);
-          ASSERT_EQ(statsPair.second.spilledRows, 0);
-          ASSERT_EQ(statsPair.second.spilledBytes, 0);
-          ASSERT_EQ(statsPair.second.spilledPartitions, 0);
-          ASSERT_EQ(statsPair.second.spilledFiles, 0);
-          verifyTaskSpilledRuntimeStats(*task, false);
-          ASSERT_EQ(maxHashBuildSpillLevel(*task), -1);
+        .verifier([](const std::shared_ptr<Task>& task, bool /*unused*/) {
+          verifyNoSpill(*task);
         })
         .run();
   }
@@ -1916,20 +1892,8 @@ TEST_P(MultiThreadedHashJoinTest, nullAwareAntiJoinWithFilterAndNullKey) {
         .joinOutputLayout({"t0", "t1"})
         .referenceQuery(referenceSql)
         .checkSpillStats(false)
-        .verifier([&](const std::shared_ptr<Task>& task, bool /*unused*/) {
-          // Verify spilling is not triggered in case of null-aware anti-join
-          // with filter.
-          const auto statsPair = taskSpilledStats(*task);
-          ASSERT_EQ(statsPair.first.spilledRows, 0);
-          ASSERT_EQ(statsPair.first.spilledBytes, 0);
-          ASSERT_EQ(statsPair.first.spilledPartitions, 0);
-          ASSERT_EQ(statsPair.first.spilledFiles, 0);
-          ASSERT_EQ(statsPair.second.spilledRows, 0);
-          ASSERT_EQ(statsPair.second.spilledBytes, 0);
-          ASSERT_EQ(statsPair.second.spilledPartitions, 0);
-          ASSERT_EQ(statsPair.second.spilledFiles, 0);
-          verifyTaskSpilledRuntimeStats(*task, false);
-          ASSERT_EQ(maxHashBuildSpillLevel(*task), -1);
+        .verifier([](const std::shared_ptr<Task>& task, bool /*unused*/) {
+          verifyNoSpill(*task);
         })
         .run();
   }
@@ -2016,20 +1980,8 @@ TEST_P(MultiThreadedHashJoinTest, nullAwareAntiJoinWithFilterOnNullableColumn) {
         .joinOutputLayout({"t0", "t1"})
         .referenceQuery(referenceSql)
         .checkSpillStats(false)
-        .verifier([&](const std::shared_ptr<Task>& task, bool /*unused*/) {
-          // Verify spilling is not triggered in case of null-aware anti-join
-          // with filter.
-          const auto statsPair = taskSpilledStats(*task);
-          ASSERT_EQ(statsPair.first.spilledRows, 0);
-          ASSERT_EQ(statsPair.first.spilledBytes, 0);
-          ASSERT_EQ(statsPair.first.spilledPartitions, 0);
-          ASSERT_EQ(statsPair.first.spilledFiles, 0);
-          ASSERT_EQ(statsPair.second.spilledRows, 0);
-          ASSERT_EQ(statsPair.second.spilledBytes, 0);
-          ASSERT_EQ(statsPair.second.spilledPartitions, 0);
-          ASSERT_EQ(statsPair.second.spilledFiles, 0);
-          verifyTaskSpilledRuntimeStats(*task, false);
-          ASSERT_EQ(maxHashBuildSpillLevel(*task), -1);
+        .verifier([](const std::shared_ptr<Task>& task, bool /*unused*/) {
+          verifyNoSpill(*task);
         })
         .run();
   }
@@ -2067,20 +2019,8 @@ TEST_P(MultiThreadedHashJoinTest, nullAwareAntiJoinWithFilterOnNullableColumn) {
         .joinOutputLayout({"t0", "t1"})
         .referenceQuery(referenceSql)
         .checkSpillStats(false)
-        .verifier([&](const std::shared_ptr<Task>& task, bool /*unused*/) {
-          // Verify spilling is not triggered in case of null-aware anti-join
-          // with filter.
-          const auto statsPair = taskSpilledStats(*task);
-          ASSERT_EQ(statsPair.first.spilledRows, 0);
-          ASSERT_EQ(statsPair.first.spilledBytes, 0);
-          ASSERT_EQ(statsPair.first.spilledPartitions, 0);
-          ASSERT_EQ(statsPair.first.spilledFiles, 0);
-          ASSERT_EQ(statsPair.second.spilledRows, 0);
-          ASSERT_EQ(statsPair.second.spilledBytes, 0);
-          ASSERT_EQ(statsPair.second.spilledPartitions, 0);
-          ASSERT_EQ(statsPair.second.spilledFiles, 0);
-          verifyTaskSpilledRuntimeStats(*task, false);
-          ASSERT_EQ(maxHashBuildSpillLevel(*task), -1);
+        .verifier([](const std::shared_ptr<Task>& task, bool /*unused*/) {
+          verifyNoSpill(*task);
         })
         .run();
   }
