@@ -26,6 +26,33 @@ class ConfigTest : public ::testing::Test {};
 
 enum TestEnum { ENUM_0 = 0, ENUM_1 = 1, ENUM_2 = 2, UNKNOWN = 3 };
 
+namespace {
+
+enum class CustomConversionError { kInvalidInteger };
+
+struct CustomConfigValue {
+  int32_t number;
+};
+
+folly::Expected<folly::StringPiece, CustomConversionError> parseTo(
+    folly::StringPiece input,
+    CustomConfigValue& output) {
+  auto result = folly::tryTo<int32_t>(input);
+  if (result.hasError()) {
+    return folly::makeUnexpected(CustomConversionError::kInvalidInteger);
+  }
+  output.number = result.value();
+  return folly::StringPiece{};
+}
+
+folly::ConversionErrorBase makeConversionError(
+    CustomConversionError,
+    folly::StringPiece) {
+  return folly::ConversionErrorBase("Expected an integer");
+}
+
+} // namespace
+
 class TestConfig : public ConfigBase {
  public:
   template <typename T>
@@ -186,6 +213,73 @@ TEST_F(ConfigTest, immutableConfig) {
   ASSERT_EQ(expectedRawConfigs, config->rawConfigsCopy());
 }
 
+TEST_F(ConfigTest, invalidValue) {
+  const ConfigBase config(
+      std::unordered_map<std::string, std::string>{{"int32_entry", "12abc"}});
+  constexpr auto kMessage =
+      "Invalid value for config int32_entry: 12abc - "
+      "Non-whitespace character found after end of conversion: \"12abc\"";
+
+  VELOX_ASSERT_USER_THROW(config.get<int32_t>("int32_entry"), kMessage);
+  VELOX_ASSERT_USER_THROW(config.get<int32_t>("int32_entry", 0), kMessage);
+}
+
+TEST_F(ConfigTest, customConversion) {
+  const ConfigBase config(
+      std::unordered_map<std::string, std::string>{
+          {"custom_entry", "42"}, {"invalid_custom_entry", "abc"}});
+
+  EXPECT_EQ(config.get<CustomConfigValue>("custom_entry").value().number, 42);
+  VELOX_ASSERT_USER_THROW(
+      config.get<CustomConfigValue>("invalid_custom_entry"),
+      "Invalid value for config invalid_custom_entry: abc - Expected an integer");
+}
+
+TEST_F(ConfigTest, capacityWithFallback) {
+  const auto convert = [](const std::string&, const std::string& value) {
+    return toCapacity(value, CapacityUnit::BYTE);
+  };
+  const ConfigBase empty(std::unordered_map<std::string, std::string>{});
+  const ConfigBase session(
+      std::unordered_map<std::string, std::string>{{"page_size", "2KB"}});
+  const ConfigBase invalidSession(
+      std::unordered_map<std::string, std::string>{{"page_size", "10XB"}});
+  for (const auto& connectorKey : {"page-size", "writer.page-size"}) {
+    SCOPED_TRACE(connectorKey);
+    const ConfigBase connector(
+        std::unordered_map<std::string, std::string>{{connectorKey, "1KB"}});
+    const ConfigBase invalidConnector(
+        std::unordered_map<std::string, std::string>{{connectorKey, "10XB"}});
+    const auto read = [&](const ConfigBase& primary,
+                          const ConfigBase& fallback) {
+      if (std::string_view(connectorKey) == "page-size") {
+        return primary.getWithFallback<uint64_t>(
+            "page_size", fallback, convert);
+      }
+      return primary.getLegacyWithFallback<uint64_t>(
+          "page_size", fallback, connectorKey, convert);
+    };
+
+    EXPECT_FALSE(read(empty, empty).has_value());
+    EXPECT_EQ(read(empty, connector), 1024);
+    EXPECT_EQ(read(session, invalidConnector), 2048);
+    VELOX_ASSERT_USER_THROW(
+        read(invalidSession, connector),
+        "Invalid value for config page_size: 10XB - Invalid capacity unit 'XB'");
+    VELOX_ASSERT_USER_THROW(
+        read(empty, invalidConnector),
+        fmt::format(
+            "Invalid value for config {}: 10XB - Invalid capacity unit 'XB'",
+            connectorKey));
+  }
+
+  EXPECT_EQ(empty.get<uint64_t>("page_size", 4096, convert), 4096);
+  EXPECT_EQ(session.get<uint64_t>("page_size", 4096, convert), 2048);
+  VELOX_ASSERT_USER_THROW(
+      invalidSession.get<uint64_t>("page_size", 4096, convert),
+      "Invalid value for config page_size: 10XB - Invalid capacity unit 'XB'");
+}
+
 TEST_F(ConfigTest, mutableConfig) {
   // Create a mutable configuration with some initial values
   std::unordered_map<std::string, std::string> initialConfigs{
@@ -256,10 +350,38 @@ TEST_F(ConfigTest, capacityConversion) {
         ASSERT_EQ(
             toCapacity(
                 std::string(std::to_string(testNumber) + unitStrs[k]),
-                units[j].first),
+                units[j].first)
+                .value(),
             (uint64_t)(testNumber * (units[i].second / units[j].second)));
       }
     }
+  }
+}
+
+TEST_F(ConfigTest, toCapacity) {
+  EXPECT_EQ(toCapacity(" 1.5 kB ", CapacityUnit::BYTE).value(), 1536);
+  EXPECT_EQ(toCapacity("0GB", CapacityUnit::BYTE).value(), 0);
+  EXPECT_EQ(toCapacity("0.5B", CapacityUnit::BYTE).value(), 0);
+  EXPECT_EQ(toCapacity("1.5KB", CapacityUnit::KILOBYTE).value(), 1);
+  EXPECT_EQ(toCapacity("1.5MB", CapacityUnit::KILOBYTE).value(), 1536);
+
+  // The largest double below 2^64 is still in range.
+  EXPECT_EQ(
+      toCapacity("18446744073709549568B", CapacityUnit::BYTE).value(),
+      18446744073709549568ULL);
+}
+
+TEST_F(ConfigTest, invalidCapacity) {
+  for (const auto& [value, reason] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"1", "Invalid capacity string"},
+           {"1 XB", "Invalid capacity unit 'XB'"},
+           {"16384PB", "Capacity out of range"},
+           {"18446744073709551616B", "Capacity out of range"}}) {
+    const auto result = toCapacity(value, CapacityUnit::BYTE);
+    ASSERT_TRUE(result.hasError());
+    EXPECT_EQ(result.error().code(), StatusCode::kUserError);
+    EXPECT_EQ(result.error().message(), reason);
   }
 }
 

@@ -396,28 +396,6 @@ std::optional<arrow::SizeStatisticsLevel> toSizeStatisticsLevel(
       "Unsupported parquet writer size statistics level {}", *level);
 }
 
-std::optional<int64_t> toParquetPageSize(std::optional<std::string> pageSize) {
-  if (!pageSize) {
-    return std::nullopt;
-  }
-  return config::toCapacity(*pageSize, config::CapacityUnit::BYTE);
-}
-
-std::optional<uint64_t> toParquetRowGroupSize(
-    std::optional<std::string> rowGroupSize) {
-  if (!rowGroupSize) {
-    return std::nullopt;
-  }
-  const auto sizeInBytes =
-      config::toCapacity(*rowGroupSize, config::CapacityUnit::BYTE);
-  VELOX_USER_CHECK_GT(
-      sizeInBytes,
-      0,
-      "Parquet writer row group size must be greater than zero: {}",
-      *rowGroupSize);
-  return sizeInBytes;
-}
-
 std::optional<bool> toBoolConfigValue(
     std::optional<std::string> value,
     const char* optionName) {
@@ -877,8 +855,8 @@ ParquetWriterFactory::createFormatOptions(
       ParquetConfig::writerEnableStoreDecimalAsInteger(
           connectorConfig, session),
       "enable store decimal as integer");
-  parquetOptions->dictionaryPageSizeLimit = toParquetPageSize(
-      ParquetConfig::writerDictionaryPageSizeLimit(connectorConfig, session));
+  parquetOptions->dictionaryPageSizeLimit =
+      ParquetConfig::writerDictionaryPageSizeLimit(connectorConfig, session);
   parquetOptions->useParquetDataPageV2 = isParquetV2(
       ParquetConfig::writerDataPageVersion(connectorConfig, session));
   parquetOptions->enableWritePageIndex = toBoolConfigValue(
@@ -886,10 +864,10 @@ ParquetWriterFactory::createFormatOptions(
       "enable write page index");
   parquetOptions->sizeStatisticsLevel = toSizeStatisticsLevel(
       ParquetConfig::writerSizeStatisticsLevel(connectorConfig, session));
-  parquetOptions->dataPageSize = toParquetPageSize(
-      ParquetConfig::writerPageSize(connectorConfig, session));
-  parquetOptions->rowGroupSizeBytes = toParquetRowGroupSize(
-      ParquetConfig::writerRowGroupSize(connectorConfig, session));
+  parquetOptions->dataPageSize =
+      ParquetConfig::writerPageSize(connectorConfig, session);
+  parquetOptions->rowGroupSizeBytes =
+      ParquetConfig::writerRowGroupSize(connectorConfig, session);
   parquetOptions->rowGroupRows =
       ParquetConfig::writerRowGroupRows(connectorConfig, session);
   if (parquetOptions->rowGroupRows.has_value()) {

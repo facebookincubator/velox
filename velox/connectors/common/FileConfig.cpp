@@ -88,11 +88,16 @@ const std::vector<config::ConfigProperty>& FileConfig::registeredProperties() {
 
 int32_t FileConfig::maxCoalescedDistanceBytes(
     const config::ConfigBase* session) const {
-  const auto distance = config::toCapacity(
-      session->get<std::string>(
-          kMaxCoalescedDistanceSession,
-          config_->get<std::string>(kMaxCoalescedDistance, "512kB")),
-      config::CapacityUnit::BYTE);
+  const auto distance =
+      session
+          ->getLegacyWithFallback<uint64_t>(
+              kMaxCoalescedDistanceSession,
+              *config_,
+              kMaxCoalescedDistance,
+              [](const auto&, const auto& value) {
+                return config::toCapacity(value, config::CapacityUnit::BYTE);
+              })
+          .value_or(512UL << 10);
   VELOX_USER_CHECK_LE(
       distance,
       std::numeric_limits<int32_t>::max(),

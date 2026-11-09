@@ -133,11 +133,15 @@ std::string HiveConfig::writeFileCreateConfig() const {
 
 uint64_t HiveConfig::sortWriterMaxOutputBytes(
     const config::ConfigBase* session) const {
-  return config::toCapacity(
-      session->get<std::string>(
+  return session
+      ->getLegacyWithFallback<uint64_t>(
           kSortWriterMaxOutputBytesSession,
-          config_->get<std::string>(kSortWriterMaxOutputBytes, "10MB")),
-      config::CapacityUnit::BYTE);
+          *config_,
+          kSortWriterMaxOutputBytes,
+          [](const auto&, const auto& value) {
+            return config::toCapacity(value, config::CapacityUnit::BYTE);
+          })
+      .value_or(10UL << 20);
 }
 
 uint64_t HiveConfig::maxTargetFileSizeBytes(
@@ -167,12 +171,16 @@ uint64_t HiveConfig::maxTargetFileSizeBytes(
       return 0;
   }
 
-  auto maxTargetFileSize = session->get<std::string>(sessionKey);
-  if (!maxTargetFileSize.has_value()) {
-    maxTargetFileSize = config_->get<std::string>(configKey);
-  }
-  return config::toCapacity(
-      maxTargetFileSize.value_or(defaultValue), config::CapacityUnit::BYTE);
+  return session
+      ->getLegacyWithFallback<uint64_t>(
+          sessionKey,
+          *config_,
+          configKey,
+          [](const auto&, const auto& value) {
+            return config::toCapacity(value, config::CapacityUnit::BYTE);
+          })
+      .value_or(
+          config::toCapacity(defaultValue, config::CapacityUnit::BYTE).value());
 }
 
 } // namespace facebook::velox::connector::hive
