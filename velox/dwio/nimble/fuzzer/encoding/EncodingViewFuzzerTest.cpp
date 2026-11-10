@@ -39,9 +39,11 @@
 #include "velox/dwio/nimble/encodings/RLEEncoding.h"
 #include "velox/dwio/nimble/encodings/ReversedEncoding.h"
 #include "velox/dwio/nimble/encodings/SimdForBitpackEncoding.h"
+#include "velox/dwio/nimble/encodings/SubIntSplitEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/deprecated/BlockBitPackingEncoding.h"
+#include "velox/dwio/nimble/encodings/subintsplit/Format.h"
 #include "velox/dwio/nimble/encodings/views/DecodedStringBuffers.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
 #include "velox/dwio/nimble/fuzzer/encoding/EncodingFuzzer.h"
@@ -199,7 +201,8 @@ void runEncodingViewFuzzer(
     uint32_t seed,
     Encoding::Options options,
     CompressionType compressionType,
-    const IterationSettings& iterationSettings = nullptr) {
+    const IterationSettings& iterationSettings = nullptr,
+    bool realNestedSelection = false) {
   using T = typename EncodingClass::cppDataType;
   auto pool = velox::memory::deprecatedAddDefaultLeafMemoryPool();
   auto dataBuffer = std::make_unique<Buffer>(*pool);
@@ -213,6 +216,7 @@ void runEncodingViewFuzzer(
             << " iterations: " << iterations << " maxRows: " << maxRows;
   std::mt19937 rng(seed);
 
+  uint32_t numDeltaStreams{0};
   for (uint32_t iter = 0; iter < iterations; ++iter) {
     dataBuffer->reset();
     if (iterationSettings) {
@@ -240,12 +244,21 @@ void runEncodingViewFuzzer(
         std::string_view serialized;
         try {
           serialized = Encoder<EncodingClass>::encode(
-              encodeBuffer, data, compressionType, options);
+              encodeBuffer,
+              data,
+              compressionType,
+              options,
+              realNestedSelection);
         } catch (const NimbleUserError& e) {
           if (e.errorCode() == error_code::IncompatibleEncoding) {
             continue;
           }
           throw;
+        }
+        if (options.subIntSplitDeltaPreTransform &&
+            subintsplit::isDeltaStream(serialized.substr(
+                EncodingPrefix::prefixSize(serialized, useVarint)))) {
+          ++numDeltaStreams;
         }
 
         auto view = createEncodingView(serialized, pool.get(), options);
@@ -289,6 +302,9 @@ void runEncodingViewFuzzer(
         }
       }
     }
+  }
+  if (options.subIntSplitDeltaPreTransform) {
+    EXPECT_GT(numDeltaStreams, 0);
   }
 }
 
@@ -814,6 +830,34 @@ TYPED_TEST(ReversedEncodingViewFuzzerTest, readAtMatchesMaterialize) {
         FLAGS_view_fuzzer_seed,
         Encoding::Options{.cacheEncodingView = cacheEnabled},
         CompressionType::Uncompressed);
+  }
+}
+
+using SubIntSplitViewTypes = ::testing::Types<
+    SubIntSplitEncoding<int32_t>,
+    SubIntSplitEncoding<uint32_t>,
+    SubIntSplitEncoding<int64_t>,
+    SubIntSplitEncoding<uint64_t>,
+    SubIntSplitEncoding<float>,
+    SubIntSplitEncoding<double>>;
+
+template <typename E>
+class SubIntSplitEncodingViewFuzzerTest : public ::testing::Test {};
+TYPED_TEST_SUITE(SubIntSplitEncodingViewFuzzerTest, SubIntSplitViewTypes);
+
+TYPED_TEST(SubIntSplitEncodingViewFuzzerTest, readAtMatchesMaterialize) {
+  for (const auto delta : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "delta=" << delta);
+    Encoding::Options options{};
+    options.subIntSplitDeltaPreTransform = delta;
+    runEncodingViewFuzzer<TypeParam>(
+        FLAGS_view_fuzzer_iterations,
+        FLAGS_view_fuzzer_max_rows,
+        FLAGS_view_fuzzer_seed,
+        options,
+        CompressionType::Uncompressed,
+        /*iterationSettings=*/nullptr,
+        /*realNestedSelection=*/true);
   }
 }
 

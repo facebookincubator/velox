@@ -25,7 +25,10 @@
 #include <vector>
 
 #include <folly/ScopeGuard.h>
+#include "velox/dwio/nimble/common/Vector.h"
+#include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
+#include "velox/dwio/nimble/encodings/subintsplit/Format.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
 
 namespace facebook::nimble {
@@ -47,6 +50,7 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
         "SubIntSplit only supports 32- and 64-bit physical types");
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::SubIntSplit);
     bind(data);
+    checkNoFlags(data);
   }
 
  private:
@@ -54,8 +58,21 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
   static constexpr uint8_t kMaxSections{sizeof(physicalType) * 8};
 
   bool rebindImpl(std::string_view data) final {
+    if (subintsplit::isDeltaStream(data.substr(this->dataOffset_))) {
+      return false;
+    }
     bind(data);
+    checkNoFlags(data);
     return true;
+  }
+
+  // Any flag changes how the sections map to values.
+  void checkNoFlags(std::string_view data) const {
+    const char* position = data.data() + this->dataOffset_;
+    NIMBLE_CHECK_FILE_EQ(
+        subintsplit::readStreamHeader(position).flags,
+        0,
+        "SubIntSplit view does not support the stream flags.");
   }
 
   // Reads the bit ranges of 'data', the encoding that the view is created over
@@ -283,6 +300,53 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
 
   // Sections collectively cover every physical bit exactly once.
   std::vector<Section> sections_;
+};
+
+/// Reads a SubIntSplit stream of zigzag deltas, which only decodes from row
+/// zero, so the view decodes every value at construction.
+template <typename T>
+class SubIntSplitDeltaEncodingView final : public TypedEncodingView<T> {
+ public:
+  using physicalType = typename TypedEncodingView<T>::physicalType;
+
+  SubIntSplitDeltaEncodingView(const SubIntSplitDeltaEncodingView&) = delete;
+  SubIntSplitDeltaEncodingView& operator=(const SubIntSplitDeltaEncodingView&) =
+      delete;
+  SubIntSplitDeltaEncodingView(SubIntSplitDeltaEncodingView&&) = delete;
+  SubIntSplitDeltaEncodingView& operator=(SubIntSplitDeltaEncodingView&&) =
+      delete;
+
+  SubIntSplitDeltaEncodingView(
+      std::string_view data,
+      velox::memory::MemoryPool* pool,
+      const Encoding::Options& options)
+      : TypedEncodingView<T>{data, pool, options},
+        values_{this->template getVectorBuffer<physicalType>()} {
+    auto noStringBufferFactory = [](uint32_t) -> void* { return nullptr; };
+    auto encoding = EncodingFactory().create(
+        *this->pool_, data, noStringBufferFactory, options);
+    values_.resize(this->rowCount_);
+    encoding->materialize(this->rowCount_, values_.data());
+  }
+
+  ~SubIntSplitDeltaEncodingView() override {
+    this->releaseVectorBuffer(values_);
+  }
+
+ private:
+  T readTypedAt(uint32_t index) const final {
+    NIMBLE_CHECK_LT(index, this->rowCount_);
+    return detail::castFromPhysicalType<T>(values_[index]);
+  }
+
+  void readPhysical(uint32_t offset, uint32_t length, physicalType* output)
+      const final {
+    this->checkReadRange(offset, length);
+    std::copy_n(values_.data() + offset, length, output);
+  }
+
+  // Holds every decoded value.
+  Vector<physicalType> values_;
 };
 
 } // namespace facebook::nimble

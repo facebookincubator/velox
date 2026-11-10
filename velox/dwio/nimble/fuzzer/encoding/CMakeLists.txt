@@ -105,6 +105,11 @@ add_test(
 
 add_executable(nimble_encoding_view_fuzzer_tests EncodingViewFuzzerTest.cpp)
 
+target_compile_definitions(
+  nimble_encoding_view_fuzzer_tests
+  PRIVATE NIMBLE_ENABLE_EXPERIMENTAL_ENCODINGS
+)
+
 target_link_libraries(
   nimble_encoding_view_fuzzer_tests
   nimble_encodings_tests_utils

@@ -98,9 +98,9 @@ class EncodingView {
   /// and buffers that it can. A nested view that does not rebind is created
   /// anew. Returns false, leaving the view bound to its encoding, when `data`
   /// holds another encoding or data type, or when the view does not support
-  /// rebinding. On success, `data` and what `options` point to must outlive
-  /// the reads, as for a new view. The view must not be read during the call,
-  /// and a call that throws leaves it unusable. `data` must start with a
+  /// rebinding to `data`. On success, `data` and what `options` point to must
+  /// outlive the reads, as for a new view. The view must not be read during the
+  /// call, and a call that throws leaves it unusable. `data` must start with a
   /// complete encoding prefix, which only debug builds check.
   bool rebind(std::string_view data, const Encoding::Options& options);
 
@@ -139,8 +139,8 @@ class EncodingView {
   // Reads the encoding-specific part of 'data' for rebind(), which has checked
   // the prefix of 'data' and pointed data_, options_, rowCount_ and
   // dataOffset_ to it, and replaces everything the view derived from its
-  // previous encoding. Returns false, before it reads 'data', when the view
-  // does not support rebinding.
+  // previous encoding. Returns false, before it replaces any of that, when the
+  // view does not support rebinding to 'data'.
   virtual bool rebindImpl(std::string_view /*data*/) {
     return false;
   }

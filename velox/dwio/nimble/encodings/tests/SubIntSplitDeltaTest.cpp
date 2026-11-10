@@ -31,6 +31,8 @@
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/encodings/selection/Statistics.h"
 #include "velox/dwio/nimble/encodings/subintsplit/Format.h"
+#include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
+#include "velox/dwio/nimble/encodings/views/SubIntSplitEncodingView.h"
 
 using namespace facebook;
 using namespace facebook::nimble;
@@ -69,6 +71,38 @@ class SubIntSplitDeltaTest : public ::testing::Test {
     std::vector<uint64_t> output(values.size());
     decoder.materialize(static_cast<uint32_t>(values.size()), output.data());
     return output;
+  }
+
+  std::string_view encode(
+      const std::vector<uint64_t>& values,
+      Buffer& buffer,
+      const Encoding::Options& options) {
+    const std::span<const uint64_t> input{values.data(), values.size()};
+    ManualEncodingSelectionPolicyFactory factory;
+    EncodingSelection<uint64_t> selection{
+        EncodingSelectionResult{.encodingType = EncodingType::SubIntSplit},
+        Statistics<uint64_t>::create(input),
+        factory.createPolicy(DataType::Uint64)};
+    return SubIntSplitEncoding<uint64_t>::encode(
+        selection, input, buffer, options);
+  }
+
+  static bool isDelta(std::string_view encoded) {
+    return subintsplit::isDeltaStream(
+        encoded.substr(EncodingPrefix::kFixedPrefixSize));
+  }
+
+  static void expectViewReads(
+      const EncodingView& view,
+      const std::vector<uint64_t>& values) {
+    ASSERT_EQ(view.rowCount(), values.size());
+    std::vector<uint64_t> all(values.size());
+    view.read(0, static_cast<uint32_t>(all.size()), all.data());
+    EXPECT_EQ(all, values);
+
+    uint64_t last{0};
+    view.readAt(static_cast<uint32_t>(values.size() - 1), &last);
+    EXPECT_EQ(last, values.back());
   }
 
   std::shared_ptr<velox::memory::MemoryPool> pool_;
@@ -276,6 +310,71 @@ TEST_F(SubIntSplitDeltaTest, interleavedReadsCrossTinyChunkBoundaries) {
   materializeAndExpect(13);
   skip(4'080);
   materializeAndExpect(20);
+}
+
+TEST_F(SubIntSplitDeltaTest, encodingViewReadsValues) {
+  std::vector<uint64_t> values(1'024);
+  std::iota(values.begin(), values.end(), uint64_t{10'000});
+  Buffer buffer{*pool_};
+  const Encoding::Options options{.subIntSplitDeltaPreTransform = true};
+  const auto encoded = encode(values, buffer, options);
+  ASSERT_TRUE(isDelta(encoded));
+
+  const auto view = createEncodingView(encoded, pool_.get(), options);
+  expectViewReads(*view, values);
+
+  const std::vector<RowRange> ranges{{10, 12}, {500, 501}, {1'022, 1'024}};
+  std::vector<uint64_t> selected(5);
+  EXPECT_EQ(
+      view->read(
+          ranges,
+          [](uint32_t) {},
+          /*addStringBuffer=*/nullptr,
+          selected.data()),
+      selected.size());
+  EXPECT_EQ(
+      selected,
+      (std::vector<uint64_t>{
+          values[10], values[11], values[500], values[1'022], values[1'023]}));
+}
+
+// A view reads either plain or delta streams, so a stream of the other kind
+// gets a new view.
+TEST_F(SubIntSplitDeltaTest, encodingViewRebinds) {
+  std::vector<uint64_t> values(1'024);
+  std::iota(values.begin(), values.end(), uint64_t{10'000});
+  std::vector<uint64_t> otherValues(512);
+  std::iota(otherValues.begin(), otherValues.end(), uint64_t{90'000});
+  Buffer buffer{*pool_};
+  const Encoding::Options options{.subIntSplitDeltaPreTransform = true};
+  const auto plain = encode(values, buffer, {});
+  const auto delta = encode(values, buffer, options);
+  const auto otherDelta = encode(otherValues, buffer, options);
+  ASSERT_FALSE(isDelta(plain));
+  ASSERT_TRUE(isDelta(delta));
+  ASSERT_TRUE(isDelta(otherDelta));
+
+  auto view = createEncodingView(plain, pool_.get(), options);
+  EXPECT_FALSE(view->rebind(otherDelta, options));
+  expectViewReads(*view, values);
+  view = rebindEncodingView(std::move(view), otherDelta, pool_.get(), options);
+  expectViewReads(*view, otherValues);
+  view = rebindEncodingView(std::move(view), delta, pool_.get(), options);
+  expectViewReads(*view, values);
+  view = rebindEncodingView(std::move(view), plain, pool_.get(), options);
+  expectViewReads(*view, values);
+}
+
+TEST_F(SubIntSplitDeltaTest, plainViewRejectsDeltaStreams) {
+  std::vector<uint64_t> values(1'024);
+  std::iota(values.begin(), values.end(), uint64_t{10'000});
+  Buffer buffer{*pool_};
+  const Encoding::Options options{.subIntSplitDeltaPreTransform = true};
+  const auto delta = encode(values, buffer, options);
+  ASSERT_TRUE(isDelta(delta));
+  NIMBLE_ASSERT_FILE_THROW(
+      (SubIntSplitEncodingView<uint64_t>{delta, pool_.get(), options}),
+      "SubIntSplit view does not support the stream flags.");
 }
 
 } // namespace

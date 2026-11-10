@@ -89,6 +89,7 @@ add_executable(
   SliceEncodingTest.cpp
   SparseBoolEncodingViewTest.cpp
   StatisticsTest.cpp
+  SubIntSplitDeltaTest.cpp
   TrivialEncodingViewTest.cpp
   VarintEncodingViewTest.cpp
   TrivialEncodingTest.cpp
