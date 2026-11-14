@@ -95,6 +95,9 @@ String Functions
     Otherwise, returns NULL.
     Returns a signed number if ``toBase`` is negative. Otherwise, returns an unsigned one.
     Returns NULL if ``number`` is empty.
+    For a positive ``toBase``, a negative ``number`` whose magnitude is 2^63 or more gives
+    the maximum unsigned 64-bit value. For a negative ``toBase``, a negative ``number``
+    with value 0 gives '-0'.
     Skips leading spaces. ``number`` may contain other characters not valid for ``fromBase``.
     All characters starting from the first invalid character till the end of the string are
     ignored. Only converts valid characters even though ``fromBase`` = ``toBase``. Returns
@@ -103,6 +106,8 @@ String Functions
         SELECT conv('100', 2, 10); -- '4'
         SELECT conv('-10', 16, -10); -- '-16'
         SELECT conv("-1", 10, 16); -- 'FFFFFFFFFFFFFFFF'
+        SELECT conv('-9223372036854775809', 10, 10); -- '18446744073709551615'
+        SELECT conv('-0', 10, -10); -- '-0'
         SELECT conv("123", 10, 39); -- NULL
         SELECT conv('', 16, 10); -- NULL
         SELECT conv(' ', 2, 10); -- NULL
