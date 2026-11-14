@@ -132,6 +132,20 @@ struct AbsFunction {
   bool ansiEnabled_ = false;
 };
 
+/// Returns the signum of 'a' like Java's Math.signum, which Spark calls.
+/// Returns 'a' itself when it is 0.0, -0.0 or NaN, so the sign of a zero is
+/// kept.
+template <typename T>
+struct SignFunction {
+  FOLLY_ALWAYS_INLINE void call(double& result, double a) {
+    if (a == 0.0 || std::isnan(a)) {
+      result = a;
+      return;
+    }
+    result = a > 0.0 ? 1.0 : -1.0;
+  }
+};
+
 template <typename T>
 struct RemainderFunction {
   template <typename TInput>

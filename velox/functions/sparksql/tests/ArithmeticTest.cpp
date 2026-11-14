@@ -1057,6 +1057,25 @@ TEST_F(ArithmeticTest, checkedDiv) {
       INT64_MIN, -1, "Overflow in integral divide");
 }
 
+TEST_F(ArithmeticTest, sign) {
+  const auto sign = [&](std::optional<double> a) {
+    return evaluateOnce<double>("sign(c0)", a);
+  };
+
+  EXPECT_EQ(sign(40), 1.0);
+  EXPECT_EQ(sign(-0.5), -1.0);
+  EXPECT_EQ(sign(kInfDouble), 1.0);
+  EXPECT_EQ(sign(-kInfDouble), -1.0);
+  EXPECT_EQ(sign(std::nullopt), std::nullopt);
+  EXPECT_TRUE(std::isnan(sign(kNanDouble).value()));
+
+  // Java's Math.signum returns a zero argument as is, keeping its sign.
+  EXPECT_EQ(sign(0.0), 0.0);
+  EXPECT_FALSE(std::signbit(sign(0.0).value()));
+  EXPECT_EQ(sign(-0.0), 0.0);
+  EXPECT_TRUE(std::signbit(sign(-0.0).value()));
+}
+
 TEST_F(ArithmeticTest, abs) {
   for (const auto& ansiEnabled : {"false", "true"}) {
     queryCtx_->testingOverrideConfigUnsafe(
