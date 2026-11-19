@@ -73,7 +73,11 @@ class AssertQueryBuilder {
   typename std::enable_if<std::is_arithmetic<T>::value, AssertQueryBuilder&>::
       type
       config(const std::string& key, const T& value) {
-    return config(key, std::to_string(value));
+    if constexpr (std::is_same_v<T, bool>) {
+      return config(key, std::string(value ? "true" : "false"));
+    } else {
+      return config(key, std::to_string(value));
+    }
   }
 
   /// Set multiple configuration properties.
@@ -135,6 +139,12 @@ class AssertQueryBuilder {
   /// Indicate that the splits should be added with sequence numbers to the task
   /// when the query runs.
   AssertQueryBuilder& addSplitWithSequence(bool addWithSequence);
+
+  /// Options for running FixedPointNode loops.
+  AssertQueryBuilder& fixedPointOptions(const FixedPointOptions* options) {
+    params_.fixedPointOptions = options;
+    return *this;
+  }
 
   /// Sets the QueryCtx.
   AssertQueryBuilder& queryCtx(const std::shared_ptr<core::QueryCtx>& ctx) {
@@ -221,6 +231,10 @@ class AssertQueryBuilder {
       memory::MemoryPool* pool,
       std::shared_ptr<Task>& task);
 
+  /// Runs a query that returns a single row with a single column and returns
+  /// that value.
+  Variant copySingleValue();
+
   /// Run the query and copy the result Vectors as their original batches.
   std::vector<RowVectorPtr> copyResultBatches(memory::MemoryPool* pool);
 
@@ -234,6 +248,15 @@ class AssertQueryBuilder {
  private:
   std::pair<std::unique_ptr<TaskCursor>, std::vector<RowVectorPtr>>
   readCursor();
+
+  // Creates a cursor for the query, applying configs and session properties.
+  std::unique_ptr<TaskCursor> createCursor();
+
+  // Runs the query of 'cursor', passing each output batch to 'onBatch' instead
+  // of collecting the batches.
+  void readCursor(
+      TaskCursor& cursor,
+      const std::function<void(const RowVectorPtr&)>& onBatch);
 
   static std::unique_ptr<folly::Executor> newExecutor() {
     return std::make_unique<folly::CPUThreadPoolExecutor>(

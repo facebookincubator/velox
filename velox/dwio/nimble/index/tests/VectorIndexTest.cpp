@@ -15,8 +15,11 @@
  */
 
 #include <faiss/IndexFlat.h>
+#include <faiss/IndexIVF.h>
 #include <fmt/format.h>
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
+#include <omp.h>
 
 #include <algorithm>
 #include <array>
@@ -36,13 +39,19 @@
 #include <string_view>
 #include <vector>
 
+#include "velox/common/base/BitUtil.h"
+#include "velox/common/caching/AsyncDataCache.h"
+#include "velox/common/caching/FileHandle.h"
+#include "velox/common/caching/FileIds.h"
 #include "velox/common/file/File.h"
 #include "velox/common/io/Options.h"
+#include "velox/common/memory/MallocAllocator.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/index/VectorIndex.h"
 #include "velox/dwio/nimble/index/VectorIndexWriter.h"
+#include "velox/dwio/nimble/tablet/BlockCache.h"
 #include "velox/dwio/nimble/tablet/Constants.h"
 #include "velox/dwio/nimble/tablet/TabletReader.h"
 #include "velox/dwio/nimble/tablet/VectorIndexGenerated.h"
@@ -229,7 +238,8 @@ class VectorIndexTest : public ::testing::Test {
         .ioOptions = &ioOptions,
     };
     return VectorIndexDirectory::create(
-        Section{MetadataBuffer{std::move(directoryBuffer)}}, indexOptions);
+        Section{MetadataBuffer{toPinnedBuffer(std::move(directoryBuffer))}},
+        indexOptions);
   }
 
   // Materializes the single index expected by most focused tests.
@@ -544,6 +554,12 @@ TEST_F(VectorIndexTest, searchMatchesAcrossBatchSizes) {
           .indexType = VectorIndexType::kIvfRaBitQ,
           .searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(8),
       },
+#ifndef DISABLE_META_INTERNAL_FAISS_IVF_RABITQ_FAST_SCAN
+      TestParam{
+          .indexType = VectorIndexType::kIvfRaBitQFastScan,
+          .searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(8),
+      },
+#endif
       TestParam{
           .indexType = VectorIndexType::kHnswSq8,
           .searchOptions = std::make_shared<VectorIndex::HnswSearchOptions>(32),
@@ -580,6 +596,86 @@ TEST_F(VectorIndexTest, searchMatchesAcrossBatchSizes) {
       expectSearchResultsEqual(
           batchResults.results(query), expected.results(0));
     }
+  }
+}
+
+TEST_F(VectorIndexTest, searchResultsDerivesCounts) {
+  VectorIndex::SearchResults results{
+      std::vector<VectorIndex::SearchResult>{{.rowId = 7, .score = 1.0}},
+      std::vector<size_t>{0, 1},
+      VectorIndex::SearchStats{
+          .numQueries = 9,
+          .numResults = 9,
+          .partitionAssignmentTiming = {},
+          .searchTiming = {},
+          .ivf = {},
+      },
+  };
+
+  EXPECT_EQ(results.stats().numQueries, 1);
+  EXPECT_EQ(results.stats().numResults, 1);
+}
+
+TEST_F(VectorIndexTest, searchStats) {
+  constexpr uint32_t kNumQueries{3};
+  const auto data = generateRandomVectors(500, kDimensions);
+  const auto queries =
+      generateRandomVectors(kNumQueries, kDimensions, /*seed=*/99);
+
+  {
+    const auto written =
+        writeIndexFromVectors(makeConfig(VectorIndexType::kIvfFlat), data);
+    const auto results = readIndex(written)->search({
+        .numQueries = kNumQueries,
+        .queryVectors = queries,
+        .numNeighbors = 5,
+        .searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(8),
+    });
+
+    EXPECT_EQ(results.stats().numQueries, kNumQueries);
+    EXPECT_EQ(results.stats().numResults, results.totalNumResults());
+    EXPECT_EQ(results.stats().partitionAssignmentTiming.count, 1);
+    EXPECT_EQ(results.stats().searchTiming.count, 1);
+    ASSERT_TRUE(results.stats().ivf.has_value());
+    EXPECT_GT(results.stats().ivf->numPartitionsScanned, 0);
+    EXPECT_GT(results.stats().ivf->numDistanceComputations, 0);
+    EXPECT_GT(results.stats().ivf->numHeapUpdates, 0);
+  }
+
+#ifndef DISABLE_META_INTERNAL_FAISS_IVF_RABITQ_FAST_SCAN
+  {
+    const auto written = writeIndexFromVectors(
+        makeConfig(VectorIndexType::kIvfRaBitQFastScan), data);
+    const auto results = readIndex(written)->search({
+        .numQueries = kNumQueries,
+        .queryVectors = queries,
+        .numNeighbors = 5,
+        .searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(8),
+    });
+
+    EXPECT_EQ(results.stats().numQueries, kNumQueries);
+    EXPECT_EQ(results.stats().numResults, results.totalNumResults());
+    EXPECT_EQ(results.stats().partitionAssignmentTiming.count, 1);
+    EXPECT_EQ(results.stats().searchTiming.count, 1);
+    EXPECT_FALSE(results.stats().ivf.has_value());
+  }
+#endif
+
+  {
+    const auto written =
+        writeIndexFromVectors(makeConfig(VectorIndexType::kHnswSq8), data);
+    const auto results = readIndex(written)->search({
+        .numQueries = kNumQueries,
+        .queryVectors = queries,
+        .numNeighbors = 5,
+        .searchOptions = std::make_shared<VectorIndex::HnswSearchOptions>(32),
+    });
+
+    EXPECT_EQ(results.stats().numQueries, kNumQueries);
+    EXPECT_EQ(results.stats().numResults, results.totalNumResults());
+    EXPECT_EQ(results.stats().partitionAssignmentTiming.count, 0);
+    EXPECT_EQ(results.stats().searchTiming.count, 1);
+    EXPECT_FALSE(results.stats().ivf.has_value());
   }
 }
 
@@ -658,6 +754,93 @@ TEST_F(VectorIndexTest, searchRejectsInvalidConfig) {
           .searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(8),
       }),
       "HNSW index requires HNSW search options");
+}
+
+TEST_F(VectorIndexTest, searchControlsAndRestoresThreadCount) {
+  constexpr uint32_t kNumVectors{100};
+  const auto data = generateRandomVectors(kNumVectors, kDimensions);
+  const auto written =
+      writeIndexFromVectors(makeConfig(VectorIndexType::kIvfFlat), data);
+  const auto reader = readIndex(written);
+  const auto query = generateRandomVectors(1, kDimensions, /*seed=*/99);
+
+  NIMBLE_ASSERT_USER_THROW(
+      reader->search({
+          .numQueries = 1,
+          .queryVectors = query,
+          .numSearchThreads = 0,
+          .searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(8),
+      }),
+      "Number of search threads must be positive");
+
+  const auto originalNumThreads = omp_get_max_threads();
+  omp_set_num_threads(2);
+  const auto configuredNumThreads = omp_get_max_threads();
+  SCOPE_EXIT {
+    omp_set_num_threads(originalNumThreads);
+  };
+
+  const auto results = reader->search({
+      .numQueries = 1,
+      .queryVectors = query,
+      .numSearchThreads = 1,
+      .searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(8),
+  });
+  EXPECT_FALSE(results.results(0).empty());
+  EXPECT_EQ(omp_get_max_threads(), configuredNumThreads);
+
+  NIMBLE_ASSERT_USER_THROW(
+      reader->search({
+          .numQueries = 1,
+          .queryVectors = query,
+          .numSearchThreads = 1,
+          .searchOptions = std::make_shared<VectorIndex::HnswSearchOptions>(32),
+      }),
+      "IVF index requires IVF search options");
+  EXPECT_EQ(omp_get_max_threads(), configuredNumThreads);
+}
+
+template <typename SearchParameters>
+constexpr bool supportsEnsureTopKFull() {
+  return requires(SearchParameters parameters) { parameters.ensure_topk_full; };
+}
+
+TEST_F(VectorIndexTest, searchLimitsScannedCodes) {
+  constexpr uint32_t kNumVectors{500};
+  constexpr uint32_t kNumNeighbors{10};
+  const auto data = generateRandomVectors(kNumVectors, kDimensions);
+  const auto written =
+      writeIndexFromVectors(makeConfig(VectorIndexType::kIvfFlat), data);
+  const auto reader = readIndex(written);
+  const auto query = generateRandomVectors(1, kDimensions, /*seed=*/99);
+
+  const auto limited = reader->search({
+      .numQueries = 1,
+      .queryVectors = query,
+      .numNeighbors = kNumNeighbors,
+      .searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(
+          std::numeric_limits<uint32_t>::max(),
+          /*maxCodes=*/1,
+          /*ensureTopKFull=*/false),
+  });
+  EXPECT_LE(limited.totalNumResults(), 1);
+  EXPECT_EQ(limited.stats().searchTiming.count, 1);
+
+  const auto filled = reader->search({
+      .numQueries = 1,
+      .queryVectors = query,
+      .numNeighbors = kNumNeighbors,
+      .searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(
+          std::numeric_limits<uint32_t>::max(),
+          /*maxCodes=*/1,
+          /*ensureTopKFull=*/true),
+  });
+  EXPECT_EQ(filled.totalNumResults(), kNumNeighbors);
+  if constexpr (supportsEnsureTopKFull<faiss::SearchParametersIVF>()) {
+    EXPECT_EQ(filled.stats().searchTiming.count, 1);
+  } else {
+    EXPECT_EQ(filled.stats().searchTiming.count, 2);
+  }
 }
 
 TEST_F(VectorIndexTest, searchClampsOversizedSearchParameters) {
@@ -781,6 +964,229 @@ TEST_F(VectorIndexTest, searchKeepsUnderfilledQueriesSeparate) {
     ASSERT_FALSE(queryResults.empty());
     EXPECT_LT(queryResults.size(), kNumVectors);
     EXPECT_EQ(queryResults.front().rowId, queryIndex);
+  }
+}
+
+TEST_F(VectorIndexTest, searchFiltersRowsBeforeTopK) {
+  struct TestParam {
+    VectorIndexType indexType;
+    std::shared_ptr<const VectorIndex::SearchOptions> searchOptions;
+  };
+
+  constexpr uint32_t kNumVectors{500};
+  constexpr uint32_t kNumNeighbors{20};
+  const auto data = generateRandomVectors(kNumVectors, kDimensions);
+  const auto query = generateRandomVectors(1, kDimensions, /*seed=*/99);
+  std::vector<uint8_t> allowedRowBitmap(velox::bits::nbytes(kNumVectors));
+  for (uint32_t row = 0; row < kNumVectors; row += 5) {
+    allowedRowBitmap[row / 8] |= static_cast<uint8_t>(1U << (row % 8));
+  }
+
+  std::vector<VectorIndex::SearchResult> expectedResults;
+  for (uint32_t row = 0; row < kNumVectors; row += 5) {
+    float squaredDistance{0};
+    for (uint32_t dimension = 0; dimension < kDimensions; ++dimension) {
+      const auto difference = query[dimension] -
+          data[static_cast<size_t>(row) * kDimensions + dimension];
+      squaredDistance += difference * difference;
+    }
+    expectedResults.push_back({
+        .rowId = row,
+        .score = squaredDistance,
+    });
+  }
+  std::ranges::sort(expectedResults, {}, &VectorIndex::SearchResult::score);
+  expectedResults.resize(kNumNeighbors);
+
+  const std::array testParams{
+      TestParam{
+          .indexType = VectorIndexType::kIvfFlat,
+          .searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(
+              std::numeric_limits<uint32_t>::max()),
+      },
+      TestParam{
+          .indexType = VectorIndexType::kIvfRaBitQ,
+          .searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(
+              std::numeric_limits<uint32_t>::max()),
+      },
+#ifndef DISABLE_META_INTERNAL_FAISS_IVF_RABITQ_FAST_SCAN
+      TestParam{
+          .indexType = VectorIndexType::kIvfRaBitQFastScan,
+          .searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(
+              std::numeric_limits<uint32_t>::max()),
+      },
+#endif
+      TestParam{
+          .indexType = VectorIndexType::kHnswSq8,
+          .searchOptions =
+              std::make_shared<VectorIndex::HnswSearchOptions>(kNumVectors),
+      },
+  };
+
+  for (const auto& param : testParams) {
+    SCOPED_TRACE(
+        fmt::format("indexType={}", static_cast<int>(param.indexType)));
+    const auto written = writeIndex(
+        makeConfig(param.indexType), {makeInputFromVectors(data, kDimensions)});
+    const auto reader = readIndex(written);
+    auto queries = query;
+    queries.insert(queries.end(), query.begin(), query.end());
+    const auto searchResults = reader->search({
+        .numQueries = 2,
+        .queryVectors = std::move(queries),
+        .numNeighbors = kNumNeighbors,
+        .searchOptions = param.searchOptions,
+        .rowSelection = VectorIndex::SearchConfig::RowSelection::fromBitmap(
+            allowedRowBitmap),
+    });
+    ASSERT_EQ(searchResults.numQueries(), 2);
+    for (size_t queryIndex = 0; queryIndex < searchResults.numQueries();
+         ++queryIndex) {
+      const auto results = searchResults.results(queryIndex);
+      ASSERT_EQ(results.size(), kNumNeighbors);
+      for (const auto& result : results) {
+        EXPECT_EQ(result.rowId % 5, 0);
+      }
+      if (param.indexType == VectorIndexType::kIvfFlat) {
+        expectSearchResultsEqual(results, expectedResults);
+      }
+    }
+  }
+}
+
+TEST_F(VectorIndexTest, searchFiltersRowsByRangeBeforeTopK) {
+  constexpr uint32_t kNumVectors{500};
+  constexpr uint32_t kNumNeighbors{20};
+  const RowRange allowedRows{100, 200};
+  const auto data = generateRandomVectors(kNumVectors, kDimensions);
+  const auto query = generateRandomVectors(1, kDimensions, /*seed=*/99);
+  const auto written = writeIndex(
+      makeConfig(VectorIndexType::kIvfFlat),
+      {makeInputFromVectors(data, kDimensions)});
+  const auto reader = readIndex(written);
+
+  const auto searchResults = reader->search({
+      .numQueries = 1,
+      .queryVectors = query,
+      .numNeighbors = kNumNeighbors,
+      .searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(
+          std::numeric_limits<uint32_t>::max()),
+      .rowSelection =
+          VectorIndex::SearchConfig::RowSelection::fromRange(allowedRows),
+  });
+  const auto results = searchResults.results(0);
+
+  ASSERT_EQ(results.size(), kNumNeighbors);
+  for (const auto& result : results) {
+    EXPECT_GE(result.rowId, allowedRows.startRow);
+    EXPECT_LT(result.rowId, allowedRows.endRow);
+  }
+}
+
+TEST_F(VectorIndexTest, searchRejectsInvalidRowSelection) {
+  constexpr uint32_t kNumVectors{100};
+  const auto data = generateRandomVectors(kNumVectors, kDimensions);
+  const auto written = writeIndex(
+      makeConfig(VectorIndexType::kIvfFlat),
+      {makeInputFromVectors(data, kDimensions)});
+  const auto reader = readIndex(written);
+  const auto query = generateRandomVectors(1, kDimensions, /*seed=*/99);
+
+  {
+    const std::vector<uint8_t> invalidBitmap{1};
+    NIMBLE_ASSERT_USER_THROW(
+        reader->search({
+            .numQueries = 1,
+            .queryVectors = query,
+            .searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(8),
+            .rowSelection = VectorIndex::SearchConfig::RowSelection::fromBitmap(
+                invalidBitmap),
+        }),
+        "Row selection bitmap size does not match the index");
+  }
+
+  {
+    NIMBLE_ASSERT_USER_THROW(
+        reader->search({
+            .numQueries = 1,
+            .queryVectors = query,
+            .searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(8),
+            .rowSelection = VectorIndex::SearchConfig::RowSelection::fromRange(
+                RowRange{10, 5}),
+        }),
+        "Row selection range must be ordered");
+  }
+
+  {
+    NIMBLE_ASSERT_USER_THROW(
+        reader->search({
+            .numQueries = 1,
+            .queryVectors = query,
+            .searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(8),
+            .rowSelection = VectorIndex::SearchConfig::RowSelection::fromRange(
+                RowRange{0, kNumVectors + 1}),
+        }),
+        "Row selection range exceeds the index row count");
+  }
+}
+
+TEST_F(VectorIndexTest, searchReturnsEmptyWhenFilterRejectsEveryRow) {
+  constexpr uint32_t kNumVectors{100};
+  constexpr uint32_t kNumQueries{2};
+  const auto data = generateRandomVectors(kNumVectors, kDimensions);
+  const auto written = writeIndex(
+      makeConfig(VectorIndexType::kIvfFlat),
+      {makeInputFromVectors(data, kDimensions)});
+  const auto reader = readIndex(written);
+  const std::vector<uint8_t> allowedRowBitmap(velox::bits::nbytes(kNumVectors));
+  const auto searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(
+      std::numeric_limits<uint32_t>::max());
+
+  const auto searchResults = reader->search({
+      .numQueries = kNumQueries,
+      .queryVectors = std::vector<float>(
+          data.begin(), data.begin() + kNumQueries * kDimensions),
+      .searchOptions = searchOptions,
+      .rowSelection =
+          VectorIndex::SearchConfig::RowSelection::fromBitmap(allowedRowBitmap),
+  });
+  ASSERT_EQ(searchResults.numQueries(), kNumQueries);
+  EXPECT_EQ(searchResults.totalNumResults(), 0);
+  EXPECT_TRUE(searchResults.results(0).empty());
+  EXPECT_TRUE(searchResults.results(1).empty());
+}
+
+TEST_F(VectorIndexTest, searchCompactsUnderfilledResults) {
+  constexpr uint32_t kNumVectors{100};
+  constexpr uint32_t kNumQueries{2};
+  constexpr uint32_t kNumNeighbors{10};
+  const auto data = generateRandomVectors(kNumVectors, kDimensions);
+  const auto written = writeIndex(
+      makeConfig(VectorIndexType::kIvfFlat),
+      {makeInputFromVectors(data, kDimensions)});
+  const auto reader = readIndex(written);
+
+  const auto searchResults = reader->search({
+      .numQueries = kNumQueries,
+      .queryVectors = std::vector<float>(
+          data.begin(), data.begin() + kNumQueries * kDimensions),
+      .numNeighbors = kNumNeighbors,
+      .searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(
+          std::numeric_limits<uint32_t>::max()),
+      .rowSelection =
+          VectorIndex::SearchConfig::RowSelection::fromRange(RowRange{0, 3}),
+  });
+
+  ASSERT_EQ(searchResults.numQueries(), kNumQueries);
+  EXPECT_EQ(searchResults.totalNumResults(), 6);
+  for (size_t queryIndex = 0; queryIndex < searchResults.numQueries();
+       ++queryIndex) {
+    std::vector<int64_t> rowIds;
+    for (const auto& result : searchResults.results(queryIndex)) {
+      rowIds.push_back(result.rowId);
+    }
+    std::ranges::sort(rowIds);
+    EXPECT_EQ(rowIds, std::vector<int64_t>({0, 1, 2}));
   }
 }
 
@@ -933,6 +1339,39 @@ TEST_F(VectorIndexTest, retainsPoolBackedSerializedIndex) {
   reader.reset();
   EXPECT_EQ(pool()->usedBytes(), bytesBeforeLoad);
 }
+
+#ifndef DISABLE_META_INTERNAL_FAISS_IVF_RABITQ_FAST_SCAN
+TEST_F(VectorIndexTest, releasesPoolBackedSerializedFastScanIndex) {
+  constexpr uint32_t kNumVectors{500};
+  const auto data = generateRandomVectors(kNumVectors, kDimensions);
+  const auto written = writeIndex(
+      makeConfig(VectorIndexType::kIvfRaBitQFastScan),
+      {makeInputFromVectors(data, kDimensions)});
+
+  const auto bytesBeforeLoad = pool()->usedBytes();
+  const auto reader = readIndex(written);
+  ASSERT_NE(reader, nullptr);
+  EXPECT_LT(pool()->usedBytes() - bytesBeforeLoad, written.indexData.size());
+
+  std::vector<float> queryVector(data.begin(), data.begin() + kDimensions);
+  const auto searchResult = reader->search({
+      .numQueries = 1,
+      .queryVectors = std::move(queryVector),
+      .numNeighbors = 5,
+      .searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(8),
+  });
+  EXPECT_FALSE(searchResult.results(0).empty());
+}
+#else
+TEST_F(VectorIndexTest, fastScanRequiresSupportedFaiss) {
+  const auto data = generateRandomVectors(100, kDimensions);
+  NIMBLE_ASSERT_USER_THROW(
+      writeIndex(
+          makeConfig(VectorIndexType::kIvfRaBitQFastScan),
+          {makeInputFromVectors(data, kDimensions)}),
+      "IVF RaBitQ FastScan requires a FAISS build with FastScan support");
+}
+#endif
 
 TEST_F(VectorIndexTest, truncatedFaissIndexRejected) {
   constexpr uint32_t kNumVectors{100};
@@ -1125,6 +1564,58 @@ TEST_F(VectorIndexTest, writerRoundTripWithMultipleIndexes) {
       "Vector index column does not exist");
 }
 
+TEST_F(VectorIndexTest, blockCacheServesIndexData) {
+  const auto written = writeIndexFromVectors(
+      makeConfig(VectorIndexType::kIvfFlat),
+      generateRandomVectors(100, kDimensions));
+  const auto file =
+      std::make_shared<velox::InMemoryReadFile>(written.indexData);
+  auto allocator = std::make_shared<velox::memory::MallocAllocator>(
+      velox::memory::MemoryAllocator::Options{.capacity = 1UL << 30});
+  auto cache = velox::cache::AsyncDataCache::create(allocator.get());
+  testingResetBlockCache();
+  velox::FileHandle fileHandle;
+  fileHandle.file = file;
+  fileHandle.uuid = velox::StringIdLease(
+      velox::fileIds(), "VectorIndexTest.blockCacheServesIndexData");
+
+  // Loads the index through a new directory over the block cache. Returns the
+  // index IO counters.
+  const auto loadWithNewDirectory =
+      [&](std::optional<uint32_t> maxCacheEntrySize) {
+        auto ioStats = std::make_shared<velox::io::IoStatistics>();
+        velox::io::ReaderOptions ioOptions(pool());
+        ioOptions.setIndexIoStats(ioStats);
+        const IndexLookup::Options indexOptions{
+            .file = file,
+            .ioOptions = &ioOptions,
+            .maxCacheEntrySize = maxCacheEntrySize,
+            .blockCache = getBlockCache(cache.get()),
+            .fileHandle = &fileHandle,
+        };
+        const auto directory = VectorIndexDirectory::create(
+            Section{MetadataBuffer{toPinnedBuffer(
+                MetadataBuffer::decompress(
+                    written.directoryData,
+                    CompressionType::Uncompressed,
+                    pool()))}},
+            indexOptions);
+        EXPECT_NE(directory.load("embedding"), nullptr);
+        return ioStats;
+      };
+
+  // An index above maxCacheEntrySize bypasses the cache.
+  loadWithNewDirectory(/*maxCacheEntrySize=*/1);
+  EXPECT_GT(loadWithNewDirectory(/*maxCacheEntrySize=*/1)->read().sum(), 0);
+
+  EXPECT_GT(loadWithNewDirectory(std::nullopt)->read().sum(), 0);
+  EXPECT_EQ(loadWithNewDirectory(std::nullopt)->read().sum(), 0)
+      << "The second directory reads the index from the cache";
+
+  testingResetBlockCache();
+  cache->shutdown();
+}
+
 TEST_F(VectorIndexTest, partitionMetadataMatchesBuiltIndex) {
   constexpr uint32_t kNumVectors = 100;
   auto config = makeConfig(VectorIndexType::kIvfFlat);
@@ -1213,6 +1704,13 @@ TEST_F(VectorIndexTest, metadataAllIndexTypes) {
           .metric = VectorDistanceMetric::kL2,
           .searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(8),
       },
+#ifndef DISABLE_META_INTERNAL_FAISS_IVF_RABITQ_FAST_SCAN
+      {
+          .indexType = VectorIndexType::kIvfRaBitQFastScan,
+          .metric = VectorDistanceMetric::kL2,
+          .searchOptions = std::make_shared<VectorIndex::IvfSearchOptions>(8),
+      },
+#endif
       {
           .indexType = VectorIndexType::kHnswSq8,
           .metric = VectorDistanceMetric::kL2,
@@ -1603,7 +2101,8 @@ TEST_F(VectorIndexTest, missingIoStatsDeferredUntilLoad) {
   };
 
   const auto directory = VectorIndexDirectory::create(
-      Section{MetadataBuffer{std::move(directoryBuffer)}}, indexOptions);
+      Section{MetadataBuffer{toPinnedBuffer(std::move(directoryBuffer))}},
+      indexOptions);
   EXPECT_TRUE(directory.contains("embedding"));
   NIMBLE_ASSERT_THROW(directory.load("embedding"), "indexIoStats must be set");
 }

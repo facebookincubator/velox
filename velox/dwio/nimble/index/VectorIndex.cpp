@@ -29,14 +29,22 @@
 #include <faiss/IndexIVFFlat.h>
 #include <faiss/IndexIVFPQ.h>
 #include <faiss/IndexIVFRaBitQ.h>
+#ifndef DISABLE_META_INTERNAL_FAISS_IVF_RABITQ_FAST_SCAN
+#include <faiss/IndexIVFRaBitQFastScan.h>
+#endif
 #include <faiss/IndexScalarQuantizer.h>
+#include <faiss/impl/IDSelector.h>
+#include <faiss/impl/io.h>
 #include <faiss/impl/zerocopy_io.h>
 #include <faiss/index_io.h>
 #include <flatbuffers/flatbuffers.h>
+#include <folly/ScopeGuard.h>
 #include <folly/Synchronized.h>
 #include <folly/synchronization/CallOnce.h>
+#include <omp.h>
 
 #include "velox/common/Casts.h"
+#include "velox/common/base/BitUtil.h"
 #include "velox/common/io/Options.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/index/VectorIndexUtility.h"
@@ -47,8 +55,35 @@ namespace facebook::nimble::index {
 
 namespace {
 
-// Deserializes one FAISS index from caller-owned zero-copy storage.
-std::unique_ptr<faiss::Index> readFaissIndex(std::string_view serializedIndex) {
+// Mode 3 assigns whole queries, rather than query-list pairs, to OpenMP
+// workers. This preserves each query's ordered list scan for max_codes, but a
+// single-query batch remains single-threaded.
+constexpr int kIvfParallelModeQueries{3};
+
+// Returns whether deserialization creates views into the serialized input.
+bool usesZeroCopyReader(VectorIndexType indexType) {
+  switch (indexType) {
+    case VectorIndexType::kIvfFlat:
+    case VectorIndexType::kIvfSq8:
+    case VectorIndexType::kIvfPq:
+    case VectorIndexType::kIvfRaBitQ:
+    case VectorIndexType::kHnswSq8:
+      return true;
+    case VectorIndexType::kIvfRaBitQFastScan:
+      // FastScan requires aligned, owning BlockInvertedLists.
+      // TODO: Add aligned zero-copy BlockInvertedLists deserialization in
+      // FAISS, then use the zero-copy reader for FastScan.
+      return false;
+    default:
+      NIMBLE_UNREACHABLE(
+          "Unsupported vector index type: {}", static_cast<int>(indexType));
+  }
+}
+
+// Wrapping the source prevents FAISS from creating views into serialized data.
+std::unique_ptr<faiss::Index> readFaissIndex(
+    std::string_view serializedIndex,
+    VectorIndexType indexType) {
   NIMBLE_CHECK_FILE(
       !serializedIndex.empty(), "FAISS index data must not be empty");
   // Upstream FAISS takes a mutable pointer but does not modify the input.
@@ -56,6 +91,10 @@ std::unique_ptr<faiss::Index> readFaissIndex(std::string_view serializedIndex) {
       reinterpret_cast<const uint8_t*>(serializedIndex.data()));
   faiss::ZeroCopyIOReader reader(serializedData, serializedIndex.size());
   try {
+    if (!usesZeroCopyReader(indexType)) {
+      faiss::BufferedIOReader copyingReader{&reader};
+      return std::unique_ptr<faiss::Index>(faiss::read_index(&copyingReader));
+    }
     return std::unique_ptr<faiss::Index>(faiss::read_index(&reader));
   } catch (const std::exception& error) {
     NIMBLE_FILE_FAIL("Failed to deserialize FAISS index: {}", error.what());
@@ -74,6 +113,13 @@ bool checkIndexType(const faiss::Index& index, VectorIndexType indexType) {
       return dynamic_cast<const faiss::IndexIVFPQ*>(&index) != nullptr;
     case VectorIndexType::kIvfRaBitQ:
       return dynamic_cast<const faiss::IndexIVFRaBitQ*>(&index) != nullptr;
+    case VectorIndexType::kIvfRaBitQFastScan:
+#ifndef DISABLE_META_INTERNAL_FAISS_IVF_RABITQ_FAST_SCAN
+      return dynamic_cast<const faiss::IndexIVFRaBitQFastScan*>(&index) !=
+          nullptr;
+#else
+      return false;
+#endif
     case VectorIndexType::kHnswSq8:
       return dynamic_cast<const faiss::IndexHNSWSQ*>(&index) != nullptr;
     default:
@@ -109,6 +155,53 @@ folly::Synchronized<std::monostate>& hnswSearchGuard() {
   return *guard;
 }
 
+// Adapts one Nimble row selection to FAISS.
+class FaissRowSelection {
+ public:
+  // Validates the selection and borrows bitmap data without copying it.
+  FaissRowSelection(
+      const VectorIndex::SearchConfig::RowSelection& rowSelection,
+      uint64_t numVectors) {
+    if (const auto bitmap = rowSelection.bitmap()) {
+      const auto expectedBitmapBytes = velox::bits::nbytes(numVectors);
+      NIMBLE_USER_CHECK_EQ(
+          bitmap->size(),
+          expectedBitmapBytes,
+          "Row selection bitmap size does not match the index");
+      selector_.emplace<faiss::IDSelectorBitmap>(
+          bitmap->size(), bitmap->data());
+      return;
+    }
+
+    const auto range = rowSelection.range();
+    if (!range.has_value()) {
+      return;
+    }
+    NIMBLE_USER_CHECK_LE(
+        range->startRow, range->endRow, "Row selection range must be ordered");
+    NIMBLE_USER_CHECK_LE(
+        range->endRow,
+        numVectors,
+        "Row selection range exceeds the index row count");
+    selector_.emplace<faiss::IDSelectorRange>(range->startRow, range->endRow);
+  }
+
+  // Applies the adapted selector to FAISS search parameters.
+  void applyTo(faiss::SearchParameters& searchParameters) {
+    if (auto* bitmap = std::get_if<faiss::IDSelectorBitmap>(&selector_)) {
+      searchParameters.sel = bitmap;
+    } else if (auto* range = std::get_if<faiss::IDSelectorRange>(&selector_)) {
+      searchParameters.sel = range;
+    }
+    // FAISS interprets a null selector as selecting every indexed row.
+  }
+
+ private:
+  // Owns one adapted selector and borrows bitmap storage when applicable.
+  std::variant<std::monostate, faiss::IDSelectorBitmap, faiss::IDSelectorRange>
+      selector_;
+};
+
 // Searches an HNSW index with request-local parameters.
 void searchHnswIndex(
     const faiss::IndexHNSW& index,
@@ -117,7 +210,9 @@ void searchHnswIndex(
     const float* queryVectors,
     faiss::idx_t maxNumNeighbors,
     float* scores,
-    faiss::idx_t* labels) {
+    faiss::idx_t* labels,
+    FaissRowSelection& rowSelection,
+    velox::CpuWallTiming& searchTiming) {
   NIMBLE_USER_CHECK_GT(
       hnswSearchDepth, 0, "HNSW search depth must be positive");
   const auto effectiveSearchDepth =
@@ -132,8 +227,10 @@ void searchHnswIndex(
       "Number of neighbors exceeds the HNSW limit");
   faiss::SearchParametersHNSW searchParameters;
   searchParameters.efSearch = static_cast<int>(effectiveSearchDepth);
+  rowSelection.applyTo(searchParameters);
   // FAISS updates process-global HNSW statistics during search.
   const auto hnswSearchLock = hnswSearchGuard().wlock();
+  velox::CpuWallTimer timer{searchTiming};
   index.search(
       numQueries,
       queryVectors,
@@ -143,20 +240,47 @@ void searchHnswIndex(
       &searchParameters);
 }
 
+// Uses Meta FAISS's bounded-fill extension when available and requests an
+// unbounded fallback search otherwise.
+template <typename SearchParameters>
+bool configureEnsureTopKFull(
+    SearchParameters& searchParameters,
+    bool ensureTopKFull) {
+  if constexpr (requires { searchParameters.ensure_topk_full; }) {
+    searchParameters.ensure_topk_full = ensureTopKFull;
+    return false;
+  }
+  return ensureTopKFull;
+}
+
 // Searches an IVF index without updating FAISS process-global statistics.
 void searchIvfIndex(
     const faiss::IndexIVF& index,
+    VectorIndexType indexType,
     faiss::idx_t numQueries,
     uint32_t requestedNumProbes,
+    uint64_t maxCodes,
+    bool ensureTopKFull,
     const float* queryVectors,
     faiss::idx_t maxNumNeighbors,
     float* scores,
-    faiss::idx_t* labels) {
+    faiss::idx_t* labels,
+    FaissRowSelection& rowSelection,
+    VectorIndex::SearchStats& stats) {
   const auto* quantizer =
       velox::checkedPointerCast<const faiss::IndexFlat>(index.quantizer);
   NIMBLE_USER_CHECK_GT(
       requestedNumProbes, 0, "Number of probed partitions must be positive");
   faiss::SearchParametersIVF searchParameters;
+  rowSelection.applyTo(searchParameters);
+  NIMBLE_USER_CHECK_LE(
+      maxCodes,
+      static_cast<uint64_t>(std::numeric_limits<size_t>::max()),
+      "Maximum scanned codes exceeds the FAISS limit");
+  searchParameters.max_codes = static_cast<size_t>(maxCodes);
+  const auto requiresUnboundedFallback =
+      configureEnsureTopKFull(searchParameters, ensureTopKFull) &&
+      maxCodes != 0;
   const auto numProbes = static_cast<faiss::idx_t>(
       std::min(index.nlist, static_cast<size_t>(requestedNumProbes)));
   NIMBLE_CHECK_GT(numProbes, 0);
@@ -169,31 +293,57 @@ void searchIvfIndex(
   // IVF search first finds the nearest coarse partitions, then scans vectors
   // assigned to those partitions. Keeping the stages explicit lets the second
   // pass use request-local statistics instead of FAISS's process-global state.
-  quantizer->search(
-      numQueries,
-      queryVectors,
-      numProbes,
-      centroidScores.data(),
-      partitionLabels.data(),
-      searchParameters.quantizer_params);
+  {
+    velox::CpuWallTimer timer{stats.partitionAssignmentTiming};
+    quantizer->search(
+        numQueries,
+        queryVectors,
+        numProbes,
+        centroidScores.data(),
+        partitionLabels.data(),
+        searchParameters.quantizer_params);
+  }
 
-  // Pass request-local statistics to avoid FAISS's process-global
-  // indexIVF_stats, which is not safe for concurrent searches.
-  //
-  // TODO: Aggregate per-search FAISS statistics in VectorIndex for
-  // observability.
+  // Pass request-local statistics to implementations that support them to
+  // avoid FAISS's process-global indexIVF_stats during concurrent searches.
+  // FastScan does not populate IndexIVFStats.
   faiss::IndexIVFStats searchStats;
-  index.search_preassigned(
-      numQueries,
-      queryVectors,
-      maxNumNeighbors,
-      partitionLabels.data(),
-      centroidScores.data(),
-      scores,
-      labels,
-      /*store_pairs=*/false,
-      &searchParameters,
-      &searchStats);
+  const auto supportsSearchStats =
+      indexType != VectorIndexType::kIvfRaBitQFastScan;
+  // Reuse one stats object so a fallback reports the aggregate work performed
+  // by both native searches.
+  auto* searchStatsPtr = supportsSearchStats ? &searchStats : nullptr;
+  const auto searchPreassigned = [&] {
+    velox::CpuWallTimer timer{stats.searchTiming};
+    index.search_preassigned(
+        numQueries,
+        queryVectors,
+        maxNumNeighbors,
+        partitionLabels.data(),
+        centroidScores.data(),
+        scores,
+        labels,
+        /*store_pairs=*/false,
+        &searchParameters,
+        searchStatsPtr);
+  };
+  searchPreassigned();
+
+  const auto numResultSlots =
+      static_cast<size_t>(numQueries) * static_cast<size_t>(maxNumNeighbors);
+  if (requiresUnboundedFallback &&
+      std::find(labels, labels + numResultSlots, -1) !=
+          labels + numResultSlots) {
+    searchParameters.max_codes = 0;
+    searchPreassigned();
+  }
+  if (supportsSearchStats) {
+    stats.ivf = VectorIndex::IvfSearchStats{
+        .numPartitionsScanned = searchStats.nlist,
+        .numDistanceComputations = searchStats.ndis,
+        .numHeapUpdates = searchStats.nheap_updates,
+    };
+  }
 }
 
 // Returns whether the runtime index type belongs to the IVF family.
@@ -205,6 +355,7 @@ bool isIvfIndexType(VectorIndexType indexType) {
     case VectorIndexType::kIvfSq8:
     case VectorIndexType::kIvfPq:
     case VectorIndexType::kIvfRaBitQ:
+    case VectorIndexType::kIvfRaBitQFastScan:
       return true;
   }
   NIMBLE_UNREACHABLE(
@@ -220,7 +371,9 @@ void searchFaissIndex(
     const float* queryVectors,
     faiss::idx_t maxNumNeighbors,
     float* scores,
-    faiss::idx_t* labels) {
+    faiss::idx_t* labels,
+    FaissRowSelection& rowSelection,
+    VectorIndex::SearchStats& stats) {
   if (isIvfIndexType(indexType)) {
     NIMBLE_USER_CHECK(
         searchOptions.kind() == VectorIndex::SearchOptions::Kind::kIvf,
@@ -232,12 +385,17 @@ void searchFaissIndex(
         velox::checkedPointerCast<const faiss::IndexIVF>(&index);
     searchIvfIndex(
         *ivfIndex,
+        indexType,
         numQueries,
         ivfSearchOptions->numProbes,
+        ivfSearchOptions->maxCodes,
+        ivfSearchOptions->ensureTopKFull,
         queryVectors,
         maxNumNeighbors,
         scores,
-        labels);
+        labels,
+        rowSelection,
+        stats);
     return;
   }
 
@@ -256,7 +414,9 @@ void searchFaissIndex(
       queryVectors,
       maxNumNeighbors,
       scores,
-      labels);
+      labels,
+      rowSelection,
+      stats.searchTiming);
 }
 
 // Validates metadata before allocating or deserializing a FAISS index.
@@ -355,6 +515,40 @@ MetadataSection parseVectorIndexSection(
 
 } // namespace
 
+VectorIndex::SearchConfig::RowSelection
+VectorIndex::SearchConfig::RowSelection::all() {
+  return RowSelection{AllRows{}};
+}
+
+VectorIndex::SearchConfig::RowSelection
+VectorIndex::SearchConfig::RowSelection::fromBitmap(
+    std::span<const uint8_t> bitmap) {
+  return RowSelection{bitmap};
+}
+
+VectorIndex::SearchConfig::RowSelection
+VectorIndex::SearchConfig::RowSelection::fromRange(RowRange range) {
+  return RowSelection{range};
+}
+
+std::optional<std::span<const uint8_t>>
+VectorIndex::SearchConfig::RowSelection::bitmap() const {
+  if (const auto* bitmap = std::get_if<std::span<const uint8_t>>(&selection_)) {
+    return *bitmap;
+  }
+  return std::nullopt;
+}
+
+std::optional<RowRange> VectorIndex::SearchConfig::RowSelection::range() const {
+  if (const auto* range = std::get_if<RowRange>(&selection_)) {
+    return *range;
+  }
+  return std::nullopt;
+}
+
+VectorIndex::SearchConfig::RowSelection::RowSelection(Selection selection)
+    : selection_{std::move(selection)} {}
+
 // Owns the state required to create the index input on first use.
 struct VectorIndexDirectory::InputState {
   explicit InputState(const IndexLookup::Options& sourceOptions)
@@ -366,10 +560,12 @@ struct VectorIndexDirectory::InputState {
         options{
             .file = sourceOptions.file,
             .ioOptions = ioOptions.get(),
+            .maxCacheEntrySize = sourceOptions.maxCacheEntrySize,
+            .blockCache = sourceOptions.blockCache,
             .fileHandle = sourceOptions.fileHandle,
-            .cache = sourceOptions.cache,
             .pinIndex = sourceOptions.pinIndex,
             .preloadIndex = sourceOptions.preloadIndex,
+            .fileIoContext = sourceOptions.fileIoContext,
         } {
     NIMBLE_CHECK_NOT_NULL(options.file);
   }
@@ -496,8 +692,13 @@ VectorIndex::VectorIndex(
       metric_{metadata.metric},
       indexType_{metadata.indexType},
       numVectors_{metadata.numVectors},
-      indexData_{std::move(indexData)},
-      faissIndex_{readFaissIndex(serializedIndex)} {
+      faissIndex_{readFaissIndex(serializedIndex, indexType_)},
+      indexData_{std::move(indexData)} {
+  // Copying readers own their decoded data and no longer need the serialized
+  // backing storage after construction.
+  if (!usesZeroCopyReader(indexType_)) {
+    indexData_.reset();
+  }
   NIMBLE_CHECK_FILE_EQ(
       faissIndex_->d,
       static_cast<int>(dimensions_),
@@ -513,14 +714,22 @@ VectorIndex::VectorIndex(
   NIMBLE_CHECK_FILE(
       checkIndexType(*faissIndex_, indexType_),
       "FAISS index type disagrees with its metadata");
+  if (isIvfIndexType(indexType_)) {
+    auto* ivfIndex =
+        velox::checkedPointerCast<faiss::IndexIVF>(faissIndex_.get());
+    ivfIndex->parallel_mode = kIvfParallelModeQueries;
+  }
 }
 
 VectorIndex::~VectorIndex() = default;
 
 VectorIndex::SearchResults::SearchResults(
     std::vector<SearchResult> results,
-    std::vector<size_t> resultOffsets)
-    : results_{std::move(results)}, resultOffsets_{std::move(resultOffsets)} {
+    std::vector<size_t> resultOffsets,
+    SearchStats stats)
+    : results_{std::move(results)},
+      resultOffsets_{std::move(resultOffsets)},
+      stats_{std::move(stats)} {
   NIMBLE_CHECK_GT(
       resultOffsets_.size(), 1, "Search result must contain query offsets");
   NIMBLE_CHECK_EQ(
@@ -536,6 +745,8 @@ VectorIndex::SearchResults::SearchResults(
         resultOffsets_[queryIndex + 1],
         "Search result offsets must be monotonic");
   }
+  stats_.numQueries = numQueries();
+  stats_.numResults = totalNumResults();
 }
 
 size_t VectorIndex::SearchResults::numQueries() const {
@@ -555,6 +766,10 @@ VectorIndex::SearchResults::results(size_t queryIndex) const& {
   };
 }
 
+const VectorIndex::SearchStats& VectorIndex::SearchResults::stats() const {
+  return stats_;
+}
+
 VectorIndex::SearchResults VectorIndex::search(
     const SearchConfig& config) const {
   NIMBLE_USER_CHECK(
@@ -571,7 +786,22 @@ VectorIndex::SearchResults VectorIndex::search(
       config.searchOptions, "Search options must be set");
   NIMBLE_USER_CHECK_GT(
       config.numNeighbors, 0, "Number of neighbors must be positive");
+  NIMBLE_USER_CHECK_GT(
+      config.numSearchThreads, 0, "Number of search threads must be positive");
+  NIMBLE_USER_CHECK_LE(
+      config.numSearchThreads,
+      static_cast<uint32_t>(std::numeric_limits<int>::max()),
+      "Number of search threads exceeds the OpenMP limit");
+  const auto prevNumThreads = omp_get_max_threads();
+  // omp_set_num_threads updates the calling OpenMP task's nthreads-var ICV,
+  // so concurrent searches on other driver threads retain their own budgets.
+  omp_set_num_threads(static_cast<int>(config.numSearchThreads));
+  SCOPE_EXIT {
+    omp_set_num_threads(prevNumThreads);
+  };
   const auto numQueries = static_cast<faiss::idx_t>(config.numQueries);
+
+  FaissRowSelection rowSelection{config.rowSelection, numVectors_};
 
   std::vector<float> normalizedQueries;
   const auto* queryData = prepareQueryVectors(
@@ -584,6 +814,7 @@ VectorIndex::SearchResults VectorIndex::search(
   std::vector<float> scores(numResultSlots);
   std::vector<faiss::idx_t> labels(numResultSlots);
 
+  SearchStats searchStats;
   searchFaissIndex(
       *faissIndex_,
       indexType_,
@@ -592,7 +823,9 @@ VectorIndex::SearchResults VectorIndex::search(
       queryData,
       maxNumNeighbors,
       scores.data(),
-      labels.data());
+      labels.data(),
+      rowSelection,
+      searchStats);
 
   std::vector<size_t> resultOffsets(numQueries + 1, 0);
   for (size_t queryIndex = 0; queryIndex < numQueries; ++queryIndex) {
@@ -613,25 +846,23 @@ VectorIndex::SearchResults VectorIndex::search(
     const auto resultOffset = queryIndex * static_cast<size_t>(maxNumNeighbors);
     const auto numQueryResults =
         resultOffsets[queryIndex + 1] - resultOffsets[queryIndex];
-    for (size_t neighborIndex = 0; neighborIndex < numQueryResults;
-         ++neighborIndex) {
-      const auto resultIndex = resultOffset + neighborIndex;
+    for (size_t resultIndex = 0; resultIndex < numQueryResults; ++resultIndex) {
+      const auto flatResultIndex = resultOffset + resultIndex;
       NIMBLE_CHECK_FILE_GE(
-          labels[resultIndex], 0, "FAISS returned a negative row ID");
+          labels[flatResultIndex], 0, "FAISS returned a negative row ID");
       NIMBLE_CHECK_FILE_LT(
-          static_cast<uint64_t>(labels[resultIndex]),
+          static_cast<uint64_t>(labels[flatResultIndex]),
           numVectors_,
           "FAISS returned an out-of-range row ID");
-      results.push_back(
-          SearchResult{
-              .rowId = labels[resultIndex],
-              .score = scores[resultIndex],
-          });
+      results.push_back({
+          .rowId = labels[flatResultIndex],
+          .score = scores[flatResultIndex],
+      });
     }
   }
 
-  auto searchResults =
-      SearchResults{std::move(results), std::move(resultOffsets)};
+  auto searchResults = SearchResults{
+      std::move(results), std::move(resultOffsets), std::move(searchStats)};
   NIMBLE_CHECK_EQ(searchResults.numQueries(), config.numQueries);
   return searchResults;
 }

@@ -27,6 +27,7 @@
 #include "velox/exec/Cursor.h"
 #include "velox/exec/HashBuild.h"
 #include "velox/exec/HashJoinBridge.h"
+#include "velox/exec/HashProbe.h"
 #include "velox/exec/OperatorUtils.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/ArbitratorTestUtil.h"
@@ -34,6 +35,7 @@
 #include "velox/exec/tests/utils/HashJoinTestBase.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+#include "velox/exec/tests/utils/TaskMonitor.h"
 #include "velox/exec/tests/utils/VectorTestUtil.h"
 #include "velox/type/tests/utils/CustomTypesForTesting.h"
 #include "velox/vector/VectorPrinter.h"
@@ -43,6 +45,7 @@
 #include <re2/re2.h>
 
 #include <atomic>
+#include <functional>
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -103,8 +106,8 @@ core::PlanNodePtr countStarOverZeroColumnHashJoinPlan(
 }
 
 TEST_F(HashJoinTest, countStarOverInnerJoinWithZeroColumnOutput) {
-  auto probe = makeRowVector({"k"}, {makeFlatVector<int32_t>({1, 2, 2, 3})});
-  auto build = makeRowVector({"u_k"}, {makeFlatVector<int32_t>({2, 2, 4})});
+  auto probe = makeNamedRowVector("k", makeFlatVector<int32_t>({1, 2, 2, 3}));
+  auto build = makeNamedRowVector("u_k", makeFlatVector<int32_t>({2, 2, 4}));
 
   auto plan =
       countStarOverZeroColumnHashJoinPlan(probe, build, core::JoinType::kInner);
@@ -114,8 +117,8 @@ TEST_F(HashJoinTest, countStarOverInnerJoinWithZeroColumnOutput) {
 }
 
 TEST_F(HashJoinTest, countStarOverRightSemiFilterJoinWithZeroColumnOutput) {
-  auto probe = makeRowVector({"k"}, {makeFlatVector<int32_t>({1, 2, 3})});
-  auto build = makeRowVector({"u_k"}, {makeFlatVector<int32_t>({2, 2, 3, 4})});
+  auto probe = makeNamedRowVector("k", makeFlatVector<int32_t>({1, 2, 3}));
+  auto build = makeNamedRowVector("u_k", makeFlatVector<int32_t>({2, 2, 3, 4}));
 
   auto plan = countStarOverZeroColumnHashJoinPlan(
       probe, build, core::JoinType::kRightSemiFilter);
@@ -125,8 +128,8 @@ TEST_F(HashJoinTest, countStarOverRightSemiFilterJoinWithZeroColumnOutput) {
 }
 
 TEST_F(HashJoinTest, countStarOverAstFilteredJoinWithZeroColumnOutput) {
-  auto probe = makeRowVector({"k"}, {makeFlatVector<int32_t>({1, 2, 2, 3})});
-  auto build = makeRowVector({"u_k"}, {makeFlatVector<int32_t>({2, 2, 3, 4})});
+  auto probe = makeNamedRowVector("k", makeFlatVector<int32_t>({1, 2, 2, 3}));
+  auto build = makeNamedRowVector("u_k", makeFlatVector<int32_t>({2, 2, 3, 4}));
 
   auto plan = countStarOverZeroColumnHashJoinPlan(
       probe, build, core::JoinType::kInner, "k + u_k > 4");
@@ -157,6 +160,98 @@ TEST_F(HashJoinTest, countStarOverNonAstFilteredJoinWithZeroColumnOutput) {
   AssertQueryBuilder(plan).assertResults(expected);
 }
 
+// Join filters that cast VARCHAR to a number, the shape of
+// TRY_CAST(r.result AS DOUBLE) > d.threshold. The AST has no cast from
+// strings, so each side's cast is precomputed by CastFunction over the whole
+// side, which is why a TRY_CAST runs on the GPU and a CAST stays on the CPU.
+TEST_F(HashJoinTest, countStarOverJoinFilterCastingVarchar) {
+  // The GPU cast from VARCHAR follows Presto's rules and is on in a session
+  // with the Presto functions registered.
+  cudf_velox::registerPrestoFunctions(
+      cudf_velox::CudfConfig::getInstance().functionNamePrefix);
+
+  auto probe = makeRowVector(
+      {"k", "t_val"},
+      {makeFlatVector<int32_t>({1, 2, 2, 3, 3}),
+       makeNullableFlatVector<std::string>(
+           {"x", " 6", "2.5", "-1e1", std::nullopt})});
+  auto build = makeRowVector(
+      {"u_k", "u_threshold", "u_val"},
+      {makeFlatVector<int32_t>({2, 2, 3, 4}),
+       makeFlatVector<double>({2.0, 5.0, -20.0, 1.0}),
+       makeFlatVector<std::string>({"5.5", "+7", "-10", "1"})});
+  const auto four = makeRowVector({makeFlatVector<int64_t>({4})});
+
+  // Matches: (k=2, " 6") x 2.0 and 5.0; (k=2, "2.5") x 2.0; (k=3, "-1e1") x
+  // -20.0. NULL never passes, and "x" sits in a row the join never matches.
+  auto plan = countStarOverZeroColumnHashJoinPlan(
+      probe,
+      build,
+      core::JoinType::kInner,
+      "try_cast(t_val as double) > u_threshold");
+  AssertQueryBuilder(plan).assertResults(four);
+
+  // Both sides cast; only " 6" > "5.5" passes.
+  plan = countStarOverZeroColumnHashJoinPlan(
+      probe,
+      build,
+      core::JoinType::kInner,
+      "try_cast(t_val as real) > try_cast(u_val as real)");
+  AssertQueryBuilder(plan).assertResults(
+      makeRowVector({makeFlatVector<int64_t>({1})}));
+
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  config.allowCpuFallback = true;
+  SCOPE_EXIT {
+    config.allowCpuFallback = false;
+  };
+  // Counts the matches of the join with 'filter', expecting four, and returns
+  // the types of the operators that ran the join.
+  const auto joinOperatorTypes = [&](const std::string& filter) {
+    core::PlanNodeId joinId;
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    auto countPlan =
+        PlanBuilder(planNodeIdGenerator)
+            .values({probe})
+            .hashJoin(
+                {"k"},
+                {"u_k"},
+                PlanBuilder(planNodeIdGenerator).values({build}).planNode(),
+                filter,
+                {},
+                core::JoinType::kInner)
+            .capturePlanNodeId(joinId)
+            .partialAggregation({}, {"count(*)"})
+            .finalAggregation()
+            .planNode();
+    std::shared_ptr<Task> task;
+    auto result = AssertQueryBuilder(countPlan).copyResults(pool(), task);
+    facebook::velox::test::assertEqualVectors(four, result);
+    std::string operatorTypes;
+    for (const auto& pipeline : task->taskStats().pipelineStats) {
+      for (const auto& op : pipeline.operatorStats) {
+        if (op.planNodeId == joinId) {
+          operatorTypes += op.operatorType + " ";
+        }
+      }
+    }
+    return operatorTypes;
+  };
+
+  // A CAST keeps the join on the CPU, which casts only the pairs the join
+  // matches; the GPU would cast "x" in the row it never matches and fail.
+  auto operatorTypes = joinOperatorTypes("cast(t_val as double) > u_threshold");
+  EXPECT_NE(operatorTypes.find("HashProbe "), std::string::npos)
+      << operatorTypes;
+  EXPECT_EQ(operatorTypes.find("Cudf"), std::string::npos) << operatorTypes;
+
+  // A cast of a literal folds away before the check and leaves the join on the
+  // GPU.
+  operatorTypes = joinOperatorTypes(
+      "try_cast(t_val as double) > u_threshold * cast('1' as double)");
+  EXPECT_NE(operatorTypes.find("Cudf"), std::string::npos) << operatorTypes;
+}
+
 TEST_F(HashJoinTest, countStarOverLikeFilterSpanningBothSidesJoin) {
   // The LIKE value comes from the probe side and the pattern comes from the
   // build side, so this cross-side, non-AST-supported filter should exercise
@@ -181,8 +276,8 @@ TEST_F(HashJoinTest, countStarOverLikeFilterSpanningBothSidesJoin) {
 }
 
 TEST_F(HashJoinTest, countStarOverFullJoinWithZeroColumnOutput) {
-  auto probe = makeRowVector({"k"}, {makeFlatVector<int32_t>({1, 2, 2, 3})});
-  auto build = makeRowVector({"u_k"}, {makeFlatVector<int32_t>({2, 2, 3, 4})});
+  auto probe = makeNamedRowVector("k", makeFlatVector<int32_t>({1, 2, 2, 3}));
+  auto build = makeNamedRowVector("u_k", makeFlatVector<int32_t>({2, 2, 3, 4}));
 
   auto plan =
       countStarOverZeroColumnHashJoinPlan(probe, build, core::JoinType::kFull);
@@ -196,7 +291,7 @@ TEST_F(HashJoinTest, rightJoinNullPadsIntervalDayTime) {
       {"p_key", "p_interval"},
       {makeFlatVector<int64_t>({1}),
        makeFlatVector<int64_t>({86'400'000}, INTERVAL_DAY_TIME())});
-  auto build = makeRowVector({"b_key"}, {makeFlatVector<int64_t>({2})});
+  auto build = makeNamedRowVector("b_key", makeFlatVector<int64_t>({2}));
   auto idGenerator = std::make_shared<core::PlanNodeIdGenerator>();
   auto plan = PlanBuilder(idGenerator)
                   .values({probe})
@@ -222,7 +317,7 @@ TEST_F(HashJoinTest, rightJoinNullPadsRowWithArray) {
       {makeFlatVector<int64_t>({10}), makeArrayVector<int32_t>({{1, 2}})});
   auto probe = makeRowVector(
       {"p_key", "payload"}, {makeFlatVector<int64_t>({1}), payload});
-  auto build = makeRowVector({"b_key"}, {makeFlatVector<int64_t>({2})});
+  auto build = makeNamedRowVector("b_key", makeFlatVector<int64_t>({2}));
   auto idGenerator = std::make_shared<core::PlanNodeIdGenerator>();
   auto plan = PlanBuilder(idGenerator)
                   .values({probe})
@@ -250,7 +345,7 @@ TEST_F(HashJoinTest, rightJoinNullPadsArrayOfVarbinary) {
       {"p_key", "payload"},
       {makeFlatVector<int64_t>({1}),
        makeArrayVector<StringView>({{"x"_sv}}, VARBINARY())});
-  auto build = makeRowVector({"b_key"}, {makeFlatVector<int64_t>({2})});
+  auto build = makeNamedRowVector("b_key", makeFlatVector<int64_t>({2}));
   auto idGenerator = std::make_shared<core::PlanNodeIdGenerator>();
   auto plan = PlanBuilder(idGenerator)
                   .values({probe})
@@ -270,7 +365,7 @@ TEST_F(HashJoinTest, rightJoinNullPadsArrayOfVarbinary) {
 }
 
 TEST_F(HashJoinTest, unsupportedTypeProjectedOutBeforeHashJoin) {
-  auto probe = makeRowVector({"p_key"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  auto probe = makeNamedRowVector("p_key", makeFlatVector<int64_t>({1, 2, 3}));
   auto build = makeRowVector(
       {"b_key", "marker"},
       {makeFlatVector<int64_t>({2, 3, 4}),
@@ -294,10 +389,10 @@ TEST_F(HashJoinTest, unsupportedTypeProjectedOutBeforeHashJoin) {
   auto result = AssertQueryBuilder(plan)
                     .config(cudf_velox::CudfConfig::kCudfAllowCpuFallback, true)
                     .copyResults(pool(), task);
-  auto expected = makeRowVector({"p_key"}, {makeFlatVector<int64_t>({2, 3})});
+  auto expected = makeNamedRowVector("p_key", makeFlatVector<int64_t>({2, 3}));
   facebook::velox::test::assertEqualVectors(expected, result);
 
-  const auto operatorStats = toOperatorStats(task->taskStats());
+  const auto operatorStats = task->taskStats().operatorStats();
   EXPECT_EQ(operatorStats.count("HashBuild"), 1);
   EXPECT_EQ(operatorStats.count("HashProbe"), 1);
   EXPECT_EQ(operatorStats.count("CudfHashJoinBuild"), 0);
@@ -1691,7 +1786,7 @@ TEST_P(MultiThreadedHashJoinTest, nullAwareAntiJoinWithFilterOnNullableColumn) {
           {"t0", "t1"},
           {
               makeFlatVector<int32_t>(200, [](auto row) { return row % 11; }),
-              makeFlatVector<int32_t>(200, folly::identity, nullEvery(97)),
+              makeFlatVector<int32_t>(200, std::identity{}, nullEvery(97)),
           });
     });
     auto buildVectors = makeBatches(3, [&](int32_t /*unused*/) {
@@ -1699,7 +1794,7 @@ TEST_P(MultiThreadedHashJoinTest, nullAwareAntiJoinWithFilterOnNullableColumn) {
           {"u0", "u1"},
           {
               makeFlatVector<int32_t>(234, [](auto row) { return row % 5; }),
-              makeFlatVector<int32_t>(234, folly::identity, nullEvery(91)),
+              makeFlatVector<int32_t>(234, std::identity{}, nullEvery(91)),
           });
     });
     // null-anti join with filter not supported
@@ -1743,7 +1838,7 @@ TEST_P(MultiThreadedHashJoinTest, nullAwareAntiJoinWithFilterOnNullableColumn) {
           {
               makeFlatVector<int32_t>(
                   200, [](auto row) { return row % 11; }, nullEvery(23)),
-              makeFlatVector<int32_t>(200, folly::identity, nullEvery(29)),
+              makeFlatVector<int32_t>(200, std::identity{}, nullEvery(29)),
           });
     });
     auto buildVectors = makeBatches(3, [&](int32_t /*unused*/) {
@@ -1752,7 +1847,7 @@ TEST_P(MultiThreadedHashJoinTest, nullAwareAntiJoinWithFilterOnNullableColumn) {
           {
               makeFlatVector<int32_t>(
                   234, [](auto row) { return row % 5; }, nullEvery(31)),
-              makeFlatVector<int32_t>(234, folly::identity, nullEvery(37)),
+              makeFlatVector<int32_t>(234, std::identity{}, nullEvery(37)),
           });
     });
     // null-anti join with filter not supported
@@ -6149,7 +6244,7 @@ TEST_F(HashJoinTest, DISABLED_dynamicFiltersAppliedToPreloadedSplits) {
 
   // Prepare build side table.
   std::vector<RowVectorPtr> buildVectors{
-      makeRowVector({"b0"}, {makeFlatVector<int64_t>({0, numSplits})})};
+      makeNamedRowVector("b0", makeFlatVector<int64_t>({0, numSplits}))};
   createDuckDbTable("b", buildVectors);
 
   // Executing the join with p1=b0, we expect a dynamic filter for p1 to prune
@@ -6211,10 +6306,10 @@ TEST_F(HashJoinTest, DISABLED_dynamicFiltersPushDownThroughAgg) {
   writeToFile(probeFile->getPath(), probeVectors);
 
   // Create build data
-  std::vector<RowVectorPtr> buildVectors{makeRowVector(
-      {"u0"}, {makeFlatVector<int32_t>(numRowsBuild, [&](auto row) {
+  std::vector<RowVectorPtr> buildVectors{makeNamedRowVector(
+      "u0", makeFlatVector<int32_t>(numRowsBuild, [&](auto row) {
         return 35 + 2 * (row + numRowsBuild / 5);
-      })})};
+      }))};
 
   createDuckDbTable("t", probeVectors);
   createDuckDbTable("u", buildVectors);
@@ -6519,7 +6614,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, buildReservationReleaseCheck) {
     }
   };
   VELOX_ASSERT_THROW(runTask(), "");
-  ASSERT_TRUE(waitForTaskAborted(task, 5'000'000));
+  ASSERT_TRUE(TaskMonitor::waitForAbort(*task, 5'000'000));
 }
 
 TEST_F(HashJoinTest, DISABLED_dynamicFilterOnPartitionKey) {
@@ -6530,7 +6625,7 @@ TEST_F(HashJoinTest, DISABLED_dynamicFilterOnPartitionKey) {
   createDuckDbTable("u", {rowVector});
   writeToFile(filePaths[0]->getPath(), rowVector);
   std::vector<RowVectorPtr> buildVectors{
-      makeRowVector({"c0"}, {makeFlatVector<int64_t>({0, 1, 2})})};
+      makeNamedRowVector("c0", makeFlatVector<int64_t>({0, 1, 2}))};
   createDuckDbTable("t", buildVectors);
   auto outputType = ROW({"n1_0", "n1_1"}, {BIGINT(), BIGINT()});
   connector::ColumnHandleMap assignments = {
@@ -7453,7 +7548,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, hashBuildAbortDuringOutputProcessing) {
                 "SELECT t_k1, t_k2, t_v1, u_k1, u_k2, u_v1 FROM t, u WHERE t.t_k1 = u.u_k1")
             .run(),
         "Manual MemoryPool Abortion");
-    waitForAllTasksToBeDeleted();
+    TaskMonitor::waitForAllTasksDeleted();
   }
 }
 
@@ -7530,7 +7625,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, hashBuildAbortDuringInputProcessing) {
             .run(),
         "Manual MemoryPool Abortion");
 
-    waitForAllTasksToBeDeleted();
+    TaskMonitor::waitForAllTasksDeleted();
   }
 }
 
@@ -7608,7 +7703,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, hashBuildAbortDuringAllocation) {
             .run(),
         "Manual MemoryPool Abortion");
 
-    waitForAllTasksToBeDeleted();
+    TaskMonitor::waitForAllTasksDeleted();
   }
 }
 
@@ -7680,7 +7775,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, hashProbeAbortDuringInputProcessing) {
                 "SELECT t_k1, t_k2, t_v1, u_k1, u_k2, u_v1 FROM t, u WHERE t.t_k1 = u.u_k1")
             .run(),
         "Manual MemoryPool Abortion");
-    waitForAllTasksToBeDeleted();
+    TaskMonitor::waitForAllTasksDeleted();
   }
 }
 
@@ -7692,7 +7787,7 @@ TEST_F(HashJoinTest, leftJoinWithMissAtEndOfBatch) {
       {makeFlatVector<int32_t>(20, [](auto row) { return 1 + row % 2; }),
        makeFlatVector<int32_t>(20, [](auto row) { return row; })})};
   auto buildVectors = std::vector<RowVectorPtr>{
-      makeRowVector({"u_k1"}, {makeFlatVector<int32_t>({1, 2})})};
+      makeNamedRowVector("u_k1", makeFlatVector<int32_t>({1, 2}))};
   createDuckDbTable("t", probeVectors);
   createDuckDbTable("u", {buildVectors});
   auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
@@ -7744,7 +7839,7 @@ TEST_F(HashJoinTest, leftJoinWithMissAtEndOfBatchMultipleBuildMatches) {
       {makeFlatVector<int32_t>(10, [](auto row) { return 1 + row % 2; }),
        makeFlatVector<int32_t>(10, [](auto row) { return row; })})};
   auto buildVectors = std::vector<RowVectorPtr>{
-      makeRowVector({"u_k1"}, {makeFlatVector<int32_t>({1, 2, 1, 2})})};
+      makeNamedRowVector("u_k1", makeFlatVector<int32_t>({1, 2, 1, 2}))};
   createDuckDbTable("t", probeVectors);
   createDuckDbTable("u", {buildVectors});
   auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
@@ -7905,6 +8000,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, exceededMaxSpillLevel) {
 
   core::PlanNodeId probeScanId;
   auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  core::PlanNodeId joinNodeId;
   auto plan = PlanBuilder(planNodeIdGenerator)
                   .values(probeVectors, false)
                   .hashJoin(
@@ -7915,6 +8011,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, exceededMaxSpillLevel) {
                           .planNode(),
                       "",
                       concat(probeType_->names(), buildType_->names()))
+                  .capturePlanNodeId(joinNodeId)
                   .planNode();
 
   auto tempDirectory = TempDirectoryPath::create();
@@ -7949,25 +8046,26 @@ DEBUG_ONLY_TEST_F(HashJoinTest, exceededMaxSpillLevel) {
           "SELECT t_k1, t_k2, t_v1, u_k1, u_k2, u_v1 FROM t, u WHERE t.t_k1 = u.u_k1")
       .config(core::QueryConfig::kSpillStartPartitionBit, "29")
       .verifier([&](const std::shared_ptr<Task>& task, bool /*unused*/) {
-        auto opStats = toOperatorStats(task->taskStats());
+        const auto joinStats =
+            PlanNodeStats::extract(task->taskStats(), joinNodeId);
         ASSERT_EQ(
-            opStats.at("HashProbe")
-                .runtimeStats[std::string(Operator::kExceededMaxSpillLevel)]
+            joinStats.operatorStatsFor("HashProbe")
+                .customStat(Operator::kExceededMaxSpillLevel)
                 .sum,
             8);
         ASSERT_EQ(
-            opStats.at("HashProbe")
-                .runtimeStats[std::string(Operator::kExceededMaxSpillLevel)]
+            joinStats.operatorStatsFor("HashProbe")
+                .customStat(Operator::kExceededMaxSpillLevel)
                 .count,
             1);
         ASSERT_EQ(
-            opStats.at("HashBuild")
-                .runtimeStats[std::string(Operator::kExceededMaxSpillLevel)]
+            joinStats.operatorStatsFor("HashBuild")
+                .customStat(Operator::kExceededMaxSpillLevel)
                 .sum,
             8);
         ASSERT_EQ(
-            opStats.at("HashBuild")
-                .runtimeStats[std::string(Operator::kExceededMaxSpillLevel)]
+            joinStats.operatorStatsFor("HashBuild")
+                .customStat(Operator::kExceededMaxSpillLevel)
                 .count,
             1);
       })
@@ -8137,7 +8235,7 @@ TEST_F(HashJoinTest, DISABLED_reclaimFromJoinBuilderWithMultiDrivers) {
   // This test uses on-demand created memory manager instead of the global
   // one. We need to make sure any used memory got cleaned up before exiting
   // the scope
-  waitForAllTasksToBeDeleted();
+  TaskMonitor::waitForAllTasksDeleted();
   ASSERT_GT(arbitrator->stats().numRequests, 0);
   ASSERT_GT(arbitrator->stats().reclaimedUsedBytes, 0);
 }
@@ -8229,7 +8327,7 @@ DEBUG_ONLY_TEST_F(
   // This test uses on-demand created memory manager instead of the global
   // one. We need to make sure any used memory got cleaned up before exiting
   // the scope
-  waitForAllTasksToBeDeleted();
+  TaskMonitor::waitForAllTasksDeleted();
   ASSERT_EQ(
       memory::memoryManager()->arbitrator()->stats().numNonReclaimableAttempts,
       2);
@@ -8253,6 +8351,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimDuringTableBuild) {
 
   core::PlanNodeId probeScanId;
   auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  core::PlanNodeId joinNodeId;
   auto plan = PlanBuilder(planNodeIdGenerator)
                   .values(probeVectors, false)
                   .hashJoin(
@@ -8263,6 +8362,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimDuringTableBuild) {
                           .planNode(),
                       "",
                       concat(probeType_->names(), buildType_->names()))
+                  .capturePlanNodeId(joinNodeId)
                   .planNode();
 
   std::atomic_bool injectSpillOnce{true};
@@ -8287,10 +8387,11 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimDuringTableBuild) {
           "SELECT t_k1, t_k2, t_v1, u_k1, u_k2, u_v1 FROM t, u WHERE t.t_k1 = u.u_k1")
       .config(core::QueryConfig::kSpillStartPartitionBit, "29")
       .verifier([&](const std::shared_ptr<Task>& task, bool /*unused*/) {
-        auto opStats = toOperatorStats(task->taskStats());
+        const auto joinStats =
+            PlanNodeStats::extract(task->taskStats(), joinNodeId);
         ASSERT_GT(
-            opStats.at("HashBuild")
-                .runtimeStats[std::string(Operator::kSpillWrites)]
+            joinStats.operatorStatsFor("HashBuild")
+                .customStat(Operator::kSpillWrites)
                 .sum,
             0);
       })
@@ -8377,7 +8478,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, exceptionDuringFinishJoinBuild) {
   // This test uses on-demand created memory manager instead of the global
   // one. We need to make sure any used memory got cleaned up before exiting
   // the scope
-  waitForAllTasksToBeDeleted();
+  TaskMonitor::waitForAllTasksDeleted();
   ASSERT_EQ(arbitrator->stats().freeCapacityBytes, expectedFreeCapacityBytes);
 }
 
@@ -8493,7 +8594,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, arbitrationTriggeredDuringParallelJoinBuild) {
   // This test uses on-demand created memory manager instead of the global
   // one. We need to make sure any used memory got cleaned up before exiting
   // the scope
-  waitForAllTasksToBeDeleted();
+  TaskMonitor::waitForAllTasksDeleted();
 }
 
 DEBUG_ONLY_TEST_F(HashJoinTest, arbitrationTriggeredByEnsureJoinTableFit) {
@@ -8578,13 +8679,13 @@ DEBUG_ONLY_TEST_F(HashJoinTest, joinBuildSpillError) {
           .copyResults(pool()),
       injectedErrorMsg);
 
-  waitForAllTasksToBeDeleted();
+  TaskMonitor::waitForAllTasksDeleted();
   ASSERT_EQ(arbitrator->stats().numFailures, 1);
 
   // Wait again here as this test uses on-demand created memory manager instead
   // of the global one. We need to make sure any used memory got cleaned up
   // before exiting the scope
-  waitForAllTasksToBeDeleted();
+  TaskMonitor::waitForAllTasksDeleted();
 }
 
 DEBUG_ONLY_TEST_F(HashJoinTest, probeSpillOnWaitForPeers) {
@@ -8659,6 +8760,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, probeSpillOnWaitForPeers) {
   createDuckDbTable(totalVectors);
   auto spillDirectory = TempDirectoryPath::create();
   auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  core::PlanNodeId joinNodeId;
   auto plan = PlanBuilder(planNodeIdGenerator)
                   .values(vectors, true)
                   .project({"c0 AS t0", "c1 AS t1"})
@@ -8672,6 +8774,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, probeSpillOnWaitForPeers) {
                       "",
                       {"t1"},
                       core::JoinType::kInner)
+                  .capturePlanNodeId(joinNodeId)
                   .planNode();
 
   {
@@ -8684,14 +8787,15 @@ DEBUG_ONLY_TEST_F(HashJoinTest, probeSpillOnWaitForPeers) {
             .maxDrivers(numDrivers)
             .assertResults("SELECT a.c1 from tmp a join tmp b on a.c0 = b.c0");
 
-    auto opStats = toOperatorStats(task->taskStats());
-    ASSERT_GT(opStats.at("HashProbe").spilledBytes, 0);
-    ASSERT_EQ(opStats.at("HashBuild").spilledBytes, 0);
+    const auto joinStats =
+        PlanNodeStats::extract(task->taskStats(), joinNodeId);
+    ASSERT_GT(joinStats.operatorStatsFor("HashProbe").spilledBytes, 0);
+    ASSERT_EQ(joinStats.operatorStatsFor("HashBuild").spilledBytes, 0);
 
     const auto* arbitrator = memory::memoryManager()->arbitrator();
     ASSERT_GT(arbitrator->stats().reclaimedUsedBytes, 0);
   }
-  waitForAllTasksToBeDeleted();
+  TaskMonitor::waitForAllTasksDeleted();
 }
 
 DEBUG_ONLY_TEST_F(HashJoinTest, taskWaitTimeout) {
@@ -8780,7 +8884,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, taskWaitTimeout) {
     // This test uses on-demand created memory manager instead of the global
     // one. We need to make sure any used memory got cleaned up before exiting
     // the scope
-    waitForAllTasksToBeDeleted();
+    TaskMonitor::waitForAllTasksDeleted();
   }
 }
 
@@ -8873,7 +8977,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, hashProbeSpill) {
             "SELECT t.t_k1, t.t_k2, u.u_k1, t.t_v1 FROM t RIGHT JOIN u ON t.t_k1 = u.u_k1")
         .injectSpill(false)
         .verifier([&](const std::shared_ptr<Task>& task, bool /*unused*/) {
-          auto opStats = toOperatorStats(task->taskStats());
+          auto opStats = task->taskStats().operatorStats();
           ASSERT_GT(opStats.at("HashProbe").spilledBytes, 0);
           if (testData.triggerBuildSpill) {
             ASSERT_GT(opStats.at("HashBuild").spilledBytes, 0);
@@ -8930,7 +9034,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, hashProbeSpillInMiddeOfLastOutputProcessing) {
           "SELECT t.t_k1, t.t_k2, u.u_k1, t.t_v1 FROM t RIGHT JOIN u ON t.t_k1 = u.u_k1")
       .injectSpill(false)
       .verifier([&](const std::shared_ptr<Task>& task, bool /*unused*/) {
-        auto opStats = toOperatorStats(task->taskStats());
+        auto opStats = task->taskStats().operatorStats();
         ASSERT_GT(opStats.at("HashProbe").spilledBytes, 0);
         // Verifies that we only spill the output which is single partitioned
         // but not the hash table.
@@ -9004,7 +9108,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, hashProbeSpillInMiddeOfOutputProcessing) {
             "SELECT t.t_k1, t.t_k2, u.u_k1, t.t_v1 FROM t RIGHT JOIN u ON t.t_k1 = u.u_k1")
         .injectSpill(false)
         .verifier([&](const std::shared_ptr<Task>& task, bool /*unused*/) {
-          auto opStats = toOperatorStats(task->taskStats());
+          auto opStats = task->taskStats().operatorStats();
           ASSERT_GT(opStats.at("HashProbe").spilledBytes, 0);
           ASSERT_GT(opStats.at("HashProbe").spilledPartitions, 1);
         })
@@ -9057,7 +9161,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, hashProbeSpillWhenOneOfProbeFinish) {
             "SELECT t_k0, t_data, u_k0, u_data FROM t, u WHERE t.t_k0 = u.u_k0")
         .injectSpill(false)
         .verifier([&](const std::shared_ptr<Task>& task, bool /*unused*/) {
-          auto opStats = toOperatorStats(task->taskStats());
+          auto opStats = task->taskStats().operatorStats();
           ASSERT_EQ(opStats.at("HashBuild").spilledBytes, 0);
           ASSERT_GT(opStats.at("HashProbe").spilledBytes, 0);
         })
@@ -9118,7 +9222,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, hashProbeSpillExceedLimit) {
             "SELECT t.t_k1, t.t_k2, u.u_k1, t.t_v1 FROM t RIGHT JOIN u ON t.t_k1 = u.u_k1")
         .injectSpill(false)
         .verifier([&](const std::shared_ptr<Task>& task, bool /*unused*/) {
-          auto opStats = toOperatorStats(task->taskStats());
+          auto opStats = task->taskStats().operatorStats();
           if (buildTriggerSpill) {
             ASSERT_GT(opStats.at("HashProbe").spilledBytes, 0);
             ASSERT_GT(opStats.at("HashBuild").spilledBytes, 0);
@@ -9175,7 +9279,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, hashProbeSpillUnderNonReclaimableSection) {
           "SELECT t_k0, t_data, u_k0, u_data FROM t, u WHERE t.t_k0 = u.u_k0")
       .injectSpill(false)
       .verifier([&](const std::shared_ptr<Task>& task, bool /*unused*/) {
-        auto opStats = toOperatorStats(task->taskStats());
+        auto opStats = task->taskStats().operatorStats();
         ASSERT_EQ(opStats.at("HashProbe").spilledBytes, 0);
         ASSERT_EQ(opStats.at("HashBuild").spilledBytes, 0);
       })
@@ -9396,7 +9500,7 @@ DEBUG_ONLY_TEST_F(
         if (!injectSpill) {
           return;
         }
-        auto opStats = toOperatorStats(task->taskStats());
+        auto opStats = task->taskStats().operatorStats();
         ASSERT_GT(opStats.at("HashProbe").spilledBytes, 0);
         ASSERT_GE(opStats.at("HashProbe").spilledPartitions, 1);
       })
@@ -9510,7 +9614,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, spillOnBlockedProbe) {
     ASSERT_GT(buildSpillStats.spilledBytes, 0);
   }
   arbitrationThread.join();
-  waitForAllTasksToBeDeleted(30'000'000);
+  TaskMonitor::waitForAllTasksDeleted(30'000'000);
 }
 
 DEBUG_ONLY_TEST_F(HashJoinTest, buildReclaimedMemoryReport) {
