@@ -199,7 +199,8 @@ PackedExchangePayload packExchangePayload(
           cudf::detail::pack_fused_for(
               input,
               stream,
-              outputMemoryResource,
+              cudf::memory_resources{
+                  outputMemoryResource, temporaryMemoryResource},
               fusedForOptions(effectiveCompression)));
 #else
       fusedForUnavailable();
@@ -222,9 +223,9 @@ std::vector<PackedExchangePayload> splitExchangePayloads(
 #if VELOX_UCX_HAS_FUSED_FOR
     auto packed = cudf::detail::contiguous_split_fused_for(
         input,
-        splits,
+        std::span<const cudf::size_type>{splits},
         stream,
-        outputMemoryResource,
+        cudf::memory_resources{outputMemoryResource, temporaryMemoryResource},
         fusedForOptions(compression));
     std::vector<PackedExchangePayload> result;
     result.reserve(packed.size());
@@ -297,7 +298,7 @@ std::unique_ptr<PackedTableWithStream> restoreExchangePayload(
               envelope.auxiliaryCount,
               envelope.logicalDataSize},
           stream,
-          memoryResource);
+          cudf::memory_resources{memoryResource, memoryResource});
       return retainPackedPayload(
           std::move(decoded.metadata),
           std::move(decoded.gpu_data),
