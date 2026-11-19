@@ -38,6 +38,7 @@
 
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/exec/Driver.h"
+#include "velox/exec/RoundRobinPartitionFunction.h"
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
 #include "velox/vector/VectorStream.h"
@@ -85,8 +86,21 @@ class ExchangeCompressionTest : public testing::Test {
   std::unique_ptr<UcxPartitionedOutput>
   start(const Config& config, int partitions, const RowTypePtr& type) {
     taskId_ = "exchange-compression-test-" + std::to_string(tasks_.size());
+    // Without keys, PlanBuilder gives the output a gather spec, which means a
+    // single destination. Rows spread over several destinations without keys
+    // are round robin, as for an arbitrary distribution in a real plan.
     task_ = createPartitionedOutputTask(
-        taskId_, pool_, type, partitions, {}, FOUR_GBYTES, config);
+        taskId_,
+        pool_,
+        type,
+        partitions,
+        {},
+        FOUR_GBYTES,
+        config,
+        /*replicateNullsAndAny=*/false,
+        partitions > 1
+            ? std::make_shared<exec::RoundRobinPartitionFunctionSpec>()
+            : nullptr);
     manager_->initializeTask(
         task_, core::PartitionedOutputNode::Kind::kPartitioned, partitions, 1);
     tasks_.emplace_back(taskId_, partitions);

@@ -109,7 +109,8 @@ std::shared_ptr<Task> createPartitionedOutputTask(
     const std::vector<std::string>& partitionKeys,
     uint64_t kMaxOutputBufferSize,
     const std::unordered_map<std::string, std::string>& extraConfig,
-    bool replicateNullsAndAny) {
+    bool replicateNullsAndAny,
+    core::PartitionFunctionSpecPtr partitionFunctionSpec) {
   VLOG(3) << "Creating PartitionedOutput task with " << numPartitions
           << " partitions";
 
@@ -127,11 +128,19 @@ std::shared_ptr<Task> createPartitionedOutputTask(
       pool.get(), rowType, BufferPtr(nullptr), vectorSize, vecPtrs);
 
   // Build the plan: Values -> PartitionedOutput
-  auto planFragment =
-      exec::test::PlanBuilder()
-          .values({rowVector})
-          .partitionedOutput(partitionKeys, numPartitions, replicateNullsAndAny)
-          .planFragment();
+  exec::test::PlanBuilder planBuilder;
+  planBuilder.values({rowVector});
+  if (partitionFunctionSpec != nullptr) {
+    planBuilder.partitionedOutput(
+        partitionKeys,
+        numPartitions,
+        replicateNullsAndAny,
+        std::move(partitionFunctionSpec));
+  } else {
+    planBuilder.partitionedOutput(
+        partitionKeys, numPartitions, replicateNullsAndAny);
+  }
+  auto planFragment = planBuilder.planFragment();
 
   std::shared_ptr<folly::Executor> executor(
       std::make_shared<folly::CPUThreadPoolExecutor>(
