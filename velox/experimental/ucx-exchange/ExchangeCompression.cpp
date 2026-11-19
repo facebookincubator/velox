@@ -183,7 +183,11 @@ PackedExchangePayload packExchangePayload(
     case ExchangeCompression::kNone:
     case ExchangeCompression::kCascaded:
       return makePayload(
-          cudf::pack(input, stream, outputMemoryResource),
+          cudf::pack(
+              input,
+              stream,
+              cudf::memory_resources{
+                  outputMemoryResource, temporaryMemoryResource}),
           effectiveCompression,
           stream,
           temporaryMemoryResource,
@@ -238,8 +242,11 @@ std::vector<PackedExchangePayload> splitExchangePayloads(
           compression == ExchangeCompression::kCascaded,
       "Unsupported exchange compression mode");
 
-  auto packed =
-      cudf::contiguous_split(input, splits, stream, outputMemoryResource);
+  auto packed = cudf::contiguous_split(
+      input,
+      std::span<const cudf::size_type>{splits},
+      stream,
+      cudf::memory_resources{outputMemoryResource, temporaryMemoryResource});
   std::vector<PackedExchangePayload> result;
   result.reserve(packed.size());
   for (auto& partition : packed) {
