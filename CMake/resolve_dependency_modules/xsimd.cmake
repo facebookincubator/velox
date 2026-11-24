@@ -30,6 +30,7 @@ FetchContent_Declare(
   xsimd
   URL ${VELOX_XSIMD_SOURCE_URL}
   URL_HASH ${VELOX_XSIMD_BUILD_SHA256_CHECKSUM}
+  SYSTEM
 )
 
 FetchContent_MakeAvailable(xsimd)
