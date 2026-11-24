@@ -41,6 +41,7 @@
 #include <filesystem>
 #include <fstream>
 
+using namespace facebook::velox;
 using namespace facebook::velox::exec::test;
 using namespace facebook::velox::cudf_velox::exec::test;
 namespace {

@@ -20,9 +20,6 @@
 #include <folly/hash/Hash.h>
 #include <string>
 
-using namespace Azure::Storage::Blobs;
-using namespace Azure::Storage::Files::DataLake;
-
 namespace facebook::velox::filesystems {
 
 // This is used to specify the Azurite endpoint in testing.

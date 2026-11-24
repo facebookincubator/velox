@@ -18,16 +18,13 @@
 
 #include "velox/connectors/hive/storage_adapters/abfs/AzureDataLakeFileClient.h"
 
-using namespace Azure::Storage::Files::DataLake::Models;
-using namespace facebook::velox::common::testutil;
-
 namespace facebook::velox::filesystems {
 
 // A mock AzureDataLakeFileClient backend with local file store.
 class MockDataLakeFileClient : public AzureDataLakeFileClient {
  public:
   MockDataLakeFileClient() {
-    auto tempFile = TempFilePath::create();
+    auto tempFile = common::testutil::TempFilePath::create();
     filePath_ = tempFile->getPath();
   }
 
@@ -39,7 +36,8 @@ class MockDataLakeFileClient : public AzureDataLakeFileClient {
 
   void create() override;
 
-  PathProperties getProperties() override;
+  Azure::Storage::Files::DataLake::Models::PathProperties getProperties()
+      override;
 
   void append(const uint8_t* buffer, size_t size, uint64_t offset) override;
 

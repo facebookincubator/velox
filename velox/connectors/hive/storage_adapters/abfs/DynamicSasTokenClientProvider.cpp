@@ -20,6 +20,9 @@
 
 namespace facebook::velox::filesystems {
 
+using Azure::Storage::Blobs::BlobClient;
+using Azure::Storage::Files::DataLake::DataLakeFileClient;
+
 namespace {
 
 constexpr int64_t kDefaultSasTokenRenewPeriod = 120; // in seconds
