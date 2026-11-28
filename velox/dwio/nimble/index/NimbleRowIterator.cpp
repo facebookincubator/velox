@@ -44,6 +44,8 @@
 #include "velox/dwio/nimble/index/NimbleIndexProjector.h"
 #include "velox/dwio/nimble/index/StripeStreams.h"
 #include "velox/dwio/nimble/serializer/StreamReader.h"
+#include "velox/vector/ComplexVector.h"
+#include "velox/vector/FlatVector.h"
 
 namespace facebook::nimble {
 using detail::IndexScanCursor;
@@ -72,6 +74,45 @@ folly::IOBufFactory createIOBufFactory(velox::memory::MemoryPool& pool) {
     buffer->trimEnd(capacity);
     return buffer;
   };
+}
+
+// Drops the string buffers of 'vector' and of the vectors nested in it, which
+// hold the strings of the last decode, so that a vector kept for reuse holds
+// none of them. A reusable vector, the only kind kept, nests only flat, row,
+// array and map vectors.
+void clearStringBuffers(velox::BaseVector& vector) {
+  const auto encoding = vector.encoding();
+  if (encoding == velox::VectorEncoding::Simple::FLAT) {
+    if (vector.typeKind() == velox::TypeKind::VARCHAR ||
+        vector.typeKind() == velox::TypeKind::VARBINARY) {
+      vector.asFlatVector<velox::StringView>()->clearStringBuffers();
+    }
+    return;
+  }
+  if (encoding == velox::VectorEncoding::Simple::ROW) {
+    for (const auto& child : vector.as<velox::RowVector>()->children()) {
+      if (child != nullptr) {
+        clearStringBuffers(*child);
+      }
+    }
+    return;
+  }
+  if (encoding == velox::VectorEncoding::Simple::ARRAY) {
+    if (const auto& elements = vector.as<velox::ArrayVector>()->elements();
+        elements != nullptr) {
+      clearStringBuffers(*elements);
+    }
+    return;
+  }
+  if (encoding == velox::VectorEncoding::Simple::MAP) {
+    const auto* map = vector.as<velox::MapVector>();
+    if (map->mapKeys() != nullptr) {
+      clearStringBuffers(*map->mapKeys());
+    }
+    if (map->mapValues() != nullptr) {
+      clearStringBuffers(*map->mapValues());
+    }
+  }
 }
 
 // Decodes a stripe's selected rows into a vector and converts them to entries
@@ -126,11 +167,22 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
                                         : nullptr;
   }
 
-  // Releases the stripe that the materializer holds and frees the output of
-  // the last decode, so that an idle iterator holds neither.
+  // Releases the stripe that the materializer holds, so that an idle iterator
+  // holds no stripe. Keeps the output of the last get for the next one when
+  // nothing else holds it, without its string buffers, because a caller that
+  // resets the iterator after each get, as a cached Get iterator does, would
+  // otherwise create and free the output for every get. A get decodes the
+  // rows of one key, and a MultiGet runs one get per key, so the kept output
+  // holds the buffers of one key's rows, not of a batch. The next get's
+  // prepareRows() resizes it and clears its string views, which point into the
+  // dropped buffers.
   void reset() {
     releaseStripe();
-    rows_.reset();
+    if (rows_ == nullptr || !velox::BaseVector::recursivelyReusable(rows_)) {
+      rows_.reset();
+      return;
+    }
+    clearStringBuffers(*rows_);
   }
 
   // Unbinds the stream reader from the stripe that the materializer holds, and
@@ -364,7 +416,8 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
   // Decodes the stripes, built for the first stripe and kept until the
   // materializer is destroyed.
   std::unique_ptr<StripeDecoder> stripeDecoder_;
-  // The output of the last Get, reused when the entry decoder released it.
+  // The output of the last Get, reused when the entry decoder released it,
+  // also across reset().
   velox::VectorPtr rows_;
   // Track the time spent decoding stripes, and converting their rows into
   // entries.
