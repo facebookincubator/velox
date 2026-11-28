@@ -398,24 +398,24 @@ uint32_t FsstEncodingView::read(
   if (addStringBuffer != nullptr) {
     // Takes the rows of the chunks that are decoded already from them, and
     // neither decodes nor caches a chunk, so that what the read keeps does not
-    // depend on earlier reads.
-    std::vector<std::shared_ptr<const DecodedChunk>> chunks(
-        lastChunkIndex - firstChunkIndex + 1);
-    bool anyChunkDecoded{false};
+    // depend on earlier reads. 'chunks' stays empty when no chunk is decoded,
+    // so that decodeRanges() decodes every row without looking up its chunk.
+    std::vector<std::shared_ptr<const DecodedChunk>> chunks;
     {
       const auto decodedChunks = decodedChunks_.rlock();
-      for (uint32_t i{0}; i < chunks.size(); ++i) {
-        chunks[i] = (*decodedChunks)[firstChunkIndex + i];
-        anyChunkDecoded |= chunks[i] != nullptr;
+      for (auto chunkIndex = firstChunkIndex; chunkIndex <= lastChunkIndex;
+           ++chunkIndex) {
+        const auto& chunk = (*decodedChunks)[chunkIndex];
+        if (chunk == nullptr) {
+          continue;
+        }
+        if (chunks.empty()) {
+          chunks.resize(lastChunkIndex - firstChunkIndex + 1);
+        }
+        chunks[chunkIndex - firstChunkIndex] = chunk;
       }
     }
-    decodeRanges(
-        ranges,
-        anyChunkDecoded
-            ? std::span<const std::shared_ptr<const DecodedChunk>>{chunks}
-            : std::span<const std::shared_ptr<const DecodedChunk>>{},
-        addStringBuffer,
-        values);
+    decodeRanges(ranges, chunks, addStringBuffer, values);
     return numRows;
   }
 
