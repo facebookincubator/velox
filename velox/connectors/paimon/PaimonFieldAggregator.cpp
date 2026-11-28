@@ -79,8 +79,8 @@ int32_t compareValues(
   }
 }
 
-// Base of the functions that pick an input value. Keeps a reference to the
-// row of the value.
+// Base of the functions that pick an input value. Keeps a pointer to the input
+// vector and the index of the value instead of copying the value.
 class PickAggregator : public PaimonFieldAggregator {
  public:
   PickAggregator(std::string function, std::string column)
@@ -99,6 +99,10 @@ class PickAggregator : public PaimonFieldAggregator {
   }
 
   void write(vector_size_t row, BaseVector& output) const override {
+    // The accumulator is null when the function:
+    // - took no value of the key, e.g. 'min' when every value is null;
+    // - took a null value, e.g. 'last_value' when the last value is null;
+    // - had its value cleared by a retract, e.g. 'last_value'.
     if (vector_ == nullptr) {
       output.setNull(row, true);
       return;
@@ -130,7 +134,11 @@ class PickAggregator : public PaimonFieldAggregator {
     vector_ = nullptr;
   }
 
+  // Paimon name of the function, for error messages.
   const std::string function_;
+  // Name of the column the aggregator merges, for error messages. A retract
+  // that the function cannot undo names the 'fields.<column>.ignore-retract'
+  // option of the column.
   const std::string column_;
 
  private:
@@ -138,7 +146,10 @@ class PickAggregator : public PaimonFieldAggregator {
   vector_size_t row_{0};
 };
 
-// FieldPrimaryKeyAgg: takes every value, retracted or not.
+// FieldPrimaryKeyAgg, the function of the primary key columns: takes the last
+// value as 'last_value' does, but a retract takes its value too instead of
+// clearing it. All rows of a key hold the same primary key values, so the
+// merged row keeps them whatever the row kinds are.
 class PrimaryKeyAggregator final : public PickAggregator {
  public:
   using PickAggregator::PickAggregator;
@@ -275,7 +286,9 @@ class ValueAggregator : public PaimonFieldAggregator {
     return input.asUnchecked<SimpleVector<T>>()->valueAt(row);
   }
 
+  // Paimon name of the function, for error messages.
   const std::string function_;
+  // Name of the column the aggregator merges, for error messages.
   const std::string column_;
   // Null when the accumulator is null.
   std::optional<T> value_;
@@ -324,6 +337,17 @@ T javaNegate(T value) {
     return static_cast<T>(U{0} - static_cast<U>(value));
   } else {
     return -value;
+  }
+}
+
+// Java wraps the minimum value divided by -1 around to itself. An integer
+// 'right' must not be 0.
+template <typename T>
+T javaDivide(T left, T right) {
+  if constexpr (std::is_integral_v<T>) {
+    return right == -1 ? javaNegate(left) : static_cast<T>(left / right);
+  } else {
+    return left / right;
   }
 }
 
@@ -379,20 +403,10 @@ class ProductAggregator final : public ValueAggregator<T> {
           0,
           "Paimon aggregate function product cannot retract a zero: {}",
           this->column_);
-      // Java wraps the minimum value divided by -1 around to itself.
-      this->value_ = *value == -1 ? javaNegate(*this->value_)
-                                  : static_cast<T>(*this->value_ / *value);
-    } else {
-      this->value_ = *this->value_ / *value;
     }
+    this->value_ = javaDivide(*this->value_, *value);
   }
 };
-
-// Returns true if 'value' has more digits than 'precision'.
-bool exceedsPrecision(int128_t value, uint8_t precision) {
-  return value >= DecimalUtil::kPowersOfTen[precision] ||
-      value <= -DecimalUtil::kPowersOfTen[precision];
-}
 
 // FieldSumAgg for decimals, as Paimon Java's DecimalUtils.add and subtract
 // do. Decimals of precision up to 18 add as longs and return null only on
@@ -426,9 +440,9 @@ class DecimalSumAggregator final : public ValueAggregator<T> {
       return;
     }
     if (!this->value_.has_value()) {
-      this->value_ = exceedsPrecision(*value, precision_)
-          ? std::nullopt
-          : std::optional<T>(-*value);
+      this->value_ = DecimalUtil::valueInPrecisionRange(*value, precision_)
+          ? std::optional<T>(-*value)
+          : std::nullopt;
       return;
     }
     T result;
@@ -442,62 +456,14 @@ class DecimalSumAggregator final : public ValueAggregator<T> {
     if constexpr (std::is_same_v<T, int64_t>) {
       return value;
     } else {
-      return exceedsPrecision(value, precision_) ? std::nullopt
-                                                 : std::optional<T>(value);
+      return DecimalUtil::valueInPrecisionRange(value, precision_)
+          ? std::optional<T>(value)
+          : std::nullopt;
     }
   }
 
   const uint8_t precision_;
 };
-
-int256_t toInt256(int128_t value) {
-  const bool negative = value < 0;
-  const auto magnitude = negative ? -static_cast<unsigned __int128>(value)
-                                  : static_cast<unsigned __int128>(value);
-  int256_t result = static_cast<uint64_t>(magnitude >> 64);
-  result <<= 64;
-  result |= static_cast<uint64_t>(magnitude);
-  return negative ? int256_t(-result) : result;
-}
-
-// Converts 'value', which must fit in 128 bits.
-int128_t toInt128(const int256_t& value) {
-  const bool negative = value < 0;
-  const int256_t magnitude = negative ? int256_t(-value) : value;
-  const auto high = static_cast<uint64_t>(magnitude >> 64);
-  const auto low =
-      static_cast<uint64_t>(magnitude & std::numeric_limits<uint64_t>::max());
-  const auto bits = (static_cast<unsigned __int128>(high) << 64) | low;
-  return negative ? -static_cast<int128_t>(bits) : static_cast<int128_t>(bits);
-}
-
-int256_t powerOfTen(uint8_t exponent) {
-  int256_t result = 1;
-  for (uint8_t i = 0; i < exponent; ++i) {
-    result *= 10;
-  }
-  return result;
-}
-
-// Divides and rounds half away from zero, as Java's RoundingMode.HALF_UP does.
-int256_t divideRoundHalfUp(const int256_t& dividend, const int256_t& divisor) {
-  int256_t quotient = dividend / divisor;
-  const int256_t remainder = dividend % divisor;
-  if (2 * boost::multiprecision::abs(remainder) >=
-      boost::multiprecision::abs(divisor)) {
-    quotient += (dividend < 0) != (divisor < 0) ? -1 : 1;
-  }
-  return quotient;
-}
-
-int256_t greatestCommonDivisor(int256_t left, int256_t right) {
-  while (right != 0) {
-    int256_t remainder = left % right;
-    left = std::move(right);
-    right = std::move(remainder);
-  }
-  return left;
-}
 
 // FieldProductAgg for decimals. Java multiplies and divides as BigDecimal and
 // rounds the result half up to the scale, which returns null when it exceeds
@@ -511,8 +477,8 @@ class DecimalProductAggregator final : public ValueAggregator<T> {
       uint8_t precision,
       uint8_t scale)
       : ValueAggregator<T>(std::move(function), std::move(column)),
-        limit_(powerOfTen(precision)),
-        scaleFactor_(powerOfTen(scale)) {}
+        limit_(toInt256(DecimalUtil::kPowersOfTen[precision])),
+        scaleFactor_(toInt256(DecimalUtil::kPowersOfTen[scale])) {}
 
   void add(const BaseVector& input, vector_size_t row) override {
     const auto value = this->read(input, row);
@@ -556,6 +522,51 @@ class DecimalProductAggregator final : public ValueAggregator<T> {
   }
 
  private:
+  static int256_t toInt256(int128_t value) {
+    const bool negative = value < 0;
+    const auto magnitude = negative ? -static_cast<unsigned __int128>(value)
+                                    : static_cast<unsigned __int128>(value);
+    int256_t result = static_cast<uint64_t>(magnitude >> 64);
+    result <<= 64;
+    result |= static_cast<uint64_t>(magnitude);
+    return negative ? int256_t(-result) : result;
+  }
+
+  // Converts 'value', which must fit in 128 bits.
+  static int128_t toInt128(const int256_t& value) {
+    const bool negative = value < 0;
+    const int256_t magnitude = negative ? int256_t(-value) : value;
+    const auto high = static_cast<uint64_t>(magnitude >> 64);
+    const auto low =
+        static_cast<uint64_t>(magnitude & std::numeric_limits<uint64_t>::max());
+    const auto bits = (static_cast<unsigned __int128>(high) << 64) | low;
+    return negative ? -static_cast<int128_t>(bits)
+                    : static_cast<int128_t>(bits);
+  }
+
+  // Divides and rounds half away from zero, as Java's RoundingMode.HALF_UP
+  // does.
+  static int256_t divideRoundHalfUp(
+      const int256_t& dividend,
+      const int256_t& divisor) {
+    int256_t quotient = dividend / divisor;
+    const int256_t remainder = dividend % divisor;
+    if (2 * boost::multiprecision::abs(remainder) >=
+        boost::multiprecision::abs(divisor)) {
+      quotient += (dividend < 0) != (divisor < 0) ? -1 : 1;
+    }
+    return quotient;
+  }
+
+  static int256_t greatestCommonDivisor(int256_t left, int256_t right) {
+    while (right != 0) {
+      int256_t remainder = left % right;
+      left = std::move(right);
+      right = std::move(remainder);
+    }
+    return left;
+  }
+
   std::optional<T> toValue(const int256_t& unscaled) const {
     if (boost::multiprecision::abs(unscaled) >= limit_) {
       return std::nullopt;

@@ -20,9 +20,12 @@
 namespace facebook::velox::connector::paimon {
 
 /// Merges one column over the rows of a key, as Paimon Java's FieldAggregator
-/// subclasses do. The accumulator is null when a key starts. Functions that
-/// pick an input value keep a reference to its row, so input vectors must stay
-/// alive until write().
+/// subclasses do. Each column has its own aggregator, and its methods take the
+/// vector of that column, not the rows of the table: 'input' holds the values
+/// of the column, and 'row' is the index of one value in it. The accumulator is
+/// null when a key starts. Functions that pick an input value keep a pointer to
+/// 'input' and the index instead of copying the value, so input vectors must
+/// stay alive until write().
 class PaimonFieldAggregator {
  public:
   /// Creates the aggregator of 'function' for column 'column' of type 'type'.
@@ -40,10 +43,10 @@ class PaimonFieldAggregator {
   /// Clears the accumulator and the state of the function for the next key.
   virtual void reset() = 0;
 
-  /// Merges row 'row' of 'input' into the accumulator.
+  /// Merges the value at 'row' of 'input' into the accumulator.
   virtual void add(const BaseVector& input, vector_size_t row) = 0;
 
-  /// Retracts row 'row' of 'input', which comes from a DELETE or
+  /// Retracts the value at 'row' of 'input', which comes from a DELETE or
   /// UPDATE_BEFORE row, from the accumulator. In a changelog, a retraction
   /// withdraws a row that an earlier change added. For example, when an order
   /// of 10 becomes 7, the changelog has an UPDATE_BEFORE row of 10 and an
@@ -52,13 +55,12 @@ class PaimonFieldAggregator {
   /// retractions.
   virtual void retract(const BaseVector& input, vector_size_t row) = 0;
 
-  /// Replaces the accumulator with row 'row' of 'input' and keeps the state of
-  /// the function, as Paimon Java does when a DELETE row replaces the merged
-  /// row of its key.
+  /// Replaces the accumulator with the value at 'row' of 'input' and keeps the
+  /// state of the function, as Paimon Java does when a DELETE row replaces the
+  /// merged row of its key.
   virtual void set(const BaseVector& input, vector_size_t row) = 0;
 
-  /// Writes the accumulator to row 'row' of 'output', a flat vector of the
-  /// column type.
+  /// Writes the accumulator at 'row' of 'output', a flat vector of the column.
   virtual void write(vector_size_t row, BaseVector& output) const = 0;
 };
 
