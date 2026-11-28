@@ -557,15 +557,27 @@ TEST_P(NimbleRowIteratorTest, entryIteratorStartsAtTheSelectedRows) {
   EXPECT_FALSE(iterator->valid());
 }
 
-// The row iterator keeps the decoded rows of a stripe after the decoder
-// converted them, to decode the next stripe into them, and frees them on
-// reset().
-TEST_P(NimbleRowIteratorTest, rowIteratorFreesTheDecodedRowsOnReset) {
-  writeResumeKeyTestData(/*rowsPerBatch=*/4, /*numBatches=*/3);
+// A get iterator keeps the output of its last get across reset(), so that a
+// caller that resets it after each get, as a cached Get iterator does, does
+// not create and free the output for every get. The kept output holds no
+// string buffers, so an idle iterator holds none of the strings that it
+// decoded.
+TEST_P(NimbleRowIteratorTest, rowIteratorKeepsTheOutputOfTheLastGetOnReset) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", VARCHAR()}});
+  const auto valueOf = [](int64_t key) {
+    return "a value too long to inline " + std::to_string(key);
+  };
+  writeData(
+      {vectorMaker_->rowVector(
+          {"key", "value"},
+          {vectorMaker_->flatVector<int64_t>({0, 1, 2}),
+           vectorMaker_->flatVector<std::string>(
+               {valueOf(0), valueOf(1), valueOf(2)})})},
+      {"key"});
 
   std::vector<Subfield> projectedSubfields;
   projectedSubfields.emplace_back("value");
-  std::vector<std::weak_ptr<velox::RowVector>> decodedRows;
+  std::vector<std::weak_ptr<velox::RowVector>> outputs;
   const auto decodeRows = compactRowDecoder();
   const auto iterator = createEntryIterator(
       projectedSubfields,
@@ -575,22 +587,45 @@ TEST_P(NimbleRowIteratorTest, rowIteratorFreesTheDecodedRowsOnReset) {
           folly::IOBufQueue& valueStorage,
           std::vector<std::string_view>& keys,
           std::vector<std::string_view>& values) {
-        decodedRows.emplace_back(rows);
+        outputs.emplace_back(rows);
         decodeRows(rows, keyCursor, keyStorage, valueStorage, keys, values);
       },
       NimbleIterator::Options{.forGet = true});
-  iterator->seekToFirst();
+  const auto expectGet = [&](int64_t key) {
+    iterator->seek(makePointLookup(rowType, {"key"}, key));
+    ASSERT_TRUE(iterator->valid());
+    const auto actual = velox::row::CompactRow::deserialize(
+        {iterator->value()}, ROW("value", VARCHAR()), leafPool_.get());
+    expectVectorRows(
+        actual,
+        vectorMaker_->rowVector(
+            {"value"},
+            {vectorMaker_->flatVector<std::string>({valueOf(key)})}));
+  };
+  const auto stringBuffersOf = [](const velox::RowVectorPtr& rows) {
+    return rows->childAt(0)->asFlatVector<velox::StringView>()->stringBuffers();
+  };
 
-  const auto actual = velox::row::CompactRow::deserialize(
-      {iterator->value()}, ROW("value", INTEGER()), leafPool_.get());
-  ASSERT_EQ(decodedRows.size(), 1);
-  EXPECT_FALSE(decodedRows[0].expired());
+  expectGet(1);
+  ASSERT_EQ(outputs.size(), 1);
+  {
+    // Weak references only, so that the materializer can reuse the output.
+    const auto output = outputs[0].lock();
+    ASSERT_NE(output, nullptr);
+    EXPECT_EQ(output->size(), 1);
+    EXPECT_FALSE(stringBuffersOf(output).empty());
+  }
+
   iterator->reset();
-  EXPECT_TRUE(decodedRows[0].expired());
-  expectVectorRows(
-      actual,
-      vectorMaker_->rowVector(
-          {"value"}, {vectorMaker_->flatVector<int32_t>({0})}));
+  {
+    const auto output = outputs[0].lock();
+    ASSERT_NE(output, nullptr);
+    EXPECT_TRUE(stringBuffersOf(output).empty());
+  }
+
+  expectGet(2);
+  ASSERT_EQ(outputs.size(), 2);
+  EXPECT_EQ(outputs[1].lock(), outputs[0].lock());
 }
 
 // The row iterator gives the decoder empty storages for every stripe, so that
@@ -1244,8 +1279,11 @@ TEST_P(NimbleRowIteratorTest, rowIteratorReusesTheOutputOfTheLastDecode) {
   EXPECT_EQ(outputs[5].lock(), outputs[4].lock());
   EXPECT_EQ(outputs[6].lock(), outputs[4].lock());
 
+  // A get after reset() reuses the output too.
   iterator->reset();
-  EXPECT_TRUE(outputs[6].expired());
+  expectGet(2);
+  ASSERT_EQ(outputs.size(), 8);
+  EXPECT_EQ(outputs[7].lock(), outputs[4].lock());
 
   // A scan releases decoded rows after KV conversion.
   outputs.clear();
