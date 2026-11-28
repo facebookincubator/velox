@@ -37,7 +37,6 @@ namespace facebook::velox::connector::paimon {
 class PaimonFieldMergeSplitReader : public PaimonSplitReader {
  public:
   PaimonFieldMergeSplitReader(
-      const std::shared_ptr<const connector::FileConnectorSplit>& fileSplit,
       std::shared_ptr<const PaimonConnectorSplit> paimonSplit,
       const std::shared_ptr<const PaimonTableHandle>& tableHandle,
       const std::unordered_map<std::string, connector::FileColumnHandlePtr>*
