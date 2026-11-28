@@ -130,7 +130,6 @@ PaimonDataSource::createSplitReader() {
     if (paimonTableHandle_->mergeOptions().mergeEngine ==
         PaimonMergeEngine::kAggregation) {
       return std::make_unique<PaimonFieldMergeSplitReader>(
-          split_,
           paimonSplit_,
           paimonTableHandle_,
           &partitionKeys_,
@@ -145,7 +144,6 @@ PaimonDataSource::createSplitReader() {
           fileScanState_->scanSpec);
     }
     return std::make_unique<PaimonMergeSplitReader>(
-        split_,
         paimonSplit_,
         paimonTableHandle_,
         &partitionKeys_,
@@ -161,7 +159,6 @@ PaimonDataSource::createSplitReader() {
   }
 
   return std::make_unique<PaimonSplitReader>(
-      split_,
       paimonSplit_,
       paimonTableHandle_,
       &partitionKeys_,

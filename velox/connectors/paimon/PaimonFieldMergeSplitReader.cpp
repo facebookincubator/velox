@@ -85,7 +85,6 @@ std::unique_ptr<PaimonMergeFunction> makeMergeFunction(
 } // namespace
 
 PaimonFieldMergeSplitReader::PaimonFieldMergeSplitReader(
-    const std::shared_ptr<const connector::FileConnectorSplit>& fileSplit,
     std::shared_ptr<const PaimonConnectorSplit> paimonSplit,
     const std::shared_ptr<const PaimonTableHandle>& tableHandle,
     const std::unordered_map<std::string, connector::FileColumnHandlePtr>*
@@ -100,7 +99,6 @@ PaimonFieldMergeSplitReader::PaimonFieldMergeSplitReader(
     folly::Executor* executor,
     const std::shared_ptr<common::ScanSpec>& scanSpec)
     : PaimonSplitReader(
-          fileSplit,
           paimonSplit,
           tableHandle,
           partitionKeys,

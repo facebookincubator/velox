@@ -60,7 +60,6 @@ class MergeTableHandle final : public connector::FileTableHandle {
 } // namespace
 
 PaimonSplitReader::PaimonSplitReader(
-    const std::shared_ptr<const connector::FileConnectorSplit>& fileSplit,
     std::shared_ptr<const PaimonConnectorSplit> paimonSplit,
     const std::shared_ptr<const PaimonTableHandle>& tableHandle,
     const std::unordered_map<std::string, connector::FileColumnHandlePtr>*
@@ -75,7 +74,7 @@ PaimonSplitReader::PaimonSplitReader(
     folly::Executor* executor,
     const std::shared_ptr<common::ScanSpec>& scanSpec)
     : connector::FileSplitReader(
-          fileSplit,
+          /*fileSplit=*/nullptr,
           tableHandle,
           partitionKeys,
           connectorQueryCtx,
@@ -97,6 +96,9 @@ PaimonSplitReader::PaimonSplitReader(
   for (const auto& dataFile : dataFiles) {
     fileSplits_.emplace_back(makeFileConnectorSplit(*paimonSplit_, dataFile));
   }
+  // The base reader starts with the first file. Its constructor only stores
+  // the split, so the split is set here instead.
+  fileSplit_ = fileSplits_.front();
 }
 
 void PaimonSplitReader::prepareSplit(
