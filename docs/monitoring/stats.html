@@ -450,6 +450,46 @@ merge.</p></td>
 </tbody>
 </table>
 </section>
+<section id="pythoncall">
+<h2>PythonCall<a class="headerlink" href="#pythoncall" title="Link to this heading">¶</a></h2>
+<p>These stats are reported only by PythonCall operator.</p>
+<table class="docutils align-default">
+<colgroup>
+<col style="width: 40.0%" />
+<col style="width: 20.0%" />
+<col style="width: 40.0%" />
+</colgroup>
+<thead>
+<tr class="row-odd"><th class="head"><p>Stats</p></th>
+<th class="head"><p>Unit</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>pythonNumFunctions</p></td>
+<td></td>
+<td><p>The number of distinct Python functions the worker runs. Each driver’s worker reports it, so
+the max, not the sum, is the node’s count.</p></td>
+</tr>
+<tr class="row-odd"><td><p>pythonUnpickleWallNanos</p></td>
+<td><p>nanos</p></td>
+<td><p>The time the worker took to unpickle the functions and the modules they import.</p></td>
+</tr>
+<tr class="row-even"><td><p>pythonFunctionWallNanos</p></td>
+<td><p>nanos</p></td>
+<td><p>The time the worker spent in the functions, per batch.</p></td>
+</tr>
+<tr class="row-odd"><td><p>pythonWorkerCpuNanos</p></td>
+<td><p>nanos</p></td>
+<td><p>The CPU time of the worker process, user and system.</p></td>
+</tr>
+<tr class="row-even"><td><p>pythonWorkerPeakMemoryBytes</p></td>
+<td><p>bytes</p></td>
+<td><p>The peak resident memory of the worker process.</p></td>
+</tr>
+</tbody>
+</table>
+</section>
 <section id="spilling">
 <h2>Spilling<a class="headerlink" href="#spilling" title="Link to this heading">¶</a></h2>
 <p>These stats are reported by operators that support spilling.</p>
@@ -927,6 +967,7 @@ and by column.</p></td>
 </li>
 <li><a class="reference internal" href="#lookupindexjoin">LookupIndexJoin</a></li>
 <li><a class="reference internal" href="#merge">Merge</a></li>
+<li><a class="reference internal" href="#pythoncall">PythonCall</a></li>
 <li><a class="reference internal" href="#spilling">Spilling</a></li>
 <li><a class="reference internal" href="#shuffle">Shuffle</a></li>
 <li><a class="reference internal" href="#prefixsort">PrefixSort</a></li>
