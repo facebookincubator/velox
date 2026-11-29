@@ -104,7 +104,9 @@ class NimbleIterator {
     /// Builds the lookup structures of an encoding view when it is created, so
     /// that later reads of the view are faster. A scan reads many rows of each
     /// stripe and benefits. A point lookup reads one row and does better
-    /// without them. See Encoding::Options::cacheEncodingView.
+    /// without them, so a get iterator (forGet) binds each stripe without them
+    /// and binds a stripe with them once a later get reads the held stripe.
+    /// See Encoding::Options::cacheEncodingView.
     bool cacheEncodingView{true};
 
     /// Serves point lookups: the row iterator keeps the stripe of its last

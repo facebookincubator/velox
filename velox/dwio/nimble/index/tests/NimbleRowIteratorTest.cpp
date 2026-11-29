@@ -1319,6 +1319,68 @@ TEST_P(NimbleRowIteratorTest, rowIteratorReusesTheOutputOfTheLastDecode) {
   EXPECT_TRUE(outputs[2].expired());
 }
 
+// A get iterator binds a stripe without cached encoding views, and binds it
+// again with them only when a later get reads the held stripe, so that a stripe
+// that one get reads builds no cached structures. Without cacheEncodingView, no
+// binding caches them.
+DEBUG_ONLY_TEST_P(
+    NimbleRowIteratorTest,
+    getIteratorCachesEncodingViewsOfStripesReadAgain) {
+  writeResumeKeyTestData(/*rowsPerBatch=*/4, /*numBatches=*/3);
+
+  const bool wasEnabled = velox::common::testutil::TestValue::enabled();
+  velox::common::testutil::TestValue::enable();
+  auto restoreTestValue = folly::makeGuard([&] {
+    if (!wasEnabled) {
+      velox::common::testutil::TestValue::disable();
+    }
+  });
+  std::vector<bool> bindings;
+  SCOPED_TESTVALUE_SET(
+      "facebook::nimble::StripeMaterializer::bindStreams",
+      std::function<void(bool*)>([&](bool* cacheEncodingView) {
+        bindings.emplace_back(*cacheEncodingView);
+      }));
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  std::vector<Subfield> projectedSubfields;
+  projectedSubfields.emplace_back("value");
+  const auto iterator = createRowIterator(
+      projectedSubfields, NimbleIterator::Options{.forGet = true});
+  const auto expectGet = [&](int64_t key) {
+    iterator->seek(makePointLookup(rowType, {"key"}, key));
+    ASSERT_TRUE(iterator->valid());
+    const auto actual = velox::row::CompactRow::deserialize(
+        {iterator->value()}, ROW("value", INTEGER()), leafPool_.get());
+    expectVectorRows(
+        actual,
+        vectorMaker_->rowVector(
+            {"value"},
+            {vectorMaker_->flatVector<int32_t>(
+                {static_cast<int32_t>(key * 10)})}));
+  };
+  const bool cached = currentTestParam().cacheEncodingView;
+
+  // The first get of a stripe binds it without cached views.
+  expectGet(1);
+  EXPECT_EQ(bindings, std::vector<bool>({false}));
+  // The second get of the held stripe binds it again with them, and the gets
+  // after it read the stripe as it is.
+  expectGet(2);
+  expectGet(0);
+  EXPECT_EQ(
+      bindings,
+      cached ? std::vector<bool>({false, true}) : std::vector<bool>({false}));
+  // A get of another stripe binds that stripe without them.
+  bindings.clear();
+  expectGet(5);
+  EXPECT_EQ(bindings, std::vector<bool>({false}));
+  // reset() releases the stripe, so the next get binds it without them.
+  bindings.clear();
+  iterator->reset();
+  expectGet(6);
+  EXPECT_EQ(bindings, std::vector<bool>({false}));
+}
+
 // The kept stripe holds memory until the iterator resets, so that an idle
 // iterator holds no stripe.
 TEST_P(NimbleRowIteratorTest, rowIteratorFreesTheKeptStripeOnReset) {
