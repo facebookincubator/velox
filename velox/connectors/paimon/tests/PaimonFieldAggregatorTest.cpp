@@ -15,6 +15,7 @@
  */
 #include "velox/connectors/paimon/PaimonFieldAggregator.h"
 
+#include <folly/String.h>
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -2006,13 +2007,137 @@ TEST_F(PaimonFieldAggregatorTest, nestedPartialUpdate) {
   }
 }
 
+// rbm32 and rbm64 OR the bitmaps of a key with PaimonRoaringBitmap, which
+// PaimonRoaringBitmapTest tests. Expected bytes are Paimon Java 1.4.1's.
+TEST_F(PaimonFieldAggregatorTest, roaringBitmaps) {
+  struct TestParam {
+    std::string function;
+    std::string accumulator;
+    std::string input;
+    std::string expected;
+    // Expected bytes of addReversed.
+    std::string expectedReversed;
+
+    std::string debugString() const {
+      return function;
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      // {0, 1, 2} ORed with {10}: an array stays an array.
+      {"rbm32",
+       "3a300000010000000000020010000000000001000200",
+       "3a3000000100000000000000100000000a00",
+       "3a3000000100000000000300100000000000010002000a00",
+       "3a3000000100000000000300100000000000010002000a00"},
+      // A new key goes into the tree and the store of the accumulator.
+      {"rbm64",
+       "01010000000000000004000000000000000000000000000000000001000000fe"
+       "01000000010201000000010001000000000000000000000000000000",
+       "01010000000000000004000000000001000000000000000000000001000000fe"
+       "01000000010201000000000001000000000000000000000000000000",
+       "0102000000000000000002000200000000010004000000000000000000000000"
+       "000000000004000000000001000000010000000000000001000000fe02000000"
+       "0102010000000100010201000000000002000000000000000000000001000000",
+       "0102000000000000000002000200000000010004000000000000000000010000"
+       "000000000004000000000001000000000000000000000001000000fe02000000"
+       "0102010000000000010201000000010002000000000000000000000001000000"},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto input = makeFlatVector<std::string>(
+        {folly::unhexlify(testData.accumulator),
+         folly::unhexlify(testData.input)},
+        VARBINARY());
+    test::assertEqualVectors(
+        makeFlatVector<std::string>(
+            {folly::unhexlify(testData.expected)}, VARBINARY()),
+        aggregate(testData.function, input, {add(0), add(1)}));
+    // FieldAggregator.aggReversed ORs the accumulator into the input.
+    test::assertEqualVectors(
+        makeFlatVector<std::string>(
+            {folly::unhexlify(testData.expectedReversed)}, VARBINARY()),
+        aggregate(testData.function, input, {add(0), addReversed(1)}));
+  }
+}
+
+// A null bitmap keeps the other as it is, and rbm32 and rbm64 cannot retract.
+TEST_F(PaimonFieldAggregatorTest, roaringBitmapNullsAndRetract) {
+  // A bitmap of {1} that Java would write with an offset header: a merge
+  // would rewrite it.
+  const auto bitmap = folly::unhexlify("3a3000000100000000000000100000000100");
+  for (const std::string function : {"rbm32", "rbm64"}) {
+    SCOPED_TRACE(function);
+    const auto input = makeNullableFlatVector<std::string>(
+        {std::nullopt, bitmap}, VARBINARY());
+    test::assertEqualVectors(
+        makeFlatVector<std::string>({bitmap}, VARBINARY()),
+        aggregate(function, input, {add(0), add(1)}));
+    test::assertEqualVectors(
+        makeFlatVector<std::string>({bitmap}, VARBINARY()),
+        aggregate(function, input, {add(1), add(0)}));
+    test::assertEqualVectors(
+        makeNullableFlatVector<std::string>({std::nullopt}, VARBINARY()),
+        aggregate(function, input, {add(0)}));
+    VELOX_ASSERT_USER_THROW(
+        aggregate(function, input, {add(1), retract(1)}),
+        fmt::format(
+            "Paimon aggregate function {} cannot retract a row unless "
+            "'fields.c.ignore-retract' is true",
+            function));
+  }
+}
+
+// A bitmap that is not a bitmap fails with the error of the bitmap, and one
+// that ends early fails in the stream that reads it.
+TEST_F(PaimonFieldAggregatorTest, roaringBitmapErrors) {
+  struct TestParam {
+    std::string function;
+    // A valid bitmap of the function.
+    std::string valid;
+    // A bitmap that Java fails to deserialize.
+    std::string invalid;
+    std::string expectedError;
+
+    std::string debugString() const {
+      return function;
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"rbm32",
+       "3a3000000100000000000000100000000100",
+       "00000000",
+       "Unknown cookie: 0"},
+      {"rbm64",
+       "01010000000000000004000000000000000000000000000000000001000000fe01"
+       "000000010201000000010001000000000000000000000000000000",
+       "01010000000000000009000000",
+       "Unknown node type: 9"},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto input = makeFlatVector<std::string>(
+        {folly::unhexlify(testData.valid),
+         folly::unhexlify(testData.invalid),
+         ""},
+        VARBINARY());
+    VELOX_ASSERT_USER_THROW(
+        aggregate(testData.function, input, {add(0), add(1)}),
+        testData.expectedError);
+    VELOX_ASSERT_RUNTIME_THROW(
+        aggregate(testData.function, input, {add(0), add(2)}),
+        "Reading past end of BufferInputStream");
+  }
+}
+
 TEST_F(PaimonFieldAggregatorTest, unsupported) {
   VELOX_ASSERT_USER_THROW(
       PaimonFieldAggregator::create(makeAggregation("Sum"), "c", BIGINT()),
       "Unknown Paimon aggregate function: Sum");
   VELOX_ASSERT_THROW(
-      PaimonFieldAggregator::create(makeAggregation("rbm32"), "c", VARBINARY()),
-      "Paimon merge-on-read does not support the aggregate function: rbm32");
+      PaimonFieldAggregator::create(
+          makeAggregation("hll_sketch"), "c", VARBINARY()),
+      "Paimon merge-on-read does not support the aggregate function: "
+      "hll_sketch");
   struct TestParam {
     std::string function;
     TypePtr type;
@@ -2051,6 +2176,8 @@ TEST_F(PaimonFieldAggregatorTest, unsupported) {
       {"merge_map_with_keytime", MAP(BIGINT(), ROW("a", VARCHAR()))},
       {"nested_update", MAP(BIGINT(), ROW("a", VARCHAR()))},
       {"nested_update", ARRAY(BIGINT())},
+      {"rbm32", BIGINT()},
+      {"rbm64", VARCHAR()},
   };
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());

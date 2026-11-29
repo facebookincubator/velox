@@ -15,6 +15,7 @@
  */
 #include "velox/connectors/paimon/PaimonFieldAggregator.h"
 
+#include "velox/connectors/paimon/aggregate/BitmapAggregators.h"
 #include "velox/connectors/paimon/aggregate/CollectionAggregators.h"
 #include "velox/connectors/paimon/aggregate/PickAggregators.h"
 #include "velox/connectors/paimon/aggregate/ValueAggregators.h"
@@ -73,10 +74,12 @@ std::unique_ptr<PaimonFieldAggregator> createAggregator(
           aggregate::createCollectionAggregator(aggregation, column, type)) {
     return aggregator;
   }
+  if (auto aggregator =
+          aggregate::createBitmapAggregator(function, column, type)) {
+    return aggregator;
+  }
   for (const auto* name :
-       {PaimonAggregateFunction::kRoaringBitmap32,
-        PaimonAggregateFunction::kRoaringBitmap64,
-        PaimonAggregateFunction::kHllSketch,
+       {PaimonAggregateFunction::kHllSketch,
         PaimonAggregateFunction::kThetaSketch}) {
     if (function == name) {
       VELOX_NYI(

@@ -24,6 +24,7 @@
 #include <folly/json.h>
 #include <gtest/gtest.h>
 
+#include "velox/common/encode/Base64.h"
 #include "velox/connectors/ConnectorRegistry.h"
 #include "velox/connectors/paimon/PaimonColumnHandle.h"
 #include "velox/connectors/paimon/PaimonConnector.h"
@@ -184,6 +185,8 @@ Variant toVariant(const folly::dynamic& json, const TypePtr& type) {
       return Variant(json.asDouble());
     case TypeKind::VARCHAR:
       return Variant(json.asString());
+    case TypeKind::VARBINARY:
+      return Variant::binary(encoding::Base64::decode(json.asString()));
     case TypeKind::ARRAY: {
       std::vector<Variant> elements;
       for (const auto& element : json) {
@@ -362,6 +365,10 @@ TEST_F(PaimonGoldenTableTest, javaTables) {
       // A merge split of an aggregation table whose collection functions order
       // their results as Java's HashSet and HashMap do, with retracts.
       "aggregation_collections",
+      // A merge split of an aggregation table whose Roaring bitmaps merge into
+      // arrays, runs and a tree of 64-bit keys, with a single-row key and nulls
+      // that keep a bitmap stored without runOptimize.
+      "aggregation_bitmaps",
       // A merge split of a partial-update table.
       "partial_update",
       // A merge split of a partial-update table that skips DELETE and
