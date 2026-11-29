@@ -1,0 +1,44 @@
+{
+  "schemaId" : 0,
+  "columns" : [ {
+    "name" : "id",
+    "type" : "bigint",
+    "id" : 0
+  }, {
+    "name" : "g",
+    "type" : "bigint",
+    "id" : 1
+  }, {
+    "name" : "items",
+    "type" : "array<struct<k:int,v:string>>",
+    "id" : 2
+  }, {
+    "name" : "swapped",
+    "type" : "array<struct<k:int,v:string>>",
+    "id" : 5
+  }, {
+    "name" : "attrs",
+    "type" : "map<string,int>",
+    "id" : 8
+  }, {
+    "name" : "e",
+    "type" : "string",
+    "id" : 9
+  } ],
+  "primaryKeys" : [ "id" ],
+  "partitionKeys" : [ ],
+  "options" : {
+    "fields.g.sequence-group" : "items,swapped,attrs",
+    "fields.swapped.ignore-retract" : "true",
+    "fields.items.aggregate-function" : "collect",
+    "write-only" : "true",
+    "fields.swapped.aggregate-function" : "collect",
+    "manifest.format" : "parquet",
+    "fields.items.distinct" : "true",
+    "bucket" : "1",
+    "fields.attrs.aggregate-function" : "merge_map",
+    "merge-engine" : "partial-update",
+    "file.format" : "nimble",
+    "fields.swapped.distinct" : "true"
+  }
+}

@@ -711,6 +711,163 @@ TEST_F(PaimonTableHandleTest, fieldAggregations) {
       "aggregation.remove-record-on-delete");
 }
 
+// The 'fields.<column>.*' options of aggregate functions, which Paimon Java's
+// CoreOptions reads only for the functions that take them.
+TEST_F(PaimonTableHandleTest, fieldAggregationOptions) {
+  const auto make = [](std::unordered_map<std::string, std::string> options) {
+    options.emplace("merge-engine", "aggregation");
+    return PaimonTableHandle(
+        "test-paimon",
+        "orders",
+        0,
+        ROW({{"id", BIGINT()}, {"a", VARCHAR()}, {"b", VARCHAR()}}),
+        {1, 2, 3},
+        PaimonTableType::kPrimaryKey,
+        /*partitionKeys=*/{},
+        std::move(options),
+        /*subfieldFilters=*/{},
+        /*remainingFilter=*/nullptr,
+        /*filterColumnHandles=*/{},
+        /*sampleRate=*/1.0,
+        /*dbName=*/"",
+        /*primaryKeys=*/{"id"});
+  };
+  {
+    const auto handle = make({
+        {"fields.a.aggregate-function", "listagg"},
+        {"fields.a.distinct", "TRUE"},
+        {"fields.a.list-agg-delimiter", ";"},
+        {"fields.b.aggregate-function", "collect"},
+        {"fields.b.distinct", "true"},
+        {"fields.b.list-agg-delimiter", ";"},
+    });
+    const auto& aggregations = handle.mergeOptions().fieldAggregations;
+    EXPECT_TRUE(aggregations.at("a").distinct);
+    EXPECT_EQ(aggregations.at("a").listAggDelimiter, ";");
+    EXPECT_TRUE(aggregations.at("b").distinct);
+    EXPECT_EQ(aggregations.at("b").listAggDelimiter, ",");
+    EXPECT_FALSE(aggregations.at("id").distinct);
+  }
+  {
+    // An empty delimiter stays empty.
+    const auto handle = make({
+        {"fields.a.aggregate-function", "listagg"},
+        {"fields.a.list-agg-delimiter", ""},
+    });
+    EXPECT_EQ(
+        handle.mergeOptions().fieldAggregations.at("a").listAggDelimiter, "");
+  }
+  {
+    // Like Java's String.split, the nested key drops trailing empty fields,
+    // and Java trims the field names.
+    const auto handle = make({
+        {"fields.a.aggregate-function", "nested_update"},
+        {"fields.a.nested-key", " k1 , k2,,"},
+        {"fields.a.count-limit", "+10"},
+        {"fields.a.distinct", "yes"},
+        {"fields.b.aggregate-function", "merge_map_with_keytime"},
+        {"fields.b.ts-field", "updated"},
+        {"fields.b.nested-key", "k"},
+        {"fields.b.count-limit", "x"},
+    });
+    const auto& aggregations = handle.mergeOptions().fieldAggregations;
+    EXPECT_EQ(
+        aggregations.at("a").nestedKey, (std::vector<std::string>{"k1", "k2"}));
+    EXPECT_EQ(aggregations.at("a").countLimit, 10);
+    EXPECT_FALSE(aggregations.at("a").distinct);
+    EXPECT_FALSE(aggregations.at("a").tsField.has_value());
+    EXPECT_EQ(aggregations.at("b").tsField, "updated");
+    EXPECT_TRUE(aggregations.at("b").nestedKey.empty());
+    EXPECT_EQ(
+        aggregations.at("b").countLimit, std::numeric_limits<int32_t>::max());
+  }
+  {
+    // Only nested_update takes a count limit, which is the largest int by
+    // default.
+    const auto handle = make({
+        {"fields.a.aggregate-function", "nested_partial_update"},
+        {"fields.a.nested-key", "k"},
+        {"fields.a.count-limit", "x"},
+        {"fields.b.aggregate-function", "nested_update"},
+    });
+    const auto& aggregations = handle.mergeOptions().fieldAggregations;
+    EXPECT_EQ(aggregations.at("a").nestedKey, (std::vector<std::string>{"k"}));
+    EXPECT_EQ(
+        aggregations.at("a").countLimit, std::numeric_limits<int32_t>::max());
+    EXPECT_EQ(
+        aggregations.at("b").countLimit, std::numeric_limits<int32_t>::max());
+  }
+  VELOX_ASSERT_USER_THROW(
+      make(
+          {{"fields.a.aggregate-function", "collect"},
+           {"fields.a.distinct", "yes"}}),
+      "Paimon table option must be true or false: fields.a.distinct");
+
+  // Java's Integer.parseInt parses the count limit. The magnitude of a number
+  // out of range fails once it passes 2^31, the magnitude of the smallest int.
+  struct TestParam {
+    std::string countLimit;
+    std::optional<int32_t> expected;
+    // Prefix of the error of a number out of range.
+    std::string errorPrefix;
+
+    std::string debugString() const {
+      return fmt::format("countLimit '{}'", countLimit);
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"10", 10, ""},
+      {"-1", -1, ""},
+      {"007", 7, ""},
+      {"2147483647", std::numeric_limits<int32_t>::max(), ""},
+      {"-2147483648", std::numeric_limits<int32_t>::min(), ""},
+      {"2147483648", std::nullopt, "(2147483648 vs. 2147483647) "},
+      {"-2147483649", std::nullopt, "(2147483649 vs. 2147483648) "},
+      {"99999999999999999999", std::nullopt, "(9999999999 vs. 2147483648) "},
+      {"", std::nullopt, ""},
+      {"-", std::nullopt, ""},
+      {"1.5", std::nullopt, ""},
+      {"1x", std::nullopt, ""},
+      {" 1", std::nullopt, ""},
+      {"1 ", std::nullopt, ""},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto makeHandle = [&]() {
+      return make(
+          {{"fields.a.aggregate-function", "nested_update"},
+           {"fields.a.count-limit", testData.countLimit}});
+    };
+    if (!testData.expected.has_value()) {
+      VELOX_ASSERT_USER_THROW(
+          makeHandle(),
+          testData.errorPrefix +
+              "Paimon table option must be an integer: fields.a.count-limit");
+      continue;
+    }
+    EXPECT_EQ(
+        makeHandle().mergeOptions().fieldAggregations.at("a").countLimit,
+        *testData.expected);
+  }
+}
+
+TEST_F(PaimonTableHandleTest, fieldOptionNames) {
+  EXPECT_EQ(
+      PaimonTableOptions::fieldAggregateFunction("a"),
+      "fields.a.aggregate-function");
+  EXPECT_EQ(
+      PaimonTableOptions::fieldIgnoreRetract("a"), "fields.a.ignore-retract");
+  EXPECT_EQ(PaimonTableOptions::fieldDistinct("a"), "fields.a.distinct");
+  EXPECT_EQ(
+      PaimonTableOptions::fieldListAggDelimiter("a"),
+      "fields.a.list-agg-delimiter");
+  EXPECT_EQ(PaimonTableOptions::fieldNestedKey("a"), "fields.a.nested-key");
+  EXPECT_EQ(PaimonTableOptions::fieldCountLimit("a"), "fields.a.count-limit");
+  EXPECT_EQ(PaimonTableOptions::fieldTsField("a"), "fields.a.ts-field");
+  // Java keeps the column name as is, dots included.
+  EXPECT_EQ(PaimonTableOptions::fieldDistinct("s.x"), "fields.s.x.distinct");
+}
+
 // Partial-update options as Paimon Java's PartialUpdateMergeFunction.Factory
 // parses and checks them.
 TEST_F(PaimonTableHandleTest, partialUpdateOptions) {

@@ -53,10 +53,22 @@ velox_add_library(
   PaimonFieldAggregator.cpp
   PaimonMergeFunction.cpp
   PaimonPartialUpdateMergeFunction.cpp
+  aggregate/AggregatorErrors.cpp
+  aggregate/CollectionAggregators.cpp
+  aggregate/JavaHashMap.cpp
+  aggregate/JavaValues.cpp
+  aggregate/PickAggregators.cpp
+  aggregate/ValueAggregators.cpp
   HEADERS
   PaimonFieldAggregator.h
   PaimonMergeFunction.h
   PaimonPartialUpdateMergeFunction.h
+  aggregate/AggregatorErrors.h
+  aggregate/CollectionAggregators.h
+  aggregate/JavaHashMap.h
+  aggregate/JavaValues.h
+  aggregate/PickAggregators.h
+  aggregate/ValueAggregators.h
 )
 
 velox_link_libraries(

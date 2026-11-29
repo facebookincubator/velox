@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include "velox/connectors/paimon/PaimonTableHandle.h"
 #include "velox/vector/BaseVector.h"
 
 namespace facebook::velox::connector::paimon {
@@ -23,20 +24,19 @@ namespace facebook::velox::connector::paimon {
 /// subclasses do. Each column has its own aggregator, and its methods take the
 /// vector of that column, not the rows of the table: 'input' holds the values
 /// of the column, and 'row' is the index of one value in it. The accumulator is
-/// null when a key starts. Functions that pick an input value keep a pointer to
-/// 'input' and the index instead of copying the value, so input vectors must
-/// stay alive until write().
+/// null when a key starts. Functions keep references to the input values they
+/// take instead of copying them, so input vectors must stay alive until
+/// write().
 class PaimonFieldAggregator {
  public:
-  /// Creates the aggregator of 'function' for column 'column' of type 'type'.
-  /// 'ignoreRetract' makes DELETE and UPDATE_BEFORE rows keep the accumulator.
-  /// Throws a user error for an unknown function or a type the function does
-  /// not take.
+  /// Creates the aggregator of 'aggregation' for column 'column' of type
+  /// 'type'. Its 'ignoreRetract' makes DELETE and UPDATE_BEFORE rows keep the
+  /// accumulator. Throws a user error for an unknown function, a type the
+  /// function does not take or an option it rejects.
   static std::unique_ptr<PaimonFieldAggregator> create(
-      const std::string& function,
+      const PaimonTableHandle::MergeOptions::FieldAggregation& aggregation,
       const std::string& column,
-      const TypePtr& type,
-      bool ignoreRetract);
+      const TypePtr& type);
 
   virtual ~PaimonFieldAggregator() = default;
 

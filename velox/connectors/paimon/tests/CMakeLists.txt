@@ -46,6 +46,9 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
 
   add_executable(
     velox_paimon_merge_function_test
+    AggregatorErrorsTest.cpp
+    JavaHashMapTest.cpp
+    JavaValuesTest.cpp
     PaimonFieldAggregatorTest.cpp
     PaimonMergeFunctionTest.cpp
   )

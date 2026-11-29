@@ -4450,6 +4450,124 @@ TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadAggregationInterleavedKeys) {
   }
 }
 
+// Collection functions write the arrays and maps of merged keys into batches
+// that also hold the arrays and maps of single-row keys, copied from the files.
+TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadCollectionsAcrossBatches) {
+  auto queryCtx = core::QueryCtx::create();
+  const auto config = std::make_shared<config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{});
+  auto context = queryContextBuilder(queryCtx.get())
+                     .sessionProperties(config.get())
+                     .build();
+  const auto rowType = ROW(
+      {{"id", BIGINT()},
+       {"items", ARRAY(BIGINT())},
+       {"attrs", MAP(BIGINT(), BIGINT())}});
+  const auto table = makePaimonTableHandle(
+      rowType,
+      /*subfieldFilters=*/{},
+      /*remainingFilter=*/nullptr,
+      /*partitionNames=*/{},
+      /*filterColumns=*/{},
+      {{"merge-engine", "aggregation"},
+       {"fields.items.aggregate-function", "collect"},
+       {"fields.attrs.aggregate-function", "merge_map"}},
+      PaimonTableType::kPrimaryKey,
+      /*primaryKeys=*/{"id"});
+  // File 'step - 1' holds the keys below 50 divisible by 'step', each with
+  // items [10 * id + step] and attrs {step: id}. The last file retracts the
+  // first item and the attr of key 1 of its even keys.
+  constexpr int64_t kNumKeys = 50;
+  constexpr int32_t kNumFiles = 3;
+  std::vector<RowVectorPtr> inputs;
+  std::vector<std::vector<int64_t>> sequenceNumbers;
+  std::vector<std::vector<PaimonRowKind>> rowKinds;
+  for (int64_t step = 1; step <= kNumFiles; ++step) {
+    std::vector<int64_t> ids;
+    std::vector<std::vector<int64_t>> items;
+    std::vector<std::vector<std::pair<int64_t, std::optional<int64_t>>>> attrs;
+    sequenceNumbers.emplace_back();
+    rowKinds.emplace_back();
+    for (int64_t id = 0; id < kNumKeys; id += step) {
+      const bool retract = step == kNumFiles && id % 2 == 0;
+      const auto attrKey = retract ? 1 : step;
+      ids.push_back(id);
+      items.push_back({10 * id + attrKey});
+      attrs.push_back({{attrKey, id}});
+      sequenceNumbers.back().push_back(100 * (step - 1) + id);
+      rowKinds.back().push_back(
+          retract ? PaimonRowKind::kUpdateBefore : PaimonRowKind::kInsert);
+    }
+    inputs.push_back(makeRowVector(
+        {"id", "items", "attrs"},
+        {makeFlatVector<int64_t>(ids),
+         makeArrayVector<int64_t>(items),
+         makeMapVector<int64_t, int64_t>(attrs)}));
+  }
+  std::vector<int64_t> expectedIds;
+  std::vector<std::vector<int64_t>> expectedItems;
+  std::vector<std::vector<std::pair<int64_t, std::optional<int64_t>>>>
+      expectedAttrs;
+  for (int64_t id = 0; id < kNumKeys; ++id) {
+    expectedIds.push_back(id);
+    if (id % 6 == 0) {
+      expectedItems.push_back({10 * id + 2});
+      expectedAttrs.push_back({{2, id}});
+    } else if (id % 2 == 0) {
+      expectedItems.push_back({10 * id + 1, 10 * id + 2});
+      expectedAttrs.push_back({{1, id}, {2, id}});
+    } else if (id % 3 == 0) {
+      expectedItems.push_back({10 * id + 1, 10 * id + 3});
+      expectedAttrs.push_back({{1, id}, {3, id}});
+    } else {
+      expectedItems.push_back({10 * id + 1});
+      expectedAttrs.push_back({{1, id}});
+    }
+  }
+  const auto expected = makeRowVector(
+      {"id", "items", "attrs"},
+      {makeFlatVector<int64_t>(expectedIds),
+       makeArrayVector<int64_t>(expectedItems),
+       makeMapVector<int64_t, int64_t>(expectedAttrs)});
+  for (auto format : fileFormats()) {
+    SCOPED_TRACE(dwio::common::FileFormatName::toName(format));
+    const auto files = makeFilePaths(kNumFiles);
+    std::vector<PaimonDataFile> dataFiles;
+    dataFiles.reserve(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      dataFiles.push_back(writePrimaryKeyFile(
+          files[i]->getPath(),
+          inputs[i],
+          sequenceNumbers[i],
+          format,
+          rowKinds[i]));
+    }
+    auto source = ConnectorRegistry::tryGet(kPaimonConnectorId)
+                      ->createDataSource(
+                          rowType,
+                          table,
+                          makePaimonColumnHandles(rowType),
+                          context.get());
+    source->addSplit(makePaimonSplit(
+        dataFiles,
+        PaimonTableType::kPrimaryKey,
+        /*rawConvertible=*/false));
+    std::vector<RowVectorPtr> results;
+    ContinueFuture future = ContinueFuture::makeEmpty();
+    for (;;) {
+      auto result = source->next(7, future);
+      ASSERT_TRUE(result.has_value());
+      if (*result == nullptr) {
+        break;
+      }
+      ASSERT_LE((*result)->size(), 7);
+      results.push_back(
+          std::static_pointer_cast<RowVector>(BaseVector::copy(**result)));
+    }
+    ASSERT_TRUE(exec::test::assertEqualResults({expected}, results));
+  }
+}
+
 // Partition columns of an aggregated split come from the split, and a filter on
 // a partition column skips the split. A raw split read after an aggregated one
 // reads its columns from its file again.
