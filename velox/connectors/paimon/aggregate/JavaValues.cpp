@@ -442,7 +442,7 @@ int32_t compareValues(
     case TypeKind::FUNCTION:
     case TypeKind::OPAQUE:
     case TypeKind::INVALID:
-      // Neither min and max nor the tree bins of a JavaHashMap compare these
+      // Neither min and max nor the tree bins of a PaimonHashMap compare these
       // types.
       VELOX_UNREACHABLE();
     default:

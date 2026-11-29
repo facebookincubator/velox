@@ -13,13 +13,13 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "velox/connectors/paimon/aggregate/JavaHashMap.h"
+#include "velox/connectors/paimon/PaimonHashMap.h"
 
 #include "velox/common/base/Exceptions.h"
 
-namespace facebook::velox::connector::paimon::aggregate {
+namespace facebook::velox::connector::paimon {
 
-std::pair<int32_t, bool> JavaHashMap::put(int32_t key) {
+std::pair<int32_t, bool> PaimonHashMap::put(int32_t key) {
   const auto hash = spread(key);
   if (table_.empty()) {
     resize();
@@ -62,7 +62,7 @@ std::pair<int32_t, bool> JavaHashMap::put(int32_t key) {
   return {node, true};
 }
 
-std::pair<int32_t, bool> JavaHashMap::computeIfAbsent(int32_t key) {
+std::pair<int32_t, bool> PaimonHashMap::computeIfAbsent(int32_t key) {
   const auto hash = spread(key);
   int32_t binCount{0};
   int32_t tree{kNoNode};
@@ -102,7 +102,7 @@ std::pair<int32_t, bool> JavaHashMap::computeIfAbsent(int32_t key) {
   return {static_cast<int32_t>(nodes_.size()) - 1, true};
 }
 
-int32_t JavaHashMap::get(int32_t key) const {
+int32_t PaimonHashMap::get(int32_t key) const {
   if (table_.empty()) {
     return kNoNode;
   }
@@ -129,7 +129,7 @@ int32_t JavaHashMap::get(int32_t key) const {
   return kNoNode;
 }
 
-void JavaHashMap::remove(int32_t key) {
+void PaimonHashMap::remove(int32_t key) {
   if (table_.empty()) {
     return;
   }
@@ -168,7 +168,7 @@ void JavaHashMap::remove(int32_t key) {
   --size_;
 }
 
-std::vector<int32_t> JavaHashMap::nodes() const {
+std::vector<int32_t> PaimonHashMap::nodes() const {
   std::vector<int32_t> nodes;
   nodes.reserve(size_);
   for (const auto first : table_) {
@@ -179,17 +179,17 @@ std::vector<int32_t> JavaHashMap::nodes() const {
   return nodes;
 }
 
-int32_t JavaHashMap::keyOf(int32_t node) const {
+int32_t PaimonHashMap::keyOf(int32_t node) const {
   return nodes_[node].key;
 }
 
-int32_t JavaHashMap::spread(int32_t key) const {
+int32_t PaimonHashMap::spread(int32_t key) const {
   const auto hash =
       static_cast<uint32_t>(keys_.isNull(key) ? 0 : keys_.hashCode(key));
   return static_cast<int32_t>(hash ^ (hash >> 16));
 }
 
-bool JavaHashMap::sameKey(int32_t stored, int32_t key) const {
+bool PaimonHashMap::sameKey(int32_t stored, int32_t key) const {
   if (stored == key) {
     return true;
   }
@@ -201,26 +201,26 @@ bool JavaHashMap::sameKey(int32_t stored, int32_t key) const {
   return keys_.equals(key, stored);
 }
 
-bool JavaHashMap::matches(int32_t node, int32_t hash, int32_t key) const {
+bool PaimonHashMap::matches(int32_t node, int32_t hash, int32_t key) const {
   return nodes_[node].hash == hash && sameKey(nodes_[node].key, key);
 }
 
-bool JavaHashMap::comparableKey(int32_t key) const {
+bool PaimonHashMap::comparableKey(int32_t key) const {
   return !keys_.isNull(key) && keys_.comparable();
 }
 
-int32_t JavaHashMap::compareComparables(int32_t key, int32_t other) const {
+int32_t PaimonHashMap::compareComparables(int32_t key, int32_t other) const {
   return keys_.isNull(other) ? 0 : keys_.compareTo(key, other);
 }
 
-int32_t JavaHashMap::tieBreakOrder(int32_t key, int32_t other) const {
+int32_t PaimonHashMap::tieBreakOrder(int32_t key, int32_t other) const {
   if (keys_.isNull(key)) {
     return -1;
   }
   return keys_.isNull(other) ? 1 : -1;
 }
 
-int32_t JavaHashMap::newNode(int32_t hash, int32_t key, int32_t next) {
+int32_t PaimonHashMap::newNode(int32_t hash, int32_t key, int32_t next) {
   Node node;
   node.hash = hash;
   node.key = key;
@@ -229,7 +229,7 @@ int32_t JavaHashMap::newNode(int32_t hash, int32_t key, int32_t next) {
   return static_cast<int32_t>(nodes_.size()) - 1;
 }
 
-void JavaHashMap::resize() {
+void PaimonHashMap::resize() {
   const auto oldCapacity = static_cast<int32_t>(table_.size());
   int32_t newCapacity;
   if (oldCapacity > 0) {
@@ -288,7 +288,7 @@ void JavaHashMap::resize() {
   table_ = std::move(table);
 }
 
-void JavaHashMap::treeifyBin(int32_t hash) {
+void PaimonHashMap::treeifyBin(int32_t hash) {
   const auto capacity = static_cast<int32_t>(table_.size());
   if (capacity < kMinTreeifyCapacity) {
     resize();
@@ -309,14 +309,14 @@ void JavaHashMap::treeifyBin(int32_t hash) {
   treeify(table_, first);
 }
 
-int32_t JavaHashMap::root(int32_t node) const {
+int32_t PaimonHashMap::root(int32_t node) const {
   while (nodes_[node].parent != kNoNode) {
     node = nodes_[node].parent;
   }
   return node;
 }
 
-void JavaHashMap::moveRootToFront(std::vector<int32_t>& table, int32_t root) {
+void PaimonHashMap::moveRootToFront(std::vector<int32_t>& table, int32_t root) {
   if (root == kNoNode || table.empty()) {
     return;
   }
@@ -342,7 +342,7 @@ void JavaHashMap::moveRootToFront(std::vector<int32_t>& table, int32_t root) {
   nodes_[root].prev = kNoNode;
 }
 
-int32_t JavaHashMap::find(int32_t start, int32_t hash, int32_t key) const {
+int32_t PaimonHashMap::find(int32_t start, int32_t hash, int32_t key) const {
   auto p = start;
   do {
     const auto left = nodes_[p].left;
@@ -372,12 +372,12 @@ int32_t JavaHashMap::find(int32_t start, int32_t hash, int32_t key) const {
   return kNoNode;
 }
 
-int32_t JavaHashMap::getTreeNode(int32_t first, int32_t hash, int32_t key)
+int32_t PaimonHashMap::getTreeNode(int32_t first, int32_t hash, int32_t key)
     const {
   return find(nodes_[first].parent != kNoNode ? root(first) : first, hash, key);
 }
 
-void JavaHashMap::treeify(std::vector<int32_t>& table, int32_t first) {
+void PaimonHashMap::treeify(std::vector<int32_t>& table, int32_t first) {
   int32_t root{kNoNode};
   for (auto x = first, next = kNoNode; x != kNoNode; x = next) {
     next = nodes_[x].next;
@@ -420,13 +420,13 @@ void JavaHashMap::treeify(std::vector<int32_t>& table, int32_t first) {
   moveRootToFront(table, root);
 }
 
-void JavaHashMap::untreeify(int32_t first) {
+void PaimonHashMap::untreeify(int32_t first) {
   for (auto e = first; e != kNoNode; e = nodes_[e].next) {
     nodes_[e].tree = false;
   }
 }
 
-int32_t JavaHashMap::putTreeVal(int32_t first, int32_t hash, int32_t key) {
+int32_t PaimonHashMap::putTreeVal(int32_t first, int32_t hash, int32_t key) {
   bool searched{false};
   const auto root = nodes_[first].parent != kNoNode ? this->root(first) : first;
   for (auto p = root;;) {
@@ -477,7 +477,7 @@ int32_t JavaHashMap::putTreeVal(int32_t first, int32_t hash, int32_t key) {
   }
 }
 
-void JavaHashMap::removeTreeNode(int32_t node) {
+void PaimonHashMap::removeTreeNode(int32_t node) {
   const auto index =
       (static_cast<int32_t>(table_.size()) - 1) & nodes_[node].hash;
   auto first = table_[index];
@@ -590,7 +590,7 @@ void JavaHashMap::removeTreeNode(int32_t node) {
   moveRootToFront(table_, newRoot);
 }
 
-void JavaHashMap::split(
+void PaimonHashMap::split(
     std::vector<int32_t>& table,
     int32_t first,
     int32_t index,
@@ -642,7 +642,7 @@ void JavaHashMap::split(
   }
 }
 
-int32_t JavaHashMap::rotateLeft(int32_t root, int32_t p) {
+int32_t PaimonHashMap::rotateLeft(int32_t root, int32_t p) {
   int32_t r;
   if (p != kNoNode && (r = nodes_[p].right) != kNoNode) {
     const auto rl = nodes_[r].left;
@@ -666,7 +666,7 @@ int32_t JavaHashMap::rotateLeft(int32_t root, int32_t p) {
   return root;
 }
 
-int32_t JavaHashMap::rotateRight(int32_t root, int32_t p) {
+int32_t PaimonHashMap::rotateRight(int32_t root, int32_t p) {
   int32_t l;
   if (p != kNoNode && (l = nodes_[p].left) != kNoNode) {
     const auto lr = nodes_[l].right;
@@ -690,7 +690,7 @@ int32_t JavaHashMap::rotateRight(int32_t root, int32_t p) {
   return root;
 }
 
-int32_t JavaHashMap::balanceInsertion(int32_t root, int32_t x) {
+int32_t PaimonHashMap::balanceInsertion(int32_t root, int32_t x) {
   nodes_[x].red = true;
   for (;;) {
     auto xp = nodes_[x].parent;
@@ -753,7 +753,7 @@ int32_t JavaHashMap::balanceInsertion(int32_t root, int32_t x) {
   }
 }
 
-int32_t JavaHashMap::balanceDeletion(int32_t root, int32_t x) {
+int32_t PaimonHashMap::balanceDeletion(int32_t root, int32_t x) {
   for (;;) {
     if (x == kNoNode || x == root) {
       return root;
@@ -855,4 +855,4 @@ int32_t JavaHashMap::balanceDeletion(int32_t root, int32_t x) {
   }
 }
 
-} // namespace facebook::velox::connector::paimon::aggregate
+} // namespace facebook::velox::connector::paimon
