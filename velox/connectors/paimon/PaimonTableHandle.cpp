@@ -17,8 +17,11 @@
 
 #include <fmt/ranges.h>
 #include <folly/String.h>
+#include <folly/container/F14Map.h>
+#include <folly/container/F14Set.h>
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <unordered_set>
 
 namespace facebook::velox::connector::paimon {
@@ -105,11 +108,267 @@ std::string parseChangelogProducer(std::string_view value) {
   return lower;
 }
 
+bool contains(const std::vector<std::string>& names, const std::string& name) {
+  return std::find(names.begin(), names.end(), name) != names.end();
+}
+
+// Splits a list option as Java's String.split(",") does: drops trailing empty
+// fields, and returns a value without commas whole.
+std::vector<std::string> splitList(std::string_view value) {
+  if (value.find(',') == std::string_view::npos) {
+    return {std::string(value)};
+  }
+  std::vector<std::string_view> pieces;
+  folly::split(',', value, pieces);
+  // Not folly::split's 'ignoreEmpty', which also drops empty fields in the
+  // middle. Java keeps those, so 'a,,b' fails as an unknown column.
+  while (!pieces.empty() && pieces.back().empty()) {
+    pieces.pop_back();
+  }
+  return {pieces.begin(), pieces.end()};
+}
+
+using FieldAggregation = PaimonTableHandle::MergeOptions::FieldAggregation;
+using SequenceGroup = PaimonTableHandle::MergeOptions::SequenceGroup;
+
+// Returns the 'fields.<column>.aggregate-function' option, or else the
+// 'fields.default-aggregate-function' option, if either is set.
+std::optional<std::string> aggregateFunctionOption(
+    const std::string& column,
+    const std::unordered_map<std::string, std::string>& options) {
+  if (auto it =
+          options.find(PaimonTableOptions::fieldAggregateFunction(column));
+      it != options.end()) {
+    return it->second;
+  }
+  if (auto it =
+          options.find(PaimonTableOptions::kFieldsDefaultAggregateFunction);
+      it != options.end()) {
+    return it->second;
+  }
+  return std::nullopt;
+}
+
+// Returns the aggregation of 'column' by 'function', with the
+// 'fields.<column>.ignore-retract' option.
+FieldAggregation makeFieldAggregation(
+    std::string function,
+    const std::string& column,
+    const std::unordered_map<std::string, std::string>& options) {
+  FieldAggregation aggregation;
+  aggregation.function = std::move(function);
+  const auto ignoreRetractKey = PaimonTableOptions::fieldIgnoreRetract(column);
+  if (auto it = options.find(ignoreRetractKey); it != options.end()) {
+    aggregation.ignoreRetract =
+        parseBooleanOption(ignoreRetractKey, it->second);
+  }
+  return aggregation;
+}
+
+// Resolves the aggregate function of every column of an aggregation table as
+// Paimon Java's AggregateMergeFunction.getAggFuncName does.
+std::unordered_map<std::string, FieldAggregation> parseFieldAggregations(
+    const RowTypePtr& rowType,
+    const std::vector<std::string>& primaryKeys,
+    const std::vector<std::string>& sequenceFields,
+    const std::unordered_map<std::string, std::string>& options) {
+  std::unordered_map<std::string, FieldAggregation> fieldAggregations;
+  for (const auto& name : rowType->names()) {
+    std::string function;
+    if (contains(sequenceFields, name)) {
+      function = PaimonAggregateFunction::kLastValue;
+    } else if (contains(primaryKeys, name)) {
+      function = PaimonAggregateFunction::kPrimaryKey;
+    } else {
+      function = aggregateFunctionOption(name, options)
+                     .value_or(PaimonAggregateFunction::kLastNonNullValue);
+    }
+    fieldAggregations.emplace(
+        name, makeFieldAggregation(std::move(function), name, options));
+  }
+  return fieldAggregations;
+}
+
+// Parses the 'fields.<sequence fields>.sequence-group' options of a
+// partial-update table as Paimon Java's PartialUpdateMergeFunction.Factory
+// does. Java takes the options in hash order, which decides the group of a
+// column in more than one group, so such a column fails here.
+std::vector<SequenceGroup> parseSequenceGroups(
+    const RowTypePtr& rowType,
+    const std::unordered_map<std::string, std::string>& options) {
+  constexpr std::string_view kPrefix{"fields."};
+  constexpr std::string_view kSuffix{".sequence-group"};
+  std::vector<std::string> keys;
+  for (const auto& [key, _] : options) {
+    if (key.size() > kPrefix.size() + kSuffix.size() &&
+        key.starts_with(kPrefix) && key.ends_with(kSuffix)) {
+      keys.push_back(key);
+    }
+  }
+  std::sort(keys.begin(), keys.end());
+  const auto checkColumn = [&](const std::string& name) {
+    VELOX_USER_CHECK(
+        rowType->containsChild(name),
+        "Unknown Paimon sequence group column: {}",
+        name);
+  };
+  std::vector<SequenceGroup> groups;
+  // Index in 'groups' of the group of each column.
+  folly::F14FastMap<std::string, size_t> columnGroups;
+  for (const auto& key : keys) {
+    const auto index = groups.size();
+    SequenceGroup group;
+    group.sequenceFields = splitList(
+        std::string_view(key).substr(
+            kPrefix.size(), key.size() - kPrefix.size() - kSuffix.size()));
+    // Only a key of commas, such as 'fields.,.sequence-group', has none. Such a
+    // group would compare no rows and never update its columns.
+    VELOX_USER_CHECK(
+        !group.sequenceFields.empty(),
+        "Paimon sequence group must have a sequence field: {}",
+        key);
+    for (const auto& name : group.sequenceFields) {
+      checkColumn(name);
+    }
+    for (auto& name : splitList(options.at(key))) {
+      checkColumn(name);
+      // A sequence field that its own group lists stays a sequence field, as
+      // in Paimon Java.
+      if (contains(group.sequenceFields, name)) {
+        continue;
+      }
+      VELOX_USER_CHECK(
+          columnGroups.emplace(name, index).second,
+          "Paimon sequence groups define a column more than once: {}",
+          name);
+      group.fields.push_back(std::move(name));
+    }
+    for (const auto& name : group.sequenceFields) {
+      const auto [it, inserted] = columnGroups.emplace(name, index);
+      if (!inserted) {
+        VELOX_USER_CHECK_EQ(
+            it->second,
+            index,
+            "Paimon sequence groups define a column more than once: {}",
+            name);
+      }
+    }
+    groups.push_back(std::move(group));
+  }
+  return groups;
+}
+
+// Resolves the aggregate functions of a partial-update table as Paimon Java's
+// PartialUpdateMergeFunction.getAggFuncName does.
+std::unordered_map<std::string, FieldAggregation>
+parsePartialUpdateAggregations(
+    const RowTypePtr& rowType,
+    const std::vector<std::string>& primaryKeys,
+    const std::vector<SequenceGroup>& sequenceGroups,
+    const std::unordered_map<std::string, std::string>& options) {
+  folly::F14FastSet<std::string> sequenceFields;
+  folly::F14FastSet<std::string> groupColumns;
+  for (const auto& group : sequenceGroups) {
+    sequenceFields.insert(
+        group.sequenceFields.begin(), group.sequenceFields.end());
+    groupColumns.insert(group.fields.begin(), group.fields.end());
+  }
+  std::unordered_map<std::string, FieldAggregation> fieldAggregations;
+  for (const auto& name : rowType->names()) {
+    if (sequenceFields.count(name) > 0) {
+      continue;
+    }
+    std::string function;
+    if (contains(primaryKeys, name)) {
+      function = PaimonAggregateFunction::kPrimaryKey;
+    } else {
+      auto option = aggregateFunctionOption(name, options);
+      if (!option.has_value()) {
+        continue;
+      }
+      if (groupColumns.count(name) == 0) {
+        VELOX_USER_CHECK_EQ(
+            *option,
+            PaimonAggregateFunction::kLastNonNullValue,
+            "Paimon partial-update column takes an aggregate function "
+            "outside of a sequence group: {}",
+            name);
+      }
+      function = std::move(*option);
+    }
+    fieldAggregations.emplace(
+        name, makeFieldAggregation(std::move(function), name, options));
+  }
+  return fieldAggregations;
+}
+
+// Parses the options of a partial-update table into 'mergeOptions' and checks
+// them as Paimon Java's PartialUpdateMergeFunction.Factory does.
+void parsePartialUpdateOptions(
+    const RowTypePtr& rowType,
+    const std::vector<std::string>& primaryKeys,
+    const std::unordered_map<std::string, std::string>& options,
+    PaimonTableHandle::MergeOptions& mergeOptions) {
+  if (auto it =
+          options.find(PaimonTableOptions::kPartialUpdateRemoveRecordOnDelete);
+      it != options.end()) {
+    mergeOptions.partialUpdateRemoveRecordOnDelete =
+        parseBooleanOption(it->first, it->second);
+  }
+  mergeOptions.sequenceGroups = parseSequenceGroups(rowType, options);
+  mergeOptions.fieldAggregations = parsePartialUpdateAggregations(
+      rowType, primaryKeys, mergeOptions.sequenceGroups, options);
+
+  const auto removeRecordIt = options.find(
+      PaimonTableOptions::kPartialUpdateRemoveRecordOnSequenceGroup);
+  if (mergeOptions.partialUpdateRemoveRecordOnDelete) {
+    VELOX_USER_CHECK(
+        !mergeOptions.ignoreDelete,
+        "Paimon table options '{}' and '{}' cannot both be true",
+        PaimonTableOptions::kIgnoreDelete,
+        PaimonTableOptions::kPartialUpdateRemoveRecordOnDelete);
+  }
+  if (removeRecordIt != options.end()) {
+    VELOX_USER_CHECK(
+        !mergeOptions.ignoreDelete,
+        "Paimon table option '{}' cannot be set when '{}' is true",
+        PaimonTableOptions::kPartialUpdateRemoveRecordOnSequenceGroup,
+        PaimonTableOptions::kIgnoreDelete);
+  }
+  if (mergeOptions.partialUpdateRemoveRecordOnDelete) {
+    VELOX_USER_CHECK(
+        mergeOptions.sequenceGroups.empty(),
+        "Paimon table option '{}' cannot be true for a table with sequence "
+        "groups",
+        PaimonTableOptions::kPartialUpdateRemoveRecordOnDelete);
+  }
+  if (removeRecordIt == options.end()) {
+    return;
+  }
+  for (auto& name : splitList(removeRecordIt->second)) {
+    const bool sequenceField = std::any_of(
+        mergeOptions.sequenceGroups.begin(),
+        mergeOptions.sequenceGroups.end(),
+        [&](const auto& group) {
+          return contains(group.sequenceFields, name);
+        });
+    VELOX_USER_CHECK(
+        sequenceField,
+        "Paimon table option '{}' names a column that is not a sequence "
+        "field: {}",
+        PaimonTableOptions::kPartialUpdateRemoveRecordOnSequenceGroup,
+        name);
+    mergeOptions.partialUpdateRemoveRecordOnSequenceGroup.push_back(
+        std::move(name));
+  }
+}
+
 // Parses the merge-on-read options of a primary-key table as Paimon Java's
 // CoreOptions does, and checks them as its SchemaValidation does.
 PaimonTableHandle::MergeOptions parseMergeOptions(
     PaimonTableType tableType,
     const RowTypePtr& rowType,
+    const std::vector<std::string>& primaryKeys,
     const std::unordered_map<std::string, std::string>& options) {
   PaimonTableHandle::MergeOptions mergeOptions;
   if (tableType != PaimonTableType::kPrimaryKey) {
@@ -187,10 +446,38 @@ PaimonTableHandle::MergeOptions parseMergeOptions(
       mergeOptions.needLookup |= parseBooleanOption(key, it->second);
     }
   }
+
+  if (mergeOptions.mergeEngine == PaimonMergeEngine::kAggregation ||
+      mergeOptions.mergeEngine == PaimonMergeEngine::kPartialUpdate) {
+    if (auto it =
+            options.find(PaimonTableOptions::kAggregationRemoveRecordOnDelete);
+        it != options.end()) {
+      mergeOptions.aggregationRemoveRecordOnDelete =
+          parseBooleanOption(it->first, it->second);
+    }
+  }
+  if (mergeOptions.mergeEngine == PaimonMergeEngine::kAggregation) {
+    mergeOptions.fieldAggregations = parseFieldAggregations(
+        rowType, primaryKeys, mergeOptions.sequenceFields, options);
+  }
+  if (mergeOptions.mergeEngine == PaimonMergeEngine::kPartialUpdate) {
+    parsePartialUpdateOptions(rowType, primaryKeys, options, mergeOptions);
+  }
   return mergeOptions;
 }
 
 } // namespace
+
+// static
+std::string PaimonTableOptions::fieldAggregateFunction(
+    std::string_view column) {
+  return fmt::format("fields.{}.aggregate-function", column);
+}
+
+// static
+std::string PaimonTableOptions::fieldIgnoreRetract(std::string_view column) {
+  return fmt::format("fields.{}.ignore-retract", column);
+}
 
 PaimonTableHandle::PaimonTableHandle(
     std::string connectorId,
@@ -226,7 +513,8 @@ PaimonTableHandle::PaimonTableHandle(
       primaryKeys_(std::move(primaryKeys)),
       nonPartitionPrimaryKeys_(
           checkPrimaryKeys(tableType_, rowType_, primaryKeys_, partitionKeys_)),
-      mergeOptions_(parseMergeOptions(tableType_, rowType_, options_)) {
+      mergeOptions_(
+          parseMergeOptions(tableType_, rowType_, primaryKeys_, options_)) {
   VELOX_USER_CHECK_GE(schemaId_, 0, "Paimon schema ID must be nonnegative");
   VELOX_USER_CHECK_EQ(
       fieldIds_.size(),

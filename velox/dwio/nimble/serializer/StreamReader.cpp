@@ -21,6 +21,7 @@
 #include <utility>
 
 #include <folly/ScopeGuard.h>
+#include <folly/coro/BlockingWait.h>
 
 #include "velox/common/Casts.h"
 #include "velox/common/base/BitUtil.h"
@@ -51,12 +52,12 @@ void validateFieldReaderOffsets(
       "Projection and FieldReader stream offsets must match");
 }
 
-// Validates one request and builds its dense source-to-output mapping.
-std::vector<velox::BaseVector::CopyRange> makeOutputRanges(
+// Checks that 'output' is of 'outputType', and that 'ranges' are non-empty,
+// ordered and disjoint. Returns the number of rows that the ranges select.
+uint64_t validateRead(
     const velox::TypePtr& outputType,
     std::span<const RowRange> ranges,
-    velox::vector_size_t outputOffset,
-    velox::VectorPtr& output) {
+    const velox::VectorPtr& output) {
   NIMBLE_CHECK_NOT_NULL(output);
   NIMBLE_CHECK(
       output->type()->equivalent(*outputType),
@@ -64,7 +65,6 @@ std::vector<velox::BaseVector::CopyRange> makeOutputRanges(
       output->type()->toString(),
       outputType->toString());
   NIMBLE_CHECK(!ranges.empty(), "Read ranges must not be empty");
-  NIMBLE_CHECK_GE(outputOffset, 0, "Output offset must be non-negative");
 
   uint64_t numReadRows{0};
   for (size_t i{0}; i < ranges.size(); ++i) {
@@ -84,7 +84,17 @@ std::vector<velox::BaseVector::CopyRange> makeOutputRanges(
         "Read rows exceed the Velox vector row limit");
     numReadRows += numRows;
   }
+  return numReadRows;
+}
 
+// Validates one request and builds its dense source-to-output mapping.
+std::vector<velox::BaseVector::CopyRange> makeOutputRanges(
+    const velox::TypePtr& outputType,
+    std::span<const RowRange> ranges,
+    velox::vector_size_t outputOffset,
+    velox::VectorPtr& output) {
+  const auto numReadRows = validateRead(outputType, ranges, output);
+  NIMBLE_CHECK_GE(outputOffset, 0, "Output offset must be non-negative");
   const auto outputEnd = static_cast<uint64_t>(outputOffset) + numReadRows;
   NIMBLE_CHECK_LE(
       outputEnd,
@@ -105,6 +115,73 @@ std::vector<velox::BaseVector::CopyRange> makeOutputRanges(
     nextOutputOffset += static_cast<velox::vector_size_t>(range.numRows());
   }
   return outputRanges;
+}
+
+// Checks that no two of 'outputRanges' write the same output row.
+void checkDisjointTargets(
+    std::span<const velox::BaseVector::CopyRange> outputRanges) {
+  const auto byTarget = [](const velox::BaseVector::CopyRange& lhs,
+                           const velox::BaseVector::CopyRange& rhs) {
+    return lhs.targetIndex < rhs.targetIndex;
+  };
+  const auto checkSortedTargets =
+      [](std::span<const velox::BaseVector::CopyRange> sortedRanges) {
+        for (size_t i{1}; i < sortedRanges.size(); ++i) {
+          NIMBLE_CHECK_LE(
+              sortedRanges[i - 1].targetIndex + sortedRanges[i - 1].count,
+              sortedRanges[i].targetIndex,
+              "Output ranges must not overlap");
+        }
+      };
+
+  // Sorts a copy only for targets out of order, so that ascending targets,
+  // such as those of contiguous rows, cost no allocation.
+  if (std::is_sorted(outputRanges.begin(), outputRanges.end(), byTarget)) {
+    checkSortedTargets(outputRanges);
+    return;
+  }
+  std::vector<velox::BaseVector::CopyRange> sortedRanges{
+      outputRanges.begin(), outputRanges.end()};
+  std::sort(sortedRanges.begin(), sortedRanges.end(), byTarget);
+  checkSortedTargets(sortedRanges);
+}
+
+// Validates one request whose rows 'outputRanges' place in 'output', one range
+// per source range. The FieldReaders of timestamps and nested types pair output
+// range i with source range i and ignore its source index, while those of
+// other scalars copy from the source index. The source indices must therefore
+// count the decoded rows in order, so that both agree.
+void validateOutputRanges(
+    const velox::TypePtr& outputType,
+    std::span<const RowRange> sourceRanges,
+    std::span<const velox::BaseVector::CopyRange> outputRanges,
+    const velox::VectorPtr& output) {
+  validateRead(outputType, sourceRanges, output);
+  NIMBLE_CHECK_EQ(
+      outputRanges.size(),
+      sourceRanges.size(),
+      "Output ranges must pair with the source ranges");
+  velox::vector_size_t numPrecedingRows{0};
+  for (size_t i{0}; i < outputRanges.size(); ++i) {
+    const auto& outputRange = outputRanges[i];
+    NIMBLE_CHECK_EQ(
+        outputRange.count,
+        static_cast<velox::vector_size_t>(sourceRanges[i].numRows()),
+        "Output range must hold the rows of its source range");
+    NIMBLE_CHECK_EQ(
+        outputRange.sourceIndex,
+        numPrecedingRows,
+        "Output ranges must take the decoded rows in source order");
+    NIMBLE_CHECK_GE(
+        outputRange.targetIndex, 0, "Output range target must be non-negative");
+    NIMBLE_CHECK_LE(
+        static_cast<uint64_t>(outputRange.targetIndex) +
+            static_cast<uint64_t>(outputRange.count),
+        static_cast<uint64_t>(output->size()),
+        "Read rows exceed the output vector");
+    numPrecedingRows += outputRange.count;
+  }
+  checkDisjointTargets(outputRanges);
 }
 
 // Checks that a stripe supplies one stream per projected stream.
@@ -142,12 +219,40 @@ bool matchesPresenceKey(
   return true;
 }
 
+// Returns the Velox type that the reader decodes 'type' into: 'requestedType'
+// when it is set, else the type that 'type' converts to. FieldReaderFactory
+// matches the columns of a requested type with those of 'type' by position,
+// so it needs one column per column of 'type'.
+velox::TypePtr toReaderType(
+    const Type& type,
+    const velox::TypePtr& requestedType) {
+  if (requestedType == nullptr) {
+    return convertToVeloxType(type);
+  }
+
+  NIMBLE_USER_CHECK_EQ(
+      type.kind(),
+      Kind::Row,
+      "A schema read as a requested type must be a Row");
+  NIMBLE_USER_CHECK_EQ(
+      requestedType->kind(),
+      velox::TypeKind::ROW,
+      "A requested type must be a ROW");
+  NIMBLE_USER_CHECK_EQ(
+      requestedType->size(),
+      type.asRow().childrenCount(),
+      "A requested type must have one column per schema column");
+  return requestedType;
+}
+
 // Returns the field reader parameters that decode the fields of a stripe of
-// 'type' as 'options' configure, and update the counters in 'stats'. Each
-// column that options.readFlatMapFieldAsStruct names reads as a struct of the
-// keys that 'type' gives the column.
+// 'type' into 'readerType' as 'options' configure, and update the counters in
+// 'stats'. Each column that options.readFlatMapFieldAsStruct names reads as a
+// struct of the keys that 'type' gives the column. FieldReaderFactory finds
+// the column by its name in 'readerType', which a requested type can rename.
 FieldReaderParams toReaderParams(
     const Type& type,
+    const velox::Type& readerType,
     const StreamReader::Options& options,
     FieldReader::Stats* stats) {
   FieldReaderParams params{
@@ -168,16 +273,26 @@ FieldReaderParams toReaderParams(
       Kind::Row,
       "A schema that reads FlatMaps as structs must be a Row");
   const auto& row = type.asRow();
+  const auto& readerRow = readerType.asRow();
   for (const auto& name : options.readFlatMapFieldAsStruct) {
-    const auto column = row.findChild(name);
+    const auto column = readerRow.getChildIdxIfExists(name);
     NIMBLE_USER_CHECK(
         column.has_value(),
-        "A column read as a struct must be in the schema: {}",
+        "A column read as a struct must be in the {}: {}",
+        options.requestedType == nullptr ? "schema" : "requested type",
         name);
     const auto& child = *row.childAt(column.value());
     NIMBLE_USER_CHECK(
         child.isFlatMap(),
         "A column read as a struct must be a FlatMap: {}",
+        name);
+
+    // FieldReaderFactory reads the FlatMap from the MAP type that
+    // 'readerType' gives it, and returns it as a struct.
+    NIMBLE_USER_CHECK_EQ(
+        readerRow.childAt(column.value())->kind(),
+        velox::TypeKind::MAP,
+        "A column read as a struct must be a MAP in the requested type: {}",
         name);
 
     // The struct reads every key of the schema, since the reader binds every
@@ -225,9 +340,11 @@ struct StreamReader::CachedReader {
   // Root of the FieldReader tree built over decodersByStreamId.
   std::unique_ptr<FieldReader> root;
 
-  // Releases the views of every decoder. The decoders and the tree stay, since
-  // only the views reference a stripe's bytes, so that the next stripe can
-  // rebind the decoders and, with the same presence pattern, keep the tree.
+  // Unbinds every decoder from the chunks of the stripe. The decoders, their
+  // views and the tree stay, since only the views reference a stripe's bytes,
+  // which unbound views read no more, so that the next stripe can rebind the
+  // decoders and their views and, with the same presence pattern, keep the
+  // tree.
   void reset() {
     for (auto* decoder : streamDecoders) {
       if (decoder != nullptr) {
@@ -283,13 +400,14 @@ StreamReader::StreamReader(
 }
 
 void StreamReader::init() {
+  const auto readerType = toReaderType(
+      *velox::checkedNotNull(type_.get()), readerOptions_.requestedType);
   const auto typeWithId =
       std::shared_ptr<const velox::dwio::common::TypeWithId>{
-          velox::dwio::common::TypeWithId::create(
-              convertToVeloxType(*velox::checkedNotNull(type_.get())))};
+          velox::dwio::common::TypeWithId::create(readerType)};
   std::vector<uint32_t> readerOffsets;
   readerFactory_ = FieldReaderFactory::create(
-      toReaderParams(*type_, readerOptions_, &stats_),
+      toReaderParams(*type_, *readerType, readerOptions_, &stats_),
       type_,
       typeWithId,
       readerOffsets,
@@ -332,6 +450,26 @@ folly::coro::Task<void> StreamReader::co_read(
   co_await co_decodeRows(ranges, outputRanges, output);
 }
 
+folly::coro::Task<void> StreamReader::co_read(
+    std::span<const RowRange> sourceRanges,
+    std::span<const velox::BaseVector::CopyRange> outputRanges,
+    velox::VectorPtr& output) {
+  validateOutputRanges(outputType_, sourceRanges, outputRanges, output);
+  co_await co_decodeRows(sourceRanges, outputRanges, output);
+}
+
+void StreamReader::read(
+    std::span<const RowRange> sourceRanges,
+    std::span<const velox::BaseVector::CopyRange> outputRanges,
+    velox::VectorPtr& output) {
+  // A reader that decodes serially runs the whole read on this thread, so the
+  // wait never blocks on decode tasks of an executor.
+  NIMBLE_USER_CHECK(
+      !readerOptions_.parallelDecodeEnabled(),
+      "Synchronous reads must decode serially");
+  folly::coro::blockingWait(co_read(sourceRanges, outputRanges, output));
+}
+
 void StreamReader::setStreams(
     std::span<const std::string_view> streams,
     std::span<const velox::BufferPtr> streamBufferHolders,
@@ -357,17 +495,18 @@ StreamReader::CachedReader& StreamReader::reader() const {
   return *cachedReader_;
 }
 
-std::shared_ptr<const EncodingView> StreamReader::makeEncodingView(
+std::unique_ptr<EncodingView> StreamReader::makeEncodingView(
     std::string_view encoding,
-    velox::Buffer* inputStringBuffer) {
-  // Points options_ to the chunk's buffer only while the view is created,
-  // which is safe because the streams bind one at a time, and spares a copy of
-  // the options for each chunk.
+    velox::Buffer* inputStringBuffer,
+    std::unique_ptr<EncodingView> view) {
+  // Points options_ to the chunk's buffer only while the view is created or
+  // rebound, which is safe because the streams bind one at a time, and spares
+  // a copy of the options for each chunk.
   options_.inputStringBuffer = inputStringBuffer;
   SCOPE_EXIT {
     options_.inputStringBuffer = nullptr;
   };
-  return createEncodingView(encoding, pool_, options_);
+  return rebindEncodingView(std::move(view), encoding, pool_, options_);
 }
 
 DecodedStringBuffers* StreamReader::ensureDecodedStringBuffers(
@@ -391,8 +530,8 @@ folly::coro::Task<void> StreamReader::co_skip(uint32_t numRows) {
 }
 
 void StreamReader::reset() {
-  // Release the views before the chunk buffers they reference. This covers a
-  // reader that a failed bind left partly rebound.
+  // Unbind the views before the chunk buffers they reference go away. This
+  // covers a reader that a failed bind left partly rebound.
   if (cachedReader_ != nullptr) {
     cachedReader_->reset();
   }
@@ -407,8 +546,8 @@ void StreamReader::reset() {
     return;
   }
 
-  // Clears the decoded string buffers of the stripe, whose views are gone, for
-  // the next stripe.
+  // Clears the decoded string buffers of the stripe, whose views are unbound,
+  // for the next stripe.
   for (const auto streamIndex : stringBufferStreams_) {
     decodedStringBuffers_[streamIndex]->clear();
   }
@@ -504,8 +643,11 @@ void StreamReader::rebuildReader(
     std::span<const std::string_view> streams,
     const SharedDictionaryAlphabets& alphabets) {
   const EncodingViewDecoder::EncodingViewFactory encodingViewFactory =
-      [this](std::string_view encoding, velox::Buffer* inputStringBuffer) {
-        return makeEncodingView(encoding, inputStringBuffer);
+      [this](
+          std::string_view encoding,
+          velox::Buffer* inputStringBuffer,
+          std::unique_ptr<EncodingView> view) {
+        return makeEncodingView(encoding, inputStringBuffer, std::move(view));
       };
   auto& cachedReader = *cachedReader_;
   cachedReader.streamDecoders.assign(streams.size(), nullptr);

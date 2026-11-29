@@ -21,6 +21,7 @@
 #include <span>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
@@ -42,27 +43,7 @@ class RLEEncodingView final : public TypedEncodingView<T> {
       : TypedEncodingView<T>{data, pool, options},
         runEnds_{this->template getVectorBuffer<uint32_t>()} {
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::RLE);
-    const char* pos = data.data() + this->dataOffset_;
-    const auto runLengthsSize = encoding::readUint32(pos);
-    auto noStringBufferFactory = [](uint32_t) -> void* { return nullptr; };
-    auto runLengths = EncodingFactory().create(
-        *this->pool_, {pos, runLengthsSize}, noStringBufferFactory, options);
-    NIMBLE_CHECK_NOT_NULL(runLengths);
-    runEnds_.resize(runLengths->rowCount());
-    runLengths->materialize(runLengths->rowCount(), runEnds_.data());
-    uint32_t end = 0;
-    for (auto& runEnd : runEnds_) {
-      end += runEnd;
-      runEnd = end;
-    }
-    NIMBLE_CHECK_EQ(end, this->rowCount_);
-
-    pos += runLengthsSize;
-    values_ = detail::createTypedEncodingView<runValueType>(
-        {pos, static_cast<size_t>(data.data() + data.size() - pos)},
-        this->pool_,
-        options);
-    NIMBLE_CHECK_NOT_NULL(values_);
+    bind(data);
   }
 
   ~RLEEncodingView() override {
@@ -148,6 +129,41 @@ class RLEEncodingView final : public TypedEncodingView<T> {
   }
 
  private:
+  bool rebindImpl(std::string_view data) final {
+    bind(data);
+    return true;
+  }
+
+  // Reads the end row of each run of 'data', the encoding that the view is
+  // created over or rebound to, and binds its run values to a view.
+  void bind(std::string_view data) {
+    const char* pos = data.data() + this->dataOffset_;
+    const auto runLengthsSize = encoding::readUint32(pos);
+    auto noStringBufferFactory = [](uint32_t) -> void* { return nullptr; };
+    auto runLengths = EncodingFactory().create(
+        *this->pool_,
+        {pos, runLengthsSize},
+        noStringBufferFactory,
+        this->options_);
+    NIMBLE_CHECK_NOT_NULL(runLengths);
+    runEnds_.resize(runLengths->rowCount());
+    runLengths->materialize(runLengths->rowCount(), runEnds_.data());
+    uint32_t end = 0;
+    for (auto& runEnd : runEnds_) {
+      end += runEnd;
+      runEnd = end;
+    }
+    NIMBLE_CHECK_EQ(end, this->rowCount_);
+
+    pos += runLengthsSize;
+    values_ = detail::rebindTypedEncodingView<runValueType>(
+        std::move(values_),
+        {pos, static_cast<size_t>(data.data() + data.size() - pos)},
+        this->pool_,
+        this->options_);
+    NIMBLE_CHECK_NOT_NULL(values_);
+  }
+
   // Adds 'numRows' rows of the run 'runIndex' to the runs that a read of
   // strings reads, in the order of its output rows. Extends the last run when
   // it is the same, so that each run of consecutive rows is read once.
@@ -242,11 +258,30 @@ class RLEEncodingView<bool> final : public TypedEncodingView<bool> {
       : TypedEncodingView<bool>{data, pool, options},
         runEnds_{this->template getVectorBuffer<uint32_t>()} {
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::RLE);
+    bind(data);
+  }
+
+  ~RLEEncodingView() override {
+    this->releaseVectorBuffer(runEnds_);
+  }
+
+ private:
+  bool rebindImpl(std::string_view data) final {
+    bind(data);
+    return true;
+  }
+
+  // Reads the end row of each run of 'data', the encoding that the view is
+  // created over or rebound to, and the value of its first run.
+  void bind(std::string_view data) {
     const char* pos = data.data() + this->dataOffset_;
     const auto runLengthsSize = encoding::readUint32(pos);
     auto noStringBufferFactory = [](uint32_t) -> void* { return nullptr; };
     auto runLengths = EncodingFactory().create(
-        *this->pool_, {pos, runLengthsSize}, noStringBufferFactory, options);
+        *this->pool_,
+        {pos, runLengthsSize},
+        noStringBufferFactory,
+        this->options_);
     NIMBLE_CHECK_NOT_NULL(runLengths);
     runEnds_.resize(runLengths->rowCount());
     runLengths->materialize(runLengths->rowCount(), runEnds_.data());
@@ -262,11 +297,6 @@ class RLEEncodingView<bool> final : public TypedEncodingView<bool> {
     initialValue_ = *reinterpret_cast<const bool*>(pos);
   }
 
-  ~RLEEncodingView() override {
-    this->releaseVectorBuffer(runEnds_);
-  }
-
- private:
   bool readTypedAt(uint32_t index) const final {
     NIMBLE_CHECK_LT(index, this->rowCount_);
     const auto it = std::upper_bound(runEnds_.begin(), runEnds_.end(), index);
@@ -299,7 +329,7 @@ class RLEEncodingView<bool> final : public TypedEncodingView<bool> {
   }
 
   Vector<uint32_t> runEnds_;
-  bool initialValue_;
+  bool initialValue_{false};
 };
 
 } // namespace facebook::nimble
