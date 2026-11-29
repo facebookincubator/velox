@@ -73,12 +73,12 @@ class StreamReader {
     uint32_t minStreamsPerDecodeTask{1};
 
     /// Names the top-level FlatMap columns of the projected schema, which must
-    /// then be a Row, that the reader returns as structs instead of maps. A
-    /// struct has one field per key that the schema gives its column, in the
-    /// schema's key order, typed as the map's values. A field is null in a row
-    /// that lacks its key. For example, a column "features" whose keys in the
-    /// schema are "a" and "b" reads as ROW(a, b), and the map {"b": 2} reads
-    /// as {a: null, b: 2}.
+    /// then be a Row, that the reader returns as structs instead of maps. The
+    /// names are those of requestedType when it is set. A struct has one field
+    /// per key that the schema gives its column, in the schema's key order,
+    /// typed as the map's values. A field is null in a row that lacks its key.
+    /// For example, a column "features" whose keys in the schema are "a" and
+    /// "b" reads as ROW(a, b), and the map {"b": 2} reads as {a: null, b: 2}.
     folly::F14FastSet<std::string> readFlatMapFieldAsStruct{};
 
     /// Keeps the buffers that the strings of each stream decode into from one
@@ -99,6 +99,19 @@ class StreamReader {
     /// See FieldReaderParams::reuseFlatMapKeyNodes.
     bool reuseFlatMapKeyNodes{true};
 
+    /// Velox type of the rows that the reader returns, instead of the type
+    /// that the projected schema converts to. The schema must then be a Row,
+    /// and the type a ROW with one child per column, matched by position. The
+    /// reader names the columns as the type does, which can differ from the
+    /// schema. A column reads as the logical type of its child, such as DATE
+    /// over Int32 values or a DECIMAL of up to 18 digits over Int64 values. A
+    /// child can also widen its column: integers to a larger integer type,
+    /// such as Int32 to BIGINT, and Float to DOUBLE. Any other scalar type
+    /// fails, including a DECIMAL of more than 18 digits. A FlatMap column
+    /// that readFlatMapFieldAsStruct names keeps its MAP type here, and
+    /// outputType() types it as a struct.
+    velox::TypePtr requestedType{};
+
     /// Returns true when the reader can decode child fields in parallel.
     bool parallelDecodeEnabled() const {
       return decodeExecutor != nullptr && maxDecodeParallelism > 1;
@@ -114,9 +127,10 @@ class StreamReader {
 
   ~StreamReader();
 
-  /// Returns the Velox type of the rows that the reader returns: that of the
-  /// projected schema, with each column that Options::readFlatMapFieldAsStruct
-  /// names typed as a ROW of its keys.
+  /// Returns the Velox type of the rows that the reader returns:
+  /// Options::requestedType, or that of the projected schema when it is null,
+  /// with each column that Options::readFlatMapFieldAsStruct names typed as a
+  /// ROW of its keys.
   const velox::TypePtr& outputType() const {
     return outputType_;
   }
@@ -143,6 +157,35 @@ class StreamReader {
   folly::coro::Task<void> co_read(
       std::span<const RowRange> ranges,
       velox::vector_size_t outputOffset,
+      velox::VectorPtr& output);
+
+  /// Decodes source ranges of the stripe bound by setStreams() into the rows
+  /// of `output` that `outputRanges` place them at, without rebinding it.
+  /// Source ranges must be non-empty, ordered by `startRow`, and disjoint.
+  /// `outputRanges` holds one range per source range, in the same order. Range
+  /// i places the rows of source range i: its `count` is their number, and its
+  /// `sourceIndex` the number of rows of the source ranges before it. Its
+  /// `targetIndex` is the output row of the first of them. Targets can be in
+  /// any order, such as descending, but must lie in `output` and must not
+  /// overlap. To place the rows of one source range apart, split the range.
+  /// For example, source ranges [0, 2) and [5, 6) go to output rows 4, 5 and 1
+  /// with output ranges {0, 4, 2} and {2, 1, 1}, as {sourceIndex, targetIndex,
+  /// count}. The other rows of `output` keep their values. `output` must be of
+  /// outputType(). String outputs retain backing buffers as with the overloads
+  /// above. Inputs and output must remain valid until the returned task
+  /// completes.
+  folly::coro::Task<void> co_read(
+      std::span<const RowRange> sourceRanges,
+      std::span<const velox::BaseVector::CopyRange> outputRanges,
+      velox::VectorPtr& output);
+
+  /// Decodes as the co_read() above does, and returns once `output` holds the
+  /// rows. Requires a reader that decodes serially, without
+  /// Options::parallelDecodeEnabled(), so that the read runs to completion on
+  /// the calling thread instead of waiting for decode tasks on an executor.
+  void read(
+      std::span<const RowRange> sourceRanges,
+      std::span<const velox::BaseVector::CopyRange> outputRanges,
       velox::VectorPtr& output);
 
   /// Binds one stripe's already-loaded streams for decoding. `streams` must
@@ -196,8 +239,8 @@ class StreamReader {
   }
 
   /// Decodes the next rows from the currently bound stripe asynchronously.
-  /// Reuses uniquely owned vectors. Supplied output must match the projected
-  /// schema; reset incompatible output before calling.
+  /// Reuses uniquely owned vectors. Supplied output must match outputType();
+  /// reset incompatible output before calling.
   /// `output` must remain valid until the returned task completes.
   folly::coro::Task<void> co_next(uint32_t numRows, velox::VectorPtr& output);
 
