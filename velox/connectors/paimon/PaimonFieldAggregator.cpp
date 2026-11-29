@@ -158,6 +158,10 @@ class PrimaryKeyAggregator final : public PickAggregator {
     pick(input, row);
   }
 
+  // The newer value wins, so an older value changes nothing.
+  void addReversed(const BaseVector& /*input*/, vector_size_t /*row*/)
+      override {}
+
   void retract(const BaseVector& input, vector_size_t row) override {
     pick(input, row);
   }
@@ -172,6 +176,10 @@ class LastValueAggregator final : public PickAggregator {
     pick(input, row);
   }
 
+  // The newer value wins, so an older value changes nothing.
+  void addReversed(const BaseVector& /*input*/, vector_size_t /*row*/)
+      override {}
+
   void retract(const BaseVector& /*input*/, vector_size_t /*row*/) override {
     clear();
   }
@@ -185,6 +193,14 @@ class LastNonNullValueAggregator final : public PickAggregator {
 
   void add(const BaseVector& input, vector_size_t row) override {
     if (!input.isNullAt(row)) {
+      pick(input, row);
+    }
+  }
+
+  // The newer non-null value wins, so an older value only replaces a null
+  // accumulator.
+  void addReversed(const BaseVector& input, vector_size_t row) override {
+    if (accumulatorVector() == nullptr) {
       pick(input, row);
     }
   }
@@ -217,10 +233,24 @@ class FirstValueAggregator final : public PickAggregator {
     pick(input, row);
   }
 
+  // The older value comes first, so it replaces the accumulator, even with a
+  // null, as in Paimon Java. A function that has taken no value yet takes the
+  // accumulator as its first value instead, unless 'first_non_null_value' has
+  // a null accumulator.
+  void addReversed(const BaseVector& input, vector_size_t row) override {
+    if (!initialized_ && (!nonNull_ || accumulatorVector() != nullptr)) {
+      initialized_ = true;
+      return;
+    }
+    pick(input, row);
+  }
+
  private:
   const bool nonNull_;
-  // Whether the function took its value. A DELETE row that replaces the
-  // merged row does not reset it.
+  // Paimon Java's FieldFirstValueAgg.initialized: whether add() or
+  // addReversed() took the first value of the key. set() replaces the
+  // accumulator but leaves this unchanged, as Java's initRow does, so after a
+  // set() the next add() still takes its value if none was taken.
   bool initialized_{false};
 };
 
@@ -246,6 +276,23 @@ class MinMaxAggregator final : public PickAggregator {
     }
   }
 
+  // Takes the value add() would take, but with the older value first: on
+  // ties, min keeps the accumulator and max takes the input.
+  void addReversed(const BaseVector& input, vector_size_t row) override {
+    if (input.isNullAt(row)) {
+      return;
+    }
+    if (accumulatorVector() == nullptr) {
+      pick(input, row);
+      return;
+    }
+    const auto result =
+        compareValues(input, row, *accumulatorVector(), accumulatorRow());
+    if (min_ ? result < 0 : result >= 0) {
+      pick(input, row);
+    }
+  }
+
  private:
   const bool min_;
 };
@@ -259,6 +306,12 @@ class ValueAggregator : public PaimonFieldAggregator {
 
   void reset() override {
     value_.reset();
+  }
+
+  // Order does not matter to these functions, so an older value merges as
+  // add() merges it.
+  void addReversed(const BaseVector& input, vector_size_t row) override {
+    add(input, row);
   }
 
   void retract(const BaseVector& /*input*/, vector_size_t /*row*/) override {
@@ -613,6 +666,10 @@ class IgnoreRetractAggregator final : public PaimonFieldAggregator {
 
   void add(const BaseVector& input, vector_size_t row) override {
     aggregator_->add(input, row);
+  }
+
+  void addReversed(const BaseVector& input, vector_size_t row) override {
+    aggregator_->addReversed(input, row);
   }
 
   void retract(const BaseVector& /*input*/, vector_size_t /*row*/) override {}

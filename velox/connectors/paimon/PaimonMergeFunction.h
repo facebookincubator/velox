@@ -21,19 +21,42 @@
 
 namespace facebook::velox::connector::paimon {
 
+class PaimonFieldAggregator;
+
 /// Merges the rows of a key into one row by column, as the merge functions of
-/// Paimon Java's aggregation engine do. Takes the rows of a key in merge order
-/// and reads and writes the columns of row vectors by channel. Rows must stay
-/// alive until write().
+/// Paimon Java's partial-update and aggregation engines do. Takes the rows of
+/// a key in merge order and reads and writes the columns of row vectors by
+/// channel. Rows must stay alive until write().
 class PaimonMergeFunction {
  public:
   /// Creates the merge function for the columns of 'type' at 'channels' with
-  /// the merge engine of 'options'. Throws a user error for options Paimon
-  /// Java rejects.
+  /// the merge engine of 'options'. The columns must include those
+  /// extraColumns() adds. Throws a user error for options Paimon Java rejects.
   static std::unique_ptr<PaimonMergeFunction> create(
       const RowTypePtr& type,
       const std::vector<column_index_t>& channels,
       const PaimonTableHandle::MergeOptions& options);
+
+  /// Returns the columns besides 'columns' that the merge function of
+  /// 'options' needs to merge 'columns', as Paimon Java's
+  /// MergeFunctionFactory.adjustReadType adds them: the sequence fields of the
+  /// sequence groups of 'columns' for a partial-update table. A row updates
+  /// the columns of a group only if its sequence fields are not smaller than
+  /// those of the merged row, so a scan of 'carrier' in the group of
+  /// 'ship_time' also reads 'ship_time'.
+  static std::vector<std::string> extraColumns(
+      const PaimonTableHandle::MergeOptions& options,
+      const std::vector<std::string>& columns);
+
+  /// Creates the aggregate function 'aggregation' of column 'column' of type
+  /// 'type', as Paimon Java's FieldAggregatorFactory does for both merge
+  /// engines. Throws a user error if the column ignores retractions while
+  /// 'options' sets 'aggregation.remove-record-on-delete'.
+  static std::unique_ptr<PaimonFieldAggregator> createFieldAggregator(
+      const PaimonTableHandle::MergeOptions& options,
+      const PaimonTableHandle::MergeOptions::FieldAggregation& aggregation,
+      const std::string& column,
+      const TypePtr& type);
 
   virtual ~PaimonMergeFunction() = default;
 

@@ -80,6 +80,16 @@ class PaimonTableOptions {
   static constexpr const char* kAggregationRemoveRecordOnDelete =
       "aggregation.remove-record-on-delete";
 
+  /// Whether a DELETE row of a partial-update table without sequence groups
+  /// replaces the merged row of its key.
+  static constexpr const char* kPartialUpdateRemoveRecordOnDelete =
+      "partial-update.remove-record-on-delete";
+
+  /// Comma-separated sequence fields of a partial-update table whose sequence
+  /// groups let a DELETE row replace the merged row of its key.
+  static constexpr const char* kPartialUpdateRemoveRecordOnSequenceGroup =
+      "partial-update.remove-record-on-sequence-group";
+
   /// Returns the name of the option that sets the aggregate function of
   /// 'column' in an aggregation table, 'fields.<column>.aggregate-function'.
   /// Its value is one of the PaimonAggregateFunction values.
@@ -270,18 +280,65 @@ class PaimonTableHandle final : public connector::FileTableHandle {
       bool ignoreRetract{false};
     };
 
-    /// Aggregate functions of the columns of an aggregation table by column
-    /// name, for every table column. As in Paimon Java, sequence fields take
-    /// 'last_value' and primary keys 'primary-key'. Other columns take
-    /// 'fields.<column>.aggregate-function', or else
+    /// Aggregate functions of the columns by column name, as Paimon Java
+    /// resolves them. Every column of an aggregation table has one: sequence
+    /// fields take 'last_value' and primary keys 'primary-key', and other
+    /// columns take 'fields.<column>.aggregate-function', or else
     /// 'fields.default-aggregate-function', or else 'last_non_null_value'.
-    /// Empty for other merge engines.
+    /// Of a partial-update table, primary keys take 'primary-key', and other
+    /// columns that are not sequence fields of a sequence group take the
+    /// function an option names, if any, which outside of sequence groups can
+    /// only be 'last_non_null_value'. Empty for other merge engines.
     std::unordered_map<std::string, FieldAggregation> fieldAggregations;
 
     /// The 'aggregation.remove-record-on-delete' option: whether a DELETE row
     /// of an aggregation table replaces the merged row of its key, which the
-    /// key returns as a DELETE when that row comes last.
+    /// key returns as a DELETE when that row comes last. Paimon Java also
+    /// rejects it with 'fields.<column>.ignore-retract' for the aggregate
+    /// functions of partial-update tables.
     bool aggregationRemoveRecordOnDelete{false};
+
+    /// A sequence group of a partial-update table, from a
+    /// 'fields.<sequence fields>.sequence-group' = '<columns>' option.
+    ///
+    /// Without groups, each column of a partial-update table takes the last
+    /// non-null value of its key in write order. When several writers update
+    /// different columns of a table, a row that one of them writes late then
+    /// overwrites newer values. A sequence group orders its columns by their
+    /// own version, the sequence fields, instead. For example, with
+    /// 'fields.ship_time.sequence-group' = 'carrier,address':
+    /// - A row updates 'carrier' and 'address' only if its 'ship_time' is not
+    ///   smaller than that of the merged row, and then takes their values even
+    ///   if they are null.
+    /// - A row with a null 'ship_time' leaves the group as it is.
+    /// - Columns of no group still take their last non-null values.
+    ///
+    /// The aggregate function of a column of a group, if any, takes every row
+    /// of the key, and merges the rows older than the merged row in reverse.
+    struct SequenceGroup {
+      /// Columns that order the rows of a key for the group, compared in
+      /// order with nulls first.
+      std::vector<std::string> sequenceFields;
+
+      /// Other columns of the group.
+      std::vector<std::string> fields;
+    };
+
+    /// Sequence groups of a partial-update table in the order of their option
+    /// keys. A column is in at most one group. Empty for other merge engines.
+    std::vector<SequenceGroup> sequenceGroups;
+
+    /// The 'partial-update.remove-record-on-delete' option: whether a DELETE
+    /// row of a partial-update table replaces the merged row of its key, which
+    /// the key returns as a DELETE when that row comes last.
+    bool partialUpdateRemoveRecordOnDelete{false};
+
+    /// Sequence fields named by the
+    /// 'partial-update.remove-record-on-sequence-group' option. A DELETE row
+    /// that is not older than the merged row in the sequence group of one of
+    /// these columns replaces the merged row, which the key returns as a
+    /// DELETE when that row comes last.
+    std::vector<std::string> partialUpdateRemoveRecordOnSequenceGroup;
   };
 
   /// rowType includes partition columns; fieldIds follow its column order.

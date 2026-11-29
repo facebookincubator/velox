@@ -16,6 +16,7 @@
 #include "velox/connectors/paimon/PaimonMergeFunction.h"
 
 #include "velox/connectors/paimon/PaimonFieldAggregator.h"
+#include "velox/connectors/paimon/PaimonPartialUpdateMergeFunction.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
@@ -107,20 +108,9 @@ std::unique_ptr<PaimonMergeFunction> createAggregateMergeFunction(
         it != options.fieldAggregations.end(),
         "Paimon aggregation table has no aggregate function for column {}",
         name);
-    const auto& aggregation = it->second;
-    if (aggregation.ignoreRetract) {
-      VELOX_USER_CHECK(
-          !options.aggregationRemoveRecordOnDelete,
-          "Paimon table options '{}' and '{}' cannot both be true",
-          PaimonTableOptions::kAggregationRemoveRecordOnDelete,
-          PaimonTableOptions::fieldIgnoreRetract(name));
-    }
     aggregators.emplace_back(
-        PaimonFieldAggregator::create(
-            aggregation.function,
-            name,
-            type->childAt(channel),
-            aggregation.ignoreRetract));
+        PaimonMergeFunction::createFieldAggregator(
+            options, it->second, name, type->childAt(channel)));
   }
   return std::make_unique<AggregateMergeFunction>(
       channels,
@@ -136,10 +126,11 @@ std::unique_ptr<PaimonMergeFunction> PaimonMergeFunction::create(
     const std::vector<column_index_t>& channels,
     const PaimonTableHandle::MergeOptions& options) {
   switch (options.mergeEngine) {
+    case PaimonMergeEngine::kPartialUpdate:
+      return PaimonPartialUpdateMergeFunction::create(type, channels, options);
     case PaimonMergeEngine::kAggregation:
       return createAggregateMergeFunction(type, channels, options);
     case PaimonMergeEngine::kDeduplicate:
-    case PaimonMergeEngine::kPartialUpdate:
     case PaimonMergeEngine::kFirstRow:
       VELOX_NYI(
           "Paimon merge function does not support the merge engine: {}",
@@ -149,6 +140,34 @@ std::unique_ptr<PaimonMergeFunction> PaimonMergeFunction::create(
           "Unknown PaimonMergeEngine: {}",
           static_cast<int>(options.mergeEngine));
   }
+}
+
+// static
+std::vector<std::string> PaimonMergeFunction::extraColumns(
+    const PaimonTableHandle::MergeOptions& options,
+    const std::vector<std::string>& columns) {
+  if (options.mergeEngine != PaimonMergeEngine::kPartialUpdate) {
+    return {};
+  }
+  return PaimonPartialUpdateMergeFunction::extraColumns(options, columns);
+}
+
+// static
+std::unique_ptr<PaimonFieldAggregator>
+PaimonMergeFunction::createFieldAggregator(
+    const PaimonTableHandle::MergeOptions& options,
+    const PaimonTableHandle::MergeOptions::FieldAggregation& aggregation,
+    const std::string& column,
+    const TypePtr& type) {
+  if (aggregation.ignoreRetract) {
+    VELOX_USER_CHECK(
+        !options.aggregationRemoveRecordOnDelete,
+        "Paimon table options '{}' and '{}' cannot both be true",
+        PaimonTableOptions::kAggregationRemoveRecordOnDelete,
+        PaimonTableOptions::fieldIgnoreRetract(column));
+  }
+  return PaimonFieldAggregator::create(
+      aggregation.function, column, type, aggregation.ignoreRetract);
 }
 
 } // namespace facebook::velox::connector::paimon

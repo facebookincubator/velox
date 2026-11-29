@@ -20,20 +20,21 @@
 
 namespace facebook::velox::connector::paimon {
 
-/// Merge-on-read reader for primary-key splits of the aggregation merge engine
-/// that are not rawConvertible. Merges the rows of each key into one row by
-/// column with PaimonMergeFunction.
+/// Merge-on-read reader for primary-key splits of the partial-update and
+/// aggregation merge engines that are not rawConvertible. Merges the rows of
+/// each key into one row by column with PaimonMergeFunction.
 ///
-/// Reads the merge columns and every column the scan reads from all files at
-/// once, in merge order as PaimonMergeSplitReader does, and buffers the rows of
-/// a key. As in Paimon Java, a key with one row returns the row unmerged. A key
-/// with more rows passes to the merge function the rows the lookup rule keeps
-/// when compaction looks up keys, as Paimon Java's LookupMergeFunction does.
-/// A key whose single or merged row is a DELETE or UPDATE_BEFORE is dropped,
-/// as Paimon Java's DropDeleteReader does, and rows deleted by a deletion
-/// vector take no part. The merged rows then take the filters, sampling and
-/// partition values of the scan. Paimon Java pushes only key filters below its
-/// merge, so filtering merged rows returns the same result.
+/// Reads the merge columns, every column the scan reads and the columns the
+/// merge function needs to merge them from all files at once, in merge order
+/// as PaimonMergeSplitReader does, and buffers the rows of a key. As in Paimon
+/// Java, a key with one row returns the row unmerged. A key with more rows
+/// passes to the merge function the rows the lookup rule keeps when compaction
+/// looks up keys, as Paimon Java's LookupMergeFunction does. A key whose single
+/// or merged row is a DELETE or UPDATE_BEFORE is dropped, as Paimon Java's
+/// DropDeleteReader does, and rows deleted by a deletion vector take no part.
+/// The merged rows then take the filters, sampling and partition values of the
+/// scan. Paimon Java pushes only key filters below its merge, so filtering
+/// merged rows returns the same result.
 class PaimonFieldMergeSplitReader : public PaimonSplitReader {
  public:
   PaimonFieldMergeSplitReader(

@@ -46,6 +46,24 @@ class PaimonFieldAggregator {
   /// Merges the value at 'row' of 'input' into the accumulator.
   virtual void add(const BaseVector& input, vector_size_t row) = 0;
 
+  /// Merges the value at 'row' of 'input' into the accumulator as if it had
+  /// come before the values the accumulator merged, as Paimon Java's
+  /// FieldAggregator.aggReversed does.
+  ///
+  /// The aggregated columns of a sequence group of a partial-update table need
+  /// it: the group orders the rows of a key by its sequence fields, so a row
+  /// can arrive after a newer one. For example, with
+  /// 'fields.s.sequence-group' = 'total,latest', 'sum' for 'total' and
+  /// 'last_non_null_value' for 'latest', the rows (s, total, latest) =
+  /// (2, 5, 200) and then (1, 7, 100) merge into (2, 12, 200). The second row
+  /// comes first in the order of 's', so 'sum' adds 7 as add() does, while
+  /// 'last_non_null_value' keeps 200, the value of the newer row.
+  ///
+  /// add() need not have run before. A set() from a DELETE row, or a retract
+  /// that updates the sequence fields of the group, can come first, so the
+  /// accumulator may be null.
+  virtual void addReversed(const BaseVector& input, vector_size_t row) = 0;
+
   /// Retracts the value at 'row' of 'input', which comes from a DELETE or
   /// UPDATE_BEFORE row, from the accumulator. In a changelog, a retraction
   /// withdraws a row that an earlier change added. For example, when an order
