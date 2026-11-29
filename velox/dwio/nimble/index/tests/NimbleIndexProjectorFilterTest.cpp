@@ -16,6 +16,7 @@
 
 #include "velox/dwio/nimble/index/tests/NimbleIndexTestBase.h"
 
+#include <algorithm>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -36,6 +37,7 @@
 #include "velox/dwio/nimble/writer/ChunkedStreamWriter.h"
 #include "velox/dwio/nimble/writer/FlushPolicy.h"
 #include "velox/type/Filter.h"
+#include "velox/vector/DecodedVector.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
 namespace facebook::nimble::test {
@@ -43,6 +45,95 @@ namespace {
 
 constexpr vector_size_t kRowsPerBatch{100};
 constexpr int kNumBatches{3};
+
+// Reads the value of 'key' in the maps of 'column' of 'rows' at 'row', or null
+// when the map is null, lacks the key or holds a null value for it.
+template <typename TKey, typename TValue>
+std::optional<TValue> mapValueAt(
+    const RowVector& rows,
+    const std::string& column,
+    vector_size_t row,
+    TKey key) {
+  DecodedVector maps(*rows.childAt(column));
+  if (maps.isNullAt(row)) {
+    return std::nullopt;
+  }
+  const auto* base = maps.base()->template asChecked<MapVector>();
+  DecodedVector keys(*base->mapKeys());
+  DecodedVector values(*base->mapValues());
+  const auto index = maps.index(row);
+  const auto offset = base->offsetAt(index);
+  for (auto entry = offset; entry < offset + base->sizeAt(index); ++entry) {
+    if (keys.valueAt<TKey>(entry) != key) {
+      continue;
+    }
+    if (values.isNullAt(entry)) {
+      return std::nullopt;
+    }
+    return values.valueAt<TValue>(entry);
+  }
+  return std::nullopt;
+}
+
+// Returns 'rows' with the maps of 'column' holding only the entries whose key
+// is in 'keys', which is what a projection of those keys of a flat map
+// returns.
+template <typename TKey>
+RowVectorPtr withMapKeys(
+    const RowVectorPtr& rows,
+    const std::string& column,
+    const std::vector<TKey>& keys,
+    memory::MemoryPool* pool) {
+  const auto& maps = rows->childAt(column);
+  DecodedVector decodedMaps(*maps);
+  const auto* base = decodedMaps.base()->template asChecked<MapVector>();
+  DecodedVector decodedKeys(*base->mapKeys());
+  const auto numRows = maps->size();
+  auto offsets = allocateOffsets(numRows, pool);
+  auto sizes = allocateSizes(numRows, pool);
+  auto nulls = allocateNulls(numRows, pool);
+  auto* rawOffsets = offsets->asMutable<vector_size_t>();
+  auto* rawSizes = sizes->asMutable<vector_size_t>();
+  auto* rawNulls = nulls->asMutable<uint64_t>();
+  std::vector<vector_size_t> entries;
+  for (vector_size_t row = 0; row < numRows; ++row) {
+    rawOffsets[row] = static_cast<vector_size_t>(entries.size());
+    if (decodedMaps.isNullAt(row)) {
+      bits::setNull(rawNulls, row);
+      continue;
+    }
+    const auto index = decodedMaps.index(row);
+    const auto offset = base->offsetAt(index);
+    for (auto entry = offset; entry < offset + base->sizeAt(index); ++entry) {
+      if (std::find(
+              keys.begin(), keys.end(), decodedKeys.valueAt<TKey>(entry)) !=
+          keys.end()) {
+        entries.push_back(entry);
+      }
+    }
+    rawSizes[row] =
+        static_cast<vector_size_t>(entries.size()) - rawOffsets[row];
+  }
+  const auto numEntries = static_cast<vector_size_t>(entries.size());
+  auto indices = allocateIndices(numEntries, pool);
+  std::copy(
+      entries.begin(), entries.end(), indices->asMutable<vector_size_t>());
+  auto children = rows->children();
+  children[rows->type()->asRow().getChildIdx(column)] =
+      std::make_shared<MapVector>(
+          pool,
+          maps->type(),
+          std::move(nulls),
+          numRows,
+          std::move(offsets),
+          std::move(sizes),
+          BaseVector::wrapInDictionary(
+              /*nulls=*/nullptr, indices, numEntries, base->mapKeys()),
+          BaseVector::wrapInDictionary(
+              /*nulls=*/nullptr, indices, numEntries, base->mapValues()));
+  return std::make_shared<RowVector>(
+      pool, rows->type(), /*nulls=*/nullptr, rows->size(), std::move(children));
+}
 
 // Checks that a filtered projector returns what the unfiltered projector
 // returns for the same requests, narrowed to the rows that pass the filters.
@@ -1043,18 +1134,311 @@ TEST_P(NimbleIndexProjectorFilterTest, rejectsUnsupportedFilters) {
   }
 }
 
-TEST_P(NimbleIndexProjectorFilterTest, rejectsFlatMapKeyFilters) {
+TEST_P(NimbleIndexProjectorFilterTest, filtersOnFlatMapKeys) {
+  writeEveryColumnType();
+  velox::common::SubfieldFilters filters;
+  filters.emplace(
+      Subfield("features[\"b\"]"),
+      std::make_shared<velox::common::BigintRange>(
+          /*lower=*/300, /*upper=*/2'400, /*nullAllowed=*/false));
+  // Feature "b" is key * 10 in rows whose key is a multiple of 3.
+  const auto predicate = [](const RowVector& rows, vector_size_t row) {
+    const auto b = mapValueAt<StringView, int64_t>(rows, "features", row, "b");
+    return b.has_value() && *b >= 300 && *b <= 2'400;
+  };
+  const auto request = makeRequest();
+  const auto expected = expectedResponses(
+      {"key", "str", "features[\"b\"]"},
+      {"key", "str"},
+      *request,
+      {},
+      predicate);
+  // Key 33 passes, and keys 34 and 35 are not multiples of 3.
+  ASSERT_EQ(expected[2]->size(), 1);
+  ASSERT_EQ(expected[3]->size(), 0);
+
+  auto projector =
+      createFilteredProjector(toSubfields({"key", "str"}), filters);
+  verifyResponses(*projector, *request, {}, expected);
+}
+
+// Filtering a key of a returned flat map reads the flat map as a struct to
+// select rows, then as a map at the selected rows.
+TEST_P(NimbleIndexProjectorFilterTest, filtersOnKeysOfReturnedFlatMap) {
+  writeEveryColumnType();
+  velox::common::SubfieldFilters filters;
+  filters.emplace(
+      Subfield("features[\"a\"]"),
+      std::make_shared<velox::common::BigintRange>(
+          /*lower=*/20, /*upper=*/200, /*nullAllowed=*/false));
+  // Feature "a" is the key in rows whose key is even.
+  const auto predicate = [](const RowVector& rows, vector_size_t row) {
+    const auto a = mapValueAt<StringView, int64_t>(rows, "features", row, "a");
+    return a.has_value() && *a >= 20 && *a <= 200;
+  };
+  const auto request = makeRequest();
+  {
+    SCOPED_TRACE("filtered key returned");
+    const std::vector<std::string> output{
+        "key", "features[\"a\"]", "features[\"b\"]"};
+    const auto expected =
+        expectedResponses(output, {"key", "features"}, *request, {}, predicate);
+    auto projector = createFilteredProjector(toSubfields(output), filters);
+    verifyResponses(*projector, *request, {}, expected);
+  }
+  {
+    SCOPED_TRACE("other keys returned");
+    auto expected = expectedResponses(
+        {"key", "features[\"b\"]", "features[\"c\"]", "features[\"a\"]"},
+        {"key", "features"},
+        *request,
+        {},
+        predicate);
+    for (auto& rows : expected) {
+      rows = withMapKeys<StringView>(
+          rows, "features", {"b", "c"}, leafPool_.get());
+    }
+    auto projector = createFilteredProjector(
+        toSubfields({"key", "features[\"b\"]", "features[\"c\"]"}), filters);
+    verifyResponses(*projector, *request, {}, expected);
+  }
+}
+
+// A key the file lacks is null in every row, whether or not the flat map is
+// returned.
+TEST_P(NimbleIndexProjectorFilterTest, filtersOnFlatMapKeyMissingFromFile) {
+  writeEveryColumnType();
+  const auto request = makeRequest();
+  const std::vector<std::pair<std::shared_ptr<velox::common::Filter>, bool>>
+      filtersAndOutcomes{
+          {std::make_shared<velox::common::IsNull>(), true},
+          {std::make_shared<velox::common::BigintRange>(
+               /*lower=*/0, /*upper=*/100, /*nullAllowed=*/false),
+           false},
+          {std::make_shared<velox::common::BigintRange>(
+               /*lower=*/0, /*upper=*/100, /*nullAllowed=*/true),
+           true},
+      };
+  for (const bool returnFeatures : {false, true}) {
+    for (const auto& [filter, passes] : filtersAndOutcomes) {
+      SCOPED_TRACE(
+          fmt::format(
+              "returnFeatures {}, filter {}",
+              returnFeatures,
+              filter->toString()));
+      std::vector<std::string> output{"key"};
+      std::vector<std::string> outputColumns{"key"};
+      if (returnFeatures) {
+        output.emplace_back("features[\"a\"]");
+        outputColumns.emplace_back("features");
+      }
+      auto loaded = output;
+      loaded.emplace_back("features[\"missing\"]");
+      velox::common::SubfieldFilters filters;
+      filters.emplace(Subfield("features[\"missing\"]"), filter);
+      auto expected = expectedResponses(
+          loaded,
+          outputColumns,
+          *request,
+          {},
+          [passes](const RowVector& /*rows*/, vector_size_t /*row*/) {
+            return passes;
+          });
+      if (returnFeatures) {
+        for (auto& rows : expected) {
+          rows =
+              withMapKeys<StringView>(rows, "features", {"a"}, leafPool_.get());
+        }
+      }
+      auto projector = createFilteredProjector(toSubfields(output), filters);
+      verifyResponses(*projector, *request, {}, expected);
+    }
+  }
+}
+
+TEST_P(NimbleIndexProjectorFilterTest, filtersOnIntegerFlatMapKeys) {
+  // 'ifeatures' is null where key % 11 == 0. Elsewhere key 1 holds key * 0.5
+  // where the key is even, key 2 holds key * 1.5 where key % 3 == 0, null where
+  // key % 9 == 0, and key 3 holds -key where key % 5 == 0.
+  std::vector<RowVectorPtr> batches;
+  for (int batch = 0; batch < kNumBatches; ++batch) {
+    const int64_t firstKey = batch * kRowsPerBatch;
+    std::vector<std::vector<std::pair<int32_t, std::optional<double>>>> maps(
+        kRowsPerBatch);
+    for (vector_size_t row = 0; row < kRowsPerBatch; ++row) {
+      const auto key = firstKey + row;
+      if (key % 11 == 0) {
+        continue;
+      }
+      if (key % 2 == 0) {
+        maps[row].emplace_back(1, static_cast<double>(key) * 0.5);
+      }
+      if (key % 3 == 0) {
+        maps[row].emplace_back(
+            2,
+            key % 9 == 0
+                ? std::nullopt
+                : std::optional<double>(static_cast<double>(key) * 1.5));
+      }
+      if (key % 5 == 0) {
+        maps[row].emplace_back(3, -static_cast<double>(key));
+      }
+    }
+    auto features = vectorMaker_->mapVector<int32_t, double>(maps);
+    for (vector_size_t row = 0; row < kRowsPerBatch; ++row) {
+      if ((firstKey + row) % 11 == 0) {
+        features->setNull(row, true);
+      }
+    }
+    batches.push_back(vectorMaker_->rowVector(
+        {"key", "ifeatures"},
+        {vectorMaker_->flatVector<int64_t>(
+             kRowsPerBatch, [&](auto row) { return firstKey + row; }),
+         features}));
+  }
+  writeData(
+      batches,
+      {"key"},
+      /*flatMapColumns=*/{{"ifeatures", {}}},
+      /*stripeSize=*/2 << 10);
+  ASSERT_GT(openSinkTablet()->stripeCount(), 1);
+  const auto featureAt =
+      [](const RowVector& rows, vector_size_t row, int32_t key) {
+        return mapValueAt<int32_t, double>(rows, "ifeatures", row, key);
+      };
+  const auto request = makeRequest();
+  {
+    SCOPED_TRACE("value filter on a key of a returned flat map");
+    velox::common::SubfieldFilters filters;
+    filters.emplace(
+        Subfield("ifeatures[2]"),
+        std::make_shared<velox::common::DoubleRange>(
+            /*lower=*/30.0,
+            /*lowerUnbounded=*/false,
+            /*lowerExclusive=*/false,
+            /*upper=*/300.0,
+            /*upperUnbounded=*/false,
+            /*upperExclusive=*/false,
+            /*nullAllowed=*/false));
+    auto expected = expectedResponses(
+        {"key", "ifeatures[1]", "ifeatures[3]", "ifeatures[2]"},
+        {"key", "ifeatures"},
+        *request,
+        {},
+        [&](const RowVector& rows, vector_size_t row) {
+          const auto value = featureAt(rows, row, 2);
+          return value.has_value() && *value >= 30.0 && *value <= 300.0;
+        });
+    for (auto& rows : expected) {
+      rows = withMapKeys<int32_t>(rows, "ifeatures", {1, 3}, leafPool_.get());
+    }
+    auto projector = createFilteredProjector(
+        toSubfields({"key", "ifeatures[1]", "ifeatures[3]"}), filters);
+    verifyResponses(*projector, *request, {}, expected);
+  }
+  {
+    SCOPED_TRACE("filter that allows nulls on a key of a returned flat map");
+    velox::common::SubfieldFilters filters;
+    filters.emplace(
+        Subfield("ifeatures[1]"),
+        std::make_shared<velox::common::DoubleRange>(
+            /*lower=*/0.0,
+            /*lowerUnbounded=*/false,
+            /*lowerExclusive=*/false,
+            /*upper=*/50.0,
+            /*upperUnbounded=*/false,
+            /*upperExclusive=*/false,
+            /*nullAllowed=*/true));
+    // Key 2 holds null values, which the returned maps keep.
+    const std::vector<std::string> output{
+        "key", "ifeatures[1]", "ifeatures[2]"};
+    const auto expected = expectedResponses(
+        output,
+        {"key", "ifeatures"},
+        *request,
+        {},
+        [&](const RowVector& rows, vector_size_t row) {
+          const auto value = featureAt(rows, row, 1);
+          return !value.has_value() || (*value >= 0.0 && *value <= 50.0);
+        });
+    auto projector = createFilteredProjector(toSubfields(output), filters);
+    verifyResponses(*projector, *request, {}, expected);
+  }
+  {
+    SCOPED_TRACE("null filters on a flat map and on its key");
+    velox::common::SubfieldFilters filters;
+    filters.emplace(
+        Subfield("ifeatures"), std::make_shared<velox::common::IsNotNull>());
+    filters.emplace(
+        Subfield("ifeatures[3]"), std::make_shared<velox::common::IsNull>());
+    // A key projection keeps the nulls of the flat map.
+    const auto expected = expectedResponses(
+        {"key", "ifeatures[3]"},
+        {"key"},
+        *request,
+        {},
+        [&](const RowVector& rows, vector_size_t row) {
+          return !rows.childAt("ifeatures")->isNullAt(row) &&
+              !featureAt(rows, row, 3).has_value();
+        });
+    auto projector = createFilteredProjector(toSubfields({"key"}), filters);
+    verifyResponses(*projector, *request, {}, expected);
+  }
+  {
+    SCOPED_TRACE("subscripts the key type cannot hold");
+    const auto makeFilters = [](std::string_view subfield) {
+      velox::common::SubfieldFilters filters;
+      filters.emplace(
+          Subfield(std::string{subfield}),
+          std::make_shared<velox::common::IsNotNull>());
+      return filters;
+    };
+    NIMBLE_ASSERT_USER_THROW(
+        createFilteredProjector(
+            toSubfields({"key"}), makeFilters("ifeatures[\"1\"]")),
+        "Filter on a flat map with integer keys needs an integer subscript");
+    NIMBLE_ASSERT_USER_THROW(
+        createFilteredProjector(
+            toSubfields({"key"}), makeFilters("ifeatures[4294967296]")),
+        "Filter names a flat map key out of range of the key type");
+  }
+}
+
+TEST_P(NimbleIndexProjectorFilterTest, rejectsUnsupportedFlatMapKeyFilters) {
   writeData(
       {singleFeatureBatch(0, "a")},
       {"key"},
       /*flatMapColumns=*/{{"features", {}}});
-  velox::common::SubfieldFilters filters;
-  filters.emplace(
-      Subfield("features[\"a\"]"),
-      std::make_shared<velox::common::IsNotNull>());
-  NIMBLE_ASSERT_THROW(
-      createFilteredProjector(toSubfields({"key"}), filters),
-      "Filters on flat map keys are not supported yet");
+  struct TestParam {
+    std::string subfield;
+    std::string error;
+
+    std::string debugString() const {
+      return fmt::format("subfield {}", subfield);
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"features[\"a\"].x",
+       "Filters inside the value of a flat map key are not supported"},
+      {"features[1]",
+       "Filter on a flat map with string keys needs a string subscript"},
+      {"features[*]",
+       "Filters on map keys, map values or array elements remove entries "
+       "instead of rows and are not supported"},
+      {"features.a", "Filter steps into a field that is not a struct"},
+      {"features",
+       "A filter on a flat map column needs one of the column's keys among "
+       "the returned or filtered subfields"},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    velox::common::SubfieldFilters filters;
+    filters.emplace(
+        Subfield(testData.subfield),
+        std::make_shared<velox::common::IsNotNull>());
+    NIMBLE_ASSERT_USER_THROW(
+        createFilteredProjector(toSubfields({"key"}), filters), testData.error);
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(

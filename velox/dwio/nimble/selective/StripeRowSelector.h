@@ -36,23 +36,26 @@
 namespace facebook::nimble {
 
 /// Selects the rows of a stripe that pass a set of filters, and can read the
-/// returned columns of those rows in the same pass. Reads the stripe from
-/// streams already in memory with the selective column readers. Fields read
-/// only for the filters are not kept.
+/// returned columns of those rows. Reads the stripe from streams already in
+/// memory with the selective column readers. Fields read only for the filters
+/// are not kept.
 ///
 /// A filter targets a column, or a struct field at any depth, by a path of
 /// field names, such as "s.a" for field 'a' of struct column 's'. A filter on a
-/// struct, array or map field itself can only test for null.
+/// struct, array or map field itself can only test for null. A filter on a key
+/// of a flat map column, such as 'm["k"]' or 'm[1]', tests the key's value,
+/// which is null in rows without the key.
 class StripeRowSelector {
  public:
   /// 'projection' describes the streams the caller loads for each stripe and
-  /// must contain every filtered subfield. 'outputType', when not null, lists
-  /// the returned columns, which 'projection' must contain, and lets select()
-  /// read them. 'encodingOptions' must match the encodings of the file.
+  /// must contain every filtered subfield. 'outputProjection', when not null,
+  /// projects the returned columns, which 'projection' must contain, and lets
+  /// select() read them. 'encodingOptions' must match the encodings of the
+  /// file.
   StripeRowSelector(
       std::shared_ptr<const NimbleTypeProjection> projection,
       const velox::common::SubfieldFilters& filters,
-      velox::RowTypePtr outputType,
+      std::shared_ptr<const NimbleTypeProjection> outputProjection,
       const Encoding::Options& encodingOptions,
       velox::memory::MemoryPool* pool);
 
@@ -60,7 +63,7 @@ class StripeRowSelector {
 
   /// Returns true if select() can read the returned columns.
   bool readsValues() const {
-    return valuesScanSpec_ != nullptr;
+    return valuesScanSpec_ != nullptr || outputScanSpec_ != nullptr;
   }
 
   /// Returns the projection whose streams select() takes.
@@ -68,10 +71,13 @@ class StripeRowSelector {
     return projection_;
   }
 
-  /// Checks that every filter of 'filters' targets a column, or a struct
-  /// field at any depth, of 'schema'. Throws a user error for filters on map
-  /// keys, map values or array elements, which remove entries instead of rows,
-  /// and for filters on Hybrid FlatMap columns.
+  /// Checks that every filter of 'filters' targets a column, a struct field at
+  /// any depth, or a flat map key of 'schema'. A flat map key takes a string
+  /// subscript for string keys and an integer subscript in range of the key
+  /// type for integer keys. Throws a user error for filters on map keys, map
+  /// values or array elements, which remove entries instead of rows, for
+  /// filters inside the value of a flat map key, and for filters on Hybrid
+  /// FlatMap columns.
   static void validateFilters(
       const velox::common::SubfieldFilters& filters,
       const Type& schema);
@@ -105,9 +111,15 @@ class StripeRowSelector {
   // Returned columns that select() reads at the selected rows. Null for a
   // selector that only selects rows.
   const velox::RowTypePtr outputType_;
-  // Reads the filtered fields and returns the columns of 'outputType_'. Null
-  // when 'outputType_' is.
+  // Reads the filtered fields and returns the columns of 'outputType_' in one
+  // pass. Null when 'outputType_' is, or when a key of a returned flat map is
+  // filtered.
   const std::shared_ptr<velox::common::ScanSpec> valuesScanSpec_;
+  // Returns the columns of 'outputType_' without filters, at the rows that
+  // 'scanSpec_' selected. Set instead of 'valuesScanSpec_' when a key of a
+  // returned flat map is filtered: the key filter reads the flat map as a
+  // struct, and returning it reads it as a map.
+  const std::shared_ptr<velox::common::ScanSpec> outputScanSpec_;
   const EncodingFactory encodingFactory_;
   // Stream id, the descriptor offset in the projected schema, of each
   // projection position.

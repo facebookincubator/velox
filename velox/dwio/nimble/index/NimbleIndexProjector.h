@@ -160,8 +160,8 @@ class NimbleIndexProjector {
   /// Creates a projector that returns only the rows passing every filter in
   /// 'filters'. 'outputSubfields' lists the returned columns. Filtered
   /// subfields that are not returned are read to evaluate the filters only.
-  /// A filter targets a column, or a struct field at any depth, by a path of
-  /// field names; StripeRowSelector lists the filters it rejects.
+  /// A filter targets a column, a struct field at any depth, or a flat map key
+  /// such as 'm["k"]'; StripeRowSelector lists the filters it rejects.
   ///
   /// Options::maxRows, maxBytes and maxRowsPerRequest keep bounding the rows
   /// scanned before filtering, and a resume key keeps naming the first row not
@@ -334,10 +334,12 @@ class NimbleIndexProjector {
   /// the general FieldReader path without serializing an intermediate kTablet
   /// payload. 'request' must be a range scan. A filtered projector reads the
   /// returned columns together with the filtered ones in one selective pass,
-  /// unless it returns FlatMap columns as structs or reads Hybrid FlatMaps.
-  /// The request and options must remain alive until the returned task
-  /// completes. Returns the FlatMap columns that create() names in
-  /// `readFlatMapFieldAsStruct` as structs.
+  /// or in a second selective pass over the selected rows when a key of a
+  /// returned flat map is filtered. It decodes the returned columns with the
+  /// stream reader instead when it returns FlatMap columns as structs or reads
+  /// Hybrid FlatMaps. The request and options must remain alive until the
+  /// returned task completes. Returns the FlatMap columns that create() names
+  /// in `readFlatMapFieldAsStruct` as structs.
   folly::coro::Task<RowProjectionResult> co_projectRows(
       const index::IndexLookup::LookupRequest& request,
       const Options& options);

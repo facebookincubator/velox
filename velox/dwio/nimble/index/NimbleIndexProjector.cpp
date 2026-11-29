@@ -118,6 +118,14 @@ bool onHybridFlatMap(const Type& schema, const Subfield& subfield) {
   return index.has_value() && row.childAt(*index)->isHybridFlatMap();
 }
 
+// Returns true if 'subfield' names a flat map column of 'schema' or a part of
+// one.
+bool onFlatMap(const Type& schema, const Subfield& subfield) {
+  const auto& row = schema.asRow();
+  const auto index = row.findChild(subfield.baseName());
+  return index.has_value() && row.childAt(*index)->isFlatMap();
+}
+
 // Sorts 'ranges' by start row and merges the overlapping and adjacent ones in
 // place, giving the union of the request ranges of a stripe.
 void mergeRequestRanges(std::vector<RowRange>& ranges) {
@@ -387,6 +395,24 @@ std::unique_ptr<NimbleIndexProjector> NimbleIndexProjector::create(
       loadedSubfields.push_back(subfield.clone());
     }
   }
+  // A flat map column projects only through its keys, so a filter on the
+  // column itself reads the column's nulls through a loaded key.
+  for (const auto& [subfield, _] : filters) {
+    if (subfield.path().size() != 1 || !onFlatMap(*schema, subfield)) {
+      continue;
+    }
+    NIMBLE_USER_CHECK(
+        std::any_of(
+            loadedSubfields.begin(),
+            loadedSubfields.end(),
+            [&subfield](const auto& loadedSubfield) {
+              return loadedSubfield.path().size() > 1 &&
+                  loadedSubfield.baseName() == subfield.baseName();
+            }),
+        "A filter on a flat map column needs one of the column's keys among "
+        "the returned or filtered subfields: {}",
+        subfield.toString());
+  }
   auto outputProjection = std::make_shared<NimbleTypeProjection>(
       buildProjectedNimbleType(schema, outputSubfields, &options.memoryPool()));
   auto projection = std::make_shared<NimbleTypeProjection>(
@@ -408,19 +434,18 @@ std::unique_ptr<NimbleIndexProjector> NimbleIndexProjector::create(
     }
   }
   auto selectorProjection = projection;
-  velox::RowTypePtr outputType;
+  std::shared_ptr<const NimbleTypeProjection> selectorOutputProjection;
   if (selectorSubfields.size() != loadedSubfields.size()) {
     selectorProjection =
         std::make_shared<NimbleTypeProjection>(buildProjectedNimbleType(
             schema, selectorSubfields, &options.memoryPool()));
   } else if (readFlatMapFieldAsStruct.empty()) {
-    outputType =
-        velox::asRowType(convertToVeloxType(*outputProjection->nimbleType));
+    selectorOutputProjection = outputProjection;
   }
   auto rowSelector = std::make_unique<StripeRowSelector>(
       std::move(selectorProjection),
       filters,
-      std::move(outputType),
+      std::move(selectorOutputProjection),
       encodingOptions,
       &options.memoryPool());
   return std::unique_ptr<NimbleIndexProjector>(new NimbleIndexProjector(
