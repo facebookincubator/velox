@@ -20,6 +20,7 @@
 #include <limits>
 #include <utility>
 
+#include "velox/common/Casts.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/selective/ColumnReader.h"
 #include "velox/dwio/nimble/selective/LoadedStripeStreams.h"
@@ -81,14 +82,23 @@ void addRequiredChildren(
   }
 }
 
-// Builds a scan spec over 'type' that reads only the filtered fields and
-// applies 'filters' to them. Creates every filter path before adding required
-// children, so a null constant never stands in for a filtered field.
+// Builds a scan spec over 'type' that applies 'filters' and, when 'outputType'
+// is not null, returns the columns of 'outputType' at their positions in it.
+// Other fields are read only to evaluate the filters. Creates every filter path
+// before adding required children, so a null constant never stands in for a
+// filtered field.
 std::shared_ptr<common::ScanSpec> makeScanSpec(
     const velox::RowType& type,
     const common::SubfieldFilters& filters,
+    const velox::RowType* outputType,
     memory::MemoryPool* pool) {
   auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  if (outputType != nullptr) {
+    for (column_index_t i = 0; i < outputType->size(); ++i) {
+      scanSpec->addFieldRecursively(
+          outputType->nameOf(i), *outputType->childAt(i), i);
+    }
+  }
   std::vector<std::pair<common::ScanSpec*, const velox::Type*>> targets;
   targets.reserve(filters.size());
   for (const auto& [subfield, filter] : filters) {
@@ -134,6 +144,7 @@ std::vector<uint32_t> fileStreamIdsByStreamId(
 StripeRowSelector::StripeRowSelector(
     std::shared_ptr<const NimbleTypeProjection> projection,
     const common::SubfieldFilters& filters,
+    RowTypePtr outputType,
     const Encoding::Options& encodingOptions,
     memory::MemoryPool* pool)
     : projection_{std::move(projection)},
@@ -142,8 +153,13 @@ StripeRowSelector::StripeRowSelector(
       typeWithId_{dwio::common::TypeWithId::create(type_)},
       scanSpec_{[&] {
         validateFilters(filters, *projection_->nimbleType);
-        return makeScanSpec(*type_, filters, pool_);
+        return makeScanSpec(*type_, filters, /*outputType=*/nullptr, pool_);
       }()},
+      outputType_{std::move(outputType)},
+      valuesScanSpec_{
+          outputType_ == nullptr
+              ? nullptr
+              : makeScanSpec(*type_, filters, outputType_.get(), pool_)},
       encodingFactory_{encodingOptions},
       streamIds_{projectionStreamOffsets(
           *projection_->nimbleType,
@@ -200,11 +216,15 @@ void StripeRowSelector::select(
     uint32_t stripe,
     std::shared_ptr<const index::ChunkStatsGroup> chunkStats,
     std::span<const RowRange> rowRanges,
-    std::vector<uint32_t>& selectedRows) {
+    std::vector<uint32_t>& selectedRows,
+    std::vector<RowVectorPtr>* values) {
   NIMBLE_CHECK_EQ(
       streams.size(),
       streamIds_.size(),
       "Loaded streams must match the projection");
+  NIMBLE_CHECK(
+      values == nullptr || readsValues(),
+      "The selector was built without returned columns");
   std::fill(streamsById_.begin(), streamsById_.end(), std::string_view{});
   for (size_t position = 0; position < streams.size(); ++position) {
     streamsById_[streamIds_[position]] = streams[position];
@@ -223,9 +243,14 @@ void StripeRowSelector::select(
       loadedStreams,
       /*rowSizeTracker=*/nullptr,
       encodingFactory_);
+  // The root is left off the top level, so returned columns are read during
+  // read() instead of into lazy vectors that the next read would invalidate.
   auto reader = buildColumnReader(
-      type_, typeWithId_, params, *scanSpec_, /*isRoot=*/true);
-  reader->setIsTopLevel();
+      type_,
+      typeWithId_,
+      params,
+      values == nullptr ? *scanSpec_ : *valuesScanSpec_,
+      /*isRoot=*/true);
 
   uint32_t firstRow{0};
   const auto readRows = [&]() {
@@ -236,8 +261,14 @@ void StripeRowSelector::select(
         firstRow,
         RowSet(rows_.data(), rows_.size()),
         /*incomingNulls=*/nullptr);
-    for (const auto row : reader->outputRows()) {
+    const auto outputRows = reader->outputRows();
+    for (const auto row : outputRows) {
       selectedRows.push_back(firstRow + static_cast<uint32_t>(row));
+    }
+    if (values != nullptr && !outputRows.empty()) {
+      VectorPtr batch = BaseVector::create(outputType_, 0, pool_);
+      reader->getValues(outputRows, &batch);
+      values->push_back(checkedPointerCast<RowVector>(batch));
     }
     rows_.clear();
   };

@@ -25,7 +25,16 @@
 
 #include <gtest/gtest.h>
 
+#include "velox/dwio/nimble/common/SchemaReader.h"
+#include "velox/dwio/nimble/common/SchemaSerialization.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
+#include "velox/dwio/nimble/index/tests/ClusterIndexTestUtils.h"
+#include "velox/dwio/nimble/serializer/Serializer.h"
+#include "velox/dwio/nimble/tablet/Constants.h"
+#include "velox/dwio/nimble/tablet/FileProperties.h"
+#include "velox/dwio/nimble/tablet/TabletWriter.h"
+#include "velox/dwio/nimble/writer/ChunkedStreamWriter.h"
+#include "velox/dwio/nimble/writer/FlushPolicy.h"
 #include "velox/type/Filter.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
@@ -104,6 +113,223 @@ class NimbleIndexProjectorFilterTest : public NimbleIndexProjectorTest {
     ASSERT_GT(openSinkTablet()->stripeCount(), 1);
   }
 
+  // Writes kNumBatches batches of kRowsPerBatch rows sorted on 'key', over
+  // several stripes, with a column for each kind of selective column reader.
+  // 'bucket' is key % 4. Strings are longer than 12 bytes, so StringView does
+  // not hold them inline. 'features' is a flat map with keys "a", "b" and "c",
+  // 'darr' a dictionary array and 'dmap' a deduplicated map.
+  void writeEveryColumnType() {
+    const auto longString = [](std::string_view prefix, int64_t value) {
+      return fmt::format("{}-{:012}", prefix, value);
+    };
+    std::vector<RowVectorPtr> batches;
+    for (int batch = 0; batch < kNumBatches; ++batch) {
+      const int64_t firstKey = batch * kRowsPerBatch;
+      const auto keyAt = [firstKey](vector_size_t row) {
+        return firstKey + row;
+      };
+      std::vector<std::string> strings(kRowsPerBatch);
+      std::vector<std::string> elements(2 * kRowsPerBatch);
+      std::vector<std::string> mapValues(kRowsPerBatch);
+      std::vector<std::string> innerStrings(kRowsPerBatch);
+      std::vector<std::vector<std::pair<StringView, std::optional<int64_t>>>>
+          features(kRowsPerBatch);
+      for (vector_size_t row = 0; row < kRowsPerBatch; ++row) {
+        const auto key = keyAt(row);
+        strings[row] = longString("string", key);
+        elements[2 * row] = longString("element", 2 * key);
+        elements[2 * row + 1] = longString("element", 2 * key + 1);
+        mapValues[row] = longString("value", key);
+        innerStrings[row] = longString("inner", key);
+        if (key % 2 == 0) {
+          features[row].emplace_back("a", key);
+        }
+        if (key % 3 == 0) {
+          features[row].emplace_back("b", key * 10);
+        }
+        if (key % 5 == 0) {
+          features[row].emplace_back("c", key * 100);
+        }
+      }
+      auto structs = vectorMaker_->rowVector(
+          {"x", "inner"},
+          {vectorMaker_->flatVector<int64_t>(
+               kRowsPerBatch, [&](auto row) { return keyAt(row) * 3; }),
+           vectorMaker_->rowVector(
+               {"z"},
+               {vectorMaker_->flatVector<StringView>(
+                   kRowsPerBatch,
+                   [&](auto row) { return StringView(innerStrings[row]); })})});
+      for (vector_size_t row = 0; row < kRowsPerBatch; ++row) {
+        if (keyAt(row) % 11 == 0) {
+          structs->setNull(row, true);
+        }
+      }
+      batches.push_back(vectorMaker_->rowVector(
+          {"key",
+           "bucket",
+           "flag",
+           "d",
+           "ts",
+           "str",
+           "arr",
+           "m",
+           "s",
+           "features",
+           "darr",
+           "dmap"},
+          {
+              vectorMaker_->flatVector<int64_t>(kRowsPerBatch, keyAt),
+              vectorMaker_->flatVector<int32_t>(
+                  kRowsPerBatch,
+                  [&](auto row) {
+                    return static_cast<int32_t>(keyAt(row) % 4);
+                  }),
+              vectorMaker_->flatVector<bool>(
+                  kRowsPerBatch, [&](auto row) { return keyAt(row) % 3 == 0; }),
+              vectorMaker_->flatVector<double>(
+                  kRowsPerBatch,
+                  [&](auto row) { return keyAt(row) * 0.5; },
+                  [&](auto row) { return keyAt(row) % 5 == 0; }),
+              vectorMaker_->flatVector<Timestamp>(
+                  kRowsPerBatch,
+                  [&](auto row) {
+                    return Timestamp(keyAt(row), keyAt(row) * 1'001);
+                  }),
+              vectorMaker_->flatVector<StringView>(
+                  kRowsPerBatch,
+                  [&](auto row) { return StringView(strings[row]); },
+                  [&](auto row) { return keyAt(row) % 6 == 0; }),
+              vectorMaker_->arrayVector<StringView>(
+                  kRowsPerBatch,
+                  [](auto /*row*/) { return 2; },
+                  [&](auto row, auto index) {
+                    return StringView(elements[2 * row + index]);
+                  },
+                  [&](auto row) { return keyAt(row) % 7 == 0; }),
+              vectorMaker_->mapVector<int32_t, StringView>(
+                  kRowsPerBatch,
+                  [](auto /*row*/) { return 1; },
+                  [&](auto row, auto /*index*/) {
+                    return static_cast<int32_t>(keyAt(row) % 3);
+                  },
+                  [&](auto row, auto /*index*/) {
+                    return StringView(mapValues[row]);
+                  },
+                  [&](auto row) { return keyAt(row) % 13 == 0; }),
+              structs,
+              vectorMaker_->mapVector<StringView, int64_t>(features),
+              vectorMaker_->arrayVector<int64_t>(
+                  kRowsPerBatch,
+                  [](auto /*row*/) { return 2; },
+                  [&](auto row, auto index) {
+                    return keyAt(row) / 10 + index;
+                  }),
+              vectorMaker_->mapVector<int32_t, int64_t>(
+                  kRowsPerBatch,
+                  [](auto /*row*/) { return 1; },
+                  [](auto /*row*/, auto /*index*/) { return 1; },
+                  [&](auto row, auto /*index*/) { return keyAt(row) / 10; }),
+          }));
+    }
+    WriterOptions options;
+    options.encodingSelectionPolicyCreator = encodingViewSelectionPolicy();
+    options.clusterIndexConfig = makeClusterIndexConfig({"key"});
+    options.flatMapColumns = {{"features", {}}};
+    options.dictionaryArrayColumns = {"darr"};
+    options.deduplicatedMapColumns = {"dmap"};
+    options.chunkCompression = {.type = CompressionType::Uncompressed};
+    options.flushPolicyFactory = [] {
+      return std::make_unique<LambdaFlushPolicy>(
+          [](const StripeProgress& progress) {
+            return progress.stripeRawSize >= (4 << 10);
+          });
+    };
+    writeBatches(batches, std::move(options));
+    ASSERT_GT(openSinkTablet()->stripeCount(), 1);
+  }
+
+  // Writes 'batches', sorted on 'key', one stripe per batch, with 'features'
+  // stored as a Hybrid FlatMap that keeps keys 1 and 2 in one group and other
+  // keys in the Default group. The Nimble writer does not write Hybrid FlatMap
+  // columns, so the stripes come from the serializer.
+  void writeHybridFlatMapData(
+      const RowTypePtr& type,
+      const std::vector<RowVectorPtr>& batches) {
+    Serializer serializer{
+        SerializerOptions{
+            .version = SerializationVersion::kSerialization,
+            .hybridFlatMapColumns =
+                {{"features",
+                  makeHybridFlatMapConfig(ScalarKind::Int32, {{"1", "2"}})}},
+        },
+        type,
+        leafPool_.get()};
+    index::test::TestClusterIndexMetadataWriter indexWriter{
+        *leafPool_,
+        {"key"},
+        {SortOrder{.ascending = true}},
+        /*enforceKeyOrder=*/true,
+        /*noDuplicateKey=*/true};
+    sinkData_.clear();
+    auto writeFile = std::make_unique<InMemoryWriteFile>(&sinkData_);
+    auto tabletWriter = TabletWriter::create(
+        writeFile.get(),
+        *leafPool_,
+        {
+            .metadataFlushThreshold = 1 << 20,
+            .streamDeduplicationEnabled = false,
+            .stripeGroupFlushCallback =
+                indexWriter.createStripeGroupFlushCallback(),
+            .closeCallback = indexWriter.createCloseCallback(),
+        });
+    int64_t firstKey{0};
+    for (const auto& batch : batches) {
+      const auto numRows = static_cast<uint32_t>(batch->size());
+      const std::string serialized{
+          serializer.serialize(batch, OrderedRanges::of(0, batch->size()))};
+      serde::StreamDataParser parser{leafPool_.get()};
+      ASSERT_EQ(parser.initialize(serialized), numRows);
+      std::vector<std::unique_ptr<Buffer>> chunkBuffers;
+      std::vector<Stream> streams;
+      parser.iterateStreams([&](uint32_t streamOffset,
+                                std::string_view streamData) {
+        auto chunkBuffer = std::make_unique<Buffer>(*leafPool_);
+        ChunkedStreamWriter chunkWriter{*chunkBuffer};
+        auto content = chunkWriter.encode(streamData);
+        streams.push_back(
+            {.offset = streamOffset,
+             .chunks = {{.rowCount = numRows, .content = std::move(content)}}});
+        chunkBuffers.push_back(std::move(chunkBuffer));
+      });
+      std::vector<index::test::KeyChunkSpec> keyChunks;
+      keyChunks.reserve(numRows);
+      for (uint32_t row = 0; row < numRows; ++row) {
+        auto key = makePointLookup(type, {"key"}, firstKey + row);
+        ASSERT_TRUE(key.lowerKey.has_value());
+        keyChunks.push_back({.rowCount = 1, .key = *key.lowerKey});
+      }
+      indexWriter.addStripe(keyChunks);
+      tabletWriter->writeStripe(numRows, std::move(streams));
+      firstKey += numRows;
+    }
+    const auto schema = SchemaReader::getSchema(
+        serializer.schemaBuilder().schemaNodes(), leafPool_.get());
+    SchemaSerializer schemaSerializer{leafPool_.get()};
+    tabletWriter->writeOptionalSection(
+        std::string{kSchemaSection}, schemaSerializer.serialize(*schema));
+    tabletWriter->writeOptionalSection(
+        std::string{kPropertiesSection},
+        FileProperties(
+            /*compactRowCountEncoding=*/true,
+            /*clusterIndexKeyColumnStorageOmitted=*/false,
+            /*clusterIndexKeyColumnsWithOmittedStorage=*/{})
+            .serialize());
+    tabletWriter->close();
+    writeFile->close();
+    resetReaders();
+  }
+
   // Requests that overlap, span stripes, end past the data, and look up keys
   // that pass and keys that do not.
   std::unique_ptr<const index::IndexLookup::LookupRequest> makeRequest() {
@@ -152,6 +378,35 @@ class NimbleIndexProjectorFilterTest : public NimbleIndexProjectorTest {
     return subfields;
   }
 
+  // Returns the rows of 'rows' in [offset, offset + size) that pass
+  // 'predicate', narrowed to 'outputColumns'.
+  RowVectorPtr selectRows(
+      const RowVectorPtr& rows,
+      vector_size_t offset,
+      vector_size_t size,
+      const std::vector<std::string>& outputColumns,
+      const RowPredicate& predicate) {
+    std::vector<vector_size_t> selected;
+    for (vector_size_t row = offset; row < offset + size; ++row) {
+      if (predicate(*rows, row)) {
+        selected.push_back(row);
+      }
+    }
+    const auto numRows = static_cast<vector_size_t>(selected.size());
+    const auto indices = vectorMaker_->flatVector<vector_size_t>(selected);
+    std::vector<VectorPtr> children;
+    children.reserve(outputColumns.size());
+    for (const auto& column : outputColumns) {
+      children.push_back(
+          BaseVector::wrapInDictionary(
+              /*nulls=*/nullptr,
+              indices->values(),
+              numRows,
+              rows->childAt(column)));
+    }
+    return vectorMaker_->rowVector(outputColumns, children);
+  }
+
   // Projects 'loadedColumns' without filters and returns, for each request,
   // the rows that pass 'predicate', narrowed to 'outputColumns'.
   std::vector<RowVectorPtr> expectedResponses(
@@ -163,35 +418,57 @@ class NimbleIndexProjectorFilterTest : public NimbleIndexProjectorTest {
     auto projector = createProjector(toSubfields(loadedColumns));
     const auto result = projectRows(*projector, request, options);
     std::vector<RowVectorPtr> expected;
+    expected.reserve(result.responses.size());
     for (const auto& response : result.responses) {
-      std::vector<vector_size_t> rows;
-      for (vector_size_t row = response.offset;
-           row < response.offset + response.size;
-           ++row) {
-        if (predicate(*result.values, row)) {
-          rows.push_back(row);
-        }
-      }
-      const auto numRows = static_cast<vector_size_t>(rows.size());
-      const auto indices = vectorMaker_->flatVector<vector_size_t>(rows);
-      std::vector<VectorPtr> children;
-      children.reserve(outputColumns.size());
-      for (const auto& column : outputColumns) {
-        children.push_back(
-            BaseVector::wrapInDictionary(
-                /*nulls=*/nullptr,
-                indices->values(),
-                numRows,
-                result.values->childAt(column)));
-      }
-      expected.push_back(vectorMaker_->rowVector(outputColumns, children));
+      expected.push_back(selectRows(
+          result.values,
+          response.offset,
+          response.size,
+          outputColumns,
+          predicate));
     }
     return expected;
   }
 
-  // Checks that 'projector' returns 'expected' for each request, through both
-  // projectRows() and projectStreams().
-  void verifyResponses(
+  // Same as expectedResponses(), from the deserialized projectStreams()
+  // output, for columns that projectRows() does not read.
+  std::vector<RowVectorPtr> expectedStreamResponses(
+      const std::vector<std::string>& loadedColumns,
+      const std::vector<std::string>& outputColumns,
+      const index::IndexLookup::LookupRequest& request,
+      const NimbleIndexProjector::Options& options,
+      const RowPredicate& predicate) {
+    auto projector = createProjector(toSubfields(loadedColumns));
+    const auto result = projector->projectStreams(request, options);
+    std::vector<RowVectorPtr> expected;
+    for (const auto& response : result.responses) {
+      const auto rows = deserializeSlices(*projector, response.slices);
+      expected.push_back(
+          selectRows(rows, 0, rows->size(), outputColumns, predicate));
+    }
+    return expected;
+  }
+
+  // Deserializes the slices of one projectStreams() response.
+  RowVectorPtr deserializeSlices(
+      const NimbleIndexProjector& projector,
+      const std::vector<folly::IOBuf>& slices) {
+    std::vector<folly::IOBuf> coalesced;
+    std::vector<std::string_view> batches;
+    coalesced.reserve(slices.size());
+    for (const auto& slice : slices) {
+      coalesced.push_back(coalesceChunkSlice(slice));
+      batches.emplace_back(
+          reinterpret_cast<const char*>(coalesced.back().data()),
+          coalesced.back().length());
+    }
+    return std::static_pointer_cast<RowVector>(
+        deserializeProjectedBatches(projector, batches));
+  }
+
+  // Checks that projectRows() of 'projector' returns 'expected' for each
+  // request.
+  void verifyRows(
       NimbleIndexProjector& projector,
       const index::IndexLookup::LookupRequest& request,
       const NimbleIndexProjector::Options& options,
@@ -205,7 +482,15 @@ class NimbleIndexProjectorFilterTest : public NimbleIndexProjectorTest {
       velox::test::assertEqualVectors(
           expected[i], rows.values->slice(response.offset, response.size));
     }
+  }
 
+  // Checks that projectStreams() of 'projector' returns 'expected' for each
+  // request.
+  void verifyStreams(
+      NimbleIndexProjector& projector,
+      const index::IndexLookup::LookupRequest& request,
+      const NimbleIndexProjector::Options& options,
+      const std::vector<RowVectorPtr>& expected) {
     const auto streams = projector.projectStreams(request, options);
     ASSERT_EQ(streams.responses.size(), expected.size());
     for (size_t i = 0; i < expected.size(); ++i) {
@@ -215,18 +500,20 @@ class NimbleIndexProjectorFilterTest : public NimbleIndexProjectorTest {
         EXPECT_TRUE(slices.empty());
         continue;
       }
-      std::vector<folly::IOBuf> coalesced;
-      std::vector<std::string_view> batches;
-      coalesced.reserve(slices.size());
-      for (const auto& slice : slices) {
-        coalesced.push_back(coalesceChunkSlice(slice));
-        batches.emplace_back(
-            reinterpret_cast<const char*>(coalesced.back().data()),
-            coalesced.back().length());
-      }
       velox::test::assertEqualVectors(
-          expected[i], deserializeProjectedBatches(projector, batches));
+          expected[i], deserializeSlices(projector, slices));
     }
+  }
+
+  // Checks that 'projector' returns 'expected' for each request, through both
+  // projectRows() and projectStreams().
+  void verifyResponses(
+      NimbleIndexProjector& projector,
+      const index::IndexLookup::LookupRequest& request,
+      const NimbleIndexProjector::Options& options,
+      const std::vector<RowVectorPtr>& expected) {
+    verifyRows(projector, request, options, expected);
+    verifyStreams(projector, request, options, expected);
   }
 };
 
@@ -349,6 +636,185 @@ TEST_P(NimbleIndexProjectorFilterTest, filtersNullableColumnAtScatteredRows) {
       });
   auto projector = createFilteredProjector(toSubfields({"key", "d"}), filters);
   verifyResponses(*projector, *request, {}, expected);
+}
+
+TEST_P(NimbleIndexProjectorFilterTest, returnsEveryColumnKind) {
+  writeEveryColumnType();
+  velox::common::SubfieldFilters filters;
+  filters.emplace(
+      Subfield("bucket"),
+      std::make_shared<velox::common::BigintRange>(
+          /*lower=*/1, /*upper=*/2, /*nullAllowed=*/false));
+  const auto predicate = [](const RowVector& rows, vector_size_t row) {
+    const auto bucket = int64At(rows, "bucket", row);
+    return bucket.has_value() && *bucket >= 1 && *bucket <= 2;
+  };
+  const auto withBucket = [](std::vector<std::string> columns) {
+    columns.emplace_back("bucket");
+    return columns;
+  };
+  const auto request = makeRequest();
+  {
+    SCOPED_TRACE("projectRows");
+    const std::vector<std::string> output{
+        "key",
+        "flag",
+        "d",
+        "ts",
+        "str",
+        "arr",
+        "m",
+        "s",
+        "features[\"a\"]",
+        "features[\"b\"]",
+        "features[\"missing\"]",
+        "darr",
+        "dmap",
+    };
+    const auto expected = expectedResponses(
+        withBucket(output),
+        {"key",
+         "flag",
+         "d",
+         "ts",
+         "str",
+         "arr",
+         "m",
+         "s",
+         "features",
+         "darr",
+         "dmap"},
+        *request,
+        {},
+        predicate);
+    auto projector = createFilteredProjector(toSubfields(output), filters);
+    verifyRows(*projector, *request, {}, expected);
+  }
+  {
+    // The Deserializer reads no dictionary arrays or deduplicated maps.
+    SCOPED_TRACE("projectStreams");
+    const std::vector<std::string> output{
+        "key",
+        "flag",
+        "d",
+        "ts",
+        "str",
+        "arr",
+        "m",
+        "s",
+        "features[\"a\"]",
+        "features[\"b\"]",
+        "features[\"missing\"]",
+    };
+    const auto expected = expectedResponses(
+        withBucket(output),
+        {"key", "flag", "d", "ts", "str", "arr", "m", "s", "features"},
+        *request,
+        {},
+        predicate);
+    auto projector = createFilteredProjector(toSubfields(output), filters);
+    verifyStreams(*projector, *request, {}, expected);
+  }
+}
+
+TEST_P(NimbleIndexProjectorFilterTest, readsLargeStripesInSeveralReads) {
+  // One stripe, so the request ranges below take several selective reads, and
+  // the range around row 15'000 spans two of them.
+  constexpr vector_size_t kRows{25'000};
+  std::vector<std::string> strings(kRows);
+  for (vector_size_t row = 0; row < kRows; ++row) {
+    strings[row] = fmt::format("string-{:012}", row);
+  }
+  writeData(
+      {vectorMaker_->rowVector(
+          {"key", "bucket", "str"},
+          {vectorMaker_->flatVector<int64_t>(
+               kRows, [](auto row) { return static_cast<int64_t>(row); }),
+           vectorMaker_->flatVector<int32_t>(
+               kRows, [](auto row) { return static_cast<int32_t>(row % 4); }),
+           vectorMaker_->flatVector<StringView>(
+               kRows, [&](auto row) { return StringView(strings[row]); })})},
+      {"key"},
+      /*flatMapColumns=*/{},
+      /*stripeSize=*/64 << 20);
+  ASSERT_EQ(openSinkTablet()->stripeCount(), 1);
+  const auto type =
+      ROW({{"key", BIGINT()}, {"bucket", INTEGER()}, {"str", VARCHAR()}});
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({
+      makeRangeLookup(type, {"key"}, 5'000, 22'000),
+      makeRangeLookup(type, {"key"}, 14'990, 15'010),
+      makePointLookup(type, {"key"}, 15'001),
+  });
+  velox::common::SubfieldFilters filters;
+  filters.emplace(
+      Subfield("bucket"),
+      std::make_shared<velox::common::BigintRange>(
+          /*lower=*/1, /*upper=*/2, /*nullAllowed=*/false));
+  const auto expected = expectedResponses(
+      {"key", "bucket", "str"},
+      {"key", "str"},
+      *request,
+      {},
+      [](const RowVector& rows, vector_size_t row) {
+        const auto bucket = int64At(rows, "bucket", row);
+        return bucket.has_value() && *bucket >= 1 && *bucket <= 2;
+      });
+  ASSERT_EQ(expected[2]->size(), 1);
+
+  auto projector =
+      createFilteredProjector(toSubfields({"key", "str"}), filters);
+  verifyResponses(*projector, *request, {}, expected);
+}
+
+TEST_P(NimbleIndexProjectorFilterTest, returnsHybridFlatMapStreams) {
+  using Entry = std::pair<int32_t, std::optional<int64_t>>;
+  constexpr vector_size_t kRows{4};
+  const auto type =
+      ROW({{"key", BIGINT()}, {"features", MAP(INTEGER(), BIGINT())}});
+  const auto makeBatch = [&](int64_t firstKey,
+                             const std::vector<std::vector<Entry>>& maps) {
+    return vectorMaker_->rowVector(
+        {"key", "features"},
+        {vectorMaker_->flatVector<int64_t>(
+             kRows, [firstKey](auto row) { return firstKey + row; }),
+         vectorMaker_->mapVector<int32_t, int64_t>(maps)});
+  };
+  writeHybridFlatMapData(
+      type,
+      {
+          makeBatch(0, {{{1, 10}, {2, 20}}, {{1, 11}, {7, 71}}, {{2, 22}}, {}}),
+          makeBatch(4, {{{1, 14}}, {{7, 75}, {1, 15}}, {{2, 26}, {7, 76}}, {}}),
+          makeBatch(8, {{{1, 18}, {2, 28}}, {{7, 79}}, {{1, 110}}, {{7, 711}}}),
+      });
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({
+      makeRangeLookup(type, {"key"}, 0, 3 * kRows),
+      makePointLookup(type, {"key"}, 5),
+  });
+  velox::common::SubfieldFilters filters;
+  filters.emplace(
+      Subfield("key"),
+      std::make_shared<velox::common::BigintRange>(
+          /*lower=*/3, /*upper=*/9, /*nullAllowed=*/false));
+  const auto expected = expectedStreamResponses(
+      {"key", "features[1]", "features[7]"},
+      {"features"},
+      *request,
+      {},
+      [](const RowVector& rows, vector_size_t row) {
+        const auto key = int64At(rows, "key", row);
+        return key.has_value() && *key >= 3 && *key <= 9;
+      });
+  ASSERT_EQ(expected[0]->size(), 7);
+
+  auto projector = createFilteredProjector(
+      toSubfields({"features[1]", "features[7]"}), filters);
+  ASSERT_TRUE(
+      projector->projectedNimbleType()->asRow().childAt(0)->isHybridFlatMap());
+  verifyStreams(*projector, *request, {}, expected);
+  // projectRows() reads no Hybrid FlatMap columns, filtered or not.
+  NIMBLE_ASSERT_THROW(
+      projectRows(*projector, *request, {}),
+      "Hybrid FlatMap projection requires group-aware projection");
 }
 
 TEST_P(NimbleIndexProjectorFilterTest, filterOnlyNullsDoNotRequireBarrier) {
