@@ -15,6 +15,9 @@
  */
 #pragma once
 
+#include <limits>
+#include <optional>
+
 #include "velox/connectors/common/FileTableHandle.h"
 #include "velox/connectors/paimon/PaimonConnectorSplit.h"
 #include "velox/connectors/paimon/PaimonMergeEngine.h"
@@ -99,6 +102,30 @@ class PaimonTableOptions {
   /// 'column' in an aggregation table keep its value on DELETE and
   /// UPDATE_BEFORE rows, 'fields.<column>.ignore-retract'.
   static std::string fieldIgnoreRetract(std::string_view column);
+
+  /// Returns the name of the option that makes 'collect' and 'listagg' skip
+  /// the values of 'column' they already have, 'fields.<column>.distinct'.
+  static std::string fieldDistinct(std::string_view column);
+
+  /// Returns the name of the option that sets the delimiter 'listagg' joins
+  /// the strings of 'column' with, 'fields.<column>.list-agg-delimiter'.
+  static std::string fieldListAggDelimiter(std::string_view column);
+
+  /// Returns the name of the option that sets the comma-separated fields that
+  /// identify a row of the nested table in 'column' for 'nested_update' and
+  /// 'nested_partial_update', 'fields.<column>.nested-key'. See
+  /// PaimonTableHandle::MergeOptions::FieldAggregation::nestedKey.
+  static std::string fieldNestedKey(std::string_view column);
+
+  /// Returns the name of the option that sets the number of rows of the
+  /// nested table in 'column' from which 'nested_update' takes no more,
+  /// 'fields.<column>.count-limit'.
+  static std::string fieldCountLimit(std::string_view column);
+
+  /// Returns the name of the option that sets the field of the map values of
+  /// 'column' that orders them for 'merge_map_with_keytime',
+  /// 'fields.<column>.ts-field'.
+  static std::string fieldTsField(std::string_view column);
 };
 
 /// Values of the PaimonTableOptions::kChangelogProducer table option, which
@@ -176,10 +203,13 @@ class PaimonAggregateFunction {
   /// Merges maps of rows, keeping for each key the row with the latest time.
   static constexpr const char* kMergeMapWithKeyTime = "merge_map_with_keytime";
 
-  /// Updates a nested table, an array of rows.
+  /// Merges nested tables, the arrays of rows of a column. A later row
+  /// replaces the row of its nested key, and without a nested key, the rows
+  /// add up.
   static constexpr const char* kNestedUpdate = "nested_update";
 
-  /// Updates some columns of the rows of a nested table, an array of rows.
+  /// Merges nested tables, the arrays of rows of a column, by nested key:
+  /// each field of the row of a key takes the last non-null value.
   static constexpr const char* kNestedPartialUpdate = "nested_partial_update";
 
   /// Unions 32-bit Roaring bitmaps.
@@ -271,6 +301,7 @@ class PaimonTableHandle final : public connector::FileTableHandle {
     bool needLookup{false};
 
     /// Aggregate function of a column, from the 'fields.<column>.*' options.
+    /// Options that the function does not take keep their defaults.
     struct FieldAggregation {
       /// Name of the function, e.g. 'sum'.
       std::string function;
@@ -278,6 +309,41 @@ class PaimonTableHandle final : public connector::FileTableHandle {
       /// The 'fields.<column>.ignore-retract' option: whether the function
       /// keeps its value on DELETE and UPDATE_BEFORE rows.
       bool ignoreRetract{false};
+
+      /// The 'fields.<column>.distinct' option of 'collect' and 'listagg':
+      /// whether the function skips the values it already has.
+      bool distinct{false};
+
+      /// The 'fields.<column>.list-agg-delimiter' option of 'listagg'.
+      std::string listAggDelimiter{","};
+
+      /// The 'fields.<column>.nested-key' option of 'nested_update' and
+      /// 'nested_partial_update'. The column of these functions is an array
+      /// of rows, a nested table in each value. The option names the fields
+      /// of these rows that identify a row of the nested table, as a primary
+      /// key does, and several names form a composite key. For a column of
+      /// type ARRAY(ROW(store, product, qty)), 'store,product' makes the rows
+      /// of the same store and product one row, which the functions merge.
+      /// Paimon Java trims the names.
+      ///
+      /// Unlike a common::Subfield, which is a path into Velox nested types
+      /// at any depth, the nested key is one level: each name is a field of
+      /// the rows of the nested table, not a path such as 'info.sku' into one
+      /// of their fields. Merging does not recurse either: an array, map or
+      /// row inside these rows is one value, which the functions replace as a
+      /// whole rather than merge.
+      std::vector<std::string> nestedKey;
+
+      /// The 'fields.<column>.count-limit' option of 'nested_update': once
+      /// the nested table has this many rows, null rows included, merging
+      /// takes no more rows. With a nested key, a row it takes can replace
+      /// the row of its key, so the result can have fewer rows.
+      int32_t countLimit{std::numeric_limits<int32_t>::max()};
+
+      /// The 'fields.<column>.ts-field' option of 'merge_map_with_keytime':
+      /// the field of the map values that orders them. Unset means the last
+      /// field.
+      std::optional<std::string> tsField;
     };
 
     /// Aggregate functions of the columns by column name, as Paimon Java
