@@ -57,6 +57,7 @@ TEST(FileConfigTest, defaultConfig) {
   EXPECT_FALSE(config.nimblePreserveDictionaryEncoding(emptySession.get()));
   EXPECT_FALSE(config.nimbleDictionaryAwareReads(emptySession.get()));
   EXPECT_FALSE(config.nimbleScanFastPath(emptySession.get()));
+  EXPECT_FALSE(config.nimbleIndexLookupEncodingView(emptySession.get()));
   EXPECT_FALSE(config.nimbleLazyColumnIo(emptySession.get()));
   EXPECT_FALSE(config.nimbleLazyFileStats(emptySession.get()));
 }
@@ -83,6 +84,7 @@ TEST(FileConfigTest, overrideConfig) {
       {FileConfig::kNimblePreserveDictionaryEncoding, "true"},
       {FileConfig::kNimbleDictionaryAwareReads, "true"},
       {FileConfig::kNimbleScanFastPath, "true"},
+      {FileConfig::kNimbleIndexLookupEncodingView, "true"},
       {FileConfig::kNimbleLazyColumnIo, "true"},
       {FileConfig::kNimbleLazyFileStats, "true"},
   };
@@ -112,6 +114,7 @@ TEST(FileConfigTest, overrideConfig) {
   EXPECT_TRUE(config.nimblePreserveDictionaryEncoding(emptySession.get()));
   EXPECT_TRUE(config.nimbleDictionaryAwareReads(emptySession.get()));
   EXPECT_TRUE(config.nimbleScanFastPath(emptySession.get()));
+  EXPECT_TRUE(config.nimbleIndexLookupEncodingView(emptySession.get()));
   EXPECT_TRUE(config.nimbleLazyColumnIo(emptySession.get()));
   EXPECT_TRUE(config.nimbleLazyFileStats(emptySession.get()));
 }
@@ -154,6 +157,7 @@ TEST(FileConfigTest, overrideSession) {
       {FileConfig::kNimblePreserveDictionaryEncodingSession, "true"},
       {FileConfig::kNimbleDictionaryAwareReadsSession, "true"},
       {FileConfig::kNimbleScanFastPathSession, "true"},
+      {FileConfig::kNimbleIndexLookupEncodingViewSession, "true"},
       {FileConfig::kNimbleLazyColumnIoSession, "true"},
       {FileConfig::kNimbleLazyFileStatsSession, "true"},
   };
@@ -178,6 +182,7 @@ TEST(FileConfigTest, overrideSession) {
   EXPECT_TRUE(config.nimblePreserveDictionaryEncoding(session.get()));
   EXPECT_TRUE(config.nimbleDictionaryAwareReads(session.get()));
   EXPECT_TRUE(config.nimbleScanFastPath(session.get()));
+  EXPECT_TRUE(config.nimbleIndexLookupEncodingView(session.get()));
   EXPECT_TRUE(config.nimbleLazyColumnIo(session.get()));
   EXPECT_TRUE(config.nimbleLazyFileStats(session.get()));
 }
