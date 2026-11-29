@@ -515,6 +515,7 @@ class NimbleRowIterator final : public NimbleIterator {
   }
 
   void nextRow() override {
+    checkOnEntry();
     prepareStripe();
     if (++entryIndex_ < entries_->keys.size()) {
       return;
@@ -526,17 +527,20 @@ class NimbleRowIterator final : public NimbleIterator {
   }
 
   bool hasNext() const override {
+    checkOnEntry();
     prepareStripe();
     return entryIndex_ + 1 < entries_->keys.size() ||
         isBeforeEndRow(stripeEndRow_);
   }
 
   std::string_view value() override {
+    checkOnEntry();
     prepareStripe();
     return entries_->values.at(entryIndex_);
   }
 
   std::string_view key() const override {
+    checkOnEntry();
     prepareStripe();
     return entries_->keys.at(entryIndex_);
   }
