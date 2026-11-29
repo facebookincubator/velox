@@ -626,13 +626,11 @@ std::unique_ptr<NimbleIterator> NimbleIterator::createRowIterator(
     velox::memory::MemoryPool* pool,
     EntryDecoder entryDecoder,
     const Options& options) {
-  NIMBLE_CHECK_NOT_NULL(pool);
-  NIMBLE_CHECK_NOT_NULL(entryDecoder, "Entry decoder is not configured");
+  NIMBLE_USER_CHECK_NOT_NULL(projector, "Projector must not be null");
+  NIMBLE_USER_CHECK_NOT_NULL(pool, "Memory pool must not be null");
+  NIMBLE_USER_CHECK_NOT_NULL(entryDecoder, "Entry decoder is not configured");
   return std::make_unique<NimbleRowIterator>(
-      velox::checkedNotNull(std::move(projector)),
-      pool,
-      std::move(entryDecoder),
-      options);
+      std::move(projector), pool, std::move(entryDecoder), options);
 }
 
 } // namespace facebook::nimble
