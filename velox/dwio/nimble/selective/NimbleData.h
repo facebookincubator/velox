@@ -33,7 +33,7 @@ class NimbleData : public velox::dwio::common::FormatData {
  public:
   NimbleData(
       const std::shared_ptr<const Type>& nimbleType,
-      StripeStreams& streams,
+      StripeStreamSource& streams,
       velox::memory::MemoryPool& memoryPool,
       ChunkedDecoder* inMapDecoder,
       const EncodingFactory& encodingFactory,
@@ -106,9 +106,9 @@ class NimbleData : public velox::dwio::common::FormatData {
   /// current stripe has no such stream.
   bool rebindScalarDecoder(ChunkedDecoder& decoder);
 
-  /// Returns the StripeStreams that this column reads its streams from, which
-  /// the columns of a reader tree share.
-  const StripeStreams& streams() const {
+  /// Returns the StripeStreamSource that this column reads its streams from,
+  /// which the columns of a reader tree share.
+  const StripeStreamSource& streams() const {
     return *streams_;
   }
 
@@ -182,7 +182,7 @@ class NimbleData : public velox::dwio::common::FormatData {
   // kinds. Null for the kinds that decode their nulls with their values.
   const StreamDescriptor* const nullsDescriptor_;
 
-  StripeStreams* const streams_;
+  StripeStreamSource* const streams_;
   velox::memory::MemoryPool* const pool_;
   ChunkedDecoder* const inMapDecoder_;
   const EncodingFactory* const encodingFactory_;
@@ -207,7 +207,7 @@ class NimbleParams : public velox::dwio::common::FormatParams {
       velox::memory::MemoryPool& pool,
       velox::dwio::common::SplitStats& stats,
       const std::shared_ptr<const Type>& nimbleType,
-      StripeStreams& streams,
+      StripeStreamSource& streams,
       RowSizeTracker* rowSizeTracker,
       const EncodingFactory& encodingFactory,
       bool preserveFlatMapsInMemory = false,
@@ -259,7 +259,7 @@ class NimbleParams : public velox::dwio::common::FormatParams {
     return nimbleType_;
   }
 
-  StripeStreams& streams() {
+  StripeStreamSource& streams() {
     return *streams_;
   }
 
@@ -322,7 +322,7 @@ class NimbleParams : public velox::dwio::common::FormatParams {
 
  private:
   const std::shared_ptr<const Type> nimbleType_;
-  StripeStreams* const streams_{nullptr};
+  StripeStreamSource* const streams_{nullptr};
   RowSizeTracker* const rowSizeTracker_{nullptr};
   const bool preserveFlatMapsInMemory_{false};
   const folly::F14FastSet<std::string>* const lazyIoColumns_{nullptr};

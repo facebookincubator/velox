@@ -13,6 +13,7 @@
 # limitations under the License.
 add_library(
   nimble_velox_selective
+  ChunkPruner.cpp
   ChunkedDecoder.cpp
   ColumnReader.cpp
   FlatMapColumnReader.cpp
@@ -20,6 +21,7 @@ add_library(
   IntegerColumnReader.cpp
   IntegerColumnReader_processFilter_DropValues.cpp
   IntegerColumnReader_processFilter_ExtractToReader.cpp
+  LoadedStripeStreams.cpp
   NimbleData.cpp
   ReaderBase.cpp
   RowSizeTracker.cpp
@@ -42,6 +44,7 @@ add_library(
   NullColumnReader.h
   NimbleData.h
   NimbleReaderFuzzerStats.h
+  LoadedStripeStreams.h
   IntegerColumnReader.h
   FloatingPointColumnReader.h
   FlatMapKeyNode.h
@@ -49,6 +52,7 @@ add_library(
   ColumnReader.h
   ColumnLoader.h
   ChunkedDecoder.h
+  ChunkPruner.h
   ByteColumnReader.h
 )
 target_link_libraries(

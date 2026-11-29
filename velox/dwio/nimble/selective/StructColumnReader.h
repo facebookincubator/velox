@@ -93,7 +93,8 @@ class StructColumnReader : public StructColumnReaderBase {
 
   std::vector<std::unique_ptr<SelectiveColumnReader>> childrenOwned_;
   // Lazy input clone for this stripe's lazy I/O columns, or null if none are
-  // lazy. Owned by StripeStreams; used by estimateMaterializedSize().
+  // lazy. Owned by the stripe's StripeStreamSource; used by
+  // estimateMaterializedSize().
   LazyInput* lazyInput_{nullptr};
 };
 

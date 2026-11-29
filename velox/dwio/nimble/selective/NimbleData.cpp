@@ -66,7 +66,7 @@ const StreamDescriptor* nullsDescriptor(const Type& type) {
 
 NimbleData::NimbleData(
     const std::shared_ptr<const Type>& nimbleType,
-    StripeStreams& streams,
+    StripeStreamSource& streams,
     memory::MemoryPool& memoryPool,
     ChunkedDecoder* inMapDecoder,
     const EncodingFactory& encodingFactory,
