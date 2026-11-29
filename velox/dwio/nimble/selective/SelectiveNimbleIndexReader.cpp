@@ -54,6 +54,24 @@ std::vector<velox::core::SortOrder> toVeloxSortOrders(
   return veloxSortOrders;
 }
 
+// Returns an empty RowVector of 'type' for the column readers to read into. It
+// holds a RowVector for each ROW field, recursively, since the struct readers
+// fill the vector that they are given. The other fields get no vector: their
+// readers set their own buffers, so empty vectors made up front would only add
+// allocations that the read replaces. A FlatMap read as a struct has one field
+// per key, so a lookup batch would make thousands of them per stripe fragment.
+VectorPtr makeReadOutput(const TypePtr& type, memory::MemoryPool* pool) {
+  const auto& rowType = type->asRow();
+  std::vector<VectorPtr> children(rowType.size());
+  for (size_t i = 0; i < children.size(); ++i) {
+    if (rowType.childAt(i)->isRow()) {
+      children[i] = makeReadOutput(rowType.childAt(i), pool);
+    }
+  }
+  return std::make_shared<RowVector>(
+      pool, type, /*nulls=*/nullptr, /*length=*/0, std::move(children));
+}
+
 } // namespace
 
 velox::RowTypePtr SelectiveNimbleIndexReader::adaptOutputTypeForReader(
@@ -550,8 +568,7 @@ uint64_t SelectiveNimbleIndexReader::readStripeFragment(RowVectorPtr& output) {
   const auto rowsToRead = segment.rowRange.endRow - segment.rowRange.startRow;
   NIMBLE_CHECK_GT(rowsToRead, 0);
 
-  VectorPtr readOutput =
-      BaseVector::create(outputType_, 0, readerBase_->pool());
+  VectorPtr readOutput = makeReadOutput(outputType_, readerBase_->pool());
   CpuWallTiming timing;
   {
     CpuWallTimer timer(timing);
