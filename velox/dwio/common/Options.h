@@ -615,6 +615,17 @@ class RowReaderOptions {
     nimbleScanFastPath_ = value;
   }
 
+  /// Returns whether Nimble index lookups without filters decode their rows
+  /// through encoding views, straight into the output, instead of through
+  /// column readers.
+  bool nimbleIndexLookupEncodingView() const {
+    return nimbleIndexLookupEncodingView_;
+  }
+
+  void setNimbleIndexLookupEncodingView(bool value) {
+    nimbleIndexLookupEncodingView_ = value;
+  }
+
   /// Returns whether the FSST decode cache is enabled.
   bool nimbleFsstDecodeRepeatedPayloads() const {
     return nimbleFsstDecodeRepeatedPayloads_;
@@ -727,6 +738,8 @@ class RowReaderOptions {
   bool nimbleDictionaryAwareReads_{false};
   // Routes Nimble encodings through the scan fast path.
   bool nimbleScanFastPath_{false};
+  // Decodes Nimble index lookups without filters through encoding views.
+  bool nimbleIndexLookupEncodingView_{false};
   // Reuses decoded FSST strings within each encoding read call.
   bool nimbleFsstDecodeRepeatedPayloads_{false};
   // Defers I/O for projected columns without pushdown or remaining filters.

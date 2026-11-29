@@ -117,9 +117,43 @@ std::vector<velox::BaseVector::CopyRange> makeOutputRanges(
   return outputRanges;
 }
 
-// Checks that no two of 'outputRanges' write the same output row.
-void checkDisjointTargets(
-    std::span<const velox::BaseVector::CopyRange> outputRanges) {
+// Validates one request whose rows 'outputRanges' place in 'output', one range
+// per source range, and checks that no two of them write the same output row.
+// The FieldReaders of timestamps and nested types pair output range i with
+// source range i and ignore its source index, while those of other scalars copy
+// from the source index. The source indices must therefore count the decoded
+// rows in order, so that both agree.
+void validateOutputRanges(
+    const velox::TypePtr& outputType,
+    std::span<const RowRange> sourceRanges,
+    std::span<const velox::BaseVector::CopyRange> outputRanges,
+    const velox::VectorPtr& output) {
+  validateRead(outputType, sourceRanges, output);
+  NIMBLE_CHECK_EQ(
+      outputRanges.size(),
+      sourceRanges.size(),
+      "Output ranges must pair with the source ranges");
+  velox::vector_size_t numOutputRows{0};
+  for (size_t i{0}; i < outputRanges.size(); ++i) {
+    const auto& outputRange = outputRanges[i];
+    NIMBLE_CHECK_EQ(
+        outputRange.count,
+        static_cast<velox::vector_size_t>(sourceRanges[i].numRows()),
+        "Output range must hold the rows of its source range");
+    NIMBLE_CHECK_EQ(
+        outputRange.sourceIndex,
+        numOutputRows,
+        "Output ranges must take the decoded rows in source order");
+    NIMBLE_CHECK_GE(
+        outputRange.targetIndex, 0, "Output range target must be non-negative");
+    NIMBLE_CHECK_LE(
+        static_cast<uint64_t>(outputRange.targetIndex) +
+            static_cast<uint64_t>(outputRange.count),
+        static_cast<uint64_t>(output->size()),
+        "Read rows exceed the output vector");
+    numOutputRows += outputRange.count;
+  }
+
   const auto byTarget = [](const velox::BaseVector::CopyRange& lhs,
                            const velox::BaseVector::CopyRange& rhs) {
     return lhs.targetIndex < rhs.targetIndex;
@@ -144,44 +178,6 @@ void checkDisjointTargets(
       outputRanges.begin(), outputRanges.end()};
   std::sort(sortedRanges.begin(), sortedRanges.end(), byTarget);
   checkSortedTargets(sortedRanges);
-}
-
-// Validates one request whose rows 'outputRanges' place in 'output', one range
-// per source range. The FieldReaders of timestamps and nested types pair output
-// range i with source range i and ignore its source index, while those of
-// other scalars copy from the source index. The source indices must therefore
-// count the decoded rows in order, so that both agree.
-void validateOutputRanges(
-    const velox::TypePtr& outputType,
-    std::span<const RowRange> sourceRanges,
-    std::span<const velox::BaseVector::CopyRange> outputRanges,
-    const velox::VectorPtr& output) {
-  validateRead(outputType, sourceRanges, output);
-  NIMBLE_CHECK_EQ(
-      outputRanges.size(),
-      sourceRanges.size(),
-      "Output ranges must pair with the source ranges");
-  velox::vector_size_t numPrecedingRows{0};
-  for (size_t i{0}; i < outputRanges.size(); ++i) {
-    const auto& outputRange = outputRanges[i];
-    NIMBLE_CHECK_EQ(
-        outputRange.count,
-        static_cast<velox::vector_size_t>(sourceRanges[i].numRows()),
-        "Output range must hold the rows of its source range");
-    NIMBLE_CHECK_EQ(
-        outputRange.sourceIndex,
-        numPrecedingRows,
-        "Output ranges must take the decoded rows in source order");
-    NIMBLE_CHECK_GE(
-        outputRange.targetIndex, 0, "Output range target must be non-negative");
-    NIMBLE_CHECK_LE(
-        static_cast<uint64_t>(outputRange.targetIndex) +
-            static_cast<uint64_t>(outputRange.count),
-        static_cast<uint64_t>(output->size()),
-        "Read rows exceed the output vector");
-    numPrecedingRows += outputRange.count;
-  }
-  checkDisjointTargets(outputRanges);
 }
 
 // Checks that a stripe supplies one stream per projected stream.

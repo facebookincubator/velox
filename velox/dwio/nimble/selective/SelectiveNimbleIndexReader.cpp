@@ -16,15 +16,24 @@
 
 #include "velox/dwio/nimble/selective/SelectiveNimbleIndexReader.h"
 
+#include <algorithm>
+#include <cstring>
+#include <limits>
 #include <utility>
 
 #include "velox/common/time/CpuWallTimer.h"
+#include "velox/dwio/common/FlatMapHelper.h"
+#include "velox/dwio/nimble/common/Exceptions.h"
+#include "velox/dwio/nimble/common/SchemaReader.h"
+#include "velox/dwio/nimble/common/SchemaUtils.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/index/ClusterIndex.h"
 #include "velox/dwio/nimble/selective/ColumnReader.h"
 #include "velox/dwio/nimble/selective/ReaderBase.h"
 #include "velox/dwio/nimble/selective/RowSizeTracker.h"
+#include "velox/dwio/nimble/serializer/StreamReader.h"
 #include "velox/serializers/KeyEncoder.h"
+#include "velox/type/Filter.h"
 
 namespace facebook::nimble {
 
@@ -70,6 +79,303 @@ VectorPtr makeReadOutput(const TypePtr& type, memory::MemoryPool* pool) {
   }
   return std::make_shared<RowVector>(
       pool, type, /*nulls=*/nullptr, /*length=*/0, std::move(children));
+}
+
+// Returns true when 'type' or a type nested in it is a HybridFlatMap, which
+// StreamReader does not read.
+bool hasHybridFlatMap(const facebook::nimble::Type& type) {
+  switch (type.kind()) {
+    case Kind::HybridFlatMap:
+      return true;
+    case Kind::Row: {
+      const auto& row = type.asRow();
+      for (size_t i = 0; i < row.childrenCount(); ++i) {
+        if (hasHybridFlatMap(*row.childAt(i))) {
+          return true;
+        }
+      }
+      return false;
+    }
+    case Kind::FlatMap: {
+      const auto& flatMap = type.asFlatMap();
+      for (size_t i = 0; i < flatMap.childrenCount(); ++i) {
+        if (hasHybridFlatMap(*flatMap.childAt(i))) {
+          return true;
+        }
+      }
+      return false;
+    }
+    case Kind::Array:
+      return hasHybridFlatMap(*type.asArray().elements());
+    case Kind::ArrayWithOffsets:
+      return hasHybridFlatMap(*type.asArrayWithOffsets().elements());
+    case Kind::SlidingWindowArray:
+      return hasHybridFlatMap(*type.asSlidingWindowArray().elements());
+    case Kind::Map:
+      return hasHybridFlatMap(*type.asMap().keys()) ||
+          hasHybridFlatMap(*type.asMap().values());
+    case Kind::SlidingWindowMap:
+      return hasHybridFlatMap(*type.asSlidingWindowMap().keys()) ||
+          hasHybridFlatMap(*type.asSlidingWindowMap().values());
+    default:
+      return false;
+  }
+}
+
+// Returns true when 'requested', a type that the lookup asks for, has the
+// shape of 'file', the type of the file: the same nested kinds, with the fields
+// of each row in the same order under the same names. Scalars may differ,
+// since StreamReader converts them as the requested type asks.
+bool sameShape(const velox::Type& requested, const velox::Type& file) {
+  if (requested.isPrimitiveType() || file.isPrimitiveType()) {
+    return requested.isPrimitiveType() && file.isPrimitiveType();
+  }
+  if (requested.kind() != file.kind() || requested.size() != file.size()) {
+    return false;
+  }
+  if (requested.isRow()) {
+    const auto& requestedRow = requested.asRow();
+    const auto& fileRow = file.asRow();
+    for (size_t i = 0; i < requestedRow.size(); ++i) {
+      if (requestedRow.nameOf(i) != fileRow.nameOf(i)) {
+        return false;
+      }
+    }
+  }
+  for (size_t i = 0; i < requested.size(); ++i) {
+    if (!sameShape(*requested.childAt(i), *file.childAt(i))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns true when 'spec' returns its own value as the file holds it, as
+// encoding views do. Column readers apply pruning, element limits,
+// transforms, extractions and delta updates, and encoding views do not. Leaves
+// the filter and the nested specs of 'spec' to the caller.
+bool returnsFileValue(const velox::common::ScanSpec& spec) {
+  return spec.readFromFile() && spec.projectOut() && !spec.hasTransform() &&
+      spec.extractionType() == velox::common::ScanSpec::ExtractionType::kNone &&
+      spec.deltaUpdate() == nullptr &&
+      spec.maxArrayElementsCount() == std::numeric_limits<vector_size_t>::max();
+}
+
+// Returns true when 'spec' and every spec nested in it return their values as
+// the file holds them, with no filter. ScanSpec::hasFilter() skips filters on
+// map keys, map values and array elements, which this does not.
+bool returnsWholeFileValue(const velox::common::ScanSpec& spec) {
+  if (spec.filter() != nullptr || !returnsFileValue(spec)) {
+    return false;
+  }
+  for (const auto& child : spec.children()) {
+    if (!returnsWholeFileValue(*child)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns true when 'type', the type that a lookup reads a FlatMap of type
+// 'map' as, is a struct of fields of the type of the values of the map.
+bool isStructOfMapValues(const velox::Type& type, const velox::Type& map) {
+  if (!type.isRow()) {
+    return false;
+  }
+  const auto& valueType = map.asMap().valueType();
+  for (const auto& field : type.asRow().children()) {
+    if (!field->equivalent(*valueType)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns the number of keys of 'flatMap'. The writer gives an empty FlatMap
+// one child with an empty name, which is not a key of the map.
+size_t numFlatMapKeys(const FlatMapType& flatMap) {
+  if (flatMap.childrenCount() == 1 && flatMap.nameAt(0).empty()) {
+    return 0;
+  }
+  return flatMap.childrenCount();
+}
+
+// Returns 'flatMap' cut to the keys at 'keyIndices', in that order. The kept
+// keys keep their stream descriptors, so their streams keep their file stream
+// ids.
+std::shared_ptr<const FlatMapType> selectFlatMapKeys(
+    const FlatMapType& flatMap,
+    const std::vector<size_t>& keyIndices) {
+  std::vector<std::string> names;
+  std::vector<std::unique_ptr<StreamDescriptor>> inMapDescriptors;
+  std::vector<std::shared_ptr<const facebook::nimble::Type>> children;
+  names.reserve(keyIndices.size());
+  inMapDescriptors.reserve(keyIndices.size());
+  children.reserve(keyIndices.size());
+  for (const auto index : keyIndices) {
+    names.emplace_back(flatMap.nameAt(index));
+    inMapDescriptors.emplace_back(
+        std::make_unique<StreamDescriptor>(flatMap.inMapDescriptorAt(index)));
+    children.emplace_back(flatMap.childAt(index));
+  }
+  return std::make_shared<const FlatMapType>(
+      flatMap.nullsDescriptor(),
+      flatMap.keyScalarKind(),
+      std::move(names),
+      std::move(inMapDescriptors),
+      std::move(children));
+}
+
+// Returns 'flatMap' cut to the keys that 'fields', the fields of the struct
+// that reads it, ask for, in the order of 'fields'. Sets 'fieldIndices' to the
+// index of each field among the kept keys, or nullopt for a field that reads
+// as null: one that 'columnSpec' prunes or the file lacks. Returns null when no
+// field reads a key of the file, or when 'columnSpec' prunes values nested in
+// a key, which encoding views do not.
+std::shared_ptr<const FlatMapType> pruneFlatMap(
+    const FlatMapType& flatMap,
+    const velox::RowType& fields,
+    const velox::common::ScanSpec& columnSpec,
+    std::vector<std::optional<size_t>>& fieldIndices) {
+  // Indexes the keys of the file once: FlatMapType::findChild() scans them, and
+  // a struct can ask for thousands.
+  const auto numKeys = numFlatMapKeys(flatMap);
+  folly::F14FastMap<std::string_view, size_t> fileKeys;
+  fileKeys.reserve(numKeys);
+  for (size_t i = 0; i < numKeys; ++i) {
+    fileKeys.emplace(flatMap.nameAt(i), i);
+  }
+
+  std::vector<size_t> keyIndices;
+  fieldIndices.assign(fields.size(), std::nullopt);
+  for (size_t i = 0; i < fields.size(); ++i) {
+    const auto& key = fields.nameOf(i);
+    const auto* fieldSpec = columnSpec.childByName(key);
+    if (fieldSpec == nullptr || fieldSpec->isConstant() ||
+        !fieldSpec->projectOut()) {
+      continue;
+    }
+    if (!returnsWholeFileValue(*fieldSpec)) {
+      return nullptr;
+    }
+    const auto it = fileKeys.find(key);
+    if (it == fileKeys.end()) {
+      continue;
+    }
+    fieldIndices[i] = keyIndices.size();
+    keyIndices.push_back(it->second);
+  }
+  if (keyIndices.empty()) {
+    return nullptr;
+  }
+  return selectFlatMapKeys(flatMap, keyIndices);
+}
+
+// Returns true when 'key', a key of a FlatMap, passes 'filter', with the key
+// parsed as a 'T', as column readers parse and test it.
+template <typename T>
+bool keyPassesFilter(
+    const velox::common::Filter& filter,
+    std::string_view key) {
+  return velox::common::applyFilter(
+      filter, dwio::common::flatmap::parseKeyValue<T>(key).get());
+}
+
+// Returns 'flatMap', a FlatMap that 'columnSpec' reads as a MAP with keys of
+// 'keyKind', cut to the keys that pass the filter on its keys, which is how
+// subfield pruning of a map, such as features[3], reaches the reader. Column
+// readers read those keys only, in file order, and so do the kept keys.
+// Returns 'flatMap' itself when no filter prunes its keys. Returns null when no
+// key of the file passes, or when 'columnSpec' prunes the values of the map,
+// which encoding views do not.
+std::shared_ptr<const facebook::nimble::Type> pruneFlatMapKeys(
+    const std::shared_ptr<const facebook::nimble::Type>& flatMap,
+    TypeKind keyKind,
+    const velox::common::ScanSpec& columnSpec) {
+  const velox::common::Filter* keysFilter{nullptr};
+  for (const auto& child : columnSpec.children()) {
+    const auto& name = child->fieldName();
+    if (name == velox::common::ScanSpec::kMapKeysFieldName) {
+      if (!returnsFileValue(*child) || !child->children().empty()) {
+        return nullptr;
+      }
+      keysFilter = child->filter();
+    } else if (
+        name != velox::common::ScanSpec::kMapValuesFieldName ||
+        !returnsWholeFileValue(*child)) {
+      return nullptr;
+    }
+  }
+  if (keysFilter == nullptr) {
+    return flatMap;
+  }
+
+  bool (*passes)(const velox::common::Filter&, std::string_view){nullptr};
+  switch (keyKind) {
+    case TypeKind::TINYINT:
+      passes = keyPassesFilter<int8_t>;
+      break;
+    case TypeKind::SMALLINT:
+      passes = keyPassesFilter<int16_t>;
+      break;
+    case TypeKind::INTEGER:
+      passes = keyPassesFilter<int32_t>;
+      break;
+    case TypeKind::BIGINT:
+      passes = keyPassesFilter<int64_t>;
+      break;
+    case TypeKind::VARCHAR:
+    case TypeKind::VARBINARY:
+      passes = keyPassesFilter<StringView>;
+      break;
+    default:
+      return nullptr;
+  }
+  const auto& fileFlatMap = flatMap->asFlatMap();
+  const auto numKeys = numFlatMapKeys(fileFlatMap);
+  std::vector<size_t> keyIndices;
+  for (size_t i = 0; i < numKeys; ++i) {
+    if (passes(*keysFilter, fileFlatMap.nameAt(i))) {
+      keyIndices.push_back(i);
+    }
+  }
+  if (keyIndices.empty()) {
+    return nullptr;
+  }
+  return selectFlatMapKeys(fileFlatMap, keyIndices);
+}
+
+// Returns the bytes of 'input', a stream of the loaded stripe, as one view, or
+// an empty view for an absent stream. Copies a stream that the input returns in
+// several pieces into a buffer from 'pool' that it adds to 'copies', which
+// keeps the bytes while the stripe is bound.
+std::string_view streamBytes(
+    dwio::common::SeekableInputStream* input,
+    memory::MemoryPool* pool,
+    std::vector<BufferPtr>& copies) {
+  if (input == nullptr) {
+    return {};
+  }
+  std::vector<std::string_view> pieces;
+  const void* data{nullptr};
+  int32_t size{0};
+  size_t numBytes{0};
+  while (input->Next(&data, &size)) {
+    pieces.emplace_back(
+        static_cast<const char*>(data), static_cast<size_t>(size));
+    numBytes += static_cast<size_t>(size);
+  }
+  if (pieces.size() <= 1) {
+    return pieces.empty() ? std::string_view{} : pieces.front();
+  }
+  auto& copy =
+      copies.emplace_back(AlignedBuffer::allocate<char>(numBytes, pool));
+  auto* rawCopy = copy->asMutable<char>();
+  for (const auto& piece : pieces) {
+    std::memcpy(rawCopy, piece.data(), piece.size());
+    rawCopy += piece.size();
+  }
+  return {copy->as<char>(), numBytes};
 }
 
 } // namespace
@@ -177,10 +483,15 @@ SelectiveNimbleIndexReader::SelectiveNimbleIndexReader(
            velox::RuntimeMetric(velox::RuntimeCounter::Unit::kNanos)},
           {std::string(dwio::common::IndexReader::kIndexDataDecodeCpuNanos),
            velox::RuntimeMetric(velox::RuntimeCounter::Unit::kNanos)},
-      } {}
+      } {
+  initEncodingViews();
+}
 
 SelectiveNimbleIndexReader::~SelectiveNimbleIndexReader() {
   columnReader_.reset();
+
+  // Releases the views before the bytes they point into.
+  streamReader_.reset();
 }
 
 void SelectiveNimbleIndexReader::startLookup(
@@ -206,6 +517,21 @@ void SelectiveNimbleIndexReader::startLookup(
   nextOutputRequest_ = 0;
   lastReadyOutputRequest_ = -1;
   readyOutputRows_ = 0;
+  if (streamReader_ != nullptr) {
+    // Without filters, every row in the range of a request is an output row.
+    viewRequestRows_.resize(numRequests_);
+    for (size_t i = 0; i < numRequests_; ++i) {
+      uint64_t numRows = requestStates_[i].rowRange.numRows();
+      if (requestOptions_.maxRowsPerRequest > 0) {
+        numRows =
+            std::min<uint64_t>(numRows, requestOptions_.maxRowsPerRequest);
+      }
+      viewRequestRows_[i] = static_cast<vector_size_t>(numRows);
+      if (numRows > 0) {
+        lastViewRequest_ = static_cast<vector_size_t>(i);
+      }
+    }
+  }
 
   // Report lookup stats.
   addStat(dwio::common::IndexReader::kNumIndexLookupRequests, numRequests_);
@@ -213,6 +539,9 @@ void SelectiveNimbleIndexReader::startLookup(
 }
 
 bool SelectiveNimbleIndexReader::hasNext() const {
+  if (streamReader_ != nullptr) {
+    return numRequests_ > 0 && nextViewRequest_ <= lastViewRequest_;
+  }
   return numRequests_ > 0 &&
       (stripeIndex_ < stripes_.size() || readyOutputRows_ > 0 ||
        nextOutputRequest_ <= lastReadyOutputRequest_);
@@ -221,6 +550,9 @@ bool SelectiveNimbleIndexReader::hasNext() const {
 std::unique_ptr<connector::IndexSource::Result>
 SelectiveNimbleIndexReader::next(vector_size_t maxOutputRows) {
   NIMBLE_CHECK_GT(numRequests_, 0, "No lookup in progress");
+  if (streamReader_ != nullptr) {
+    return nextWithEncodingViews(maxOutputRows);
+  }
 
   // Process stripes until we can produce output or finish.
   while (stripeIndex_ < stripes_.size() && !canProduceOutput(maxOutputRows)) {
@@ -266,8 +598,6 @@ void SelectiveNimbleIndexReader::resolveRequestStripes() {
   NIMBLE_CHECK(stripeToRequests_.empty());
   requestStates_.resize(numRequests_);
 
-  const auto& tablet = readerBase_->tablet();
-
   // Batch lookup all requests at once.
   const auto result = clusterIndex_->lookup(
       *index::IndexLookup::LookupRequest::rangeScan(encodedKeyBounds_));
@@ -278,15 +608,41 @@ void SelectiveNimbleIndexReader::resolveRequestStripes() {
     if (locations.empty()) {
       continue;
     }
-
     numMatchedRows += locations[0].numRows();
     requestStates_[requestIdx].rowRange = locations[0];
+  }
+  planRequestStripes(0);
+
+  uint64_t numScannedRows = 0;
+  for (const auto stripe : stripes_) {
+    numScannedRows += stripeRowCount(stripe);
+  }
+  addStat(dwio::common::IndexReader::kNumIndexScannedRows, numScannedRows);
+  addStat(dwio::common::IndexReader::kNumIndexMatchedRows, numMatchedRows);
+}
+
+void SelectiveNimbleIndexReader::planRequestStripes(
+    vector_size_t firstRequest) {
+  const auto& tablet = readerBase_->tablet();
+  stripes_.clear();
+  stripeToRequests_.clear();
+  for (auto requestIdx = firstRequest;
+       requestIdx < static_cast<vector_size_t>(numRequests_);
+       ++requestIdx) {
+    auto& state = requestStates_[requestIdx];
+    state.pendingStripes = 0;
+    state.outputRows = 0;
+    state.outputRefs.clear();
+    if (state.rowRange.empty()) {
+      continue;
+    }
 
     const auto startStripe =
-        static_cast<int32_t>(tablet.rowToStripe(locations[0].startRow));
+        static_cast<int32_t>(tablet.rowToStripe(state.rowRange.startRow));
     auto endStripe = std::min(
         numStripes_,
-        static_cast<int32_t>(tablet.rowToStripe(locations[0].endRow - 1) + 1));
+        static_cast<int32_t>(
+            tablet.rowToStripe(state.rowRange.endRow - 1) + 1));
     NIMBLE_CHECK_LT(startStripe, endStripe);
 
     // Add stripes to the mapping.
@@ -297,15 +653,14 @@ void SelectiveNimbleIndexReader::resolveRequestStripes() {
     // know output rows ahead of time. Instead, truncation based on actual
     // output rows happens during output tracking in
     // trackStripeSegmentOutputRefs().
-    const auto& rowRange = requestStates_[requestIdx].rowRange;
     uint64_t accumulatedRows = 0;
     for (uint32_t stripe = startStripe; stripe < endStripe; ++stripe) {
       stripeToRequests_[stripe].push_back(requestIdx);
-      requestStates_[requestIdx].incPendingStripes();
+      state.incPendingStripes();
 
       if (!hasFilters_ && requestOptions_.maxRowsPerRequest > 0) {
         NIMBLE_CHECK_LT(accumulatedRows, requestOptions_.maxRowsPerRequest);
-        accumulatedRows += stripeRowRange(stripe, rowRange).numRows();
+        accumulatedRows += stripeRowRange(stripe, state.rowRange).numRows();
         if (accumulatedRows >= requestOptions_.maxRowsPerRequest) {
           break;
         }
@@ -315,15 +670,10 @@ void SelectiveNimbleIndexReader::resolveRequestStripes() {
 
   // Collect and sort unique stripes.
   stripes_.reserve(stripeToRequests_.size());
-  uint64_t numScannedRows = 0;
   for (const auto& [stripe, _] : stripeToRequests_) {
     stripes_.push_back(stripe);
-    numScannedRows += stripeRowCount(stripe);
   }
   std::sort(stripes_.begin(), stripes_.end());
-
-  addStat(dwio::common::IndexReader::kNumIndexScannedRows, numScannedRows);
-  addStat(dwio::common::IndexReader::kNumIndexMatchedRows, numMatchedRows);
 }
 
 bool SelectiveNimbleIndexReader::loadStripe() {
@@ -838,6 +1188,9 @@ void SelectiveNimbleIndexReader::reset() {
   lastReadyOutputRequest_ = -1;
   readyOutputRows_ = 0;
   columnReader_.reset();
+  viewRequestRows_.clear();
+  nextViewRequest_ = 0;
+  lastViewRequest_ = -1;
 }
 
 folly::F14FastMap<std::string, velox::RuntimeMetric>
@@ -861,6 +1214,350 @@ SelectiveNimbleIndexReader::stats() const {
         RuntimeMetric(static_cast<int64_t>(numReusedKeyNodes));
   }
   return result;
+}
+
+void SelectiveNimbleIndexReader::initEncodingViews() {
+  if (!options_.nimbleIndexLookupEncodingView()) {
+    return;
+  }
+  const auto& tablet = readerBase_->tablet();
+
+  // StreamReader returns top-level null rows, which lookups do not, and binds
+  // no file or external dictionaries.
+  bool eligible = !hasFilters_ && !tablet.properties().hasTopLevelNulls() &&
+      !tablet.hasStripeDictionaries() &&
+      !tablet.hasFileOrExternalDictionaries();
+
+  // Projects each column that lookups read under its output name. Matches the
+  // output columns to the file by name in fileSchema(), whose names can differ
+  // from those of nimbleSchema(), and takes the column of nimbleSchema() at
+  // the same position.
+  const auto& nimbleSchema = readerBase_->nimbleSchema()->asRow();
+  const auto& fileType = readerBase_->fileSchema();
+  const auto& scanSpec = *options_.scanSpec();
+  std::vector<std::string> names;
+  std::vector<std::shared_ptr<const facebook::nimble::Type>> children;
+  std::vector<TypePtr> requestedTypes;
+  std::vector<ViewColumn> columns(outputType_->size());
+  StreamReader::Options readerOptions;
+  for (size_t i = 0; eligible && i < outputType_->size(); ++i) {
+    const auto& name = outputType_->nameOf(i);
+    const auto* columnSpec = scanSpec.childByName(name);
+    if (columnSpec != nullptr && columnSpec->isConstant()) {
+      columns[i].constantValue = columnSpec->constantValue();
+      continue;
+    }
+
+    // StreamReader does not read HybridFlatMaps.
+    const auto fileIndex = fileType->getChildIdxIfExists(name);
+    if (columnSpec == nullptr || !returnsFileValue(*columnSpec) ||
+        !fileIndex.has_value() ||
+        hasHybridFlatMap(*nimbleSchema.childAt(fileIndex.value()))) {
+      eligible = false;
+      break;
+    }
+    const auto& fileColumn = nimbleSchema.childAt(fileIndex.value());
+    const auto& fileColumnType = fileType->childAt(fileIndex.value());
+    const auto& outputColumnType = outputType_->childAt(i);
+    std::shared_ptr<const facebook::nimble::Type> projectedColumn;
+    TypePtr requestedType = outputColumnType;
+    if (columnSpec->isFlatMapAsStruct()) {
+      // Reads the requested keys only, as a struct of the values of the map.
+      if (fileColumn->isFlatMap() &&
+          isStructOfMapValues(*outputColumnType, *fileColumnType)) {
+        projectedColumn = pruneFlatMap(
+            fileColumn->asFlatMap(),
+            outputColumnType->asRow(),
+            *columnSpec,
+            columns[i].structFields);
+      }
+      requestedType = fileColumnType;
+      readerOptions.readFlatMapFieldAsStruct.insert(name);
+    } else if (sameShape(*outputColumnType, *fileColumnType)) {
+      if (fileColumn->isFlatMap()) {
+        projectedColumn = pruneFlatMapKeys(
+            fileColumn, fileColumnType->asMap().keyType()->kind(), *columnSpec);
+      } else if (returnsWholeFileValue(*columnSpec)) {
+        projectedColumn = fileColumn;
+      }
+    }
+    if (projectedColumn == nullptr) {
+      eligible = false;
+      break;
+    }
+    columns[i].readerColumn = names.size();
+    names.emplace_back(name);
+    children.emplace_back(std::move(projectedColumn));
+    requestedTypes.emplace_back(std::move(requestedType));
+  }
+  if (!eligible || names.empty()) {
+    addStat(kNumEncodingViewIneligibleReaders, 1);
+    return;
+  }
+
+  readerOptions.requestedType = ROW(names, std::move(requestedTypes));
+  auto projectedType = std::make_shared<const facebook::nimble::RowType>(
+      nimbleSchema.nullsDescriptor(), std::move(names), std::move(children));
+  try {
+    streamReader_ = std::make_unique<StreamReader>(
+        projectedType, readerBase_->pool(), std::move(readerOptions));
+  } catch (const NimbleException& e) {
+    VLOG(1) << "Index lookups read through column readers: " << e.what();
+    addStat(kNumEncodingViewIneligibleReaders, 1);
+    return;
+  }
+  viewStreamIds_ =
+      projectionStreamOffsets(*projectedType, /*stringStreams=*/nullptr);
+  viewColumns_ = std::move(columns);
+}
+
+std::unique_ptr<connector::IndexSource::Result>
+SelectiveNimbleIndexReader::nextWithEncodingViews(vector_size_t maxOutputRows) {
+  // Returns whole requests until their rows reach maxOutputRows, as the column
+  // reader path does.
+  const auto firstRequest = nextViewRequest_;
+  auto endRequest = firstRequest;
+  vector_size_t numOutputRows{0};
+  while (endRequest <= lastViewRequest_ &&
+         (numOutputRows == 0 || numOutputRows < maxOutputRows)) {
+    numOutputRows += viewRequestRows_[endRequest];
+    ++endRequest;
+  }
+  if (numOutputRows == 0) {
+    nextViewRequest_ = static_cast<vector_size_t>(numRequests_);
+    return nullptr;
+  }
+
+  // Lays out the rows of the requests of the batch in request order.
+  const auto numBatchRequests = endRequest - firstRequest;
+  std::vector<vector_size_t> requestOffsets(numBatchRequests + 1, 0);
+  for (vector_size_t i = 0; i < numBatchRequests; ++i) {
+    requestOffsets[i + 1] =
+        requestOffsets[i] + viewRequestRows_[firstRequest + i];
+  }
+  std::vector<vector_size_t> requestRowsRead(numBatchRequests, 0);
+
+  // A source row range of a stripe and where its rows go in the output.
+  struct Piece {
+    RowRange source;
+    vector_size_t target;
+  };
+  std::vector<Piece> pieces;
+  std::vector<Piece> laterPieces;
+  std::vector<RowRange> sourceRanges;
+  std::vector<BaseVector::CopyRange> outputRanges;
+  VectorPtr output = BaseVector::create(
+      streamReader_->outputType(), numOutputRows, readerBase_->pool());
+  try {
+    for (const auto stripe : stripes_) {
+      const auto it = stripeToRequests_.find(stripe);
+      if (it == stripeToRequests_.end()) {
+        continue;
+      }
+      pieces.clear();
+      for (const auto requestIdx : it->second) {
+        if (requestIdx < firstRequest || requestIdx >= endRequest) {
+          continue;
+        }
+        const auto batchIndex = requestIdx - firstRequest;
+        const auto remainingRows =
+            viewRequestRows_[requestIdx] - requestRowsRead[batchIndex];
+        auto range =
+            stripeRowRange(stripe, requestStates_[requestIdx].rowRange);
+        if (range.empty() || remainingRows == 0) {
+          continue;
+        }
+        range.endRow = range.startRow +
+            std::min(range.numRows(), static_cast<uint32_t>(remainingRows));
+        pieces.push_back(
+            {range, requestOffsets[batchIndex] + requestRowsRead[batchIndex]});
+        requestRowsRead[batchIndex] +=
+            static_cast<vector_size_t>(range.numRows());
+      }
+      if (pieces.empty()) {
+        continue;
+      }
+      bindEncodingViewStripe(stripe);
+      addStat(kNumEncodingViewStripes, 1);
+
+      // Reads the pieces in source order. Each read takes disjoint source
+      // ranges, so a piece that overlaps the last one of a read, as duplicate
+      // keys do, waits for the next read.
+      std::sort(pieces.begin(), pieces.end(), [](const auto& a, const auto& b) {
+        return a.source.startRow < b.source.startRow;
+      });
+      CpuWallTiming timing;
+      {
+        CpuWallTimer timer(timing);
+        while (!pieces.empty()) {
+          sourceRanges.clear();
+          outputRanges.clear();
+          laterPieces.clear();
+          vector_size_t numSourceRows{0};
+          for (const auto& piece : pieces) {
+            if (!sourceRanges.empty() &&
+                piece.source.startRow < sourceRanges.back().endRow) {
+              laterPieces.push_back(piece);
+              continue;
+            }
+            const auto numRows =
+                static_cast<vector_size_t>(piece.source.numRows());
+
+            // Extends the last range when the piece continues it in both the
+            // source and the output.
+            if (!sourceRanges.empty() &&
+                piece.source.startRow == sourceRanges.back().endRow &&
+                piece.target ==
+                    outputRanges.back().targetIndex +
+                        outputRanges.back().count) {
+              sourceRanges.back().endRow = piece.source.endRow;
+              outputRanges.back().count += numRows;
+            } else {
+              sourceRanges.push_back(piece.source);
+              outputRanges.push_back({numSourceRows, piece.target, numRows});
+            }
+            numSourceRows += numRows;
+          }
+          streamReader_->read(sourceRanges, outputRanges, output);
+          addStat(
+              dwio::common::IndexReader::kNumIndexLookupReadSegments,
+              sourceRanges.size());
+          pieces.swap(laterPieces);
+        }
+      }
+      addStat(
+          dwio::common::IndexReader::kIndexDataDecodeWallNanos,
+          timing.wallNanos);
+      addStat(
+          dwio::common::IndexReader::kIndexDataDecodeCpuNanos, timing.cpuNanos);
+    }
+  } catch (const NimbleUserError& e) {
+    if (e.errorCode() != error_code::NotSupported) {
+      throw;
+    }
+    VLOG(1) << "Index lookups switch to column readers: " << e.what();
+    fallBackToColumnReaders(firstRequest);
+    return next(maxOutputRows);
+  }
+
+  auto inputHits = AlignedBuffer::allocate<vector_size_t>(
+      numOutputRows, readerBase_->pool());
+  auto* rawInputHits = inputHits->asMutable<vector_size_t>();
+  for (vector_size_t i = 0; i < numBatchRequests; ++i) {
+    NIMBLE_CHECK_EQ(
+        requestRowsRead[i],
+        viewRequestRows_[firstRequest + i],
+        "Encoding views must read every row of a request");
+    std::fill(
+        rawInputHits + requestOffsets[i],
+        rawInputHits + requestOffsets[i + 1],
+        firstRequest + i);
+  }
+  nextViewRequest_ = endRequest;
+  return std::make_unique<connector::IndexSource::Result>(
+      std::move(inputHits), alignEncodingViewOutput(output));
+}
+
+void SelectiveNimbleIndexReader::bindEncodingViewStripe(uint32_t stripe) {
+  if (viewBoundStripe_ == stripe) {
+    return;
+  }
+
+  // Releases the views before the bytes they point into.
+  streamReader_->reset();
+  viewBoundStripe_.reset();
+  viewStreamInputs_.clear();
+  viewStreamCopies_.clear();
+  addStat(dwio::common::RowReader::kNumStripeLoads, 1);
+  loadedStripes_.insert(stripe);
+
+  CpuWallTiming timing;
+  {
+    CpuWallTimer timer(timing);
+    streams_.setStripe(static_cast<int>(stripe));
+    viewStreamInputs_.resize(viewStreamIds_.size());
+    for (size_t i = 0; i < viewStreamIds_.size(); ++i) {
+      viewStreamInputs_[i] =
+          streams_.enqueue(static_cast<int>(viewStreamIds_[i]));
+    }
+    streams_.load();
+    std::vector<std::string_view> streams(viewStreamIds_.size());
+    for (size_t i = 0; i < viewStreamIds_.size(); ++i) {
+      streams[i] = streamBytes(
+          viewStreamInputs_[i].get(), readerBase_->pool(), viewStreamCopies_);
+    }
+    streamReader_->setStreams(
+        streams,
+        /*streamBufferHolders=*/{},
+        /*alphabets=*/{},
+        encodingFactory_->options());
+  }
+  viewBoundStripe_ = stripe;
+  addStat(
+      dwio::common::IndexReader::kIndexStripeLoadWallNanos, timing.wallNanos);
+  addStat(dwio::common::IndexReader::kIndexStripeLoadCpuNanos, timing.cpuNanos);
+}
+
+RowVectorPtr SelectiveNimbleIndexReader::alignEncodingViewOutput(
+    const VectorPtr& output) const {
+  auto* pool = readerBase_->pool();
+  const auto* row = output->asChecked<RowVector>();
+  const auto size = row->size();
+  std::vector<VectorPtr> children(outputType_->size());
+  for (size_t i = 0; i < outputType_->size(); ++i) {
+    const auto& column = viewColumns_[i];
+    const auto& type = outputType_->childAt(i);
+    if (!column.readerColumn.has_value()) {
+      children[i] = BaseVector::wrapInConstant(size, 0, column.constantValue);
+      continue;
+    }
+    auto child = row->childAt(column.readerColumn.value());
+    if (!column.structFields.empty()) {
+      // Takes the fields of the struct in output order, with a null field for
+      // each key that the reader does not read.
+      const auto* fields = child->asChecked<RowVector>();
+      const auto& fieldTypes = type->asRow();
+      std::vector<VectorPtr> outputFields(column.structFields.size());
+      for (size_t field = 0; field < column.structFields.size(); ++field) {
+        const auto& index = column.structFields[field];
+        outputFields[field] = index.has_value()
+            ? fields->childAt(index.value())
+            : BaseVector::createNullConstant(
+                  fieldTypes.childAt(field), size, pool);
+      }
+      child = std::make_shared<RowVector>(
+          pool, type, fields->nulls(), size, std::move(outputFields));
+    }
+    children[i] = std::move(child);
+  }
+  return std::make_shared<RowVector>(
+      pool, outputType_, row->nulls(), size, std::move(children));
+}
+
+void SelectiveNimbleIndexReader::fallBackToColumnReaders(
+    vector_size_t firstRequest) {
+  addStat(kNumEncodingViewFallbacks, 1);
+
+  // Releases the views before the bytes they point into.
+  streamReader_.reset();
+  viewBoundStripe_.reset();
+  viewStreamInputs_.clear();
+  viewStreamCopies_.clear();
+  viewStreamIds_.clear();
+  viewColumns_.clear();
+  viewRequestRows_.clear();
+
+  // The requests before 'firstRequest' are returned, so the column readers
+  // read the stripes of the others only.
+  planRequestStripes(firstRequest);
+  stripeIndex_ = 0;
+  stripeLoaded_ = false;
+  readSegments_.clear();
+  readSegmentIndex_ = 0;
+  outputSegments_.clear();
+  nextOutputRequest_ = firstRequest;
+  lastReadyOutputRequest_ = firstRequest - 1;
+  readyOutputRows_ = 0;
 }
 
 } // namespace facebook::nimble
