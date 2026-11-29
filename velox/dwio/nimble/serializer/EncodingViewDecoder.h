@@ -95,6 +95,11 @@ class EncodingViewDecoder final : public Decoder {
   /// in the constructor. Passes the view of the i-th chunk bound before, if
   /// any, to the factory with the i-th of `chunks`, so that a stream whose
   /// chunks keep their encodings rebinds its views instead of creating them.
+  /// A view of another encoding than the i-th of `chunks`, which cannot
+  /// rebind to it, becomes the spare of the i-th position instead, and the
+  /// spare before it goes to the factory when it has the encoding of the
+  /// chunk, so that a stream whose chunks alternate between two encodings
+  /// rebinds the views of both.
   /// The reads of `chunks` take scratch buffers from `bufferPool` when it is
   /// not null, until the next rebind() or release(). A failed call leaves the
   /// decoder released without views to rebind.
@@ -233,6 +238,12 @@ class EncodingViewDecoder final : public Decoder {
   // which the next rebind() passes to the factory to rebind. Empty while
   // chunks are bound.
   std::vector<std::unique_ptr<EncodingView>> releasedViews_;
+
+  // The spare view of each chunk position, in stream order, or null: the view
+  // of the encoding that the chunk at the position had before it switched to
+  // another, which rebind() passes to the factory when the chunk switches
+  // back. Kept across bindings, unlike releasedViews_.
+  std::vector<std::unique_ptr<EncodingView>> spareViews_;
 
   // Collects the buffers that hold the strings of the current read, when the
   // read holds them instead of copying. The first such read creates it, and
