@@ -31,6 +31,15 @@ std::unique_ptr<TypedEncodingView<T>> createTypedEncodingView(
     velox::memory::MemoryPool* pool,
     const Encoding::Options& options);
 
+// Returns 'view' rebound to 'data' with 'options' (EncodingView::rebind()), or
+// a new view of 'data' when 'view' is null or does not rebind.
+template <typename T>
+std::unique_ptr<TypedEncodingView<T>> rebindTypedEncodingView(
+    std::unique_ptr<TypedEncodingView<T>> view,
+    std::string_view data,
+    velox::memory::MemoryPool* pool,
+    const Encoding::Options& options);
+
 } // namespace detail
 
 /// Returns whether createEncodingView() can wrap a stream of this encoding,
@@ -44,5 +53,14 @@ std::unique_ptr<EncodingView> createEncodingView(
     std::string_view data,
     velox::memory::MemoryPool* pool,
     const Encoding::Options& options = {});
+
+/// Returns `view` rebound to `data` with `options` (EncodingView::rebind()),
+/// or, when `view` is null or does not rebind, a new view of `data` as
+/// createEncodingView() creates it.
+std::unique_ptr<EncodingView> rebindEncodingView(
+    std::unique_ptr<EncodingView> view,
+    std::string_view data,
+    velox::memory::MemoryPool* pool,
+    const Encoding::Options& options);
 
 } // namespace facebook::nimble

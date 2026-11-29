@@ -279,14 +279,17 @@ void checkHoldsChunk(
       "A chunk buffer holder must not end before its chunk");
 }
 
-// Creates the view of each of 'chunks' with 'encodingViewFactory', which it
-// passes the chunk and the buffer that holds it: the chunk's entry of
-// 'chunkBufferHolders', or null when that is empty. Appends each view, with
-// the stream row where its chunk ends, to 'boundChunks', which must be empty.
+// Gets the view of each of 'chunks' from 'encodingViewFactory', which it
+// passes the chunk, the buffer that holds it (the chunk's entry of
+// 'chunkBufferHolders', or null when that is empty) and the entry of
+// 'releasedViews' at the index of the chunk to rebind, if any. Appends each
+// view, with the stream row where its chunk ends, to 'boundChunks', which must
+// be empty, and drops the released views that no chunk took.
 void bindChunks(
     std::span<const std::string_view> chunks,
     std::span<const velox::BufferPtr> chunkBufferHolders,
     const EncodingViewDecoder::EncodingViewFactory& encodingViewFactory,
+    std::vector<std::unique_ptr<EncodingView>>& releasedViews,
     std::vector<detail::BoundChunk>& boundChunks) {
   NIMBLE_CHECK(boundChunks.empty(), "Chunks must be bound to an empty list");
   if (!chunkBufferHolders.empty()) {
@@ -295,6 +298,10 @@ void bindChunks(
         chunks.size(),
         "Chunk buffer holders must align with the chunks");
   }
+  SCOPE_EXIT {
+    releasedViews.clear();
+  };
+  boundChunks.reserve(chunks.size());
   uint32_t endRow{0};
   for (size_t i{0}; i < chunks.size(); ++i) {
     const auto chunk = chunks[i];
@@ -303,7 +310,10 @@ void bindChunks(
     if (bufferHolder != nullptr) {
       checkHoldsChunk(*bufferHolder, chunk);
     }
-    auto encodingView = encodingViewFactory(chunk, bufferHolder);
+    auto encodingView = encodingViewFactory(
+        chunk,
+        bufferHolder,
+        i < releasedViews.size() ? std::move(releasedViews[i]) : nullptr);
     NIMBLE_CHECK_NOT_NULL(encodingView);
     // @lint-ignore NULLSAFECLANG nullable-dereference
     const auto& view = *encodingView;
@@ -345,18 +355,36 @@ void EncodingViewDecoder::rebind(
     std::span<const velox::BufferPtr> chunkBufferHolders,
     velox::BufferPool* bufferPool) {
   release();
+
+  // A view that failed to rebind can be unusable, so a failed call keeps no
+  // views.
+  SCOPE_FAIL {
+    chunks_.clear();
+    releasedViews_.clear();
+  };
   bufferPool_ = bufferPool;
   NIMBLE_CHECK(
       !chunks.empty(), "EncodingViewDecoder requires at least one chunk");
-  SCOPE_FAIL {
-    release();
-  };
-  bindChunks(chunks, chunkBufferHolders, encodingViewFactory_, chunks_);
+  bindChunks(
+      chunks,
+      chunkBufferHolders,
+      encodingViewFactory_,
+      releasedViews_,
+      chunks_);
 }
 
 void EncodingViewDecoder::release() {
-  chunks_.clear();
   nextRow_ = 0;
+  if (chunks_.empty()) {
+    return;
+  }
+  NIMBLE_CHECK(
+      releasedViews_.empty(), "Bound chunks must have no released views");
+  releasedViews_.reserve(chunks_.size());
+  for (auto& chunk : chunks_) {
+    releasedViews_.emplace_back(std::move(chunk.view));
+  }
+  chunks_.clear();
 }
 
 bool EncodingViewDecoder::holdsStringBuffers(
