@@ -16,10 +16,12 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <folly/ScopeGuard.h>
@@ -44,56 +46,72 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
         sizeof(physicalType) == 4 || sizeof(physicalType) == 8,
         "SubIntSplit only supports 32- and 64-bit physical types");
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::SubIntSplit);
+    bind(data);
+  }
 
+ private:
+  // Each section holds at least one bit of the physical type.
+  static constexpr uint8_t kMaxSections{sizeof(physicalType) * 8};
+
+  bool rebindImpl(std::string_view data) final {
+    bind(data);
+    return true;
+  }
+
+  // Reads the bit ranges of 'data', the encoding that the view is created over
+  // or rebound to, and binds the encoding of each to a view. Rebinds the views
+  // of the sections that the view had.
+  void bind(std::string_view data) {
     const char* position = data.data() + this->dataOffset_;
     const auto numSections = encoding::read<uint8_t>(position);
     // Skip the reserved section-order byte.
     encoding::read<uint8_t>(position);
     NIMBLE_CHECK_GT(numSections, 0);
+    NIMBLE_CHECK_FILE_LE(
+        numSections,
+        kMaxSections,
+        "SubIntSplit section count exceeds the bit width of its data type.");
 
-    struct SerializedSection {
-      uint8_t bitStart;
-      uint8_t bitEnd;
-      uint32_t encodedSize;
-    };
-    std::vector<SerializedSection> serializedSections;
-    serializedSections.reserve(numSections);
+    // The headers of the sections precede their encodings, so the first pass
+    // reads the headers and keeps the encoded size of each section.
+    std::array<uint32_t, kMaxSections> encodedSizes{};
+    sections_.resize(numSections);
     uint8_t expectedBitStart{0};
     for (uint8_t section{0}; section < numSections; ++section) {
       const auto bitStart = encoding::read<uint8_t>(position);
       const auto bitEnd = encoding::read<uint8_t>(position);
-      const auto encodedSize = encoding::readUint32(position);
+      encodedSizes[section] = encoding::readUint32(position);
       NIMBLE_CHECK_EQ(bitStart, expectedBitStart);
       NIMBLE_CHECK_GE(bitEnd, bitStart);
       NIMBLE_CHECK_LT(bitEnd, sizeof(physicalType) * 8);
-      serializedSections.push_back({bitStart, bitEnd, encodedSize});
+      const auto width = bitEnd - bitStart + 1;
+      auto& target = sections_[section];
+      target.bitStart = bitStart;
+      target.mask = width == 64 ? ~uint64_t{0} : (uint64_t{1} << width) - 1;
+      target.storageBytes = sectionStorageBytes(width);
       expectedBitStart = bitEnd + 1;
     }
     NIMBLE_CHECK_EQ(expectedBitStart, sizeof(physicalType) * 8);
 
-    sections_.reserve(numSections);
-    for (const auto& serialized : serializedSections) {
+    for (uint8_t section{0}; section < numSections; ++section) {
+      const auto encodedSize = encodedSizes[section];
       NIMBLE_CHECK_LE(
-          serialized.encodedSize,
+          encodedSize,
           static_cast<size_t>(data.data() + data.size() - position));
-      auto view = createEncodingView(
-          {position, serialized.encodedSize}, this->pool_, options);
-      NIMBLE_CHECK_EQ(view->rowCount(), this->rowCount_);
-      const auto width = serialized.bitEnd - serialized.bitStart + 1;
-      const auto storageBytes = sectionStorageBytes(width);
-      NIMBLE_CHECK_EQ(view->dataType(), sectionDataType(storageBytes));
-      sections_.push_back({
-          .bitStart = serialized.bitStart,
-          .mask = width == 64 ? ~uint64_t{0} : (uint64_t{1} << width) - 1,
-          .storageBytes = storageBytes,
-          .view = std::move(view),
-      });
-      position += serialized.encodedSize;
+      auto& target = sections_[section];
+      target.view = rebindEncodingView(
+          std::move(target.view),
+          {position, encodedSize},
+          this->pool_,
+          this->options_);
+      NIMBLE_CHECK_EQ(target.view->rowCount(), this->rowCount_);
+      NIMBLE_CHECK_EQ(
+          target.view->dataType(), sectionDataType(target.storageBytes));
+      position += encodedSize;
     }
     NIMBLE_CHECK_EQ(position, data.data() + data.size());
   }
 
- private:
   struct Section {
     uint8_t bitStart{0};
     uint64_t mask{0};

@@ -340,9 +340,11 @@ struct StreamReader::CachedReader {
   // Root of the FieldReader tree built over decodersByStreamId.
   std::unique_ptr<FieldReader> root;
 
-  // Releases the views of every decoder. The decoders and the tree stay, since
-  // only the views reference a stripe's bytes, so that the next stripe can
-  // rebind the decoders and, with the same presence pattern, keep the tree.
+  // Unbinds every decoder from the chunks of the stripe. The decoders, their
+  // views and the tree stay, since only the views reference a stripe's bytes,
+  // which unbound views read no more, so that the next stripe can rebind the
+  // decoders and their views and, with the same presence pattern, keep the
+  // tree.
   void reset() {
     for (auto* decoder : streamDecoders) {
       if (decoder != nullptr) {
@@ -493,17 +495,18 @@ StreamReader::CachedReader& StreamReader::reader() const {
   return *cachedReader_;
 }
 
-std::shared_ptr<const EncodingView> StreamReader::makeEncodingView(
+std::unique_ptr<EncodingView> StreamReader::makeEncodingView(
     std::string_view encoding,
-    velox::Buffer* inputStringBuffer) {
-  // Points options_ to the chunk's buffer only while the view is created,
-  // which is safe because the streams bind one at a time, and spares a copy of
-  // the options for each chunk.
+    velox::Buffer* inputStringBuffer,
+    std::unique_ptr<EncodingView> view) {
+  // Points options_ to the chunk's buffer only while the view is created or
+  // rebound, which is safe because the streams bind one at a time, and spares
+  // a copy of the options for each chunk.
   options_.inputStringBuffer = inputStringBuffer;
   SCOPE_EXIT {
     options_.inputStringBuffer = nullptr;
   };
-  return createEncodingView(encoding, pool_, options_);
+  return rebindEncodingView(std::move(view), encoding, pool_, options_);
 }
 
 DecodedStringBuffers* StreamReader::ensureDecodedStringBuffers(
@@ -527,8 +530,8 @@ folly::coro::Task<void> StreamReader::co_skip(uint32_t numRows) {
 }
 
 void StreamReader::reset() {
-  // Release the views before the chunk buffers they reference. This covers a
-  // reader that a failed bind left partly rebound.
+  // Unbind the views before the chunk buffers they reference go away. This
+  // covers a reader that a failed bind left partly rebound.
   if (cachedReader_ != nullptr) {
     cachedReader_->reset();
   }
@@ -543,8 +546,8 @@ void StreamReader::reset() {
     return;
   }
 
-  // Clears the decoded string buffers of the stripe, whose views are gone, for
-  // the next stripe.
+  // Clears the decoded string buffers of the stripe, whose views are unbound,
+  // for the next stripe.
   for (const auto streamIndex : stringBufferStreams_) {
     decodedStringBuffers_[streamIndex]->clear();
   }
@@ -640,8 +643,11 @@ void StreamReader::rebuildReader(
     std::span<const std::string_view> streams,
     const SharedDictionaryAlphabets& alphabets) {
   const EncodingViewDecoder::EncodingViewFactory encodingViewFactory =
-      [this](std::string_view encoding, velox::Buffer* inputStringBuffer) {
-        return makeEncodingView(encoding, inputStringBuffer);
+      [this](
+          std::string_view encoding,
+          velox::Buffer* inputStringBuffer,
+          std::unique_ptr<EncodingView> view) {
+        return makeEncodingView(encoding, inputStringBuffer, std::move(view));
       };
   auto& cachedReader = *cachedReader_;
   cachedReader.streamDecoders.assign(streams.size(), nullptr);
