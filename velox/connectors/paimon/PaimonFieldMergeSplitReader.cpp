@@ -30,7 +30,8 @@ namespace {
 // columns of 'tableHandle': all but the partition columns of 'split', which
 // take their values from the split, and the primary keys and sequence fields,
 // which are merge columns. Columns 'readerOutputType' does not have, such as
-// columns only filters read, take the table type.
+// columns only filters read, take the table type. The columns the merge
+// function needs to merge these come last.
 RowTypePtr makeValueColumns(
     const common::ScanSpec& scanSpec,
     const PaimonConnectorSplit& split,
@@ -62,6 +63,16 @@ RowTypePtr makeValueColumns(
         readerOutputType.containsChild(name)
             ? readerOutputType.findChild(name)
             : tableHandle.rowType()->findChild(name));
+  }
+
+  std::vector<std::string> readNames = keys;
+  readNames.insert(
+      readNames.end(), sequenceFields.begin(), sequenceFields.end());
+  readNames.insert(readNames.end(), names.begin(), names.end());
+  for (auto& name : PaimonMergeFunction::extraColumns(
+           tableHandle.mergeOptions(), readNames)) {
+    types.push_back(tableHandle.rowType()->findChild(name));
+    names.push_back(std::move(name));
   }
   return ROW(std::move(names), std::move(types));
 }

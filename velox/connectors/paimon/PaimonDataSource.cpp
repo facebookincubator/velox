@@ -103,12 +103,6 @@ void PaimonDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
         !paimonTableHandle_->nonPartitionPrimaryKeys().empty(),
         "Paimon table handle must have primary keys for merge-on-read: {}",
         paimonTableHandle_->tableName());
-    const auto mergeEngine = paimonTableHandle_->mergeOptions().mergeEngine;
-    if (mergeEngine == PaimonMergeEngine::kPartialUpdate) {
-      VELOX_NYI(
-          "Paimon merge-on-read does not support the merge engine: {}",
-          mergeEngine);
-    }
     if (paimonTableHandle_->mergeOptions().sequenceSnapshotOrdering) {
       VELOX_NYI(
           "Paimon merge-on-read does not support the table option: "
@@ -127,8 +121,9 @@ void PaimonDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
 std::unique_ptr<connector::FileSplitReader>
 PaimonDataSource::createSplitReader() {
   if (needsMerge(*paimonSplit_)) {
-    if (paimonTableHandle_->mergeOptions().mergeEngine ==
-        PaimonMergeEngine::kAggregation) {
+    const auto mergeEngine = paimonTableHandle_->mergeOptions().mergeEngine;
+    if (mergeEngine == PaimonMergeEngine::kPartialUpdate ||
+        mergeEngine == PaimonMergeEngine::kAggregation) {
       return std::make_unique<PaimonFieldMergeSplitReader>(
           paimonSplit_,
           paimonTableHandle_,

@@ -245,6 +245,17 @@ TEST_F(PaimonGoldenTableTest, javaTables) {
       "aggregation_remove_record_on_delete",
       // A merge split of an aggregation table whose compaction looks up keys.
       "aggregation_lookup",
+      // A merge split of a partial-update table.
+      "partial_update",
+      // A merge split of a partial-update table that skips DELETE and
+      // UPDATE_BEFORE rows, of which the first of a key sets the merged row.
+      "partial_update_ignore_delete",
+      // A merge split of a partial-update table whose DELETE rows replace the
+      // merged row.
+      "partial_update_remove_record_on_delete",
+      // A merge split of a partial-update table with sequence groups, aggregate
+      // functions in them, retracts and a DELETE that removes a key.
+      "partial_update_sequence_group",
   };
   for (const auto& name : cases) {
     SCOPED_TRACE(name);

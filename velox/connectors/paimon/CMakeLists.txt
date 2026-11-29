@@ -52,9 +52,11 @@ velox_add_library(
   velox_paimon_merge_function
   PaimonFieldAggregator.cpp
   PaimonMergeFunction.cpp
+  PaimonPartialUpdateMergeFunction.cpp
   HEADERS
   PaimonFieldAggregator.h
   PaimonMergeFunction.h
+  PaimonPartialUpdateMergeFunction.h
 )
 
 velox_link_libraries(

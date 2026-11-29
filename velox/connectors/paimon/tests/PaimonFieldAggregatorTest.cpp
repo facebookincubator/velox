@@ -35,7 +35,7 @@ class PaimonFieldAggregatorTest : public testing::Test,
 
   // One call on an aggregator, with the input row it reads.
   struct Step {
-    enum class Kind { kAdd, kRetract, kSet };
+    enum class Kind { kAdd, kAddReversed, kRetract, kSet };
 
     Kind kind;
     vector_size_t row;
@@ -43,6 +43,10 @@ class PaimonFieldAggregatorTest : public testing::Test,
 
   static Step add(vector_size_t row) {
     return {Step::Kind::kAdd, row};
+  }
+
+  static Step addReversed(vector_size_t row) {
+    return {Step::Kind::kAddReversed, row};
   }
 
   static Step retract(vector_size_t row) {
@@ -67,6 +71,9 @@ class PaimonFieldAggregatorTest : public testing::Test,
       switch (step.kind) {
         case Step::Kind::kAdd:
           aggregator->add(*input, step.row);
+          break;
+        case Step::Kind::kAddReversed:
+          aggregator->addReversed(*input, step.row);
           break;
         case Step::Kind::kRetract:
           aggregator->retract(*input, step.row);
@@ -146,6 +153,83 @@ TEST_F(PaimonFieldAggregatorTest, pickFunctions) {
     assertAggregate<int64_t>(
         testData.function, input, testData.steps, testData.expected);
   }
+}
+
+// Paimon Java's FieldAggregator.aggReversed merges a value older than the
+// accumulator, from a sequence group of a partial-update table, as agg does
+// with the two swapped: functions of the last value keep the accumulator, and
+// functions of the first value take the older value.
+TEST_F(PaimonFieldAggregatorTest, addReversed) {
+  const auto input =
+      makeNullableFlatVector<int64_t>({10, std::nullopt, 30, 20});
+  struct TestParam {
+    std::string testName;
+    std::string function;
+    std::vector<Step> steps;
+    std::optional<int64_t> expected;
+
+    std::string debugString() const {
+      return fmt::format("{}, function {}", testName, function);
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"keeps the value", "primary-key", {add(0), addReversed(2)}, 10},
+      {"keeps the value", "last_value", {add(0), addReversed(2)}, 10},
+      {"keeps a null", "last_value", {add(1), addReversed(2)}, {}},
+      {"keeps a value", "last_non_null_value", {add(0), addReversed(2)}, 10},
+      {"replaces a null", "last_non_null_value", {add(1), addReversed(2)}, 30},
+      {"takes the older value", "first_value", {add(0), addReversed(2)}, 30},
+      {"takes an older null", "first_value", {add(0), addReversed(1)}, {}},
+      // The function takes its value on the first call, which keeps the
+      // accumulator a DELETE row set.
+      {"keeps the value of a DELETE row",
+       "first_value",
+       {set(0), addReversed(2), add(3)},
+       10},
+      {"takes the older value",
+       "first_non_null_value",
+       {add(0), addReversed(2)},
+       30},
+      {"takes an older null",
+       "first_non_null_value",
+       {add(0), addReversed(1)},
+       {}},
+      {"keeps the value of a DELETE row",
+       "first_non_null_value",
+       {set(0), addReversed(2), add(3)},
+       10},
+      // Merging an older value into a null accumulator does not take the
+      // first value, so the next value replaces it.
+      {"older value into a null",
+       "first_non_null_value",
+       {addReversed(2), add(3)},
+       20},
+      {"takes a smaller older value", "min", {add(2), addReversed(0)}, 10},
+      {"keeps a smaller value", "min", {add(0), addReversed(3)}, 10},
+      {"skips an older null", "min", {add(0), addReversed(1)}, 10},
+      {"replaces a null", "min", {addReversed(3)}, 20},
+      {"takes a larger older value", "max", {add(0), addReversed(2)}, 30},
+      {"keeps a larger value", "max", {add(2), addReversed(3)}, 30},
+      {"adds", "sum", {add(0), addReversed(2)}, 40},
+      {"skips an older null", "sum", {add(0), addReversed(1)}, 10},
+      {"multiplies", "product", {add(0), addReversed(3)}, 200},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    assertAggregate<int64_t>(
+        testData.function, input, testData.steps, testData.expected);
+  }
+  const auto booleans = makeFlatVector<bool>({true, false});
+  assertAggregate<bool>("bool_and", booleans, {add(0), addReversed(1)}, false);
+  assertAggregate<bool>("bool_or", booleans, {add(1), addReversed(0)}, true);
+  // FieldIgnoreRetractAgg merges as the function it wraps.
+  test::assertEqualVectors(
+      makeFlatVector<int64_t>({30}),
+      aggregate(
+          "first_value",
+          input,
+          {add(0), addReversed(2)},
+          /*ignoreRetract=*/true));
 }
 
 // Paimon Java's FieldSumAgg wraps integers around on overflow, as Java

@@ -56,6 +56,7 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     velox_vector_test_lib
     GTest::gtest
     GTest::gtest_main
+    GTest::gmock
   )
 
   add_executable(velox_paimon_merge_stream_test PaimonMergeStreamTest.cpp)
