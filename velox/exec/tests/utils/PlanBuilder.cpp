@@ -201,58 +201,6 @@ PlanBuilder& PlanBuilder::tpcdsTableScan(
       .endTableScan();
 }
 
-namespace {
-
-// Analyzes 'expr' to determine if it can be expressed as a subfield filter.
-// Returns a pair of subfield and filter if so. Otherwise, throws.
-//
-// Supports all expressions supported by
-// exec::ExprToSubfieldFilterParser::leafCallToSubfieldFilter + negations and
-// disjunctions over same subfield.
-//
-//  Examples:
-//    a = 1
-//    a = 1 OR a > 10
-//    not (a = 1)
-std::pair<common::Subfield, std::unique_ptr<common::Filter>> toSubfieldFilter(
-    const core::TypedExprPtr& expr,
-    core::ExpressionEvaluator* evaluator) {
-  if (expr->isCallKind();
-      auto* call = expr->asUnchecked<core::CallTypedExpr>()) {
-    if (call->name() == "or") {
-      VELOX_CHECK_EQ(call->inputs().size(), 2);
-      auto left = toSubfieldFilter(call->inputs()[0], evaluator);
-      auto right = toSubfieldFilter(call->inputs()[1], evaluator);
-      VELOX_CHECK(left.first == right.first);
-      auto filter = exec::ExprToSubfieldFilterParser::makeOrFilter(
-          std::move(left.second), std::move(right.second));
-      VELOX_CHECK_NOT_NULL(filter);
-      return {std::move(left.first), std::move(filter)};
-    }
-
-    if (call->name() == "not") {
-      const auto& input = call->inputs()[0];
-      if (input->isCallKind();
-          auto* inner = input->asUnchecked<core::CallTypedExpr>()) {
-        if (auto result =
-                exec::ExprToSubfieldFilterParser::getInstance()
-                    ->leafCallToSubfieldFilter(*inner, evaluator, true)) {
-          return std::move(result).value();
-        }
-      }
-    } else {
-      if (auto result =
-              exec::ExprToSubfieldFilterParser::getInstance()
-                  ->leafCallToSubfieldFilter(*call, evaluator, false)) {
-        return std::move(result).value();
-      }
-    }
-  }
-  VELOX_UNSUPPORTED(
-      "Unsupported expression for range filter: {}", expr->toString());
-}
-} // namespace
-
 PlanBuilder::TableScanBuilder& PlanBuilder::TableScanBuilder::subfieldFilters(
     std::vector<std::string> subfieldFilters) {
   VELOX_CHECK(subfieldFiltersMap_.empty());
@@ -273,19 +221,28 @@ PlanBuilder::TableScanBuilder& PlanBuilder::TableScanBuilder::subfieldFilters(
     // Parse directly to subfieldFiltersMap_
     auto filterExpr = core::Expressions::inferTypes(
         untypedExpr, parseType, planBuilder_.pool_);
-    auto [subfield, subfieldFilter] = toSubfieldFilter(filterExpr, &evaluator);
-
-    auto it = columnAliases_.find(subfield.toString());
-    if (it != columnAliases_.end()) {
-      subfield = common::Subfield(it->second);
+    common::SubfieldFilters filters;
+    double sampleRate{1};
+    auto remaining = exec::ExprToSubfieldFilterParser::extractFilters(
+        filterExpr, &evaluator, filters, sampleRate);
+    if (remaining != nullptr || sampleRate != 1) {
+      VELOX_UNSUPPORTED(
+          "Unsupported expression for range filter: {}",
+          filterExpr->toString());
     }
-    VELOX_CHECK_EQ(
-        subfieldFiltersMap_.count(subfield),
-        0,
-        "Duplicate subfield: {}",
-        subfield.toString());
 
-    subfieldFiltersMap_[std::move(subfield)] = std::move(subfieldFilter);
+    for (auto& [subfield, subfieldFilter] : filters) {
+      auto alias = columnAliases_.find(subfield.toString());
+      auto name = alias != columnAliases_.end()
+          ? common::Subfield(alias->second)
+          : subfield.clone();
+      VELOX_CHECK_EQ(
+          subfieldFiltersMap_.count(name),
+          0,
+          "Duplicate subfield: {}",
+          name.toString());
+      subfieldFiltersMap_[std::move(name)] = std::move(subfieldFilter);
+    }
   }
   return *this;
 }
