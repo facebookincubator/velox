@@ -25,8 +25,8 @@
 #include <string_view>
 
 #include "velox/common/base/BitUtil.h"
+#include "velox/connectors/paimon/PaimonHashMap.h"
 #include "velox/connectors/paimon/aggregate/AggregatorErrors.h"
-#include "velox/connectors/paimon/aggregate/JavaHashMap.h"
 #include "velox/connectors/paimon/aggregate/JavaValues.h"
 #include "velox/type/DecimalUtil.h"
 #include "velox/vector/ComplexVector.h"
@@ -37,7 +37,7 @@ namespace {
 
 // Keys that are values of one type that javaHashCode() takes, which are all
 // Comparable.
-class ValueKeys final : public JavaKeys {
+class ValueKeys final : public PaimonHashMap::Keys {
  public:
   ValueKeys(const Type& type, std::vector<ValueRef> values)
       : type_(type), values_(std::move(values)) {}
@@ -132,7 +132,7 @@ class JavaValueMap {
     if (byIdentity_) {
       return findNullKey(key) != identityEntries_.end();
     }
-    return map_.get(addKey(key)) != JavaHashMap::kNoNode;
+    return map_.get(addKey(key)) != PaimonHashMap::kNoNode;
   }
 
   // HashMap.get: the value of 'key', or nullopt if 'key' has none. Java
@@ -144,8 +144,8 @@ class JavaValueMap {
                                           : std::optional(it->value);
     }
     const auto node = map_.get(addKey(key));
-    return node == JavaHashMap::kNoNode ? std::nullopt
-                                        : std::optional(values_[node]);
+    return node == PaimonHashMap::kNoNode ? std::nullopt
+                                          : std::optional(values_[node]);
   }
 
   // Returns the entries in Java's iteration order.
@@ -189,7 +189,7 @@ class JavaValueMap {
   const bool byIdentity_;
   // Keys the map refers to, including those of lookups.
   ValueKeys keys_;
-  JavaHashMap map_;
+  PaimonHashMap map_;
   // Values by node.
   std::vector<ValueRef> values_;
   // Entries of keys that compare by identity, in insertion order.
@@ -198,7 +198,7 @@ class JavaValueMap {
 
 // Keys that are the nested keys of rows, which Paimon Java projects to
 // BinaryRows: equal when their bytes are, and not Comparable.
-class BinaryRowKeys final : public JavaKeys {
+class BinaryRowKeys final : public PaimonHashMap::Keys {
  public:
   // Adds the key of BinaryRow 'row' and returns its index.
   int32_t add(std::string row) {
@@ -395,7 +395,7 @@ class NestedKeyMap {
   // BinaryRows of the keys the map refers to, including those of lookups,
   // which it hashes and compares as Java does BinaryRows.
   BinaryRowKeys keys_;
-  JavaHashMap map_;
+  PaimonHashMap map_;
 };
 
 // Returns the array at row 'row' of 'input', or nullopt for a null.
@@ -646,7 +646,7 @@ class CollectAggregator final : public PaimonFieldAggregator {
       return distinct;
     }
     const ValueKeys keys(*elementType_, values);
-    JavaHashMap set(keys);
+    PaimonHashMap set(keys);
     for (int32_t i = 0; i < static_cast<int32_t>(values.size()); ++i) {
       set.put(i);
     }

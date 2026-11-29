@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "velox/connectors/paimon/aggregate/JavaHashMap.h"
+#include "velox/connectors/paimon/PaimonHashMap.h"
 
 #include <fmt/format.h>
 #include <gtest/gtest.h>
@@ -24,17 +24,17 @@
 #include <set>
 #include <vector>
 
-namespace facebook::velox::connector::paimon::aggregate {
+namespace facebook::velox::connector::paimon {
 namespace {
 
 using Ids = std::vector<std::optional<int32_t>>;
 
-// Keys of a JavaHashMap: ids with given hash codes, equal when their ids are
+// Keys of a PaimonHashMap: ids with given hash codes, equal when their ids are
 // and, if 'comparable', ordered by id as java.lang.Integer is. A missing id is
 // a null key.
-class JavaTestKeys : public JavaKeys {
+class TestKeys : public PaimonHashMap::Keys {
  public:
-  explicit JavaTestKeys(bool comparable) : comparable_(comparable) {}
+  explicit TestKeys(bool comparable) : comparable_(comparable) {}
 
   // Adds the key of 'id' with hash code 'hash' and returns its index.
   int32_t add(std::optional<int32_t> id, int32_t hash) {
@@ -79,11 +79,11 @@ class JavaTestKeys : public JavaKeys {
   std::vector<int32_t> hashes_;
 };
 
-// A JavaHashMap of JavaTestKeys. Each call adds a key, as Java gets a new key
+// A PaimonHashMap of TestKeys. Each call adds a key, as Java gets a new key
 // object.
-class JavaTestMap {
+class TestMap {
  public:
-  explicit JavaTestMap(bool comparable) : keys_(comparable), map_(keys_) {}
+  explicit TestMap(bool comparable) : keys_(comparable), map_(keys_) {}
 
   // HashMap.put. Returns whether 'id' is new.
   bool put(std::optional<int32_t> id, int32_t hash) {
@@ -102,7 +102,7 @@ class JavaTestMap {
   }
 
   bool containsKey(std::optional<int32_t> id, int32_t hash) {
-    return map_.get(keys_.add(id, hash)) != JavaHashMap::kNoNode;
+    return map_.get(keys_.add(id, hash)) != PaimonHashMap::kNoNode;
   }
 
   void remove(std::optional<int32_t> id, int32_t hash) {
@@ -128,15 +128,15 @@ class JavaTestMap {
   }
 
  private:
-  JavaTestKeys keys_;
-  JavaHashMap map_;
+  TestKeys keys_;
+  PaimonHashMap map_;
 };
 
 // The Java HashMap of the collection functions keeps each bin as a list, which
 // put() appends to, get() and remove() search, and a resize splits in order
 // into a low and a high bin. Expected values are java.util.HashMap's of JDK 8.
-TEST(JavaHashMapTest, lists) {
-  JavaTestMap map(/*comparable=*/true);
+TEST(PaimonHashMapTest, lists) {
+  TestMap map(/*comparable=*/true);
   EXPECT_FALSE(map.containsKey(1, 16));
   map.remove(1, 16);
   // Hash codes 16 * id share bin 0 of the initial 16 bins.
@@ -174,8 +174,8 @@ TEST(JavaHashMapTest, lists) {
 
 // computeIfAbsent() resizes before it inserts, and links a new key first in its
 // bin. Expected values are java.util.HashMap's of JDK 8.
-TEST(JavaHashMapTest, computeIfAbsent) {
-  JavaTestMap map(/*comparable=*/true);
+TEST(PaimonHashMapTest, computeIfAbsent) {
+  TestMap map(/*comparable=*/true);
   for (int32_t id = 1; id <= 14; ++id) {
     EXPECT_TRUE(map.computeIfAbsent(id, id));
   }
@@ -196,7 +196,7 @@ TEST(JavaHashMapTest, computeIfAbsent) {
 // rebalances the red-black tree and moves its root first in the list, until
 // the tree is too small and the bin turns back into a list. Expected values
 // are java.util.HashMap's of JDK 8.
-TEST(JavaHashMapTest, treeRemoval) {
+TEST(PaimonHashMapTest, treeRemoval) {
   constexpr int32_t kNumKeys{40};
   // Hash codes (id << 16) | id spread to id << 16, which share bin 0 and
   // order the tree by id.
@@ -231,7 +231,7 @@ TEST(JavaHashMapTest, treeRemoval) {
   };
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());
-    JavaTestMap map(/*comparable=*/true);
+    TestMap map(/*comparable=*/true);
     for (int32_t i = 0; i < kNumKeys; ++i) {
       const auto id = i * testData.insertStride % kNumKeys + 1;
       EXPECT_TRUE(map.put(id, hash(id)));
@@ -260,10 +260,10 @@ TEST(JavaHashMapTest, treeRemoval) {
 
 // Keys of a tree bin with equal hash codes are ordered by compareTo if they are
 // Comparable. Expected values are java.util.HashMap's of JDK 8.
-TEST(JavaHashMapTest, equalHashes) {
+TEST(PaimonHashMapTest, equalHashes) {
   // Spreads to 1 << 16, which falls into bin 0.
   constexpr int32_t kHash{(1 << 16) | 1};
-  JavaTestMap map(/*comparable=*/true);
+  TestMap map(/*comparable=*/true);
   for (int32_t i = 0; i < 12; ++i) {
     EXPECT_TRUE(map.put(i * 5 % 12 + 1, kHash));
   }
@@ -281,7 +281,7 @@ TEST(JavaHashMapTest, equalHashes) {
 // A null key has hash code 0. In a tree bin, Java orders it before the other
 // keys of hash code 0 by their identity hash codes, and a search that meets it
 // tries both of its subtrees. Expected values are java.util.HashMap's of JDK 8.
-TEST(JavaHashMapTest, nullKey) {
+TEST(PaimonHashMapTest, nullKey) {
   // Hash codes (x << 16) | x spread to x << 16, which share bin 0 and are
   // negative from x = 0x8000.
   const auto hash = [](uint32_t x) {
@@ -290,7 +290,7 @@ TEST(JavaHashMapTest, nullKey) {
   {
     // The null key gets keys of negative hash codes on its left and keys of
     // hash code 0 on its right.
-    JavaTestMap map(/*comparable=*/true);
+    TestMap map(/*comparable=*/true);
     EXPECT_TRUE(map.put(std::nullopt, 0));
     for (int32_t i = 0; i < 4; ++i) {
       EXPECT_TRUE(map.put(50 + i, hash(0x8000 + i)));
@@ -314,7 +314,7 @@ TEST(JavaHashMapTest, nullKey) {
   }
   {
     // The null key goes into a tree of other keys.
-    JavaTestMap map(/*comparable=*/true);
+    TestMap map(/*comparable=*/true);
     for (const int32_t x : {6, 3, 9, 1, 4, 7, 10, 2, 5, 8}) {
       EXPECT_TRUE(map.put(20 + x, hash(x)));
     }
@@ -335,9 +335,9 @@ TEST(JavaHashMapTest, nullKey) {
 // Java orders keys of equal hash codes that are not Comparable by their
 // identity hash codes, so that their order is arbitrary, but finds each of
 // them.
-TEST(JavaHashMapTest, nonComparableKeys) {
+TEST(PaimonHashMapTest, nonComparableKeys) {
   constexpr int32_t kHash{(1 << 16) | 1};
-  JavaTestMap map(/*comparable=*/false);
+  TestMap map(/*comparable=*/false);
   for (int32_t i = 0; i < 12; ++i) {
     EXPECT_TRUE(map.put(i * 5 % 12 + 1, kHash));
   }
@@ -358,8 +358,8 @@ TEST(JavaHashMapTest, nonComparableKeys) {
 // bins of its low and high hash codes. A half of at most 6 keys turns into a
 // list, and a larger half into a new tree, unless it has all the keys, which
 // keep their tree. Expected values are java.util.HashMap's of JDK 8.
-TEST(JavaHashMapTest, treeSplit) {
-  JavaTestMap map(/*comparable=*/true);
+TEST(PaimonHashMapTest, treeSplit) {
+  TestMap map(/*comparable=*/true);
   // Hash codes 64 * x + bin share the bin of the 64 bins, and split by the
   // parity of x when the table grows to 128 bins. Bin 0 has 7 low and 4 high
   // keys, bin 1 has 4 low and 7 high keys, bin 2 only high keys and bin 3
@@ -398,7 +398,7 @@ TEST(JavaHashMapTest, treeSplit) {
 // of its keys through resizes, tree bins, tree splits, and removals that turn
 // trees back into lists. The tests above check Java's order, and this one
 // checks the keys against a std::set.
-TEST(JavaHashMapTest, randomOperations) {
+TEST(PaimonHashMapTest, randomOperations) {
   struct TestParam {
     std::string hashName;
     // Hash code of the non-null key 'id'.
@@ -441,7 +441,7 @@ TEST(JavaHashMapTest, randomOperations) {
     std::mt19937 random(testData.seed);
     std::uniform_int_distribution<int32_t> ids(-1, kNumIds - 1);
     std::uniform_int_distribution<int32_t> operations(0, 9);
-    JavaTestMap map(testData.comparable);
+    TestMap map(testData.comparable);
     std::set<std::optional<int32_t>> expected;
     for (int32_t i = 0; i < kNumOperations; ++i) {
       const auto drawn = ids(random);
@@ -473,4 +473,4 @@ TEST(JavaHashMapTest, randomOperations) {
 }
 
 } // namespace
-} // namespace facebook::velox::connector::paimon::aggregate
+} // namespace facebook::velox::connector::paimon

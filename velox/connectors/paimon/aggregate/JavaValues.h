@@ -121,7 +121,7 @@ bool generatedRowEquals(
 
 /// Compares two non-null values as Paimon Java's InternalRowUtils.compare
 /// does. Takes the types that 'min' and 'max' compare, and the hashed key types
-/// whose JavaHashMap bins can become trees, which excludes booleans.
+/// whose PaimonHashMap bins can become trees, which excludes booleans.
 int32_t compareValues(
     const BaseVector& left,
     vector_size_t leftRow,

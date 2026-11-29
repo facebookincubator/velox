@@ -19,47 +19,48 @@
 #include <utility>
 #include <vector>
 
-namespace facebook::velox::connector::paimon::aggregate {
+namespace facebook::velox::connector::paimon {
 
-/// Keys of a JavaHashMap, which the map refers to by index.
-class JavaKeys {
- public:
-  virtual ~JavaKeys() = default;
-
-  /// Whether key 'key' is null.
-  virtual bool isNull(int32_t key) const = 0;
-
-  /// Java's hashCode of the non-null key 'key'.
-  virtual int32_t hashCode(int32_t key) const = 0;
-
-  /// Java's equals of non-null keys.
-  virtual bool equals(int32_t left, int32_t right) const = 0;
-
-  /// Whether the class of the keys implements Comparable of itself, which makes
-  /// HashMap order the non-null keys of a tree bin with compareTo.
-  virtual bool comparable() const = 0;
-
-  /// Java's compareTo of non-null keys.
-  virtual int32_t compareTo(int32_t left, int32_t right) const = 0;
-};
-
-/// java.util.HashMap of JDK 8 and later, reduced to the order of its keys,
-/// which is the order of Paimon Java's collection functions. Java iterates the
-/// bins in order and each bin in the order of its list, which a bin of many
-/// keys keeps beside its red-black tree. The methods follow JDK's HashMap
-/// line by line, with nodes referred to by index.
+/// Keeps keys in the order of java.util.HashMap of JDK 8 and later, to stay
+/// compatible with Paimon Java. Paimon Java returns the elements and entries
+/// that its collection functions collect in a HashMap or HashSet in this
+/// order, as arrays and maps whose order Velox must match. The order depends
+/// on Java's hash codes and on the history of the table: its resizes, the
+/// order of the keys in each bin, and the trees of large bins. folly::F14 and
+/// std::unordered_map hash and iterate differently.
 ///
-/// Paimon Java returns the elements and entries it collects in a HashMap or
-/// HashSet in this order, as arrays and maps whose order Velox must match.
-/// The order depends on Java's hash codes and on the history of the table:
-/// its resizes, the order of the keys in each bin, and the trees of large
-/// bins. folly::F14 and std::unordered_map hash and iterate differently.
-class JavaHashMap {
+/// The methods follow JDK's HashMap line by line, reduced to the order of its
+/// keys, with nodes referred to by index. Java iterates the bins in order and
+/// each bin in the order of its list, which a bin of many keys keeps beside
+/// its red-black tree.
+class PaimonHashMap {
  public:
+  /// Keys of the map, which it refers to by index.
+  class Keys {
+   public:
+    virtual ~Keys() = default;
+
+    /// Whether key 'key' is null.
+    virtual bool isNull(int32_t key) const = 0;
+
+    /// Java's hashCode of the non-null key 'key'.
+    virtual int32_t hashCode(int32_t key) const = 0;
+
+    /// Java's equals of non-null keys.
+    virtual bool equals(int32_t left, int32_t right) const = 0;
+
+    /// Whether the class of the keys implements Comparable of itself, which
+    /// makes HashMap order the non-null keys of a tree bin with compareTo.
+    virtual bool comparable() const = 0;
+
+    /// Java's compareTo of non-null keys.
+    virtual int32_t compareTo(int32_t left, int32_t right) const = 0;
+  };
+
   /// Index that stands for no node.
   static constexpr int32_t kNoNode{-1};
 
-  explicit JavaHashMap(const JavaKeys& keys) : keys_(keys) {}
+  explicit PaimonHashMap(const Keys& keys) : keys_(keys) {}
 
   /// HashMap.put. Returns the node of 'key' and whether 'key' is new.
   std::pair<int32_t, bool> put(int32_t key);
@@ -174,7 +175,7 @@ class JavaHashMap {
   int32_t balanceDeletion(int32_t root, int32_t x);
 
   // Keys the map refers to by index.
-  const JavaKeys& keys_;
+  const Keys& keys_;
   // Nodes of the map, by index.
   std::vector<Node> nodes_;
   // Bins of the table: the first node of each, or kNoNode.
@@ -185,4 +186,4 @@ class JavaHashMap {
   int32_t threshold_{0};
 };
 
-} // namespace facebook::velox::connector::paimon::aggregate
+} // namespace facebook::velox::connector::paimon
