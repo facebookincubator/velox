@@ -279,17 +279,46 @@ void checkHoldsChunk(
       "A chunk buffer holder must not end before its chunk");
 }
 
+// Returns whether 'view' has the encoding type and data type of 'chunk', which
+// a view needs to rebind to it.
+bool hasEncodingOf(const EncodingView& view, std::string_view chunk) {
+  return chunk.size() >= EncodingPrefix::kRowCountOffset &&
+      view.encodingType() == EncodingPrefix::encodingType(chunk) &&
+      view.dataType() == EncodingPrefix::dataType(chunk);
+}
+
+// Returns the view to rebind to 'chunk' at a chunk position: 'releasedView',
+// the view of the chunk at the position before, when it has the encoding of
+// 'chunk'. Otherwise 'releasedView' becomes 'spareView', and the spare before
+// it is returned when it has the encoding of 'chunk', or else null.
+std::unique_ptr<EncodingView> takeViewToRebind(
+    std::string_view chunk,
+    std::unique_ptr<EncodingView> releasedView,
+    std::unique_ptr<EncodingView>& spareView) {
+  if (releasedView == nullptr || hasEncodingOf(*releasedView, chunk)) {
+    return releasedView;
+  }
+  std::swap(releasedView, spareView);
+  if (releasedView != nullptr && !hasEncodingOf(*releasedView, chunk)) {
+    releasedView.reset();
+  }
+  return releasedView;
+}
+
 // Gets the view of each of 'chunks' from 'encodingViewFactory', which it
 // passes the chunk, the buffer that holds it (the chunk's entry of
-// 'chunkBufferHolders', or null when that is empty) and the entry of
-// 'releasedViews' at the index of the chunk to rebind, if any. Appends each
-// view, with the stream row where its chunk ends, to 'boundChunks', which must
-// be empty, and drops the released views that no chunk took.
+// 'chunkBufferHolders', or null when that is empty) and the view to rebind,
+// if any: the entry of 'releasedViews' at the index of the chunk, or the entry
+// of 'spareViews' there when the released view has another encoding
+// (takeViewToRebind()). Appends each view, with the stream row where its chunk
+// ends, to 'boundChunks', which must be empty, and drops the released views
+// and spare views that no chunk took.
 void bindChunks(
     std::span<const std::string_view> chunks,
     std::span<const velox::BufferPtr> chunkBufferHolders,
     const EncodingViewDecoder::EncodingViewFactory& encodingViewFactory,
     std::vector<std::unique_ptr<EncodingView>>& releasedViews,
+    std::vector<std::unique_ptr<EncodingView>>& spareViews,
     std::vector<detail::BoundChunk>& boundChunks) {
   NIMBLE_CHECK(boundChunks.empty(), "Chunks must be bound to an empty list");
   if (!chunkBufferHolders.empty()) {
@@ -301,6 +330,7 @@ void bindChunks(
   SCOPE_EXIT {
     releasedViews.clear();
   };
+  spareViews.resize(chunks.size());
   boundChunks.reserve(chunks.size());
   uint32_t endRow{0};
   for (size_t i{0}; i < chunks.size(); ++i) {
@@ -313,7 +343,10 @@ void bindChunks(
     auto encodingView = encodingViewFactory(
         chunk,
         bufferHolder,
-        i < releasedViews.size() ? std::move(releasedViews[i]) : nullptr);
+        takeViewToRebind(
+            chunk,
+            i < releasedViews.size() ? std::move(releasedViews[i]) : nullptr,
+            spareViews[i]));
     NIMBLE_CHECK_NOT_NULL(encodingView);
     // @lint-ignore NULLSAFECLANG nullable-dereference
     const auto& view = *encodingView;
@@ -361,6 +394,7 @@ void EncodingViewDecoder::rebind(
   SCOPE_FAIL {
     chunks_.clear();
     releasedViews_.clear();
+    spareViews_.clear();
   };
   bufferPool_ = bufferPool;
   NIMBLE_CHECK(
@@ -370,6 +404,7 @@ void EncodingViewDecoder::rebind(
       chunkBufferHolders,
       encodingViewFactory_,
       releasedViews_,
+      spareViews_,
       chunks_);
 }
 
