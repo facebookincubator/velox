@@ -78,43 +78,48 @@ velox::RowTypePtr SelectiveNimbleIndexReader::adaptOutputTypeForReader(
     const velox::RowTypePtr& outputType,
     const velox::RowTypePtr& fileType,
     const velox::common::ScanSpec& scanSpec) {
-  bool needsAdaptation = false;
+  auto columnNames = outputType->names();
+  auto columnTypes = outputType->children();
+  bool adapted = false;
   for (size_t i = 0; i < outputType->size(); ++i) {
     const auto* childSpec = scanSpec.childByName(outputType->nameOf(i));
-    if (childSpec && childSpec->isFlatMapAsStruct()) {
-      needsAdaptation = true;
-      break;
-    }
-  }
-  if (!needsAdaptation) {
-    return outputType;
-  }
-
-  auto columnNames = outputType->names();
-  std::vector<velox::TypePtr> columnTypes;
-  columnTypes.reserve(outputType->size());
-
-  for (size_t i = 0; i < outputType->size(); ++i) {
-    const auto& fieldName = outputType->nameOf(i);
-    const auto* childSpec = scanSpec.childByName(fieldName);
-    NIMBLE_CHECK_NOT_NULL(childSpec);
     // fileTypeIdx may be nullopt when the column exists in the output schema
     // but not in the file schema (schema evolution).
-    auto fileTypeIdx = fileType->getChildIdxIfExists(fieldName);
-
-    if (childSpec->isFlatMapAsStruct() && fileTypeIdx.has_value()) {
+    const auto fileTypeIdx =
+        fileType->getChildIdxIfExists(outputType->nameOf(i));
+    if (childSpec != nullptr && childSpec->isFlatMapAsStruct() &&
+        fileTypeIdx.has_value()) {
       // Flatmap-as-struct: use the file's MAP type so the column reader knows
       // the physical format. The ScanSpec's isFlatMapAsStruct flag tells the
       // reader to produce struct output.
       NIMBLE_CHECK(
           outputType->childAt(i)->isRow() &&
           fileType->childAt(*fileTypeIdx)->isMap());
-      columnTypes.push_back(fileType->childAt(*fileTypeIdx));
-    } else {
-      columnTypes.push_back(outputType->childAt(i));
+      columnTypes[i] = fileType->childAt(*fileTypeIdx);
+      adapted = true;
     }
   }
-  return velox::ROW(std::move(columnNames), std::move(columnTypes));
+
+  // Adds the columns that 'scanSpec' reads only for their filters, with their
+  // file types, so that the column readers can read them. An index lookup
+  // leaves them out of its output type, as an index join does with a filter
+  // on a column that the query does not return. Their specs have no output
+  // channel, so the readers fill only the columns of 'outputType'.
+  for (const auto& childSpec : scanSpec.children()) {
+    if (childSpec->projectOut() || childSpec->isConstant() ||
+        outputType->containsChild(childSpec->fieldName())) {
+      continue;
+    }
+    const auto fileTypeIdx =
+        fileType->getChildIdxIfExists(childSpec->fieldName());
+    if (fileTypeIdx.has_value()) {
+      columnNames.push_back(childSpec->fieldName());
+      columnTypes.push_back(fileType->childAt(*fileTypeIdx));
+      adapted = true;
+    }
+  }
+  return adapted ? velox::ROW(std::move(columnNames), std::move(columnTypes))
+                 : outputType;
 }
 
 void SelectiveNimbleIndexReader::RequestState::incPendingStripes() {
