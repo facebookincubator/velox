@@ -25,6 +25,7 @@
 #include <utility>
 
 #include "folly/ScopeGuard.h"
+#include "folly/container/F14Map.h"
 #include "velox/common/Casts.h"
 #include "velox/common/base/Portability.h"
 #include "velox/common/base/SuccinctPrinter.h"
@@ -33,6 +34,7 @@
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
 #include "velox/dwio/nimble/index/ClusterIndex.h"
+#include "velox/dwio/nimble/selective/StripeRowSelector.h"
 #include "velox/dwio/nimble/serializer/StreamDataWriter.h"
 #include "velox/dwio/nimble/serializer/StreamReader.h"
 #include "velox/dwio/nimble/serializer/StreamSlicer.h"
@@ -70,6 +72,65 @@ std::vector<uint32_t> coLoadStreamIds(
   return streamIds;
 }
 
+// Source stream offset that a projection records for a stream the source
+// lacks, such as a requested flat map key absent from the file.
+constexpr uint32_t kMissingSourceStream{std::numeric_limits<uint32_t>::max()};
+
+// Returns the position in 'projection' of each stream of 'outputProjection',
+// or -1 for a stream the source lacks. Returns an empty vector when both are
+// the same projection.
+std::vector<int32_t> outputStreamPositions(
+    const std::shared_ptr<const NimbleTypeProjection>& projection,
+    const std::shared_ptr<const NimbleTypeProjection>& outputProjection) {
+  if (projection == outputProjection) {
+    return {};
+  }
+  folly::F14FastMap<uint32_t, int32_t> positionBySourceStream;
+  for (size_t position = 0; position < projection->streamOffsets.size();
+       ++position) {
+    const auto sourceStream = projection->streamOffsets[position];
+    if (sourceStream != kMissingSourceStream) {
+      positionBySourceStream.emplace(
+          sourceStream, static_cast<int32_t>(position));
+    }
+  }
+  std::vector<int32_t> positions;
+  positions.reserve(outputProjection->streamOffsets.size());
+  for (const auto sourceStream : outputProjection->streamOffsets) {
+    if (sourceStream == kMissingSourceStream) {
+      positions.push_back(-1);
+      continue;
+    }
+    const auto it = positionBySourceStream.find(sourceStream);
+    NIMBLE_CHECK(
+        it != positionBySourceStream.end(),
+        "Every returned stream must be among the loaded streams");
+    positions.push_back(it->second);
+  }
+  return positions;
+}
+
+// Sorts 'ranges' by start row and merges the overlapping and adjacent ones in
+// place, giving the union of the request ranges of a stripe.
+void mergeRequestRanges(std::vector<RowRange>& ranges) {
+  if (ranges.empty()) {
+    return;
+  }
+  std::sort(ranges.begin(), ranges.end(), [](const auto& lhs, const auto& rhs) {
+    return lhs.startRow < rhs.startRow;
+  });
+  size_t outputIndex{0};
+  for (size_t inputIndex = 1; inputIndex < ranges.size(); ++inputIndex) {
+    if (ranges[inputIndex].startRow <= ranges[outputIndex].endRow) {
+      ranges[outputIndex].endRow =
+          std::max(ranges[outputIndex].endRow, ranges[inputIndex].endRow);
+    } else {
+      ranges[++outputIndex] = ranges[inputIndex];
+    }
+  }
+  ranges.resize(outputIndex + 1);
+}
+
 void validateReaderOptions(const velox::dwio::common::ReaderOptions& options) {
   NIMBLE_CHECK_NOT_NULL(
       options.dataIoStats(),
@@ -90,8 +151,8 @@ std::string NimbleIndexProjector::Stats::toString() const {
       "slicedStripePct={:.2f}%, numReadRows={}, numProjectedRows={}, "
       "numOutputBytes={}, numPlannedBytes={}, numMaxBytesTruncations={}, "
       "numKeyStreamCoLoads={}, numReusedFlatMapKeyNodes={}, "
-      "lookupTiming=[{}], prepareTiming=[{}], scanTiming=[{}], "
-      "projectionTiming=[{}])",
+      "numFilterInputRows={}, lookupTiming=[{}], prepareTiming=[{}], "
+      "scanTiming=[{}], projectionTiming=[{}], filterTiming=[{}])",
       numReadStripes,
       numLoadedStripes,
       numSlicedStripes,
@@ -105,10 +166,12 @@ std::string NimbleIndexProjector::Stats::toString() const {
       numMaxBytesTruncations,
       numKeyStreamCoLoads,
       numReusedFlatMapKeyNodes,
+      numFilterInputRows,
       lookupTiming.toString(),
       prepareTiming.toString(),
       scanTiming.toString(),
-      projectionTiming.toString());
+      projectionTiming.toString(),
+      filterTiming.toString());
 }
 
 template <typename Update>
@@ -275,6 +338,73 @@ std::unique_ptr<NimbleIndexProjector> NimbleIndexProjector::create(
 }
 
 std::unique_ptr<NimbleIndexProjector> NimbleIndexProjector::create(
+    TabletReaderCache& tabletReaderCache,
+    const velox::FileHandle& fileHandle,
+    const std::vector<Subfield>& outputSubfields,
+    const velox::common::SubfieldFilters& filters,
+    folly::F14FastSet<std::string> readFlatMapFieldAsStruct,
+    BlockCache* blockCache,
+    const velox::dwio::common::ReaderOptions& options) {
+  if (filters.empty()) {
+    return create(
+        tabletReaderCache,
+        fileHandle,
+        outputSubfields,
+        std::move(readFlatMapFieldAsStruct),
+        blockCache,
+        options);
+  }
+  validateReaderOptions(options);
+  auto cached = tabletReaderCache.get(
+      fileHandle.file, TabletReader::configureOptions(options));
+  const auto* schema = cached->nimbleSchema().get();
+  StripeRowSelector::validateFilters(filters, *schema);
+
+  std::vector<Subfield> loadedSubfields;
+  loadedSubfields.reserve(outputSubfields.size() + filters.size());
+  for (const auto& subfield : outputSubfields) {
+    loadedSubfields.push_back(subfield.clone());
+  }
+  // Skips filter subfields under an output subfield: the output subfield loads
+  // them already, and listing both narrows the output subfield to the nested
+  // field.
+  for (const auto& [subfield, _] : filters) {
+    const bool loadedByOutput = std::any_of(
+        outputSubfields.begin(),
+        outputSubfields.end(),
+        [&subfield](const auto& outputSubfield) {
+          return outputSubfield.isPrefix(subfield);
+        });
+    if (!loadedByOutput) {
+      loadedSubfields.push_back(subfield.clone());
+    }
+  }
+  auto outputProjection = std::make_shared<NimbleTypeProjection>(
+      buildProjectedNimbleType(schema, outputSubfields, &options.memoryPool()));
+  auto projection = std::make_shared<NimbleTypeProjection>(
+      buildProjectedNimbleType(schema, loadedSubfields, &options.memoryPool()));
+  // Aliased onto `cached` for the same reason as in the overload above.
+  auto tablet = std::shared_ptr<TabletReader>(cached, cached->tablet().get());
+  Encoding::Options encodingOptions;
+  encodingOptions.useVarintRowCount =
+      tablet->properties().compactRowCountEncoding();
+  auto rowSelector = std::make_unique<StripeRowSelector>(
+      projection, filters, encodingOptions, &options.memoryPool());
+  return std::unique_ptr<NimbleIndexProjector>(new NimbleIndexProjector(
+      std::move(tablet),
+      fileHandle.file,
+      createDataInput(fileHandle, options, blockCache),
+      std::move(projection),
+      std::move(outputProjection),
+      std::move(rowSelector),
+      std::move(readFlatMapFieldAsStruct),
+      &options.memoryPool(),
+      options.dataIoStats(),
+      options.verifyStreamChecksums(),
+      options.coLoadKeyStreams()));
+}
+
+std::unique_ptr<NimbleIndexProjector> NimbleIndexProjector::create(
     std::shared_ptr<TabletReader> tablet,
     const velox::FileHandle& fileHandle,
     std::shared_ptr<const NimbleTypeProjection> projection,
@@ -284,11 +414,14 @@ std::unique_ptr<NimbleIndexProjector> NimbleIndexProjector::create(
   validateReaderOptions(options);
   NIMBLE_CHECK_NOT_NULL(tablet);
   NIMBLE_CHECK_NOT_NULL(projection);
+  auto outputProjection = projection;
   return std::unique_ptr<NimbleIndexProjector>(new NimbleIndexProjector(
       std::move(tablet),
       fileHandle.file,
       createDataInput(fileHandle, options, blockCache),
       std::move(projection),
+      std::move(outputProjection),
+      /*rowSelector=*/nullptr,
       std::move(readFlatMapFieldAsStruct),
       &options.memoryPool(),
       options.dataIoStats(),
@@ -301,6 +434,8 @@ NimbleIndexProjector::NimbleIndexProjector(
     std::shared_ptr<velox::ReadFile> file,
     std::unique_ptr<DataInput> dataInput,
     std::shared_ptr<const NimbleTypeProjection> projection,
+    std::shared_ptr<const NimbleTypeProjection> outputProjection,
+    std::unique_ptr<StripeRowSelector> rowSelector,
     folly::F14FastSet<std::string> readFlatMapFieldAsStruct,
     velox::memory::MemoryPool* pool,
     std::shared_ptr<velox::io::IoStatistics> ioStats,
@@ -316,11 +451,16 @@ NimbleIndexProjector::NimbleIndexProjector(
           coLoadKeyStreams &&
           clusterIndex_->keyStreamLayout() == index::KeyStreamLayout::kStripe},
       projection_{std::move(projection)},
-      hasProjectedHybridFlatMaps_{hasProjectedHybridFlatMaps(*projection_)},
+      outputProjection_{std::move(outputProjection)},
+      hasProjectedHybridFlatMaps_{
+          hasProjectedHybridFlatMaps(*outputProjection_)},
       coLoadStreamIds_{
           coLoadKeyStreams_ ? coLoadStreamIds(*projection_, *clusterIndex_)
                             : std::vector<uint32_t>{}},
       readFlatMapFieldAsStruct_{std::move(readFlatMapFieldAsStruct)},
+      outputStreamPositions_{
+          outputStreamPositions(projection_, outputProjection_)},
+      rowSelector_{std::move(rowSelector)},
       dataInput_{std::move(dataInput)} {
   NIMBLE_CHECK(
       !tablet_->properties().hasTopLevelNulls(),
@@ -347,6 +487,15 @@ NimbleIndexProjector::NimbleIndexProjector(
       projection_->streamOffsets.size(),
       projection_->barrierStreams.size(),
       "Projected stream offsets and barrier stream mask must align");
+  NIMBLE_CHECK_EQ(
+      outputProjection_->streamOffsets.size(),
+      outputProjection_->barrierStreams.size(),
+      "Returned stream offsets and barrier stream mask must align");
+  if (rowSelector_ == nullptr) {
+    NIMBLE_CHECK(
+        projection_ == outputProjection_,
+        "An unfiltered projector returns the columns it loads");
+  }
 }
 
 NimbleIndexProjector::~NimbleIndexProjector() = default;
@@ -393,6 +542,7 @@ NimbleIndexProjector::SerializedResult NimbleIndexProjector::projectStreams(
     clearRequest();
   };
   loadStripes(request, options);
+  selectRows();
   return processStripeStreams();
 }
 
@@ -405,6 +555,7 @@ NimbleIndexProjector::co_projectRows(
     clearRequest();
   };
   loadStripes(request, options);
+  selectRows();
   NIMBLE_CHECK_NOT_NULL(streamReader_);
   OptionalCpuWallTimer timer{
       timingEnabled_, [this](const velox::CpuWallTiming& timing) {
@@ -413,19 +564,29 @@ NimbleIndexProjector::co_projectRows(
   RowProjectionResult result;
   result.responses.resize(ctx_.numRequests);
 
+  auto& outputRowsPerRequest = ctx_.outputRowsPerRequest;
+  outputRowsPerRequest.assign(ctx_.numRequests, 0);
+  for (size_t stripeOffset{0}; stripeOffset < ctx_.plan.stripeIndices.size();
+       ++stripeOffset) {
+    for (const auto& range : plannedStripeRanges(stripeOffset)) {
+      outputRowsPerRequest[range.requestIndex] +=
+          numSelectedRows(stripeOffset, range.rowRange);
+    }
+  }
+
   uint64_t totalRows{0};
   prepareResumeKeys();
   for (size_t i{0}; i < ctx_.numRequests; ++i) {
     NIMBLE_CHECK_LE(
-        totalRows + ctx_.rowsPerRequest[i],
+        totalRows + outputRowsPerRequest[i],
         static_cast<uint64_t>(std::numeric_limits<velox::vector_size_t>::max()),
         "Vector result exceeds the Velox vector row limit");
     result.responses[i] = RowProjectionResponse{
         .offset = static_cast<velox::vector_size_t>(totalRows),
-        .size = static_cast<velox::vector_size_t>(ctx_.rowsPerRequest[i]),
+        .size = static_cast<velox::vector_size_t>(outputRowsPerRequest[i]),
         .resumeKey = ctx_.resumeKeys[i],
     };
-    totalRows += ctx_.rowsPerRequest[i];
+    totalRows += outputRowsPerRequest[i];
   }
 
   const auto outputType = velox::checkedPointerCast<const velox::RowType>(
@@ -447,7 +608,7 @@ NimbleIndexProjector::co_projectRows(
     // StreamReader consumes one view per projected stream and can read
     // duplicate views directly. Canonical metadata is only needed when
     // serializing a stripe to emit each unique payload once.
-    const auto& streams = collectStripeStreamViews(
+    const auto& streams = collectOutputStreamViews(
                               stripeOffset,
                               /*resolveCanonicalStreams=*/false)
                               .streams;
@@ -472,12 +633,19 @@ NimbleIndexProjector::co_projectRows(
     velox::vector_size_t runOutputOffset{0};
     velox::vector_size_t runRows{0};
     for (const auto& range : plannedStripeRanges(stripeOffset)) {
-      const auto numRows = static_cast<uint32_t>(range.rowRange.numRows());
+      const auto runs = collectRuns(stripeOffset, range.rowRange);
+      if (runs.empty()) {
+        continue;
+      }
+      uint32_t numRows{0};
+      for (const auto& run : runs) {
+        numRows += run.numRows();
+      }
       const auto outputOffset = result.responses[range.requestIndex].offset +
           stripeOutputRows[range.requestIndex];
       if (!runRanges.empty() &&
           (outputOffset != runOutputOffset + runRows ||
-           range.rowRange.startRow < runRanges.back().endRow)) {
+           runs.front().startRow < runRanges.back().endRow)) {
         co_await streamReader_->co_read(
             runRanges, runOutputOffset, outputVector);
         runRanges.clear();
@@ -486,7 +654,8 @@ NimbleIndexProjector::co_projectRows(
         runOutputOffset = outputOffset;
         runRows = 0;
       }
-      runRanges.push_back(range.rowRange);
+      // Copies the runs, which the next collectRuns() call overwrites.
+      runRanges.insert(runRanges.end(), runs.begin(), runs.end());
       runRows += static_cast<velox::vector_size_t>(numRows);
       stripeOutputRows[range.requestIndex] +=
           static_cast<velox::vector_size_t>(numRows);
@@ -578,6 +747,10 @@ NimbleIndexProjector::loadStripeStreams(
     uint32_t stripeOffset,
     uint32_t numStripes) {
   NIMBLE_CHECK_NULL(ctx_.request, "Cannot load stripes during a projection");
+  // Iterators decode the loaded streams with projectedNimbleType(), which for
+  // a filtered projector covers only the returned columns.
+  NIMBLE_USER_CHECK_NULL(
+      rowSelector_, "A filtered projector cannot load stripes for iterators");
   SCOPE_EXIT {
     clearRequest();
   };
@@ -673,7 +846,7 @@ void NimbleIndexProjector::ensureStreamReader() {
     return;
   }
   auto streamReader = std::make_unique<StreamReader>(
-      projection_->nimbleType,
+      outputProjection_->nimbleType,
       pool_,
       StreamReader::Options{
           .readFlatMapFieldAsStruct = readFlatMapFieldAsStruct_,
@@ -964,8 +1137,11 @@ void NimbleIndexProjector::prepareStripes() {
       }
       // Omit stripes with no projected streams from the serialized result.
       // These stripes contribute no slices, so charging their rows against
-      // maxRowsPerRequest would starve later stripes that carry data.
-      if (streams->numStreams == 0) {
+      // maxRowsPerRequest would starve later stripes that carry data. A
+      // filtered projector also loads filter-only streams, so it checks the
+      // streams of the returned columns, as an unfiltered projection of them
+      // would.
+      if (streams->numOutputStreams == 0) {
         continue;
       }
 
@@ -1080,6 +1256,12 @@ void NimbleIndexProjector::clearRequest() {
   ctx_.packedStripes.clear();
   ctx_.stripePackRanges.clear();
   ctx_.rowsPerRequest.clear();
+  ctx_.outputRowsPerRequest.clear();
+  ctx_.selectedRows.clear();
+  ctx_.selectedRowOffsets.clear();
+  ctx_.unionRanges.clear();
+  ctx_.runs.clear();
+  ctx_.outputViewsScratch.clear();
   ctx_.resolvedStripesScratch.clear();
   ctx_.sliceCounts.clear();
   ctx_.emittedSlices.clear();
@@ -1900,6 +2082,10 @@ NimbleIndexProjector::processStripeStreams() {
 
   for (size_t i = 0; i < ctx_.plan.stripeIndices.size(); ++i) {
     updateStats([](Stats& stats) { ++stats.numReadStripes; });
+    // A stripe of a filtered projector with no selected row returns nothing.
+    if (ctx_.stripePackRanges[i].empty()) {
+      continue;
+    }
     ctx_.packedStripes[i] = packStripe(i, ctx_.stripePackRanges[i]);
   }
   if (hasSlicedStripes) {
@@ -1916,7 +2102,7 @@ NimbleIndexProjector::processStripeStreams() {
 serde::StreamSlicer& NimbleIndexProjector::streamSlicer() {
   if (streamSlicer_ == nullptr) {
     streamSlicer_ = std::make_unique<serde::StreamSlicer>(
-        projection_->nimbleType,
+        outputProjection_->nimbleType,
         pool_,
         serde::StreamSlicer::Options{
             .streamVersion = SerializationVersion::kTablet,
@@ -1943,7 +2129,7 @@ uint64_t NimbleIndexProjector::prepareStripePackRanges() {
     const RowRange stripeRange{0, ctx_.plan.numRows[stripeOffset]};
     const auto packRange = stripeRowRangeToPack(stripeOffset);
     ctx_.stripePackRanges[stripeOffset] = packRange;
-    if (packRange != stripeRange) {
+    if (!packRange.empty() && packRange != stripeRange) {
       // Full-stripe packing reuses loaded stream views; only sliced stripes
       // need caller-owned output buffer capacity.
       estimatedSlicedBytes +=
@@ -2044,14 +2230,23 @@ NimbleIndexProjector::StripeStreams NimbleIndexProjector::locateCoLoadedStreams(
 NimbleIndexProjector::StripeStreams NimbleIndexProjector::toStripeStreams(
     std::span<const StripeGroup::StreamMetadata> projectedStreams) const {
   StripeStreams streams{.requiredBarrier = hasProjectedHybridFlatMaps_};
-  for (size_t i = 0; i < projectedStreams.size(); ++i) {
-    const auto& stream = projectedStreams[i];
-    if (stream.size == 0) {
+  for (const auto& stream : projectedStreams) {
+    if (stream.size > 0) {
+      ++streams.numStreams;
+      streams.projectedBytes += stream.size;
+    }
+  }
+  // The returned streams make up the output, so filter-only streams neither
+  // count as output streams nor make the output a barrier.
+  for (size_t i = 0; i < outputProjection_->streamOffsets.size(); ++i) {
+    const auto position = outputStreamPositions_.empty()
+        ? static_cast<int32_t>(i)
+        : outputStreamPositions_[i];
+    if (position < 0 || projectedStreams[position].size == 0) {
       continue;
     }
-    ++streams.numStreams;
-    streams.projectedBytes += stream.size;
-    if (projection_->barrierStreams[i]) {
+    ++streams.numOutputStreams;
+    if (outputProjection_->barrierStreams[i]) {
       // A present barrier-sensitive stream also requires isolated decoding.
       streams.requiredBarrier = true;
     }
@@ -2110,6 +2305,27 @@ NimbleIndexProjector::plannedStripeRanges(size_t stripeOffset) const {
 
 RowRange NimbleIndexProjector::stripeRowRangeToPack(size_t stripeOffset) const {
   const RowRange stripeRange{0, ctx_.plan.numRows[stripeOffset]};
+  // A filtered stripe packs the rows from its first to its last selected row,
+  // and nothing when it selects no row.
+  RowRange requestedRange;
+  if (rowSelector_ != nullptr) {
+    const auto selectedRows = selectedStripeRows(stripeOffset);
+    if (selectedRows.empty()) {
+      return RowRange{};
+    }
+    requestedRange = RowRange{selectedRows.front(), selectedRows.back() + 1};
+  } else {
+    uint32_t startRow = ctx_.plan.numRows[stripeOffset];
+    uint32_t endRow = 0;
+    for (const auto& range : plannedStripeRanges(stripeOffset)) {
+      startRow = std::min(startRow, range.rowRange.startRow);
+      endRow = std::max(endRow, range.rowRange.endRow);
+    }
+    NIMBLE_CHECK_LT(
+        startRow, endRow, "Planned stripe must have non-empty ranges");
+    requestedRange = RowRange{startRow, endRow};
+  }
+
   // Hybrid FlatMap key-presence bitmaps, in-map bits, and values describe one
   // key-major batch. They cannot be sliced as one contiguous row range, so
   // retain the complete batch and let the kTablet range restrict output.
@@ -2117,16 +2333,6 @@ RowRange NimbleIndexProjector::stripeRowRangeToPack(size_t stripeOffset) const {
       ctx_.options->maxOverfetchRowsRatio >= 1.0) {
     return stripeRange;
   }
-
-  uint32_t startRow = ctx_.plan.numRows[stripeOffset];
-  uint32_t endRow = 0;
-  for (const auto& range : plannedStripeRanges(stripeOffset)) {
-    startRow = std::min(startRow, range.rowRange.startRow);
-    endRow = std::max(endRow, range.rowRange.endRow);
-  }
-  NIMBLE_CHECK_LT(
-      startRow, endRow, "Planned stripe must have non-empty ranges");
-  const RowRange requestedRange{startRow, endRow};
   if (requestedRange == stripeRange) {
     return stripeRange;
   }
@@ -2143,7 +2349,7 @@ RowRange NimbleIndexProjector::stripeRowRangeToPack(size_t stripeOffset) const {
 NimbleIndexProjector::PackedStripe NimbleIndexProjector::packStripe(
     size_t stripeOffset,
     const RowRange& packRange) {
-  const auto numProjectedStreams = projection_->streamOffsets.size();
+  const auto numProjectedStreams = outputProjection_->streamOffsets.size();
   auto& packScratch = ctx_.packScratch;
   SCOPE_EXIT {
     packScratch.clear();
@@ -2159,10 +2365,10 @@ NimbleIndexProjector::PackedStripe NimbleIndexProjector::packStripe(
 
 NimbleIndexProjector::PackedStripe NimbleIndexProjector::packFullStripe(
     size_t stripeOffset) {
-  const auto numProjectedStreams = projection_->streamOffsets.size();
+  const auto numProjectedStreams = outputProjection_->streamOffsets.size();
   auto& packScratch = ctx_.packScratch;
   const auto& loadedStreams =
-      collectStripeStreamViews(stripeOffset, /*resolveCanonicalStreams=*/true);
+      collectOutputStreamViews(stripeOffset, /*resolveCanonicalStreams=*/true);
   const auto numRows = ctx_.plan.numRows[stripeOffset];
   const RowRange stripeRange{0, numRows};
 
@@ -2353,13 +2559,139 @@ NimbleIndexProjector::collectStripeStreamViews(
   return loadedStreams;
 }
 
+NimbleIndexProjector::StripeStreamViews&
+NimbleIndexProjector::collectOutputStreamViews(
+    size_t stripeOffset,
+    bool resolveCanonicalStreams) {
+  auto& loadedStreams =
+      collectStripeStreamViews(stripeOffset, resolveCanonicalStreams);
+  if (outputStreamPositions_.empty()) {
+    return loadedStreams;
+  }
+  const auto numOutputStreams = outputStreamPositions_.size();
+  auto& outputStreams = ctx_.outputViewsScratch;
+  outputStreams.clear();
+  outputStreams.streams.assign(numOutputStreams, {});
+  if (resolveCanonicalStreams) {
+    outputStreams.canonicalIndices.resize(numOutputStreams);
+  }
+  // First output position holding the bytes of each canonical loaded stream.
+  folly::F14FastMap<size_t, size_t> outputPositionByCanonical;
+  for (size_t outputPosition = 0; outputPosition < numOutputStreams;
+       ++outputPosition) {
+    const auto loadedPosition = outputStreamPositions_[outputPosition];
+    if (loadedPosition < 0 || loadedStreams.streams[loadedPosition].empty()) {
+      continue;
+    }
+    outputStreams.streams[outputPosition] =
+        loadedStreams.streams[loadedPosition];
+    if (!resolveCanonicalStreams) {
+      continue;
+    }
+    outputStreams.presentIndices.push_back(outputPosition);
+    const auto [it, _] = outputPositionByCanonical.emplace(
+        *loadedStreams.canonicalIndices[loadedPosition], outputPosition);
+    outputStreams.canonicalIndices[outputPosition] = it->second;
+  }
+  return outputStreams;
+}
+
+void NimbleIndexProjector::selectRows() {
+  if (rowSelector_ == nullptr) {
+    return;
+  }
+  OptionalCpuWallTimer timer{
+      timingEnabled_, [this](const velox::CpuWallTiming& timing) {
+        recordStatsTiming(&Stats::filterTiming, timing);
+      }};
+  auto& selectedRows = ctx_.selectedRows;
+  auto& selectedRowOffsets = ctx_.selectedRowOffsets;
+  selectedRows.clear();
+  selectedRowOffsets.assign(1, 0);
+  uint64_t numInputRows{0};
+  for (size_t stripeOffset = 0; stripeOffset < ctx_.plan.stripeIndices.size();
+       ++stripeOffset) {
+    auto& unionRanges = ctx_.unionRanges;
+    unionRanges.clear();
+    for (const auto& range : plannedStripeRanges(stripeOffset)) {
+      unionRanges.push_back(range.rowRange);
+    }
+    mergeRequestRanges(unionRanges);
+    for (const auto& range : unionRanges) {
+      numInputRows += range.numRows();
+    }
+    const auto stripeIndex = ctx_.plan.stripeIndices[stripeOffset];
+    const auto& streams = collectStripeStreamViews(
+                              stripeOffset,
+                              /*resolveCanonicalStreams=*/false)
+                              .streams;
+    rowSelector_->select(
+        streams,
+        stripeIndex,
+        tablet_->stripeIdentifier(stripeIndex).chunkStats(),
+        unionRanges,
+        selectedRows);
+    selectedRowOffsets.push_back(selectedRows.size());
+  }
+  updateStats([numInputRows](Stats& stats) {
+    stats.numFilterInputRows += numInputRows;
+  });
+}
+
+std::span<const uint32_t> NimbleIndexProjector::selectedStripeRows(
+    size_t stripeOffset) const {
+  NIMBLE_CHECK_LT(
+      stripeOffset + 1,
+      ctx_.selectedRowOffsets.size(),
+      "Rows must be selected for every planned stripe");
+  const auto begin = ctx_.selectedRowOffsets[stripeOffset];
+  const auto end = ctx_.selectedRowOffsets[stripeOffset + 1];
+  return std::span{ctx_.selectedRows}.subspan(begin, end - begin);
+}
+
+uint32_t NimbleIndexProjector::numSelectedRows(
+    size_t stripeOffset,
+    const RowRange& range) const {
+  if (rowSelector_ == nullptr) {
+    return range.numRows();
+  }
+  const auto selectedRows = selectedStripeRows(stripeOffset);
+  const auto first = std::lower_bound(
+      selectedRows.begin(), selectedRows.end(), range.startRow);
+  return static_cast<uint32_t>(
+      std::lower_bound(first, selectedRows.end(), range.endRow) - first);
+}
+
+std::span<const RowRange> NimbleIndexProjector::collectRuns(
+    size_t stripeOffset,
+    const RowRange& range) {
+  auto& runs = ctx_.runs;
+  runs.clear();
+  if (rowSelector_ == nullptr) {
+    runs.push_back(range);
+    return runs;
+  }
+  const auto selectedRows = selectedStripeRows(stripeOffset);
+  for (auto it = std::lower_bound(
+           selectedRows.begin(), selectedRows.end(), range.startRow);
+       it != selectedRows.end() && *it < range.endRow;
+       ++it) {
+    if (!runs.empty() && runs.back().endRow == *it) {
+      ++runs.back().endRow;
+    } else {
+      runs.emplace_back(*it, *it + 1);
+    }
+  }
+  return runs;
+}
+
 NimbleIndexProjector::PackedStripe NimbleIndexProjector::packPartialStripe(
     size_t stripeOffset,
     const RowRange& packRange) {
   NIMBLE_CHECK_GT(
       packRange.numRows(), 0, "Partial stripe range must not be empty");
   const auto& loadedStreams =
-      collectStripeStreamViews(stripeOffset, /*resolveCanonicalStreams=*/false);
+      collectOutputStreamViews(stripeOffset, /*resolveCanonicalStreams=*/false);
   auto sliced = streamSlicer().slice(
       loadedStreams.streams,
       packRange.startRow,
@@ -2525,8 +2857,9 @@ folly::IOBuf assembleStripeSlice(
   return std::move(*serializedHeader);
 }
 
-// Builds a header-only kTablet IOBuf for a request cut short before any of its
-// rows were read: no rows, an empty row range, and the resume key.
+// Builds a header-only kTablet IOBuf for a request cut short without a row to
+// return, either before any of its rows were read or after the filters
+// rejected every row it read: no rows, an empty row range, and the resume key.
 folly::IOBuf assembleResumeKeySlice(std::string resumeKey) {
   return serde::createTabletChunkHeader(
       serde::TabletChunkHeader{
@@ -2538,12 +2871,13 @@ folly::IOBuf assembleResumeKeySlice(std::string resumeKey) {
 } // namespace
 
 void NimbleIndexProjector::buildResult(SerializedResult& result) {
-  // Build per-response slice counts for reserve.
+  // Build per-response slice counts for reserve. Each run of a request range
+  // becomes one slice.
   auto& sliceCounts = ctx_.sliceCounts;
   sliceCounts.assign(ctx_.numRequests, 0);
   for (size_t i = 0; i < ctx_.plan.stripeIndices.size(); ++i) {
     for (const auto& range : plannedStripeRanges(i)) {
-      ++sliceCounts[range.requestIndex];
+      sliceCounts[range.requestIndex] += collectRuns(i, range.rowRange).size();
     }
   }
   for (size_t i = 0; i < ctx_.numRequests; ++i) {
@@ -2559,30 +2893,32 @@ void NimbleIndexProjector::buildResult(SerializedResult& result) {
     auto& packedStripe = ctx_.packedStripes[i];
 
     for (const auto& range : plannedStripeRanges(i)) {
-      NIMBLE_CHECK(!range.rowRange.empty());
-      NIMBLE_CHECK(
-          packedStripe.rowRange.contains(range.rowRange),
-          "Packed stripe range {} must contain request range {}",
-          packedStripe.rowRange.toString(),
-          range.rowRange.toString());
-      const RowRange packedRelativeRange{
-          range.rowRange.startRow - packedStripe.rowRange.startRow,
-          range.rowRange.endRow - packedStripe.rowRange.startRow};
-      updateStats([numRows = range.rowRange.numRows()](Stats& stats) {
-        stats.numProjectedRows += numRows;
-      });
-      ++emittedSlices[range.requestIndex];
-      const bool isLastSlice =
-          emittedSlices[range.requestIndex] == sliceCounts[range.requestIndex];
-      auto& response = result.responses[range.requestIndex];
-      response.slices.emplace_back(assembleStripeSlice(
-          packedStripe.rowRange.numRows(),
-          packedStripe.requiredBarrier,
-          tablet_->properties().compactRowCountEncoding(),
-          packedStripe.streamHasChunkHeader,
-          packedRelativeRange,
-          packedStripe.body.cloneAsValue(),
-          isLastSlice ? response.resumeKey : std::nullopt));
+      for (const auto& run : collectRuns(i, range.rowRange)) {
+        NIMBLE_CHECK(!run.empty());
+        NIMBLE_CHECK(
+            packedStripe.rowRange.contains(run),
+            "Packed stripe range {} must contain run {}",
+            packedStripe.rowRange.toString(),
+            run.toString());
+        const RowRange packedRelativeRange{
+            run.startRow - packedStripe.rowRange.startRow,
+            run.endRow - packedStripe.rowRange.startRow};
+        updateStats([numRows = run.numRows()](Stats& stats) {
+          stats.numProjectedRows += numRows;
+        });
+        ++emittedSlices[range.requestIndex];
+        const bool isLastSlice = emittedSlices[range.requestIndex] ==
+            sliceCounts[range.requestIndex];
+        auto& response = result.responses[range.requestIndex];
+        response.slices.emplace_back(assembleStripeSlice(
+            packedStripe.rowRange.numRows(),
+            packedStripe.requiredBarrier,
+            tablet_->properties().compactRowCountEncoding(),
+            packedStripe.streamHasChunkHeader,
+            packedRelativeRange,
+            packedStripe.body.cloneAsValue(),
+            isLastSlice ? response.resumeKey : std::nullopt));
+      }
     }
   }
 

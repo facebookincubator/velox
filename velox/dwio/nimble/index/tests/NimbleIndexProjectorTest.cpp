@@ -6905,6 +6905,7 @@ TEST_P(NimbleIndexProjectorTest, statsToString) {
   stats.numMaxBytesTruncations = 2;
   stats.numKeyStreamCoLoads = 4;
   stats.numReusedFlatMapKeyNodes = 6;
+  stats.numFilterInputRows = 900;
   EXPECT_EQ(
       stats.toString(),
       "Stats(numReadStripes=3, numLoadedStripes=5, numSlicedStripes=1, "
@@ -6912,10 +6913,12 @@ TEST_P(NimbleIndexProjectorTest, statsToString) {
       "numOutputBytes=8.00KB, numPlannedBytes=16.00KB, "
       "numMaxBytesTruncations=2, "
       "numKeyStreamCoLoads=4, numReusedFlatMapKeyNodes=6, "
+      "numFilterInputRows=900, "
       "lookupTiming=[count: 0, wallTime: 0ns, cpuTime: 0ns], "
       "prepareTiming=[count: 0, wallTime: 0ns, cpuTime: 0ns], "
       "scanTiming=[count: 0, wallTime: 0ns, cpuTime: 0ns], "
-      "projectionTiming=[count: 0, wallTime: 0ns, cpuTime: 0ns])");
+      "projectionTiming=[count: 0, wallTime: 0ns, cpuTime: 0ns], "
+      "filterTiming=[count: 0, wallTime: 0ns, cpuTime: 0ns])");
 }
 
 TEST_P(NimbleIndexProjectorTest, flatMapProjection) {

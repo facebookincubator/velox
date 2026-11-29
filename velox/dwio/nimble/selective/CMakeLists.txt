@@ -29,6 +29,7 @@ add_library(
   SelectiveNimbleIndexReader.cpp
   SelectiveNimbleReaderInitHookOSS.cpp
   StringColumnReader.cpp
+  StripeRowSelector.cpp
   StructColumnReader.cpp
   StructColumnReader.cpp
   TimestampColumnReader.cpp
@@ -36,6 +37,7 @@ add_library(
   VariableLengthColumnReader.h
   TimestampColumnReader.h
   StructColumnReader.h
+  StripeRowSelector.h
   StringColumnReader.h
   SelectiveNimbleReader.h
   SelectiveNimbleIndexReader.h
