@@ -77,6 +77,16 @@ std::function<void(velox::BufferPtr)> appendTo(
   };
 }
 
+// Sets 'value' to 'size' pseudo-random letters, which FSST barely compresses.
+// Advances 'state' with every letter.
+void fillWithLetters(std::string& value, size_t size, uint32_t& state) {
+  value.assign(size, ' ');
+  for (auto& letter : value) {
+    state = state * 1'103'515'245 + 12'345;
+    letter = static_cast<char>('a' + (state >> 16) % 26);
+  }
+}
+
 class FsstEncodingViewTest : public EncodingViewTest {
  protected:
   struct FsstSections {
@@ -714,14 +724,274 @@ TEST_P(FsstEncodingViewTest, longStringsReadWithSharedBuffersTakeWhatTheyNeed) {
             std::span<const velox::BufferPtr>{&buffer, 1});
       });
   ASSERT_NE(longBuffer, addedBuffers.end());
+  EXPECT_LT((*longBuffer)->size(), longValue.size() + 1'024);
+}
 
-  // A read decodes the rows of a chunk together when the encoding has decoded
-  // lengths, so the buffer of the long string holds the other strings too.
-  size_t decodedBytes{0};
-  for (const auto value : values) {
-    decodedBytes += value.size();
+TEST_P(
+    FsstEncodingViewTest,
+    stringsOverTheLargestSharedBufferTakeABufferOfTheirOwn) {
+  // A string of pseudo-random letters, which FSST barely compresses, that
+  // decodes to more bytes than the largest buffer of the shared buffers holds.
+  std::string longValue;
+  uint32_t state{1};
+  fillWithLetters(
+      longValue, DecodedStringBuffers::kMaxBufferBytes + 1'000, state);
+  std::vector<std::string> storage;
+  auto values = makeValues(storage, 100);
+  values[50] = longValue;
+  const auto encoded = encodeFsst(values);
+  DecodedStringBuffers decodedStringBuffers{pool_.get()};
+  Encoding::Options options{.cacheEncodingView = cacheEncodingView()};
+  options.decodedStringBuffers = &decodedStringBuffers;
+  const auto view = createEncodingView(encoded, pool_.get(), options);
+
+  // The long string takes a buffer of exactly the bytes that it decodes to,
+  // and the strings around it take the buffers of the shared buffers, instead
+  // of riding along in the buffer of the long string.
+  std::vector<std::string_view> output(values.size());
+  std::vector<velox::BufferPtr> addedBuffers;
+  view->read(
+      std::array<RowRange, 1>{RowRange{0, view->rowCount()}},
+      [](uint32_t) {},
+      appendTo(addedBuffers),
+      output.data());
+  EXPECT_TRUE(std::equal(output.begin(), output.end(), values.begin()));
+  EXPECT_TRUE(liesIn(output, addedBuffers));
+  const std::span<const std::string_view> longString{&output[50], 1};
+  for (const auto& buffer : distinct(addedBuffers)) {
+    if (liesIn(longString, std::span<const velox::BufferPtr>{&buffer, 1})) {
+      EXPECT_LT(buffer->size(), longValue.size() + 1'024);
+    } else {
+      EXPECT_LE(buffer->size(), DecodedStringBuffers::kMaxBufferBytes);
+    }
   }
-  EXPECT_LT((*longBuffer)->size(), decodedBytes + 1'024);
+}
+
+TEST_P(FsstEncodingViewTest, longRunsReadWithSharedBuffersStayInARoom) {
+  // 1,024 strings of 3,000 bytes decode to about 3 MB, three times the room
+  // that the shared buffers give to one decode.
+  std::vector<std::string> storage;
+  auto values = makeValues(storage, 1'024);
+  uint32_t state{1};
+  for (uint32_t row = 0; row < values.size(); ++row) {
+    fillWithLetters(storage[row], 3'000, state);
+    values[row] = storage[row];
+  }
+  const auto encoded = encodeFsst(values);
+  const auto older = rebuildWithoutDecodedLengths(splitFsst(encoded));
+  for (const auto& layout : {encoded, older}) {
+    DecodedStringBuffers decodedStringBuffers{pool_.get()};
+    Encoding::Options options{.cacheEncodingView = cacheEncodingView()};
+    options.decodedStringBuffers = &decodedStringBuffers;
+    const auto view = createEncodingView(layout, pool_.get(), options);
+    std::vector<std::string_view> output(values.size());
+    std::vector<velox::BufferPtr> addedBuffers;
+    view->read(
+        std::array<RowRange, 1>{RowRange{0, view->rowCount()}},
+        [](uint32_t) {},
+        appendTo(addedBuffers),
+        output.data());
+    EXPECT_TRUE(std::equal(output.begin(), output.end(), values.begin()));
+    EXPECT_TRUE(liesIn(output, addedBuffers));
+    for (const auto& buffer : addedBuffers) {
+      EXPECT_LE(buffer->size(), DecodedStringBuffers::kMaxBufferBytes);
+    }
+  }
+}
+
+TEST_P(FsstEncodingViewTest, readsLongRunsWithoutSharedBuffersIntoOneBuffer) {
+  // 1,024 strings of 3,000 bytes decode to about 3 MB, in many groups of at
+  // most 64 KB. A read that shares no buffers reserves the bytes of all its
+  // strings once, so the groups take one buffer of exactly that size.
+  std::vector<std::string> storage;
+  auto values = makeValues(storage, 1'024);
+  uint32_t state{1};
+  size_t numStringBytes{0};
+  for (uint32_t row = 0; row < values.size(); ++row) {
+    fillWithLetters(storage[row], 3'000, state);
+    values[row] = storage[row];
+    numStringBytes += storage[row].size();
+  }
+  const auto encoded = encodeFsst(values);
+  const auto view = createEncodingView(
+      encoded, pool_.get(), {.cacheEncodingView = cacheEncodingView()});
+  std::vector<std::string_view> output(values.size());
+  std::vector<velox::BufferPtr> addedBuffers;
+  view->read(
+      std::array<RowRange, 1>{RowRange{0, view->rowCount()}},
+      [](uint32_t) {},
+      appendTo(addedBuffers),
+      output.data());
+  EXPECT_TRUE(std::equal(output.begin(), output.end(), values.begin()));
+  EXPECT_TRUE(liesIn(output, addedBuffers));
+
+  // A view without caching decodes each row alone.
+  if (!cacheEncodingView()) {
+    return;
+  }
+  const auto buffers = distinct(addedBuffers);
+  ASSERT_EQ(buffers.size(), 1);
+  EXPECT_GE(buffers[0]->size(), numStringBytes);
+  EXPECT_LT(buffers[0]->size(), numStringBytes + 4'096);
+}
+
+TEST_P(FsstEncodingViewTest, runsReadWithSharedBuffersLeaveLittleUnused) {
+  // A chunk of 1,024 strings of 512 bytes decodes to 524,288 bytes, just over
+  // half of the largest buffer of the shared buffers. If a read took the bytes
+  // of a chunk as one room, each buffer would hold one chunk and half of it
+  // would stay unused. Chunks of strings of 400, 600 and 700 bytes would waste
+  // a fifth to two fifths of a buffer the same way.
+  constexpr uint32_t kNumRows = 8'192;
+  constexpr uint32_t kRowsPerRead = 1'024;
+  constexpr uint32_t kNumViews = 2;
+  for (const size_t stringSize : {400, 512, 600, 700}) {
+    SCOPED_TRACE("strings of " + std::to_string(stringSize) + " bytes");
+    std::vector<std::string> storage;
+    auto values = makeValues(storage, kNumRows);
+    uint32_t state{1};
+    for (uint32_t row = 0; row < values.size(); ++row) {
+      fillWithLetters(storage[row], stringSize, state);
+      values[row] = storage[row];
+    }
+    const auto encoded = encodeFsst(values);
+    const auto older = rebuildWithoutDecodedLengths(splitFsst(encoded));
+    for (const auto& layout : {encoded, older}) {
+      DecodedStringBuffers decodedStringBuffers{pool_.get()};
+      Encoding::Options options{.cacheEncodingView = cacheEncodingView()};
+      options.decodedStringBuffers = &decodedStringBuffers;
+      std::vector<velox::BufferPtr> addedBuffers;
+      for (uint32_t viewIndex = 0; viewIndex < kNumViews; ++viewIndex) {
+        const auto view = createEncodingView(layout, pool_.get(), options);
+        for (uint32_t start = 0; start < kNumRows; start += kRowsPerRead) {
+          std::vector<std::string_view> output(kRowsPerRead);
+          view->read(
+              std::array<RowRange, 1>{RowRange{start, start + kRowsPerRead}},
+              [](uint32_t) {},
+              appendTo(addedBuffers),
+              output.data());
+          EXPECT_TRUE(
+              std::equal(output.begin(), output.end(), values.begin() + start));
+        }
+      }
+      size_t numAllocatedBytes{0};
+      for (const auto& buffer : distinct(addedBuffers)) {
+        numAllocatedBytes += buffer->size();
+      }
+      const size_t numStringBytes{kNumViews * kNumRows * stringSize};
+      EXPECT_LT(numAllocatedBytes, numStringBytes + numStringBytes / 4)
+          << "allocated " << numAllocatedBytes << " bytes for "
+          << numStringBytes << " bytes of strings";
+    }
+  }
+}
+
+TEST_P(FsstEncodingViewTest, readsRangesAcrossTheLimitsOfADecodeGroup) {
+  // The sizes make groups end at the byte limit and around a string over the
+  // byte limit, and they include strings of no bytes.
+  const std::vector<size_t> sizes{
+      0, 1, 40, 10'000, 25'000, 70'000, 3, 63'000, 2'000};
+  std::vector<std::string> storage;
+  auto values = makeValues(storage, 300);
+  uint32_t state{1};
+  for (uint32_t row = 0; row < values.size(); ++row) {
+    fillWithLetters(storage[row], sizes[row % sizes.size()], state);
+    values[row] = storage[row];
+  }
+  const auto encoded = encodeFsst(values);
+  const auto older = rebuildWithoutDecodedLengths(splitFsst(encoded));
+  for (const auto& layout : {encoded, older}) {
+    DecodedStringBuffers decodedStringBuffers{pool_.get()};
+    Encoding::Options options{.cacheEncodingView = cacheEncodingView()};
+    options.decodedStringBuffers = &decodedStringBuffers;
+    const auto view = createEncodingView(layout, pool_.get(), options);
+
+    // The first read, of many rows, reads the decoded lengths, so that the
+    // later reads of few rows decode in groups too.
+    for (const auto& range :
+         {RowRange{0, 300},
+          RowRange{5, 77},
+          RowRange{100, 101},
+          RowRange{250, 300},
+          RowRange{8, 30}}) {
+      std::vector<std::string_view> output(range.numRows());
+      std::vector<velox::BufferPtr> addedBuffers;
+      EXPECT_EQ(
+          view->read(
+              std::array<RowRange, 1>{range},
+              [](uint32_t) {},
+              appendTo(addedBuffers),
+              output.data()),
+          range.numRows());
+      for (uint32_t i = 0; i < output.size(); ++i) {
+        EXPECT_EQ(output[i], values[range.startRow + i])
+            << "row " << range.startRow + i;
+      }
+      EXPECT_TRUE(liesIn(output, addedBuffers));
+      for (const auto& buffer : addedBuffers) {
+        EXPECT_LE(buffer->size(), DecodedStringBuffers::kMaxBufferBytes);
+      }
+    }
+  }
+}
+
+TEST_P(FsstEncodingViewTest, readsRunsEndingAtTheByteLimitOfADecodeGroup) {
+  // The sizes make groups end exactly at the byte limit, one byte over it, and
+  // at a string that is the byte limit or over it, next to strings of no bytes.
+  const std::vector<size_t> sizes{
+      32'768,
+      32'768,
+      32'768,
+      32'769,
+      65'536,
+      65'537,
+      1,
+      65'535,
+      65'535,
+      2,
+      0,
+      65'536,
+      0};
+  std::vector<std::string> storage;
+  auto values = makeValues(storage, static_cast<uint32_t>(sizes.size()));
+  uint32_t state{1};
+  for (uint32_t row = 0; row < values.size(); ++row) {
+    fillWithLetters(storage[row], sizes[row], state);
+    values[row] = storage[row];
+  }
+  const auto encoded = encodeFsst(values);
+  const auto older = rebuildWithoutDecodedLengths(splitFsst(encoded));
+  for (const auto& layout : {encoded, older}) {
+    DecodedStringBuffers decodedStringBuffers{pool_.get()};
+    Encoding::Options options{.cacheEncodingView = cacheEncodingView()};
+    options.decodedStringBuffers = &decodedStringBuffers;
+    const auto view = createEncodingView(layout, pool_.get(), options);
+
+    // Reads every range of rows, the first of which is the whole view, so that
+    // the later reads of few rows decode in groups too.
+    const uint32_t numRows = view->rowCount();
+    for (uint32_t first = 0; first < numRows; ++first) {
+      for (uint32_t last = numRows; last > first; --last) {
+        const RowRange range{first, last};
+        std::vector<std::string_view> output(range.numRows());
+        std::vector<velox::BufferPtr> addedBuffers;
+        EXPECT_EQ(
+            view->read(
+                std::array<RowRange, 1>{range},
+                [](uint32_t) {},
+                appendTo(addedBuffers),
+                output.data()),
+            range.numRows());
+        for (uint32_t i = 0; i < output.size(); ++i) {
+          EXPECT_EQ(output[i], values[first + i])
+              << "rows " << first << " to " << last << ", row " << first + i;
+        }
+        EXPECT_TRUE(liesIn(output, addedBuffers));
+        for (const auto& buffer : addedBuffers) {
+          EXPECT_LE(buffer->size(), DecodedStringBuffers::kMaxBufferBytes);
+        }
+      }
+    }
+  }
 }
 
 TEST_P(
@@ -1628,6 +1898,68 @@ TEST_P(FsstEncodingViewTest, rejectsMalformedDecodedLengths) {
         encodeTrivialChild<uint32_t>(replaced),
         "FSST decoded size does not match the decoded lengths.");
   }
+}
+
+TEST_P(
+    FsstEncodingViewTest,
+    readThatFailsInALaterDecodeGroupLeavesSharedBuffersUsable) {
+  if (!cacheEncodingView()) {
+    GTEST_SKIP() << "A view without caching does not read decoded lengths.";
+  }
+
+  // 1,024 strings of 1,000 bytes decode in groups of 65 strings. The decoded
+  // length of row 900, in the fourteenth group, is longer than any string of
+  // its compressed length decodes to.
+  std::vector<std::string> storage;
+  auto values = makeValues(storage, 1'024);
+  uint32_t state{1};
+  for (uint32_t row = 0; row < values.size(); ++row) {
+    fillWithLetters(storage[row], 1'000, state);
+    values[row] = storage[row];
+  }
+  const auto encoded = encodeFsst(values);
+  const auto sections = splitFsst(encoded);
+  const auto lengths = decodeLengths(sections.lengths);
+  auto decodedLengths = decodeLengths(sections.decodedLengths);
+  ASSERT_EQ(decodedLengths.size(), values.size());
+  constexpr uint32_t kMalformedRow = 900;
+  decodedLengths[kMalformedRow] = lengths[kMalformedRow] * 8 + 1;
+  const auto malformedDecodedLengths =
+      encodeTrivialChild<uint32_t>(decodedLengths);
+  auto replaced = sections;
+  replaced.decodedLengths = malformedDecodedLengths;
+  const auto malformed = rebuildFsst(
+      replaced, sections.symbolTable, sections.lengths, sections.blob);
+  DecodedStringBuffers decodedStringBuffers{pool_.get()};
+  Encoding::Options options{.cacheEncodingView = true};
+  options.decodedStringBuffers = &decodedStringBuffers;
+  const auto view = createEncodingView(malformed, pool_.get(), options);
+
+  // The read decodes the groups before row 900, and fails at the group of the
+  // row with the room of the group before it still open.
+  std::vector<std::string_view> output(values.size());
+  std::vector<velox::BufferPtr> failedBuffers;
+  NIMBLE_ASSERT_FILE_THROW(
+      view->read(
+          std::array<RowRange, 1>{RowRange{0, view->rowCount()}},
+          [](uint32_t) {},
+          appendTo(failedBuffers),
+          output.data()),
+      "FSST decoded length is too long for its compressed length.");
+  EXPECT_FALSE(failedBuffers.empty());
+
+  // A read of the rows before row 900 still decodes into the shared buffers.
+  std::vector<std::string_view> head(kMalformedRow);
+  std::vector<velox::BufferPtr> headBuffers;
+  EXPECT_EQ(
+      view->read(
+          std::array<RowRange, 1>{RowRange{0, kMalformedRow}},
+          [](uint32_t) {},
+          appendTo(headBuffers),
+          head.data()),
+      head.size());
+  EXPECT_TRUE(std::equal(head.begin(), head.end(), values.begin()));
+  EXPECT_TRUE(liesIn(head, headBuffers));
 }
 
 TEST_P(FsstEncodingViewTest, rejectsMalformedBlob) {
