@@ -446,11 +446,8 @@ bool canBeEvaluatedByCudf(
     const core::AggregationNode& aggregationNode,
     core::QueryCtx* queryCtx,
     memory::MemoryPool* pool) {
-  const core::PlanNode* sourceNode = aggregationNode.sources().empty()
-      ? nullptr
-      : aggregationNode.sources()[0].get();
-
-  if (sourceNode && sourceNode->outputType()->size() == 0 &&
+  if (!aggregationNode.sources().empty() &&
+      aggregationNode.sources()[0]->outputType()->size() == 0 &&
       !isSupportedZeroColumnAggregation(aggregationNode)) {
     return false;
   }
@@ -460,7 +457,7 @@ bool canBeEvaluatedByCudf(
 
   if (isDistinct) {
     return canGroupingKeysBeEvaluatedByCudf(
-        aggregationNode.groupingKeys(), sourceNode, queryCtx, pool);
+        aggregationNode.groupingKeys(), queryCtx, pool);
   } else if (isGlobal) {
     return canReduceBeEvaluatedByCudf(aggregationNode, queryCtx, pool);
   } else {
@@ -468,39 +465,14 @@ bool canBeEvaluatedByCudf(
   }
 }
 
-core::TypedExprPtr expandFieldReference(
-    const core::TypedExprPtr& expr,
-    const core::PlanNode* sourceNode) {
-  // If this is a field reference and we have a source projection, expand it
-  if (expr->kind() == core::ExprKind::kFieldAccess && sourceNode) {
-    auto projectNode = dynamic_cast<const core::ProjectNode*>(sourceNode);
-    if (projectNode) {
-      auto fieldExpr =
-          std::dynamic_pointer_cast<const core::FieldAccessTypedExpr>(expr);
-      if (fieldExpr) {
-        // Find the corresponding projection expression
-        const auto& projections = projectNode->projections();
-        const auto& names = projectNode->names();
-        for (size_t i = 0; i < names.size(); ++i) {
-          if (names[i] == fieldExpr->name()) {
-            return projections[i];
-          }
-        }
-      }
-    }
-  }
-  return expr;
-}
-
 bool canGroupingKeysBeEvaluatedByCudf(
     const std::vector<core::FieldAccessTypedExprPtr>& groupingKeys,
-    const core::PlanNode* sourceNode,
     core::QueryCtx* queryCtx,
     memory::MemoryPool* pool) {
-  // Check grouping key expressions (with expansion)
+  // A grouping key is a column of the source. The aggregation does not
+  // evaluate the expression that a Project below it computes the column with.
   for (const auto& groupingKey : groupingKeys) {
-    auto expandedKey = expandFieldReference(groupingKey, sourceNode);
-    if (!canExprRunOnGpu(expandedKey, queryCtx, pool)) {
+    if (!canExprRunOnGpu(groupingKey, queryCtx, pool)) {
       return false;
     }
   }
