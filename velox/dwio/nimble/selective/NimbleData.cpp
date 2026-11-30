@@ -55,6 +55,8 @@ const StreamDescriptor* nullsDescriptor(const Type& type) {
       return &type.asArrayWithOffsets().offsetsDescriptor();
     case Kind::SlidingWindowMap:
       return &type.asSlidingWindowMap().offsetsDescriptor();
+    case Kind::SlidingWindowArray:
+      return &type.asSlidingWindowArray().offsetsDescriptor();
     case Kind::FlatMap:
       return &type.asFlatMap().nullsDescriptor();
     default:
@@ -288,17 +290,31 @@ ChunkedDecoder NimbleData::makeNanosDecoder() {
 }
 
 std::unique_ptr<ChunkedDecoder> NimbleData::makeLengthDecoder() {
-  VELOX_CHECK(
-      nimbleType().isArrayWithOffsets() || nimbleType().isSlidingWindowMap());
-  if (nimbleType().isArrayWithOffsets()) {
-    return makeDecoder(
-        nimbleType().asArrayWithOffsets().lengthsDescriptor(),
-        false /* decodeValuesWithNulls */);
-  } else {
-    return makeDecoder(
-        nimbleType().asSlidingWindowMap().lengthsDescriptor(),
-        false /* decodeValuesWithNulls */);
+  switch (nimbleType_->kind()) {
+    case Kind::ArrayWithOffsets:
+      return makeDecoder(
+          nimbleType_->asArrayWithOffsets().lengthsDescriptor(),
+          /*decodeValuesWithNulls=*/false);
+    case Kind::SlidingWindowArray:
+      return makeDecoder(
+          nimbleType_->asSlidingWindowArray().lengthsDescriptor(),
+          /*decodeValuesWithNulls=*/false);
+    case Kind::SlidingWindowMap:
+      return makeDecoder(
+          nimbleType_->asSlidingWindowMap().lengthsDescriptor(),
+          /*decodeValuesWithNulls=*/false);
+    case Kind::Scalar:
+    case Kind::TimestampMicroNano:
+    case Kind::Row:
+    case Kind::Array:
+    case Kind::Map:
+    case Kind::FlatMap:
+    case Kind::HybridFlatMap:
+      break;
   }
+  NIMBLE_UNREACHABLE(
+      "Kind has no lengths stream apart from its nulls stream: {}",
+      nimbleType_->kind());
 }
 
 std::unique_ptr<ChunkedDecoder> NimbleData::makeDecoder(
