@@ -5207,6 +5207,112 @@ TEST_P(NimbleIndexProjectorTest, projectedDedupStreamsDeserialize) {
       deserializeProjectedBatches(*projector, serializedBatches), expected);
 }
 
+TEST_P(
+    NimbleIndexProjectorTest,
+    projectedSlidingWindowArrayStreamsDeserialize) {
+  // A column in slidingWindowArrayColumns stores each array as a window over
+  // the elements of its stripe: a per-row offsets stream holds where the
+  // window starts. The rows below slide the window of the row before, and
+  // features holds such arrays under its flat-map keys.
+  auto batch = vectorMaker_->rowVector(
+      {"key", "events", "features"},
+      {
+          vectorMaker_->flatVector<int64_t>({0, 1, 2, 3, 4, 5, 6, 7}),
+          vectorMaker_->arrayVectorNullable<int64_t>({
+              std::vector<std::optional<int64_t>>{1, 2, 3},
+              std::vector<std::optional<int64_t>>{2, 3, 4},
+              std::vector<std::optional<int64_t>>{3, 4},
+              std::vector<std::optional<int64_t>>{3, 4, 5, 6},
+              std::nullopt,
+              std::vector<std::optional<int64_t>>{},
+              std::vector<std::optional<int64_t>>{7, 8},
+              std::vector<std::optional<int64_t>>{8, 9},
+          }),
+          vectorMaker_->mapVector(
+              {0, 2, 4, 6, 8, 10, 12, 14},
+              vectorMaker_->flatVector<int32_t>(
+                  {1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2}),
+              vectorMaker_->arrayVector<int64_t>({
+                  {10, 11},
+                  {20},
+                  {11, 12},
+                  {20, 21},
+                  {12, 13},
+                  {21},
+                  {13},
+                  {21, 22},
+                  {14, 15},
+                  {22},
+                  {15, 16},
+                  {22, 23},
+                  {16},
+                  {23},
+                  {16, 17},
+                  {23, 24},
+              })),
+      });
+  WriterOptions options;
+  options.clusterIndexConfig = makeClusterIndexConfig({"key"});
+  options.clusterIndexKeyStreamLayout = GetParam().keyStreamLayout;
+  options.slidingWindowArrayColumns = {"events", "features"};
+  options.flatMapColumns.emplace("features", std::set<std::string>{});
+  // Ends a stripe after every two-row batch. Each stripe numbers its elements
+  // from 0, so the lookup below reads two stripes whose window starts must not
+  // be mixed up.
+  options.flushPolicyFactory = [] {
+    return std::make_unique<LambdaFlushPolicy>(
+        /*shouldFlush=*/[](const StripeProgress&) { return true; });
+  };
+  std::vector<RowVectorPtr> batches;
+  for (vector_size_t row = 0; row < batch->size(); row += 2) {
+    batches.push_back(
+        std::dynamic_pointer_cast<RowVector>(batch->slice(row, 2)));
+  }
+  writeBatches(batches, std::move(options));
+
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("events");
+  subfields.emplace_back("features[1]");
+  subfields.emplace_back("features[2]");
+  auto projector = createProjector(subfields);
+  const auto& projectedRow = projector->projectedNimbleType()->asRow();
+  ASSERT_EQ(projectedRow.childAt(0)->kind(), Kind::SlidingWindowArray);
+  ASSERT_EQ(
+      projectedRow.childAt(1)->asFlatMap().childAt(0)->kind(),
+      Kind::SlidingWindowArray);
+
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(ROW({"key"}, {BIGINT()}), {"key"}, 2, 6)});
+  // The stream slicer cannot slice this kind, so every slice holds a whole
+  // stripe and its header selects the requested rows.
+  NimbleIndexProjector::Options projectOptions;
+  projectOptions.maxOverfetchRowsRatio = 1.0;
+  const auto result = projector->projectStreams(*request, projectOptions);
+  ASSERT_EQ(result.responses.size(), 1);
+  const auto& slices = result.responses[0].slices;
+  ASSERT_EQ(slices.size(), 2);
+  std::vector<folly::IOBuf> owned;
+  std::vector<std::string_view> serializedBatches;
+  owned.reserve(slices.size());
+  for (const auto& slice : slices) {
+    // The projector asks for each stripe to be decoded on its own.
+    EXPECT_TRUE(readEmbeddedTabletChunkHeader(slice).requiredBarrier);
+    owned.push_back(coalesceChunkSlice(slice));
+    serializedBatches.emplace_back(
+        reinterpret_cast<const char*>(owned.back().data()),
+        owned.back().length());
+  }
+
+  const auto expected = vectorMaker_->rowVector(
+      {"events", "features"},
+      {
+          batch->childAt(1)->slice(2, 4),
+          batch->childAt(2)->slice(2, 4),
+      });
+  expectVectorRows(
+      deserializeProjectedBatches(*projector, serializedBatches), expected);
+}
+
 TEST_P(NimbleIndexProjectorTest, projectedTabletNullBarrierFlag) {
   constexpr vector_size_t kRows = 6;
   auto nestedValueType = ROW({{"score", INTEGER()}});
