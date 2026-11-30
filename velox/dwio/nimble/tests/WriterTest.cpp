@@ -9459,13 +9459,11 @@ nimble::BatchReadParams nonLegacyReadParams() {
   params.encodingFactory =
       [](velox::memory::MemoryPool& pool,
          std::string_view data,
-         std::function<void*(uint32_t)> stringBufferFactory)
+         std::function<void*(uint32_t)> stringBufferFactory,
+         const nimble::Encoding::Options& options)
       -> std::unique_ptr<nimble::Encoding> {
     return nimble::EncodingFactory().create(
-        pool,
-        data,
-        std::move(stringBufferFactory),
-        nimble::Encoding::Options{});
+        pool, data, std::move(stringBufferFactory), options);
   };
   return params;
 }

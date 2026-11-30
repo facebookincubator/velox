@@ -363,43 +363,36 @@ void BatchReader::loadStripeIfAny() {
   }
 }
 
-BatchReadParams::StreamEncodingFactory BatchReader::createStreamEncodingFactory(
+ChunkedStreamDecoder::EncodingFactoryCallback
+BatchReader::createStreamEncodingFactory(
     uint32_t valueStreamId,
     std::unique_ptr<StreamLoader> dictionaryStream) const {
-  if (dictionaryStream == nullptr &&
-      !tabletReader_->hasFileOrExternalDictionaries()) {
-    return parameters_.encodingFactory;
-  }
-
   std::shared_ptr<const SharedDictionaryAlphabet> dictionaryAlphabet;
-  if (dictionaryStream == nullptr) {
+  if (dictionaryStream == nullptr &&
+      tabletReader_->hasFileOrExternalDictionaries()) {
     dictionaryAlphabet =
         tabletReader_->resolveDictionaryAlphabet(valueStreamId);
-    if (dictionaryAlphabet == nullptr) {
-      return parameters_.encodingFactory;
-    }
   }
 
   // Match the selective reader path: resolve the per-stream alphabet directly
   // when the first chunk is decoded. Streams with dictionary bindings are
-  // written consistently as shared-dictionary streams.
+  // written consistently as shared-dictionary streams. A stream with neither a
+  // stripe dictionary stream nor a file or external alphabet has no shared
+  // dictionary.
   return [dictionaryStreamOwner =
               std::shared_ptr<const StreamLoader>{std::move(dictionaryStream)},
           _dictionaryAlphabet = std::move(dictionaryAlphabet),
+          encodingFactory = parameters_.encodingFactory,
           options = encodingOptions(*tabletReader_)](
              velox::memory::MemoryPool& pool,
              std::string_view data,
              std::function<void*(uint32_t)> stringBufferFactory) mutable {
-    if (_dictionaryAlphabet == nullptr) {
-      NIMBLE_CHECK_NOT_NULL(
-          dictionaryStreamOwner,
-          "Shared dictionary requires a stripe dictionary stream.");
+    if (_dictionaryAlphabet == nullptr && dictionaryStreamOwner != nullptr) {
       _dictionaryAlphabet = SharedDictionaryAlphabet::create(
           dictionaryStreamOwner->getStream(), dictionaryStreamOwner, &pool);
     }
     options.sharedDictionaryAlphabet = _dictionaryAlphabet;
-    return EncodingFactory().create(
-        pool, data, std::move(stringBufferFactory), options);
+    return encodingFactory(pool, data, std::move(stringBufferFactory), options);
   };
 }
 

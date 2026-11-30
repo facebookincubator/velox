@@ -1530,16 +1530,21 @@ TEST_F(SharedDictionaryE2ETest, fileScopeCompactRowCountRoundTrip) {
       sharedDictionaryValueStreamIds(*tablet, InputType::FlatMapScalar);
   ASSERT_EQ(valueStreamIds.size(), 1);
 
+  // A custom factory gets the file's compact row counts and each shared
+  // dictionary stream's alphabet through the options it is called with.
   BatchReadParams params;
-  const Encoding::Options encodingOptions{.useVarintRowCount = true};
+  int numSharedDictionaryCalls{0};
   params.encodingFactory =
-      [encodingOptions](
-          velox::memory::MemoryPool& pool,
+      [&](velox::memory::MemoryPool& pool,
           std::string_view data,
-          std::function<void*(uint32_t)> stringBufferFactory)
-      -> std::unique_ptr<Encoding> {
-    return EncodingFactory{encodingOptions}.create(
-        pool, data, std::move(stringBufferFactory));
+          std::function<void*(uint32_t)> stringBufferFactory,
+          const Encoding::Options& options) -> std::unique_ptr<Encoding> {
+    EXPECT_TRUE(options.useVarintRowCount);
+    if (options.sharedDictionaryAlphabet != nullptr) {
+      ++numSharedDictionaryCalls;
+    }
+    return EncodingFactory().create(
+        pool, data, std::move(stringBufferFactory), options);
   };
   auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
   BatchReader reader{readFile, *leafPool_, nullptr, std::move(params)};
@@ -1553,6 +1558,7 @@ TEST_F(SharedDictionaryE2ETest, fileScopeCompactRowCountRoundTrip) {
     }
   }
   EXPECT_FALSE(reader.next(kStripeRows, output));
+  EXPECT_GT(numSharedDictionaryCalls, 0);
 }
 
 TEST_P(SharedDictionaryE2EScalarValueTypeTest, columnRoundTrip) {

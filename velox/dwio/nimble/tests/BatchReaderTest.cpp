@@ -645,13 +645,11 @@ class BatchReaderTest : public ::testing::TestWithParam<TestParam> {
     params.encodingFactory =
         [](velox::memory::MemoryPool& pool,
            std::string_view data,
-           std::function<void*(uint32_t)> stringBufferFactory)
+           std::function<void*(uint32_t)> stringBufferFactory,
+           const nimble::Encoding::Options& options)
         -> std::unique_ptr<nimble::Encoding> {
       return nimble::EncodingFactory().create(
-          pool,
-          data,
-          std::move(stringBufferFactory),
-          nimble::Encoding::Options{});
+          pool, data, std::move(stringBufferFactory), options);
     };
     return params;
   }
@@ -2239,6 +2237,52 @@ TEST_P(BatchReaderTest, allValuesNulls) {
     for (auto j = 0; j < vectorType->size(); ++j) {
       ASSERT_TRUE(resultRow->childAt(j)->isNullAt(i));
     }
+  }
+}
+
+TEST_P(BatchReaderTest, compactRowCounts) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  auto batch = vectorMaker.rowVector(
+      {"constant", "values", "nullable"},
+      {vectorMaker.flatVector<int64_t>(1'000, [](auto) { return 7; }),
+       vectorMaker.flatVector<int64_t>(1'000, [](auto row) { return row; }),
+       vectorMaker.flatVector<int32_t>(
+           1'000,
+           [](auto row) { return row % 3; },
+           [](auto row) { return row % 5 == 0; })});
+
+  for (const bool compactRowCounts : {false, true}) {
+    SCOPED_TRACE(compactRowCounts);
+    nimble::WriterOptions options;
+    options.experimentalCompactRowCountEncoding = compactRowCounts;
+    const auto file =
+        nimble::test::createNimbleFile(*rootPool_, batch, options);
+    velox::InMemoryReadFile readFile(file);
+
+    // A custom factory receives the file's row count format with every chunk.
+    std::atomic<uint32_t> numCreated{0};
+    nimble::BatchReadParams params;
+    params.encodingFactory =
+        [&](velox::memory::MemoryPool& pool,
+            std::string_view data,
+            std::function<void*(uint32_t)> stringBufferFactory,
+            const nimble::Encoding::Options& encodingOptions)
+        -> std::unique_ptr<nimble::Encoding> {
+      EXPECT_EQ(encodingOptions.useVarintRowCount, compactRowCounts);
+      ++numCreated;
+      return nimble::EncodingFactory().create(
+          pool, data, std::move(stringBufferFactory), encodingOptions);
+    };
+    nimble::BatchReader reader(
+        &readFile, *leafPool_, /*selector=*/nullptr, params);
+    velox::VectorPtr result;
+    ASSERT_TRUE(reader.next(batch->size(), result));
+    ASSERT_EQ(result->size(), batch->size());
+    for (velox::vector_size_t row = 0; row < batch->size(); ++row) {
+      ASSERT_TRUE(result->equalValueAt(batch.get(), row, row)) << row;
+    }
+    EXPECT_FALSE(reader.next(batch->size(), result));
+    EXPECT_GT(numCreated, 0);
   }
 }
 
