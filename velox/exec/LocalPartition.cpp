@@ -27,6 +27,19 @@ void notify(std::vector<ContinuePromise>& promises) {
     promise.setValue();
   }
 }
+
+// Orders the caller after the last other owner's accesses, which may have run
+// on a consumer thread. use_count() alone is a relaxed load. Dropping a
+// temporary copy is an acquire-release decrement on the same counter. An
+// acquire fence would also be correct, but TSAN does not model fences.
+template <typename T>
+bool isExclusivelyOwned(const std::shared_ptr<T>& vector) {
+  if (vector.use_count() != 1) {
+    return false;
+  }
+  std::shared_ptr<T>{vector}.reset();
+  return true;
+}
 } // namespace
 
 bool LocalExchangeMemoryManager::increaseMemoryUsage(
@@ -405,7 +418,7 @@ RowVectorPtr LocalPartition::wrapChildren(
   for (auto i = 0; i < input->childrenSize(); ++i) {
     auto& child = result->childAt(i);
     if (child && child->encoding() == VectorEncoding::Simple::DICTIONARY &&
-        child.use_count() == 1) {
+        isExclusivelyOwned(child)) {
       child->BaseVector::resize(size);
       child->setWrapInfo(indices);
       child->setValueVector(input->childAt(i));
