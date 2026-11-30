@@ -21,6 +21,7 @@
 #include <folly/container/F14Set.h>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <unordered_set>
 
@@ -108,6 +109,38 @@ std::string parseChangelogProducer(std::string_view value) {
   return lower;
 }
 
+// Parses an int option as Java's Integer.parseInt does: an optional sign, then
+// decimal digits.
+int32_t parseIntegerOption(std::string_view key, std::string_view value) {
+  auto digits = value;
+  const bool negative = digits.starts_with('-');
+  if (negative || digits.starts_with('+')) {
+    digits.remove_prefix(1);
+  }
+  const bool isNumber = !digits.empty() &&
+      std::all_of(digits.begin(), digits.end(), [](char digit) {
+        return digit >= '0' && digit <= '9';
+      });
+  VELOX_USER_CHECK(isNumber, "Paimon table option must be an integer: {}", key);
+  int64_t magnitude{0};
+  for (const char digit : digits) {
+    magnitude = magnitude * 10 + (digit - '0');
+    // 2^31 is the magnitude of the smallest int.
+    VELOX_USER_CHECK_LE(
+        magnitude,
+        int64_t{1} << 31,
+        "Paimon table option must be an integer: {}",
+        key);
+  }
+  const auto result = negative ? -magnitude : magnitude;
+  VELOX_USER_CHECK_LE(
+      result,
+      std::numeric_limits<int32_t>::max(),
+      "Paimon table option must be an integer: {}",
+      key);
+  return static_cast<int32_t>(result);
+}
+
 bool contains(const std::vector<std::string>& names, const std::string& name) {
   return std::find(names.begin(), names.end(), name) != names.end();
 }
@@ -149,18 +182,54 @@ std::optional<std::string> aggregateFunctionOption(
   return std::nullopt;
 }
 
-// Returns the aggregation of 'column' by 'function', with the
-// 'fields.<column>.ignore-retract' option.
+// Returns the aggregation of 'column' by 'function' with the
+// 'fields.<column>.*' options, which Paimon Java reads only for the functions
+// that take them.
 FieldAggregation makeFieldAggregation(
     std::string function,
     const std::string& column,
     const std::unordered_map<std::string, std::string>& options) {
   FieldAggregation aggregation;
   aggregation.function = std::move(function);
-  const auto ignoreRetractKey = PaimonTableOptions::fieldIgnoreRetract(column);
-  if (auto it = options.find(ignoreRetractKey); it != options.end()) {
-    aggregation.ignoreRetract =
-        parseBooleanOption(ignoreRetractKey, it->second);
+  if (auto it = options.find(PaimonTableOptions::fieldIgnoreRetract(column));
+      it != options.end()) {
+    aggregation.ignoreRetract = parseBooleanOption(it->first, it->second);
+  }
+  const auto& name = aggregation.function;
+  if (name == PaimonAggregateFunction::kCollect ||
+      name == PaimonAggregateFunction::kListAgg) {
+    if (auto it = options.find(PaimonTableOptions::fieldDistinct(column));
+        it != options.end()) {
+      aggregation.distinct = parseBooleanOption(it->first, it->second);
+    }
+  }
+  if (name == PaimonAggregateFunction::kListAgg) {
+    if (auto it =
+            options.find(PaimonTableOptions::fieldListAggDelimiter(column));
+        it != options.end()) {
+      aggregation.listAggDelimiter = it->second;
+    }
+  }
+  if (name == PaimonAggregateFunction::kNestedUpdate ||
+      name == PaimonAggregateFunction::kNestedPartialUpdate) {
+    if (auto it = options.find(PaimonTableOptions::fieldNestedKey(column));
+        it != options.end()) {
+      for (const auto& field : splitList(it->second)) {
+        aggregation.nestedKey.emplace_back(folly::trimWhitespace(field));
+      }
+    }
+  }
+  if (name == PaimonAggregateFunction::kNestedUpdate) {
+    if (auto it = options.find(PaimonTableOptions::fieldCountLimit(column));
+        it != options.end()) {
+      aggregation.countLimit = parseIntegerOption(it->first, it->second);
+    }
+  }
+  if (name == PaimonAggregateFunction::kMergeMapWithKeyTime) {
+    if (auto it = options.find(PaimonTableOptions::fieldTsField(column));
+        it != options.end()) {
+      aggregation.tsField = it->second;
+    }
   }
   return aggregation;
 }
@@ -477,6 +546,31 @@ std::string PaimonTableOptions::fieldAggregateFunction(
 // static
 std::string PaimonTableOptions::fieldIgnoreRetract(std::string_view column) {
   return fmt::format("fields.{}.ignore-retract", column);
+}
+
+// static
+std::string PaimonTableOptions::fieldDistinct(std::string_view column) {
+  return fmt::format("fields.{}.distinct", column);
+}
+
+// static
+std::string PaimonTableOptions::fieldListAggDelimiter(std::string_view column) {
+  return fmt::format("fields.{}.list-agg-delimiter", column);
+}
+
+// static
+std::string PaimonTableOptions::fieldNestedKey(std::string_view column) {
+  return fmt::format("fields.{}.nested-key", column);
+}
+
+// static
+std::string PaimonTableOptions::fieldCountLimit(std::string_view column) {
+  return fmt::format("fields.{}.count-limit", column);
+}
+
+// static
+std::string PaimonTableOptions::fieldTsField(std::string_view column) {
+  return fmt::format("fields.{}.ts-field", column);
 }
 
 PaimonTableHandle::PaimonTableHandle(

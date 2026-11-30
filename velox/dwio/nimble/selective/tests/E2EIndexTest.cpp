@@ -5099,6 +5099,75 @@ TEST_F(E2EIndexTestBase, createIndexReaderRejectsHiddenKeyReadAccess) {
   }
 }
 
+// A lookup with a filter on a column that it does not return, as an index join
+// pushes down a filter on a column that the query does not select: the scan
+// spec reads the column for its filter only, and the requested type leaves it
+// out.
+TEST_F(E2EIndexTestBase, indexLookupFiltersOnUnreturnedColumn) {
+  auto rowType = ROW({
+      {"key", BIGINT()},
+      {"value", BIGINT()},
+      {"name", VARCHAR()},
+  });
+  auto batch = vectorMaker_->rowVector(
+      rowType->names(),
+      {vectorMaker_->flatVector<int64_t>({1, 2, 3, 4, 5}),
+       vectorMaker_->flatVector<int64_t>({10, 20, 30, 40, 50}),
+       vectorMaker_->flatVector<std::string>({"a", "b", "c", "d", "e"})});
+  {
+    WriterOptions options;
+    options.clusterIndexConfig =
+        ClusterIndexConfigBuilder{}
+            .withKeyColumns({"key"})
+            .withSortOrders({SortOrder{.ascending = true}})
+            .withEnforceKeyOrder(true)
+            .build();
+    Writer writer(
+        rowType,
+        std::make_unique<InMemoryWriteFile>(&sinkData_),
+        *rootPool_,
+        std::move(options));
+    writer.write(batch);
+    writer.close();
+  }
+
+  auto outputType = ROW({{"key", BIGINT()}, {"name", VARCHAR()}});
+  auto scanSpec = createScanSpec(outputType, {});
+  scanSpec->getOrCreateChild("value")->setFilter(
+      std::make_shared<BigintRange>(20, 40, /*nullAllowed=*/false));
+  auto reader = createReader();
+  RowReaderOptions rowReaderOpts;
+  rowReaderOpts.setRequestedType(outputType);
+  rowReaderOpts.setScanSpec(std::move(scanSpec));
+  auto indexReader = reader->createIndexReader(rowReaderOpts);
+  ASSERT_NE(indexReader, nullptr);
+
+  // Keys 1 to 5; the values of keys 2, 3 and 4 pass the filter.
+  auto lower = vectorMaker_->rowVector(
+      {"key"}, {vectorMaker_->flatVector<int64_t>({1})});
+  auto upper = vectorMaker_->rowVector(
+      {"key"}, {vectorMaker_->flatVector<int64_t>({5})});
+  serializer::IndexBounds bounds;
+  bounds.indexColumns = {"key"};
+  bounds.set(
+      serializer::IndexBound{lower, /*inclusive=*/true},
+      serializer::IndexBound{upper, /*inclusive=*/true});
+  indexReader->startLookup(bounds, {});
+  ASSERT_TRUE(indexReader->hasNext());
+  auto result = indexReader->next(10);
+  ASSERT_NE(result, nullptr);
+  auto expected = vectorMaker_->rowVector(
+      outputType->names(),
+      {vectorMaker_->flatVector<int64_t>({2, 3, 4}),
+       vectorMaker_->flatVector<std::string>({"b", "c", "d"})});
+  ASSERT_EQ(result->output->size(), expected->size());
+  for (vector_size_t row = 0; row < expected->size(); ++row) {
+    EXPECT_TRUE(result->output->equalValueAt(expected.get(), row, row))
+        << "row " << row << ": " << result->output->toString(row);
+  }
+  EXPECT_FALSE(indexReader->hasNext());
+}
+
 TEST_F(E2EIndexTestBase, indexReadersShareCachedTablet) {
   auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
   auto batch = vectorMaker_->rowVector(

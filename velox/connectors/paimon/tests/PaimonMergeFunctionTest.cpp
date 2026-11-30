@@ -37,6 +37,17 @@ class PaimonMergeFunctionTest : public testing::Test,
     memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
   }
 
+  // Returns the aggregation of 'function', with the defaults of the options
+  // of other functions.
+  static FieldAggregation makeAggregation(
+      const std::string& function,
+      bool ignoreRetract) {
+    FieldAggregation aggregation;
+    aggregation.function = function;
+    aggregation.ignoreRetract = ignoreRetract;
+    return aggregation;
+  }
+
   static PaimonTableHandle::MergeOptions aggregationOptions(
       std::unordered_map<std::string, FieldAggregation> fieldAggregations,
       bool removeRecordOnDelete) {
@@ -91,9 +102,9 @@ TEST_F(PaimonMergeFunctionTest, aggregation) {
        makeFlatVector<int64_t>({10, 7, 20}),
        makeNullableFlatVector<int64_t>({100, 70, std::nullopt})});
   const std::unordered_map<std::string, FieldAggregation> fieldAggregations{
-      {"id", {"primary-key", false}},
-      {"total", {"sum", false}},
-      {"last", {"last_non_null_value", false}},
+      {"id", makeAggregation("primary-key", false)},
+      {"total", makeAggregation("sum", false)},
+      {"last", makeAggregation("last_non_null_value", false)},
   };
   constexpr auto kInsert = PaimonRowKind::kInsert;
   constexpr auto kUpdateAfter = PaimonRowKind::kUpdateAfter;
@@ -174,7 +185,8 @@ TEST_F(PaimonMergeFunctionTest, aggregationDeleteKeepsState) {
       input,
       {PaimonRowKind::kInsert, PaimonRowKind::kDelete, PaimonRowKind::kInsert},
       aggregationOptions(
-          {{"id", {"primary-key", false}}, {"first", {"first_value", false}}},
+          {{"id", makeAggregation("primary-key", false)},
+           {"first", makeAggregation("first_value", false)}},
           /*removeRecordOnDelete=*/true));
   EXPECT_EQ(kind, PaimonRowKind::kInsert);
   test::assertEqualVectors(
@@ -199,9 +211,9 @@ TEST_F(PaimonMergeFunctionTest, aggregationAcrossKeys) {
       asRowType(input->type()),
       {0, 2, 4},
       aggregationOptions(
-          {{"id", {"primary-key", false}},
-           {"total", {"sum", false}},
-           {"first", {"first_value", false}}},
+          {{"id", makeAggregation("primary-key", false)},
+           {"total", makeAggregation("sum", false)},
+           {"first", makeAggregation("first_value", false)}},
           /*removeRecordOnDelete=*/true));
   auto output = BaseVector::create<RowVector>(input->type(), 2, pool());
   output->childAt(1)->asFlatVector<int64_t>()->set(0, -1);
@@ -236,7 +248,8 @@ TEST_F(PaimonMergeFunctionTest, aggregationOptionConflict) {
           type,
           {0, 1},
           aggregationOptions(
-              {{"id", {"primary-key", false}}, {"total", {"sum", true}}},
+              {{"id", makeAggregation("primary-key", false)},
+               {"total", makeAggregation("sum", true)}},
               /*removeRecordOnDelete=*/true)),
       "Paimon table options 'aggregation.remove-record-on-delete' and "
       "'fields.total.ignore-retract' cannot both be true");
@@ -245,7 +258,8 @@ TEST_F(PaimonMergeFunctionTest, aggregationOptionConflict) {
       type,
       {0},
       aggregationOptions(
-          {{"id", {"primary-key", false}}, {"total", {"sum", true}}},
+          {{"id", makeAggregation("primary-key", false)},
+           {"total", makeAggregation("sum", true)}},
           /*removeRecordOnDelete=*/true));
 }
 
@@ -353,7 +367,8 @@ TEST_F(PaimonMergeFunctionTest, partialUpdate) {
   };
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());
-    auto options = partialUpdateOptions({}, {{"id", {"primary-key", false}}});
+    auto options = partialUpdateOptions(
+        {}, {{"id", makeAggregation("primary-key", false)}});
     options.ignoreDelete = testData.ignoreDelete;
     options.partialUpdateRemoveRecordOnDelete = testData.removeRecordOnDelete;
     const auto input = makeRowVector(
@@ -379,7 +394,8 @@ TEST_F(PaimonMergeFunctionTest, partialUpdate) {
               {makeFlatVector<int64_t>({1, 1}),
                makeFlatVector<int64_t>({10, 20})}),
           {kInsert, kDelete},
-          partialUpdateOptions({}, {{"id", {"primary-key", false}}})),
+          partialUpdateOptions(
+              {}, {{"id", makeAggregation("primary-key", false)}})),
       "Paimon partial-update table cannot merge a DELETE or UPDATE_BEFORE row "
       "unless 'ignore-delete' or 'partial-update.remove-record-on-delete' is "
       "true or the table has sequence groups");
@@ -409,9 +425,9 @@ TEST_F(PaimonMergeFunctionTest, partialUpdateSequenceGroups) {
         {kInsert, kInsert, kInsert},
         partialUpdateOptions(
             {{{"s"}, {"a", "total", "latest"}}, {{"t"}, {"b"}}},
-            {{"id", {"primary-key", false}},
-             {"total", {"sum", false}},
-             {"latest", {"last_non_null_value", false}}}));
+            {{"id", makeAggregation("primary-key", false)},
+             {"total", makeAggregation("sum", false)},
+             {"latest", makeAggregation("last_non_null_value", false)}}));
     EXPECT_EQ(kind, kInsert);
     test::assertEqualVectors(
         makeRowVector(
@@ -440,7 +456,8 @@ TEST_F(PaimonMergeFunctionTest, partialUpdateSequenceGroups) {
         input,
         {kInsert, kInsert, kInsert, kInsert},
         partialUpdateOptions(
-            {{{"s1", "s2"}, {"a"}}}, {{"id", {"primary-key", false}}}));
+            {{{"s1", "s2"}, {"a"}}},
+            {{"id", makeAggregation("primary-key", false)}}));
     EXPECT_EQ(kind, kInsert);
     test::assertEqualVectors(
         makeRowVector(
@@ -577,7 +594,8 @@ TEST_F(PaimonMergeFunctionTest, partialUpdateRetracts) {
     SCOPED_TRACE(testData.debugString());
     auto options = partialUpdateOptions(
         {{{"s"}, {"a", "total"}}, {{"t"}, {"b"}}},
-        {{"id", {"primary-key", false}}, {"total", {"sum", false}}});
+        {{"id", makeAggregation("primary-key", false)},
+         {"total", makeAggregation("sum", false)}});
     options.ignoreDelete = testData.ignoreDelete;
     options.partialUpdateRemoveRecordOnSequenceGroup =
         testData.removeRecordOnSequenceGroup;
@@ -619,7 +637,8 @@ TEST_F(PaimonMergeFunctionTest, extraColumns) {
 TEST_F(PaimonMergeFunctionTest, partialUpdateFunctionChecks) {
   auto options = partialUpdateOptions(
       {{{"s"}, {"total"}}},
-      {{"id", {"primary-key", false}}, {"total", {"sum", true}}});
+      {{"id", makeAggregation("primary-key", false)},
+       {"total", makeAggregation("sum", true)}});
   options.aggregationRemoveRecordOnDelete = true;
   VELOX_ASSERT_USER_THROW(
       PaimonMergeFunction::create(
@@ -631,7 +650,7 @@ TEST_F(PaimonMergeFunctionTest, partialUpdateFunctionChecks) {
           ROW({{"s", BIGINT()}, {"name", VARCHAR()}}),
           {0, 1},
           partialUpdateOptions(
-              {{{"s"}, {"name"}}}, {{"name", {"sum", false}}})),
+              {{{"s"}, {"name"}}}, {{"name", makeAggregation("sum", false)}})),
       "Paimon aggregate function sum does not support the type of column "
       "name: VARCHAR");
 }

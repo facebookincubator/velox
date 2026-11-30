@@ -758,14 +758,15 @@ TEST_F(EncodingViewDecoderTest, rebindPassesViewsOfReleasedChunks) {
   EXPECT_THAT(readNext(5), ::testing::ElementsAre(20, 21, 10, 11, 12));
 
   // rebind() without release() passes the views too. The view of the second
-  // chunk does not rebind to a Constant encoding, so the chunk gets a new view.
+  // chunk does not rebind to a Constant encoding, so it becomes the spare of
+  // the position, and the chunk gets a new view.
   passedViews.clear();
   returnedViews.clear();
   decoder.rebind(
       std::array<std::string_view, 2>{first, constant},
       /*chunkBufferHolders=*/{},
       /*bufferPool=*/nullptr);
-  EXPECT_THAT(passedViews, ::testing::ElementsAre(firstView, secondView));
+  EXPECT_THAT(passedViews, ::testing::ElementsAre(firstView, nullptr));
   ASSERT_EQ(returnedViews.size(), 2);
   EXPECT_EQ(returnedViews[0], firstView);
   EXPECT_EQ(returnedViews[1]->encodingType(), EncodingType::Constant);
@@ -785,6 +786,58 @@ TEST_F(EncodingViewDecoderTest, rebindPassesViewsOfReleasedChunks) {
   EXPECT_THAT(
       passedViews, ::testing::ElementsAre(firstView, firstView, nullptr));
   EXPECT_THAT(readNext(5), ::testing::ElementsAre(10, 11, 12, 20, 21));
+}
+
+TEST_F(EncodingViewDecoderTest, rebindPassesTheSpareViewOfTheChunkEncoding) {
+  const auto first = encode<int64_t>(std::vector<int64_t>{10, 11, 12});
+  const auto second = encode<int64_t>(std::vector<int64_t>{20, 21});
+  const auto constant = encodeConstant(/*numRows=*/2, /*value=*/30);
+  const auto otherConstant = encodeConstant(/*numRows=*/3, /*value=*/40);
+  std::vector<const EncodingView*> passedViews;
+  std::vector<const EncodingView*> returnedViews;
+  EncodingViewDecoder decoder{
+      std::array<std::string_view, 1>{first},
+      /*chunkBufferHolders=*/{},
+      pool_.get(),
+      /*bufferPool=*/nullptr,
+      makeTrackingFactory(passedViews, returnedViews)};
+  ASSERT_EQ(returnedViews.size(), 1);
+  const auto* firstView = returnedViews[0];
+  std::vector<velox::BufferPtr> stringBuffers;
+  // Rebinds the decoder to 'chunk' and reads its rows. Returns the view that
+  // the decoder passed to the factory.
+  const auto rebindAndRead = [&](std::string_view chunk,
+                                 const std::vector<int64_t>& expected) {
+    passedViews.clear();
+    returnedViews.clear();
+    decoder.rebind(
+        std::array<std::string_view, 1>{chunk},
+        /*chunkBufferHolders=*/{},
+        /*bufferPool=*/nullptr);
+    std::vector<int64_t> output(expected.size());
+    EXPECT_EQ(
+        decoder.next(
+            static_cast<uint32_t>(output.size()),
+            output.data(),
+            /*getOutputNulls=*/nullptr,
+            stringBuffers),
+        output.size());
+    EXPECT_EQ(output, expected);
+    EXPECT_EQ(passedViews.size(), 1);
+    return passedViews.empty() ? nullptr : passedViews[0];
+  };
+
+  // The view of the first chunk does not rebind to the Constant chunk, so it
+  // becomes the spare of the position, and the Constant chunk gets a new view.
+  EXPECT_EQ(rebindAndRead(constant, {30, 30}), nullptr);
+  ASSERT_EQ(returnedViews.size(), 1);
+  const auto* constantView = returnedViews[0];
+
+  // A chunk that switches back gets the spare, and the Constant view becomes
+  // the spare in turn.
+  EXPECT_EQ(rebindAndRead(second, {20, 21}), firstView);
+  EXPECT_EQ(rebindAndRead(otherConstant, {40, 40, 40}), constantView);
+  EXPECT_EQ(rebindAndRead(first, {10, 11, 12}), firstView);
 }
 
 TEST_F(EncodingViewDecoderTest, failedRebindDropsViews) {

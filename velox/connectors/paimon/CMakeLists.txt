@@ -51,18 +51,35 @@ velox_link_libraries(
 velox_add_library(
   velox_paimon_merge_function
   PaimonFieldAggregator.cpp
+  PaimonHashMap.cpp
   PaimonMergeFunction.cpp
   PaimonPartialUpdateMergeFunction.cpp
+  PaimonRoaringBitmap.cpp
+  aggregate/AggregatorErrors.cpp
+  aggregate/BitmapAggregators.cpp
+  aggregate/CollectionAggregators.cpp
+  aggregate/JavaValues.cpp
+  aggregate/PickAggregators.cpp
+  aggregate/ValueAggregators.cpp
   HEADERS
   PaimonFieldAggregator.h
+  PaimonHashMap.h
   PaimonMergeFunction.h
   PaimonPartialUpdateMergeFunction.h
+  PaimonRoaringBitmap.h
+  aggregate/AggregatorErrors.h
+  aggregate/BitmapAggregators.h
+  aggregate/CollectionAggregators.h
+  aggregate/JavaValues.h
+  aggregate/PickAggregators.h
+  aggregate/ValueAggregators.h
 )
 
 velox_link_libraries(
   velox_paimon_merge_function
   velox_paimon_split
   velox_paimon_table_handle
+  velox_memory
   velox_vector
   Boost::headers
 )

@@ -474,7 +474,7 @@ void IndexScanCursor::reset() {
 }
 
 void IndexScanCursor::setVerifyStreamChecksums(bool verifyStreamChecksums) {
-  NIMBLE_CHECK(
+  NIMBLE_USER_CHECK(
       stripeSelections_.empty(),
       "Stream checksum verification must not change during a scan");
   projector_->setVerifyStreamChecksums(verifyStreamChecksums);

@@ -46,8 +46,12 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
 
   add_executable(
     velox_paimon_merge_function_test
+    AggregatorErrorsTest.cpp
+    JavaValuesTest.cpp
     PaimonFieldAggregatorTest.cpp
+    PaimonHashMapTest.cpp
     PaimonMergeFunctionTest.cpp
+    PaimonRoaringBitmapTest.cpp
   )
   add_test(velox_paimon_merge_function_test velox_paimon_merge_function_test)
   target_link_libraries(
@@ -144,6 +148,7 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
       velox_exec_test_lib
       nimble_velox_selective
       velox_type_fbhive
+      velox_encode
       GTest::gtest
       GTest::gtest_main
     )

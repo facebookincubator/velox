@@ -233,26 +233,26 @@ class NimbleIterator {
   }
 
   /// Advances the iterator past its current entry. Invalidates the key and
-  /// value views of the current entry. Fails if the iterator is not positioned
-  /// on an entry.
+  /// value views of the current entry. Fails with a user error if the iterator
+  /// is not positioned on an entry.
   virtual void nextRow() = 0;
 
   /// Returns whether an entry follows the current one, which is whether
   /// nextRow() leaves the iterator on an entry. Loads the stripe of the current
   /// entry when the previous entries did not, and never the stripe after it.
-  /// Fails if the iterator is not positioned on an entry.
+  /// Fails with a user error if the iterator is not positioned on an entry.
   virtual bool hasNext() const = 0;
 
   /// Returns the key of the current entry, and loads its stripe when the
   /// previous entries did not. The view stays valid until the iterator reads an
-  /// entry of another stripe, seeks or resets. Requires the iterator to be
-  /// positioned on an entry.
+  /// entry of another stripe, seeks or resets. Fails with a user error if the
+  /// iterator is not positioned on an entry.
   virtual std::string_view key() const = 0;
 
   /// Returns the value of the current entry, and loads its stripe when the
   /// previous entries did not. The view stays valid until the iterator reads an
-  /// entry of another stripe, seeks or resets. Requires the iterator to be
-  /// positioned on an entry.
+  /// entry of another stripe, seeks or resets. Fails with a user error if the
+  /// iterator is not positioned on an entry.
   virtual std::string_view value() = 0;
 
   /// Returns cumulative statistics for this iterator.
@@ -271,6 +271,12 @@ class NimbleIterator {
   // Returns whether the iterator still has a selected row to emit.
   bool hasCurrentRow() const {
     return isBeforeEndRow(row_);
+  }
+
+  // Checks that the iterator is on an entry, which a caller must ensure before
+  // it reads one, as valid() reports.
+  void checkOnEntry() const {
+    NIMBLE_USER_CHECK(hasCurrentRow(), "Iterator is not positioned on a row");
   }
 
   // Returns the current file-level row, checking that it is selected. Defined

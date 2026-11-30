@@ -515,6 +515,7 @@ class NimbleRowIterator final : public NimbleIterator {
   }
 
   void nextRow() override {
+    checkOnEntry();
     prepareStripe();
     if (++entryIndex_ < entries_->keys.size()) {
       return;
@@ -526,17 +527,20 @@ class NimbleRowIterator final : public NimbleIterator {
   }
 
   bool hasNext() const override {
+    checkOnEntry();
     prepareStripe();
     return entryIndex_ + 1 < entries_->keys.size() ||
         isBeforeEndRow(stripeEndRow_);
   }
 
   std::string_view value() override {
+    checkOnEntry();
     prepareStripe();
     return entries_->values.at(entryIndex_);
   }
 
   std::string_view key() const override {
+    checkOnEntry();
     prepareStripe();
     return entries_->keys.at(entryIndex_);
   }
@@ -622,13 +626,11 @@ std::unique_ptr<NimbleIterator> NimbleIterator::createRowIterator(
     velox::memory::MemoryPool* pool,
     EntryDecoder entryDecoder,
     const Options& options) {
-  NIMBLE_CHECK_NOT_NULL(pool);
-  NIMBLE_CHECK_NOT_NULL(entryDecoder, "Entry decoder is not configured");
+  NIMBLE_USER_CHECK_NOT_NULL(projector, "Projector must not be null");
+  NIMBLE_USER_CHECK_NOT_NULL(pool, "Memory pool must not be null");
+  NIMBLE_USER_CHECK_NOT_NULL(entryDecoder, "Entry decoder is not configured");
   return std::make_unique<NimbleRowIterator>(
-      velox::checkedNotNull(std::move(projector)),
-      pool,
-      std::move(entryDecoder),
-      options);
+      std::move(projector), pool, std::move(entryDecoder), options);
 }
 
 } // namespace facebook::nimble
