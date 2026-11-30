@@ -19,7 +19,6 @@
 #include "velox/experimental/cudf/exec/CudfGroupby.h"
 #include "velox/experimental/cudf/exec/CudfReduce.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
-#include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 
 #include "velox/core/Expressions.h"
 #include "velox/exec/Aggregate.h"
@@ -456,28 +455,14 @@ bool canBeEvaluatedByCudf(
   bool isDistinct = !isGlobal && aggregationNode.aggregates().empty();
 
   if (isDistinct) {
-    return canGroupingKeysBeEvaluatedByCudf(
-        aggregationNode.groupingKeys(), queryCtx, pool);
+    // Grouping keys are columns of the source, so there is no expression to
+    // check.
+    return true;
   } else if (isGlobal) {
     return canReduceBeEvaluatedByCudf(aggregationNode, queryCtx, pool);
   } else {
     return canGroupbyBeEvaluatedByCudf(aggregationNode, queryCtx, pool);
   }
-}
-
-bool canGroupingKeysBeEvaluatedByCudf(
-    const std::vector<core::FieldAccessTypedExprPtr>& groupingKeys,
-    core::QueryCtx* queryCtx,
-    memory::MemoryPool* pool) {
-  // A grouping key is a column of the source. The aggregation does not
-  // evaluate the expression that a Project below it computes the column with.
-  for (const auto& groupingKey : groupingKeys) {
-    if (!canExprRunOnGpu(groupingKey, queryCtx, pool)) {
-      return false;
-    }
-  }
-
-  return true;
 }
 
 } // namespace facebook::velox::cudf_velox

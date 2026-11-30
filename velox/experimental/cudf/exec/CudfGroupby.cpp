@@ -1690,12 +1690,6 @@ bool canGroupbyBeEvaluatedByCudf(
     }
   }
 
-  // Check grouping key expressions
-  if (!canGroupingKeysBeEvaluatedByCudf(
-          aggregationNode.groupingKeys(), queryCtx, pool)) {
-    return false;
-  }
-
   return true;
 }
 

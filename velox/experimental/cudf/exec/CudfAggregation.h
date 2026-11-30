@@ -199,12 +199,6 @@ bool canBeEvaluatedByCudf(
     core::QueryCtx* queryCtx,
     memory::MemoryPool* pool);
 
-// Shared by groupby and reduce validation.
-bool canGroupingKeysBeEvaluatedByCudf(
-    const std::vector<core::FieldAccessTypedExprPtr>& groupingKeys,
-    core::QueryCtx* queryCtx,
-    memory::MemoryPool* pool);
-
 bool matchTypedCallAgainstSignatures(
     const core::CallTypedExpr& call,
     const std::vector<exec::FunctionSignaturePtr>& sigs);
