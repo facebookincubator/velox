@@ -860,6 +860,33 @@ CudfHashJoinProbe::JoinOutput CudfHashJoinProbe::filteredOutputIndices(
       stream);
 }
 
+cudf::table_view CudfHashJoinProbe::extendProbeTable(
+    cudf::table_view probeView,
+    std::vector<ColumnOrView>& precomputed,
+    cuda::stream_ref stream) const {
+  if (!joinNode_->filter() || !useAstFilter_ ||
+      leftPrecomputeInstructions_.empty()) {
+    return probeView;
+  }
+  precomputed = precomputeSubexpressions(
+      tableViewToColumnViews(probeView),
+      leftPrecomputeInstructions_,
+      scalars_,
+      probeType_,
+      stream);
+  return makeExtendedTableView(probeView, precomputed);
+}
+
+cudf::table_view CudfHashJoinProbe::extendedBuildTable(
+    size_t batchIndex,
+    cudf::table_view buildView) const {
+  if (!joinNode_->filter() || !useAstFilter_ ||
+      rightPrecomputeInstructions_.empty()) {
+    return buildView;
+  }
+  return cachedExtendedRightViews_[batchIndex];
+}
+
 std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::innerJoin(
     cudf::table_view leftTableView,
     cuda::stream_ref stream) {
@@ -870,29 +897,14 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::innerJoin(
 
   // Precompute left (probe) table columns if needed (once, outside loop)
   std::vector<ColumnOrView> leftPrecomputed;
-  cudf::table_view extendedLeftView = leftTableView;
-  if (joinNode_->filter() && useAstFilter_ &&
-      !leftPrecomputeInstructions_.empty()) {
-    auto leftColumnViews = tableViewToColumnViews(leftTableView);
-    leftPrecomputed = precomputeSubexpressions(
-        leftColumnViews,
-        leftPrecomputeInstructions_,
-        scalars_,
-        probeType_,
-        stream);
-    extendedLeftView = makeExtendedTableView(leftTableView, leftPrecomputed);
-  }
+  auto extendedLeftView =
+      extendProbeTable(leftTableView, leftPrecomputed, stream);
 
   for (auto i = 0; i < rightTables.size(); i++) {
     auto rightTableView = rightTables[i]->view();
     auto& hb = hbs[i];
 
-    // Use cached precomputed columns for right (build) table
-    cudf::table_view extendedRightView =
-        (joinNode_->filter() && useAstFilter_ &&
-         !rightPrecomputeInstructions_.empty())
-        ? cachedExtendedRightViews_[i]
-        : rightTableView;
+    auto extendedRightView = extendedBuildTable(i, rightTableView);
 
     // left = probe, right = build
     VELOX_CHECK_NOT_NULL(hb);
@@ -967,17 +979,8 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::leftJoin(
 
   // Precompute left (probe) table columns if needed (once, outside loop)
   std::vector<ColumnOrView> leftPrecomputed;
-  cudf::table_view extendedLeftView = leftTableView;
-  if (joinNode_->filter() && !leftPrecomputeInstructions_.empty()) {
-    auto leftColumnViews = tableViewToColumnViews(leftTableView);
-    leftPrecomputed = precomputeSubexpressions(
-        leftColumnViews,
-        leftPrecomputeInstructions_,
-        scalars_,
-        probeType_,
-        stream);
-    extendedLeftView = makeExtendedTableView(leftTableView, leftPrecomputed);
-  }
+  auto extendedLeftView =
+      extendProbeTable(leftTableView, leftPrecomputed, stream);
 
   // Processes a build batch of join indices: applies the filter (if any),
   // updates probeTracker from post-filter left indices, and appends the result
@@ -987,9 +990,8 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::leftJoin(
                           cudf::table_view rightTableView,
                           size_t buildBatchIdx) {
     if (joinNode_->filter()) {
-      cudf::table_view extendedRightView = !rightPrecomputeInstructions_.empty()
-          ? cachedExtendedRightViews_[buildBatchIdx]
-          : rightTableView;
+      auto extendedRightView =
+          extendedBuildTable(buildBatchIdx, rightTableView);
 
       if (useAstFilter_) {
         // Inline filter_join_indices so we can access post-filter left indices
@@ -1419,27 +1421,15 @@ CudfHashJoinProbe::leftSemiFilterJoin(
 
   // Precompute left (probe) table columns if needed (once, outside loop)
   std::vector<ColumnOrView> leftPrecomputed;
-  cudf::table_view extendedLeftView = leftTableView;
-  if (joinNode_->filter() && !leftPrecomputeInstructions_.empty()) {
-    auto leftColumnViews = tableViewToColumnViews(leftTableView);
-    leftPrecomputed = precomputeSubexpressions(
-        leftColumnViews,
-        leftPrecomputeInstructions_,
-        scalars_,
-        probeType_,
-        stream);
-    extendedLeftView = makeExtendedTableView(leftTableView, leftPrecomputed);
-  }
+  auto extendedLeftView =
+      extendProbeTable(leftTableView, leftPrecomputed, stream);
 
   for (auto i = 0; i < rightTables.size(); i++) {
     auto rightTableView = rightTables[i]->view();
     std::unique_ptr<rmm::device_uvector<cudf::size_type>> leftJoinIndices;
 
     if (joinNode_->filter()) {
-      // Use cached precomputed columns for right (build) table
-      cudf::table_view extendedRightView = !rightPrecomputeInstructions_.empty()
-          ? cachedExtendedRightViews_[i]
-          : rightTableView;
+      auto extendedRightView = extendedBuildTable(i, rightTableView);
       leftJoinIndices = cudf::mixed_left_semi_join(
           leftTableView.select(leftKeyIndices_),
           rightTableView.select(rightKeyIndices_),
@@ -1627,27 +1617,14 @@ CudfHashJoinProbe::leftSemiProjectJoin(
 
   // Precompute left (probe) table columns if needed for filter
   std::vector<ColumnOrView> leftPrecomputed;
-  cudf::table_view extendedLeftView = leftTableView;
-  if (joinNode_->filter() && !leftPrecomputeInstructions_.empty()) {
-    auto leftColumnViews = tableViewToColumnViews(leftTableView);
-    leftPrecomputed = precomputeSubexpressions(
-        leftColumnViews,
-        leftPrecomputeInstructions_,
-        scalars_,
-        probeType_,
-        stream);
-    extendedLeftView = makeExtendedTableView(leftTableView, leftPrecomputed);
-  }
+  auto extendedLeftView =
+      extendProbeTable(leftTableView, leftPrecomputed, stream);
 
   for (auto i = 0; i < rightTables.size(); i++) {
     auto rightTableView = rightTables[i]->view();
     auto& hb = hbs[i];
 
-    // Use cached precomputed columns for right (build) table
-    cudf::table_view extendedRightView =
-        (joinNode_->filter() && !rightPrecomputeInstructions_.empty())
-        ? cachedExtendedRightViews_[i]
-        : rightTableView;
+    auto extendedRightView = extendedBuildTable(i, rightTableView);
 
     // Step 1: Inner join to get (probe_idx, build_idx) pairs where keys match.
     // Unlike left_join, inner_join only returns valid pairs (no JoinNoMatch).
@@ -1837,11 +1814,7 @@ CudfHashJoinProbe::leftSemiProjectJoin(
           continue;
         }
 
-        // Get extended views for filter evaluation
-        cudf::table_view extendedRightView =
-            (!rightPrecomputeInstructions_.empty())
-            ? cachedExtendedRightViews_[i]
-            : rightTableView;
+        auto extendedRightView = extendedBuildTable(i, rightTableView);
 
         // Type B: Null probe keys × all build rows
         if (probeHasNulls) {
@@ -2010,28 +1983,15 @@ CudfHashJoinProbe::rightSemiFilterJoin(
 
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> rightJoinIndices;
   if (joinNode_->filter()) {
-    // The AST tree treats the build side as left here; precomputed columns
-    // still extend each side's own table.
-    std::vector<ColumnOrView> leftPrecomputed;
-    cudf::table_view extendedLeftView = leftTableView;
-    if (!leftPrecomputeInstructions_.empty()) {
-      auto leftColumnViews = tableViewToColumnViews(leftTableView);
-      leftPrecomputed = precomputeSubexpressions(
-          leftColumnViews,
-          leftPrecomputeInstructions_,
-          scalars_,
-          probeType_,
-          stream);
-      extendedLeftView = makeExtendedTableView(leftTableView, leftPrecomputed);
-    }
-    cudf::table_view extendedRightView = !rightPrecomputeInstructions_.empty()
-        ? cachedExtendedRightViews_[0]
-        : rightTableView;
+    std::vector<ColumnOrView> probePrecomputed;
+    auto extendedProbeView =
+        extendProbeTable(leftTableView, probePrecomputed, stream);
+    auto extendedBuildView = extendedBuildTable(0, rightTableView);
     rightJoinIndices = cudf::mixed_left_semi_join(
         rightTableView.select(rightKeyIndices_),
         leftTableView.select(leftKeyIndices_),
-        extendedRightView,
-        extendedLeftView,
+        extendedBuildView,
+        extendedProbeView,
         tree_.back(),
         cudf::null_equality::UNEQUAL,
         stream,
@@ -2097,20 +2057,9 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::antiJoin(
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> leftJoinIndices;
   if (joinNode_->filter()) {
     std::vector<ColumnOrView> leftPrecomputed;
-    cudf::table_view extendedLeftView = leftTableView;
-    if (!leftPrecomputeInstructions_.empty()) {
-      auto leftColumnViews = tableViewToColumnViews(leftTableView);
-      leftPrecomputed = precomputeSubexpressions(
-          leftColumnViews,
-          leftPrecomputeInstructions_,
-          scalars_,
-          probeType_,
-          stream);
-      extendedLeftView = makeExtendedTableView(leftTableView, leftPrecomputed);
-    }
-    cudf::table_view extendedRightView = !rightPrecomputeInstructions_.empty()
-        ? cachedExtendedRightViews_[0]
-        : rightTableView;
+    auto extendedLeftView =
+        extendProbeTable(leftTableView, leftPrecomputed, stream);
+    auto extendedRightView = extendedBuildTable(0, rightTableView);
     leftJoinIndices = cudf::mixed_left_anti_join(
         leftTableView.select(leftKeyIndices_),
         rightTableView.select(rightKeyIndices_),
