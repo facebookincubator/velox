@@ -176,6 +176,18 @@ class HiveConfig : public connector::FileConfig {
   static constexpr const char* kSortWriterNumUniqueKeyColumns =
       "sort-writer-num-unique-key-columns";
 
+  VELOX_FILE_CONFIG(
+      kClusteredPartitionWriteSession,
+      clusteredPartitionWrite,
+      "clustered_partition_write",
+      bool,
+      false,
+      "Input of a partitioned write arrives clustered by partition keys. The "
+      "sink keeps one open writer and closes it when the partition changes. "
+      "Not supported for bucketed tables.")
+  static constexpr const char* kClusteredPartitionWrite =
+      "clustered-partition-write";
+
   VELOX_FILE_CONFIG(kUser, user, "user", std::string, "", "User of the query.")
 
   VELOX_FILE_CONFIG(

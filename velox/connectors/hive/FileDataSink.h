@@ -236,6 +236,11 @@ class FileDataSink : public DataSink {
   };
   static std::string stateString(State state);
 
+  /// Runtime stat that counts the writers a clustered partition write closed
+  /// because the input moved on to the next partition.
+  static constexpr const char* kClusteredPartitionWriterCloses =
+      "clusteredPartitionWriterCloses";
+
   FileDataSink(
       RowTypePtr inputType,
       const ConnectorQueryCtx* connectorQueryCtx,
@@ -378,6 +383,19 @@ class FileDataSink : public DataSink {
   // Finalizes the current file for the writer at the given index.
   void finalizeWriterFile(size_t index);
 
+  // Closes the current file of the writer at the given index, records it in
+  // 'writtenFiles' and releases the writer.
+  void closeWriterFile(size_t index);
+
+  // Writes 'input' of a partitioned table whose rows arrive clustered by
+  // partition. Writes each run of equal partition ids in order.
+  void appendClusteredData(const RowVectorPtr& input);
+
+  // Returns the writer index for a run of rows of partition 'id'. Closes the
+  // open writer when 'id' is a new partition. Fails when 'id' is a partition
+  // whose writer was already closed.
+  uint32_t ensureClusteredWriter(const WriterId& id);
+
   virtual void closeInternal();
 
   // IMPORTANT NOTE: these are passed to writers as raw pointers. FileDataSink
@@ -406,6 +424,15 @@ class FileDataSink : public DataSink {
   /// Whether this sink uses sorted writes. Set by subclass after computing
   /// sort columns in its constructor.
   bool sortWrite_{false};
+
+  /// Whether the input of a partitioned write arrives clustered by partition
+  /// keys, so that one open writer is enough. Set by subclass in its
+  /// constructor.
+  bool clusteredPartitionWrite_{false};
+
+  // The index in 'writers_' of the only partition writer a clustered write
+  // keeps open. The writers of all other partitions are closed.
+  std::optional<uint32_t> openClusteredWriterIndex_;
 
   State state_{State::kRunning};
 
