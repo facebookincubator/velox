@@ -92,7 +92,7 @@ class NimbleDataTest : public ::testing::Test,
         std::make_unique<dwio::common::BufferedInput>(
             std::make_shared<InMemoryReadFile>(file),
             FileIoContext{.pool = pool()}),
-        dwio::common::ReaderOptions(pool()));
+        dwio::common::ReaderOptions(pool(), nullptr));
   }
 
   void validate(

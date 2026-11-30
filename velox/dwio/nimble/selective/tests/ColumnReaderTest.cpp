@@ -51,7 +51,7 @@ class ColumnReaderTest : public ::testing::Test,
         std::make_unique<dwio::common::BufferedInput>(
             std::make_shared<InMemoryReadFile>(file_),
             FileIoContext{.pool = pool()}),
-        dwio::common::ReaderOptions(pool()));
+        dwio::common::ReaderOptions(pool(), nullptr));
     ASSERT_EQ(readerBase_->tablet().stripeCount(), batches.size());
     streams_ = std::make_unique<StripeStreams>(readerBase_);
     streams_->setStripe(0);

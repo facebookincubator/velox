@@ -4233,7 +4233,7 @@ TEST_P(NimbleIndexProjectorTest, projectRowsReadsFlatMapsAsStructs) {
   subfields.emplace_back("features[\"b\"]");
   subfields.emplace_back("features[\"a\"]");
   auto mapProjector = createProjector(subfields);
-  dwio::common::ReaderOptions readerOptions(leafPool_.get());
+  dwio::common::ReaderOptions readerOptions(leafPool_.get(), nullptr);
   configureReaderOptions(
       readerOptions,
       /*setDataIoStats=*/true,
