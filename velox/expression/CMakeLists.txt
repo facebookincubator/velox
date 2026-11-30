@@ -106,6 +106,7 @@ velox_add_library(
   ExprToSubfieldFilter.h
   ExprUtils.h
   FieldReference.h
+  FlinkCastHooks.h
   FunctionCallToSpecialForm.h
   KindToSimpleType.h
   LambdaExpr.h

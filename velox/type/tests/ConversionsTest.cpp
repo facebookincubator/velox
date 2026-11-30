@@ -303,6 +303,35 @@ TEST_F(ConversionsTest, toBoolean) {
   }
 }
 
+TEST_F(ConversionsTest, flinkCastPolicy) {
+  // A fraction is cut toward zero, not rounded.
+  auto toBigint = [](auto value) {
+    return Converter<TypeKind::BIGINT, void, FlinkCastPolicy>::tryCast(value);
+  };
+  EXPECT_EQ(toBigint(2.5).value(), 2);
+  EXPECT_EQ(toBigint(-2.5).value(), -2);
+  EXPECT_EQ(toBigint(0.9).value(), 0);
+  EXPECT_EQ(toBigint(-0.5).value(), 0);
+  EXPECT_EQ(toBigint(2.5f).value(), 2);
+
+  // NaN becomes 0 and out-of-range values saturate, as in Flink.
+  EXPECT_EQ(toBigint(std::numeric_limits<double>::quiet_NaN()).value(), 0);
+  EXPECT_EQ(toBigint(1e30).value(), std::numeric_limits<int64_t>::max());
+  EXPECT_EQ(
+      (Converter<TypeKind::INTEGER, void, FlinkCastPolicy>::tryCast(1e30)
+           .value()),
+      std::numeric_limits<int32_t>::max());
+  // TINYINT wraps through INTEGER: Flink gives 44 for CAST(300.5E0 AS TINYINT).
+  EXPECT_EQ(
+      (Converter<TypeKind::TINYINT, void, FlinkCastPolicy>::tryCast(300.5)
+           .value()),
+      44);
+  // Other conversions still follow Presto.
+  auto toInteger = Converter<TypeKind::INTEGER, void, FlinkCastPolicy>::tryCast(
+      std::string_view("12"));
+  EXPECT_EQ(toInteger.value(), 12);
+}
+
 TEST_F(ConversionsTest, toIntegralTypes) {
   // From double.
   {

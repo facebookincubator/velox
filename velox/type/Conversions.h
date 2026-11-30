@@ -42,6 +42,16 @@ struct PrestoCastPolicy {
   static constexpr bool throwOnUnicode = true;
 };
 
+/// Follows Presto semantics except that a floating-point value cast to an
+/// integral type follows Java narrowing, as Flink does: the fraction is cut
+/// toward zero, NaN becomes 0, out-of-range values saturate, and TINYINT and
+/// SMALLINT wrap through INTEGER.
+struct FlinkCastPolicy {
+  static constexpr bool truncate = false;
+  static constexpr bool legacyCast = false;
+  static constexpr bool throwOnUnicode = true;
+};
+
 struct SparkCastPolicy {
   static constexpr bool truncate = true;
   static constexpr bool legacyCast = false;
@@ -461,7 +471,8 @@ struct Converter<
   //   beyond the double-rounded limit error.
   template <typename FP>
   static Expected<T> tryCastFloatingToIntegral(FP v) {
-    if constexpr (TPolicy::truncate) {
+    if constexpr (
+        TPolicy::truncate || std::is_same_v<TPolicy, FlinkCastPolicy>) {
       if (std::isnan(v)) {
         return 0;
       }
