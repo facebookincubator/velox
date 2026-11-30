@@ -17,10 +17,12 @@
 // Compile-only test. Checks that nvcc, with gpu_shadows/ ahead of the Velox
 // source root, --diag-error=20011 and --diag-error=940, compiles each mechanism
 // a Velox simple function relies on when it runs on the GPU: one probe per
-// shadowed header or annotation. nvcc compiles device code only for what a
-// kernel reaches, so probeKernel must call every probe or it checks nothing.
-// A clean compile does not prove the device code is correct, because nvcc can
-// drop a call without a diagnostic. GpuBitUtilTest.cu and
+// shadowed header or annotation. Registration compiles every registered
+// function's call() as a kernel under the same flags, so there are no
+// per-function probes here. nvcc compiles device code only for what a kernel
+// reaches, so probeKernel must call every probe or it checks nothing. A clean
+// compile does not prove the device code is correct, because nvcc can drop a
+// call without a diagnostic. GpuBitUtilTest.cu and
 // DecimalArithmeticDeviceTest.cu run their code on the GPU and check results.
 
 #include "velox/experimental/cudf/functions/GpuExec.h"
