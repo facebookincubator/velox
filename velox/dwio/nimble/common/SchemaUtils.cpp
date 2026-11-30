@@ -710,13 +710,14 @@ void resolveVeloxSubfields(
 //   selected children; MAP creates a FlatMap with selected keys sorted
 //   alphabetically.
 // - If the node is NOT in selectedChildren: converts the full subtree.
-//   Encoding hints (useDictionaryArray, useDeduplicatedMap, useFlatMap) create
-//   ArrayWithOffsets, SlidingWindowMap, or FlatMap respectively. These flags
+//   Encoding hints (useDictionaryArray, useSlidingWindowArray,
+//   useDeduplicatedMap, useFlatMap) create ArrayWithOffsets,
+//   SlidingWindowArray, SlidingWindowMap, or FlatMap respectively. These flags
 //   are only set for top-level children by the caller. A FlatMap passes
-//   useDictionaryArray and useDeduplicatedMap on to the value of every key,
-//   because the writer applies dictionaryArrayColumns and
-//   deduplicatedMapColumns to the arrays and maps inside a column. Other
-//   recursive calls pass false.
+//   useDictionaryArray, useSlidingWindowArray and useDeduplicatedMap on to the
+//   value of every key, because the writer applies dictionaryArrayColumns,
+//   slidingWindowArrayColumns and deduplicatedMapColumns to the arrays and
+//   maps inside a column. Other recursive calls pass false.
 //
 // When useFlatMap is true and the MAP column is projected without key
 // subscripts, fails because key names/order cannot be recovered from the
@@ -726,6 +727,7 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
     const velox::Type& type,
     const VeloxSelectedChildrenMap& selectedChildren,
     bool useDictionaryArray = false,
+    bool useSlidingWindowArray = false,
     bool useDeduplicatedMap = false,
     bool useFlatMap = false) {
   const auto it = selectedChildren.find(&type);
@@ -755,8 +757,24 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
 
     case velox::TypeKind::ARRAY: {
       const auto& arrayType = type.asArray();
+
+      // TODO: Support complex elements once the ArrayWithOffsets and
+      // SlidingWindowArray writers do. Both take only scalar elements.
+      if (useDictionaryArray || useSlidingWindowArray) {
+        NIMBLE_USER_CHECK(
+            arrayType.elementType()->isPrimitiveType(),
+            "ArrayWithOffsets and SlidingWindowArray elements must be scalars: "
+            "{}",
+            type.toString());
+      }
       if (useDictionaryArray) {
         auto nimbleType = builder.createArrayWithOffsetsTypeBuilder();
+        nimbleType->setChildren(buildProjectedNimbleType(
+            builder, *arrayType.elementType(), selectedChildren));
+        return nimbleType;
+      }
+      if (useSlidingWindowArray) {
+        auto nimbleType = builder.createSlidingWindowArrayTypeBuilder();
         nimbleType->setChildren(buildProjectedNimbleType(
             builder, *arrayType.elementType(), selectedChildren));
         return nimbleType;
@@ -767,6 +785,7 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
           *arrayType.elementType(),
           selectedChildren,
           /*useDictionaryArray=*/false,
+          /*useSlidingWindowArray=*/false,
           /*useDeduplicatedMap=*/false,
           /*useFlatMap=*/false));
       return nimbleType;
@@ -791,6 +810,7 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
                   *mapType.valueType(),
                   selectedChildren,
                   useDictionaryArray,
+                  useSlidingWindowArray,
                   useDeduplicatedMap,
                   /*useFlatMap=*/false));
         }
@@ -811,6 +831,7 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
             *mapType.keyType(),
             selectedChildren,
             /*useDictionaryArray=*/false,
+            /*useSlidingWindowArray=*/false,
             /*useDeduplicatedMap=*/false,
             /*useFlatMap=*/false);
         auto value = buildProjectedNimbleType(
@@ -818,6 +839,7 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
             *mapType.valueType(),
             selectedChildren,
             /*useDictionaryArray=*/false,
+            /*useSlidingWindowArray=*/false,
             /*useDeduplicatedMap=*/false,
             /*useFlatMap=*/false);
         nimbleType->setChildren(key, value);
@@ -830,6 +852,7 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
           *mapType.keyType(),
           selectedChildren,
           /*useDictionaryArray=*/false,
+          /*useSlidingWindowArray=*/false,
           /*useDeduplicatedMap=*/false,
           /*useFlatMap=*/false);
       auto value = buildProjectedNimbleType(
@@ -837,6 +860,7 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
           *mapType.valueType(),
           selectedChildren,
           /*useDictionaryArray=*/false,
+          /*useSlidingWindowArray=*/false,
           /*useDeduplicatedMap=*/false,
           /*useFlatMap=*/false);
       nimbleType->setChildren(key, value);
@@ -862,6 +886,7 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
                   *rowType.childAt(i),
                   selectedChildren,
                   /*useDictionaryArray=*/false,
+                  /*useSlidingWindowArray=*/false,
                   /*useDeduplicatedMap=*/false,
                   /*useFlatMap=*/false));
         }
@@ -877,6 +902,7 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
                 *rowType.childAt(i),
                 selectedChildren,
                 /*useDictionaryArray=*/false,
+                /*useSlidingWindowArray=*/false,
                 /*useDeduplicatedMap=*/false,
                 /*useFlatMap=*/false));
       }
@@ -1040,6 +1066,13 @@ std::shared_ptr<const Type> buildProjectedNimbleType(
 
     const bool useDictionaryArray =
         columnEncodings.dictionaryArrayColumns.contains(name);
+    const bool useSlidingWindowArray =
+        columnEncodings.slidingWindowArrayColumns.contains(name);
+    NIMBLE_USER_CHECK(
+        !useDictionaryArray || !useSlidingWindowArray,
+        "Column must not be in both dictionaryArrayColumns and "
+        "slidingWindowArrayColumns: {}",
+        name);
     const bool useDeduplicatedMap =
         columnEncodings.deduplicatedMapColumns.contains(name);
     const bool useFlatMap = columnEncodings.flatMapColumns.contains(name);
@@ -1051,6 +1084,7 @@ std::shared_ptr<const Type> buildProjectedNimbleType(
             *type.childAt(i),
             selectedChildren,
             useDictionaryArray,
+            useSlidingWindowArray,
             useDeduplicatedMap,
             useFlatMap));
   }
@@ -1544,15 +1578,24 @@ void projectHybridFlatMapStreamOffsets(
   }
 }
 
-// Returns true if 'type' or any type below it is a SlidingWindowArray.
-bool hasSlidingWindowArray(const std::shared_ptr<const Type>& type) {
+// Returns true if 'column' holds an ArrayWithOffsets, SlidingWindowArray or
+// SlidingWindowMap below the column itself or, in a FlatMap column, below its
+// values. The writer encodes every array or map of a listed column, but the
+// velox-source builder encodes only the column itself or a FlatMap value, so
+// it would rebuild the others as a plain Array or Map.
+bool holdsNestedEncodedType(const std::shared_ptr<const Type>& column) {
+  // Every FlatMap key has the value kinds of the first key.
+  const auto& root =
+      column->isFlatMap() ? column->asFlatMap().childAt(0) : column;
   bool found{false};
   SchemaReader::traverseSchema(
-      type,
-      [&](uint32_t /*level*/,
+      root,
+      [&](uint32_t level,
           const Type& node,
           const SchemaReader::NodeInfo& /*info*/) {
-        found |= node.isSlidingWindowArray();
+        found |= level > 0 &&
+            (node.isArrayWithOffsets() || node.isSlidingWindowArray() ||
+             node.isSlidingWindowMap());
       });
   return found;
 }
@@ -1560,14 +1603,15 @@ bool hasSlidingWindowArray(const std::shared_ptr<const Type>& type) {
 // Classifies each projected top-level column of the source nimble Row by
 // `Kind` to build the encoding hints the velox-source
 // `buildProjectedNimbleType` overload requires: FlatMap → flatMapColumns,
-// ArrayWithOffsets → dictionaryArrayColumns, SlidingWindowMap →
-// deduplicatedMapColumns. Other kinds produce no entry (plain encoding). A
-// FlatMap whose values are ArrayWithOffsets or SlidingWindowMap also lands in
-// dictionaryArrayColumns or deduplicatedMapColumns, so that its projected keys
-// keep the value kind of the source streams. Columns outside the projection
-// need no entry, since the velox-source builder skips them. A projected column
-// that holds a SlidingWindowArray anywhere fails, even when its projected
-// subfields leave the SlidingWindowArray out.
+// ArrayWithOffsets → dictionaryArrayColumns, SlidingWindowArray →
+// slidingWindowArrayColumns, SlidingWindowMap → deduplicatedMapColumns. Other
+// kinds produce no entry (plain encoding). A FlatMap whose values are
+// ArrayWithOffsets, SlidingWindowArray or SlidingWindowMap also lands in
+// dictionaryArrayColumns, slidingWindowArrayColumns or deduplicatedMapColumns,
+// so that its projected keys keep the value kind of the source streams.
+// Columns outside the projection need no entry, since the velox-source builder
+// skips them. A projected column that holds any of these kinds anywhere else
+// fails, even when its projected subfields leave it out.
 // Internal helper of `buildProjectedNimbleType` (nimble-source overload).
 ColumnEncodings getColumnEncodings(
     const RowType& nimbleType,
@@ -1577,13 +1621,13 @@ ColumnEncodings getColumnEncodings(
     const auto& name = nimbleType.nameAt(columnIndex);
     const auto& column = nimbleType.childAt(columnIndex);
 
-    // TODO: Project SlidingWindowArray data. The velox-source builder takes
-    // each column's encoding from ColumnEncodings, which has no entry for this
-    // kind, so the projected schema would declare a plain Array over
-    // SlidingWindowArray streams.
-    if (hasSlidingWindowArray(column)) {
+    // A Hybrid FlatMap copies its value types from the file, so it keeps every
+    // encoding.
+    if (!column->isHybridFlatMap() && holdsNestedEncodedType(column)) {
       NIMBLE_NOT_IMPLEMENTED(
-          "Projection of SlidingWindowArray data is not supported: {}", name);
+          "Projection of a nested ArrayWithOffsets, SlidingWindowArray or "
+          "SlidingWindowMap is not supported: {}",
+          name);
     }
     switch (column->kind()) {
       case Kind::FlatMap: {
@@ -1594,6 +1638,8 @@ ColumnEncodings getColumnEncodings(
         const auto valueKind = column->asFlatMap().childAt(0)->kind();
         if (valueKind == Kind::ArrayWithOffsets) {
           encodings.dictionaryArrayColumns.insert(std::string(name));
+        } else if (valueKind == Kind::SlidingWindowArray) {
+          encodings.slidingWindowArrayColumns.insert(std::string(name));
         } else if (valueKind == Kind::SlidingWindowMap) {
           encodings.deduplicatedMapColumns.insert(std::string(name));
         }
@@ -1601,6 +1647,9 @@ ColumnEncodings getColumnEncodings(
       }
       case Kind::ArrayWithOffsets:
         encodings.dictionaryArrayColumns.insert(std::string(name));
+        break;
+      case Kind::SlidingWindowArray:
+        encodings.slidingWindowArrayColumns.insert(std::string(name));
         break;
       case Kind::SlidingWindowMap:
         encodings.deduplicatedMapColumns.insert(std::string(name));
