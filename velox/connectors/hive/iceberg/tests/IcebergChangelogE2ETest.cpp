@@ -336,7 +336,7 @@ TEST_F(IcebergChangelogE2ETest, rowdataSubfieldFilterThrows) {
   // dropping the predicate and returning incorrect results.
   common::SubfieldFilters filters;
   filters[common::Subfield("rowdata.id")] =
-      exec::lessThan(static_cast<int64_t>(50));
+      common::Filter::lessThan(static_cast<int64_t>(50));
   auto tableHandle = makeChangelogTableHandle(dataRowType_, std::move(filters));
 
   auto plan = exec::test::PlanBuilder()

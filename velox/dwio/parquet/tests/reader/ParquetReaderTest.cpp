@@ -1404,7 +1404,7 @@ TEST_F(ParquetReaderTest, parseRowArrayTest) {
 TEST_F(ParquetReaderTest, readSampleBigintRangeFilter) {
   // Read sample.parquet with the int filter "a BETWEEN 16 AND 20".
   FilterMap filters;
-  filters.insert({"a", exec::between(16, 20)});
+  filters.insert({"a", Filter::between(16, 20)});
   auto expected = makeRowVector({
       makeFlatVector<int64_t>(5, [](auto row) { return row + 16; }),
       makeFlatVector<double>(5, [](auto row) { return row + 16; }),
@@ -1431,7 +1431,7 @@ TEST_F(ParquetReaderTest, readSampleBigintValuesUsingBitmaskFilter) {
 TEST_F(ParquetReaderTest, readSampleEqualFilter) {
   // Read sample.parquet with the int filter "a = 16".
   FilterMap filters;
-  filters.insert({"a", exec::equal(16)});
+  filters.insert({"a", Filter::equal(16)});
 
   auto expected = makeRowVector({
       makeFlatVector<int64_t>(1, [](auto row) { return row + 16; }),
@@ -1445,7 +1445,7 @@ TEST_F(ParquetReaderTest, readSampleEqualFilter) {
 TEST_F(ParquetReaderTest, dateFilters) {
   // Read date.parquet with the date filter "date BETWEEN 5 AND 14".
   FilterMap filters;
-  filters.insert({"date", exec::between(5, 14)});
+  filters.insert({"date", Filter::between(5, 14)});
 
   auto expected = makeRowVector({
       makeFlatVector<int32_t>(10, [](auto row) { return row + 5; }),
@@ -1458,8 +1458,8 @@ TEST_F(ParquetReaderTest, dateFilters) {
 TEST_F(ParquetReaderTest, intMultipleFilters) {
   // Filter int BETWEEN 102 AND 120 AND bigint BETWEEN 900 AND 1006.
   FilterMap filters;
-  filters.insert({"int", exec::between(102, 120)});
-  filters.insert({"bigint", exec::between(900, 1006)});
+  filters.insert({"int", Filter::between(102, 120)});
+  filters.insert({"bigint", Filter::between(900, 1006)});
 
   auto expected = makeRowVector({
       makeFlatVector<int32_t>(5, [](auto row) { return row + 102; }),
@@ -1473,7 +1473,7 @@ TEST_F(ParquetReaderTest, intMultipleFilters) {
 TEST_F(ParquetReaderTest, doubleFilters) {
   // Read sample.parquet with the double filter "b < 10.0".
   FilterMap filters;
-  filters.insert({"b", exec::lessThanDouble(10.0)});
+  filters.insert({"b", Filter::lessThanDouble(10.0)});
 
   auto expected = makeRowVector({
       makeFlatVector<int64_t>(9, [](auto row) { return row + 1; }),
@@ -1485,7 +1485,7 @@ TEST_F(ParquetReaderTest, doubleFilters) {
   filters.clear();
 
   // Test "b <= 10.0".
-  filters.insert({"b", exec::lessThanOrEqualDouble(10.0)});
+  filters.insert({"b", Filter::lessThanOrEqualDouble(10.0)});
   expected = makeRowVector({
       makeFlatVector<int64_t>(10, [](auto row) { return row + 1; }),
       makeFlatVector<double>(10, [](auto row) { return row + 1; }),
@@ -1495,7 +1495,7 @@ TEST_F(ParquetReaderTest, doubleFilters) {
   filters.clear();
 
   // Test "b between 10.0 and 14.0".
-  filters.insert({"b", exec::betweenDouble(10.0, 14.0)});
+  filters.insert({"b", Filter::betweenDouble(10.0, 14.0)});
   expected = makeRowVector({
       makeFlatVector<int64_t>(5, [](auto row) { return row + 10; }),
       makeFlatVector<double>(5, [](auto row) { return row + 10; }),
@@ -1505,7 +1505,7 @@ TEST_F(ParquetReaderTest, doubleFilters) {
   filters.clear();
 
   // Test "b > 14.0".
-  filters.insert({"b", exec::greaterThanDouble(14.0)});
+  filters.insert({"b", Filter::greaterThanDouble(14.0)});
   expected = makeRowVector({
       makeFlatVector<int64_t>(6, [](auto row) { return row + 15; }),
       makeFlatVector<double>(6, [](auto row) { return row + 15; }),
@@ -1515,7 +1515,7 @@ TEST_F(ParquetReaderTest, doubleFilters) {
   filters.clear();
 
   // Test "b >= 14.0".
-  filters.insert({"b", exec::greaterThanOrEqualDouble(14.0)});
+  filters.insert({"b", Filter::greaterThanOrEqualDouble(14.0)});
   expected = makeRowVector({
       makeFlatVector<int64_t>(7, [](auto row) { return row + 14; }),
       makeFlatVector<double>(7, [](auto row) { return row + 14; }),
@@ -1528,7 +1528,7 @@ TEST_F(ParquetReaderTest, doubleFilters) {
 TEST_F(ParquetReaderTest, varcharFilters) {
   // Test "name < 'CANADA'".
   FilterMap filters;
-  filters.insert({"name", exec::lessThan("CANADA")});
+  filters.insert({"name", Filter::lessThan("CANADA")});
 
   auto expected = makeRowVector({
       makeFlatVector<int64_t>({0, 1, 2}),
@@ -1544,7 +1544,7 @@ TEST_F(ParquetReaderTest, varcharFilters) {
   filters.clear();
 
   // Test "name <= 'CANADA'".
-  filters.insert({"name", exec::lessThanOrEqual("CANADA")});
+  filters.insert({"name", Filter::lessThanOrEqual("CANADA")});
   expected = makeRowVector({
       makeFlatVector<int64_t>({0, 1, 2, 3}),
       makeFlatVector<std::string>({"ALGERIA", "ARGENTINA", "BRAZIL", "CANADA"}),
@@ -1555,7 +1555,7 @@ TEST_F(ParquetReaderTest, varcharFilters) {
   filters.clear();
 
   // Test "name > UNITED KINGDOM".
-  filters.insert({"name", exec::greaterThan("UNITED KINGDOM")});
+  filters.insert({"name", Filter::greaterThan("UNITED KINGDOM")});
   expected = makeRowVector({
       makeFlatVector<int64_t>({21, 24}),
       makeFlatVector<std::string>({"VIETNAM", "UNITED STATES"}),
@@ -1566,7 +1566,7 @@ TEST_F(ParquetReaderTest, varcharFilters) {
   filters.clear();
 
   // Test "name >= 'UNITED KINGDOM'".
-  filters.insert({"name", exec::greaterThanOrEqual("UNITED KINGDOM")});
+  filters.insert({"name", Filter::greaterThanOrEqual("UNITED KINGDOM")});
   expected = makeRowVector({
       makeFlatVector<int64_t>({21, 23, 24}),
       makeFlatVector<std::string>(
@@ -1578,7 +1578,7 @@ TEST_F(ParquetReaderTest, varcharFilters) {
   filters.clear();
 
   // Test "name = 'CANADA'".
-  filters.insert({"name", exec::equal("CANADA")});
+  filters.insert({"name", Filter::equal("CANADA")});
   expected = makeRowVector({
       makeFlatVector<int64_t>(1, [](auto row) { return row + 3; }),
       makeFlatVector<std::string>({"CANADA"}),
@@ -1589,7 +1589,8 @@ TEST_F(ParquetReaderTest, varcharFilters) {
   filters.clear();
 
   // Test "name IN ('CANADA', 'UNITED KINGDOM')".
-  filters.insert({"name", exec::in({std::string("CANADA"), "UNITED KINGDOM"})});
+  filters.insert(
+      {"name", Filter::in({std::string("CANADA"), "UNITED KINGDOM"})});
   expected = makeRowVector({
       makeFlatVector<int64_t>({3, 23}),
       makeFlatVector<std::string>({"CANADA", "UNITED KINGDOM"}),
@@ -1602,7 +1603,8 @@ TEST_F(ParquetReaderTest, varcharFilters) {
   // Test "name IN ('UNITED STATES', 'CANADA', 'INDIA', 'RUSSIA')".
   filters.insert(
       {"name",
-       exec::in({std::string("UNITED STATES"), "INDIA", "CANADA", "RUSSIA"})});
+       Filter::in(
+           {std::string("UNITED STATES"), "INDIA", "CANADA", "RUSSIA"})});
   expected = makeRowVector({
       makeFlatVector<int64_t>({3, 8, 22, 24}),
       makeFlatVector<std::string>(
@@ -1616,7 +1618,7 @@ TEST_F(ParquetReaderTest, varcharFilters) {
 
 TEST_F(ParquetReaderTest, readDifferentEncodingsWithFilter) {
   FilterMap filters;
-  filters.insert({"n_1", exec::equal(1)});
+  filters.insert({"n_1", Filter::equal(1)});
   auto rowType = ROW({"n_0", "n_1", "n_2"}, {INTEGER(), INTEGER(), VARCHAR()});
   auto expected = makeRowVector({
       makeFlatVector<int32_t>({1, 2, 3, 4, 1, 2, 3, 4, 6, 9}),
@@ -2261,7 +2263,7 @@ TEST_F(ParquetReaderTest, cheapestRepDefSource) {
 
   auto scanSpec = std::make_shared<ScanSpec>("");
   auto* targetSpec = scanSpec->getOrCreateChild(Subfield("target"));
-  targetSpec->setFilter(exec::isNotNull());
+  targetSpec->setFilter(Filter::isNotNull());
   targetSpec->setProjectOut(false);
   const auto source =
       syntheticRepDefSourceInfo(*reader, readerOptions, *scanSpec);
@@ -2277,7 +2279,7 @@ TEST_F(ParquetReaderTest, legacyRepDefSource) {
   auto reader = createReader("struct_of_array_of_array.parquet", readerOptions);
   auto scanSpec = std::make_shared<ScanSpec>("");
   auto* structSpec = scanSpec->getOrCreateChild(Subfield("test"));
-  structSpec->setFilter(exec::isNotNull());
+  structSpec->setFilter(Filter::isNotNull());
   structSpec->setProjectOut(false);
 
   const auto fileMetaData = reader->fileMetaData();
@@ -2342,7 +2344,7 @@ TEST_F(ParquetReaderTest, testEmptyV2DataPage) {
 
 TEST_F(ParquetReaderTest, parquet251) {
   FilterMap filters;
-  filters.insert({"str", exec::equal("2")});
+  filters.insert({"str", Filter::equal("2")});
   auto expected = makeRowVector({
       makeFlatVector<std::string>({"2"}),
   });
@@ -2654,7 +2656,7 @@ TEST_F(ParquetReaderTest, readNullTypeWithRequestedSchema) {
 
   auto scanSpec = makeScanSpec(rowType);
   scanSpec->getOrCreateChild(facebook::velox::common::Subfield("unknown"))
-      ->setFilter(exec::isNull());
+      ->setFilter(Filter::isNull());
   auto rowReaderOpts = makeRowReaderOpts(rowType);
   rowReaderOpts.setScanSpec(scanSpec);
   auto rowReader = reader->createRowReader(rowReaderOpts);
@@ -2721,10 +2723,10 @@ TEST_F(ParquetReaderTest, timestampFilters) {
       3, 31, 32, 127, 128, 255, 1'001, 2'047, 4'095};
   std::vector<std::unique_ptr<Filter>> filters;
   filters.push_back(
-      exec::between(Timestamp(-86'400, 1), Timestamp(50 * 86'400, 0), true));
+      Filter::between(Timestamp(-86'400, 1), Timestamp(50 * 86'400, 0), true));
   filters.push_back(
-      exec::between(Timestamp(-86'400, 1), Timestamp(50 * 86'400, 0), false));
-  filters.push_back(exec::isNotNull());
+      Filter::between(Timestamp(-86'400, 1), Timestamp(50 * 86'400, 0), false));
+  filters.push_back(Filter::isNotNull());
   filters.push_back(nullptr);
 
   for (bool hasNulls : {false, true}) {
@@ -2760,7 +2762,7 @@ TEST_F(ParquetReaderTest, timestampFilters) {
             auto reader = createReaderInMemory(sink);
             auto scanSpec = makeScanSpec(data->rowType());
             if (sparse) {
-              scanSpec->childByName("id")->setFilter(exec::in(rows));
+              scanSpec->childByName("id")->setFilter(Filter::in(rows));
             }
             auto* timestampSpec = scanSpec->childByName("col");
             if (filter) {

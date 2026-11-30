@@ -140,16 +140,16 @@ std::optional<int64_t> integralConstant(
   }
   const auto expectedKind = expectedType->kind();
   if (expectedKind == TypeKind::TINYINT) {
-    return singleValue<TypeTraits<TypeKind::TINYINT>::NativeType>(value);
+    return singleValue<int8_t>(value);
   }
   if (expectedKind == TypeKind::SMALLINT) {
-    return singleValue<TypeTraits<TypeKind::SMALLINT>::NativeType>(value);
+    return singleValue<int16_t>(value);
   }
   if (expectedKind == TypeKind::INTEGER) {
-    return singleValue<TypeTraits<TypeKind::INTEGER>::NativeType>(value);
+    return singleValue<int32_t>(value);
   }
   VELOX_CHECK_EQ(expectedKind, TypeKind::BIGINT);
-  return singleValue<TypeTraits<TypeKind::BIGINT>::NativeType>(value);
+  return singleValue<int64_t>(value);
 }
 
 std::unique_ptr<common::Filter> makeIntegralComparisonFilter(
@@ -168,7 +168,7 @@ std::unique_ptr<common::Filter> makeIntegralComparisonFilter(
       case ComparisonKind::kNeq:
       case ComparisonKind::kGt:
       case ComparisonKind::kGte:
-        return isNotNull();
+        return common::Filter::isNotNull();
       case ComparisonKind::kEq:
       case ComparisonKind::kLt:
       case ComparisonKind::kLte:
@@ -180,7 +180,7 @@ std::unique_ptr<common::Filter> makeIntegralComparisonFilter(
       case ComparisonKind::kNeq:
       case ComparisonKind::kLt:
       case ComparisonKind::kLte:
-        return isNotNull();
+        return common::Filter::isNotNull();
       case ComparisonKind::kEq:
       case ComparisonKind::kGt:
       case ComparisonKind::kGte:
@@ -190,17 +190,18 @@ std::unique_ptr<common::Filter> makeIntegralComparisonFilter(
 
   switch (comparison) {
     case ComparisonKind::kEq:
-      return equal(value);
+      return common::Filter::equal(value);
     case ComparisonKind::kNeq:
-      return bigintOr(lessThan(value), greaterThan(value));
+      return common::Filter::bigintOr(
+          common::Filter::lessThan(value), common::Filter::greaterThan(value));
     case ComparisonKind::kLt:
-      return lessThan(value);
+      return common::Filter::lessThan(value);
     case ComparisonKind::kLte:
-      return lessThanOrEqual(value);
+      return common::Filter::lessThanOrEqual(value);
     case ComparisonKind::kGt:
-      return greaterThan(value);
+      return common::Filter::greaterThan(value);
     case ComparisonKind::kGte:
-      return greaterThanOrEqual(value);
+      return common::Filter::greaterThanOrEqual(value);
   }
   VELOX_UNREACHABLE();
 }
@@ -225,8 +226,7 @@ std::optional<IntegralWideningCast> unwrapIntegralWideningCast(
   bool foundCast = false;
   // A widening integral cast chain is lossless and order-preserving, so the
   // comparison can be expressed exactly in the source column domain.
-  while (const auto* cast =
-             dynamic_cast<const core::CastTypedExpr*>(sourceExpr)) {
+  while (const auto* cast = sourceExpr->asUnchecked<core::CastTypedExpr>()) {
     const auto* castSourceType = cast->inputs()[0]->type().get();
     const auto* castTargetType = cast->type().get();
     if (cast->isTryCast() || castSourceType == nullptr ||
@@ -257,49 +257,11 @@ std::unique_ptr<common::Filter> makeIntegralWideningCastFilter(
   if (constant->isNullAt(0)) {
     return std::make_unique<common::AlwaysFalse>();
   }
-  auto value = integralConstant(constant, cast.targetType);
-  if (!value.has_value()) {
-    return nullptr;
+  if (auto value = integralConstant(constant, cast.targetType)) {
+    return makeIntegralComparisonFilter(comparison, *value, cast.sourceType);
   }
-  return makeIntegralComparisonFilter(comparison, *value, cast.sourceType);
-}
 
-bool isBigintRange(const std::unique_ptr<common::Filter>& filter) {
-  return filter->is(common::FilterKind::kBigintRange);
-}
-
-bool isBigintMultiRange(const std::unique_ptr<common::Filter>& filter) {
-  return filter->is(common::FilterKind::kBigintMultiRange);
-}
-
-bool isNegatedBigintRange(const std::unique_ptr<common::Filter>& filter) {
-  return filter->is(common::FilterKind::kNegatedBigintRange);
-}
-
-bool isBytesValues(const std::unique_ptr<common::Filter>& filter) {
-  return filter->is(common::FilterKind::kBytesValues);
-}
-
-bool isBytesRange(const std::unique_ptr<common::Filter>& filter) {
-  return filter->is(common::FilterKind::kBytesRange);
-}
-
-bool isSingleValueBytesRange(const std::unique_ptr<common::Filter>& filter) {
-  if (!isBytesRange(filter)) {
-    return false;
-  }
-  const auto* bytesRange = filter->as<common::BytesRange>();
-  return bytesRange->isSingleValue();
-}
-
-template <typename T, typename U>
-std::unique_ptr<T> asUniquePtr(std::unique_ptr<U> ptr) {
-  return std::unique_ptr<T>(static_cast<T*>(ptr.release()));
-}
-
-std::unique_ptr<common::BigintRange> asBigintRange(
-    std::unique_ptr<common::Filter>& ptr) {
-  return asUniquePtr<common::BigintRange>(std::move(ptr));
+  return nullptr;
 }
 
 // Builds an IN (or NOT IN) filter from the collected non-NULL 'values'.
@@ -318,9 +280,9 @@ finishInFilter(std::vector<T> values, bool hasNull, bool negated) {
     if (hasNull) {
       return std::make_unique<common::AlwaysFalse>();
     }
-    return notIn(values);
+    return common::Filter::notIn(values);
   }
-  return in(values);
+  return common::Filter::in(values);
 }
 
 template <typename T>
@@ -412,62 +374,6 @@ std::unique_ptr<common::Filter> toVarcharIn(
 
 } // namespace
 
-namespace {
-std::unique_ptr<common::Filter> bigintOrImpl(
-    std::vector<std::unique_ptr<common::Filter>> inputs,
-    bool nullAllowed) {
-  std::vector<std::unique_ptr<common::BigintRange>> ranges;
-  for (auto& input : inputs) {
-    if (input->kind() == common::FilterKind::kIsNull) {
-      nullAllowed = true;
-    } else if (input->kind() != common::FilterKind::kAlwaysFalse) {
-      VELOX_CHECK(
-          isBigintRange(input),
-          "Expected BigintRange filter, got: {}",
-          input->toString());
-      ranges.emplace_back(asBigintRange(input));
-    }
-  }
-  if (ranges.empty()) {
-    if (nullAllowed) {
-      return std::make_unique<common::IsNull>();
-    }
-    return std::make_unique<common::AlwaysFalse>();
-  }
-  if (ranges.size() == 1) {
-    if (nullAllowed) {
-      return std::make_unique<common::BigintRange>(
-          ranges[0]->lower(), ranges[0]->upper(), true);
-    }
-    return std::move(ranges[0]);
-  }
-  return std::make_unique<common::BigintMultiRange>(
-      std::move(ranges), nullAllowed);
-}
-} // namespace
-
-std::unique_ptr<common::Filter> bigintOr(
-    std::unique_ptr<common::Filter> a,
-    std::unique_ptr<common::Filter> b,
-    bool nullAllowed) {
-  std::vector<std::unique_ptr<common::Filter>> inputs;
-  inputs.emplace_back(std::move(a));
-  inputs.emplace_back(std::move(b));
-  return bigintOrImpl(std::move(inputs), nullAllowed);
-}
-
-std::unique_ptr<common::Filter> bigintOr(
-    std::unique_ptr<common::Filter> a,
-    std::unique_ptr<common::Filter> b,
-    std::unique_ptr<common::Filter> c,
-    bool nullAllowed) {
-  std::vector<std::unique_ptr<common::Filter>> inputs;
-  inputs.emplace_back(std::move(a));
-  inputs.emplace_back(std::move(b));
-  inputs.emplace_back(std::move(c));
-  return bigintOrImpl(std::move(inputs), nullAllowed);
-}
-
 std::shared_ptr<ExprToSubfieldFilterParser>
     ExprToSubfieldFilterParser::parser_ =
         std::make_shared<PrestoExprToSubfieldFilterParser>();
@@ -479,11 +385,13 @@ ExprToSubfieldFilterParser::leafToSubfieldFilter(
     bool negated) {
   common::Subfield subfield;
   if (expr.type()->isBoolean() && toSubfield(&expr, subfield)) {
-    return std::make_pair(std::move(subfield), boolEqual(!negated));
+    return std::make_pair(
+        std::move(subfield), common::Filter::boolEqual(!negated));
   }
 
-  if (auto* call = dynamic_cast<const core::CallTypedExpr*>(&expr)) {
-    return leafCallToSubfieldFilter(*call, evaluator, negated);
+  if (expr.isCallKind()) {
+    return leafCallToSubfieldFilter(
+        *expr.asUnchecked<core::CallTypedExpr>(), evaluator, negated);
   }
   return std::nullopt;
 }
@@ -534,9 +442,8 @@ double getPrestoSampleRate(
             FunctionCanonicalName::kRand)) {
     return -1;
   }
-  auto* rate =
-      dynamic_cast<const core::ConstantTypedExpr*>(call->inputs()[1].get());
-  if (!(rate && rate->type()->kind() == TypeKind::DOUBLE)) {
+  auto* rate = call->inputs()[1]->asUnchecked<core::ConstantTypedExpr>();
+  if (!(rate && rate->type()->isDouble())) {
     return -1;
   }
   return std::max(0.0, std::min(1.0, rate->value().value<double>()));
@@ -569,10 +476,10 @@ core::TypedExprPtr extractFilters(
     }
   }
 
-  auto* call = dynamic_cast<const core::CallTypedExpr*>(expr.get());
-  if (call == nullptr) {
+  if (!expr->isCallKind()) {
     return expr;
   }
+  const auto* call = expr->asUnchecked<core::CallTypedExpr>();
 
   if (isNotExpr(expr, call, evaluator)) {
     auto inner = extractFilters(
@@ -629,8 +536,7 @@ core::TypedExprPtr extractFilters(
     }
 
     if (!disjuncts.empty()) {
-      auto filter =
-          ExprToSubfieldFilterParser::makeOrFilter(std::move(disjuncts));
+      auto filter = common::Filter::makeOr(std::move(disjuncts));
 
       if (filter == nullptr) {
         return expr;
@@ -677,21 +583,20 @@ bool ExprToSubfieldFilterParser::toSubfield(
     common::Subfield& subfield) {
   std::vector<std::unique_ptr<common::Subfield::PathElement>> path;
   for (auto* current = field;;) {
-    if (auto* fieldAccess =
-            dynamic_cast<const core::FieldAccessTypedExpr*>(current)) {
+    if (current->isFieldAccessKind()) {
       path.push_back(
-          std::make_unique<common::Subfield::NestedField>(fieldAccess->name()));
-    } else if (
-        auto* dereference =
-            dynamic_cast<const core::DereferenceTypedExpr*>(current)) {
-      const auto& name = dereference->name();
+          std::make_unique<common::Subfield::NestedField>(
+              current->asUnchecked<core::FieldAccessTypedExpr>()->name()));
+    } else if (current->isDereferenceKind()) {
+      const auto& name =
+          current->asUnchecked<core::DereferenceTypedExpr>()->name();
       // When the field name is empty string, it typically means that the
       // field name was not set in the parent type.
       if (name.empty()) {
         return false;
       }
       path.push_back(std::make_unique<common::Subfield::NestedField>(name));
-    } else if (dynamic_cast<const core::InputTypedExpr*>(current) == nullptr) {
+    } else if (!current->isInputKind()) {
       return false;
     } else {
       break;
@@ -739,14 +644,14 @@ std::unique_ptr<common::Filter> ExprToSubfieldFilterParser::makeNotEqualFilter(
 
   if (typeKind == TypeKind::TINYINT || typeKind == TypeKind::SMALLINT ||
       typeKind == TypeKind::INTEGER || typeKind == TypeKind::BIGINT) {
-    if (lessThanFilter->kind() == common::FilterKind::kAlwaysFalse) {
+    if (lessThanFilter->is(common::FilterKind::kAlwaysFalse)) {
       return greaterThanFilter;
     }
-    if (greaterThanFilter->kind() == common::FilterKind::kAlwaysFalse) {
+    if (greaterThanFilter->is(common::FilterKind::kAlwaysFalse)) {
       return lessThanFilter;
     }
-    VELOX_CHECK(isBigintRange(lessThanFilter));
-    VELOX_CHECK(isBigintRange(greaterThanFilter));
+    VELOX_CHECK(lessThanFilter->is(common::FilterKind::kBigintRange));
+    VELOX_CHECK(greaterThanFilter->is(common::FilterKind::kBigintRange));
     const auto excluded =
         lessThanFilter->as<common::BigintRange>()->upper() + 1;
     return std::make_unique<common::NegatedBigintRange>(
@@ -754,12 +659,12 @@ std::unique_ptr<common::Filter> ExprToSubfieldFilterParser::makeNotEqualFilter(
   }
 
   VELOX_NYI_CHECK_NE(typeKind, TypeKind::HUGEINT);
-  if (lessThanFilter->kind() == common::FilterKind::kAlwaysFalse ||
-      lessThanFilter->kind() == common::FilterKind::kIsNull) {
+  if (lessThanFilter->is(common::FilterKind::kAlwaysFalse) ||
+      lessThanFilter->is(common::FilterKind::kIsNull)) {
     return greaterThanFilter;
   }
-  if (greaterThanFilter->kind() == common::FilterKind::kAlwaysFalse ||
-      greaterThanFilter->kind() == common::FilterKind::kIsNull) {
+  if (greaterThanFilter->is(common::FilterKind::kAlwaysFalse) ||
+      greaterThanFilter->is(common::FilterKind::kIsNull)) {
     return lessThanFilter;
   }
   std::vector<std::unique_ptr<common::Filter>> filters;
@@ -782,21 +687,21 @@ std::unique_ptr<common::Filter> ExprToSubfieldFilterParser::makeEqualFilter(
   }
   switch (value->typeKind()) {
     case TypeKind::BOOLEAN:
-      return boolEqual(singleValue<bool>(value));
+      return common::Filter::boolEqual(singleValue<bool>(value));
     case TypeKind::TINYINT:
-      return equal(singleValue<int8_t>(value));
+      return common::Filter::equal(singleValue<int8_t>(value));
     case TypeKind::SMALLINT:
-      return equal(singleValue<int16_t>(value));
+      return common::Filter::equal(singleValue<int16_t>(value));
     case TypeKind::INTEGER:
-      return equal(singleValue<int32_t>(value));
+      return common::Filter::equal(singleValue<int32_t>(value));
     case TypeKind::BIGINT:
-      return equal(singleValue<int64_t>(value));
+      return common::Filter::equal(singleValue<int64_t>(value));
     case TypeKind::HUGEINT:
-      return equalHugeint(singleValue<int128_t>(value));
+      return common::Filter::equalHugeint(singleValue<int128_t>(value));
     case TypeKind::VARCHAR:
-      return equal(std::string(singleValue<StringView>(value)));
+      return common::Filter::equal(std::string(singleValue<StringView>(value)));
     case TypeKind::TIMESTAMP:
-      return equal(singleValue<Timestamp>(value));
+      return common::Filter::equal(singleValue<Timestamp>(value));
     default:
       return nullptr;
   }
@@ -816,23 +721,24 @@ ExprToSubfieldFilterParser::makeGreaterThanFilter(
   }
   switch (lower->typeKind()) {
     case TypeKind::TINYINT:
-      return greaterThan(singleValue<int8_t>(lower));
+      return common::Filter::greaterThan(singleValue<int8_t>(lower));
     case TypeKind::SMALLINT:
-      return greaterThan(singleValue<int16_t>(lower));
+      return common::Filter::greaterThan(singleValue<int16_t>(lower));
     case TypeKind::INTEGER:
-      return greaterThan(singleValue<int32_t>(lower));
+      return common::Filter::greaterThan(singleValue<int32_t>(lower));
     case TypeKind::BIGINT:
-      return greaterThan(singleValue<int64_t>(lower));
+      return common::Filter::greaterThan(singleValue<int64_t>(lower));
     case TypeKind::HUGEINT:
-      return greaterThanHugeint(singleValue<int128_t>(lower));
+      return common::Filter::greaterThanHugeint(singleValue<int128_t>(lower));
     case TypeKind::DOUBLE:
-      return greaterThanDouble(singleValue<double>(lower));
+      return common::Filter::greaterThanDouble(singleValue<double>(lower));
     case TypeKind::REAL:
-      return greaterThanFloat(singleValue<float>(lower));
+      return common::Filter::greaterThanFloat(singleValue<float>(lower));
     case TypeKind::VARCHAR:
-      return greaterThan(std::string(singleValue<StringView>(lower)));
+      return common::Filter::greaterThan(
+          std::string(singleValue<StringView>(lower)));
     case TypeKind::TIMESTAMP:
-      return greaterThan(singleValue<Timestamp>(lower));
+      return common::Filter::greaterThan(singleValue<Timestamp>(lower));
     default:
       return nullptr;
   }
@@ -851,23 +757,24 @@ std::unique_ptr<common::Filter> ExprToSubfieldFilterParser::makeLessThanFilter(
   }
   switch (upper->typeKind()) {
     case TypeKind::TINYINT:
-      return lessThan(singleValue<int8_t>(upper));
+      return common::Filter::lessThan(singleValue<int8_t>(upper));
     case TypeKind::SMALLINT:
-      return lessThan(singleValue<int16_t>(upper));
+      return common::Filter::lessThan(singleValue<int16_t>(upper));
     case TypeKind::INTEGER:
-      return lessThan(singleValue<int32_t>(upper));
+      return common::Filter::lessThan(singleValue<int32_t>(upper));
     case TypeKind::BIGINT:
-      return lessThan(singleValue<int64_t>(upper));
+      return common::Filter::lessThan(singleValue<int64_t>(upper));
     case TypeKind::HUGEINT:
-      return lessThanHugeint(singleValue<int128_t>(upper));
+      return common::Filter::lessThanHugeint(singleValue<int128_t>(upper));
     case TypeKind::DOUBLE:
-      return lessThanDouble(singleValue<double>(upper));
+      return common::Filter::lessThanDouble(singleValue<double>(upper));
     case TypeKind::REAL:
-      return lessThanFloat(singleValue<float>(upper));
+      return common::Filter::lessThanFloat(singleValue<float>(upper));
     case TypeKind::VARCHAR:
-      return lessThan(std::string(singleValue<StringView>(upper)));
+      return common::Filter::lessThan(
+          std::string(singleValue<StringView>(upper)));
     case TypeKind::TIMESTAMP:
-      return lessThan(singleValue<Timestamp>(upper));
+      return common::Filter::lessThan(singleValue<Timestamp>(upper));
     default:
       return nullptr;
   }
@@ -887,23 +794,25 @@ ExprToSubfieldFilterParser::makeLessThanOrEqualFilter(
   }
   switch (upper->typeKind()) {
     case TypeKind::TINYINT:
-      return lessThanOrEqual(singleValue<int8_t>(upper));
+      return common::Filter::lessThanOrEqual(singleValue<int8_t>(upper));
     case TypeKind::SMALLINT:
-      return lessThanOrEqual(singleValue<int16_t>(upper));
+      return common::Filter::lessThanOrEqual(singleValue<int16_t>(upper));
     case TypeKind::INTEGER:
-      return lessThanOrEqual(singleValue<int32_t>(upper));
+      return common::Filter::lessThanOrEqual(singleValue<int32_t>(upper));
     case TypeKind::BIGINT:
-      return lessThanOrEqual(singleValue<int64_t>(upper));
+      return common::Filter::lessThanOrEqual(singleValue<int64_t>(upper));
     case TypeKind::HUGEINT:
-      return lessThanOrEqualHugeint(singleValue<int128_t>(upper));
+      return common::Filter::lessThanOrEqualHugeint(
+          singleValue<int128_t>(upper));
     case TypeKind::DOUBLE:
-      return lessThanOrEqualDouble(singleValue<double>(upper));
+      return common::Filter::lessThanOrEqualDouble(singleValue<double>(upper));
     case TypeKind::REAL:
-      return lessThanOrEqualFloat(singleValue<float>(upper));
+      return common::Filter::lessThanOrEqualFloat(singleValue<float>(upper));
     case TypeKind::VARCHAR:
-      return lessThanOrEqual(std::string(singleValue<StringView>(upper)));
+      return common::Filter::lessThanOrEqual(
+          std::string(singleValue<StringView>(upper)));
     case TypeKind::TIMESTAMP:
-      return lessThanOrEqual(singleValue<Timestamp>(upper));
+      return common::Filter::lessThanOrEqual(singleValue<Timestamp>(upper));
     default:
       return nullptr;
   }
@@ -923,23 +832,26 @@ ExprToSubfieldFilterParser::makeGreaterThanOrEqualFilter(
   }
   switch (lower->typeKind()) {
     case TypeKind::TINYINT:
-      return greaterThanOrEqual(singleValue<int8_t>(lower));
+      return common::Filter::greaterThanOrEqual(singleValue<int8_t>(lower));
     case TypeKind::SMALLINT:
-      return greaterThanOrEqual(singleValue<int16_t>(lower));
+      return common::Filter::greaterThanOrEqual(singleValue<int16_t>(lower));
     case TypeKind::INTEGER:
-      return greaterThanOrEqual(singleValue<int32_t>(lower));
+      return common::Filter::greaterThanOrEqual(singleValue<int32_t>(lower));
     case TypeKind::BIGINT:
-      return greaterThanOrEqual(singleValue<int64_t>(lower));
+      return common::Filter::greaterThanOrEqual(singleValue<int64_t>(lower));
     case TypeKind::HUGEINT:
-      return greaterThanOrEqualHugeint(singleValue<int128_t>(lower));
+      return common::Filter::greaterThanOrEqualHugeint(
+          singleValue<int128_t>(lower));
     case TypeKind::DOUBLE:
-      return greaterThanOrEqualDouble(singleValue<double>(lower));
+      return common::Filter::greaterThanOrEqualDouble(
+          singleValue<double>(lower));
     case TypeKind::REAL:
-      return greaterThanOrEqualFloat(singleValue<float>(lower));
+      return common::Filter::greaterThanOrEqualFloat(singleValue<float>(lower));
     case TypeKind::VARCHAR:
-      return greaterThanOrEqual(std::string(singleValue<StringView>(lower)));
+      return common::Filter::greaterThanOrEqual(
+          std::string(singleValue<StringView>(lower)));
     case TypeKind::TIMESTAMP:
-      return greaterThanOrEqual(singleValue<Timestamp>(lower));
+      return common::Filter::greaterThanOrEqual(singleValue<Timestamp>(lower));
     default:
       return nullptr;
   }
@@ -1030,421 +942,45 @@ std::unique_ptr<common::Filter> ExprToSubfieldFilterParser::makeBetweenFilter(
   switch (lower->typeKind()) {
     case TypeKind::INTEGER:
       if (negated) {
-        return notBetween(
+        return common::Filter::notBetween(
             singleValue<int32_t>(lower), singleValue<int32_t>(upper));
       }
-      return between(singleValue<int32_t>(lower), singleValue<int32_t>(upper));
+      return common::Filter::between(
+          singleValue<int32_t>(lower), singleValue<int32_t>(upper));
     case TypeKind::BIGINT:
       if (negated) {
-        return notBetween(
+        return common::Filter::notBetween(
             singleValue<int64_t>(lower), singleValue<int64_t>(upper));
       }
-      return between(singleValue<int64_t>(lower), singleValue<int64_t>(upper));
+      return common::Filter::between(
+          singleValue<int64_t>(lower), singleValue<int64_t>(upper));
     case TypeKind::DOUBLE:
       return negated
           ? nullptr
-          : betweenDouble(
+          : common::Filter::betweenDouble(
                 singleValue<double>(lower), singleValue<double>(upper));
     case TypeKind::REAL:
       return negated
           ? nullptr
-          : betweenFloat(singleValue<float>(lower), singleValue<float>(upper));
+          : common::Filter::betweenFloat(
+                singleValue<float>(lower), singleValue<float>(upper));
     case TypeKind::VARCHAR:
       if (negated) {
-        return notBetween(
+        return common::Filter::notBetween(
             std::string(singleValue<StringView>(lower)),
             std::string(singleValue<StringView>(upper)));
       }
-      return between(
+      return common::Filter::between(
           std::string(singleValue<StringView>(lower)),
           std::string(singleValue<StringView>(upper)));
     case TypeKind::TIMESTAMP:
       return negated
           ? nullptr
-          : between(
+          : common::Filter::between(
                 singleValue<Timestamp>(lower), singleValue<Timestamp>(upper));
     default:
       return nullptr;
   }
-}
-
-namespace {
-
-bool isNullAllowed(
-    const std::vector<std::unique_ptr<common::Filter>>& disjuncts) {
-  return std::any_of(
-      disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
-        return filter->nullAllowed();
-      });
-}
-
-// Combines overlapping ranges into one using OR semantic. Returns nullptr if
-// ranges do not overlap. Ignores nullAllowed flag.
-// @pre a.lower() <= b.lower()
-std::unique_ptr<common::BigintRange> tryMergeOverlappingRanges(
-    const common::BigintRange& a,
-    const common::BigintRange& b,
-    bool& alwaysTrue) {
-  static constexpr auto kMax = std::numeric_limits<int64_t>::max();
-  static constexpr auto kMin = std::numeric_limits<int64_t>::min();
-
-  if (a.upper() == kMax || a.upper() + 1 >= b.lower()) {
-    if (a.lower() == kMin && (a.upper() == kMax || b.upper() == kMax)) {
-      alwaysTrue = true;
-      return nullptr;
-    }
-
-    return std::make_unique<common::BigintRange>(
-        a.lower(), std::max(a.upper(), b.upper()), /*nullAllowed=*/false);
-  }
-  return nullptr;
-}
-
-// Returns a single range that represents "a OR b" or nullptr if no such range
-// exists.
-// @pre a.lower() <= b.lower()
-template <typename T>
-std::unique_ptr<common::FloatingPointRange<T>> tryMergeOverlappingRanges(
-    const common::FloatingPointRange<T>& a,
-    const common::FloatingPointRange<T>& b,
-    bool& alwaysTrue) {
-  if (!a.upperUnbounded() && !b.lowerUnbounded() &&
-      (a.upper() < b.lower() ||
-       (a.upper() == b.lower() && a.upperExclusive() && b.lowerExclusive()))) {
-    return nullptr;
-  }
-
-  const bool lowerUnbounded = a.lowerUnbounded() || b.lowerUnbounded();
-  const bool upperUnbounded = a.upperUnbounded() || b.upperUnbounded();
-
-  const T lower = lowerUnbounded ? std::numeric_limits<T>::lowest()
-                                 : std::min(a.lower(), b.lower());
-
-  bool lowerExclusive = lowerUnbounded;
-  if (!lowerUnbounded) {
-    if (a.lower() < b.lower()) {
-      lowerExclusive = a.lowerExclusive();
-    } else {
-      lowerExclusive = a.lowerExclusive() && b.lowerExclusive();
-    }
-  }
-
-  const T upper = upperUnbounded ? std::numeric_limits<T>::max()
-                                 : std::max(a.upper(), b.upper());
-
-  bool upperExclusive = upperUnbounded;
-  if (!upperUnbounded) {
-    if (a.upper() > b.upper()) {
-      upperExclusive = a.upperExclusive();
-    } else if (a.upper() < b.upper()) {
-      upperExclusive = b.upperExclusive();
-    } else {
-      upperExclusive = a.upperExclusive() && b.upperExclusive();
-    }
-  }
-
-  if (lowerUnbounded && upperUnbounded) {
-    alwaysTrue = true;
-    return nullptr;
-  }
-
-  return std::make_unique<common::FloatingPointRange<T>>(
-      lower,
-      lowerUnbounded,
-      lowerExclusive,
-      upper,
-      upperUnbounded,
-      upperExclusive,
-      /*nullAllowed=*/false);
-}
-
-template <typename T, typename TToMultiRange>
-std::unique_ptr<common::Filter> mergeOverlappingDisjuncts(
-    std::vector<std::unique_ptr<T>>& ranges,
-    bool nullAllowed,
-    const TToMultiRange& toMultiRange) {
-  std::vector<std::unique_ptr<T>> newRanges;
-  newRanges.emplace_back(asUniquePtr<T>(ranges.front()->clone(nullAllowed)));
-
-  for (auto i = 1; i < ranges.size(); i++) {
-    bool alwaysTrue = false;
-    if (auto merged = tryMergeOverlappingRanges(
-            *newRanges.back(), *ranges[i], alwaysTrue)) {
-      newRanges.back() = std::move(merged);
-    } else {
-      if (alwaysTrue) {
-        if (nullAllowed) {
-          return std::make_unique<common::AlwaysTrue>();
-        }
-        return isNotNull();
-      }
-      newRanges.emplace_back(std::move(ranges[i]));
-    }
-  }
-
-  if (newRanges.size() == 1) {
-    return newRanges.front()->clone(nullAllowed);
-  }
-
-  return toMultiRange(newRanges, nullAllowed);
-}
-
-std::unique_ptr<common::Filter> tryMergeBigintRanges(
-    std::vector<std::unique_ptr<common::Filter>>& disjuncts) {
-  // Check if all filters are single-value equalities: a = 5. Convert these to
-  // an IN list.
-  if (std::all_of(disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
-        return isBigintRange(filter) &&
-            filter->template as<common::BigintRange>()->isSingleValue();
-      })) {
-    std::vector<int64_t> values;
-    values.reserve(disjuncts.size());
-
-    for (auto& filter : disjuncts) {
-      values.emplace_back(filter->as<common::BigintRange>()->lower());
-    }
-
-    std::sort(values.begin(), values.end());
-    values.erase(std::unique(values.begin(), values.end()), values.end());
-    return common::createBigintValues(values, isNullAllowed(disjuncts));
-  }
-
-  if (!std::all_of(disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
-        return isBigintRange(filter) || isBigintMultiRange(filter) ||
-            isNegatedBigintRange(filter);
-      })) {
-    return nullptr;
-  }
-
-  const bool nullAllowed = isNullAllowed(disjuncts);
-
-  std::vector<std::unique_ptr<common::BigintRange>> ranges;
-  for (auto& filter : disjuncts) {
-    if (isBigintRange(filter)) {
-      ranges.emplace_back(asBigintRange(filter));
-    } else if (isBigintMultiRange(filter)) {
-      for (const auto& range :
-           filter->as<common::BigintMultiRange>()->ranges()) {
-        ranges.emplace_back(std::make_unique<common::BigintRange>(*range));
-      }
-    } else {
-      const auto* negatedRange = filter->as<common::NegatedBigintRange>();
-      if (negatedRange->lower() > std::numeric_limits<int64_t>::min()) {
-        ranges.emplace_back(
-            std::make_unique<common::BigintRange>(
-                std::numeric_limits<int64_t>::min(),
-                negatedRange->lower() - 1,
-                false));
-      }
-      if (negatedRange->upper() < std::numeric_limits<int64_t>::max()) {
-        ranges.emplace_back(
-            std::make_unique<common::BigintRange>(
-                negatedRange->upper() + 1,
-                std::numeric_limits<int64_t>::max(),
-                false));
-      }
-    }
-  }
-
-  if (ranges.empty()) {
-    if (nullAllowed) {
-      return isNull();
-    }
-    return std::make_unique<common::AlwaysFalse>();
-  }
-
-  std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
-    return a->lower() < b->lower();
-  });
-
-  return mergeOverlappingDisjuncts(
-      ranges, nullAllowed, [](auto& newRanges, bool nullAllowed) {
-        return std::make_unique<common::BigintMultiRange>(
-            std::move(newRanges), nullAllowed);
-      });
-}
-
-template <typename T>
-std::unique_ptr<common::Filter> tryMergeFloatingPointRanges(
-    std::vector<std::unique_ptr<common::Filter>>& disjuncts) {
-  constexpr auto filterKind = std::is_same_v<T, double>
-      ? common::FilterKind::kDoubleRange
-      : common::FilterKind::kFloatRange;
-
-  if (!std::all_of(disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
-        return filter->is(filterKind);
-      })) {
-    return nullptr;
-  }
-
-  const bool nullAllowed = isNullAllowed(disjuncts);
-
-  std::vector<std::unique_ptr<common::FloatingPointRange<T>>> ranges;
-  ranges.reserve(disjuncts.size());
-  for (auto& filter : disjuncts) {
-    ranges.emplace_back(
-        asUniquePtr<common::FloatingPointRange<T>>(std::move(filter)));
-  }
-
-  std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
-    if (a->lowerUnbounded() && b->lowerUnbounded()) {
-      return false;
-    }
-
-    if (a->lowerUnbounded()) {
-      return true;
-    }
-
-    if (b->lowerUnbounded()) {
-      return false;
-    }
-
-    return a->lower() < b->lower();
-  });
-
-  return mergeOverlappingDisjuncts(
-      ranges, nullAllowed, [](auto& newRanges, bool nullAllowed) {
-        std::vector<std::unique_ptr<common::Filter>> filters;
-        filters.reserve(newRanges.size());
-        for (auto& range : newRanges) {
-          filters.emplace_back(std::move(range));
-        }
-        return std::make_unique<common::MultiRange>(
-            std::move(filters), nullAllowed);
-      });
-}
-
-std::unique_ptr<common::Filter> tryMergeBytesRanges(
-    std::vector<std::unique_ptr<common::Filter>>& disjuncts) {
-  if (!std::all_of(disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
-        return isBytesRange(filter);
-      })) {
-    return nullptr;
-  }
-
-  const bool nullAllowed = isNullAllowed(disjuncts);
-  std::sort(
-      disjuncts.begin(), disjuncts.end(), [](const auto& lhs, const auto& rhs) {
-        const auto* lhsRange = lhs->template as<common::BytesRange>();
-        const auto* rhsRange = rhs->template as<common::BytesRange>();
-        if (lhsRange->isLowerUnbounded() && rhsRange->isLowerUnbounded()) {
-          return false;
-        }
-        if (lhsRange->isLowerUnbounded()) {
-          return true;
-        }
-        if (rhsRange->isLowerUnbounded()) {
-          return false;
-        }
-        return lhsRange->lower() < rhsRange->lower();
-      });
-  return std::make_unique<common::MultiRange>(
-      std::move(disjuncts), nullAllowed);
-}
-
-std::unique_ptr<common::Filter> tryMergeBytesValues(
-    std::vector<std::unique_ptr<common::Filter>>& disjuncts) {
-  if (!std::all_of(disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
-        return isBytesValues(filter) || isSingleValueBytesRange(filter);
-      })) {
-    return nullptr;
-  }
-
-  const bool nullAllowed = isNullAllowed(disjuncts);
-
-  std::vector<std::string> values;
-  for (auto& filter : disjuncts) {
-    if (isBytesValues(filter)) {
-      const auto* bytesValues = filter->as<common::BytesValues>();
-      for (const auto& value : bytesValues->values()) {
-        values.push_back(value);
-      }
-    } else {
-      const auto* bytesRange = filter->as<common::BytesRange>();
-      values.push_back(bytesRange->lower());
-    }
-  }
-
-  return std::make_unique<common::BytesValues>(values, nullAllowed);
-}
-
-} // namespace
-
-// static
-std::unique_ptr<common::Filter> ExprToSubfieldFilterParser::makeOrFilter(
-    std::vector<std::unique_ptr<common::Filter>> disjuncts) {
-  VELOX_CHECK_GE(disjuncts.size(), 2);
-
-  if (std::any_of(disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
-        return filter->is(common::FilterKind::kAlwaysTrue);
-      })) {
-    return alwaysTrue();
-  }
-
-  disjuncts.erase(
-      std::remove_if(
-          disjuncts.begin(),
-          disjuncts.end(),
-          [](const auto& filter) {
-            return filter->is(common::FilterKind::kAlwaysFalse);
-          }),
-      disjuncts.end());
-  if (disjuncts.empty()) {
-    return std::make_unique<common::AlwaysFalse>();
-  }
-  if (disjuncts.size() == 1) {
-    return std::move(disjuncts.front());
-  }
-
-  const auto firstNotNull =
-      std::find_if(disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
-        return filter->is(common::FilterKind::kIsNotNull);
-      });
-  if (firstNotNull != disjuncts.end()) {
-    if (std::any_of(disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
-          return filter->testNull();
-        })) {
-      return alwaysTrue();
-    }
-    return isNotNull();
-  }
-
-  const auto firstNull = std::remove_if(
-      disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
-        return filter->is(common::FilterKind::kIsNull);
-      });
-  if (firstNull != disjuncts.end()) {
-    disjuncts.erase(firstNull, disjuncts.end());
-    if (disjuncts.empty()) {
-      return isNull();
-    }
-    if (disjuncts.size() == 1) {
-      return disjuncts.front()->clone(true);
-    }
-    disjuncts.front() = disjuncts.front()->clone(true);
-  }
-
-  if (auto merged = tryMergeBigintRanges(disjuncts)) {
-    return merged;
-  }
-
-  if (auto merged = tryMergeFloatingPointRanges<double>(disjuncts)) {
-    return merged;
-  }
-
-  if (auto merged = tryMergeFloatingPointRanges<float>(disjuncts)) {
-    return merged;
-  }
-
-  if (auto merged = tryMergeBytesValues(disjuncts)) {
-    return merged;
-  }
-
-  if (auto merged = tryMergeBytesRanges(disjuncts)) {
-    return merged;
-  }
-
-  return nullptr;
 }
 
 namespace {
@@ -1573,9 +1109,9 @@ PrestoExprToSubfieldFilterParser::leafCallToSubfieldFilter(
   } else if (call.name() == "is_null") {
     if (toSubfield(leftSide, subfield)) {
       if (negated) {
-        return std::make_pair(std::move(subfield), isNotNull());
+        return std::make_pair(std::move(subfield), common::Filter::isNotNull());
       }
-      return std::make_pair(std::move(subfield), isNull());
+      return std::make_pair(std::move(subfield), common::Filter::isNull());
     }
   }
   return std::nullopt;
