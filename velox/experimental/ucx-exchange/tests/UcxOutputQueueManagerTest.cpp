@@ -23,6 +23,7 @@
 #include <gtest/gtest.h>
 #include <rmm/device_buffer.hpp>
 #include <array>
+#include <atomic>
 #include <limits>
 #include <memory>
 #include <type_traits>
@@ -52,6 +53,13 @@ class UcxOutputQueueManagerTest : public testing::Test {
   void SetUp() override {
     pool_ = facebook::velox::memory::memoryManager()->addLeafPool();
     queueManager_ = UcxOutputQueueManager::getInstanceRef();
+  }
+
+  // Tests of readers arriving before initialization need a new task identity.
+  // removeTask() is a terminal lifecycle operation, not a test-state reset.
+  static std::string newTaskId(std::string_view name) {
+    static std::atomic<uint64_t> nextId{0};
+    return fmt::format("queue-manager-test.{}.{}", name, nextId.fetch_add(1));
   }
 
   std::shared_ptr<Task> initializeTask(
@@ -483,13 +491,9 @@ TEST_F(UcxOutputQueueManagerTest, basicAsyncFetch) {
 
 TEST_F(UcxOutputQueueManagerTest, lateTaskCreation) {
   const vector_size_t size = 10;
-  const std::string taskId = "t0";
+  const auto taskId = newTaskId("lateTaskCreation");
   int numPartitions = 1;
   int destination = 0;
-
-  // Clear stale state from prior tests (removeTask on a non-existing queue
-  // clears the removedTasks_ set, allowing getData to create a placeholder).
-  queueManager_->removeTask(taskId);
 
   // Fetch data from a non-existing task.
   struct Response {
@@ -507,6 +511,8 @@ TEST_F(UcxOutputQueueManagerTest, lateTaskCreation) {
           std::vector<int64_t> remainingBytes) {
         promise.setValue(Response{std::move(data), std::move(remainingBytes)});
       });
+
+  EXPECT_FALSE(future.isReady());
 
   // A placeholder has no configured capacity until initializeTask().
   std::shared_ptr<exec::OutputBufferManager> mgr = queueManager_;
@@ -553,8 +559,7 @@ TEST_F(UcxOutputQueueManagerTest, pendingReadersBeforeInitialization) {
        {core::PartitionedOutputNode::Kind::kPartitioned,
         core::PartitionedOutputNode::Kind::kBroadcast}) {
     SCOPED_TRACE(kind);
-    const std::string taskId = "pendingBeforeInit";
-    queueManager_->removeTask(taskId);
+    const auto taskId = newTaskId("pendingBeforeInit");
     bool receivedEnd{false};
     queueManager_->getData(taskId, 3, receiveEndMarker(3, receivedEnd));
     EXPECT_FALSE(receivedEnd);
@@ -644,8 +649,7 @@ TEST_F(UcxOutputQueueManagerTest, multiFetchers) {
 }
 
 TEST_F(UcxOutputQueueManagerTest, callbackFiredOnTerminateBeforeInit) {
-  const std::string taskId = "orphanTest";
-  queueManager_->removeTask(taskId);
+  const auto taskId = newTaskId("orphanBeforeInit");
 
   bool receivedEndMarker{false};
   registerForEndMarker(taskId, 0, receivedEndMarker);
@@ -1045,5 +1049,129 @@ TEST_F(UcxOutputQueueManagerTest, broadcastEndMarkerToLateDestination) {
   fetchEndMarker(taskId, 1);
 
   EXPECT_TRUE(queueManager_->isFinished(taskId));
+  queueManager_->removeTask(taskId);
+}
+
+TEST_F(UcxOutputQueueManagerTest, removeTaskTombstoneIsIdempotent) {
+  const std::string taskId = "lifecycle.idempotentTombstone";
+  queueManager_->removeTask(taskId);
+  queueManager_->removeTask(taskId);
+
+  int staleCallbacks = 0;
+  auto staleQueue = queueManager_->getData(
+      taskId,
+      0,
+      [&](std::shared_ptr<cudf::packed_columns> data,
+          vector_size_t /*numRows*/,
+          std::vector<int64_t> /*remainingBytes*/) {
+        EXPECT_EQ(data, nullptr);
+        ++staleCallbacks;
+      });
+  EXPECT_EQ(staleQueue, nullptr);
+  EXPECT_EQ(staleCallbacks, 1);
+
+  // Explicit initialization is the only operation that clears the tombstone.
+  auto task = initializeTask(taskId, 1, 1, false /* cleanup */);
+  bool liveCallback = false;
+  auto liveQueue = queueManager_->getData(
+      taskId,
+      0,
+      [&](std::shared_ptr<cudf::packed_columns> data,
+          vector_size_t /*numRows*/,
+          std::vector<int64_t> /*remainingBytes*/) {
+        EXPECT_EQ(data, nullptr);
+        liveCallback = true;
+      });
+  EXPECT_NE(liveQueue, nullptr);
+  EXPECT_FALSE(liveCallback);
+
+  task->requestAbort().wait();
+  queueManager_->removeTask(taskId);
+  EXPECT_TRUE(liveCallback);
+}
+
+TEST_F(UcxOutputQueueManagerTest, transportFailureFailsProducerOutsideLocks) {
+  const auto taskId = newTaskId("transportFailure");
+  auto error = std::make_exception_ptr(std::runtime_error("UCX send failed"));
+  int errors = 0;
+  auto task = createSourceTask(
+      taskId,
+      pool_,
+      UcxTestData::kTestRowType,
+      FOUR_GBYTES,
+      [&](std::exception_ptr reported) {
+        EXPECT_EQ(reported, error);
+        ++errors;
+        // Reenter both manager and queue. Task::setError must run outside
+        // their locks, and cleanup must not turn this failure into success.
+        EXPECT_TRUE(queueManager_->stats(taskId).has_value());
+        queueManager_->deleteResults(taskId, 0);
+        queueManager_->removeTask(taskId);
+      });
+  queueManager_->initializeTask(
+      task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+  auto queue = queueManager_->getOrCreateQueueForExchange(taskId);
+  ASSERT_NE(queue, nullptr);
+  queue->setError(error);
+  EXPECT_EQ(task->state(), TaskState::kFailed);
+  EXPECT_EQ(task->error(), error);
+  EXPECT_EQ(errors, 1);
+  queue->setError(std::make_exception_ptr(std::runtime_error("later error")));
+  EXPECT_EQ(task->error(), error);
+  EXPECT_EQ(errors, 1);
+}
+
+TEST_F(
+    UcxOutputQueueManagerTest,
+    failureBeforeInitializationPrecedesReadyNotify) {
+  const auto taskId = newTaskId("failureBeforeInitialization");
+  auto queue = queueManager_->getOrCreateQueueForExchange(taskId);
+  auto error = std::make_exception_ptr(std::runtime_error("early UCX failure"));
+  queue->setError(error);
+
+  std::shared_ptr<Task> task;
+  bool notified = false;
+  // Initialization with only destination 0 rejects this early reader. The
+  // error must reach Task before this ready callback can report output done.
+  queueManager_->getData(
+      taskId,
+      3,
+      [&](std::shared_ptr<cudf::packed_columns> data,
+          vector_size_t,
+          std::vector<int64_t>) {
+        EXPECT_EQ(data, nullptr);
+        ASSERT_NE(task, nullptr);
+        EXPECT_EQ(task->state(), TaskState::kFailed);
+        EXPECT_EQ(task->error(), error);
+        notified = true;
+        queueManager_->deleteResults(taskId, 0);
+      });
+  EXPECT_FALSE(notified);
+  task = createSourceTask(taskId, pool_, UcxTestData::kTestRowType);
+  queueManager_->initializeTask(
+      task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+  EXPECT_TRUE(notified);
+  EXPECT_EQ(task->state(), TaskState::kFailed);
+  EXPECT_EQ(task->error(), error);
+  queueManager_->removeTask(taskId);
+}
+
+TEST_F(UcxOutputQueueManagerTest, staleQueueFailureTargetsOriginalTask) {
+  const auto taskId = newTaskId("staleQueueFailure");
+  auto original = initializeTask(taskId, 1, 1);
+  auto oldQueue = queueManager_->getOrCreateQueueForExchange(taskId);
+  queueManager_->removeTask(taskId);
+  auto replacement = initializeTask(taskId, 1, 1, false);
+  auto newQueue = queueManager_->getOrCreateQueueForExchange(taskId);
+  ASSERT_NE(oldQueue, newQueue);
+
+  auto error = std::make_exception_ptr(std::runtime_error("old UCX failure"));
+  oldQueue->setError(error);
+  EXPECT_EQ(original->state(), TaskState::kFailed);
+  EXPECT_EQ(original->error(), error);
+  EXPECT_EQ(replacement->state(), TaskState::kRunning);
+  EXPECT_EQ(replacement->error(), nullptr);
+  EXPECT_EQ(queueManager_->getOrCreateQueueForExchange(taskId), newQueue);
+  replacement->requestAbort().wait();
   queueManager_->removeTask(taskId);
 }

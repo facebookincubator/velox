@@ -14,9 +14,13 @@
 
 add_executable(
   ucx_exchange_test
+  CommElementTest.cpp
   UcxOutputQueueManagerTest.cpp
   UcxPartitionedOutputTest.cpp
   UcxExchangeTest.cpp
+  UcxExchangeProtocolTest.cpp
+  UcxExchangeSourceTest.cpp
+  IntraNodeTransferRegistryTest.cpp
   UcxExchangeTaskTest.cpp
   UcxExchangeTestBase.cpp
   Main.cpp

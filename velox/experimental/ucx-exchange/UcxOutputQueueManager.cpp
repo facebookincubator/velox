@@ -39,14 +39,20 @@ void UcxOutputQueueManager::initializeTask(
     int numDestinations,
     int numDrivers,
     const std::string& /*transportOptions*/) {
+  VELOX_CHECK_NOT_NULL(task);
+  VELOX_CHECK_GE(numDestinations, 0);
+  VELOX_CHECK_GE(numDrivers, 0);
   const auto& taskId = task->taskId();
   std::vector<UcxDataAvailable> notifications;
+  std::shared_ptr<UcxOutputQueue> initializedQueue;
   queues_.withLock([&](auto& queues) {
     auto it = queues.find(taskId);
     if (it == queues.end()) {
-      queues[taskId] = std::make_shared<UcxOutputQueue>(
+      initializedQueue = std::make_shared<UcxOutputQueue>(
           std::move(task), numDestinations, numDrivers, kind);
+      queues[taskId] = initializedQueue;
     } else {
+      initializedQueue = it->second;
       if (!it->second->initialize(
               task, numDestinations, numDrivers, kind, notifications)) {
         VELOX_FAIL(
@@ -54,13 +60,15 @@ void UcxOutputQueueManager::initializeTask(
             taskId);
       }
     }
+    // Publish queue and lifecycle markers under the same lock. A concurrent
+    // removeTask() must not be undone by clearing its tombstones afterwards.
+    // Lock order is queues_ followed by removedTasks_.
+    removedTasks_.withLock([&](auto& removed) { removed.erase(taskId); });
+    IntraNodeTransferRegistry::getInstance()->clearCancelledTask(taskId);
   });
-  // Clear any stale "removed" state so that getData() calls after this
-  // initializeTask() create proper placeholder queues if needed.
-  removedTasks_.withLock([&](auto& removed) { removed.erase(taskId); });
-  // Clear any stale "cancelled" state in the intra-node registry so
-  // that the cancelledTasks_ set doesn't grow unboundedly across queries.
-  IntraNodeTransferRegistry::getInstance()->clearCancelledTask(taskId);
+  // A transport failure can precede task creation. Publish it before any
+  // ready callback can delete the final output and mark the task successful.
+  initializedQueue->propagateError();
   if (kind == core::PartitionedOutputNode::Kind::kPartitioned &&
       !notifications.empty()) {
     VLOG(1) << "UCX reader requests outside partitioned destinations: task="
@@ -87,21 +95,31 @@ void UcxOutputQueueManager::enqueue(
     int destination,
     std::unique_ptr<cudf::packed_columns> txData,
     vector_size_t numRows) {
-  getQueue(taskId)->enqueue(destination, std::move(txData), numRows);
+  if (auto queue = getQueueIfActive(taskId)) {
+    queue->enqueue(destination, std::move(txData), numRows);
+  }
 }
 
 bool UcxOutputQueueManager::checkBlocked(
     std::string_view taskId,
     ContinueFuture* future) {
-  return getQueue(taskId)->checkBlocked(future);
+  if (auto queue = getQueueIfActive(taskId)) {
+    return queue->checkBlocked(future);
+  }
+  return false;
 }
 
 void UcxOutputQueueManager::noMoreData(std::string_view taskId) {
-  getQueue(taskId)->noMoreData();
+  if (auto queue = getQueueIfActive(taskId)) {
+    queue->noMoreData();
+  }
 }
 
 bool UcxOutputQueueManager::isFinished(std::string_view taskId) {
-  return getQueue(taskId)->isFinished();
+  if (auto queue = getQueueIfActive(taskId)) {
+    return queue->isFinished();
+  }
+  return true;
 }
 
 void UcxOutputQueueManager::deleteResults(
@@ -112,29 +130,40 @@ void UcxOutputQueueManager::deleteResults(
   }
 }
 
-void UcxOutputQueueManager::getData(
+std::shared_ptr<UcxOutputQueue> UcxOutputQueueManager::getData(
     std::string_view taskId,
     int destination,
     UcxDataAvailableCallback notify) {
+  auto outputQueue = getOrCreateQueueForExchange(taskId);
+  if (!outputQueue) {
+    notify(nullptr, /*numRows=*/0, {});
+    return nullptr;
+  }
+  outputQueue->getData(destination, std::move(notify));
+  return outputQueue;
+}
+
+std::shared_ptr<UcxOutputQueue>
+UcxOutputQueueManager::getOrCreateQueueForExchange(std::string_view taskId) {
   std::shared_ptr<UcxOutputQueue> outputQueue;
-  bool taskRemoved = false;
   std::string taskIdStr{taskId};
   queues_.withLock([&](auto& queues) {
     auto it = queues.find(taskIdStr);
     if (it == queues.end()) {
-      // Late readers of removed tasks must receive EOS rather than wait on
-      // a new placeholder.
+      // Check if the task was already removed. If so, don't re-create a
+      // placeholder — the task is dead and any server calling getData() is a
+      // stale leftover. Re-creating would produce an undersized queue that
+      // crashes when deleteResults() is called for other destinations.
       if (removedTasks_.withLock(
               [&](auto& removed) { return removed.count(taskIdStr) > 0; })) {
-        VLOG(2) << "[QUEUE-MGR] task=" << taskId << " dest=" << destination
+        VLOG(2) << "[QUEUE-MGR] task=" << taskId
                 << " getData ignored (task already removed)";
-        taskRemoved = true;
         return;
       }
       // create the queue structures such that the notify callback can be
       // stored. It will be later initialized once the task is being created.
       VLOG(2)
-          << "[QUEUE-MGR] task=" << taskId << " dest=" << destination
+          << "[QUEUE-MGR] task=" << taskId
           << " creating placeholder queue (server arrived before task init)";
       outputQueue = std::make_shared<UcxOutputQueue>(nullptr, 0, 0);
       queues[taskIdStr] = outputQueue;
@@ -143,14 +172,7 @@ void UcxOutputQueueManager::getData(
       outputQueue = it->second;
     }
   });
-  if (taskRemoved) {
-    // Fire callback immediately with nullptr to signal end-of-stream.
-    notify(nullptr, /*numRows=*/0, {});
-    return;
-  }
-  // outside of lock. Queue must exist.
-  // get the data or install the notify callback.
-  outputQueue->getData(destination, notify);
+  return outputQueue;
 }
 
 bool UcxOutputQueueManager::canUseIntraNode(std::string_view taskId) {
@@ -165,10 +187,12 @@ void UcxOutputQueueManager::removeTask(const std::string& taskId) {
       queues_.withLock([&](auto& queues) -> std::shared_ptr<UcxOutputQueue> {
         auto it = queues.find(taskIdStr);
         if (it == queues.end()) {
-          // Already removed. Clear any stale "removed" state so the task ID
-          // can be reused.
+          // Idempotent removal must retain the tombstone. Otherwise a stale
+          // server can recreate a zombie placeholder after a second cleanup.
+          // initializeTask() is the sole operation that re-enables task IDs.
           removedTasks_.withLock(
-              [&](auto& removed) { removed.erase(taskIdStr); });
+              [&](auto& removed) { removed.insert(taskIdStr); });
+          IntraNodeTransferRegistry::getInstance()->cancelTask(taskId);
           return nullptr;
         }
         auto taskQueue = it->second;
@@ -178,6 +202,10 @@ void UcxOutputQueueManager::removeTask(const std::string& taskId) {
         // which would cause it to create a zombie placeholder queue.
         removedTasks_.withLock(
             [&](auto& removed) { removed.insert(taskIdStr); });
+        // Serialize the matching intra-node tombstone with queue removal. This
+        // gives initializeTask() and removeTask() one consistent lifecycle
+        // order even when they race on a reused ID.
+        IntraNodeTransferRegistry::getInstance()->cancelTask(taskId);
         return taskQueue;
       });
   VLOG(2) << "[QUEUE-MGR] removeTask=" << taskId
@@ -185,9 +213,6 @@ void UcxOutputQueueManager::removeTask(const std::string& taskId) {
   if (queue != nullptr) {
     queue->terminate();
   }
-  // Notify the intra-node registry so that any sources polling for this
-  // task get an atEnd result instead of spinning forever.
-  IntraNodeTransferRegistry::getInstance()->cancelTask(taskId);
 }
 
 std::shared_ptr<UcxOutputQueue> UcxOutputQueueManager::getQueueIfExists(
@@ -196,6 +221,23 @@ std::shared_ptr<UcxOutputQueue> UcxOutputQueueManager::getQueueIfExists(
   return queues_.withLock([&](auto& queues) {
     auto it = queues.find(taskIdStr);
     return it == queues.end() ? nullptr : it->second;
+  });
+}
+
+std::shared_ptr<UcxOutputQueue> UcxOutputQueueManager::getQueueIfActive(
+    std::string_view taskId) {
+  std::string taskIdStr{taskId};
+  return queues_.withLock([&](auto& queues) -> std::shared_ptr<UcxOutputQueue> {
+    if (auto it = queues.find(taskIdStr); it != queues.end()) {
+      return it->second;
+    }
+    // Keep absence and its lifecycle classification in one queues_ critical
+    // section. Otherwise initializeTask() can publish between two independent
+    // lookups and make an active, reused task ID look unknown.
+    const bool removed = removedTasks_.withLock(
+        [&](auto& removedTasks) { return removedTasks.count(taskIdStr) > 0; });
+    VELOX_CHECK(removed, "Output cudf queue for task not found: {}", taskId);
+    return nullptr;
   });
 }
 
