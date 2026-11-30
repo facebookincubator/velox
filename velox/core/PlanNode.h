@@ -16,6 +16,7 @@
 #pragma once
 
 #include <fmt/format.h>
+#include <folly/container/F14Map.h>
 #include <folly/container/F14Set.h>
 
 #include <utility>
@@ -3414,6 +3415,16 @@ inline bool isProbeOnlyJoin(JoinType joinType) {
       isCountingJoin(joinType);
 }
 
+/// Returns true if a join of 'joinType' emits its output in the order of the
+/// probe (left) rows within each driver: the output of a probe row comes
+/// before the output of the next one. Holds for joins that emit no unmatched
+/// build rows. A hash join that spills does not keep this order; see
+/// https://github.com/facebookincubator/velox/issues/20613.
+inline bool isPreservingProbeOrder(JoinType joinType) {
+  return joinType == JoinType::kInner || joinType == JoinType::kLeft ||
+      isProbeOnlyJoin(joinType);
+}
+
 inline bool isNullAwareSupported(JoinType joinType) {
   return joinType == JoinType::kAnti ||
       joinType == JoinType::kLeftSemiProject ||
@@ -3566,22 +3577,6 @@ class AbstractJoinNode : public PlanNode {
 
   bool isCountingJoin() const {
     return core::isCountingJoin(joinType_);
-  }
-
-  bool isPreservingProbeOrder() const {
-    return isInnerJoin() || isLeftJoin() || isAntiJoin();
-  }
-
-  /// Indicates if this joinNode can drop duplicate rows with same join key.
-  /// For left semi and anti join, it is not necessary to store duplicate rows.
-  /// For counting joins, duplicates are folded into a per-key count.
-  bool canDropDuplicates() const {
-    // Left semi and anti join with no extra filter only needs to know whether
-    // there is a match. Hence, no need to store entries with duplicate keys.
-    // Counting joins always deduplicate and track counts.
-    return isCountingJoin() ||
-        (!filter() &&
-         (isLeftSemiFilterJoin() || isLeftSemiProjectJoin() || isAntiJoin()));
   }
 
   const std::vector<FieldAccessTypedExprPtr>& leftKeys() const {
@@ -4267,9 +4262,9 @@ bool isIndexLookupJoin(const core::PlanNode* planNode);
 ///
 /// Nested loop join (NLJ) supports both equal and non-equal joins.
 /// Expressions specified in joinCondition are evaluated on every combination
-/// of left/right tuple, to emit result. Results are emitted following the
-/// same input order of probe rows for inner and left joins, for each thread
-/// of execution.
+/// of left/right tuple, to emit result. Results follow the order of the probe
+/// rows for the join types isPreservingProbeOrder() accepts, for each thread of
+/// execution.
 ///
 /// To create Cartesian product of the left/right's output, use the
 /// constructor without `joinType` and `joinCondition` parameter.
@@ -4810,10 +4805,9 @@ using SpatialJoinNodePtr = std::shared_ptr<const SpatialJoinNode>;
 /// probe side, each streaming index is searched with the query rows it
 /// matches, and an index row is decoded once per probe batch.
 ///
-/// Unlike inner and left joins of AbstractJoinNode (see
-/// isPreservingProbeOrder()), the join does not preserve the order of the
-/// probe rows within an input batch: it outputs the results of one local index
-/// at a time.
+/// Unlike the joins isPreservingProbeOrder() accepts, the join does not
+/// preserve the order of the probe rows within an input batch: it outputs the
+/// results of one local index at a time.
 class VectorSearchJoinNode : public PlanNode {
  public:
   /// The side of the join with the index rows: the probe side, the left, or
@@ -4968,7 +4962,7 @@ class TopNNode : public PlanNode {
       const PlanNodeId& id,
       const std::vector<FieldAccessTypedExprPtr>& sortingKeys,
       const std::vector<SortOrder>& sortingOrders,
-      int32_t count,
+      int64_t count,
       bool isPartial,
       const PlanNodePtr& source);
 
@@ -5001,7 +4995,7 @@ class TopNNode : public PlanNode {
       return *this;
     }
 
-    Builder& count(int32_t count) {
+    Builder& count(int64_t count) {
       count_ = count;
       return *this;
     }
@@ -5039,7 +5033,7 @@ class TopNNode : public PlanNode {
     std::optional<PlanNodeId> id_;
     std::optional<std::vector<FieldAccessTypedExprPtr>> sortingKeys_;
     std::optional<std::vector<SortOrder>> sortingOrders_;
-    std::optional<int32_t> count_;
+    std::optional<int64_t> count_;
     std::optional<bool> isPartial_;
     std::optional<PlanNodePtr> source_;
   };
@@ -5067,7 +5061,7 @@ class TopNNode : public PlanNode {
     return !isPartial_;
   }
 
-  int32_t count() const {
+  int64_t count() const {
     return count_;
   }
 
@@ -5088,7 +5082,7 @@ class TopNNode : public PlanNode {
 
   const std::vector<FieldAccessTypedExprPtr> sortingKeys_;
   const std::vector<SortOrder> sortingOrders_;
-  const int32_t count_;
+  const int64_t count_;
   const bool isPartial_;
   const std::vector<PlanNodePtr> sources_;
 };
@@ -6415,29 +6409,6 @@ class TopNRowNumberNode : public PlanNode {
       bool partial,
       PlanNodePtr source);
 
-#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
-  /// Legacy constructor: a node without 'rowNumberColumnName' is partial.
-  TopNRowNumberNode(
-      PlanNodeId id,
-      RankFunction function,
-      std::vector<FieldAccessTypedExprPtr> partitionKeys,
-      std::vector<FieldAccessTypedExprPtr> sortingKeys,
-      std::vector<SortOrder> sortingOrders,
-      const std::optional<std::string>& rowNumberColumnName,
-      int32_t limit,
-      PlanNodePtr source)
-      : TopNRowNumberNode(
-            std::move(id),
-            function,
-            std::move(partitionKeys),
-            std::move(sortingKeys),
-            std::move(sortingOrders),
-            rowNumberColumnName,
-            limit,
-            /*partial=*/!rowNumberColumnName.has_value(),
-            std::move(source)) {}
-#endif // VELOX_ENABLE_BACKWARD_COMPATIBILITY
-
   class Builder {
    public:
     Builder() = default;
@@ -7028,6 +6999,137 @@ class RPCNode : public PlanNode {
 };
 
 using RPCNodePtr = std::shared_ptr<RPCNode>;
+
+/// Evaluates Python functions, such as Python UDFs, on its input. The calls
+/// run in a Python worker process, one per driver, started in the node's
+/// Python environment; each output row carries the call results next to the
+/// input columns it passes through. velox/exec/python/README.md defines how
+/// Velox values map to Python values.
+///
+/// Each call is a CallTypedExpr that names a function in 'functions', which
+/// holds the function's own name, its pickled code, and whether it is
+/// deterministic. A call
+/// under TRY is wrapped in a 'try' CallTypedExpr: a row whose call fails gets
+/// NULL instead of failing the query. A call's arguments are columns of the
+/// source, constants, or other Python calls: for f(g(c0), c1), the call is
+/// CallTypedExpr f whose inputs are CallTypedExpr g, itself reading
+/// FieldAccessTypedExpr c0, and FieldAccessTypedExpr c1, and 'functions' holds
+/// f and g. The nested call g runs in the same worker, its results reach f
+/// without a round trip through Velox, and it produces no column.
+///
+/// Equal calls run once: calls of the same functions on the same arguments, at
+/// any depth, when every function among them is deterministic. Each call that
+/// involves a nondeterministic function runs on its own, as with other
+/// nondeterministic expressions.
+///
+/// Invariants:
+/// - at least one call;
+/// - 'try' wraps a whole call, never an argument;
+/// - each input of a call, at any depth, is a FieldAccessTypedExpr of a
+///   source column, a ConstantTypedExpr, or a CallTypedExpr of a Python call;
+/// - every call, at any depth, names a function in 'functions', and every
+///   function is called; calls of one function have one result type;
+/// - every function has a name and pickled code, and none is keyed 'try';
+/// - names are unique and differ from the source's column names;
+/// - the output type has each call's column and any source columns needed
+///   above, so that columns only the calls read can be pruned.
+class PythonCallNode : public PlanNode {
+ public:
+  /// A Python function the calls name.
+  struct Function {
+    /// The function's own name, used in error messages. Not necessarily unique
+    /// in the node: calls refer to the function by its key in 'functions'.
+    std::string name;
+
+    /// A pickle of a callable, or of a tuple whose first item is the callable,
+    /// as cloudpickle writes.
+    std::string pickledFunction;
+
+    /// Whether the function returns the same result for the same arguments.
+    bool deterministic{false};
+
+    bool operator==(const Function& other) const = default;
+  };
+
+  /// @param environmentUri URI of the Python environment workers run in, such
+  /// as file://<interpreter path>. Resolved by the environment resolver
+  /// registered for its scheme.
+  /// @param pythonVersion The Python major.minor version the functions were
+  /// pickled with, such as 3.12. The environment's interpreter must run the
+  /// same version.
+  /// @param functions The functions the calls run, each under a key unique in
+  /// the node, which the calls use as their name. A function's own name can't
+  /// serve as the key: two functions can share one, as Python lambdas, all
+  /// named <lambda>, do; and calls of one key must have one result type, so a
+  /// function called for two result types needs two keys.
+  /// @param names Names of the calls' output columns, one per call.
+  /// @param calls The calls: Python calls, each possibly wrapped in 'try'.
+  /// @param outputType Each call's column, and the source columns passed
+  /// through, in any order.
+  PythonCallNode(
+      const PlanNodeId& id,
+      std::string environmentUri,
+      std::string pythonVersion,
+      folly::F14FastMap<std::string, Function> functions,
+      std::vector<std::string> names,
+      std::vector<CallTypedExprPtr> calls,
+      RowTypePtr outputType,
+      PlanNodePtr source);
+
+  const PlanNodePtr& source() const {
+    return sources_[0];
+  }
+
+  const std::string& environmentUri() const {
+    return environmentUri_;
+  }
+
+  const std::string& pythonVersion() const {
+    return pythonVersion_;
+  }
+
+  /// Each function, by the name calls use.
+  const folly::F14FastMap<std::string, Function>& functions() const {
+    return functions_;
+  }
+
+  const std::vector<std::string>& names() const {
+    return names_;
+  }
+
+  const std::vector<CallTypedExprPtr>& calls() const {
+    return calls_;
+  }
+
+  const RowTypePtr& outputType() const override {
+    return outputType_;
+  }
+
+  const std::vector<PlanNodePtr>& sources() const override {
+    return sources_;
+  }
+
+  std::string_view name() const override {
+    return "PythonCall";
+  }
+
+  folly::dynamic serialize() const override;
+
+  static PlanNodePtr create(const folly::dynamic& obj, void* context);
+
+ private:
+  void addDetails(std::stringstream& stream) const override;
+
+  const std::string environmentUri_;
+  const std::string pythonVersion_;
+  const folly::F14FastMap<std::string, Function> functions_;
+  const std::vector<std::string> names_;
+  const std::vector<CallTypedExprPtr> calls_;
+  const RowTypePtr outputType_;
+  const std::vector<PlanNodePtr> sources_;
+};
+
+using PythonCallNodePtr = std::shared_ptr<const PythonCallNode>;
 
 } // namespace facebook::velox::core
 

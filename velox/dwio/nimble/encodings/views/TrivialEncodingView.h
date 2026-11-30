@@ -19,7 +19,11 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <span>
+#include <string_view>
 #include <type_traits>
+#include <utility>
 
 #include "velox/common/base/BitUtil.h"
 #include "velox/dwio/nimble/common/Vector.h"
@@ -41,6 +45,18 @@ class TrivialEncodingView final : public TypedEncodingView<T> {
       const Encoding::Options& options)
       : TypedEncodingView<T>{data, pool, options} {
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::Trivial);
+    bind(data);
+  }
+
+ private:
+  bool rebindImpl(std::string_view data) final {
+    bind(data);
+    return true;
+  }
+
+  // Points the view to the values of 'data', the encoding that the view is
+  // created over or rebound to, which it decompresses when compressed.
+  void bind(std::string_view data) {
     const char* pos = data.data() + this->dataOffset_;
     NIMBLE_CHECK_FILE_GE(
         this->remainingBytes(pos), 1, "Truncated Trivial encoding.");
@@ -57,7 +73,6 @@ class TrivialEncodingView final : public TypedEncodingView<T> {
         "Unexpected Trivial view end.");
   }
 
- private:
   T readTypedAt(uint32_t index) const final {
     NIMBLE_CHECK_LT(index, this->rowCount_);
     return detail::castFromPhysicalType<T>(values_[index]);
@@ -82,7 +97,7 @@ class TrivialEncodingView final : public TypedEncodingView<T> {
     }
   }
 
-  const physicalType* values_;
+  const physicalType* values_{nullptr};
 };
 
 template <>
@@ -94,18 +109,7 @@ class TrivialEncodingView<bool> final : public TypedEncodingView<bool> {
       const Encoding::Options& options)
       : TypedEncodingView<bool>{data, pool, options} {
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::Trivial);
-    const char* pos = data.data() + this->dataOffset_;
-    NIMBLE_CHECK_FILE_GE(
-        this->remainingBytes(pos), 1, "Truncated Trivial encoding.");
-    const auto compressionType =
-        static_cast<CompressionType>(encoding::readChar(pos));
-    const auto payload = this->decompressPayload(
-        compressionType, DataType::Undefined, {pos, this->remainingBytes(pos)});
-    bitmap_ = payload.data();
-    NIMBLE_CHECK_FILE_EQ(
-        payload.size(),
-        static_cast<size_t>(FixedBitArray::bufferSize(this->rowCount_, 1)),
-        "Unexpected Trivial bool view end.");
+    bind(data);
   }
 
   /// Counts the set bits of the bitmap a word at a time, without reading rows.
@@ -131,6 +135,28 @@ class TrivialEncodingView<bool> final : public TypedEncodingView<bool> {
   }
 
  private:
+  bool rebindImpl(std::string_view data) final {
+    bind(data);
+    return true;
+  }
+
+  // Points the view to the bitmap of 'data', the encoding that the view is
+  // created over or rebound to, which it decompresses when compressed.
+  void bind(std::string_view data) {
+    const char* pos = data.data() + this->dataOffset_;
+    NIMBLE_CHECK_FILE_GE(
+        this->remainingBytes(pos), 1, "Truncated Trivial encoding.");
+    const auto compressionType =
+        static_cast<CompressionType>(encoding::readChar(pos));
+    const auto payload = this->decompressPayload(
+        compressionType, DataType::Undefined, {pos, this->remainingBytes(pos)});
+    bitmap_ = payload.data();
+    NIMBLE_CHECK_FILE_EQ(
+        payload.size(),
+        static_cast<size_t>(FixedBitArray::bufferSize(this->rowCount_, 1)),
+        "Unexpected Trivial bool view end.");
+  }
+
   bool readTypedAt(uint32_t index) const final {
     NIMBLE_CHECK_LT(index, this->rowCount_);
     return velox::bits::isBitSet(
@@ -160,6 +186,23 @@ class TrivialEncodingView<std::string_view> final
       : TypedEncodingView<std::string_view>{data, pool, options},
         offsets_{this->template getVectorBuffer<uint32_t>()} {
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::Trivial);
+    bind(data);
+  }
+
+  ~TrivialEncodingView() override {
+    this->releaseVectorBuffer(offsets_);
+  }
+
+ private:
+  bool rebindImpl(std::string_view data) final {
+    bind(data);
+    return true;
+  }
+
+  // Points the view to the strings of 'data', the encoding that the view is
+  // created over or rebound to, which it decompresses when compressed, and
+  // reads their lengths as cacheEncodingView says.
+  void bind(std::string_view data) {
     const char* pos = data.data() + this->dataOffset_;
     NIMBLE_CHECK_FILE_GE(
         this->remainingBytes(pos), 1, "Truncated Trivial encoding.");
@@ -171,18 +214,34 @@ class TrivialEncodingView<std::string_view> final
         compressionType, DataType::String, {pos, this->remainingBytes(pos)});
     blob_ = payload.data();
     blobSize_ = payload.size();
-    if (options.cacheEncodingView) {
+    if (cachesOffsets()) {
+      lengths_.reset();
       initializeCached(encodedLengths);
     } else {
+      offsets_.clear();
       initializeUncached(encodedLengths);
     }
   }
 
-  ~TrivialEncodingView() override {
-    this->releaseVectorBuffer(offsets_);
+  // Passes the buffer that holds the payload, which the strings point into:
+  // the payload that the view decompressed, or else its input string buffer.
+  // Copies the strings when the view has neither. Passes nothing for an empty
+  // payload, which holds only empty strings.
+  void addStrings(
+      const std::function<void(velox::BufferPtr)>& addStringBuffer,
+      std::span<std::string_view> values) const final {
+    if (blobSize_ == 0) {
+      return;
+    }
+    if (this->decompressedPayload_ == nullptr) {
+      this->addInputStrings(addStringBuffer, values);
+      return;
+    }
+    if (!values.empty()) {
+      addStringBuffer(this->decompressedPayload_);
+    }
   }
 
- private:
   // Reads the length of every row once and keeps the offset of every row, so
   // that reads need no stream access.
   void initializeCached(std::string_view encodedLengths) {
@@ -203,8 +262,8 @@ class TrivialEncodingView<std::string_view> final
   // Keeps the lengths stream as a view and derives the offset of each read from
   // it.
   void initializeUncached(std::string_view encodedLengths) {
-    lengths_ = detail::createTypedEncodingView<uint32_t>(
-        encodedLengths, this->pool_, this->options_);
+    lengths_ = detail::rebindTypedEncodingView<uint32_t>(
+        std::move(lengths_), encodedLengths, this->pool_, this->options_);
     NIMBLE_CHECK_NOT_NULL(lengths_);
     NIMBLE_CHECK_FILE_EQ(
         lengths_->rowCount(),

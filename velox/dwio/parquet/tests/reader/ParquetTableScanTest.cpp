@@ -192,7 +192,8 @@ class ParquetTableScanTest : public ParquetTableScanTestBase {
     readerOpts.setMetadataIoStats(metadataIoStats_);
     auto reader = std::make_unique<ParquetReader>(
         std::make_unique<facebook::velox::dwio::common::BufferedInput>(
-            std::make_shared<LocalReadFile>(filePath), readerOpts.memoryPool()),
+            std::make_shared<LocalReadFile>(filePath),
+            facebook::velox::FileIoContext{.pool = &readerOpts.memoryPool()}),
         readerOpts);
     rowType_ = reader->rowType();
     createDuckDbTable({data});
@@ -217,7 +218,7 @@ class ParquetTableScanTest : public ParquetTableScanTestBase {
     auto file = TempFilePath::create();
     writeToParquetFile(file->getPath(), {vector}, options);
     loadData(
-        asRowType(vector->type()),
+        vector->rowType(),
         makeRowVector(
             {"t"},
             {
@@ -1331,7 +1332,7 @@ TEST_F(ParquetTableScanTest, timestampConvertedType) {
       {
           makeFlatVector<Timestamp>(values),
       });
-  const auto schema = asRowType(vector->type());
+  const auto schema = vector->rowType();
   loadData(schema, vector);
 
   assertSelectWithFilter(
@@ -1349,7 +1350,7 @@ TEST_F(ParquetTableScanTest, timestampPrecisionMicrosecond) {
       makeFlatVector<Timestamp>(
           kSize, [](auto i) { return Timestamp(i, i * 1'001'001); }),
   });
-  auto schema = asRowType(vector->type());
+  auto schema = vector->rowType();
   for (const auto writeInt96 : {true, false}) {
     auto file = TempFilePath::create();
     ParquetWriterOptions options;
@@ -1859,7 +1860,7 @@ TEST_F(ParquetTableScanTest, booleanRle) {
           makeFlatVector<bool>(100, allFalse),
           makeFlatVector<bool>(100, randomTrueFalse, randomNull),
       });
-  auto schema = asRowType(vector->type());
+  auto schema = vector->rowType();
   auto file = TempFilePath::create();
   writeToParquetFile(file->getPath(), {vector}, options);
   loadData(schema, vector);
@@ -1915,7 +1916,7 @@ TEST_F(ParquetTableScanTest, singleBooleanRle) {
           makeFlatVector<bool>(std::vector<bool>{false}),
           makeNullableFlatVector<bool>({std::nullopt}),
       });
-  auto schema = asRowType(vector->type());
+  auto schema = vector->rowType();
   auto file = TempFilePath::create();
   writeToParquetFile(file->getPath(), {vector}, options);
   loadData(schema, vector);
@@ -2235,19 +2236,15 @@ TEST_F(ParquetTableScanTest, longDecimalDynamicFilterPushdown) {
   ParquetWriterOptions options;
   writeToParquetFile(filePath->getPath(), {fact}, options);
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  PlanBuilder builder(pool_.get());
   core::PlanNodeId probeScanId;
   core::PlanNodeId joinId;
-  auto plan = PlanBuilder(planNodeIdGenerator, pool_.get())
-                  .tableScan(asRowType(fact->type()))
+  auto plan = builder.newPlan()
+                  .tableScan(fact->rowType())
                   .capturePlanNodeId(probeScanId)
                   .hashJoin(
-                      {"k"},
-                      {"dk"},
-                      PlanBuilder(planNodeIdGenerator, pool_.get())
-                          .values({build})
-                          .planNode(),
-                      "",
+                      "k = dk",
+                      builder.newPlan().values(build).planNode(),
                       {"k", "payload", "dim_payload"})
                   .capturePlanNodeId(joinId)
                   .planNode();
@@ -2312,22 +2309,16 @@ TEST_F(ParquetTableScanTest, longDecimalDynamicFilterReplacement) {
   ParquetWriterOptions options;
   writeToParquetFile(filePath->getPath(), {fact}, options);
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  PlanBuilder builder(pool_.get());
   core::PlanNodeId probeScanId;
   core::PlanNodeId joinId;
-  auto plan = PlanBuilder(planNodeIdGenerator, pool_.get())
-                  .tableScan(asRowType(fact->type()))
-                  .capturePlanNodeId(probeScanId)
-                  .hashJoin(
-                      {"k"},
-                      {"dk"},
-                      PlanBuilder(planNodeIdGenerator, pool_.get())
-                          .values({build})
-                          .planNode(),
-                      "",
-                      {"k"})
-                  .capturePlanNodeId(joinId)
-                  .planNode();
+  auto plan =
+      builder.newPlan()
+          .tableScan(fact->rowType())
+          .capturePlanNodeId(probeScanId)
+          .hashJoin("k = dk", builder.newPlan().values(build).planNode(), {"k"})
+          .capturePlanNodeId(joinId)
+          .planNode();
 
   auto task = AssertQueryBuilder(plan)
                   .split(probeScanId, makeSplit(filePath->getPath()))
@@ -2479,7 +2470,7 @@ TEST_F(ParquetTableScanTest, fileFormatRuntimeStats) {
   auto dwrfSplit = makeHiveConnectorSplits(
       dwrfFile->getPath(), 1, dwio::common::FileFormat::DWRF);
 
-  auto plan = PlanBuilder().tableScan(asRowType(vectors[0]->type())).planNode();
+  auto plan = PlanBuilder().tableScan(vectors[0]->rowType()).planNode();
 
   auto task = AssertQueryBuilder(plan, duckDbQueryRunner_)
                   .splits({parquetSplit[0], dwrfSplit[0]})
@@ -2510,7 +2501,7 @@ TEST_F(ParquetTableScanTest, structSkipNulls) {
       [](vector_size_t /*row*/) { return true; });
 
   auto data = makeRowVector({"id", "s"}, {id, structColumn});
-  auto dataType = asRowType(data->type());
+  auto dataType = data->rowType();
 
   auto filePath = TempFilePath::create();
   ParquetWriterOptions options;

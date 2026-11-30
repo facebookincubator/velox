@@ -104,7 +104,9 @@ class NimbleIterator {
     /// Builds the lookup structures of an encoding view when it is created, so
     /// that later reads of the view are faster. A scan reads many rows of each
     /// stripe and benefits. A point lookup reads one row and does better
-    /// without them. See Encoding::Options::cacheEncodingView.
+    /// without them, so a get iterator (forGet) binds each stripe without them
+    /// and binds a stripe with them once a later get reads the held stripe.
+    /// See Encoding::Options::cacheEncodingView.
     bool cacheEncodingView{true};
 
     /// Serves point lookups: the row iterator keeps the stripe of its last
@@ -121,6 +123,16 @@ class NimbleIterator {
 
     /// Target minimum scalar streams per planned decode task.
     uint32_t minStreamsPerDecodeTask{1};
+
+    /// Decodes the strings that lie uncompressed in the loaded streams as
+    /// views over the loaded bytes instead of copies: each stripe binds the
+    /// stream reader with buffers that hold its loaded streams
+    /// (makeStreamBufferHolders()). The decoded rows then keep the loaded
+    /// bytes of their stripe alive, cached blocks included, for as long as the
+    /// rows live. Only a decode that covers at least a quarter of the rows of a
+    /// stream's chunks returns views. A point lookup decodes one row of each
+    /// stream, so it returns views only in chunks of at most four rows.
+    bool zeroCopyStrings{false};
   };
 
   /// Creates an iterator over the output entries that 'entryDecoder' decodes
@@ -130,9 +142,17 @@ class NimbleIterator {
   /// file can have any number of entries.
   /// With Options::forGet, the iterator keeps the stripe of its last
   /// lookup for the next lookups.
-  /// After a prefetched decode failure, reset or seek before reading entries
-  /// again. valid() only reports whether the iterator is positioned on an
-  /// entry.
+  /// When 'projector' co-loads key streams (see
+  /// NimbleIndexProjector::create()), a seek reads the key streams that resolve
+  /// its bounds in the same load as the first stripe it selects, and each later
+  /// stripe load also reads the stripe's key stream. The keys of the rows then
+  /// decode from those bytes instead of from reads of the index. A seek of a
+  /// get iterator into the stripe that the iterator keeps loads no stripe and
+  /// resolves its bounds through the index, and the keys of the stripe's rows
+  /// decode from the key chunk that the iterator keeps with the stripe.
+  /// Otherwise a seek reads the key chunks before the stripe. After a
+  /// prefetched decode failure, reset or seek before reading entries again.
+  /// valid() only reports whether the iterator is positioned on an entry.
   /// Requires a thread-safe pool when prefetch or parallel decoding is enabled.
   static std::unique_ptr<NimbleIterator> createRowIterator(
       std::unique_ptr<NimbleIndexProjector> projector,
@@ -156,6 +176,12 @@ class NimbleIterator {
     uint64_t numOutputBytes{0};
     /// Total projected stream bytes planned by NimbleIndexProjector.
     uint64_t numPlannedBytes{0};
+    /// Number of loads that read cluster index key streams with stripe
+    /// streams.
+    uint32_t numKeyStreamCoLoads{0};
+    /// Number of stripes that seeks read with key streams and then skipped,
+    /// because no selected row came from them, as when a key is missing.
+    uint32_t numSkippedStripes{0};
 
     /// Time spent looking up stripes and row ranges via the tablet index.
     velox::CpuWallTiming lookupTiming{};
@@ -186,13 +212,6 @@ class NimbleIterator {
   /// prefetch needs to stop.
   virtual void seek(const velox::serializer::EncodedKeyBounds& bounds) = 0;
 
-  /// Positions the iterator at the rows whose key equals the encoded key, and
-  /// leaves it invalid when there are none. The rows of a key can span chunks
-  /// and stripes, so this selects the range from the key to its successor, the
-  /// key followed by a zero byte. Blocks until the prefetch of the previous
-  /// scan stops.
-  virtual void seek(std::string encodedKey) = 0;
-
   /// Positions the iterator at the first indexed row. Blocks until the
   /// prefetch of the previous scan stops.
   virtual void seekToFirst() = 0;
@@ -214,26 +233,26 @@ class NimbleIterator {
   }
 
   /// Advances the iterator past its current entry. Invalidates the key and
-  /// value views of the current entry. Fails if the iterator is not positioned
-  /// on an entry.
+  /// value views of the current entry. Fails with a user error if the iterator
+  /// is not positioned on an entry.
   virtual void nextRow() = 0;
 
   /// Returns whether an entry follows the current one, which is whether
   /// nextRow() leaves the iterator on an entry. Loads the stripe of the current
   /// entry when the previous entries did not, and never the stripe after it.
-  /// Fails if the iterator is not positioned on an entry.
+  /// Fails with a user error if the iterator is not positioned on an entry.
   virtual bool hasNext() const = 0;
 
   /// Returns the key of the current entry, and loads its stripe when the
   /// previous entries did not. The view stays valid until the iterator reads an
-  /// entry of another stripe, seeks or resets. Requires the iterator to be
-  /// positioned on an entry.
+  /// entry of another stripe, seeks or resets. Fails with a user error if the
+  /// iterator is not positioned on an entry.
   virtual std::string_view key() const = 0;
 
   /// Returns the value of the current entry, and loads its stripe when the
   /// previous entries did not. The view stays valid until the iterator reads an
-  /// entry of another stripe, seeks or resets. Requires the iterator to be
-  /// positioned on an entry.
+  /// entry of another stripe, seeks or resets. Fails with a user error if the
+  /// iterator is not positioned on an entry.
   virtual std::string_view value() = 0;
 
   /// Returns cumulative statistics for this iterator.
@@ -252,6 +271,12 @@ class NimbleIterator {
   // Returns whether the iterator still has a selected row to emit.
   bool hasCurrentRow() const {
     return isBeforeEndRow(row_);
+  }
+
+  // Checks that the iterator is on an entry, which a caller must ensure before
+  // it reads one, as valid() reports.
+  void checkOnEntry() const {
+    NIMBLE_USER_CHECK(hasCurrentRow(), "Iterator is not positioned on a row");
   }
 
   // Returns the current file-level row, checking that it is selected. Defined

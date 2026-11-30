@@ -75,33 +75,36 @@ TEST_F(HashJoinWithCacheTest, sequential) {
   createDuckDbTable("t", probeVectors);
   createDuckDbTable("u", buildVectors);
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  PlanBuilder builder;
 
   // Build the plan using HashJoinNode::Builder to set useHashTableCache.
-  auto buildPlanNode =
-      PlanBuilder(planNodeIdGenerator).values(buildVectors).planNode();
+  auto buildPlanNode = builder.newPlan().values(buildVectors).planNode();
 
-  auto probePlanNode =
-      PlanBuilder(planNodeIdGenerator).values(probeVectors).planNode();
+  auto probePlanNode = builder.newPlan().values(probeVectors).planNode();
 
   // Create HashJoinNode with useHashTableCache = true.
   auto outputType = ROW(
       {"t_k", "t_v", "u_k", "u_v"}, {INTEGER(), BIGINT(), INTEGER(), BIGINT()});
 
   auto joinNode =
-      core::HashJoinNode::Builder()
-          .id(planNodeIdGenerator->next())
-          .joinType(core::JoinType::kInner)
-          .nullAware(false)
-          .leftKeys(
-              {std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "t_k")})
-          .rightKeys(
-              {std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "u_k")})
-          .left(probePlanNode)
-          .right(buildPlanNode)
-          .outputType(outputType)
-          .useHashTableCache(true)
-          .build();
+      builder.newPlan()
+          .addNode([&](const core::PlanNodeId& id,
+                       const core::PlanNodePtr& /*source*/) {
+            return core::HashJoinNode::Builder()
+                .id(id)
+                .joinType(core::JoinType::kInner)
+                .nullAware(false)
+                .leftKeys({std::make_shared<core::FieldAccessTypedExpr>(
+                    INTEGER(), "t_k")})
+                .rightKeys({std::make_shared<core::FieldAccessTypedExpr>(
+                    INTEGER(), "u_k")})
+                .left(probePlanNode)
+                .right(buildPlanNode)
+                .outputType(outputType)
+                .useHashTableCache(true)
+                .build();
+          })
+          .planNode();
   const auto joinNodeId = joinNode->id();
 
   const int numDrivers = 3;
@@ -137,8 +140,7 @@ TEST_F(HashJoinWithCacheTest, sequential) {
   // The last driver that finishes building reports the cache miss stat.
   ASSERT_TRUE(hashBuildStats1.hasCustomStat(BaseHashTable::kHashTableCacheMiss))
       << "First task should report cache miss";
-  EXPECT_EQ(
-      hashBuildStats1.customStat(BaseHashTable::kHashTableCacheMiss).count, 1)
+  EXPECT_EQ(hashBuildStats1.customCount(BaseHashTable::kHashTableCacheMiss), 1)
       << "Exactly one driver should report cache miss (the one that builds)";
   EXPECT_FALSE(hashBuildStats1.hasCustomStat(BaseHashTable::kHashTableCacheHit))
       << "First task should not have any cache hits";
@@ -154,8 +156,7 @@ TEST_F(HashJoinWithCacheTest, sequential) {
   // The last driver that finishes reports the cache hit stat.
   ASSERT_TRUE(hashBuildStats2.hasCustomStat(BaseHashTable::kHashTableCacheHit))
       << "Second task should report cache hit";
-  EXPECT_EQ(
-      hashBuildStats2.customStat(BaseHashTable::kHashTableCacheHit).count, 1)
+  EXPECT_EQ(hashBuildStats2.customCount(BaseHashTable::kHashTableCacheHit), 1)
       << "Exactly one driver should report cache hit (the one after barrier)";
   EXPECT_FALSE(
       hashBuildStats2.hasCustomStat(BaseHashTable::kHashTableCacheMiss))
@@ -200,33 +201,36 @@ TEST_F(HashJoinWithCacheTest, concurrent) {
   createDuckDbTable("t", probeVectors);
   createDuckDbTable("u", buildVectors);
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  PlanBuilder builder;
 
   // Build the plan using HashJoinNode::Builder to set useHashTableCache.
-  auto buildPlanNode =
-      PlanBuilder(planNodeIdGenerator).values(buildVectors).planNode();
+  auto buildPlanNode = builder.newPlan().values(buildVectors).planNode();
 
-  auto probePlanNode =
-      PlanBuilder(planNodeIdGenerator).values(probeVectors).planNode();
+  auto probePlanNode = builder.newPlan().values(probeVectors).planNode();
 
   // Create HashJoinNode with useHashTableCache = true.
   auto outputType = ROW(
       {"t_k", "t_v", "u_k", "u_v"}, {INTEGER(), BIGINT(), INTEGER(), BIGINT()});
 
   auto joinNode =
-      core::HashJoinNode::Builder()
-          .id(planNodeIdGenerator->next())
-          .joinType(core::JoinType::kInner)
-          .nullAware(false)
-          .leftKeys(
-              {std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "t_k")})
-          .rightKeys(
-              {std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "u_k")})
-          .left(probePlanNode)
-          .right(buildPlanNode)
-          .outputType(outputType)
-          .useHashTableCache(true)
-          .build();
+      builder.newPlan()
+          .addNode([&](const core::PlanNodeId& id,
+                       const core::PlanNodePtr& /*source*/) {
+            return core::HashJoinNode::Builder()
+                .id(id)
+                .joinType(core::JoinType::kInner)
+                .nullAware(false)
+                .leftKeys({std::make_shared<core::FieldAccessTypedExpr>(
+                    INTEGER(), "t_k")})
+                .rightKeys({std::make_shared<core::FieldAccessTypedExpr>(
+                    INTEGER(), "u_k")})
+                .left(probePlanNode)
+                .right(buildPlanNode)
+                .outputType(outputType)
+                .useHashTableCache(true)
+                .build();
+          })
+          .planNode();
   const auto joinNodeId = joinNode->id();
 
   const int numDrivers = 3;
@@ -299,11 +303,11 @@ TEST_F(HashJoinWithCacheTest, concurrent) {
 
     if (hashBuildStats.hasCustomStat(BaseHashTable::kHashTableCacheMiss)) {
       totalCacheMisses +=
-          hashBuildStats.customStat(BaseHashTable::kHashTableCacheMiss).count;
+          hashBuildStats.customCount(BaseHashTable::kHashTableCacheMiss);
     }
     if (hashBuildStats.hasCustomStat(BaseHashTable::kHashTableCacheHit)) {
       totalCacheHits +=
-          hashBuildStats.customStat(BaseHashTable::kHashTableCacheHit).count;
+          hashBuildStats.customCount(BaseHashTable::kHashTableCacheHit);
     }
   }
 
@@ -351,29 +355,32 @@ DEBUG_ONLY_TEST_F(HashJoinWithCacheTest, probeCannotSpillWithCachedTable) {
   createDuckDbTable("t", probeVectors);
   createDuckDbTable("u", buildVectors);
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto buildPlanNode =
-      PlanBuilder(planNodeIdGenerator).values(buildVectors).planNode();
-  auto probePlanNode =
-      PlanBuilder(planNodeIdGenerator).values(probeVectors).planNode();
+  PlanBuilder builder;
+  auto buildPlanNode = builder.newPlan().values(buildVectors).planNode();
+  auto probePlanNode = builder.newPlan().values(probeVectors).planNode();
 
   auto outputType = ROW(
       {"t_k", "t_v", "u_k", "u_v"}, {INTEGER(), BIGINT(), INTEGER(), BIGINT()});
 
   auto joinNode =
-      core::HashJoinNode::Builder()
-          .id(planNodeIdGenerator->next())
-          .joinType(core::JoinType::kInner)
-          .nullAware(false)
-          .leftKeys(
-              {std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "t_k")})
-          .rightKeys(
-              {std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "u_k")})
-          .left(probePlanNode)
-          .right(buildPlanNode)
-          .outputType(outputType)
-          .useHashTableCache(true)
-          .build();
+      builder.newPlan()
+          .addNode([&](const core::PlanNodeId& id,
+                       const core::PlanNodePtr& /*source*/) {
+            return core::HashJoinNode::Builder()
+                .id(id)
+                .joinType(core::JoinType::kInner)
+                .nullAware(false)
+                .leftKeys({std::make_shared<core::FieldAccessTypedExpr>(
+                    INTEGER(), "t_k")})
+                .rightKeys({std::make_shared<core::FieldAccessTypedExpr>(
+                    INTEGER(), "u_k")})
+                .left(probePlanNode)
+                .right(buildPlanNode)
+                .outputType(outputType)
+                .useHashTableCache(true)
+                .build();
+          })
+          .planNode();
   const auto joinNodeId = joinNode->id();
 
   auto queryCtx = core::QueryCtx::create(
@@ -477,29 +484,32 @@ DEBUG_ONLY_TEST_F(HashJoinWithCacheTest, probeOOMWithCachedTable) {
   createDuckDbTable("t", probeVectors);
   createDuckDbTable("u", buildVectors);
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto buildPlanNode =
-      PlanBuilder(planNodeIdGenerator).values(buildVectors).planNode();
-  auto probePlanNode =
-      PlanBuilder(planNodeIdGenerator).values(probeVectors).planNode();
+  PlanBuilder builder;
+  auto buildPlanNode = builder.newPlan().values(buildVectors).planNode();
+  auto probePlanNode = builder.newPlan().values(probeVectors).planNode();
 
   auto outputType = ROW(
       {"t_k", "t_v", "u_k", "u_v"}, {INTEGER(), BIGINT(), INTEGER(), BIGINT()});
 
   auto joinNode =
-      core::HashJoinNode::Builder()
-          .id(planNodeIdGenerator->next())
-          .joinType(core::JoinType::kInner)
-          .nullAware(false)
-          .leftKeys(
-              {std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "t_k")})
-          .rightKeys(
-              {std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "u_k")})
-          .left(probePlanNode)
-          .right(buildPlanNode)
-          .outputType(outputType)
-          .useHashTableCache(true)
-          .build();
+      builder.newPlan()
+          .addNode([&](const core::PlanNodeId& id,
+                       const core::PlanNodePtr& /*source*/) {
+            return core::HashJoinNode::Builder()
+                .id(id)
+                .joinType(core::JoinType::kInner)
+                .nullAware(false)
+                .leftKeys({std::make_shared<core::FieldAccessTypedExpr>(
+                    INTEGER(), "t_k")})
+                .rightKeys({std::make_shared<core::FieldAccessTypedExpr>(
+                    INTEGER(), "u_k")})
+                .left(probePlanNode)
+                .right(buildPlanNode)
+                .outputType(outputType)
+                .useHashTableCache(true)
+                .build();
+          })
+          .planNode();
 
   // Create QueryCtx with sufficient memory for build but we'll exhaust it
   // during probe via TestValue injection.
@@ -597,29 +607,32 @@ DEBUG_ONLY_TEST_F(HashJoinWithCacheTest, cachePoolArbitration) {
   createDuckDbTable("t", probeVectors);
   createDuckDbTable("u", buildVectors);
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto buildPlanNode =
-      PlanBuilder(planNodeIdGenerator).values(buildVectors).planNode();
-  auto probePlanNode =
-      PlanBuilder(planNodeIdGenerator).values(probeVectors).planNode();
+  PlanBuilder builder;
+  auto buildPlanNode = builder.newPlan().values(buildVectors).planNode();
+  auto probePlanNode = builder.newPlan().values(probeVectors).planNode();
 
   auto outputType = ROW(
       {"t_k", "t_v", "u_k", "u_v"}, {INTEGER(), BIGINT(), INTEGER(), BIGINT()});
 
   auto joinNode =
-      core::HashJoinNode::Builder()
-          .id(planNodeIdGenerator->next())
-          .joinType(core::JoinType::kInner)
-          .nullAware(false)
-          .leftKeys(
-              {std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "t_k")})
-          .rightKeys(
-              {std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "u_k")})
-          .left(probePlanNode)
-          .right(buildPlanNode)
-          .outputType(outputType)
-          .useHashTableCache(true)
-          .build();
+      builder.newPlan()
+          .addNode([&](const core::PlanNodeId& id,
+                       const core::PlanNodePtr& /*source*/) {
+            return core::HashJoinNode::Builder()
+                .id(id)
+                .joinType(core::JoinType::kInner)
+                .nullAware(false)
+                .leftKeys({std::make_shared<core::FieldAccessTypedExpr>(
+                    INTEGER(), "t_k")})
+                .rightKeys({std::make_shared<core::FieldAccessTypedExpr>(
+                    INTEGER(), "u_k")})
+                .left(probePlanNode)
+                .right(buildPlanNode)
+                .outputType(outputType)
+                .useHashTableCache(true)
+                .build();
+          })
+          .planNode();
   const auto joinNodeId = joinNode->id();
 
   auto queryCtx = core::QueryCtx::create(
@@ -727,32 +740,36 @@ DEBUG_ONLY_TEST_F(HashJoinWithCacheTest, nonLastDriverSpinLoop) {
         });
   });
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  PlanBuilder builder;
   // The build ValuesNode must be parallelizable so the build pipeline gets
   // multiple drivers.
-  auto buildPlanNode = PlanBuilder(planNodeIdGenerator)
+  auto buildPlanNode = builder.newPlan()
                            .values(buildVectors, /*parallelizable=*/true)
                            .planNode();
-  auto probePlanNode =
-      PlanBuilder(planNodeIdGenerator).values(probeVectors).planNode();
+  auto probePlanNode = builder.newPlan().values(probeVectors).planNode();
 
   auto outputType = ROW(
       {"t_k", "t_v", "u_k", "u_v"}, {INTEGER(), BIGINT(), INTEGER(), BIGINT()});
 
   auto joinNode =
-      core::HashJoinNode::Builder()
-          .id(planNodeIdGenerator->next())
-          .joinType(core::JoinType::kInner)
-          .nullAware(false)
-          .leftKeys(
-              {std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "t_k")})
-          .rightKeys(
-              {std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "u_k")})
-          .left(probePlanNode)
-          .right(buildPlanNode)
-          .outputType(outputType)
-          .useHashTableCache(true)
-          .build();
+      builder.newPlan()
+          .addNode([&](const core::PlanNodeId& id,
+                       const core::PlanNodePtr& /*source*/) {
+            return core::HashJoinNode::Builder()
+                .id(id)
+                .joinType(core::JoinType::kInner)
+                .nullAware(false)
+                .leftKeys({std::make_shared<core::FieldAccessTypedExpr>(
+                    INTEGER(), "t_k")})
+                .rightKeys({std::make_shared<core::FieldAccessTypedExpr>(
+                    INTEGER(), "u_k")})
+                .left(probePlanNode)
+                .right(buildPlanNode)
+                .outputType(outputType)
+                .useHashTableCache(true)
+                .build();
+          })
+          .planNode();
   const auto joinNodeId = joinNode->id();
 
   const int numDrivers = 4;

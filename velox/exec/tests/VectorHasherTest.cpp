@@ -19,6 +19,7 @@
 #include <array>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/testutil/PageBeforeGuard.h"
 #include "velox/type/Type.h"
 #include "velox/type/tests/utils/CustomTypesForTesting.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
@@ -958,41 +959,46 @@ TEST_F(VectorHasherTest, int128BoundaryCollisions) {
 
 TEST_F(VectorHasherTest, int128BoundaryCollisionsForRows) {
   constexpr int32_t kNumGroups = 100;
-  constexpr int32_t kValueOffset = 0;
-  constexpr int32_t kNullByte = sizeof(int128_t);
-  constexpr int32_t kRowSize = sizeof(int128_t) + 1;
+  constexpr int32_t kNullByte = sizeof(int64_t) + sizeof(int128_t);
+  constexpr int32_t kRowSize = 32;
   constexpr uint8_t kNullMask = 1;
 
-  std::vector<std::array<char, kRowSize>> rowData(kNumGroups);
-  std::vector<char*> groups(kNumGroups);
-  for (auto row = 0; row < kNumGroups; ++row) {
-    rowData[row].fill(0);
-    groups[row] = rowData[row].data();
+  // Keep row storage aligned to exercise both aligned and unaligned keys.
+  struct alignas(16) Row {
+    std::array<char, kRowSize> data;
+  };
+  for (const int32_t valueOffset : {0, 8}) {
+    SCOPED_TRACE(valueOffset);
+    std::vector<Row> rowData(kNumGroups);
+    std::vector<char*> groups(kNumGroups);
+    for (auto row = 0; row < kNumGroups; ++row) {
+      rowData[row].data.fill(0);
+      groups[row] = rowData[row].data.data();
+      ASSERT_EQ(
+          valueOffset,
+          reinterpret_cast<uintptr_t>(groups[row] + valueOffset) %
+              alignof(int128_t));
 
-    int64_t baseValue = row % 10;
-    int128_t highBits = static_cast<int128_t>(row / 10) << 64;
-    HugeInt::serialize(highBits + baseValue, groups[row] + kValueOffset);
-  }
+      const int64_t baseValue = row % 10;
+      const int128_t highBits = static_cast<int128_t>(row / 10) << 64;
+      HugeInt::serialize(highBits + baseValue, groups[row] + valueOffset);
+    }
 
-  auto rowHasher = VectorHasher::create(HUGEINT(), 0);
-  raw_vector<uint64_t> rowResult(kNumGroups);
-
-  // Verify row-wise path used by hash table modes maps 128-bit values exactly.
-  rowHasher->analyze(
-      groups.data(), kNumGroups, kValueOffset, kNullByte, kNullMask);
-  rowHasher->enableValueIds(1, 0);
-  ASSERT_TRUE(rowHasher->computeValueIdsForRows(
-      groups.data(),
-      kNumGroups,
-      kValueOffset,
-      kNullByte,
-      kNullMask,
-      rowResult));
-
-  for (auto row = 0; row < kNumGroups; ++row) {
-    ASSERT_EQ(row + 1, rowResult[row])
-        << "Expected a distinct value id for an int128_t value that differs "
-           "only in high bits.";
+    auto rowHasher = VectorHasher::create(HUGEINT(), 0);
+    raw_vector<uint64_t> rowResult(kNumGroups);
+    rowHasher->analyze(
+        groups.data(), kNumGroups, valueOffset, kNullByte, kNullMask);
+    rowHasher->enableValueIds(1, 0);
+    ASSERT_TRUE(rowHasher->computeValueIdsForRows(
+        groups.data(),
+        kNumGroups,
+        valueOffset,
+        kNullByte,
+        kNullMask,
+        rowResult));
+    for (auto row = 0; row < kNumGroups; ++row) {
+      EXPECT_EQ(row + 1, rowResult[row]);
+    }
   }
 }
 
@@ -1329,6 +1335,69 @@ TEST_F(VectorHasherTest, simdRange) {
           result[i]);
     }
   }
+}
+
+TEST_F(VectorHasherTest, simdRangeAtEndOfMapping) {
+  // Keys that wrap external memory may end right before an unmapped page. The
+  // range lookup over them gives the same rows and ids as over the same keys
+  // followed by a full batch of other keys, which only full batches look up.
+  auto test = [&]<typename T>(const TypePtr& type) {
+    for (const vector_size_t numRows : {1, 5, 8, 13, 17}) {
+      for (const uint64_t multiplier : {1, 3}) {
+        SCOPED_TRACE(
+            fmt::format(
+                "{} numRows {} multiplier {}",
+                type->toString(),
+                numRows,
+                multiplier));
+        // Keys in and out of the range [1, 8].
+        std::vector<T> keys(numRows);
+        for (auto i = 0; i < numRows; ++i) {
+          keys[i] = i % 11;
+        }
+        common::testutil::PageBeforeGuard page;
+        auto keysAtEnd = std::make_shared<FlatVector<T>>(
+            pool(),
+            type,
+            nullptr,
+            numRows,
+            copyToEndOfPage(page, keys),
+            std::vector<BufferPtr>{});
+        auto longerKeys = keys;
+        longerKeys.resize(numRows + xsimd::batch<T>::size, 1);
+        auto regularKeys = makeFlatVector<T>(longerKeys);
+
+        auto hasher = exec::VectorHasher::create(type, 0);
+        auto sample = makeFlatVector<T>({1, 2, 3, 4, 5, 6, 7, 8});
+        SelectivityVector sampleRows(sample->size());
+        raw_vector<uint64_t> sampleIds(sample->size());
+        hasher->decode(*sample, sampleRows);
+        hasher->computeValueIds(sampleRows, sampleIds);
+        hasher->enableValueRange(multiplier, 0);
+
+        auto lookup = [&](const BaseVector& keyVector, SelectivityVector rows) {
+          // Room for the last batch's ids past 'numRows'.
+          raw_vector<uint64_t> ids(numRows + xsimd::batch<T>::size);
+          std::fill(ids.begin(), ids.end(), 5);
+          exec::VectorHasher::ScratchMemory scratch;
+          hasher->lookupValueIds(keyVector, rows, scratch, ids);
+          // 'ids' is unspecified at the rows that the lookup removes.
+          std::vector<uint64_t> selectedIds;
+          rows.applyToSelected(
+              [&](auto row) { selectedIds.push_back(ids[row]); });
+          return std::make_pair(rows, selectedIds);
+        };
+        // All rows, and every other row.
+        for (const auto& rows :
+             {SelectivityVector(numRows), makeOddRows(numRows)}) {
+          EXPECT_EQ(lookup(*keysAtEnd, rows), lookup(*regularKeys, rows));
+        }
+      }
+    }
+  };
+
+  test.template operator()<int64_t>(BIGINT());
+  test.template operator()<int32_t>(INTEGER());
 }
 
 TEST_F(VectorHasherTest, lookupValueIdsDictionaryWithLargerBase) {

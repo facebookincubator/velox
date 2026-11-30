@@ -362,6 +362,11 @@ class PartitionedEliasFanoEncoding final
   /// Returns the partition and group counts after the common description.
   std::string debugString(int offset) const final;
 
+ protected:
+  bool rebindImpl(
+      std::string_view data,
+      const std::function<void*(uint32_t)>& stringBufferFactory) final;
+
  private:
   static_assert(
       std::is_integral_v<T> && !std::is_same_v<T, bool>,
@@ -372,7 +377,7 @@ class PartitionedEliasFanoEncoding final
 
   // Reads keep about 70 bytes per partition, so shorter partitions cost more
   // memory per row than a per-value encoding saves on disk.
-  static constexpr uint32_t kMinRowsPerPartition{64};
+  static constexpr uint32_t kMinRowsPerPartition{32};
 
   // Calls 'visit(start, numRows, range)' for each partition in row order and
   // stops once it returns false.
@@ -396,6 +401,13 @@ class PartitionedEliasFanoEncoding final
       uint32_t endRow,
       Buffer& buffer,
       const Encoding::Options& options) const;
+
+  // Decodes and validates the partition and group directories of 'data', the
+  // current payload's encoded data, into 'partitions_', 'numGroups_' and the
+  // partition hints.
+  void readPartitions(
+      std::string_view data,
+      const std::function<void*(uint32_t)>& stringBufferFactory);
 
   // Fills 'partitionHints_' and 'hintShift_' from 'partitions_'.
   void buildPartitionHints();
@@ -464,6 +476,24 @@ PartitionedEliasFanoEncoding<T>::PartitionedEliasFanoEncoding(
     : TypedEncoding<T, physicalType>{pool, data, options},
       partitionHints_{&pool},
       partitions_{&pool} {
+  readPartitions(data, stringBufferFactory);
+}
+
+template <typename T>
+bool PartitionedEliasFanoEncoding<T>::rebindImpl(
+    std::string_view data,
+    const std::function<void*(uint32_t)>& stringBufferFactory) {
+  readPartitions(data, stringBufferFactory);
+  row_ = 0;
+  return true;
+}
+
+template <typename T>
+void PartitionedEliasFanoEncoding<T>::readPartitions(
+    std::string_view data,
+    const std::function<void*(uint32_t)>& stringBufferFactory) {
+  auto& pool = *this->pool_;
+  const auto& options = this->options_;
   const auto rowCount = this->rowCount();
   NIMBLE_CHECK_FILE_GT(
       rowCount, 0, "PartitionedEliasFano encoding requires at least one row.");
@@ -654,18 +684,25 @@ void PartitionedEliasFanoEncoding<T>::materializeAt(
   std::array<uint64_t, kBatchSize> shiftedValues;
   const auto end = offset + rowCount;
   auto partitionIndex = findPartition(offset);
-  // Each batch stays within one partition, so it restores with one base.
+  // Each batch stays within one group, so it decodes with one list seek, and
+  // restores the rows of each partition it covers with that partition's base.
   for (auto row = offset; row < end;) {
-    const auto& partition = partitions_[partitionIndex];
-    const auto length = std::min({end, partition.end, row + kBatchSize}) - row;
-    partition.groupList.materializeAt(
-        row - partition.groupStartRow, length, shiftedValues.data());
-    for (uint32_t i = 0; i < length; ++i) {
-      output[row - offset + i] = partition.restore(shiftedValues[i]);
-    }
-    row += length;
-    if (row == partition.end) {
-      ++partitionIndex;
+    const auto& groupList = partitions_[partitionIndex].groupList;
+    const auto groupStartRow = partitions_[partitionIndex].groupStartRow;
+    const auto batchEnd =
+        std::min({end, groupStartRow + groupList.rowCount(), row + kBatchSize});
+    groupList.materializeAt(
+        row - groupStartRow, batchEnd - row, shiftedValues.data());
+    const auto* shifted = shiftedValues.data();
+    while (row < batchEnd) {
+      const auto& partition = partitions_[partitionIndex];
+      const auto partitionEnd = std::min(partition.end, batchEnd);
+      for (; row < partitionEnd; ++row) {
+        output[row - offset] = partition.restore(*shifted++);
+      }
+      if (row == partition.end) {
+        ++partitionIndex;
+      }
     }
   }
 }
@@ -762,7 +799,10 @@ std::optional<uint64_t> PartitionedEliasFanoEncoding<T>::estimateSize(
         lastPartitionStart = start;
         minBase = std::min<uint64_t>(minBase, values[start]);
         maxBase = std::max<uint64_t>(maxBase, values[start]);
-        return planner.totalBytes().has_value();
+        // The partition count only grows, so once the partitions average
+        // fewer than kMinRowsPerPartition rows the input declines below.
+        return planner.totalBytes().has_value() &&
+            values.size() >= uint64_t{kMinRowsPerPartition} * numPartitions;
       });
   const auto groupBytes = planner.totalBytes();
   // Fewer than two partitions decline in favor of plain EliasFano, which
