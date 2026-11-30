@@ -58,7 +58,7 @@ velox_add_library(
   aggregate/AggregatorErrors.cpp
   aggregate/BitmapAggregators.cpp
   aggregate/CollectionAggregators.cpp
-  aggregate/JavaValues.cpp
+  aggregate/PaimonValues.cpp
   aggregate/PickAggregators.cpp
   aggregate/ValueAggregators.cpp
   HEADERS
@@ -70,7 +70,7 @@ velox_add_library(
   aggregate/AggregatorErrors.h
   aggregate/BitmapAggregators.h
   aggregate/CollectionAggregators.h
-  aggregate/JavaValues.h
+  aggregate/PaimonValues.h
   aggregate/PickAggregators.h
   aggregate/ValueAggregators.h
 )

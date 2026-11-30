@@ -27,7 +27,7 @@
 #include "velox/common/base/BitUtil.h"
 #include "velox/connectors/paimon/PaimonHashMap.h"
 #include "velox/connectors/paimon/aggregate/AggregatorErrors.h"
-#include "velox/connectors/paimon/aggregate/JavaValues.h"
+#include "velox/connectors/paimon/aggregate/PaimonValues.h"
 #include "velox/type/DecimalUtil.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/FlatVector.h"
