@@ -34,6 +34,8 @@ class EliasFanoEncodingView final : public TypedEncodingView<T> {
       velox::memory::MemoryPool* pool,
       const Encoding::Options& options)
       : TypedEncodingView<T>{data, pool, options},
+        useVarintRowCount_{options.useVarintRowCount},
+        bufferPool_{options.bufferPool},
         encoding_{*pool, data, {}, options} {
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::EliasFano);
   }
@@ -46,6 +48,17 @@ class EliasFanoEncodingView final : public TypedEncodingView<T> {
   }
 
  private:
+  // Rebinds the encoding, which reads 'data' with the options that it was
+  // created with. A binding whose options read the prefix otherwise or take
+  // buffers from another pool gets a new view instead.
+  bool rebindImpl(std::string_view data) final {
+    if (this->options_.useVarintRowCount != useVarintRowCount_ ||
+        this->options_.bufferPool != bufferPool_) {
+      return false;
+    }
+    return encoding_.rebind(data, /*stringBufferFactory=*/{});
+  }
+
   T readTypedAt(uint32_t index) const final {
     return encoding_.valueAt(index);
   }
@@ -67,6 +80,10 @@ class EliasFanoEncodingView final : public TypedEncodingView<T> {
     return row;
   }
 
+  // Row count format and buffer pool of the options that 'encoding_' reads
+  // with.
+  const bool useVarintRowCount_;
+  velox::BufferPool* const bufferPool_;
   // Owns the parsed list. Random reads reuse a thread-local cursor, preserving
   // safe concurrent and out-of-order access to a shared view.
   EliasFanoEncoding<T> encoding_;

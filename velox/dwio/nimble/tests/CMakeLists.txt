@@ -224,6 +224,7 @@ add_executable(sliding_window_array_read_benchmark SlidingWindowArrayReadBenchma
 target_link_libraries(
   sliding_window_array_read_benchmark
   nimble_batch_reader
+  nimble_velox_selective
   nimble_writer
   velox_file
   velox_memory

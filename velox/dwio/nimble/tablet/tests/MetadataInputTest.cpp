@@ -34,6 +34,7 @@
 #include <folly/Synchronized.h>
 #include <folly/executors/IOThreadPoolExecutor.h>
 
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/caching/AsyncDataCache.h"
 #include "velox/common/caching/FileHandle.h"
 #include "velox/common/caching/FileIds.h"
@@ -45,6 +46,7 @@
 #include "velox/common/memory/MallocAllocator.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/common/tests/TestUtils.h"
@@ -757,6 +759,62 @@ TEST_P(MetadataInputParamTest, executorRunsAllButFirstScatterRead) {
     // access to the freed state.
     input.reset();
     EXPECT_EQ(executor.drain(), 1);
+  }
+}
+
+// Without an executor, or with one group to read, the calling thread reads the
+// groups without an AsyncSource for each, which only reads that run in
+// parallel need.
+DEBUG_ONLY_TEST_P(
+    MetadataInputParamTest,
+    readsWithoutAsyncSourcesUnlessReadingInParallel) {
+  velox::common::testutil::TestValue::enable();
+  std::atomic_int32_t numAsyncSourceReads{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::AsyncSource::move",
+      std::function<void(void*)>(
+          [&](void* /*source*/) { ++numAsyncSourceReads; }));
+  struct TestParam {
+    std::string name;
+    std::vector<SectionSpec> specs;
+    bool executor;
+    int32_t expectedAsyncSourceReads;
+
+    std::string debugString() const {
+      return fmt::format(
+          "{}, executor {}, expectedAsyncSourceReads {}",
+          name,
+          executor,
+          expectedAsyncSourceReads);
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"twoGroupsWithoutExecutor", {{0, "first"}, {100, "second"}}, false, 0},
+      {"oneGroupWithExecutor", {{0, "only"}}, true, 0},
+      {"twoGroupsWithExecutor", {{0, "first"}, {100, "second"}}, true, 2},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    numAsyncSourceReads = 0;
+    auto [file, sections] = makeFile(testData.specs, 200, 1);
+
+    // A file id of its own, so that no case hits the cache entries of another.
+    const velox::FileHandle fileHandle{
+        .uuid = {velox::fileIds(), "MetadataInputTest." + testData.name}};
+    auto options = makeOptions(blockCache());
+    options.fileHandle = &fileHandle;
+    if (testData.executor) {
+      options.executor = &folly::InlineExecutor::instance();
+    }
+    auto input = MetadataInput::create(file.get(), options);
+
+    std::vector<std::string> expected;
+    for (const auto& spec : testData.specs) {
+      expected.emplace_back(spec.data);
+    }
+    EXPECT_EQ(contents(input->load(sections)), expected);
+    EXPECT_EQ(file->scatterReads().size(), testData.specs.size());
+    EXPECT_EQ(numAsyncSourceReads, testData.expectedAsyncSourceReads);
   }
 }
 

@@ -17,12 +17,16 @@
 #include <gtest/gtest.h>
 
 #include <sstream>
+#include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/common/Varint.h"
+#include "velox/dwio/nimble/encodings/FsstEncoding.h"
+#include "velox/dwio/nimble/encodings/MainlyIntegerEncoding.h"
 #include "velox/dwio/nimble/encodings/PartitionedEliasFanoEncoding.h"
 #include "velox/dwio/nimble/encodings/ReversedEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
@@ -383,6 +387,73 @@ TEST_F(EncodingUtilitiesTest, traverseEncodingsPforChildren) {
   EXPECT_EQ(nestedVisits, expected);
 }
 
+TEST_F(EncodingUtilitiesTest, traverseEncodingsFsstChildren) {
+  std::vector<std::string> storage;
+  storage.reserve(200);
+  for (int i = 0; i < 200; ++i) {
+    storage.push_back("common/prefix/for/fsst/tool/" + std::to_string(i % 8));
+  }
+  Vector<std::string_view> values{pool_.get()};
+  for (const auto& value : storage) {
+    values.emplace_back(value);
+  }
+
+  Buffer buffer{*pool_};
+  const auto current = nimble::test::Encoder<FsstEncoding>::encode(
+      buffer,
+      values,
+      CompressionType::Uncompressed,
+      {.fsstCompressionTargetRatio = std::numeric_limits<double>::max()});
+
+  // The layout written before decoded lengths existed: no decoded lengths
+  // section and no flag in the compression type byte.
+  const auto prefixSize = EncodingPrefix::prefixSize(current, false);
+  const auto header = FsstEncoding::parseHeader(current, prefixSize);
+  std::string older{current.substr(0, prefixSize)};
+  older.push_back(static_cast<char>(header.compressionType));
+  for (const auto section : {header.symbolTable, header.lengths}) {
+    char size[5];
+    char* cursor = size;
+    varint::writeVarint(static_cast<uint32_t>(section.size()), &cursor);
+    older.append(size, cursor);
+    older.append(section);
+  }
+  older.append(header.blob);
+
+  for (const bool hasDecodedLengths : {false, true}) {
+    SCOPED_TRACE(hasDecodedLengths ? "decoded lengths" : "no decoded lengths");
+    const std::string_view stream =
+        hasDecodedLengths ? std::string_view{current} : std::string_view{older};
+    EncodingType rootType = EncodingType::Constant; // init to something else
+    std::vector<std::tuple<std::string, uint32_t, uint32_t>>
+        nestedVisits; // name, level, index
+    traverseEncodings(
+        stream,
+        [&](EncodingType encodingType,
+            DataType /* dataType */,
+            uint32_t level,
+            uint32_t index,
+            const std::string& nestedEncodingName,
+            const std::unordered_map<EncodingPropertyType, EncodingProperty>&
+            /* properties */) -> bool {
+          if (level == 0) {
+            rootType = encodingType;
+          } else {
+            nestedVisits.emplace_back(nestedEncodingName, level, index);
+          }
+          return true;
+        });
+
+    EXPECT_EQ(rootType, EncodingType::Fsst);
+    std::vector<std::tuple<std::string, uint32_t, uint32_t>> expected{
+        {"Lengths", 1u, 0u}};
+    if (hasDecodedLengths) {
+      expected.emplace_back("DecodedLengths", 1u, 1u);
+    }
+    EXPECT_EQ(nestedVisits, expected);
+  }
+}
+
 TEST_F(EncodingUtilitiesTest, traverseEncodingsPforNoExceptions) {
   // With zero exceptions both sub-streams are empty and must be skipped rather
   // than traversed (which would read past the end of the stream).
@@ -592,6 +663,93 @@ TEST_F(EncodingUtilitiesTest, traverseEncodingsSharedDictionary) {
   EXPECT_EQ(traversed[1].level, 1);
   EXPECT_EQ(traversed[1].index, 0);
   EXPECT_EQ(traversed[1].nestedEncodingName, "Indices");
+}
+
+// --- MainlyInteger nested children ---
+
+TEST_F(EncodingUtilitiesTest, traverseEncodingsMainlyIntegerChildren) {
+  // A visited child: (name, level, index, data type, encoded size).
+  using Child = std::tuple<std::string, uint32_t, uint32_t, DataType, size_t>;
+  const auto traverseChildren = [&](const std::vector<std::string_view>& rows,
+                                    nimble::Buffer& buffer) {
+    const std::string_view stream =
+        nimble::test::Encoder<nimble::MainlyIntegerEncoding>::encode(
+            buffer,
+            nimble::Vector<std::string_view>{
+                pool_.get(), rows.begin(), rows.end()});
+    EXPECT_EQ(
+        EncodingPrefix::encodingType(stream), EncodingType::MainlyInteger);
+    std::vector<Child> children;
+    traverseEncodings(
+        stream,
+        [&](EncodingType /* encodingType */,
+            DataType dataType,
+            uint32_t level,
+            uint32_t index,
+            const std::string& nestedEncodingName,
+            const std::unordered_map<EncodingPropertyType, EncodingProperty>&
+                properties) -> bool {
+          if (level == 1) {
+            children.emplace_back(
+                nestedEncodingName,
+                level,
+                index,
+                dataType,
+                std::stoull(
+                    properties.at(EncodingPropertyType::EncodedSize).value));
+          }
+          return true;
+        });
+    return std::make_pair(stream, children);
+  };
+  // The child sizes as the decoder reads them: a varint size before the
+  // is-integer stream and before the integers. The exceptions run to the end.
+  const auto childSizes = [](std::string_view stream) {
+    std::string_view body =
+        stream.substr(EncodingPrefix::prefixSize(stream, /*useVarint=*/false));
+    const size_t isIntegerSize = encoding::readLengthPrefixedBytes(body).size();
+    const size_t integersSize = encoding::readLengthPrefixedBytes(body).size();
+    return std::make_tuple(isIntegerSize, integersSize, body.size());
+  };
+
+  {
+    SCOPED_TRACE("mixed");
+    nimble::Buffer buffer(*pool_);
+    const auto [stream, children] =
+        traverseChildren({"12", "x", "-3", "40000", "y"}, buffer);
+    const auto [isIntegerSize, integersSize, exceptionsSize] =
+        childSizes(stream);
+    const std::vector<Child> expected{
+        {"IsInteger", 1, 0, DataType::Bool, isIntegerSize},
+        {"Integers", 1, 1, DataType::Uint64, integersSize},
+        {"Exceptions", 1, 2, DataType::String, exceptionsSize}};
+    EXPECT_EQ(children, expected);
+  }
+  {
+    SCOPED_TRACE("all integers");
+    nimble::Buffer buffer(*pool_);
+    const auto [stream, children] =
+        traverseChildren({"12", "-3", "40000"}, buffer);
+    const auto [isIntegerSize, integersSize, exceptionsSize] =
+        childSizes(stream);
+    EXPECT_EQ(isIntegerSize, 0);
+    EXPECT_EQ(exceptionsSize, 0);
+    const std::vector<Child> expected{
+        {"Integers", 1, 1, DataType::Uint64, integersSize}};
+    EXPECT_EQ(children, expected);
+  }
+  {
+    SCOPED_TRACE("all exceptions");
+    nimble::Buffer buffer(*pool_);
+    const auto [stream, children] = traverseChildren({"x", "y", "007"}, buffer);
+    const auto [isIntegerSize, integersSize, exceptionsSize] =
+        childSizes(stream);
+    EXPECT_EQ(isIntegerSize, 0);
+    EXPECT_EQ(integersSize, 0);
+    const std::vector<Child> expected{
+        {"Exceptions", 1, 2, DataType::String, exceptionsSize}};
+    EXPECT_EQ(children, expected);
+  }
 }
 
 } // namespace facebook::nimble::tools::test
