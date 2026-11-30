@@ -16,7 +16,7 @@
 #include "velox/connectors/paimon/aggregate/PickAggregators.h"
 
 #include "velox/connectors/paimon/aggregate/AggregatorErrors.h"
-#include "velox/connectors/paimon/aggregate/JavaValues.h"
+#include "velox/connectors/paimon/aggregate/PaimonValues.h"
 
 namespace facebook::velox::connector::paimon::aggregate {
 namespace {

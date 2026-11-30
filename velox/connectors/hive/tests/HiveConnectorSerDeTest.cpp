@@ -137,17 +137,20 @@ TEST_F(HiveConnectorSerDeTest, hiveTableHandle) {
 
     auto tableHandle = makeTableHandle(
         common::test::SubfieldFiltersBuilder()
-            .add("c0.c0", isNotNull())
+            .add("c0.c0", common::Filter::isNotNull())
             .add(
                 "c1",
-                lessThanOrEqualHugeint(std::numeric_limits<int128_t>::max()))
-            .add("c2", greaterThanOrEqualDouble(3.1415))
-            .add("c3", boolEqual(true))
-            .add("c4", in({0xdeadbeaf, 0xcafecafe}))
-            .add("c2", notIn({0xdeadbeaf, 0xcafecafe}))
+                common::Filter::lessThanOrEqualHugeint(
+                    std::numeric_limits<int128_t>::max()))
+            .add("c2", common::Filter::greaterThanOrEqualDouble(3.1415))
+            .add("c3", common::Filter::boolEqual(true))
+            .add("c4", common::Filter::in({0xdeadbeaf, 0xcafecafe}))
+            .add("c2", common::Filter::notIn({0xdeadbeaf, 0xcafecafe}))
             .add(
                 "c5",
-                orFilter(between("abc", "efg"), greaterThanOrEqual("dragon")))
+                common::Filter::orFilter(
+                    common::Filter::between("abc", "efg"),
+                    common::Filter::greaterThanOrEqual("dragon")))
             .build(),
         parseExpr("c1 > c4 and c3 = true", rowType),
         "hive_table",
@@ -167,7 +170,7 @@ TEST_F(HiveConnectorSerDeTest, hiveTableHandle) {
   }
 
   auto bucketedTableHandle = makeTableHandle(
-      common::test::singleSubfieldFilter("c1", in({1, 2})),
+      common::test::singleSubfieldFilter("c1", common::Filter::in({1, 2})),
       parseExpr("c1 > c4", rowType),
       "hive_table",
       rowType,

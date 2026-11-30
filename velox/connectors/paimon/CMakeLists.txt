@@ -52,26 +52,32 @@ velox_add_library(
   velox_paimon_merge_function
   PaimonFieldAggregator.cpp
   PaimonHashMap.cpp
+  PaimonHllSketch.cpp
   PaimonMergeFunction.cpp
   PaimonPartialUpdateMergeFunction.cpp
   PaimonRoaringBitmap.cpp
+  PaimonThetaSketch.cpp
   aggregate/AggregatorErrors.cpp
   aggregate/BitmapAggregators.cpp
   aggregate/CollectionAggregators.cpp
-  aggregate/JavaValues.cpp
+  aggregate/PaimonValues.cpp
   aggregate/PickAggregators.cpp
+  aggregate/SketchAggregators.cpp
   aggregate/ValueAggregators.cpp
   HEADERS
   PaimonFieldAggregator.h
   PaimonHashMap.h
+  PaimonHllSketch.h
   PaimonMergeFunction.h
   PaimonPartialUpdateMergeFunction.h
   PaimonRoaringBitmap.h
+  PaimonThetaSketch.h
   aggregate/AggregatorErrors.h
   aggregate/BitmapAggregators.h
   aggregate/CollectionAggregators.h
-  aggregate/JavaValues.h
+  aggregate/PaimonValues.h
   aggregate/PickAggregators.h
+  aggregate/SketchAggregators.h
   aggregate/ValueAggregators.h
 )
 

@@ -47,11 +47,13 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
   add_executable(
     velox_paimon_merge_function_test
     AggregatorErrorsTest.cpp
-    JavaValuesTest.cpp
     PaimonFieldAggregatorTest.cpp
     PaimonHashMapTest.cpp
+    PaimonHllSketchTest.cpp
     PaimonMergeFunctionTest.cpp
     PaimonRoaringBitmapTest.cpp
+    PaimonThetaSketchTest.cpp
+    PaimonValuesTest.cpp
   )
   add_test(velox_paimon_merge_function_test velox_paimon_merge_function_test)
   target_link_libraries(

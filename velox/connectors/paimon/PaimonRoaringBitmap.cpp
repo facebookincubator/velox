@@ -15,8 +15,12 @@
  */
 #include "velox/connectors/paimon/PaimonRoaringBitmap.h"
 
+#include <folly/io/Cursor.h>
+#include <folly/io/IOBufQueue.h>
+#include <folly/lang/Bits.h>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -48,11 +52,8 @@ BufferInputStream makeStream(std::string_view data) {
       0}});
 }
 
-// Appends the little-endian bytes of 'value' to 'bytes'.
-template <typename T>
-void appendLittleEndian(T value, std::string& bytes) {
-  bytes.append(reinterpret_cast<const char*>(&value), sizeof(T));
-}
+// Bytes a serialized bitmap grows by: one bitmap container.
+constexpr size_t kSerializeGrowth{kRoaringBitmapBytes};
 
 // A container of the values of a Roaring bitmap that share the high bits, as
 // Java's RoaringBitmap and Roaring64Bitmap hold it. The kind decides the
@@ -353,18 +354,18 @@ std::vector<uint64_t> readRoaringWords(ByteInputStream& stream) {
 // number of runs and the runs.
 void writeRoaringContainer(
     const RoaringContainer& container,
-    std::string& bytes) {
+    folly::io::QueueAppender& appender) {
   if (container.kind == RoaringContainer::Kind::kBitmap) {
     for (const auto word : container.words) {
-      appendLittleEndian(word, bytes);
+      appender.writeLE(word);
     }
     return;
   }
   if (container.kind == RoaringContainer::Kind::kRun) {
-    appendLittleEndian(static_cast<uint16_t>(numStoredRuns(container)), bytes);
+    appender.writeLE(static_cast<uint16_t>(numStoredRuns(container)));
   }
   for (const auto value : container.values) {
-    appendLittleEndian(value, bytes);
+    appender.writeLE(value);
   }
 }
 
@@ -474,10 +475,11 @@ std::string serializeRoaring32(const Roaring32& bitmap) {
       std::any_of(bitmap.begin(), bitmap.end(), [](const auto& entry) {
         return entry.second.kind == RoaringContainer::Kind::kRun;
       });
-  std::string bytes;
+  folly::IOBufQueue queue;
+  folly::io::QueueAppender appender(&queue, kSerializeGrowth);
   uint32_t offset{0};
   if (hasRuns) {
-    appendLittleEndian(kRoaringCookie | ((size - 1) << 16), bytes);
+    appender.writeLE(kRoaringCookie | ((size - 1) << 16));
     for (uint32_t i = 0; i < size; i += 8) {
       uint8_t runMarkers{0};
       for (uint32_t j = 0; j < 8 && i + j < size; ++j) {
@@ -485,29 +487,28 @@ std::string serializeRoaring32(const Roaring32& bitmap) {
           runMarkers |= 1 << j;
         }
       }
-      appendLittleEndian(runMarkers, bytes);
+      appender.write(runMarkers);
     }
     offset = 4 + 8 * size + (size + 7) / 8;
   } else {
-    appendLittleEndian(kRoaringCookieWithoutRuns, bytes);
-    appendLittleEndian(size, bytes);
+    appender.writeLE(kRoaringCookieWithoutRuns);
+    appender.writeLE(size);
     offset = 8 + 8 * size;
   }
   for (const auto& [key, container] : bitmap) {
-    appendLittleEndian(key, bytes);
-    appendLittleEndian(
-        static_cast<uint16_t>(roaringCardinality(container) - 1), bytes);
+    appender.writeLE(key);
+    appender.writeLE(static_cast<uint16_t>(roaringCardinality(container) - 1));
   }
   if (!hasRuns || size >= 4) {
     for (const auto& [_, container] : bitmap) {
-      appendLittleEndian(offset, bytes);
+      appender.writeLE(offset);
       offset += roaringContainerBytes(container);
     }
   }
   for (const auto& [_, container] : bitmap) {
-    writeRoaringContainer(container, bytes);
+    writeRoaringContainer(container, appender);
   }
-  return bytes;
+  return queue.move()->toString();
 }
 
 // Java's RoaringBitmap: the containers by the high 16 bits of their values.
@@ -689,34 +690,35 @@ class PaimonRoaringBitmap64 final : public PaimonRoaringBitmap {
 
   // HighLowContainer.serialize.
   std::string serialize() const override {
-    std::string bytes;
+    folly::IOBufQueue queue;
+    folly::io::QueueAppender appender(&queue, kSerializeGrowth);
     if (root_ == kNoNode) {
-      appendLittleEndian<uint8_t>(0, bytes);
-      return bytes;
+      appender.write<uint8_t>(0);
+      return queue.move()->toString();
     }
-    appendLittleEndian<uint8_t>(1, bytes);
-    appendLittleEndian(keySize_, bytes);
-    serializeNode(root_, bytes);
+    appender.write<uint8_t>(1);
+    appender.writeLE(keySize_);
+    serializeNode(root_, appender);
     // Containers.serialize.
-    appendLittleEndian(static_cast<int32_t>(containers_.size()), bytes);
+    appender.writeLE(static_cast<int32_t>(containers_.size()));
     for (const auto& array : containers_) {
-      appendLittleEndian<uint8_t>(0xFE, bytes);
-      appendLittleEndian(static_cast<int32_t>(array.size()), bytes);
+      appender.write<uint8_t>(0xFE);
+      appender.writeLE(static_cast<int32_t>(array.size()));
       for (const auto& container : array) {
         if (!container.has_value()) {
-          appendLittleEndian<uint8_t>(0, bytes);
+          appender.write<uint8_t>(0);
           continue;
         }
-        appendLittleEndian<uint8_t>(1, bytes);
-        appendLittleEndian(static_cast<uint8_t>(container->kind), bytes);
-        appendLittleEndian(roaringCardinality(*container), bytes);
-        writeRoaringContainer(*container, bytes);
+        appender.write<uint8_t>(1);
+        appender.write(static_cast<uint8_t>(container->kind));
+        appender.writeLE(roaringCardinality(*container));
+        writeRoaringContainer(*container, appender);
       }
     }
-    appendLittleEndian(containerSize_, bytes);
-    appendLittleEndian(firstLevelIndex_, bytes);
-    appendLittleEndian(secondLevelIndex_, bytes);
-    return bytes;
+    appender.writeLE(containerSize_);
+    appender.writeLE(firstLevelIndex_);
+    appender.writeLE(secondLevelIndex_);
+    return queue.move()->toString();
   }
 
   uint64_t cardinality() const override {
@@ -1085,20 +1087,13 @@ class PaimonRoaringBitmap64 final : public PaimonRoaringBitmap {
   // IntegerUtil.toBDBytes do.
   template <typename T>
   static std::array<uint8_t, sizeof(T)> bigEndianBytes(T value) {
-    std::array<uint8_t, sizeof(T)> bytes{};
-    for (size_t i = 0; i < sizeof(T); ++i) {
-      bytes[i] = static_cast<uint8_t>(value >> (8 * (sizeof(T) - 1 - i)));
-    }
-    return bytes;
+    return std::bit_cast<std::array<uint8_t, sizeof(T)>>(
+        folly::Endian::big(value));
   }
 
   template <typename T>
   static T fromBigEndianBytes(const uint8_t* bytes) {
-    T value{0};
-    for (size_t i = 0; i < sizeof(T); ++i) {
-      value = static_cast<T>(value << 8) | bytes[i];
-    }
-    return value;
+    return folly::Endian::big(folly::loadUnaligned<T>(bytes));
   }
 
   // NodeX.getChildPos: the position of the child of 'keyByte', or
@@ -1467,37 +1462,37 @@ class PaimonRoaringBitmap64 final : public PaimonRoaringBitmap {
 
   // Node.serialize: the header, the body, then for an inner node its
   // children in key order.
-  void serializeNode(int32_t nodeIndex, std::string& bytes) const {
+  void serializeNode(int32_t nodeIndex, folly::io::QueueAppender& appender)
+      const {
     const auto& node = nodes_[nodeIndex];
-    appendLittleEndian(static_cast<uint8_t>(node.type), bytes);
-    appendLittleEndian(node.count, bytes);
-    appendLittleEndian(node.prefixLength, bytes);
+    appender.write(static_cast<uint8_t>(node.type));
+    appender.writeLE(node.count);
+    appender.write(node.prefixLength);
     if (node.prefixLength > 0) {
-      bytes.append(
-          reinterpret_cast<const char*>(node.prefix.data()), node.prefixLength);
+      appender.push(node.prefix.data(), node.prefixLength);
     }
     switch (node.type) {
       case NodeType::kNode4:
-        appendLittleEndian(node.keyBytes4, bytes);
+        appender.writeLE(node.keyBytes4);
         break;
       case NodeType::kNode16:
-        appendLittleEndian(node.keyBytes16First, bytes);
-        appendLittleEndian(node.keyBytes16Second, bytes);
+        appender.writeLE(node.keyBytes16First);
+        appender.writeLE(node.keyBytes16Second);
         break;
       case NodeType::kNode48:
       case NodeType::kNode256:
         for (const auto word : node.mask) {
-          appendLittleEndian(word, bytes);
+          appender.writeLE(word);
         }
         break;
       case NodeType::kLeaf:
-        bytes.append(reinterpret_cast<const char*>(node.key.data()), kKeyBytes);
-        appendLittleEndian(node.containerIndex, bytes);
+        appender.push(node.key.data(), kKeyBytes);
+        appender.writeLE(node.containerIndex);
         return;
     }
     forEachChild(node, [&](int32_t child) {
       VELOX_CHECK_NE(child, kNoNode);
-      serializeNode(child, bytes);
+      serializeNode(child, appender);
     });
   }
 

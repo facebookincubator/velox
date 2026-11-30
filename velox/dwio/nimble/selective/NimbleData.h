@@ -149,6 +149,12 @@ class NimbleData : public velox::dwio::common::FormatData {
     return inMapDecoder_;
   }
 
+  /// Makes a decoder for the lengths stream of an ArrayWithOffsets,
+  /// SlidingWindowArray or SlidingWindowMap column. Their nulls stream is their
+  /// offsets stream, so getPreloadedValues() returns offsets, and the lengths
+  /// come from this separate non-nullable stream. An Array or Map column needs
+  /// none: its nulls stream is its lengths stream, so getPreloadedValues()
+  /// already returns the lengths.
   std::unique_ptr<ChunkedDecoder> makeLengthDecoder();
 
   bool nimblePreserveDictionaryEncoding() const {
