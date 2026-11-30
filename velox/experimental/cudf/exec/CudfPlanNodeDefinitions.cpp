@@ -34,7 +34,6 @@
 #include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 
-#include "velox/exec/AggregateFunctionRegistry.h"
 #include "velox/exec/Task.h"
 
 #include <typeinfo>
@@ -93,13 +92,6 @@ struct AggregationDefinition {
   static std::shared_ptr<const CudfNode> lower(
       const std::shared_ptr<const CoreNode>& node,
       core::PlanNodePtr source) {
-    std::vector<TypePtr> intermediateTypes;
-    intermediateTypes.reserve(node->aggregates().size());
-    for (const auto& aggregate : node->aggregates()) {
-      intermediateTypes.push_back(
-          exec::resolveIntermediateType(
-              aggregate.call->name(), aggregate.rawInputTypes));
-    }
     return std::make_shared<CudfNode>(
         node->id(),
         std::move(source),
@@ -107,7 +99,6 @@ struct AggregationDefinition {
         node->step(),
         node->groupingKeys(),
         node->aggregates(),
-        std::move(intermediateTypes),
         node->ignoreNullKeys());
   }
 

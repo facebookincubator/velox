@@ -229,8 +229,11 @@ std::vector<ResolvedAggregateInfo> resolveAggregateInfos(
   for (size_t i = 0; i < aggregationNode.aggregates().size(); ++i) {
     auto const& aggregate = aggregationNode.aggregates()[i];
     auto const companionStep = getCompanionStep(aggregate.call->name(), step);
+    // The state type comes from the function as named. A companion function
+    // such as avg_merge declares its own signature, whose input is the state.
     const auto resultType = exec::isPartialOutput(companionStep)
-        ? aggregationNode.intermediateTypes().at(i)
+        ? exec::resolveIntermediateType(
+              aggregate.call->name(), aggregate.rawInputTypes)
         : outputType->childAt(numKeys + i);
     const auto isDecimalAggregate = aggregate.rawInputTypes.size() == 1 &&
         aggregate.rawInputTypes[0]->isDecimal();
@@ -335,7 +338,9 @@ RowTypePtr getBufferedResultType(const CudfAggregationNode& aggregationNode) {
   VELOX_CHECK_GE(types.size(), numKeys + aggregationNode.aggregates().size());
 
   for (auto i = 0; i < aggregationNode.aggregates().size(); ++i) {
-    types[numKeys + i] = aggregationNode.intermediateTypes().at(i);
+    auto const& aggregate = aggregationNode.aggregates()[i];
+    types[numKeys + i] = exec::resolveIntermediateType(
+        aggregate.call->name(), aggregate.rawInputTypes);
   }
 
   return ROW(std::move(names), std::move(types));

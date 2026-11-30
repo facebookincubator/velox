@@ -137,15 +137,11 @@ class CudfFilterProjectNode : public CudfUnaryPlanNode {
   const bool lazyDereference_;
 };
 
-/// Aggregates with cuDF. 'intermediateTypes' has the type of the state of
-/// each aggregate, which a partial step produces and a final or intermediate
-/// step reads.
+/// Aggregates with cuDF. The state of each aggregate, which a partial step
+/// produces and a final or intermediate step reads, has the type that the
+/// aggregate function declares for its raw input types.
 class CudfAggregationNode : public CudfUnaryPlanNode {
  public:
-  /// Throws if 'intermediateTypes' does not have one type for each aggregate,
-  /// or if a type is not the one the aggregate function declares for the raw
-  /// input types of the aggregate. The cuDF aggregation operators produce and
-  /// read only that state.
   CudfAggregationNode(
       const core::PlanNodeId& id,
       core::PlanNodePtr source,
@@ -153,7 +149,6 @@ class CudfAggregationNode : public CudfUnaryPlanNode {
       core::AggregationNode::Step step,
       std::vector<core::FieldAccessTypedExprPtr> groupingKeys,
       std::vector<core::AggregationNode::Aggregate> aggregates,
-      std::vector<TypePtr> intermediateTypes,
       bool ignoreNullKeys);
 
   /// Whether cuDF implements the aggregates for this step and can evaluate
@@ -182,10 +177,6 @@ class CudfAggregationNode : public CudfUnaryPlanNode {
     return aggregates_;
   }
 
-  const std::vector<TypePtr>& intermediateTypes() const {
-    return intermediateTypes_;
-  }
-
   bool ignoreNullKeys() const {
     return ignoreNullKeys_;
   }
@@ -196,7 +187,6 @@ class CudfAggregationNode : public CudfUnaryPlanNode {
   const core::AggregationNode::Step step_;
   const std::vector<core::FieldAccessTypedExprPtr> groupingKeys_;
   const std::vector<core::AggregationNode::Aggregate> aggregates_;
-  const std::vector<TypePtr> intermediateTypes_;
   const bool ignoreNullKeys_;
 };
 

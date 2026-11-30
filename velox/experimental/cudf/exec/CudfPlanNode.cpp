@@ -24,7 +24,6 @@
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 
 #include "velox/common/memory/Memory.h"
-#include "velox/exec/AggregateFunctionRegistry.h"
 #include "velox/exec/HashPartitionFunction.h"
 #include "velox/exec/RoundRobinPartitionFunction.h"
 #include "velox/expression/ExprOptimizer.h"
@@ -478,33 +477,12 @@ CudfAggregationNode::CudfAggregationNode(
     core::AggregationNode::Step step,
     std::vector<core::FieldAccessTypedExprPtr> groupingKeys,
     std::vector<core::AggregationNode::Aggregate> aggregates,
-    std::vector<TypePtr> intermediateTypes,
     bool ignoreNullKeys)
     : CudfUnaryPlanNode(id, std::move(source), std::move(outputType)),
       step_(step),
       groupingKeys_(std::move(groupingKeys)),
       aggregates_(std::move(aggregates)),
-      intermediateTypes_(std::move(intermediateTypes)),
-      ignoreNullKeys_(ignoreNullKeys) {
-  VELOX_USER_CHECK_EQ(
-      intermediateTypes_.size(),
-      aggregates_.size(),
-      "CudfAggregation must have one intermediate type for each aggregate");
-  for (size_t i = 0; i < aggregates_.size(); ++i) {
-    VELOX_USER_CHECK_NOT_NULL(
-        intermediateTypes_[i],
-        "CudfAggregation intermediate types must not be null");
-    const auto& aggregate = aggregates_[i];
-    const auto declaredType = exec::resolveIntermediateType(
-        aggregate.call->name(), aggregate.rawInputTypes);
-    VELOX_USER_CHECK(
-        intermediateTypes_[i]->equivalent(*declaredType),
-        "CudfAggregation intermediate type must be the one the aggregate function declares: {} declares {}, got {}",
-        aggregate.call->name(),
-        declaredType->toString(),
-        intermediateTypes_[i]->toString());
-  }
-}
+      ignoreNullKeys_(ignoreNullKeys) {}
 
 core::PlanNodePtr CudfFromVeloxNode::withSources(
     std::vector<core::PlanNodePtr> sources) const {

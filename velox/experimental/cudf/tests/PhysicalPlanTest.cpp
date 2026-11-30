@@ -22,7 +22,6 @@
 #include "velox/experimental/cudf/vector/CudfVector.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
-#include "velox/exec/AggregateFunctionRegistry.h"
 #include "velox/exec/RoundRobinPartitionFunction.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
@@ -398,8 +397,6 @@ TEST_F(PhysicalPlanTest, validationChecksSessionSettings) {
         core::AggregationNode::Step::kSingle,
         std::vector<core::FieldAccessTypedExprPtr>{},
         std::vector<core::AggregationNode::Aggregate>{variance},
-        std::vector<TypePtr>{
-            exec::resolveIntermediateType("variance", {BIGINT()})},
         /*ignoreNullKeys=*/false);
     VELOX_ASSERT_USER_THROW(
         validateCudfPlan(
@@ -510,7 +507,6 @@ TEST_F(PhysicalPlanTest, aggregationConstructsWithoutCpuPlan) {
       core::AggregationNode::Step::kSingle,
       std::vector<core::FieldAccessTypedExprPtr>{},
       std::vector<core::AggregationNode::Aggregate>{sum},
-      std::vector<TypePtr>{BIGINT()},
       /*ignoreNullKeys=*/false);
   auto plan = std::make_shared<CudfToVeloxNode>("download", aggregation);
   validateCudfPlan(plan, *queryCtx_);
@@ -815,28 +811,6 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
   VELOX_ASSERT_USER_THROW(
       topNRowNumberWith({key}, {}, 1),
       "Number of sorting keys and sorting orders in CudfTopNRowNumber must be the same");
-
-  // The cuDF aggregation operators produce only the state that the aggregate
-  // function declares.
-  auto aggregation = [&](TypePtr intermediateType) {
-    core::AggregationNode::Aggregate sum;
-    sum.call = std::make_shared<core::CallTypedExpr>(
-        BIGINT(), std::vector<core::TypedExprPtr>{key}, "sum");
-    sum.rawInputTypes = {BIGINT()};
-    return std::make_shared<CudfAggregationNode>(
-        "aggregation",
-        source,
-        ROW({"k", "sum"}, BIGINT()),
-        core::AggregationNode::Step::kPartial,
-        Keys{key},
-        std::vector<core::AggregationNode::Aggregate>{sum},
-        std::vector<TypePtr>{std::move(intermediateType)},
-        /*ignoreNullKeys=*/false);
-  };
-  VELOX_ASSERT_USER_THROW(
-      aggregation(DOUBLE()),
-      "CudfAggregation intermediate type must be the one the aggregate function declares: sum declares BIGINT, got DOUBLE");
-  EXPECT_NE(aggregation(BIGINT()), nullptr);
 
   auto localPartition = [&](core::PartitionFunctionSpecPtr spec) {
     return std::make_shared<CudfLocalPartitionNode>(
@@ -1250,8 +1224,6 @@ TEST_F(PhysicalPlanTest, httpAndUcxOutputContracts) {
     auto aggregation =
         core::PlanNode::findFirstNode<CudfAggregationNode>(physical.get());
     ASSERT_NE(aggregation, nullptr);
-    ASSERT_EQ(aggregation->intermediateTypes().size(), 1);
-    EXPECT_TRUE(*aggregation->intermediateTypes()[0] == *BIGINT());
   }
 }
 

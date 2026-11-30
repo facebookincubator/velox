@@ -180,20 +180,14 @@ in registration order. Unregister by name for targeted test cleanup.
 ## Aggregation types
 
 `CudfAggregationNode` is constructed from its source, output schema, aggregation
-step, grouping keys, aggregate descriptions, intermediate types, and execution
-settings. It neither accepts nor retains a CPU aggregation node.
+step, grouping keys, aggregate descriptions, and execution settings. It neither
+accepts nor retains a CPU aggregation node.
 
-Only the compatibility rewriter resolves CPU aggregate intermediate types.
-cuDF aggregation execution reads the types declared by the physical node.
-An aggregation rewrite can therefore construct new physical nodes and update
-the surrounding schemas without first constructing modified CPU nodes.
-
-This iteration preserves existing state encodings. In particular, declaring a
-different type does not itself implement a new decimal SUM/AVG state encoding.
-A compact-state rewrite must supply matching producer and consumer execution,
-preserve SQL semantics, and either keep that state inside its supported region
-or explicitly convert it at CPU boundaries. Vector representation and aggregate
-state format are separate contracts.
+The node does not carry the type of an aggregate's state. The cuDF aggregation
+operators take it from the aggregate function, which declares a state type for
+its raw input types, as the CPU operators do. A plan that needs a different
+state has to name an aggregate function that declares it, and the cuDF
+operators have to implement that function.
 
 ## Temporary local boundaries and transports
 
