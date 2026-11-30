@@ -52,6 +52,7 @@
 #include "velox/dwio/nimble/reader/BatchReader.h"
 #include "velox/dwio/nimble/selective/ReaderBase.h"
 #include "velox/dwio/nimble/stats/VectorizedStatistics.h"
+#include "velox/dwio/nimble/tablet/BlockCache.h"
 #include "velox/dwio/nimble/tablet/Constants.h"
 #include "velox/dwio/nimble/tablet/TabletReader.h"
 #include "velox/dwio/nimble/tablet/tests/TabletTestUtils.h"
@@ -231,7 +232,8 @@ class SelectiveNimbleReaderTest
           dataIoStats_,
           nullptr,
           ioExecutor_.get(),
-          ioReaderOpts);
+          ioReaderOpts,
+          FileIoContext{.pool = &ioReaderOpts.memoryPool()});
     } else {
       input = std::make_unique<dwio::common::DirectBufferedInput>(
           readFile,
@@ -242,7 +244,8 @@ class SelectiveNimbleReaderTest
           dataIoStats_,
           nullptr,
           ioExecutor_.get(),
-          ioReaderOpts);
+          ioReaderOpts,
+          FileIoContext{.pool = &ioReaderOpts.memoryPool()});
     }
     Readers readers;
     readers.reader = factory->createReader(std::move(input), options);
@@ -268,13 +271,14 @@ class SelectiveNimbleReaderTest
   }
 
   // Writes 'input', which has columns c0 and c1, to a Nimble file with c0
-  // dictionary encoded over FixedBitWidth indices. A small
+  // dictionary encoded over 'indicesEncoding' indices. A small
   // 'maxStreamChunkRawSize' splits c0 into many chunks.
   std::string createDictionaryFile(
       const RowVectorPtr& input,
+      EncodingType indicesEncoding,
       std::optional<uint64_t> maxStreamChunkRawSize) {
     EncodingLayout indicesLayout{
-        EncodingType::FixedBitWidth, {}, CompressionType::Uncompressed};
+        indicesEncoding, {}, CompressionType::Uncompressed};
     EncodingLayout dictionaryLayout{
         EncodingType::Dictionary,
         {},
@@ -298,38 +302,49 @@ class SelectiveNimbleReaderTest
     return test::createNimbleFile(*rootPool(), input, writerOptions);
   }
 
-  // Runs the dictionary-aware read cases shared by every numeric type.
+  // Runs the dictionary-aware read cases shared by every numeric type, over
+  // FixedBitWidth indices, which decode in batches, and Varint indices, which
+  // decode one at a time.
   template <typename T>
   void testDictionaryAwareReadsCases() {
-    {
-      SCOPED_TRACE("no nulls");
-      testDictionaryAwareReads<T>(nullptr, 127);
-    }
-    {
-      SCOPED_TRACE("every 17th row null");
-      testDictionaryAwareReads<T>(nullEvery(17), 127);
-    }
-    {
-      SCOPED_TRACE("long leading nulls");
-      testDictionaryAwareReads<T>([](auto row) { return row < 3'073; }, 127);
-    }
-    {
-      SCOPED_TRACE("one batch spanning every chunk");
-      testDictionaryAwareReads<T>(nullEvery(17), /*batchSize=*/4'097);
-    }
-    {
-      SCOPED_TRACE("all null");
-      testDictionaryAwareReads<T>([](auto /*row*/) { return true; }, 127);
+    for (const auto indicesEncoding :
+         {EncodingType::FixedBitWidth, EncodingType::Varint}) {
+      SCOPED_TRACE(toString(indicesEncoding));
+      {
+        SCOPED_TRACE("no nulls");
+        testDictionaryAwareReads<T>(nullptr, indicesEncoding, 127);
+      }
+      {
+        SCOPED_TRACE("every 17th row null");
+        testDictionaryAwareReads<T>(nullEvery(17), indicesEncoding, 127);
+      }
+      {
+        SCOPED_TRACE("long leading nulls");
+        testDictionaryAwareReads<T>(
+            [](auto row) { return row < 3'073; }, indicesEncoding, 127);
+      }
+      {
+        SCOPED_TRACE("one batch spanning every chunk");
+        testDictionaryAwareReads<T>(
+            nullEvery(17), indicesEncoding, /*batchSize=*/4'097);
+      }
+      {
+        SCOPED_TRACE("all null");
+        testDictionaryAwareReads<T>(
+            [](auto /*row*/) { return true; }, indicesEncoding, 127);
+      }
     }
   }
 
   // Writes a multi-chunk dictionary-encoded column with nulls where 'isNullAt'
   // is true, then checks dictionary-aware reads of it: projection, range
-  // filters that accept or reject nulls, filter-only reads, IS NOT NULL, and
-  // sparse row selections. Each read takes 'batchSize' rows per batch.
+  // filters that accept or reject nulls, filter-only reads, IS NOT NULL, IS
+  // NULL, and sparse row selections. Each read takes 'batchSize' rows per
+  // batch.
   template <typename T>
   void testDictionaryAwareReads(
       const std::function<bool(vector_size_t)>& isNullAt,
+      EncodingType indicesEncoding,
       vector_size_t batchSize) {
     constexpr vector_size_t kNumRows{4'097};
     constexpr int64_t kCardinality{1'000};
@@ -344,8 +359,8 @@ class SelectiveNimbleReaderTest
     auto values = makeFlatVector<T>(kNumRows, valueAt, isNullAt);
     auto rowIds = makeFlatVector<int64_t>(kNumRows, std::identity{});
     auto input = makeRowVector({"c0", "c1"}, {values, rowIds});
-    const auto file =
-        createDictionaryFile(input, /*maxStreamChunkRawSize=*/512);
+    const auto file = createDictionaryFile(
+        input, indicesEncoding, /*maxStreamChunkRawSize=*/512);
 
     constexpr T kFilterMin = std::is_floating_point_v<T> ? -75.5 : 200;
     constexpr T kFilterMax = std::is_floating_point_v<T> ? 75.5 : 800;
@@ -439,6 +454,36 @@ class SelectiveNimbleReaderTest
       validate(*input, *readers.rowReader, batchSize, [&](auto row) {
         return !values->isNullAt(row);
       });
+    }
+
+    // IS NULL rejects every dictionary entry, so only the null rows pass. The
+    // scan fast path is off here, so the read goes through the dictionary
+    // visitor instead of reading the nulls alone.
+    for (const bool filterOnly : {false, true}) {
+      SCOPED_TRACE(fmt::format("IS NULL filterOnly={}", filterOnly));
+      auto scanSpec = std::make_shared<common::ScanSpec>("root");
+      scanSpec->addAllChildFields(*input->type());
+      auto* valueSpec = scanSpec->childByName("c0");
+      valueSpec->setFilter(std::make_unique<common::IsNull>());
+      if (filterOnly) {
+        valueSpec->setProjectOut(false);
+        valueSpec->setChannel(common::ScanSpec::kNoChannel);
+        scanSpec->childByName("c1")->setChannel(0);
+      }
+      auto readers = makeReaders(
+          input,
+          file,
+          scanSpec,
+          /*preserveFlatMapsInMemory=*/false,
+          /*lazyColumnIo=*/false,
+          /*externalDictionaryResolver=*/nullptr,
+          /*dictionaryAwareReads=*/true);
+      validate(
+          *input,
+          *readers.rowReader,
+          batchSize,
+          filterOnly ? 0 : -1,
+          [&](auto row) { return values->isNullAt(row); });
     }
 
     if (isNullAt) {
@@ -989,7 +1034,8 @@ TEST_P(SelectiveNimbleReaderTest, readsWithoutMetadataIoStats) {
 
   auto reader = SelectiveNimbleReaderFactory().createReader(
       std::make_unique<dwio::common::BufferedInput>(
-          std::make_shared<InMemoryReadFile>(file), *pool()),
+          std::make_shared<InMemoryReadFile>(file),
+          FileIoContext{.pool = pool()}),
       options);
   EXPECT_EQ(reader->numberOfRows(), input->size());
 
@@ -1012,7 +1058,8 @@ TEST_P(SelectiveNimbleReaderTest, createReaderFromSharedReaderBase) {
   options.setScanSpec(scanSpec);
   auto readerBase = ReaderBase::create(
       std::make_unique<dwio::common::BufferedInput>(
-          std::make_shared<InMemoryReadFile>(file), *pool()),
+          std::make_shared<InMemoryReadFile>(file),
+          FileIoContext{.pool = pool()}),
       options);
 
   auto reader =
@@ -1654,8 +1701,10 @@ TEST_P(SelectiveNimbleReaderTest, dictionaryAwareReadsFilterChange) {
       {"c0", "c1"},
       {makeFlatVector<int64_t>(kNumRows, valueAt),
        makeFlatVector<int64_t>(kNumRows, std::identity{})});
-  const auto file =
-      createDictionaryFile(input, /*maxStreamChunkRawSize=*/std::nullopt);
+  const auto file = createDictionaryFile(
+      input,
+      EncodingType::FixedBitWidth,
+      /*maxStreamChunkRawSize=*/std::nullopt);
   auto scanSpec = std::make_shared<common::ScanSpec>("root");
   scanSpec->addAllChildFields(*input->type());
   auto* valueSpec = scanSpec->childByName("c0");
@@ -1869,7 +1918,8 @@ TEST_P(SelectiveNimbleReaderTest, estimatedRowSize) {
     options.setMetadataIoStats(metadataIoStats_);
     options.setScanSpec(structScanSpec);
     auto reader = factory->createReader(
-        std::make_unique<dwio::common::BufferedInput>(readFile, *pool()),
+        std::make_unique<dwio::common::BufferedInput>(
+            readFile, FileIoContext{.pool = pool()}),
         options);
     dwio::common::RowReaderOptions rowOptions;
     rowOptions.setScanSpec(structScanSpec);
@@ -1942,7 +1992,8 @@ TEST_P(SelectiveNimbleReaderTest, estimatedRowSizePartialProjection) {
     options.setMetadataIoStats(metadataIoStats_);
     options.setScanSpec(partialSpec);
     auto reader = factory->createReader(
-        std::make_unique<dwio::common::BufferedInput>(readFile, *pool()),
+        std::make_unique<dwio::common::BufferedInput>(
+            readFile, FileIoContext{.pool = pool()}),
         options);
     dwio::common::RowReaderOptions rowOptions;
     rowOptions.setScanSpec(partialSpec);
@@ -2040,7 +2091,8 @@ TEST_P(SelectiveNimbleReaderTest, estimatedRowSizeNestedRowPartialProjection) {
     options.setMetadataIoStats(metadataIoStats_);
     options.setScanSpec(partialSpec);
     auto reader = factory->createReader(
-        std::make_unique<dwio::common::BufferedInput>(readFile, *pool()),
+        std::make_unique<dwio::common::BufferedInput>(
+            readFile, FileIoContext{.pool = pool()}),
         options);
     dwio::common::RowReaderOptions rowOptions;
     rowOptions.setScanSpec(partialSpec);
@@ -2296,6 +2348,24 @@ TEST_P(SelectiveNimbleReaderTest, estimatedRowSizeLazyStringWithStats) {
 
     validate(*input, *readers.rowReader, kSize, [](auto) { return true; });
   }
+}
+
+TEST_P(SelectiveNimbleReaderTest, slidingWindowArrayUnsupported) {
+  const auto vector = makeRowVector(
+      {makeArrayVector<int64_t>({{1, 2, 3}, {2, 3, 4}, {3, 4, 5}})});
+  const auto rowType = asRowType(vector->type());
+  const auto file = test::createNimbleFile(
+      *rootPool(), vector, {.slidingWindowArrayColumns = {"c0"}});
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*rowType);
+  const auto readAll = [&]() {
+    auto readers = makeReaders(vector, file, scanSpec);
+    auto result = BaseVector::create(rowType, 0, pool());
+    readers.rowReader->next(vector->size(), result);
+  };
+  NIMBLE_ASSERT_THROW(
+      readAll(),
+      "The selective reader does not support SlidingWindowArray columns");
 }
 
 TEST_P(SelectiveNimbleReaderTest, arrayWithOffsetsLastRunFilteredOut) {
@@ -3140,7 +3210,7 @@ TEST_P(SelectiveNimbleReaderTest, mapAsStructAllEmpty) {
   VectorPtr batch = BaseVector::create(outType, 0, pool());
   ASSERT_EQ(readers.rowReader->next(10, batch), 2);
   auto expected = makeRowVector({
-      makeRowVector({"1"}, {makeNullConstant(TypeKind::BIGINT, 2)}),
+      makeNamedRowVector("1", makeNullConstant(TypeKind::BIGINT, 2)),
   });
   velox::test::assertEqualVectors(expected, batch);
 }
@@ -3189,7 +3259,8 @@ TEST_P(SelectiveNimbleReaderTest, columnDecodeMetrics) {
   options.setMetadataIoStats(metadataIoStats_);
   options.setScanSpec(scanSpec);
   auto reader = factory->createReader(
-      std::make_unique<dwio::common::BufferedInput>(readFile, *pool()),
+      std::make_unique<dwio::common::BufferedInput>(
+          readFile, FileIoContext{.pool = pool()}),
       options);
   dwio::common::RowReaderOptions rowOptions;
   rowOptions.setScanSpec(scanSpec);
@@ -3382,7 +3453,8 @@ TEST_P(SelectiveNimbleReaderTest, pinMetadata) {
     }
     Readers readers;
     readers.reader = factory->createReader(
-        std::make_unique<dwio::common::BufferedInput>(readFile, *pool()),
+        std::make_unique<dwio::common::BufferedInput>(
+            readFile, FileIoContext{.pool = pool()}),
         options);
     auto type = asRowType(input->type());
     dwio::common::RowReaderOptions rowOptions;
@@ -3463,7 +3535,7 @@ TEST_P(SelectiveNimbleReaderTest, metadataReuseWithSameReader) {
       fileHandle->file = trackingFile;
       fileHandle->uuid = StringIdLease(ids, fileIdStr);
       fileHandle->groupId = StringIdLease(ids, fileIdStr + "_group");
-      tabletOptions.cache = cache_.get();
+      tabletOptions.blockCache = getBlockCache(cache_.get());
       tabletOptions.fileHandle = fileHandle.get();
     }
 
@@ -3589,7 +3661,7 @@ TEST_P(SelectiveNimbleReaderTest, metadataReuseCrossReaders) {
             fileHandleOut->file = trackingFile;
             fileHandleOut->uuid = fileId;
             fileHandleOut->groupId = groupId;
-            tabletOptions.cache = cache_.get();
+            tabletOptions.blockCache = getBlockCache(cache_.get());
             tabletOptions.fileHandle = fileHandleOut.get();
           }
           return TabletReader::create(trackingFile, pool(), tabletOptions);
@@ -4163,12 +4235,67 @@ TEST_P(SelectiveNimbleReaderTest, columnStatisticsAllNull) {
   EXPECT_EQ(intStats->getMaximum(), std::nullopt);
 }
 
+TEST_P(SelectiveNimbleReaderTest, lazyFileStatsMatchEager) {
+  constexpr int kSize{100};
+  auto input = makeRowVector({
+      makeFlatVector<int64_t>(kSize, [](auto i) { return i * 3; }),
+      makeFlatVector<std::string>(
+          kSize, [](auto i) { return fmt::format("value_{}", i); }),
+      makeFlatVector<double>(kSize, [](auto i) { return i * 1.5; }),
+  });
+  const auto file = test::createNimbleFile(*rootPool(), input);
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+
+  struct Result {
+    std::optional<size_t> estimatedRowSize;
+    uint64_t projectedRawSize{0};
+    std::vector<std::string> columnStatistics;
+  };
+  const auto read = [&](bool lazyFileStats) {
+    dwio::common::ReaderOptions options(pool());
+    options.setScanSpec(scanSpec);
+    options.setNimbleLazyFileStats(lazyFileStats);
+    auto reader = SelectiveNimbleReaderFactory().createReader(
+        std::make_unique<dwio::common::BufferedInput>(
+            std::make_shared<InMemoryReadFile>(file),
+            FileIoContext{.pool = pool()}),
+        options);
+    Result result;
+    for (uint32_t i = 0; i <= input->childrenSize(); ++i) {
+      const auto stats = reader->columnStatistics(i);
+      if (stats == nullptr) {
+        result.columnStatistics.emplace_back("null");
+        continue;
+      }
+      result.columnStatistics.push_back(stats->toString());
+      if (i > 0) {
+        result.projectedRawSize += stats->getRawSize().value_or(0);
+      }
+    }
+    dwio::common::RowReaderOptions rowOptions;
+    rowOptions.setScanSpec(scanSpec);
+    rowOptions.setRequestedType(asRowType(input->type()));
+    result.estimatedRowSize =
+        reader->createRowReader(rowOptions)->estimatedRowSize();
+    return result;
+  };
+
+  const auto eager = read(/*lazyFileStats=*/false);
+  const auto lazy = read(/*lazyFileStats=*/true);
+  ASSERT_GT(eager.projectedRawSize, 0);
+  EXPECT_EQ(eager.estimatedRowSize, eager.projectedRawSize / kSize);
+  EXPECT_EQ(lazy.estimatedRowSize, eager.estimatedRowSize);
+  EXPECT_EQ(lazy.projectedRawSize, eager.projectedRawSize);
+  EXPECT_EQ(lazy.columnStatistics, eager.columnStatistics);
+}
+
 TEST_P(SelectiveNimbleReaderTest, extractionTransformMapKeys) {
   // Write a MAP(VARCHAR, BIGINT) column, read with a MapKeys extraction
   // transform applied via ScanSpec.
   auto mapVector = makeMapVector<StringView, int64_t>(
       {{{"a", 1}, {"b", 2}}, {{"c", 3}}, {{"d", 4}, {"e", 5}, {"f", 6}}});
-  auto input = makeRowVector({"col"}, {mapVector});
+  auto input = makeNamedRowVector("col", mapVector);
   auto file = test::createNimbleFile(*rootPool(), input);
 
   auto scanSpec = std::make_shared<common::ScanSpec>("root");
@@ -4192,7 +4319,7 @@ TEST_P(SelectiveNimbleReaderTest, extractionTransformSize) {
   // Write a MAP(VARCHAR, BIGINT) column, read with a Size extraction.
   auto mapVector = makeMapVector<StringView, int64_t>(
       {{{"a", 1}, {"b", 2}, {"c", 3}}, {{"d", 4}}});
-  auto input = makeRowVector({"col"}, {mapVector});
+  auto input = makeNamedRowVector("col", mapVector);
   auto file = test::createNimbleFile(*rootPool(), input);
 
   auto scanSpec = std::make_shared<common::ScanSpec>("root");
@@ -4222,7 +4349,7 @@ TEST_P(SelectiveNimbleReaderTest, extractionTransformMapValuesStructField) {
       {makeFlatVector<int32_t>({10, 20, 30}),
        makeFlatVector<int32_t>({100, 200, 300})});
   auto mapVector = makeMapVector({0, 2}, keys, structValues);
-  auto input = makeRowVector({"col"}, {mapVector});
+  auto input = makeNamedRowVector("col", mapVector);
   auto file = test::createNimbleFile(*rootPool(), input);
 
   auto scanSpec = std::make_shared<common::ScanSpec>("root");
@@ -4269,7 +4396,7 @@ TEST_P(SelectiveNimbleReaderTest, extractionSizeResultVectorReuse) {
     offsets[i] = i * 2;
   }
   auto mapVector = makeMapVector(offsets, keys, values);
-  auto input = makeRowVector({"col"}, {mapVector});
+  auto input = makeNamedRowVector("col", mapVector);
   auto file = test::createNimbleFile(*rootPool(), input);
 
   auto scanSpec = std::make_shared<common::ScanSpec>("root");
@@ -4305,7 +4432,7 @@ TEST_P(SelectiveNimbleReaderTest, extractionTransformMapValues) {
   // transform applied via ScanSpec.
   auto mapVector = makeMapVector<StringView, int64_t>(
       {{{"a", 10}}, {{"b", 20}, {"c", 30}}, {{"d", 40}}});
-  auto input = makeRowVector({"col"}, {mapVector});
+  auto input = makeNamedRowVector("col", mapVector);
   auto file = test::createNimbleFile(*rootPool(), input);
 
   auto scanSpec = std::make_shared<common::ScanSpec>("root");
@@ -4335,7 +4462,7 @@ TEST_P(SelectiveNimbleReaderTest, extractionTransformMapKeyFilter) {
   // to keep only selected keys.
   auto mapVector = makeMapVector<StringView, int64_t>(
       {{{"a", 1}, {"b", 2}, {"c", 3}}, {{"a", 10}, {"d", 40}}});
-  auto input = makeRowVector({"col"}, {mapVector});
+  auto input = makeNamedRowVector("col", mapVector);
   auto file = test::createNimbleFile(*rootPool(), input);
 
   auto scanSpec = std::make_shared<common::ScanSpec>("root");
@@ -4367,7 +4494,7 @@ TEST_P(SelectiveNimbleReaderTest, extractionTransformStructField) {
       {"x", "y"},
       {makeFlatVector<int32_t>({10, 20, 30}),
        makeFlatVector<StringView>({"aa", "bb", "cc"})});
-  auto input = makeRowVector({"col"}, {structVector});
+  auto input = makeNamedRowVector("col", structVector);
   auto file = test::createNimbleFile(*rootPool(), input);
 
   auto scanSpec = std::make_shared<common::ScanSpec>("root");
@@ -4394,7 +4521,7 @@ TEST_P(SelectiveNimbleReaderTest, extractionTransformStructField) {
 TEST_P(SelectiveNimbleReaderTest, extractionTransformArraySize) {
   // Write an ARRAY(BIGINT) column, read with Size extraction.
   auto arrayVector = makeArrayVector<int64_t>({{1, 2, 3}, {4}, {5, 6}});
-  auto input = makeRowVector({"col"}, {arrayVector});
+  auto input = makeNamedRowVector("col", arrayVector);
   auto file = test::createNimbleFile(*rootPool(), input);
 
   auto scanSpec = std::make_shared<common::ScanSpec>("root");
@@ -4418,7 +4545,7 @@ TEST_P(SelectiveNimbleReaderTest, extractionDeduplicatedArraySize) {
   // Write an ARRAY(BIGINT) column using the deduplicated (ArrayWithOffsets)
   // encoding path, then verify Size extraction works correctly.
   auto arrayVector = makeArrayVector<int64_t>({{1, 2}, {3}, {4, 5, 6}, {1, 2}});
-  auto input = makeRowVector({"col"}, {arrayVector});
+  auto input = makeNamedRowVector("col", arrayVector);
   auto file = test::createNimbleFile(
       *rootPool(), input, {.dictionaryArrayColumns = {"col"}});
 
@@ -4445,7 +4572,7 @@ TEST_P(SelectiveNimbleReaderTest, extractionDeduplicatedMapSize) {
   auto keys = makeFlatVector<int64_t>({1, 2, 3, 4});
   auto values = makeFlatVector<int64_t>({10, 20, 30, 40});
   auto mapVector = makeMapVector({0, 3}, keys, values);
-  auto input = makeRowVector({"col"}, {mapVector});
+  auto input = makeNamedRowVector("col", mapVector);
   auto file = test::createNimbleFile(
       *rootPool(), input, {.deduplicatedMapColumns = {"col"}});
 
@@ -4555,8 +4682,8 @@ TEST_F(SmallFilePreloadTest, preloadReducesPreadCalls) {
   auto preadsWithThreshold = [&](uint64_t preloadThreshold) {
     auto countingFile =
         std::make_shared<velox::tests::utils::CountingReadFile>(nimbleFile);
-    auto bufferedInput =
-        std::make_unique<dwio::common::BufferedInput>(countingFile, *pool());
+    auto bufferedInput = std::make_unique<dwio::common::BufferedInput>(
+        countingFile, FileIoContext{.pool = pool()});
     dwio::common::ReaderOptions options(pool());
     auto ioStats = std::make_shared<io::IoStatistics>();
     options.setDataIoStats(ioStats);
@@ -4596,8 +4723,8 @@ TEST_F(SmallFilePreloadTest, preloadAttributesSingleReadToData) {
 
   auto countingFile =
       std::make_shared<velox::tests::utils::CountingReadFile>(nimbleFile);
-  auto bufferedInput =
-      std::make_unique<dwio::common::BufferedInput>(countingFile, *pool());
+  auto bufferedInput = std::make_unique<dwio::common::BufferedInput>(
+      countingFile, FileIoContext{.pool = pool()});
   dwio::common::ReaderOptions options(pool());
   options.setDataIoStats(dataStats);
   options.setMetadataIoStats(metadataStats);
@@ -4630,13 +4757,9 @@ TEST_F(SmallFilePreloadTest, preloadKeepsFileReadOps) {
   };
   auto bufferedInput = std::make_unique<dwio::common::BufferedInput>(
       readFile,
-      *pool(),
+      FileIoContext{.fileOpts = fileReadOps, .pool = pool()},
       dwio::common::MetricsLog::voidLog(),
-      /*stats=*/nullptr,
-      /*ioStats=*/nullptr,
-      dwio::common::BufferedInput::kMaxMergeDistance,
-      /*wsVRLoad=*/std::nullopt,
-      fileReadOps);
+      /*stats=*/nullptr);
   dwio::common::ReaderOptions options(pool());
   options.setFilePreloadThreshold(nimbleFile.size() + 1);
 
@@ -4660,13 +4783,9 @@ TEST_F(SmallFilePreloadTest, readsWithoutPreloadKeepFileReadOps) {
   };
   auto bufferedInput = std::make_unique<dwio::common::BufferedInput>(
       readFile,
-      *pool(),
+      FileIoContext{.fileOpts = fileReadOps, .pool = pool()},
       dwio::common::MetricsLog::voidLog(),
-      /*stats=*/nullptr,
-      /*ioStats=*/nullptr,
-      dwio::common::BufferedInput::kMaxMergeDistance,
-      /*wsVRLoad=*/std::nullopt,
-      fileReadOps);
+      /*stats=*/nullptr);
   dwio::common::ReaderOptions options(pool());
   options.setFilePreloadThreshold(0);
   auto scanSpec = std::make_shared<common::ScanSpec>("root");
@@ -4725,7 +4844,8 @@ TEST_F(SmallFilePreloadTest, cachePresentSkipsPreload) {
         ioStats,
         nullptr,
         &ioExecutor,
-        ioReaderOpts);
+        ioReaderOpts,
+        FileIoContext{.pool = &ioReaderOpts.memoryPool()});
 
     dwio::common::ReaderOptions options(pool());
     options.setDataIoStats(ioStats);

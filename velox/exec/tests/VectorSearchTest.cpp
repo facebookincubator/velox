@@ -59,25 +59,23 @@ class VectorSearchTest : public HiveConnectorTestBase {
         {"embedding", makeArrayVector(embeddings)},
     });
     PlanBuilder plan(pool());
-    auto codecs =
-        run(plan.newPlan()
-                .values({points})
-                .singleAggregation(
-                    {"ds"},
-                    {"vector_index_train(embedding, id, 3, 'cosine') AS codec"})
-                .rowNumber({})
-                .project({"codec", "ds", "row_number AS codec_id"}));
+    auto codecs = run(plan.newPlan()
+                          .values({points})
+                          .singleAggregation(
+                              {"ds"},
+                              {"vector_index_train(embedding, id, 3, 'cosine', "
+                               "map()::map(varchar, varchar)) AS codec"})
+                          .rowNumber({})
+                          .project({"codec", "ds", "row_number AS codec_id"}));
 
     auto indexes =
         run(plan.values({points})
                 .hashJoin(
-                    {"ds"},
-                    {"c_ds"},
+                    "ds = c_ds",
                     plan.newPlan()
                         .values({codecs})
                         .project({"ds AS c_ds", "codec_id"})
                         .planNode(),
-                    /*filter=*/"",
                     {"ds", "id", "embedding", "codec_id"})
                 .vectorSearchJoin(
                     /*leftKeys=*/{"ds", "codec_id"},

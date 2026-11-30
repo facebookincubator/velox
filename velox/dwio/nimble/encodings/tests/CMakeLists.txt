@@ -40,13 +40,16 @@ add_executable(
   BlockBitPackingV2EncodingViewTest.cpp
   ConstantEncodingViewTest.cpp
   ConstantEncodingTest.cpp
+  DecodedStringBuffersTest.cpp
   DictionaryEncodingTest.cpp
   DictionaryEncodingViewTest.cpp
   EliasFanoEncodingTest.cpp
   EliasFanoEncodingViewTest.cpp
   PartitionedEliasFanoEncodingTest.cpp
   PartitionedEliasFanoEncodingViewTest.cpp
+  ReversedEncodingTest.cpp
   EncodingLayoutTest.cpp
+  EncodingRebindTest.cpp
   EncodingSelectionTest.cpp
   EncodingSliceTest.cpp
   EncodingViewFactoryTest.cpp
@@ -56,6 +59,7 @@ add_executable(
   EncodingPrefixTest.cpp
   EncodingTypeDispatchTest.cpp
   FixedBitWidthEncodingViewTest.cpp
+  FixedBitWidthTypedLanesTest.cpp
   FsstEncodingTest.cpp
   FsstEncodingViewTest.cpp
   HuffmanEncodingTest.cpp
@@ -76,6 +80,8 @@ add_executable(
   RLEEncodingTest.cpp
   SentinelEncodingTest.cpp
   SentinelEncodingViewTest.cpp
+  SequenceEncodingTest.cpp
+  SequenceEncodingViewTest.cpp
   SharedDictionaryBuilderTest.cpp
   SharedDictionaryEncodingTest.cpp
   SimdForBitpackEncodingViewTest.cpp

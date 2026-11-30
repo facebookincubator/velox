@@ -84,6 +84,11 @@ bool isIntegralType(const TypePtr& type) {
 
 } // namespace
 
+void SelectiveRepeatedColumnReader::resetReadState() {
+  SelectiveColumnReader::resetReadState();
+  childTargetReadOffset_ = 0;
+}
+
 void SelectiveRepeatedColumnReader::ensureAllLengthsBuffer(vector_size_t size) {
   if (!allLengthsHolder_ ||
       allLengthsHolder_->capacity() < size * sizeof(vector_size_t)) {
@@ -629,7 +634,7 @@ void SelectiveMapAsStructColumnReader::getValues(
     // children with copyRanges() rather than recreating them per batch, so it
     // must ensure they exist. Create any missing child here (directly at the
     // final size); resize the rest, which prepareForReuse() shrank to 0.
-    if (FOLLY_UNLIKELY(!child)) {
+    if (!child) [[unlikely]] {
       child =
           BaseVector::create(resultRow->type()->childAt(i), rows.size(), pool_);
     } else {

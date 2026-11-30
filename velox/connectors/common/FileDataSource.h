@@ -25,7 +25,6 @@
 #include "velox/common/io/IoStatisticsRuntimeStats.h"
 #include "velox/connectors/Connector.h"
 #include "velox/connectors/common/FileConnectorSplit.h"
-#include "velox/connectors/common/FileConnectorUtil.h"
 #include "velox/connectors/common/FileScanState.h"
 #include "velox/connectors/common/FileSplitReader.h"
 #include "velox/connectors/common/FileTableHandle.h"
@@ -53,9 +52,30 @@ struct FileScanBatchEvent : public core::ScanBatchEvent {
   /// Bytes fetched from storage producing this batch, including any read
   /// amplification from coalescing adjacent regions.
   uint64_t storageReadBytes{0};
+  /// The split this batch was read from.
+  const FileConnectorSplit* split{nullptr};
+  /// File row number where this batch's read started. The read covered rows
+  /// [rowStart, rowStart + numRows), including rows filters removed inside the
+  /// scan. dwio::common::RowReader::kAtEnd when the split reader opens its file
+  /// inside the read, as Paimon does.
+  int64_t rowStart{0};
 };
 
 class FileConfig;
+
+/// Names of the special columns a scan produces from the reader's row positions
+/// rather than from file data. Each is unset when the scan doesn't produce it.
+struct SpecialColumnNames {
+  /// BIGINT row number in the file.
+  std::optional<std::string> rowIndex;
+
+  /// ROW of 5 fields identifying the row, whose first field is the row number.
+  std::optional<std::string> rowId;
+
+  /// ROW(BIGINT, INTEGER) describing the range of rows each batch was read
+  /// from.
+  std::optional<std::string> readRange;
+};
 
 /// Base class for file-based data sources that read from columnar file formats
 /// (ORC, Parquet, etc.) using FileSplitReader. Provides the common scan
@@ -81,6 +101,37 @@ class FileDataSource : public DataSource {
   static constexpr std::string_view kNumRamRead{io::kNumRamRead};
   static constexpr std::string_view kRamReadBytes{io::kRamReadBytes};
   static constexpr std::string_view kReadGapBytes{io::kReadGapBytes};
+
+  /// Creates the ScanSpec for reading data from files: which columns to read
+  /// and what filters to apply. Handles regular data columns, partition key
+  /// columns (values from the file path), synthesized columns (e.g. $path,
+  /// $bucket) and special columns (row index, row ID, read range).
+  ///
+  /// @param rowType Columns to project in the output.
+  /// @param outputSubfields Subfields to read for each column, for pruning
+  /// nested data.
+  /// @param subfieldFilters Filters to apply during the scan.
+  /// @param dataColumns All columns in the data file. Gives the types of
+  /// columns that have filters but are not projected.
+  /// @param partitionKeys Partition key columns, which are not read from the
+  /// file.
+  /// @param infoColumns Synthesized columns such as $path.
+  /// @param specialColumns Names of the special columns.
+  /// @param disableStatsBasedFilterReorder Disables reordering filters based on
+  /// statistics.
+  /// @param pool Memory pool for allocations while building the ScanSpec.
+  static std::shared_ptr<common::ScanSpec> makeScanSpec(
+      const RowTypePtr& rowType,
+      const folly::F14FastMap<
+          std::string,
+          std::vector<const common::Subfield*>>& outputSubfields,
+      const common::SubfieldFilters& subfieldFilters,
+      const RowTypePtr& dataColumns,
+      const std::unordered_map<std::string, FileColumnHandlePtr>& partitionKeys,
+      const std::unordered_map<std::string, FileColumnHandlePtr>& infoColumns,
+      const SpecialColumnNames& specialColumns,
+      bool disableStatsBasedFilterReorder,
+      memory::MemoryPool* pool);
 
   FileDataSource(
       const RowTypePtr& outputType,
@@ -138,6 +189,12 @@ class FileDataSource : public DataSource {
  protected:
   virtual std::unique_ptr<FileSplitReader> createSplitReader();
 
+  // Returns true to skip 'split_' without opening its file. The split then
+  // returns no rows and counts toward skippedSplits.
+  virtual bool skipSplit() {
+    return false;
+  }
+
   FileHandleFactory* const fileHandleFactory_;
   folly::Executor* const ioExecutor_;
   const ConnectorQueryCtx* const connectorQueryCtx_;
@@ -169,6 +226,10 @@ class FileDataSource : public DataSource {
   // Cumulative dataIoStats_->read().sum() as of the last scan batch event, so
   // each event reports only the bytes read since the previous one.
   uint64_t lastEventStorageReadBytes_{0};
+
+  // File row number where the last read started. The scan batch event of that
+  // read reports it as rowStart.
+  int64_t lastReadStart_{0};
 
   /// Column handles for the split info columns keyed on their column names.
   std::unordered_map<std::string, FileColumnHandlePtr> infoColumns_;

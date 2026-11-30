@@ -29,6 +29,7 @@
 #include "velox/exec/AggregateCompanionSignatures.h"
 #include "velox/exec/AggregateFunctionRegistry.h"
 #include "velox/exec/PlanNodeStats.h"
+#include "velox/exec/RowContainer.h"
 #include "velox/exec/Spill.h"
 #include "velox/expression/Expr.h"
 #include "velox/expression/SignatureBinder.h"
@@ -65,8 +66,7 @@ void testIgnoreNullInputs(
     const std::vector<std::string>& groupingKeys,
     const std::vector<std::string>& aggregates,
     const std::vector<std::string>& postAggregationProjections,
-    const std::function<std::shared_ptr<exec::Task>(AssertQueryBuilder&)>&
-        assertResults,
+    const std::function<exec::TaskPtr(AssertQueryBuilder&)>& assertResults,
     const std::unordered_map<std::string, std::string>& config,
     exec::test::DuckDbQueryRunner& duckDbQueryRunner,
     memory::MemoryPool* pool);
@@ -180,7 +180,7 @@ std::vector<RowVectorPtr> addExtraGroupingKey(
     const std::vector<RowVectorPtr>& data,
     const std::string& extraKeyName) {
   VELOX_CHECK(!data.empty());
-  auto names = asRowType(data[0]->type())->names();
+  auto names = data[0]->rowType()->names();
   names.push_back(extraKeyName);
 
   std::vector<RowVectorPtr> newData{data.size()};
@@ -402,23 +402,23 @@ void testAbandonedPartialMerge(
       AssertQueryBuilder(plan)
           .configs(config)
           .maxDrivers(1)
-          .config(core::QueryConfig::kMaxOutputBatchRows, "2")
+          .config(core::QueryConfig::kMaxOutputBatchRows, 2)
           .config(core::QueryConfig::kMaxPartialAggregationMemory, 1ULL << 60)
           .config(
               core::QueryConfig::kMaxExtendedPartialAggregationMemory,
               1ULL << 60)
-          .config(core::QueryConfig::kAbandonPartialAggregationMinPct, "101")
+          .config(core::QueryConfig::kAbandonPartialAggregationMinPct, 101)
           .copyResults(pool);
 
   // Use a new builder because a run consumes the builder's configs, and a
   // later run would then drop kMaxOutputBatchRows and 'config'.
   AssertQueryBuilder queryBuilder(plan);
   queryBuilder.configs(config).config(
-      core::QueryConfig::kMaxOutputBatchRows, "2");
+      core::QueryConfig::kMaxOutputBatchRows, 2);
   enableAbandonPartialAggregation(queryBuilder);
   auto task = queryBuilder.assertResults({expected});
-  const auto stats = toPlanStats(task->taskStats());
-  const auto& mergeStats = stats.at(plan->id());
+  const auto mergeStats =
+      exec::PlanNodeStats::extract(task->taskStats(), plan->id());
   // No group reaches the merge, so there is nothing to abandon.
   if (mergeStats.inputRows == 0) {
     return;
@@ -429,10 +429,9 @@ void testAbandonedPartialMerge(
   ASSERT_GT(mergeStats.inputVectors, 1)
       << "Merge node received one input vector; the abandoned fast path was "
          "not exercised.";
-  EXPECT_GT(
-      mergeStats.customStats.at("abandonedPartialAggregationRows").sum, 0);
+  EXPECT_GT(mergeStats.customSum("abandonedPartialAggregationRows"), 0);
   EXPECT_GE(
-      mergeStats.customStats.at("toIntermediateFastPathCalls").sum,
+      mergeStats.customSum("toIntermediateFastPathCalls"),
       mergeNode.aggregates().size() * (mergeStats.inputVectors - 1));
 }
 
@@ -540,8 +539,7 @@ struct AggregationTestBase::CompanionPlanInputs {
 void AggregationTestBase::testCompanionExtract(
     const CompanionPlanInputs& inputs,
     const std::vector<std::string>& postAggregationProjections,
-    const std::function<std::shared_ptr<exec::Task>(AssertQueryBuilder&)>&
-        assertResults,
+    const std::function<exec::TaskPtr(AssertQueryBuilder&)>& assertResults,
     const std::unordered_map<std::string, std::string>& config,
     bool streaming) {
   {
@@ -606,9 +604,10 @@ void AggregationTestBase::testCompanionExtract(
 
     // Expect > 0 spilled bytes unless there was no input.
     const auto partialInputRows =
-        toPlanStats(task->taskStats()).at(partialNodeId).inputRows;
+        exec::PlanNodeStats::extract(task->taskStats(), partialNodeId)
+            .inputRows;
     const auto finalInputRows =
-        toPlanStats(task->taskStats()).at(finalNodeId).inputRows;
+        exec::PlanNodeStats::extract(task->taskStats(), finalNodeId).inputRows;
     if (exec::injectedSpillCount() > 0) {
       EXPECT_LT(0, spilledBytes(*task))
           << "partial inputRows: " << partialInputRows
@@ -753,8 +752,7 @@ void AggregationTestBase::testCompanionExtract(
 void AggregationTestBase::testCompanionMergeExtract(
     const CompanionPlanInputs& inputs,
     const std::vector<std::string>& postAggregationProjections,
-    const std::function<std::shared_ptr<exec::Task>(AssertQueryBuilder&)>&
-        assertResults,
+    const std::function<exec::TaskPtr(AssertQueryBuilder&)>& assertResults,
     const std::unordered_map<std::string, std::string>& config) {
   {
     SCOPED_TRACE("Run partial + intermediate + final merge extract");
@@ -845,8 +843,7 @@ void AggregationTestBase::testCompanionMerge(
 
   // Returns a builder with the intermediate states of the input copies.
   auto makeIntermediate = [&]() {
-    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-    PlanBuilder builder(planNodeIdGenerator, pool());
+    PlanBuilder builder(pool());
     inputs.makeSource(builder);
 
     // Copy every row with a key that numbers the copies, so that the copies
@@ -859,10 +856,7 @@ void AggregationTestBase::testCompanionMerge(
     outputLayout.push_back(kCopyKey);
     builder
         .nestedLoopJoin(
-            PlanBuilder(planNodeIdGenerator, pool())
-                .values({copies})
-                .planNode(),
-            outputLayout)
+            builder.newPlan().values({copies}).planNode(), outputLayout)
         .partialAggregation(groupingKeys, partialAggregates)
         .finalAggregation();
     return builder;
@@ -902,28 +896,29 @@ void AggregationTestBase::testCompanionMerge(
 
   {
     SCOPED_TRACE("Run abandoned partial merge with selected nulls");
-    auto builder = makeIntermediate();
+    auto plan = makeIntermediate().planNode();
 
     // Read without copying to keep the encodings that some merges require,
-    // such as constant intermediate fields. 'cursor' owns the memory of
+    // such as constant intermediate fields. 'task' owns the memory of
     // 'intermediateInputs', so it must outlive the merge run.
-    CursorParameters params;
-    params.planNode = builder.planNode();
-    params.queryConfigs = config;
-    params.queryConfigs[core::QueryConfig::kMaxOutputBatchRows] = "2";
-    params.copyResult = false;
-    auto [cursor, intermediateInputs] = exec::test::readCursor(params);
-    PlanBuilder mergeBuilder(pool());
-    mergeBuilder.values(nullFirstIntermediateRows(
-        intermediateInputs,
-        groupingKeys.size(),
-        builder.planNode()->outputType(),
-        pool()));
+    exec::TaskPtr task;
+    auto intermediateInputs =
+        AssertQueryBuilder(plan)
+            .configs(config)
+            .config(core::QueryConfig::kMaxOutputBatchRows, 2)
+            .results(task);
 
-    // Group by k0 and the copy key because global partial aggregations
-    // cannot be abandoned.
-    mergeBuilder.partialAggregation(groupingKeys, mergeAggregates);
-    testAbandonedPartialMerge(mergeBuilder.planNode(), config, pool());
+    auto mergePlan = PlanBuilder(pool())
+                         .values(nullFirstIntermediateRows(
+                             intermediateInputs,
+                             groupingKeys.size(),
+                             plan->outputType(),
+                             pool()))
+                         // Group by k0 and the copy key because global partial
+                         // aggregations cannot be abandoned.
+                         .partialAggregation(groupingKeys, mergeAggregates)
+                         .planNode();
+    testAbandonedPartialMerge(mergePlan, config, pool());
   }
 }
 
@@ -976,8 +971,7 @@ void AggregationTestBase::testReadFromFiles(
     const std::vector<std::string>& groupingKeys,
     const std::vector<std::string>& aggregates,
     const std::vector<std::string>& postAggregationProjections,
-    std::function<std::shared_ptr<exec::Task>(exec::test::AssertQueryBuilder&)>
-        assertResults,
+    std::function<exec::TaskPtr(exec::test::AssertQueryBuilder&)> assertResults,
     const std::unordered_map<std::string, std::string>& config) {
   PlanBuilder builder(pool());
   makeSource(builder);
@@ -1021,7 +1015,7 @@ void AggregationTestBase::testReadFromFiles(
   // No need to test streaming as the streaming test generates its own inputs,
   // so it would be the same as the original test.
   testAggregationsImpl(
-      [&](auto& builder) { builder.tableScan(asRowType(input->type())); },
+      [&](auto& builder) { builder.tableScan(input->rowType()); },
       groupingKeys,
       aggregates,
       postAggregationProjections,
@@ -1134,7 +1128,7 @@ RowVectorPtr AggregationTestBase::validateStreamingInTestAggregations(
                             .configs(config)
                             .copyResults(pool());
   }
-  const auto& names = asRowType(expected->type())->names();
+  const auto& names = expected->rowType()->names();
   for (const auto& actualResults : {actualResults1, actualResults2}) {
     auto actual = makeRowVector(names, actualResults);
     if (!projections.empty()) {
@@ -1160,8 +1154,7 @@ void AggregationTestBase::testAggregationsImpl(
     const std::vector<std::string>& groupingKeys,
     const std::vector<std::string>& aggregates,
     const std::vector<std::string>& postAggregationProjections,
-    std::function<std::shared_ptr<exec::Task>(AssertQueryBuilder&)>
-        assertResults,
+    std::function<exec::TaskPtr(AssertQueryBuilder&)> assertResults,
     const std::unordered_map<std::string, std::string>& config,
     bool streaming) {
   {
@@ -1216,9 +1209,10 @@ void AggregationTestBase::testAggregationsImpl(
 
     // Expect > 0 spilled bytes unless there was no input.
     const auto partialInputRows =
-        toPlanStats(task->taskStats()).at(partialNodeId).inputRows;
+        exec::PlanNodeStats::extract(task->taskStats(), partialNodeId)
+            .inputRows;
     const auto finalInputRows =
-        toPlanStats(task->taskStats()).at(finalNodeId).inputRows;
+        exec::PlanNodeStats::extract(task->taskStats(), finalNodeId).inputRows;
     if (exec::injectedSpillCount() > 0) {
       EXPECT_LT(0, spilledBytes(*task))
           << "partial inputRows: " << partialInputRows
@@ -1267,13 +1261,14 @@ void AggregationTestBase::testAggregationsImpl(
 
     // Expect partial aggregation was turned off if there were more than 1 input
     // batches.
-    auto taskStats = toPlanStats(task->taskStats());
-    auto inputVectors = taskStats.at(partialNodeId).inputVectors;
-    auto partialStats = taskStats.at(partialNodeId).customStats;
-    auto intermediateStats = taskStats.at(intermediateNodeId).customStats;
-    if (inputVectors > 1) {
-      EXPECT_LT(0, partialStats.at("abandonedPartialAggregationRows").sum);
-      EXPECT_LT(0, intermediateStats.at("abandonedPartialAggregationRows").sum);
+    const auto partialStats =
+        exec::PlanNodeStats::extract(task->taskStats(), partialNodeId);
+    if (partialStats.inputVectors > 1) {
+      const auto intermediateStats =
+          exec::PlanNodeStats::extract(task->taskStats(), intermediateNodeId);
+      EXPECT_LT(0, partialStats.customSum("abandonedPartialAggregationRows"));
+      EXPECT_LT(
+          0, intermediateStats.customSum("abandonedPartialAggregationRows"));
     }
   }
 
@@ -1307,8 +1302,8 @@ void AggregationTestBase::testAggregationsImpl(
 
     AssertQueryBuilder queryBuilder(builder.planNode(), duckDbQueryRunner_);
     queryBuilder.configs(config)
-        .config(core::QueryConfig::kSpillEnabled, "true")
-        .config(core::QueryConfig::kAggregationSpillEnabled, "true")
+        .config(core::QueryConfig::kSpillEnabled, true)
+        .config(core::QueryConfig::kAggregationSpillEnabled, true)
         .spillDirectory(spillDirectory->getPath());
 
     exec::TestScopedSpillInjection scopedSpillInjection(100);
@@ -1402,8 +1397,7 @@ void AggregationTestBase::testStreamingAggregationsImpl(
     const std::vector<std::string>& groupingKeys,
     const std::vector<std::string>& aggregates,
     const std::vector<std::string>& postAggregationProjections,
-    std::function<std::shared_ptr<exec::Task>(AssertQueryBuilder&)>
-        assertResults,
+    std::function<exec::TaskPtr(AssertQueryBuilder&)> assertResults,
     const std::unordered_map<std::string, std::string>& config) {
   {
     SCOPED_TRACE("Test StreamingAggregation: run single");
@@ -1466,8 +1460,7 @@ void AggregationTestBase::testAggregations(
     const std::vector<std::string>& groupingKeys,
     const std::vector<std::string>& aggregates,
     const std::vector<std::string>& postAggregationProjections,
-    std::function<std::shared_ptr<exec::Task>(AssertQueryBuilder&)>
-        assertResults,
+    std::function<exec::TaskPtr(AssertQueryBuilder&)> assertResults,
     const std::unordered_map<std::string, std::string>& config,
     bool streaming,
     bool incremental) {
@@ -1538,13 +1531,9 @@ VectorPtr AggregationTestBase::testStreaming(
 
 namespace {
 
-constexpr int kRowSizeOffset = 8;
-constexpr int kOffset = kRowSizeOffset + 8;
-
 std::unique_ptr<exec::Aggregate> createAggregateFunction(
     const std::string& functionName,
     const std::vector<TypePtr>& inputTypes,
-    HashStringAllocator& allocator,
     const std::unordered_map<std::string, std::string>& config,
     const std::vector<VectorPtr>& rawInputs = {}) {
   auto finalType = exec::resolveResultType(functionName, inputTypes);
@@ -1559,17 +1548,32 @@ std::unique_ptr<exec::Aggregate> createAggregateFunction(
       constantInputs[i] = rawInputs[i];
     }
   }
-  auto func = exec::Aggregate::create(
+  return exec::Aggregate::create(
       functionName,
       core::AggregationNode::Step::kSingle,
       inputTypes,
       finalType,
       queryConfig,
       constantInputs);
-  func->setAllocator(&allocator);
-  func->setOffsets(kOffset, 0, 1, 0, 2, kRowSizeOffset);
+}
 
-  return func;
+// Makes a container for the groups of 'func' and points 'func' at it. The
+// container destroys the accumulators of its rows when it goes away, so it
+// must not outlive 'func'.
+std::unique_ptr<exec::RowContainer> makeGroupRows(
+    exec::Aggregate& func,
+    const TypePtr& intermediateType,
+    memory::MemoryPool* pool) {
+  auto rows = std::make_unique<exec::RowContainer>(
+      /*keyTypes=*/std::vector<TypePtr>{},
+      std::vector<exec::Accumulator>{
+          exec::Accumulator{&func, intermediateType}},
+      /*dependentTypes=*/std::vector<TypePtr>{},
+      pool,
+      exec::RowContainer::Options{});
+  func.setAllocator(&rows->stringAllocator());
+  func.setOffsets(rows->columnAt(0), rows->rowSizeOffset());
+  return rows;
 }
 
 // Copies every source row twice. Each even row has one non-grouping column
@@ -1647,8 +1651,7 @@ void testIgnoreNullInputs(
     const std::vector<std::string>& groupingKeys,
     const std::vector<std::string>& aggregates,
     const std::vector<std::string>& postAggregationProjections,
-    const std::function<std::shared_ptr<exec::Task>(AssertQueryBuilder&)>&
-        assertResults,
+    const std::function<exec::TaskPtr(AssertQueryBuilder&)>& assertResults,
     const std::unordered_map<std::string, std::string>& config,
     exec::test::DuckDbQueryRunner& duckDbQueryRunner,
     memory::MemoryPool* pool) {
@@ -1728,7 +1731,6 @@ void AggregationTestBase::testIncrementalAggregation(
     const auto& functionName = aggregateExpr->name();
     auto input = extractArgColumns(aggregateExpr, data, pool());
 
-    HashStringAllocator allocator(pool());
     std::vector<core::LambdaTypedExprPtr> lambdas;
     for (const auto& arg : aggregate.call->inputs()) {
       if (auto lambda =
@@ -1738,28 +1740,26 @@ void AggregationTestBase::testIncrementalAggregation(
     }
     auto queryCtxConfig = config;
     auto func = createAggregateFunction(
-        functionName, aggregate.rawInputTypes, allocator, config, input);
+        functionName, aggregate.rawInputTypes, config, input);
+    auto intermediateType =
+        exec::resolveIntermediateType(functionName, aggregate.rawInputTypes);
     auto queryCtx =
         core::QueryCtx::create(nullptr, core::QueryConfig{queryCtxConfig});
 
     std::shared_ptr<core::ExpressionEvaluator> expressionEvaluator;
     if (!lambdas.empty()) {
       expressionEvaluator = std::make_shared<exec::SimpleExpressionEvaluator>(
-          queryCtx.get(), allocator.pool());
+          queryCtx.get(), pool());
       func->setLambdaExpressions(lambdas, expressionEvaluator);
     }
 
-    std::vector<char> group(kOffset + func->accumulatorFixedWidthSize());
-    std::vector<char*> groups(inputSize, group.data());
+    auto groupRows = makeGroupRows(*func, intermediateType, pool());
+    char* group = groupRows->newRow();
+    std::vector<char*> groups(inputSize, group);
     std::vector<vector_size_t> indices(1, 0);
     func->initializeNewGroups(groups.data(), indices);
     func->addSingleGroupRawInput(
-        group.data(), SelectivityVector(inputSize), input, false);
-
-    auto finalType =
-        exec::resolveResultType(functionName, aggregate.rawInputTypes);
-    auto intermediateType =
-        exec::resolveIntermediateType(functionName, aggregate.rawInputTypes);
+        group, SelectivityVector(inputSize), input, false);
 
     // Extract intermediate result from the same accumulator twice and expect
     // results to be the same.
@@ -1775,11 +1775,6 @@ void AggregationTestBase::testIncrementalAggregation(
     auto result2 = BaseVector::create(func->resultType(), 1, pool());
     func->extractValues(groups.data(), 1, &result1);
     func->extractValues(groups.data(), 1, &result2);
-
-    // Destroy accumulators to avoid memory leak.
-    if (func->accumulatorUsesExternalMemory()) {
-      func->destroy(folly::Range(groups.data(), 1));
-    }
 
     velox::test::assertEqualVectors(result1, result2);
   }
@@ -1800,40 +1795,39 @@ VectorPtr AggregationTestBase::testStreaming(
       rawInputTypes.begin(),
       [](const VectorPtr& vec) { return vec->type(); });
 
-  HashStringAllocator allocator(pool());
-  auto func = createAggregateFunction(
-      functionName, rawInputTypes, allocator, config, rawInput1);
-  int maxRowCount = std::max(rawInput1Size, rawInput2Size);
-  std::vector<char> group(kOffset + func->accumulatorFixedWidthSize());
-  std::vector<char*> groups(maxRowCount, group.data());
-  std::vector<vector_size_t> indices(maxRowCount, 0);
-  func->initializeNewGroups(groups.data(), indices);
-  if (testGlobal) {
-    func->addSingleGroupRawInput(
-        group.data(), SelectivityVector(rawInput1Size), rawInput1, false);
-  } else {
-    func->addRawInput(
-        groups.data(), SelectivityVector(rawInput1Size), rawInput1, false);
-  }
-
-  auto finalType = exec::resolveResultType(functionName, rawInputTypes);
   auto intermediateType =
       exec::resolveIntermediateType(functionName, rawInputTypes);
+  int maxRowCount = std::max(rawInput1Size, rawInput2Size);
+  std::vector<vector_size_t> indices(maxRowCount, 0);
 
   auto intermediate = BaseVector::create(intermediateType, 1, pool());
-  func->extractAccumulators(groups.data(), 1, &intermediate);
-  // Destroy accumulators to avoid memory leak.
-  if (func->accumulatorUsesExternalMemory()) {
-    func->destroy(folly::Range(groups.data(), 1));
+  {
+    auto func =
+        createAggregateFunction(functionName, rawInputTypes, config, rawInput1);
+    auto groupRows = makeGroupRows(*func, intermediateType, pool());
+    char* group = groupRows->newRow();
+    std::vector<char*> groups(maxRowCount, group);
+    func->initializeNewGroups(groups.data(), indices);
+    if (testGlobal) {
+      func->addSingleGroupRawInput(
+          group, SelectivityVector(rawInput1Size), rawInput1, false);
+    } else {
+      func->addRawInput(
+          groups.data(), SelectivityVector(rawInput1Size), rawInput1, false);
+    }
+    func->extractAccumulators(groups.data(), 1, &intermediate);
   }
 
   // Create a new function picking up the intermediate result.
-  auto func2 = createAggregateFunction(
-      functionName, rawInputTypes, allocator, config, rawInput1);
+  auto func2 =
+      createAggregateFunction(functionName, rawInputTypes, config, rawInput1);
+  auto groupRows = makeGroupRows(*func2, intermediateType, pool());
+  char* group = groupRows->newRow();
+  std::vector<char*> groups(maxRowCount, group);
   func2->initializeNewGroups(groups.data(), indices);
   if (testGlobal) {
     func2->addSingleGroupIntermediateResults(
-        group.data(), SelectivityVector(1), {intermediate}, false);
+        group, SelectivityVector(1), {intermediate}, false);
   } else {
     func2->addIntermediateResults(
         groups.data(), SelectivityVector(1), {intermediate}, false);
@@ -1841,18 +1835,13 @@ VectorPtr AggregationTestBase::testStreaming(
   // Add more raw input.
   if (testGlobal) {
     func2->addSingleGroupRawInput(
-        group.data(), SelectivityVector(rawInput2Size), rawInput2, false);
+        group, SelectivityVector(rawInput2Size), rawInput2, false);
   } else {
     func2->addRawInput(
         groups.data(), SelectivityVector(rawInput2Size), rawInput2, false);
   }
   auto result = BaseVector::create(func2->resultType(), 1, pool());
   func2->extractValues(groups.data(), 1, &result);
-  // Destroy accumulators to avoid memory leak.
-  if (func2->accumulatorUsesExternalMemory()) {
-    func2->destroy(folly::Range(groups.data(), 1));
-  }
-
   return result;
 }
 
@@ -1867,18 +1856,22 @@ void AggregationTestBase::testFailingAggregations(
     SCOPED_TRACE("Run single");
     auto builder = PlanBuilder(pool()).values(data);
     builder.singleAggregation(groupingKeys, aggregates);
-    AssertQueryBuilder queryBuilder(builder.planNode());
-    queryBuilder.configs(config);
-    VELOX_ASSERT_THROW(queryBuilder.copyResults(pool()), expectedMessage);
+    VELOX_ASSERT_THROW(
+        AssertQueryBuilder(builder.planNode())
+            .configs(config)
+            .copyResults(pool()),
+        expectedMessage);
   }
 
   {
     SCOPED_TRACE("Run partial + final");
     auto builder = PlanBuilder(pool()).values(data);
     builder.partialAggregation(groupingKeys, aggregates).finalAggregation();
-    AssertQueryBuilder queryBuilder(builder.planNode());
-    queryBuilder.configs(config);
-    VELOX_ASSERT_THROW(queryBuilder.copyResults(pool()), expectedMessage);
+    VELOX_ASSERT_THROW(
+        AssertQueryBuilder(builder.planNode())
+            .configs(config)
+            .copyResults(pool()),
+        expectedMessage);
   }
 
   {
@@ -1899,9 +1892,11 @@ void AggregationTestBase::testFailingAggregations(
     builder.partialAggregation(groupingKeys, aggregates)
         .intermediateAggregation()
         .finalAggregation();
-    AssertQueryBuilder queryBuilder(builder.planNode());
-    queryBuilder.configs(config);
-    VELOX_ASSERT_THROW(queryBuilder.copyResults(pool()), expectedMessage);
+    VELOX_ASSERT_THROW(
+        AssertQueryBuilder(builder.planNode())
+            .configs(config)
+            .copyResults(pool()),
+        expectedMessage);
   }
 
   if (!groupingKeys.empty()) {
@@ -1910,9 +1905,11 @@ void AggregationTestBase::testFailingAggregations(
     builder.partialAggregation(groupingKeys, aggregates)
         .localPartition(groupingKeys)
         .finalAggregation();
-    AssertQueryBuilder queryBuilder(builder.planNode());
-    queryBuilder.configs(config);
-    VELOX_ASSERT_THROW(queryBuilder.copyResults(pool()), expectedMessage);
+    VELOX_ASSERT_THROW(
+        AssertQueryBuilder(builder.planNode())
+            .configs(config)
+            .copyResults(pool()),
+        expectedMessage);
   }
 
   {
@@ -1931,9 +1928,11 @@ void AggregationTestBase::testFailingAggregations(
         .localPartition(groupingKeys)
         .finalAggregation();
 
-    AssertQueryBuilder queryBuilder(builder.planNode());
-    queryBuilder.configs(config);
-    VELOX_ASSERT_THROW(queryBuilder.copyResults(pool()), expectedMessage);
+    VELOX_ASSERT_THROW(
+        AssertQueryBuilder(builder.planNode())
+            .configs(config)
+            .copyResults(pool()),
+        expectedMessage);
   }
 
   // The streaming check splits the input in two, so it doesn't run with fewer
@@ -2062,29 +2061,17 @@ uint32_t aggregateAndReadRowSize(
       queryConfig,
       /*constantInputs=*/{});
 
-  HashStringAllocator stringAllocator{pool};
-  fn->setAllocator(&stringAllocator);
-
-  const int32_t rowSizeOffset = bits::nbytes(1);
-  int32_t offset = rowSizeOffset + sizeof(uint32_t);
-  offset = bits::roundUp(offset, fn->accumulatorAlignmentSize());
-  fn->setOffsets(
-      offset,
-      exec::RowContainer::nullByte(0),
-      exec::RowContainer::nullMask(0),
-      exec::RowContainer::initializedByte(0),
-      exec::RowContainer::initializedMask(0),
-      rowSizeOffset);
+  auto groupRows = makeGroupRows(*fn, valueType, pool);
 
   const auto size = values->size();
-  std::vector<char> group(offset + fn->accumulatorFixedWidthSize());
-  std::vector<char*> groups(size, group.data());
+  char* group = groupRows->newRow();
+  std::vector<char*> groups(size, group);
   std::vector<vector_size_t> indices{0};
   fn->initializeNewGroups(groups.data(), indices);
 
   SelectivityVector rows{size};
   fn->addRawInput(groups.data(), rows, {values, comparisons}, false);
 
-  return *reinterpret_cast<uint32_t*>(group.data() + rowSizeOffset);
+  return groupRows->rowSize(group) - groupRows->fixedRowSize();
 }
 } // namespace facebook::velox::functions::aggregate::test

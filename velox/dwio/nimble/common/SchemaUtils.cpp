@@ -131,51 +131,75 @@ std::shared_ptr<TypeBuilder> convertToNimbleType(
 
 namespace {
 
+// Appends the stream of 'descriptor' to 'streamOffsets', and, when they are
+// not null, whether it holds the decode barrier to 'barrierStreams' and
+// whether it holds strings, the values of a String or Binary scalar, to
+// 'stringStreams'.
 void appendProjectionStream(
+    const StreamDescriptor& descriptor,
+    bool isBarrierStream,
     std::vector<uint32_t>& streamOffsets,
     std::vector<bool>* barrierStreams,
-    uint32_t streamOffset,
-    bool isBarrierStream) {
-  streamOffsets.emplace_back(streamOffset);
+    std::vector<bool>* stringStreams) {
+  streamOffsets.emplace_back(descriptor.offset());
   if (barrierStreams != nullptr) {
     barrierStreams->emplace_back(isBarrierStream);
+  }
+  if (stringStreams != nullptr) {
+    stringStreams->emplace_back(
+        descriptor.scalarKind() == ScalarKind::String ||
+        descriptor.scalarKind() == ScalarKind::Binary);
   }
 }
 
 void appendProjectionStreams(
     const Type& type,
+    bool allowFlatMap,
     std::vector<uint32_t>& streamOffsets,
     std::vector<bool>* barrierStreams,
-    bool allowFlatMap) {
-  const auto append = [&](uint32_t streamOffset, bool isBarrierStream = false) {
+    std::vector<bool>* stringStreams) {
+  const auto append = [&](const StreamDescriptor& descriptor,
+                          bool isBarrierStream = false) {
     appendProjectionStream(
-        streamOffsets, barrierStreams, streamOffset, isBarrierStream);
+        descriptor,
+        isBarrierStream,
+        streamOffsets,
+        barrierStreams,
+        stringStreams);
   };
 
   switch (type.kind()) {
     case Kind::Scalar:
-      append(type.asScalar().scalarDescriptor().offset());
+      append(type.asScalar().scalarDescriptor());
       return;
     case Kind::TimestampMicroNano: {
       const auto& timestamp = type.asTimestampMicroNano();
-      append(timestamp.microsDescriptor().offset());
-      append(timestamp.nanosDescriptor().offset());
+      append(timestamp.microsDescriptor());
+      append(timestamp.nanosDescriptor());
       return;
     }
     case Kind::Row: {
       const auto& row = type.asRow();
-      append(row.nullsDescriptor().offset(), true);
+      append(row.nullsDescriptor(), true);
       for (size_t i{0}; i < row.childrenCount(); ++i) {
         appendProjectionStreams(
-            *row.childAt(i), streamOffsets, barrierStreams, allowFlatMap);
+            *row.childAt(i),
+            allowFlatMap,
+            streamOffsets,
+            barrierStreams,
+            stringStreams);
       }
       return;
     }
     case Kind::Array: {
       const auto& array = type.asArray();
-      append(array.lengthsDescriptor().offset());
+      append(array.lengthsDescriptor());
       appendProjectionStreams(
-          *array.elements(), streamOffsets, barrierStreams, allowFlatMap);
+          *array.elements(),
+          allowFlatMap,
+          streamOffsets,
+          barrierStreams,
+          stringStreams);
       return;
     }
     case Kind::ArrayWithOffsets: {
@@ -183,34 +207,72 @@ void appendProjectionStreams(
       // holding them is decoded on its own.
       const auto& array = type.asArrayWithOffsets();
       append(
-          array.offsetsDescriptor().offset(),
+          array.offsetsDescriptor(),
           /*isBarrierStream=*/true);
       append(
-          array.lengthsDescriptor().offset(),
+          array.lengthsDescriptor(),
           /*isBarrierStream=*/true);
       appendProjectionStreams(
-          *array.elements(), streamOffsets, barrierStreams, allowFlatMap);
+          *array.elements(),
+          allowFlatMap,
+          streamOffsets,
+          barrierStreams,
+          stringStreams);
+      return;
+    }
+    case Kind::SlidingWindowArray: {
+      // The offsets are positions in the elements stream of their own stripe,
+      // so a batch holding them is decoded on its own.
+      const auto& array = type.asSlidingWindowArray();
+      append(
+          array.offsetsDescriptor(),
+          /*isBarrierStream=*/true);
+      append(
+          array.lengthsDescriptor(),
+          /*isBarrierStream=*/true);
+      appendProjectionStreams(
+          *array.elements(),
+          allowFlatMap,
+          streamOffsets,
+          barrierStreams,
+          stringStreams);
       return;
     }
     case Kind::Map: {
       const auto& map = type.asMap();
-      append(map.lengthsDescriptor().offset());
+      append(map.lengthsDescriptor());
       appendProjectionStreams(
-          *map.keys(), streamOffsets, barrierStreams, allowFlatMap);
+          *map.keys(),
+          allowFlatMap,
+          streamOffsets,
+          barrierStreams,
+          stringStreams);
       appendProjectionStreams(
-          *map.values(), streamOffsets, barrierStreams, allowFlatMap);
+          *map.values(),
+          allowFlatMap,
+          streamOffsets,
+          barrierStreams,
+          stringStreams);
       return;
     }
     case Kind::SlidingWindowMap: {
       // The offsets index the distinct maps of their own stripe, so a batch
       // holding them is decoded on its own.
       const auto& map = type.asSlidingWindowMap();
-      append(map.offsetsDescriptor().offset(), /*isBarrierStream=*/true);
-      append(map.lengthsDescriptor().offset(), /*isBarrierStream=*/true);
+      append(map.offsetsDescriptor(), /*isBarrierStream=*/true);
+      append(map.lengthsDescriptor(), /*isBarrierStream=*/true);
       appendProjectionStreams(
-          *map.keys(), streamOffsets, barrierStreams, allowFlatMap);
+          *map.keys(),
+          allowFlatMap,
+          streamOffsets,
+          barrierStreams,
+          stringStreams);
       appendProjectionStreams(
-          *map.values(), streamOffsets, barrierStreams, allowFlatMap);
+          *map.values(),
+          allowFlatMap,
+          streamOffsets,
+          barrierStreams,
+          stringStreams);
       return;
     }
     case Kind::FlatMap: {
@@ -218,11 +280,15 @@ void appendProjectionStreams(
           allowFlatMap,
           "FlatMap projection is supported only for top-level columns");
       const auto& flatMap = type.asFlatMap();
-      append(flatMap.nullsDescriptor().offset(), true);
+      append(flatMap.nullsDescriptor(), true);
       for (size_t i{0}; i < flatMap.childrenCount(); ++i) {
         appendProjectionStreams(
-            *flatMap.childAt(i), streamOffsets, barrierStreams, allowFlatMap);
-        append(flatMap.inMapDescriptorAt(i).offset());
+            *flatMap.childAt(i),
+            allowFlatMap,
+            streamOffsets,
+            barrierStreams,
+            stringStreams);
+        append(flatMap.inMapDescriptorAt(i));
       }
       return;
     }
@@ -235,13 +301,19 @@ void appendProjectionStreams(
 
 } // namespace
 
-std::vector<uint32_t> projectionStreamOffsets(const Type& type) {
+std::vector<uint32_t> projectionStreamOffsets(
+    const Type& type,
+    std::vector<bool>* stringStreams) {
+  if (stringStreams != nullptr) {
+    stringStreams->clear();
+  }
   std::vector<uint32_t> streamOffsets;
   appendProjectionStreams(
       type,
+      /*allowFlatMap=*/true,
       streamOffsets,
       /*barrierStreams=*/nullptr,
-      /*allowFlatMap=*/true);
+      stringStreams);
   return streamOffsets;
 }
 
@@ -296,6 +368,8 @@ const TypeBuilder& allSubscriptValueType(
       return type.asArray().elements();
     case Kind::ArrayWithOffsets:
       return type.asArrayWithOffsets().elements();
+    case Kind::SlidingWindowArray:
+      return type.asSlidingWindowArray().elements();
     case Kind::Map:
       return type.asMap().values();
     case Kind::SlidingWindowMap:
@@ -395,6 +469,10 @@ velox::TypePtr convertToVeloxType(const Type& type) {
       const auto& arrayWithOffsetsType = type.asArrayWithOffsets();
       return std::make_shared<const velox::ArrayType>(
           convertToVeloxType(*arrayWithOffsetsType.elements()));
+    }
+    case Kind::SlidingWindowArray: {
+      return std::make_shared<const velox::ArrayType>(
+          convertToVeloxType(*type.asSlidingWindowArray().elements()));
     }
     case Kind::Map: {
       const auto& mapType = type.asMap();
@@ -849,6 +927,12 @@ std::shared_ptr<TypeBuilder> buildHybridFlatMapValueType(
           builder, *source.asArrayWithOffsets().elements()));
       return withAttributes(std::move(result));
     }
+    case Kind::SlidingWindowArray: {
+      auto result = builder.createSlidingWindowArrayTypeBuilder();
+      result->setChildren(buildHybridFlatMapValueType(
+          builder, *source.asSlidingWindowArray().elements()));
+      return withAttributes(std::move(result));
+    }
     case Kind::Map: {
       const auto& map = source.asMap();
       auto result = builder.createMapTypeBuilder();
@@ -873,6 +957,13 @@ std::shared_ptr<TypeBuilder> buildHybridFlatMapValueType(
   NIMBLE_UNREACHABLE("Unknown type kind: {}.", source.kind());
 }
 
+// Returns the keys of the keyless Default group of a projection that selects
+// no group. They never change, so every projected schema builder can view them.
+const std::vector<std::string>& emptyDefaultGroupKeys() {
+  static const std::vector<std::string> kEmptyDefaultGroupKeys;
+  return kEmptyDefaultGroupKeys;
+}
+
 // Builds selected HFM groups before later siblings so their descriptors are
 // allocated in final projected-schema order. With no selected group, builds a
 // keyless Default group: a Hybrid FlatMap needs at least one group, and the
@@ -889,16 +980,23 @@ std::shared_ptr<HybridFlatMapTypeBuilder> buildProjectedHybridFlatMapType(
   if (projectedHybridFlatMap.groupIndices.empty()) {
     result->addGroup(
         HybridFlatMap::kDefaultGroupId,
-        /*groupKeys=*/{},
+        emptyDefaultGroupKeys(),
         buildHybridFlatMapValueType(
             builder, projectedHybridFlatMap.source->valueType()));
     return result;
   }
+
+  // The builder views each selected group's keys in the source, which outlives
+  // it. A selected bitmap Default keeps every key the source recorded, in
+  // first-seen order, since its key-presence bits index them.
+  // A group keeps the stream its keys were recorded in, which the projected
+  // schema copies.
   for (const auto groupIndex : projectedHybridFlatMap.groupIndices) {
     const auto& group = projectedHybridFlatMap.source->groupAt(groupIndex);
     result->addGroup(
         group.groupId,
         group.groupKeys,
+        group.encodedKeys,
         buildHybridFlatMapValueType(builder, *group.valueType));
   }
   return result;
@@ -910,7 +1008,8 @@ std::shared_ptr<const Type> buildProjectedNimbleType(
     const velox::RowType& type,
     const std::vector<velox::common::Subfield>& projectedSubfields,
     const ColumnEncodings& columnEncodings,
-    const ProjectedHybridFlatMaps& projectedHybridFlatMaps) {
+    const ProjectedHybridFlatMaps& projectedHybridFlatMaps,
+    velox::memory::MemoryPool* pool) {
   NIMBLE_CHECK(
       !projectedSubfields.empty(), "projectedSubfields must not be empty");
 
@@ -922,7 +1021,7 @@ std::shared_ptr<const Type> buildProjectedNimbleType(
       !selectedTopLevelColumns.empty(),
       "No top-level columns resolved from projectedSubfields");
 
-  SchemaBuilder builder;
+  SchemaBuilder builder{pool};
   auto root = builder.createRowTypeBuilder(selectedTopLevelColumns.size());
 
   // Iterate in velox type order for consistent child ordering.
@@ -956,7 +1055,7 @@ std::shared_ptr<const Type> buildProjectedNimbleType(
             useFlatMap));
   }
 
-  return SchemaReader::getSchema(builder.schemaNodes());
+  return SchemaReader::getSchema(builder.schemaNodes(), pool);
 }
 
 //
@@ -1207,8 +1306,11 @@ void emitPlaceholderStreamOffsets(
           array.elements().get(), projectedStreamOffsets, barrierStreams);
       return;
     }
-    case Kind::ArrayWithOffsets: {
-      const auto& array = valueType->asArrayWithOffsets();
+    case Kind::ArrayWithOffsets:
+    case Kind::SlidingWindowArray: {
+      const auto& elements = valueType->kind() == Kind::ArrayWithOffsets
+          ? valueType->asArrayWithOffsets().elements()
+          : valueType->asSlidingWindowArray().elements();
       appendProjectedStream(
           projectedStreamOffsets,
           barrierStreams,
@@ -1220,7 +1322,7 @@ void emitPlaceholderStreamOffsets(
           UINT32_MAX,
           /*isBarrierStream=*/true);
       emitPlaceholderStreamOffsets(
-          array.elements().get(), projectedStreamOffsets, barrierStreams);
+          elements.get(), projectedStreamOffsets, barrierStreams);
       return;
     }
     case Kind::Map: {
@@ -1362,9 +1464,10 @@ void projectStreamOffsets(
   if (selectedIt == selectedChildren.end()) {
     appendProjectionStreams(
         *type,
+        /*allowFlatMap=*/false,
         projectedStreamOffsets,
         &barrierStreams,
-        /*allowFlatMap=*/false);
+        /*stringStreams=*/nullptr);
     return;
   }
 
@@ -1441,27 +1544,54 @@ void projectHybridFlatMapStreamOffsets(
   }
 }
 
-// Classifies each top-level column of the source nimble Row by `Kind` to
-// build the encoding hints the velox-source `buildProjectedNimbleType`
-// overload requires: FlatMap → flatMapColumns, ArrayWithOffsets →
-// dictionaryArrayColumns, SlidingWindowMap → deduplicatedMapColumns. Other
-// kinds produce no entry (plain encoding). A FlatMap whose values are
-// ArrayWithOffsets or SlidingWindowMap also lands in dictionaryArrayColumns or
-// deduplicatedMapColumns, so that its projected keys keep the value kind of
-// the source streams.
+// Returns true if 'type' or any type below it is a SlidingWindowArray.
+bool hasSlidingWindowArray(const std::shared_ptr<const Type>& type) {
+  bool found{false};
+  SchemaReader::traverseSchema(
+      type,
+      [&](uint32_t /*level*/,
+          const Type& node,
+          const SchemaReader::NodeInfo& /*info*/) {
+        found |= node.isSlidingWindowArray();
+      });
+  return found;
+}
+
+// Classifies each projected top-level column of the source nimble Row by
+// `Kind` to build the encoding hints the velox-source
+// `buildProjectedNimbleType` overload requires: FlatMap → flatMapColumns,
+// ArrayWithOffsets → dictionaryArrayColumns, SlidingWindowMap →
+// deduplicatedMapColumns. Other kinds produce no entry (plain encoding). A
+// FlatMap whose values are ArrayWithOffsets or SlidingWindowMap also lands in
+// dictionaryArrayColumns or deduplicatedMapColumns, so that its projected keys
+// keep the value kind of the source streams. Columns outside the projection
+// need no entry, since the velox-source builder skips them. A projected column
+// that holds a SlidingWindowArray anywhere fails, even when its projected
+// subfields leave the SlidingWindowArray out.
 // Internal helper of `buildProjectedNimbleType` (nimble-source overload).
-ColumnEncodings getColumnEncodings(const RowType& nimbleType) {
+ColumnEncodings getColumnEncodings(
+    const RowType& nimbleType,
+    const std::set<size_t>& columnIndices) {
   ColumnEncodings encodings;
-  for (size_t i = 0; i < nimbleType.childrenCount(); ++i) {
-    const auto& name = nimbleType.nameAt(i);
-    switch (nimbleType.childAt(i)->kind()) {
+  for (const auto columnIndex : columnIndices) {
+    const auto& name = nimbleType.nameAt(columnIndex);
+    const auto& column = nimbleType.childAt(columnIndex);
+
+    // TODO: Project SlidingWindowArray data. The velox-source builder takes
+    // each column's encoding from ColumnEncodings, which has no entry for this
+    // kind, so the projected schema would declare a plain Array over
+    // SlidingWindowArray streams.
+    if (hasSlidingWindowArray(column)) {
+      NIMBLE_NOT_IMPLEMENTED(
+          "Projection of SlidingWindowArray data is not supported: {}", name);
+    }
+    switch (column->kind()) {
       case Kind::FlatMap: {
         encodings.flatMapColumns.insert(std::string(name));
         // The writer gives every FlatMap at least one key, a dummy one when all
         // maps are empty, and the values of all keys the same kind, which the
         // projections of missing keys follow as well.
-        const auto valueKind =
-            nimbleType.childAt(i)->asFlatMap().childAt(0)->kind();
+        const auto valueKind = column->asFlatMap().childAt(0)->kind();
         if (valueKind == Kind::ArrayWithOffsets) {
           encodings.dictionaryArrayColumns.insert(std::string(name));
         } else if (valueKind == Kind::SlidingWindowMap) {
@@ -1487,7 +1617,8 @@ ColumnEncodings getColumnEncodings(const RowType& nimbleType) {
 
 NimbleTypeProjection buildProjectedNimbleType(
     const Type* type,
-    const std::vector<velox::common::Subfield>& projectedSubfields) {
+    const std::vector<velox::common::Subfield>& projectedSubfields,
+    velox::memory::MemoryPool* pool) {
   NIMBLE_CHECK(
       !projectedSubfields.empty(), "projectedSubfields must not be empty");
   NIMBLE_CHECK_NOT_NULL(type, "type must not be null");
@@ -1541,12 +1672,13 @@ NimbleTypeProjection buildProjectedNimbleType(
   // view cannot represent and reserve the exact descriptor count for later
   // siblings.
   auto veloxSource = convertToVeloxType(*type);
-  const auto encodings = getColumnEncodings(rootRow);
+  const auto encodings = getColumnEncodings(rootRow, selectedColumnIndices);
   projection.nimbleType = buildProjectedNimbleType(
       veloxSource->asRow(),
       projectedSubfields,
       encodings,
-      projectedHybridFlatMaps);
+      projectedHybridFlatMaps,
+      pool);
 
   // Walk the source nimble in the same DFS pre-order + FlatMap-alphabetical
   // traversal the velox-source builder uses, emitting one source stream offset
@@ -1585,7 +1717,7 @@ NimbleTypeProjection buildProjectedNimbleType(
   // schemaNodes() materializes the projected schema, so keep this debug-only.
   NIMBLE_DCHECK_EQ(
       projection.streamOffsets.size(),
-      schemaNodes(*projection.nimbleType).size(),
+      schemaNodes(*projection.nimbleType, pool).size(),
       "Projected visible stream count does not match projected schema.");
   NIMBLE_DCHECK_EQ(
       projection.streamOffsets.size(), projection.barrierStreams.size());

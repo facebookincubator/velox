@@ -17,6 +17,7 @@
 
 #include <limits>
 
+#include "velox/common/EnumDeclare.h"
 #include "velox/connectors/common/FileConfig.h"
 #include "velox/connectors/common/FileConfigMacrosDefine.h"
 
@@ -40,8 +41,7 @@ class HiveConfig : public connector::FileConfig {
     kOverwrite,
   };
 
-  static std::string insertExistingPartitionsBehaviorString(
-      InsertExistingPartitionsBehavior behavior);
+  VELOX_DECLARE_EMBEDDED_ENUM_NAME(InsertExistingPartitionsBehavior);
 
   // --- VELOX_FILE_CONFIG_PROPERTY properties ---
 
@@ -166,6 +166,16 @@ class HiveConfig : public connector::FileConfig {
   static constexpr const char* kSortWriterFinishTimeSliceLimitMs =
       "sort-writer-finish-time-slice-limit-ms";
 
+  VELOX_FILE_CONFIG(
+      kSortWriterNumUniqueKeyColumnsSession,
+      sortWriterNumUniqueKeyColumns,
+      "sort_writer_num_unique_key_columns",
+      uint32_t,
+      0,
+      "Number of leading sort columns that identify a row in a sorted bucketed write. The writer keeps the first row of each run of equal values in these columns and drops the rest. Zero keeps every row. Any other write fails if this is above zero.")
+  static constexpr const char* kSortWriterNumUniqueKeyColumns =
+      "sort-writer-num-unique-key-columns";
+
   VELOX_FILE_CONFIG(kUser, user, "user", std::string, "", "User of the query.")
 
   VELOX_FILE_CONFIG(
@@ -267,5 +277,9 @@ class HiveConfig : public connector::FileConfig {
 };
 
 } // namespace facebook::velox::connector::hive
+
+VELOX_EMBEDDED_ENUM_FORMATTER(
+    facebook::velox::connector::hive::HiveConfig,
+    InsertExistingPartitionsBehavior);
 
 #include "velox/connectors/common/FileConfigMacrosUndef.h"
