@@ -22,6 +22,7 @@
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/exec/MaterializedPartitionedOutput.h"
+#include "velox/exec/MemoryReclaimer.h"
 #include "velox/exec/Task.h"
 
 namespace facebook::velox::exec {
@@ -105,7 +106,13 @@ void MaterializedOutputBufferManager::initializeTask(
           kind == velox::core::PartitionedOutputNode::Kind::kBroadcast,
       "Unsupported materialized output kind: {}",
       kind);
-  auto sinkPool = task->pool()->addLeafChild("materialized-output");
+  // Keep the leaf's reclaimability aligned with its parent; a reclaimer is
+  // invalid beneath a non-reclaimable task pool.
+  auto sinkPool = task->pool()->addLeafChild(
+      "materialized-output",
+      true,
+      task->pool()->reclaimer() != nullptr ? MemoryReclaimer::create()
+                                           : nullptr);
   auto sink = sinkFactory_(transportOptions, task->taskId(), sinkPool.get());
   VELOX_CHECK_NOT_NULL(sink, "Exchange sink factory returned null");
   auto taskBuffer = std::make_shared<MaterializedOutputBuffer>(
