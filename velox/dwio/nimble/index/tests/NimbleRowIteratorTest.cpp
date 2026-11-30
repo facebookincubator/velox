@@ -488,6 +488,24 @@ TEST_P(NimbleRowIteratorTest, rowIteratorResetSkipsPrefetchedDecoding) {
   EXPECT_EQ(iterator->stats().numMaterializedRows, kRowsPerStripe);
 }
 
+TEST_P(NimbleRowIteratorTest, setVerifyStreamChecksumsRequiresAReset) {
+  writeResumeKeyTestData(/*rowsPerBatch=*/4, /*numBatches=*/3);
+
+  std::vector<Subfield> projectedSubfields;
+  projectedSubfields.emplace_back("value");
+  const auto iterator =
+      createRowIterator(projectedSubfields, NimbleIterator::Options{});
+  iterator->seekToFirst();
+  NIMBLE_ASSERT_USER_THROW(
+      iterator->setVerifyStreamChecksums(true),
+      "Stream checksum verification must not change during a scan");
+
+  iterator->reset();
+  iterator->setVerifyStreamChecksums(true);
+  iterator->seekToFirst();
+  EXPECT_TRUE(iterator->valid());
+}
+
 TEST_P(NimbleRowIteratorTest, entryIteratorMovesOverTheEntriesOfEveryRow) {
   constexpr int32_t kRowsPerStripe{4};
   constexpr int32_t kNumStripes{3};
