@@ -1,0 +1,55 @@
+{
+  "schemaId" : 0,
+  "columns" : [ {
+    "name" : "id",
+    "type" : "bigint",
+    "id" : 0
+  }, {
+    "name" : "a",
+    "type" : "string",
+    "id" : 1
+  }, {
+    "name" : "b",
+    "type" : "bigint",
+    "id" : 2
+  }, {
+    "name" : "g1",
+    "type" : "bigint",
+    "id" : 3
+  }, {
+    "name" : "c",
+    "type" : "string",
+    "id" : 4
+  }, {
+    "name" : "d",
+    "type" : "string",
+    "id" : 5
+  }, {
+    "name" : "g2",
+    "type" : "bigint",
+    "id" : 6
+  }, {
+    "name" : "g3",
+    "type" : "bigint",
+    "id" : 7
+  }, {
+    "name" : "e",
+    "type" : "string",
+    "id" : 8
+  } ],
+  "primaryKeys" : [ "id" ],
+  "partitionKeys" : [ ],
+  "options" : {
+    "bucket" : "1",
+    "fields.g2,g3.sequence-group" : "c,d",
+    "fields.g1.sequence-group" : "a,b",
+    "fields.b.aggregate-function" : "sum",
+    "merge-engine" : "partial-update",
+    "write-only" : "true",
+    "fields.d.ignore-retract" : "true",
+    "manifest.format" : "parquet",
+    "file.format" : "nimble",
+    "fields.d.aggregate-function" : "first_value",
+    "partial-update.remove-record-on-sequence-group" : "g2"
+  }
+}

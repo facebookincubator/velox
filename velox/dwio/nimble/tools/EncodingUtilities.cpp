@@ -65,6 +65,7 @@ void extractCompressionType(
     case EncodingType::Delta:
     case EncodingType::DeltaBlock:
     case EncodingType::EliasFano:
+    case EncodingType::Sequence:
     case EncodingType::Constant:
     case EncodingType::MainlyConstant:
     case EncodingType::Prefix:
@@ -73,6 +74,8 @@ void extractCompressionType(
     case EncodingType::Fsst:
     case EncodingType::PFOR:
     case EncodingType::PartitionedEliasFano:
+    case EncodingType::Reversed:
+    case EncodingType::MainlyInteger:
     case EncodingType::SimdForBitpack:
     // SubIntSplit integration is disabled; it carries no separate compression
     // byte, so treat it like the other encodings handled here.
@@ -142,6 +145,7 @@ void traverseEncodings(
     case EncodingType::Prefix:
     case EncodingType::DeltaBlock:
     case EncodingType::EliasFano:
+    case EncodingType::Sequence:
     case EncodingType::SimdForBitpack:
     // The wrapped encoding is carried verbatim rather than as a nested
     // stream, so there is nothing to traverse into here.
@@ -340,13 +344,25 @@ void traverseEncodings(
       break;
     }
     case EncodingType::Fsst: {
+      const Encoding::Options options{.useVarintRowCount = useVarintRowCount};
       traverseEncodings(
-          FsstEncoding::lengthsEncoding(stream),
+          FsstEncoding::lengthsEncoding(stream, options),
           level + 1,
           0,
           "Lengths",
           useVarintRowCount,
           visitor);
+      const auto decodedLengths =
+          FsstEncoding::decodedLengthsEncoding(stream, options);
+      if (!decodedLengths.empty()) {
+        traverseEncodings(
+            decodedLengths,
+            level + 1,
+            1,
+            "DecodedLengths",
+            useVarintRowCount,
+            visitor);
+      }
       break;
     }
     case EncodingType::SparseBool: {
@@ -379,6 +395,43 @@ void traverseEncodings(
           "OtherValues",
           useVarintRowCount,
           visitor);
+      break;
+    }
+    case EncodingType::MainlyInteger: {
+      // A child the stream omits is not traversed.
+      const char* pos = stream.data() + dataOffset;
+      const char* const end = stream.data() + stream.size();
+      const uint32_t isIntegerBytes = varint::readVarint32(&pos);
+      if (isIntegerBytes > 0) {
+        traverseEncodings(
+            {pos, isIntegerBytes},
+            level + 1,
+            0,
+            "IsInteger",
+            useVarintRowCount,
+            visitor);
+      }
+      pos += isIntegerBytes;
+      const uint32_t integerBytes = varint::readVarint32(&pos);
+      if (integerBytes > 0) {
+        traverseEncodings(
+            {pos, integerBytes},
+            level + 1,
+            1,
+            "Integers",
+            useVarintRowCount,
+            visitor);
+      }
+      pos += integerBytes;
+      if (pos < end) {
+        traverseEncodings(
+            {pos, static_cast<size_t>(end - pos)},
+            level + 1,
+            2,
+            "Exceptions",
+            useVarintRowCount,
+            visitor);
+      }
       break;
     }
     case EncodingType::Dictionary: {
@@ -479,6 +532,16 @@ void traverseEncodings(
           level + 1,
           1,
           "Nulls",
+          useVarintRowCount,
+          visitor);
+      break;
+    }
+    case EncodingType::Reversed: {
+      traverseEncodings(
+          stream.substr(dataOffset),
+          level + 1,
+          0,
+          "Values",
           useVarintRowCount,
           visitor);
       break;

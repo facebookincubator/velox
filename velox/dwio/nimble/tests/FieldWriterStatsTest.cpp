@@ -1267,6 +1267,86 @@ TEST_P(FieldWriterStatsTests, slidingWindowMapFieldWriterStats) {
       {.deduplicatedMapColumns = {"c0"}});
 }
 
+TEST_P(FieldWriterStatsTests, slidingWindowArrayFieldWriterStats) {
+  // The sliding window array writer gives the elements writer only the
+  // elements a row appends, and adds the elements rows share with the base to
+  // the element statistics. Its own node records the logical size of whole
+  // rows, with the stored elements as the deduplicated size. So every node's
+  // counts and logical size match the same arrays written plainly.
+  using Window = std::optional<std::vector<std::optional<int64_t>>>;
+  const std::vector<Window> windows{
+      std::vector<std::optional<int64_t>>{1, 2, 3},
+      std::vector<std::optional<int64_t>>{2, 3, 4},
+      std::nullopt,
+      std::vector<std::optional<int64_t>>{3, 4, std::nullopt},
+      std::vector<std::optional<int64_t>>{},
+      std::vector<std::optional<int64_t>>{4, std::nullopt, 5},
+      std::vector<std::optional<int64_t>>{9},
+      std::vector<std::optional<int64_t>>{9},
+  };
+  // Converts every window value with 'toElement'.
+  const auto convert = [&](auto toElement) {
+    using T = decltype(toElement(int64_t{0}));
+    std::vector<std::optional<std::vector<std::optional<T>>>> rows;
+    for (const auto& window : windows) {
+      if (!window.has_value()) {
+        rows.emplace_back(std::nullopt);
+        continue;
+      }
+      auto& row = rows.emplace_back(std::in_place);
+      for (const auto& value : *window) {
+        if (value.has_value()) {
+          row->emplace_back(toElement(*value));
+        } else {
+          row->emplace_back(std::nullopt);
+        }
+      }
+    }
+    return vectorMaker_->arrayVectorNullable<T>(rows);
+  };
+  struct TestCase {
+    velox::VectorPtr arrays;
+
+    std::string debugString() const {
+      return arrays->type()->toString();
+    }
+  };
+  const std::vector<TestCase> testCases{
+      {convert([](int64_t value) { return value; })},
+      {convert([](int64_t value) { return value * 0.5; })},
+  };
+  for (const auto& testCase : testCases) {
+    SCOPED_TRACE(testCase.debugString());
+    const auto input = vectorMaker_->rowVector({testCase.arrays});
+    // Returns the logical size, null count and value count of every node.
+    const auto writeStats = [&](bool slidingWindow) {
+      nimble::WriterOptions options;
+      options.enableChunking = true;
+      options.disableSharedStringBuffers = GetParam();
+      if (slidingWindow) {
+        options.slidingWindowArrayColumns.insert("c0");
+      }
+      std::string file;
+      nimble::Writer writer(
+          input->type(),
+          std::make_unique<velox::InMemoryWriteFile>(&file),
+          *rootPool_,
+          std::move(options));
+      writer.write(input);
+      writer.close();
+      std::vector<std::tuple<uint64_t, uint64_t, uint64_t>> stats;
+      for (const auto* stat : writer.columnStats()) {
+        stats.emplace_back(
+            stat->getLogicalSize(),
+            stat->getNullCount(),
+            stat->getValueCount());
+      }
+      return stats;
+    };
+    EXPECT_EQ(writeStats(/*slidingWindow=*/true), writeStats(false));
+  }
+}
+
 TEST_P(FieldWriterStatsTests, mixedColumnsFieldWriterStats) {
   // Create test data with scalar columns + array + map (all non-deduped).
   // Data uses similar patterns to arrayWithOffsetFieldWriterStats and

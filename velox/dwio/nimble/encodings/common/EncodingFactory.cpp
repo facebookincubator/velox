@@ -17,6 +17,8 @@
 
 #include <utility>
 
+#include <folly/CPortability.h>
+
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/encodings/ALPEncoding.h"
 #include "velox/dwio/nimble/encodings/ALPRDEncoding.h"
@@ -32,11 +34,14 @@
 #include "velox/dwio/nimble/encodings/FsstEncoding.h"
 #include "velox/dwio/nimble/encodings/HuffmanEncoding.h"
 #include "velox/dwio/nimble/encodings/MainlyConstantEncoding.h"
+#include "velox/dwio/nimble/encodings/MainlyIntegerEncoding.h"
 #include "velox/dwio/nimble/encodings/NullableEncoding.h"
 #include "velox/dwio/nimble/encodings/PFOREncoding.h"
 #include "velox/dwio/nimble/encodings/PartitionedEliasFanoEncoding.h"
 #include "velox/dwio/nimble/encodings/PrefixEncoding.h"
 #include "velox/dwio/nimble/encodings/RLEEncoding.h"
+#include "velox/dwio/nimble/encodings/ReversedEncoding.h"
+#include "velox/dwio/nimble/encodings/SequenceEncoding.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/SimdForBitpackEncoding.h"
 #include "velox/dwio/nimble/encodings/SliceEncoding.h"
@@ -81,19 +86,19 @@ std::unique_ptr<Encoding> createSharedDictionaryEncoding(
       dataType);
 }
 
-} // namespace
-
-std::unique_ptr<Encoding> EncodingFactory::create(
+// Creates the encoding `data` holds, reading it with `options`. Inlined into
+// both create() overloads so that neither pays an extra call.
+FOLLY_ALWAYS_INLINE std::unique_ptr<Encoding> createEncoding(
     velox::memory::MemoryPool& pool,
     std::string_view data,
-    std::function<void*(uint32_t)> stringBufferFactory) const {
+    const std::function<void*(uint32_t)>& stringBufferFactory,
+    const Encoding::Options& options) {
   NIMBLE_CHECK_FILE(
       data.size() >= EncodingPrefix::kRowCountOffset,
       "Truncated encoding prefix.");
   // Maybe we should have a magic number of encodings too? Hrm.
   const EncodingType encodingType = EncodingPrefix::encodingType(data);
   const DataType dataType = EncodingPrefix::dataType(data);
-  const auto& options = options_;
 
   switch (encodingType) {
     case EncodingType::Trivial: {
@@ -154,6 +159,12 @@ std::unique_ptr<Encoding> EncodingFactory::create(
       return std::make_unique<FsstEncoding>(
           pool, data, stringBufferFactory, options);
     }
+    case EncodingType::MainlyInteger: {
+      NIMBLE_CHECK_FILE_EQ(
+          dataType, DataType::String, "MainlyInteger must be a string stream");
+      return std::make_unique<MainlyIntegerEncoding>(
+          pool, data, stringBufferFactory, options);
+    }
     case EncodingType::Delta: {
       RETURN_ENCODING_BY_NUMERIC_TYPE(DeltaEncoding, dataType);
     }
@@ -165,6 +176,13 @@ std::unique_ptr<Encoding> EncodingFactory::create(
     }
     case EncodingType::PartitionedEliasFano: {
       RETURN_ENCODING_BY_INTEGER_TYPE(PartitionedEliasFanoEncoding, dataType);
+    }
+    case EncodingType::Sequence: {
+      RETURN_ENCODING_BY_INTEGER_TYPE(SequenceEncoding, dataType);
+    }
+    case EncodingType::Reversed: {
+      // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
+      RETURN_ENCODING_BY_INTEGER_TYPE(ReversedEncoding, dataType);
     }
     case EncodingType::ALP: {
       switch (dataType) {
@@ -229,13 +247,21 @@ std::unique_ptr<Encoding> EncodingFactory::create(
   }
 }
 
+} // namespace
+
+std::unique_ptr<Encoding> EncodingFactory::create(
+    velox::memory::MemoryPool& pool,
+    std::string_view data,
+    std::function<void*(uint32_t)> stringBufferFactory) const {
+  return createEncoding(pool, data, stringBufferFactory, options_);
+}
+
 std::unique_ptr<Encoding> EncodingFactory::create(
     velox::memory::MemoryPool& pool,
     std::string_view data,
     std::function<void*(uint32_t)> stringBufferFactory,
     const Encoding::Options& options) const {
-  return EncodingFactory{options}.create(
-      pool, data, std::move(stringBufferFactory));
+  return createEncoding(pool, data, stringBufferFactory, options);
 }
 
 std::string_view EncodingFactory::slice(
@@ -449,6 +475,14 @@ std::string_view EncodingFactory::encode(
       NIMBLE_INCOMPATIBLE_ENCODING(
           "Fsst encoding should only be selected for string_view data types.");
     }
+    case EncodingType::MainlyInteger: {
+      if constexpr (std::is_same_v<T, std::string_view>) {
+        return MainlyIntegerEncoding::encode(
+            selection, castedValues, buffer, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "MainlyInteger encoding should only be selected for string_view data types.");
+    }
     case EncodingType::Delta: {
       if constexpr (isNumericType<physicalType>()) {
         return DeltaEncoding<T>::encode(
@@ -483,6 +517,15 @@ std::string_view EncodingFactory::encode(
       }
       NIMBLE_INCOMPATIBLE_ENCODING(
           "PartitionedEliasFano encoding only supports integral data types, got {}.",
+          TypeTraits<T>::dataType);
+    }
+    case EncodingType::Sequence: {
+      if constexpr (isIntegralType<T>()) {
+        return SequenceEncoding<T>::encode(
+            selection, castedValues, buffer, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "Sequence encoding only supports integral data types, got {}.",
           TypeTraits<T>::dataType);
     }
     case EncodingType::ALP: {
@@ -551,6 +594,15 @@ std::string_view EncodingFactory::encode(
       NIMBLE_INCOMPATIBLE_ENCODING(
           "SubIntSplit encoding only supports 32- and 64-bit numeric data "
           "types, got {}.",
+          TypeTraits<T>::dataType);
+    }
+    case EncodingType::Reversed: {
+      if constexpr (isIntegralType<T>()) {
+        return ReversedEncoding<T>::encode(
+            selection, castedValues, buffer, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "Reversed encoding only supports integral data types, got {}.",
           TypeTraits<T>::dataType);
     }
     case EncodingType::Huffman: {

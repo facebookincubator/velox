@@ -85,11 +85,10 @@ IcebergDataSource::IcebergDataSource(
 
   // Changelog metadata filters (operation/ordinal/snapshotid) must NOT be
   // forwarded — those names don't exist in the base-table schema.
-  auto dataScanSpec = connector::makeScanSpec(
+  auto dataScanSpec = makeScanSpec(
       dataReaderOutputType,
       /*outputSubfields=*/{},
       common::SubfieldFilters{},
-      /*indexColumns=*/{},
       tableHandle_->dataColumns(),
       partitionKeys_,
       infoColumns_,
@@ -121,7 +120,7 @@ void IcebergDataSource::addDynamicFilter(
       VELOX_CHECK_NOT_NULL(icebergSplitReader);
       icebergSplitReader->enableFilterForDynamicFilter(columnName);
     }
-    connector::FileDataSource::addDynamicFilter(outputChannel, filter);
+    HiveDataSource::addDynamicFilter(outputChannel, filter);
     return;
   }
 
@@ -214,6 +213,10 @@ void IcebergDataSource::setFromDataSource(
       source->scanSpecState_.dynamicFilterColumns.end());
   HiveDataSource::setFromDataSource(std::move(sourceUnique));
 
+  // A skipped split has no reader.
+  if (splitReader_ == nullptr) {
+    return;
+  }
   auto* icebergSplitReader =
       dynamic_cast<IcebergSplitReader*>(splitReader_.get());
   VELOX_CHECK_NOT_NULL(icebergSplitReader);

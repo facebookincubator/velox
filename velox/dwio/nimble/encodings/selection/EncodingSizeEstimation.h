@@ -34,9 +34,12 @@
 #include "velox/dwio/nimble/encodings/FsstEncoding.h"
 #include "velox/dwio/nimble/encodings/HuffmanEncoding.h"
 #include "velox/dwio/nimble/encodings/MainlyConstantEncoding.h"
+#include "velox/dwio/nimble/encodings/MainlyIntegerEncoding.h"
 #include "velox/dwio/nimble/encodings/PFOREncoding.h"
 #include "velox/dwio/nimble/encodings/PartitionedEliasFanoEncoding.h"
 #include "velox/dwio/nimble/encodings/RLEEncoding.h"
+#include "velox/dwio/nimble/encodings/ReversedEncoding.h"
+#include "velox/dwio/nimble/encodings/SequenceEncoding.h"
 #include "velox/dwio/nimble/encodings/SimdForBitpackEncoding.h"
 #include "velox/dwio/nimble/encodings/SparseBoolEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
@@ -255,6 +258,24 @@ struct EncodingSizeEstimation {
           return std::nullopt;
         }
       }
+      // Sequence needs every value, since a sample can form a progression
+      // that the whole stream does not. The statistics-only estimate above
+      // declines it.
+      case EncodingType::Sequence: {
+        if constexpr (isIntegralType<T>()) {
+          return SequenceEncoding<T>::estimateSize(values, statistics, options);
+        } else {
+          return std::nullopt;
+        }
+      }
+      case EncodingType::Reversed: {
+        if constexpr (isIntegralType<T>()) {
+          return ReversedEncoding<T>::estimateSize(
+              values, statistics, options, nestedEncodingReadFactors);
+        } else {
+          return std::nullopt;
+        }
+      }
       default: {
         return estimateNumericSize(
             encodingType,
@@ -353,6 +374,11 @@ struct EncodingSizeEstimation {
       case EncodingType::Constant: {
         return ConstantEncoding<std::string_view>::estimateSize(
             values, statistics, options);
+      }
+      // MainlyInteger converts the values, so the statistics-only estimate
+      // declines it.
+      case EncodingType::MainlyInteger: {
+        return MainlyIntegerEncoding::estimateSize(values, options);
       }
       default: {
         return estimateStringSize(

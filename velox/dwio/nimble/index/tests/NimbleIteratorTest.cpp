@@ -223,14 +223,28 @@ TEST_P(NimbleIteratorTest, fuzzesRowIteratorMaterialization) {
 }
 
 TEST_P(NimbleIteratorTest, indexIteratorRejectsNullProjector) {
-  try {
-    auto iterator = NimbleIterator::createRowIterator(
-        nullptr, leafPool_.get(), compactRowDecoder(), {});
-    FAIL() << "Expected null projector rejection";
-  } catch (const velox::VeloxRuntimeError& error) {
-    EXPECT_THAT(
-        std::string{error.what()}, ::testing::HasSubstr("pointer.get()"));
-  }
+  NIMBLE_ASSERT_USER_THROW(
+      NimbleIterator::createRowIterator(
+          nullptr, leafPool_.get(), compactRowDecoder(), {}),
+      "Projector must not be null");
+}
+
+TEST_P(NimbleIteratorTest, rowIteratorRejectsNullPool) {
+  writeResumeKeyTestData(/*rowsPerBatch=*/4, /*numBatches=*/1);
+  std::vector<Subfield> projectedSubfields;
+  projectedSubfields.emplace_back("value");
+
+  NIMBLE_ASSERT_USER_THROW(
+      createIterator(
+          [](std::unique_ptr<NimbleIndexProjector> projector,
+             velox::memory::MemoryPool* /*pool*/,
+             const NimbleIterator::Options& options) {
+            return NimbleIterator::createRowIterator(
+                std::move(projector), nullptr, compactRowDecoder(), options);
+          },
+          projectedSubfields,
+          NimbleIterator::Options{}),
+      "Memory pool must not be null");
 }
 
 TEST_P(NimbleIteratorTest, rowIteratorRejectsEmptyEntryDecoder) {
@@ -238,7 +252,7 @@ TEST_P(NimbleIteratorTest, rowIteratorRejectsEmptyEntryDecoder) {
   std::vector<Subfield> projectedSubfields;
   projectedSubfields.emplace_back("value");
 
-  NIMBLE_ASSERT_THROW(
+  NIMBLE_ASSERT_USER_THROW(
       createEntryIterator(
           projectedSubfields,
           NimbleIterator::EntryDecoder{},

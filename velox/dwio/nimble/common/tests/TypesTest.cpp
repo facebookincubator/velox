@@ -55,6 +55,9 @@ TEST(TypesTest, encodingTypeStringConversion) {
       {EncodingType::EliasFano, "EliasFano"},
       {EncodingType::PartitionedEliasFano, "PartitionedEliasFano"},
       {EncodingType::BlockBitPackingV2, "BlockBitPackingV2"},
+      {EncodingType::Sequence, "Sequence"},
+      {EncodingType::Reversed, "Reversed"},
+      {EncodingType::MainlyInteger, "MainlyInteger"},
   };
   for (const auto& [type, name] : testCases) {
     SCOPED_TRACE(name);

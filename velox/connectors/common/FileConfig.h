@@ -24,7 +24,21 @@
 #include "velox/common/config/ConfigProperty.h"
 #include "velox/connectors/common/FileConfigMacrosDefine.h"
 
+namespace facebook::velox::dwio::common {
+enum class FileFormat;
+} // namespace facebook::velox::dwio::common
+
 namespace facebook::velox::connector {
+
+/// Settings for one file format, for its reader or writer factory to build
+/// format options from. Keys have the format prefix removed.
+struct FormatScopedConfigs {
+  /// Connector config keys under '<connector prefix><format>.'.
+  config::ConfigBase connectorConfig;
+
+  /// Session property keys under '<format>_'.
+  config::ConfigBase sessionProperties;
+};
 
 /// Configuration for file-based data sources. Contains settings for file
 /// reading, I/O coalescing, format-specific options, and metadata caching.
@@ -263,6 +277,16 @@ class FileConfig {
       "demand. Small streams that fit in one quantum see no reduction. "
       "Streams coalesced with eager columns may also be loaded early.")
 
+  VELOX_FILE_CONFIG(
+      kNimbleLazyFileStatsSession,
+      nimbleLazyFileStats,
+      "nimble_lazy_file_stats",
+      bool,
+      false,
+      "Decode Nimble file column statistics on first use, and only those a "
+      "read needs, instead of all of them when the file is opened.")
+  static constexpr const char* kNimbleLazyFileStats = "nimble-lazy-file-stats";
+
   // --- VELOX_FILE_CONFIG_PROPERTY properties ---
 
   VELOX_FILE_CONFIG_PROPERTY(
@@ -359,6 +383,12 @@ class FileConfig {
   std::string_view connectorConfigPrefix() const {
     return connectorConfigPrefix_;
   }
+
+  /// Returns the connector config and the session properties for
+  /// 'fileFormat'. 'fileFormat' must not be UNKNOWN.
+  FormatScopedConfigs formatScopedConfigs(
+      dwio::common::FileFormat fileFormat,
+      const config::ConfigBase& sessionProperties) const;
 
  protected:
   static constexpr const char* kLegacyPrefix = "hive.";

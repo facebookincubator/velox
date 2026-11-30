@@ -47,6 +47,35 @@ void ChunkedDecoder::dropChunk() {
   remainingValues_ = 0;
 }
 
+void ChunkedDecoder::rebindStream(
+    std::unique_ptr<velox::dwio::common::SeekableInputStream> input,
+    std::shared_ptr<index::StreamIndex> streamIndex,
+    DictionaryAlphabetLoader dictionaryAlphabetLoader) {
+  NIMBLE_CHECK_NOT_NULL(input);
+  unbindStream();
+  input_ = std::move(input);
+  streamIndex_ = std::move(streamIndex);
+  streamRowCount_ = streamIndex_ != nullptr
+      ? std::optional<uint32_t>(streamIndex_->rowCount())
+      : std::nullopt;
+  dictionaryAlphabetLoader_ = std::move(dictionaryAlphabetLoader);
+}
+
+void ChunkedDecoder::unbindStream() {
+  dropChunk();
+  input_.reset();
+  streamIndex_.reset();
+  streamRowCount_.reset();
+  dictionaryAlphabetLoader_ = nullptr;
+  dictionaryAlphabet_.reset();
+  inputData_ = nullptr;
+  inputSize_ = 0;
+  rowCountEstimate_.reset();
+  stringDataSizeEstimate_.reset();
+  rowPosition_ = 0;
+  hasLazyChunkSeek_ = false;
+}
+
 bool ChunkedDecoder::loadNextChunk(const ChunkBoundaryCallback& onChunkLoaded) {
   if (hasLazyChunkSeek_) {
     return loadLazySeekChunk(onChunkLoaded);
@@ -86,7 +115,7 @@ bool ChunkedDecoder::loadNextChunk(const ChunkBoundaryCallback& onChunkLoaded) {
   inputSize_ -= length;
   // Keep the decompressed buffer alive for the lifetime of the encoding, which
   // may reference it without copying.
-  if (FOLLY_UNLIKELY(uncompressedBuffer != nullptr)) {
+  if (uncompressedBuffer != nullptr) [[unlikely]] {
     currentStringBuffers_.push_back(std::move(uncompressedBuffer));
   }
   auto stringBufferFactory = [&](uint32_t totalLength) {
@@ -188,7 +217,7 @@ void ChunkedDecoder::nextBools(
         ? count
         : velox::bits::countNonNulls(incomingNulls, 0, count);
     for (int64_t i = 0; i < totalNumValues;) {
-      if (FOLLY_UNLIKELY(remainingValues_ == 0)) {
+      if (remainingValues_ == 0) [[unlikely]] {
         loadNextChunk();
         NIMBLE_CHECK_EQ(encoding_->dataType(), DataType::Bool);
       }
@@ -227,7 +256,7 @@ void ChunkedDecoder::nextNulls(
       : static_cast<vector_size_t>(
             velox::bits::countNonNulls(incomingNulls, 0, count));
   for (int64_t offset = 0; offset < numValues;) {
-    if (FOLLY_UNLIKELY(remainingValues_ == 0)) {
+    if (remainingValues_ == 0) [[unlikely]] {
       loadNextChunk();
     }
     const auto chunkValues = std::min(numValues - offset, remainingValues_);
@@ -340,7 +369,7 @@ void ChunkedDecoder::skipWithoutIndex(
     int64_t numValues,
     const ChunkBoundaryCallback& onChunkBoundary) {
   while (numValues > 0) {
-    if (FOLLY_UNLIKELY(remainingValues_ == 0)) {
+    if (remainingValues_ == 0) [[unlikely]] {
       loadNextChunk(onChunkBoundary);
     }
     if (numValues < remainingValues_) {
