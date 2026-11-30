@@ -192,17 +192,10 @@ void setupGroupingKeyChannelProjections(
     std::vector<column_index_t>& groupingKeyInputChannels,
     std::vector<column_index_t>& groupingKeyOutputChannels);
 
-// Top-level validation: dispatches to groupby or reduce validation based on
-// whether the aggregation node is global. `pool` is used to optimize checked
-// expressions during eligibility, typically the operator's own pool.
-bool canBeEvaluatedByCudf(
-    const core::AggregationNode& aggregationNode,
-    core::QueryCtx* queryCtx,
-    memory::MemoryPool* pool);
-
-// Same for the fields of an aggregation node, so that one check serves a
-// core::AggregationNode and a CudfAggregationNode. 'sourceNode' is the source
-// of the node, or nullptr.
+// Top-level validation of the fields of an aggregation node: dispatches to
+// groupby or reduce validation based on whether the aggregation is global.
+// 'sourceNode' is the source of the node, or nullptr. `pool` is used to
+// optimize checked expressions during eligibility.
 bool canBeEvaluatedByCudf(
     core::AggregationNode::Step step,
     const std::vector<core::FieldAccessTypedExprPtr>& groupingKeys,

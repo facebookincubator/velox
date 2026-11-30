@@ -439,6 +439,36 @@ TEST_F(PhysicalPlanTest, driverAdapterRejectsCudfPlanNodes) {
       "Disable cudf.driver_adapter_enabled before executing physical cuDF plans");
 }
 
+TEST_F(PhysicalPlanTest, rewriterRejectsDriverAdapterAndUnregisteredCudf) {
+  auto plan = values();
+  unregisterCudf();
+  VELOX_ASSERT_USER_THROW(
+      rewrite(plan), "cuDF must be registered before rewriting a plan");
+
+  CudfConfig::getInstance().enableDriverAdapter = true;
+  registerCudf();
+  VELOX_ASSERT_USER_THROW(
+      rewrite(plan),
+      "cudf.driver_adapter_enabled must be false to rewrite a plan for cuDF");
+}
+
+// A subclass of a built-in cuDF plan node may add behaviour that the built-in
+// operator does not have, so the built-in translator leaves it to the
+// translator of its owner.
+TEST_F(PhysicalPlanTest, subclassOfBuiltInNodeNeedsItsOwnTranslator) {
+  class CustomLimitNode final : public CudfLimitNode {
+   public:
+    using CudfLimitNode::CudfLimitNode;
+  };
+  auto upload = std::make_shared<CudfFromVeloxNode>("upload", values());
+  auto limit = std::make_shared<CustomLimitNode>(
+      "limit", upload, upload->outputType(), 0, 1, /*isPartial=*/false);
+  auto plan = std::make_shared<CudfToVeloxNode>("download", limit);
+  VELOX_ASSERT_THROW(
+      AssertQueryBuilder(plan).queryCtx(queryCtx_).copyResults(pool()),
+      "Unsupported plan node: -- CudfLimit[limit]");
+}
+
 TEST_F(PhysicalPlanTest, detailsShowKeysAndExpressions) {
   auto data = makeRowVector(
       {"c0", "c1"},

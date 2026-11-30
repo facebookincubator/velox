@@ -278,18 +278,6 @@ std::unique_ptr<cudf::column> computeFullPartitionAverage(
   return std::move(result->release()[0]);
 }
 
-bool containsCustomComparison(const TypePtr& type) {
-  if (type->providesCustomComparison()) {
-    return true;
-  }
-  for (uint32_t i = 0; i < type->size(); ++i) {
-    if (containsCustomComparison(type->childAt(i))) {
-      return true;
-    }
-  }
-  return false;
-}
-
 bool containsMap(const TypePtr& type) {
   if (type->isMap()) {
     return true;

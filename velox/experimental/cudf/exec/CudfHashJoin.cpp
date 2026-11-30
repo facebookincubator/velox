@@ -20,7 +20,6 @@
 #include "velox/experimental/cudf/exec/CudfPlanNodeDefinitions.h"
 #include "velox/experimental/cudf/exec/CudfPlanNodes.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
-#include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/AstExpression.h"
@@ -2431,19 +2430,6 @@ bool CudfHashJoinProbe::isFinished() {
 
 namespace {
 
-// Returns 'node' as a CudfHashJoinNode: the node itself, or the cuDF plan node
-// that runs a core::HashJoinNode. Returns nullptr for any other node.
-std::shared_ptr<const CudfHashJoinNode> asCudfHashJoinNode(
-    const core::PlanNodePtr& node) {
-  if (auto cudfJoin = std::dynamic_pointer_cast<const CudfHashJoinNode>(node)) {
-    return cudfJoin;
-  }
-  if (std::dynamic_pointer_cast<const core::HashJoinNode>(node)) {
-    return cudf_velox::detail::lowerInPlace<CudfHashJoinNode>(node);
-  }
-  return nullptr;
-}
-
 // Returns whether exactly one side of 'joinNode' runs under grouped execution.
 // Same rule as Task::hasMixedExecutionGroupJoin(), which takes only a
 // core::HashJoinNode.
@@ -2474,7 +2460,7 @@ std::unique_ptr<exec::Operator> CudfHashJoinBridgeTranslator::toOperator(
   if (CudfConfig::getInstance().debugEnabled) {
     VLOG(2) << "Calling CudfHashJoinBridgeTranslator::toOperator";
   }
-  if (auto cudfJoin = asCudfHashJoinNode(node)) {
+  if (auto cudfJoin = cudf_velox::detail::asExactly<CudfHashJoinNode>(node)) {
     return std::make_unique<CudfHashJoinProbe>(id, ctx, cudfJoin);
   }
   return nullptr;
@@ -2485,8 +2471,10 @@ std::unique_ptr<exec::JoinBridge> CudfHashJoinBridgeTranslator::toJoinBridge(
   if (CudfConfig::getInstance().debugEnabled) {
     VLOG(2) << "Calling CudfHashJoinBridgeTranslator::toJoinBridge";
   }
+  // The cuDF driver adapter puts the cuDF operators in place of the ones of a
+  // core::HashJoinNode, and they need this bridge.
   if (std::dynamic_pointer_cast<const core::HashJoinNode>(node) ||
-      std::dynamic_pointer_cast<const CudfHashJoinNode>(node)) {
+      cudf_velox::detail::isExactly<CudfHashJoinNode>(*node)) {
     return std::make_unique<CudfHashJoinBridge>();
   }
   return nullptr;
@@ -2497,7 +2485,7 @@ exec::OperatorSupplier CudfHashJoinBridgeTranslator::toOperatorSupplier(
   if (CudfConfig::getInstance().debugEnabled) {
     VLOG(2) << "Calling CudfHashJoinBridgeTranslator::toOperatorSupplier";
   }
-  if (auto cudfJoin = asCudfHashJoinNode(node)) {
+  if (auto cudfJoin = cudf_velox::detail::asExactly<CudfHashJoinNode>(node)) {
     return [cudfJoin](int32_t operatorId, exec::DriverCtx* ctx) {
       // LocalPlanner makes this check for a core::HashJoinNode. Such a join
       // would emit the unmatched build rows once per split group.

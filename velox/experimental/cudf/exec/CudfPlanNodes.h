@@ -225,10 +225,6 @@ class CudfHashJoinNode : public CudfPlanNode {
     return sources_;
   }
 
-  bool requiresSingleThread() const override {
-    return joinType_ == core::JoinType::kRightSemiProject && nullAware_;
-  }
-
   CudfPlanNodeTraits cudfTraits() const override {
     return {
         {InputRepresentation::kCudf, InputRepresentation::kCudf},

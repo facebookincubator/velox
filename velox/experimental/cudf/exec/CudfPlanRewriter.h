@@ -28,9 +28,6 @@ namespace facebook::velox::cudf_velox {
 /// CudfFromVeloxNode and CudfToVeloxNode convert vectors where the two meet.
 class CudfPlanRewriter {
  public:
-  /// Where a plan node runs.
-  enum class ExecutionMode { kCpu, kGpu };
-
   /// The settings of one rewrite.
   struct Config {
     /// The kind of vectors the root of the plan has to produce.
@@ -44,8 +41,9 @@ class CudfPlanRewriter {
   };
 
   /// Returns the rewritten plan of 'root', which passes validateCudfPlan().
-  /// Throws a user error if two nodes share an ID, or if cuDF cannot run a
-  /// node and 'config.allowCpuFallback' is false.
+  /// Throws a user error if cuDF is not registered, if
+  /// 'cudf.driver_adapter_enabled' is true, if two nodes share an ID, or if
+  /// cuDF cannot run a node and 'config.allowCpuFallback' is false.
   static core::PlanNodePtr rewrite(
       const core::PlanNodePtr& root,
       const Config& config);

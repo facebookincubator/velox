@@ -135,13 +135,6 @@ std::optional<CudfPlanNodeTraits> customCudfPlanNodeTraits(
     const core::PlanNodePtr& node,
     const core::QueryCtx& queryCtx);
 
-/// Returns the traits of 'node'. For a core plan node that declares none, a
-/// GPU table scan and a UCX exchange produce cuDF vectors, a UCX partitioned
-/// output takes them, and any other node takes and produces Velox vectors.
-CudfPlanNodeTraits cudfPlanNodeTraits(
-    const core::PlanNodePtr& node,
-    const core::QueryCtx& queryCtx);
-
 /// Returns 'node' over 'sources', or 'node' itself when the sources are
 /// unchanged. Throws if nothing can rebuild the node, or if the result does
 /// not keep its ID, dynamic type and output schema.

@@ -19,20 +19,22 @@
 #include "velox/experimental/cudf/exec/CudfPlanNodes.h"
 #include "velox/experimental/cudf/exec/CudfPlanRewriter.h"
 #include "velox/experimental/cudf/exec/GpuPlacement.h"
+#include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/Validation.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
 #include "velox/core/FixedPointPlanNodes.h"
 
-#include <atomic>
-#include <typeinfo>
 #include <unordered_set>
 
 namespace facebook::velox::cudf_velox {
 
 namespace {
 
-using Mode = CudfPlanRewriter::ExecutionMode;
+using detail::isExactly;
+
+// Where a plan node runs.
+enum class Mode { kCpu, kGpu };
 
 struct RewriteResult {
   core::PlanNodePtr node;
@@ -369,11 +371,6 @@ class CoreNodeRebuilder : public core::PlanNodeVisitor {
 
  private:
   template <typename T>
-  static bool isExactly(const core::PlanNode& node) {
-    return typeid(node) == typeid(T);
-  }
-
-  template <typename T>
   static void rebuildWithSource(
       const T& node,
       core::PlanNodeVisitorContext& context) {
@@ -468,12 +465,11 @@ class Rewriter {
 
   core::PlanNodePtr rewrite(const core::PlanNodePtr& root) {
     VELOX_USER_CHECK_NOT_NULL(root, "cuDF plan to rewrite must not be null");
+    // The IDs of new nodes must differ from these. validateCudfPlan() below
+    // reports an ID that 'root' uses twice and a sink that feeds a node.
     std::function<void(const core::PlanNodePtr&)> collect =
         [&](const core::PlanNodePtr& node) {
-          VELOX_USER_CHECK(
-              ids_.insert(node->id()).second,
-              "Duplicate plan node ID: {}",
-              node->id());
+          ids_.insert(node->id());
           for (const auto& source : node->sources()) {
             collect(source);
           }
@@ -520,8 +516,6 @@ class Rewriter {
             : rewriteNode(
                   node->sources()[i],
                   need == InputRepresentation::kCudf ? Mode::kGpu : Mode::kCpu);
-        VELOX_USER_CHECK(
-            child.hasOutput, "A terminal sink cannot feed another node");
         sources.push_back(std::move(child.node));
         modes.push_back(child.mode);
       }
@@ -549,8 +543,6 @@ class Rewriter {
           output->transportKind() == core::TransportKind::kUcx ? Mode::kGpu
                                                                : Mode::kCpu;
       auto source = rewriteNode(output->sources()[0], inputMode);
-      VELOX_USER_CHECK(
-          source.hasOutput, "A terminal sink cannot feed another node");
       return {
           source.node == output->sources()[0]
               ? node
@@ -779,9 +771,7 @@ class Rewriter {
   }
 
   core::PlanNodePtr addBoundary(core::PlanNodePtr node, Mode from, Mode to) {
-    if (!node || from == to) {
-      return node;
-    }
+    VELOX_CHECK(from != to);
     VELOX_USER_CHECK(
         isTypeSupportedByCudf(node->outputType()),
         "Cannot convert {} ({}) across a cuDF boundary: {}",
@@ -807,6 +797,12 @@ class Rewriter {
 core::PlanNodePtr CudfPlanRewriter::rewrite(
     const core::PlanNodePtr& root,
     const Config& config) {
+  VELOX_USER_CHECK(
+      cudfIsRegistered(),
+      "cuDF must be registered before rewriting a plan for cuDF: call registerCudf()");
+  VELOX_USER_CHECK(
+      !CudfConfig::getInstance().enableDriverAdapter,
+      "cudf.driver_adapter_enabled must be false to rewrite a plan for cuDF: the cuDF driver adapter does not run cuDF plan nodes");
   Rewriter rewriter(config);
   return rewriter.rewrite(root);
 }

@@ -32,7 +32,6 @@
 #include "velox/experimental/cudf/exec/CudfTopNRowNumber.h"
 #include "velox/experimental/cudf/exec/CudfWindow.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
-#include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 
 #include "velox/exec/Task.h"
 
@@ -513,12 +512,6 @@ std::shared_ptr<const typename TDefinition::CoreNode> coreNode(
   return typed;
 }
 
-// Returns whether 'node' is a 'T' and not a subclass of 'T'.
-template <typename T>
-bool isExactly(const core::PlanNode& node) {
-  return typeid(node) == typeid(T);
-}
-
 // The part of lowering() and unaryLowering() that does not depend on how
 // lower() takes the sources. The definition applies to its core plan node and
 // to 'TSubclasses' only. Any other subclass of the core plan node may add
@@ -527,8 +520,8 @@ template <typename TDefinition, typename... TSubclasses>
 Entry coreNodeAndPlacement() {
   Entry entry;
   entry.isCoreNode = [](const core::PlanNodePtr& node) {
-    return isExactly<typename TDefinition::CoreNode>(*node) ||
-        (isExactly<TSubclasses>(*node) || ...);
+    return detail::isExactly<typename TDefinition::CoreNode>(*node) ||
+        (detail::isExactly<TSubclasses>(*node) || ...);
   };
   entry.lowering.unsupportedReason =
       [](const core::PlanNodePtr& node) -> std::optional<std::string> {
@@ -574,8 +567,7 @@ Entry operatorFactory() {
       [](const core::PlanNodePtr& node,
          exec::DriverCtx* driverCtx,
          int32_t operatorId) -> std::unique_ptr<exec::Operator> {
-    auto cudfNode =
-        std::dynamic_pointer_cast<const typename TDefinition::CudfNode>(node);
+    auto cudfNode = detail::asExactly<typename TDefinition::CudfNode>(node);
     if (cudfNode == nullptr) {
       return nullptr;
     }
@@ -592,8 +584,7 @@ Entry customOperatorFactory() {
       [](const core::PlanNodePtr& node,
          exec::DriverCtx* driverCtx,
          int32_t operatorId) -> std::unique_ptr<exec::Operator> {
-    auto cudfNode =
-        std::dynamic_pointer_cast<const typename TDefinition::CudfNode>(node);
+    auto cudfNode = detail::asExactly<typename TDefinition::CudfNode>(node);
     if (cudfNode == nullptr) {
       return nullptr;
     }

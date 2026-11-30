@@ -108,9 +108,6 @@ namespace facebook::velox::cudf_velox::test {
 core::PlanNodePtr rewriteToCudfPlan(
     const core::PlanNodePtr& plan,
     std::shared_ptr<core::QueryCtx> queryCtx) {
-  VELOX_CHECK(
-      cudfIsRegistered(),
-      "cuDF must be registered before rewriting a plan for cuDF execution");
   VELOX_CHECK_NOT_NULL(queryCtx);
   CudfPlanRewriter::Config config;
   config.queryCtx = std::move(queryCtx);

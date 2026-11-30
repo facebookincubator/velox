@@ -24,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <typeinfo>
 #include <vector>
 
 /// CudfPlanNodeDefinitions.cpp describes each built-in cuDF plan node in one
@@ -40,6 +41,21 @@
 /// Nodes owned by an application are not described here. They use
 /// CudfPlanNodeDescriptor and their own Operator::PlanNodeTranslator.
 namespace facebook::velox::cudf_velox::detail {
+
+/// Returns whether 'node' is a 'T' and not a subclass of 'T'.
+template <typename T>
+bool isExactly(const core::PlanNode& node) {
+  return typeid(node) == typeid(T);
+}
+
+/// Returns 'node' as a 'T'. Returns nullptr for any other node, a subclass of
+/// 'T' included: a subclass may add behaviour that code written for 'T' does
+/// not have.
+template <typename T>
+std::shared_ptr<const T> asExactly(const core::PlanNodePtr& node) {
+  return isExactly<T>(*node) ? std::static_pointer_cast<const T>(node)
+                             : nullptr;
+}
 
 /// How one type of core plan node becomes a cuDF plan node.
 struct CudfPlanNodeLowering {
@@ -114,9 +130,11 @@ std::shared_ptr<const CudfFilterProjectNode> lowerFilterProject(
     core::PlanNodePtr source);
 
 /// Returns the operator that runs the cuDF plan node 'node'. Returns nullptr
-/// for any other node. Also returns nullptr for a join, whose operators the
-/// join bridge translators create, and for a local exchange, whose operator
-/// CudfLocalBoundaryAdapter puts in place of the one LocalPlanner creates.
+/// for any other node, a subclass of a cuDF plan node included: its owner
+/// registers the translator for it. Also returns nullptr for a join, whose
+/// operators the join bridge translators create, and for a local exchange,
+/// whose operator CudfLocalBoundaryAdapter puts in place of the one
+/// LocalPlanner creates.
 std::unique_ptr<exec::Operator> createCudfOperator(
     const core::PlanNodePtr& node,
     exec::DriverCtx* driverCtx,

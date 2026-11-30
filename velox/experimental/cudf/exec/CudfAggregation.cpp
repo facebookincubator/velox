@@ -442,20 +442,6 @@ bool canAggregationBeEvaluatedByRegistry(
 }
 
 bool canBeEvaluatedByCudf(
-    const core::AggregationNode& aggregationNode,
-    core::QueryCtx* queryCtx,
-    memory::MemoryPool* pool) {
-  return canBeEvaluatedByCudf(
-      aggregationNode.step(),
-      aggregationNode.groupingKeys(),
-      aggregationNode.aggregates(),
-      aggregationNode.sources().empty() ? nullptr
-                                        : aggregationNode.sources()[0].get(),
-      queryCtx,
-      pool);
-}
-
-bool canBeEvaluatedByCudf(
     core::AggregationNode::Step step,
     const std::vector<core::FieldAccessTypedExprPtr>& groupingKeys,
     const std::vector<core::AggregationNode::Aggregate>& aggregates,

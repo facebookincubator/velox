@@ -1172,30 +1172,12 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
 }
 
 // BridgeTranslator implementation
-namespace {
-
-// Returns 'node' as a CudfNestedLoopJoinNode: the node itself, or the cuDF
-// plan node that runs a core::NestedLoopJoinNode. Returns nullptr for any
-// other node.
-std::shared_ptr<const CudfNestedLoopJoinNode> asCudfNestedLoopJoinNode(
-    const core::PlanNodePtr& node) {
-  if (auto cudfJoin =
-          std::dynamic_pointer_cast<const CudfNestedLoopJoinNode>(node)) {
-    return cudfJoin;
-  }
-  if (std::dynamic_pointer_cast<const core::NestedLoopJoinNode>(node)) {
-    return cudf_velox::detail::lowerInPlace<CudfNestedLoopJoinNode>(node);
-  }
-  return nullptr;
-}
-
-} // namespace
-
 std::unique_ptr<exec::Operator> CudfNestedLoopJoinBridgeTranslator::toOperator(
     exec::DriverCtx* ctx,
     int32_t id,
     const core::PlanNodePtr& node) {
-  if (auto cudfJoin = asCudfNestedLoopJoinNode(node)) {
+  if (auto cudfJoin =
+          cudf_velox::detail::asExactly<CudfNestedLoopJoinNode>(node)) {
     return std::make_unique<CudfNestedLoopJoinProbe>(id, ctx, cudfJoin);
   }
   return nullptr;
@@ -1204,8 +1186,10 @@ std::unique_ptr<exec::Operator> CudfNestedLoopJoinBridgeTranslator::toOperator(
 std::unique_ptr<exec::JoinBridge>
 CudfNestedLoopJoinBridgeTranslator::toJoinBridge(
     const core::PlanNodePtr& node) {
+  // The cuDF driver adapter puts the cuDF operators in place of the ones of a
+  // core::NestedLoopJoinNode, and they need this bridge.
   if (std::dynamic_pointer_cast<const core::NestedLoopJoinNode>(node) ||
-      std::dynamic_pointer_cast<const CudfNestedLoopJoinNode>(node)) {
+      cudf_velox::detail::isExactly<CudfNestedLoopJoinNode>(*node)) {
     return std::make_unique<CudfNestedLoopJoinBridge>();
   }
   return nullptr;
@@ -1213,7 +1197,8 @@ CudfNestedLoopJoinBridgeTranslator::toJoinBridge(
 
 exec::OperatorSupplier CudfNestedLoopJoinBridgeTranslator::toOperatorSupplier(
     const core::PlanNodePtr& node) {
-  if (auto cudfJoin = asCudfNestedLoopJoinNode(node)) {
+  if (auto cudfJoin =
+          cudf_velox::detail::asExactly<CudfNestedLoopJoinNode>(node)) {
     return [cudfJoin](int32_t operatorId, exec::DriverCtx* ctx) {
       return std::make_unique<CudfNestedLoopJoinBuild>(
           operatorId, ctx, cudfJoin);

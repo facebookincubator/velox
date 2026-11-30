@@ -101,26 +101,16 @@ void addSortingKeys(
   }
 }
 
-bool containsCustomComparison(const TypePtr& type) {
-  if (type->providesCustomComparison()) {
-    return true;
-  }
-  for (size_t i = 0; i < type->size(); ++i) {
-    if (containsCustomComparison(type->childAt(i))) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool containsCustomComparison(const core::TypedExprPtr& expression) {
+// Returns whether 'expression' or one of its inputs has a type with custom
+// comparison.
+bool usesCustomComparison(const core::TypedExprPtr& expression) {
   if (containsCustomComparison(expression->type())) {
     return true;
   }
   return std::any_of(
       expression->inputs().begin(),
       expression->inputs().end(),
-      [](const auto& input) { return containsCustomComparison(input); });
+      [](const auto& input) { return usesCustomComparison(input); });
 }
 
 // Returns whether rank and dense_rank can compare a key of 'type' for
@@ -643,7 +633,7 @@ std::optional<std::string> CudfNestedLoopJoinNode::unsupportedReason(
           "NestedLoopJoin unsupported join type: {}",
           core::JoinTypeName::toName(joinType));
   }
-  if (joinCondition != nullptr && containsCustomComparison(joinCondition)) {
+  if (joinCondition != nullptr && usesCustomComparison(joinCondition)) {
     return "NestedLoopJoin condition has custom comparison semantics";
   }
   return std::nullopt;
@@ -858,6 +848,11 @@ std::optional<CudfPlanNodeTraits> customCudfPlanNodeTraits(
   return std::nullopt;
 }
 
+namespace {
+
+// Returns the traits of 'node'. For a core plan node that declares none, a
+// GPU table scan and a UCX exchange produce cuDF vectors, a UCX partitioned
+// output takes them, and any other node takes and produces Velox vectors.
 CudfPlanNodeTraits cudfPlanNodeTraits(
     const core::PlanNodePtr& node,
     const core::QueryCtx& queryCtx) {
@@ -890,6 +885,8 @@ CudfPlanNodeTraits cudfPlanNodeTraits(
       VectorRepresentation::kVelox,
       {}};
 }
+
+} // namespace
 
 core::PlanNodePtr rebuildCustomCudfPlanNode(
     const core::PlanNodePtr& node,

@@ -21,6 +21,7 @@
 #include "velox/experimental/cudf/exec/CudfLocalPartition.h"
 #include "velox/experimental/cudf/exec/CudfNestedLoopJoin.h"
 #include "velox/experimental/cudf/exec/CudfOperator.h"
+#include "velox/experimental/cudf/exec/CudfPlanNodeDefinitions.h"
 #include "velox/experimental/cudf/exec/CudfPlanNodeTranslator.h"
 #include "velox/experimental/cudf/exec/CudfPlanNodes.h"
 #include "velox/experimental/cudf/exec/GpuCapabilities.h"
@@ -58,18 +59,27 @@ bool isAnyOf(const Base* p) {
   return ((dynamic_cast<const Deriveds*>(p) != nullptr) || ...);
 }
 
+// Returns the plan node of 'factory' with 'id': one of the nodes of its
+// pipeline or its consumer node. Returns nullptr if there is none.
+core::PlanNodePtr findPlanNode(
+    const exec::DriverFactory& factory,
+    const core::PlanNodeId& id) {
+  for (const auto& node : factory.planNodes) {
+    if (node->id() == id) {
+      return node;
+    }
+  }
+  return factory.consumerNode && factory.consumerNode->id() == id
+      ? factory.consumerNode
+      : nullptr;
+}
+
 } // namespace
 
 core::PlanNodePtr CompileState::getPlanNode(const core::PlanNodeId& id) const {
-  auto& nodes = driverFactory_.planNodes;
-  auto it = std::find_if(nodes.cbegin(), nodes.cend(), [&id](const auto& node) {
-    return node->id() == id;
-  });
-  if (it != nodes.end()) {
-    return *it;
-  }
-  VELOX_CHECK(driverFactory_.consumerNode->id() == id);
-  return driverFactory_.consumerNode;
+  auto node = findPlanNode(driverFactory_, id);
+  VELOX_CHECK_NOT_NULL(node);
+  return node;
 }
 
 core::PlanNodePtr CompileState::resolveOperatorPlanNode(
@@ -346,31 +356,24 @@ struct CudfDriverAdapter {
 struct CudfLocalBoundaryAdapter {
   bool operator()(const exec::DriverFactory& factory, exec::Driver& driver)
       const {
-    auto findNode = [&](const core::PlanNodeId& id) -> core::PlanNodePtr {
-      for (const auto& node : factory.planNodes) {
-        if (node->id() == id) {
-          return node;
-        }
-      }
-      return factory.consumerNode && factory.consumerNode->id() == id
-          ? factory.consumerNode
-          : nullptr;
-    };
     const auto operators = driver.operators();
     for (int32_t i = 0; i < operators.size(); ++i) {
       const auto* op = operators[i];
       if (!op->is<exec::LocalPartition>() && !op->is<exec::LocalMerge>()) {
         continue;
       }
-      const auto node = findNode(op->planNodeId());
+      const auto node = findPlanNode(factory, op->planNodeId());
+      if (node == nullptr) {
+        continue;
+      }
       std::unique_ptr<exec::Operator> replacement;
       if (auto partition =
-              std::dynamic_pointer_cast<const CudfLocalPartitionNode>(node);
+              cudf_velox::detail::asExactly<CudfLocalPartitionNode>(node);
           partition && op->is<exec::LocalPartition>()) {
         replacement = std::make_unique<CudfLocalPartition>(
             op->operatorId(), driver.driverCtx(), partition);
       } else if (auto merge =
-                     std::dynamic_pointer_cast<const CudfLocalMergeNode>(node);
+                     cudf_velox::detail::asExactly<CudfLocalMergeNode>(node);
                  merge && op->is<exec::LocalMerge>()) {
         replacement = std::make_unique<CudfLocalMerge>(
             op->operatorId(), driver.driverCtx(), merge);

@@ -9,7 +9,9 @@ required.
 
 Register cuDF with `CudfConfig::enableDriverAdapter = false` before constructing
 tasks. For configuration-file users, set `cudf.driver_adapter_enabled=false`.
-The general adapter and physical planning are mutually exclusive.
+The general adapter and physical planning are mutually exclusive:
+`CudfPlanRewriter::rewrite` fails with a user error if cuDF is not registered
+or if the driver adapter is enabled.
 
 Engines with ordinary Velox plans can use the compatibility rewriter:
 
@@ -172,6 +174,11 @@ runs as the core CPU operator: LocalPlanner matches the core type before it
 asks a `PlanNodeTranslator`. A descriptor for such a class must declare Velox
 inputs and a Velox output. To run an operation on cuDF, derive the node class
 from `core::PlanNode` directly.
+
+A class that derives from a built-in cuDF plan node, such as `CudfLimitNode`,
+does not get the built-in operator: the built-in translators take only the
+exact built-in classes, because a subclass may add behaviour that their
+operators do not have. Register a `PlanNodeTranslator` for such a class.
 
 Register descriptors before planning. Duplicate registration names fail;
 intrinsic node contracts take precedence, followed by registered descriptors

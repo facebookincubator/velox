@@ -400,6 +400,13 @@ class PlanRewriterTest
         }
       }
     }
+    if (useDriverAdapter) {
+      // The rewriter cannot be used while the driver adapter is enabled, so
+      // put back the setting of the fixture.
+      unregisterCudf();
+      CudfConfig::getInstance().enableDriverAdapter = false;
+      registerCudf();
+    }
     return execution;
   }
 
