@@ -15,6 +15,7 @@
  */
 #include <string>
 #include "velox/functions/prestosql/IPAddressFunctions.h"
+#include "velox/functions/prestosql/SubfieldFilterParser.h"
 #include "velox/functions/prestosql/UuidFunctions.h"
 #include "velox/functions/prestosql/types/P4HyperLogLogRegistration.h"
 
@@ -291,6 +292,8 @@ void registerAllScalarFunctions(
   registerUuidFunctions(prefix, defaultOwner);
   registerIPAddressFunctions(prefix, defaultOwner);
   registerDataSizeFunctions(prefix, defaultOwner);
+  exec::ExprToSubfieldFilterParser::registerParser(
+      std::make_shared<SubfieldFilterParser>(prefix));
 }
 
 void registerMapAllowingDuplicates(
