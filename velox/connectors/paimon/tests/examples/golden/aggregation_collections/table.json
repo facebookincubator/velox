@@ -1,0 +1,67 @@
+{
+  "schemaId" : 0,
+  "columns" : [ {
+    "name" : "id",
+    "type" : "bigint",
+    "id" : 0
+  }, {
+    "name" : "names",
+    "type" : "string",
+    "id" : 1
+  }, {
+    "name" : "tags",
+    "type" : "string",
+    "id" : 2
+  }, {
+    "name" : "items",
+    "type" : "array<int>",
+    "id" : 3
+  }, {
+    "name" : "events",
+    "type" : "array<string>",
+    "id" : 4
+  }, {
+    "name" : "attrs",
+    "type" : "map<string,int>",
+    "id" : 5
+  }, {
+    "name" : "latest",
+    "type" : "map<int,struct<v:string,ts:string>>",
+    "id" : 6
+  }, {
+    "name" : "orders",
+    "type" : "array<struct<k:int,v:string>>",
+    "id" : 9
+  }, {
+    "name" : "profile",
+    "type" : "array<struct<k:int,a:string,b:int>>",
+    "id" : 12
+  } ],
+  "primaryKeys" : [ "id" ],
+  "partitionKeys" : [ ],
+  "options" : {
+    "fields.items.aggregate-function" : "collect",
+    "write-only" : "true",
+    "fields.tags.ignore-retract" : "true",
+    "fields.latest.ignore-retract" : "true",
+    "manifest.format" : "parquet",
+    "fields.profile.ignore-retract" : "true",
+    "fields.names.aggregate-function" : "listagg",
+    "fields.orders.aggregate-function" : "nested_update",
+    "fields.items.distinct" : "true",
+    "fields.tags.distinct" : "true",
+    "bucket" : "1",
+    "fields.tags.list-agg-delimiter" : ";",
+    "fields.attrs.aggregate-function" : "merge_map",
+    "fields.names.ignore-retract" : "true",
+    "fields.events.aggregate-function" : "collect",
+    "fields.orders.count-limit" : "5",
+    "merge-engine" : "aggregation",
+    "fields.profile.aggregate-function" : "nested_partial_update",
+    "fields.latest.aggregate-function" : "merge_map_with_keytime",
+    "file.format" : "nimble",
+    "fields.profile.nested-key" : "k",
+    "fields.tags.aggregate-function" : "listagg",
+    "fields.orders.nested-key" : "k"
+  }
+}

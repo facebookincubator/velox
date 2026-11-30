@@ -18,6 +18,7 @@
 #include "velox/connectors/common/FileSplitReader.h"
 #include "velox/connectors/paimon/PaimonConnectorSplit.h"
 #include "velox/connectors/paimon/PaimonDeletionVectorReader.h"
+#include "velox/connectors/paimon/PaimonMergeStream.h"
 #include "velox/connectors/paimon/PaimonTableHandle.h"
 
 namespace facebook::velox::connector::paimon {
@@ -30,12 +31,10 @@ namespace facebook::velox::connector::paimon {
 /// IcebergSplitReader.
 class PaimonSplitReader : public connector::FileSplitReader {
  public:
-  /// @param fileSplit FileConnectorSplit for the first data file.
   /// @param paimonSplit Complete logical split of data files.
   /// @param partitionKeys Borrowed partition-column handles for the scan,
   ///        distinct from the partition values in paimonSplit.
   PaimonSplitReader(
-      const std::shared_ptr<const connector::FileConnectorSplit>& fileSplit,
       std::shared_ptr<const PaimonConnectorSplit> paimonSplit,
       const std::shared_ptr<const PaimonTableHandle>& tableHandle,
       const std::unordered_map<std::string, connector::FileColumnHandlePtr>*
@@ -78,18 +77,40 @@ class PaimonSplitReader : public connector::FileSplitReader {
       const PaimonConnectorSplit& paimonSplit,
       const PaimonDataFile& dataFile);
 
+ protected:
+  size_t currentDataFileIndex() const {
+    return currentFileIndex_;
+  }
+
+  // Returns the row selection of the current file, a bitmap with one bit per
+  // row of the file, set for the rows to return. A file with a row selection
+  // gets no deletion vector reader, so the selection must leave out the rows
+  // its deletion vector deletes. Returns nullptr to return every row the
+  // deletion vector does not delete.
+  virtual const uint64_t* rowSelection() const {
+    return nullptr;
+  }
+
+  // Opens a merge stream of each data file, in file order, which reads the
+  // merge columns of 'tableHandle' and then 'valueColumns' 'batchSize' rows at
+  // a time with no filters.
+  std::vector<std::unique_ptr<PaimonMergeStream>> openMergeStreams(
+      const PaimonTableHandle& tableHandle,
+      const RowTypePtr& valueColumns,
+      uint64_t batchSize);
+
  private:
   // Reuses the current reader or lazily prepares the next non-empty file.
   // Returns false when no files remain.
   bool ensureFileSplitReader();
 
   // Creates the deletion-vector reader of the current file if the file has a
-  // deletion vector.
+  // deletion vector and no row selection.
   void maybeCreateDeletionVectorReader();
 
   // Returns the deleted-row bitmap for the next 'numRows' rows of the current
-  // file, or nullptr if the file has no deletion vector or no deleted row at
-  // or after the next row.
+  // file, or nullptr if rowSelection() is null and the file has no deletion
+  // vector or no deleted row at or after the next row.
   const uint64_t* deletedRows(uint64_t numRows);
 
   // Cleans up the current file reader after it is exhausted and advances

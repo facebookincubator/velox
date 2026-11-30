@@ -18,13 +18,11 @@
 #include <memory>
 
 #include <velox/type/Filter.h>
-#include "velox/expression/ExprToSubfieldFilter.h"
 
 #include <gtest/gtest.h>
 
 using namespace facebook::velox;
 using namespace facebook::velox::common;
-using namespace facebook::velox::exec;
 
 class FilterSerDeTest : public testing::Test {
  protected:

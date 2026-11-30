@@ -130,7 +130,7 @@ class MultiFragmentTest : public HiveConnectorTestBase,
 
   // Verifies 'stats' report the serde kind under test 'count' times.
   static void verifySerdeKind(const PlanNodeStats& stats, int64_t count) {
-    ASSERT_EQ(stats.customStat(Operator::kShuffleSerdeKind).count, count);
+    ASSERT_EQ(stats.customCount(Operator::kShuffleSerdeKind), count);
 
     const auto& serdeKindStat = stats.customStat(Operator::kShuffleSerdeKind);
     ASSERT_EQ(serdeKindStat.min, serdeKindStat.max);
@@ -328,10 +328,10 @@ class MultiFragmentTest : public HiveConnectorTestBase,
     ASSERT_GT(stats.rawInputRows, 0);
     ASSERT_EQ(
         expectedNumPagesCount,
-        stats.customStat("localExchangeSource.numPages").count);
+        stats.customCount("localExchangeSource.numPages"));
     ASSERT_EQ(
         expectedBackgroundCpuCount,
-        stats.customStat(Operator::kBackgroundCpuTimeNanos).count);
+        stats.customCount(Operator::kBackgroundCpuTimeNanos));
     ASSERT_EQ(expectedBackgroundCpuCount, stats.backgroundTiming.count);
   }
 
@@ -1044,7 +1044,7 @@ TEST_P(MultiFragmentTest, noHashPartitionSkew) {
         consumerTask->taskStats(), partialAggregationNodeId);
     const auto& partialAggregationNodeStats = consumerTaskStats;
     ASSERT_EQ(
-        partialAggregationNodeStats.customStat("hashtable.numDistinct").count,
+        partialAggregationNodeStats.customCount("hashtable.numDistinct"),
         numConsumerDriverThreads);
     ASSERT_GT(
         partialAggregationNodeStats.customStat("hashtable.numDistinct").min, 0);
@@ -1121,7 +1121,7 @@ TEST_P(MultiFragmentTest, noHivePartitionSkew) {
         consumerTask->taskStats(), partialAggregationNodeId);
     const auto& partialAggregationNodeStats = consumerTaskStats;
     ASSERT_EQ(
-        partialAggregationNodeStats.customStat("hashtable.numDistinct").count,
+        partialAggregationNodeStats.customCount("hashtable.numDistinct"),
         numConsumerDriverThreads);
     ASSERT_GT(
         partialAggregationNodeStats.customStat("hashtable.numDistinct").min, 0);
@@ -1552,11 +1552,7 @@ core::PlanNodePtr makeJoinOverExchangePlan(
   return builder.newPlan()
       .exchange(exchangeType, serdeKind)
       .hashJoin(
-          {"c0"},
-          {"u_c0"},
-          builder.newPlan().values(buildData).planNode(),
-          "",
-          {"c0"})
+          "c0 = u_c0", builder.newPlan().values(buildData).planNode(), {"c0"})
       .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind)
       .planNode();
 }
@@ -1740,10 +1736,8 @@ TEST_P(MultiFragmentTest, earlyCompletionMerge) {
         builder.newPlan()
             .mergeExchange(data->rowType(), {"c0"}, serdeKind())
             .hashJoin(
-                {"c0"},
-                {"u_c0"},
+                "c0 = u_c0",
                 builder.newPlan().values(buildData).planNode(),
-                "",
                 {"c0"})
             .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
             .planNode();
@@ -2018,13 +2012,11 @@ DEBUG_ONLY_TEST_P(MultiFragmentTest, lateNoMoreSplits) {
       builder.newPlan()
           .values({makeRowVector({makeFlatVector<int64_t>({1, 2, 3})})})
           .hashJoin(
-              {"c0"},
-              {"u_c0"},
+              "c0 = u_c0",
               builder.newPlan()
                   .exchange(data->rowType(), serdeKind())
                   .capturePlanNodeId(exchangeId)
                   .planNode(),
-              "",
               {"c0"},
               core::JoinType::kAnti,
               /*nullAware=*/true)
@@ -2385,13 +2377,11 @@ DEBUG_ONLY_TEST_P(MultiFragmentTest, terminateWithBadSplit) {
   auto plan = builder.newPlan()
                   .values({probeData}, true)
                   .hashJoin(
-                      {"p_c0"},
-                      {"c0"},
+                      "p_c0 = c0",
                       builder.newPlan()
                           .mergeExchange(rowType_, {"c0"}, serdeKind())
                           .capturePlanNodeId(exchangeNodeId)
                           .planNode(),
-                      "",
                       {"c0"})
                   .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
                   .planNode();
