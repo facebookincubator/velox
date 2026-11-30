@@ -74,7 +74,7 @@ bool planNodeCanRunOnGpu(
     const core::PlanNodePtr& planNode,
     const core::QueryCtx& queryCtx) {
   if (auto reason =
-          cudf_velox::detail::cudfUnsupportedReason(planNode, queryCtx)) {
+          cudf_velox::detail::tryLower(planNode, queryCtx).unsupportedReason) {
     LOG_FALLBACK("{}, PlanNode id: {}", *reason, planNode->id());
     return false;
   }
@@ -245,8 +245,10 @@ class FilterProjectAdapter : public OperatorAdapter {
           planNode->id());
       return false;
     }
-    if (auto reason = cudf_velox::detail::filterProjectUnsupportedReason(
-            filterPlanNode, projectPlanNode, *ctx->task->queryCtx())) {
+    if (auto reason =
+            cudf_velox::detail::tryLowerFilterProject(
+                filterPlanNode, projectPlanNode, *ctx->task->queryCtx())
+                .unsupportedReason) {
       LOG_FALLBACK("{}, PlanNode id: {}", *reason, planNode->id());
       return false;
     }
@@ -752,8 +754,8 @@ class LocalPartitionAdapter : public OperatorAdapter {
     } else if (!localPartitionPlanNode) {
       reason = "planNode is not LocalPartitionNode";
     } else {
-      reason = cudf_velox::detail::cudfUnsupportedReason(
-          planNode, *ctx->task->queryCtx());
+      reason = cudf_velox::detail::tryLower(planNode, *ctx->task->queryCtx())
+                   .unsupportedReason;
       if (!reason.has_value() &&
           subtreeHasUnsupportedType(localPartitionPlanNode)) {
         reason = "source types are unsupported by cuDF";
@@ -820,8 +822,8 @@ class LocalExchangeAdapter : public OperatorAdapter {
     if (!localPartitionPlanNode) {
       reason = "planNode is not LocalPartitionNode";
     } else {
-      reason = cudf_velox::detail::cudfUnsupportedReason(
-          planNode, *ctx->task->queryCtx());
+      reason = cudf_velox::detail::tryLower(planNode, *ctx->task->queryCtx())
+                   .unsupportedReason;
       if (!reason.has_value() &&
           subtreeHasUnsupportedType(localPartitionPlanNode)) {
         reason = "source types are unsupported by cuDF";

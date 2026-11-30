@@ -869,6 +869,41 @@ TEST_F(PlanRewriterTest, subclassOfCoreNodeStaysOnCpu) {
   }
 }
 
+// The constructor of a cuDF plan node throws for arguments that no operator
+// can run. Such a plan is invalid, which is different from a plan that cuDF
+// does not support, so the rewrite fails and does not leave the node on the
+// CPU. core::LocalMergeNode does not check its sorting orders, and LocalMerge
+// reads one for each sorting key.
+TEST_F(PlanRewriterTest, localMergeWithMissingSortingOrderIsRejected) {
+  auto field = [](const std::string& name) {
+    return std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), name);
+  };
+  auto merge = std::make_shared<core::LocalMergeNode>(
+      "merge",
+      std::vector<core::FieldAccessTypedExprPtr>{field("c0"), field("c1")},
+      std::vector<core::SortOrder>{core::kAscNullsLast},
+      std::vector<core::PlanNodePtr>{
+          PlanBuilder().values({input_}).planNode()});
+  VELOX_ASSERT_USER_THROW(
+      rewriteToCudfPlan(merge, queryCtx_),
+      "Number of sorting keys and sorting orders in CudfLocalMerge must be the same");
+}
+
+// FilterProject does not run a lazy dereference over a filter on the CPU
+// either, so the rewrite fails for the pair.
+TEST_F(PlanRewriterTest, lazyDereferenceOverFilterIsRejected) {
+  auto filter = PlanBuilder().values({input_}).filter("c0 > 1").planNode();
+  auto lazy = std::make_shared<core::LazyDereferenceNode>(
+      "lazy",
+      std::vector<std::string>{"c0"},
+      std::vector<core::TypedExprPtr>{
+          std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "c0")},
+      filter);
+  VELOX_ASSERT_USER_THROW(
+      rewriteToCudfPlan(lazy, queryCtx_),
+      "CudfFilterProject lazy dereference must be a projection without a filter");
+}
+
 TEST_F(PlanRewriterTest, cpuNodesAboveGpuRegionsAreRebuilt) {
   auto ids = std::make_shared<core::PlanNodeIdGenerator>();
   auto gpuRegion = [&] {

@@ -610,33 +610,23 @@ class Rewriter {
   // Places 'node' by itself: on the GPU if a definition lowers it and its
   // placement rule allows it, otherwise on the CPU.
   RewriteResult rewriteAlone(const core::PlanNodePtr& node) {
-    if (auto reason = unsupportedReason(node)) {
+    if (auto reason = unsupportedTypeReason(node)) {
       return rewriteGenericNode(node, *reason);
     }
-    return lowerOnGpu(node);
-  }
-
-  // Returns why 'node' has to stay on the CPU, or std::nullopt if it can run
-  // on the GPU by itself.
-  std::optional<std::string> unsupportedReason(
-      const core::PlanNodePtr& node) const {
-    if (auto reason = unsupportedTypeReason(node)) {
-      return reason;
+    auto lowered = detail::tryLower(node, *queryCtx_);
+    if (lowered.unsupportedReason.has_value()) {
+      return rewriteGenericNode(node, *lowered.unsupportedReason);
     }
-    return detail::cudfUnsupportedReason(node, *queryCtx_);
-  }
-
-  // Returns the GPU rewrite of 'node', for which unsupportedReason() has no
-  // reason.
-  RewriteResult lowerOnGpu(const core::PlanNodePtr& node) {
-    const auto* lowering = detail::findCudfPlanNodeLowering(node);
-    VELOX_CHECK_NOT_NULL(lowering);
+    // The sources are rewritten only now, when it is known that they have to
+    // produce cuDF vectors.
     auto sources = rewriteChildren(node->sources(), Mode::kGpu);
-    if (lowering->concatFirstSource) {
+    if (detail::findCudfPlanNodeLowering(node)->concatFirstSource) {
       sources[0] = addBatchConcat(
           newId(node->id() + "_batch_concat"), std::move(sources[0]));
     }
-    return {lowering->lower(node, std::move(sources)), Mode::kGpu};
+    return {
+        detail::rebuildCustomCudfPlanNode(lowered.cudfNode, std::move(sources)),
+        Mode::kGpu};
   }
 
   RewriteResult rewriteFilterProject(
@@ -666,16 +656,15 @@ class Rewriter {
 
     auto reason = unsupportedTypeReason(project);
     if (!reason.has_value()) {
-      reason =
-          detail::filterProjectUnsupportedReason(filter, project, *queryCtx_);
-    }
-    if (!reason.has_value()) {
-      return {
-          detail::lowerFilterProject(
-              filter,
-              project,
-              rewriteNode(filter->sources()[0], Mode::kGpu).node),
-          Mode::kGpu};
+      auto lowered = detail::tryLowerFilterProject(filter, project, *queryCtx_);
+      if (!lowered.unsupportedReason.has_value()) {
+        return {
+            detail::rebuildCustomCudfPlanNode(
+                lowered.cudfNode,
+                {rewriteNode(filter->sources()[0], Mode::kGpu).node}),
+            Mode::kGpu};
+      }
+      reason = std::move(lowered.unsupportedReason);
     }
     checkCpuFallback(project, *reason);
     auto filterSources = rewriteChildren(filter->sources(), Mode::kCpu);

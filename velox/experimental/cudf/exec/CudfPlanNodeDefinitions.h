@@ -60,9 +60,11 @@ std::shared_ptr<const T> asExactly(const core::PlanNodePtr& node) {
 /// How one type of core plan node becomes a cuDF plan node.
 struct CudfPlanNodeLowering {
   /// Returns why 'node' cannot become its cuDF plan node, or std::nullopt.
-  /// Covers the rules the constructor of the cuDF plan node throws for, and
-  /// what lowering does not carry over. Does not cover the rules that need
-  /// the session; cudfUnsupportedReason() adds those.
+  /// Covers every rule the constructor of the cuDF plan node throws for that
+  /// a valid core plan node can break, and what lowering does not carry over.
+  /// A constructor error after this check is an error in the plan, not a
+  /// reason. Does not cover the rules that need the session; tryLower() adds
+  /// those.
   std::optional<std::string> (*unsupportedReason)(
       const core::PlanNodePtr& node);
 
@@ -98,15 +100,32 @@ std::shared_ptr<const TCudfNode> lowerInPlace(const core::PlanNodePtr& node) {
   return lowered;
 }
 
-/// Returns why cuDF cannot run the core plan node 'node' with the session
-/// settings of 'queryCtx', or std::nullopt if it can. The plan rewriter and
-/// the cuDF driver adapter both ask here, so the two place nodes the same way.
-/// Asks, in order: whether 'node' has a lowering, the unsupportedReason() of
-/// that lowering, and CudfPlanNode::unsupportedReasonForSession() of the cuDF
-/// plan node that 'node' lowers to. Whether cuDF supports the input and output
-/// types of 'node' is a separate check that is the same for every node:
+/// The answer to whether cuDF can run a core plan node. Exactly one of the two
+/// members is set.
+struct LoweringResult {
+  /// Why cuDF cannot run the node, or std::nullopt if it can.
+  std::optional<std::string> unsupportedReason;
+
+  /// The cuDF plan node that runs the node, over the sources of the core plan
+  /// node as they are. The plan rewriter gives it the rewritten sources with
+  /// withSources(), so the node that was checked is the node that runs.
+  core::PlanNodePtr cudfNode;
+};
+
+/// Returns the cuDF plan node that runs the core plan node 'node' with the
+/// session settings of 'queryCtx', or why cuDF cannot run it. The plan
+/// rewriter and the cuDF driver adapter both ask here, so the two place nodes
+/// the same way. Asks, in order: whether 'node' has a lowering, the
+/// unsupportedReason() of that lowering, and
+/// CudfPlanNode::unsupportedReasonForSession() of the cuDF plan node that
+/// 'node' lowers to. Whether cuDF supports the input and output types of
+/// 'node' is a separate check that is the same for every node:
 /// isTypeSupportedByCudf().
-std::optional<std::string> cudfUnsupportedReason(
+///
+/// Throws what the constructor of the cuDF plan node throws. The
+/// unsupportedReason() of the lowering comes first, so that is an error in
+/// the plan and not a node that cuDF does not support.
+LoweringResult tryLower(
     const core::PlanNodePtr& node,
     const core::QueryCtx& queryCtx);
 
@@ -114,7 +133,7 @@ std::optional<std::string> cudfUnsupportedReason(
 /// CudfFilterProjectNode. One of the two may be null. LocalPlanner fuses a
 /// Filter followed by a Project into one operator, so the pair is decided
 /// together.
-std::optional<std::string> filterProjectUnsupportedReason(
+LoweringResult tryLowerFilterProject(
     const std::shared_ptr<const core::FilterNode>& filter,
     const std::shared_ptr<const core::ProjectNode>& project,
     const core::QueryCtx& queryCtx);
@@ -123,7 +142,7 @@ std::optional<std::string> filterProjectUnsupportedReason(
 /// 'project', or 'project' over 'filter'. One of the two may be null. The
 /// lowering of a Filter or of a Project covers one of them alone. A caller
 /// that finds a Project over a Filter passes both, after
-/// filterProjectUnsupportedReason() accepts the pair.
+/// tryLowerFilterProject() accepts the pair.
 std::shared_ptr<const CudfFilterProjectNode> lowerFilterProject(
     const std::shared_ptr<const core::FilterNode>& filter,
     const std::shared_ptr<const core::ProjectNode>& project,

@@ -118,8 +118,7 @@ struct AggregationDefinition {
 // One cuDF plan node and one operator run a Filter, a Project, or a Project
 // over a Filter. FilterDefinition and ProjectDefinition lower one of the two
 // alone. Callers that find a Project over a Filter decide the pair together
-// with detail::filterProjectUnsupportedReason() and lower it with
-// detail::lowerFilterProject().
+// with detail::tryLowerFilterProject().
 struct FilterProjectDefinition {
   using CudfNode = CudfFilterProjectNode;
 };
@@ -688,39 +687,33 @@ std::optional<std::string> unsupportedReasonForSession(
   return std::nullopt;
 }
 
-// Returns the session reason of the cuDF plan node that 'build' returns. The
-// constructor of a cuDF plan node throws a user error for a node cuDF cannot
-// run, which is a reason as well.
-template <typename TBuild>
-std::optional<std::string> buildAndCheck(
-    TBuild&& build,
+// Returns 'cudfNode', or why it cannot run with the session settings of
+// 'queryCtx'.
+LoweringResult checkSession(
+    core::PlanNodePtr cudfNode,
     const core::QueryCtx& queryCtx) {
-  core::PlanNodePtr cudfNode;
-  try {
-    cudfNode = build();
-  } catch (const VeloxUserError& e) {
-    return e.message();
+  if (auto reason = unsupportedReasonForSession(cudfNode, queryCtx)) {
+    return {std::move(reason), nullptr};
   }
-  return unsupportedReasonForSession(cudfNode, queryCtx);
+  return {std::nullopt, std::move(cudfNode)};
 }
 
 } // namespace
 
-std::optional<std::string> cudfUnsupportedReason(
+LoweringResult tryLower(
     const core::PlanNodePtr& node,
     const core::QueryCtx& queryCtx) {
   const auto* lowering = findCudfPlanNodeLowering(node);
   if (lowering == nullptr) {
-    return fmt::format("{} has no cuDF plan node", node->name());
+    return {fmt::format("{} has no cuDF plan node", node->name()), nullptr};
   }
   if (auto reason = lowering->unsupportedReason(node)) {
-    return reason;
+    return {std::move(reason), nullptr};
   }
-  return buildAndCheck(
-      [&] { return lowering->lower(node, node->sources()); }, queryCtx);
+  return checkSession(lowering->lower(node, node->sources()), queryCtx);
 }
 
-std::optional<std::string> filterProjectUnsupportedReason(
+LoweringResult tryLowerFilterProject(
     const std::shared_ptr<const core::FilterNode>& filter,
     const std::shared_ptr<const core::ProjectNode>& project,
     const core::QueryCtx& queryCtx) {
@@ -733,13 +726,9 @@ std::optional<std::string> filterProjectUnsupportedReason(
           source->outputType(),
           filter ? filter->filter() : nullptr,
           project ? project->projections() : kNoProjections)) {
-    return reason;
+    return {std::move(reason), nullptr};
   }
-  return buildAndCheck(
-      [&]() -> core::PlanNodePtr {
-        return lowerFilterProject(filter, project, source);
-      },
-      queryCtx);
+  return checkSession(lowerFilterProject(filter, project, source), queryCtx);
 }
 
 std::shared_ptr<const CudfFilterProjectNode> lowerFilterProject(
