@@ -16,6 +16,8 @@
 
 #include "velox/connectors/hive/FileDataSink.h"
 
+#include <numeric>
+
 #include <folly/stop_watch.h>
 
 #include "velox/common/testutil/TestValue.h"
@@ -160,6 +162,11 @@ void FileDataSink::appendData(RowVectorPtr input) {
   // Compute partition and bucket numbers.
   computePartitionAndBucketIds(input);
 
+  if (clusteredPartitionWrite_) {
+    appendClusteredData(input);
+    return;
+  }
+
   // All inputs belong to a single non-bucketed partition. The partition id
   // must be zero.
   if (!isBucketed() && partitionIdGenerator_->numPartitions() == 1) {
@@ -181,6 +188,58 @@ void FileDataSink::appendData(RowVectorPtr input) {
         : exec::wrap(partitionSize, partitionRows_[index], input);
     write(index, writerInput);
   }
+}
+
+void FileDataSink::appendClusteredData(const RowVectorPtr& input) {
+  VELOX_CHECK(isPartitioned());
+  VELOX_CHECK(!isBucketed());
+  const auto numRows = input->size();
+  vector_size_t runStart{0};
+  while (runStart < numRows) {
+    vector_size_t runEnd{runStart + 1};
+    while (runEnd < numRows &&
+           partitionIds_[runEnd] == partitionIds_[runStart]) {
+      ++runEnd;
+    }
+    const auto index = switchToClusteredWriter(getWriterId(runStart));
+    const auto runSize = runEnd - runStart;
+    if (runSize == numRows) {
+      write(index, input);
+    } else {
+      auto rows = allocateIndices(runSize, connectorQueryCtx_->memoryPool());
+      std::iota(
+          rows->asMutable<vector_size_t>(),
+          rows->asMutable<vector_size_t>() + runSize,
+          runStart);
+      write(index, exec::wrap(runSize, rows, input));
+    }
+    runStart = runEnd;
+  }
+}
+
+uint32_t FileDataSink::switchToClusteredWriter(const WriterId& id) {
+  const auto it = writerIndexMap_.find(id);
+  if (it != writerIndexMap_.end()) {
+    if (it->second == openClusteredWriterIndex_) {
+      return it->second;
+    }
+    VELOX_USER_FAIL(
+        "Input is not clustered by partition keys: partition returned after its writer was closed: {}",
+        getPartitionName(id.partitionId.value()));
+  }
+
+  if (openClusteredWriterIndex_.has_value()) {
+    const auto openIndex = openClusteredWriterIndex_.value();
+    // The writer is null when size-based rotation just closed its file.
+    if (writers_[openIndex] != nullptr) {
+      WRITER_NON_RECLAIMABLE_SECTION_GUARD(openIndex);
+      closeWriterFile(openIndex);
+    }
+    addThreadLocalRuntimeStat(
+        kClusteredPartitionWriterCloses, RuntimeCounter(1));
+  }
+  openClusteredWriterIndex_ = ensureWriter(id);
+  return openClusteredWriterIndex_.value();
 }
 
 void FileDataSink::write(size_t index, RowVectorPtr input) {
@@ -247,10 +306,13 @@ void FileDataSink::finalizeWriterFile(size_t index) {
 }
 
 void FileDataSink::rotateWriter(size_t index) {
+  closeWriterFile(index);
+  ++writerInfo_[index]->fileSequenceNumber;
+}
+
+void FileDataSink::closeWriterFile(size_t index) {
   VELOX_CHECK_LT(index, writers_.size());
   VELOX_CHECK_LT(index, writerInfo_.size());
-
-  auto& info = writerInfo_[index];
 
   // Close the writer first to flush all data including footer.
   writers_[index]->close();
@@ -263,8 +325,6 @@ void FileDataSink::rotateWriter(size_t index) {
   // Release old writer's memory pools. The new writer will be created lazily
   // on the next write to avoid creating empty files.
   writers_[index].reset();
-
-  ++info->fileSequenceNumber;
 }
 
 std::string FileDataSink::stateString(State state) {

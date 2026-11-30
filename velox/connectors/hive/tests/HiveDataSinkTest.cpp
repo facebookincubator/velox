@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+#include <map>
+#include <set>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "velox/common/caching/AsyncDataCache.h"
@@ -329,6 +332,49 @@ class HiveDataSinkTest : public exec::test::HiveConnectorTestBase {
         dataSink->stats(),
         dataSink->numDuplicateRows(),
         committedRowCount};
+  }
+
+  // Makes a batch for a table partitioned by 'p0' whose data column 'c0' is a
+  // row id.
+  RowVectorPtr makeClusteredBatch(
+      const std::vector<int64_t>& ids,
+      const std::vector<std::optional<std::string>>& keys) {
+    return makeRowVector(
+        {"c0", "p0"},
+        {makeFlatVector<int64_t>(ids),
+         makeNullableFlatVector<std::string>(keys)});
+  }
+
+  // Returns the row ids of each data file under 'partitionDirectory'.
+  std::vector<std::vector<int64_t>> readPartitionFiles(
+      const std::string& partitionDirectory) {
+    std::vector<std::vector<int64_t>> files;
+    for (const auto& filePath : listFiles(partitionDirectory)) {
+      const auto result =
+          AssertQueryBuilder(
+              PlanBuilder().tableScan(ROW("c0", BIGINT())).planNode())
+              .split(makeHiveConnectorSplit(filePath))
+              .copyResults(pool());
+      const auto* ids = result->childAt(0)->asFlatVector<int64_t>();
+      files.emplace_back(ids->rawValues(), ids->rawValues() + ids->size());
+    }
+    return files;
+  }
+
+  // Returns the row count and the number of files of each partition in
+  // 'commitMessages', keyed by partition name.
+  static std::map<std::string, std::pair<int64_t, size_t>> partitionSummaries(
+      const std::vector<std::string>& commitMessages) {
+    std::map<std::string, std::pair<int64_t, size_t>> summaries;
+    for (const auto& message : commitMessages) {
+      const auto json = folly::parseJson(message);
+      summaries.emplace(
+          json[HiveCommitMessage::kName].asString(),
+          std::make_pair(
+              json[HiveCommitMessage::kRowCount].asInt(),
+              json[HiveCommitMessage::kFileWriteInfos].size()));
+    }
+    return summaries;
   }
 
   void verifyWrittenData(const std::string& dirPath, uint32_t numFiles = 1) {
@@ -1995,6 +2041,270 @@ TEST_F(HiveDataSinkTest, fileRotationWithPartitionedTable) {
   }
 
   ASSERT_EQ(totalFilesFromPartitions, stats.numWrittenFiles);
+}
+
+TEST_F(HiveDataSinkTest, clusteredPartitionWrite) {
+  connectorSessionProperties_->set(
+      HiveConfig::kClusteredPartitionWriteSession, "true");
+  const auto outputDirectory = TempDirectoryPath::create();
+  const auto& path = outputDirectory->getPath();
+  auto dataSink = createDataSink(
+      ROW({{"c0", BIGINT()}, {"p0", VARCHAR()}}),
+      path,
+      dwio::common::FileFormat::DWRF,
+      {"p0"});
+
+  // Partition b spans the first batch boundary and c spans the second.
+  dataSink->appendData(
+      makeClusteredBatch({0, 1, 2, 3, 4}, {"a", "a", "b", "b", "b"}));
+  dataSink->appendData(
+      makeClusteredBatch({5, 6, 7, 8, 9}, {"b", "b", "c", "c", "c"}));
+
+  EXPECT_THAT(
+      readPartitionFiles(path + "/p0=a"),
+      testing::ElementsAre(testing::ElementsAre(0, 1)));
+  EXPECT_THAT(
+      readPartitionFiles(path + "/p0=b"),
+      testing::ElementsAre(testing::ElementsAre(2, 3, 4, 5, 6)));
+
+  dataSink->appendData(
+      makeClusteredBatch({10, 11, 12, 13}, {"c", "d", "d", "e"}));
+  ASSERT_TRUE(dataSink->finish());
+  const auto commitMessages = dataSink->close();
+
+  const std::map<std::string, std::pair<int64_t, size_t>> expectedSummaries{
+      {"p0=a", {2, 1}},
+      {"p0=b", {5, 1}},
+      {"p0=c", {4, 1}},
+      {"p0=d", {2, 1}},
+      {"p0=e", {1, 1}},
+  };
+  EXPECT_EQ(partitionSummaries(commitMessages), expectedSummaries);
+  EXPECT_EQ(dataSink->stats().numWrittenFiles, 5);
+  EXPECT_THAT(
+      readPartitionFiles(path + "/p0=c"),
+      testing::ElementsAre(testing::ElementsAre(7, 8, 9, 10)));
+  EXPECT_THAT(
+      readPartitionFiles(path + "/p0=d"),
+      testing::ElementsAre(testing::ElementsAre(11, 12)));
+  EXPECT_THAT(
+      readPartitionFiles(path + "/p0=e"),
+      testing::ElementsAre(testing::ElementsAre(13)));
+}
+
+TEST_F(HiveDataSinkTest, clusteredPartitionWriteAfterFileRotation) {
+  std::unordered_map<std::string, std::string> connectorConfig;
+  connectorConfig.emplace(HiveConfig::kOrcMaxTargetFileSize, "1KB");
+  connectorConfig.emplace("hive.orc.writer.stripe-max-size", "1KB");
+  connectorConfig_ = std::make_shared<HiveConfig>(
+      std::make_shared<config::ConfigBase>(std::move(connectorConfig)));
+  connectorSessionProperties_->set(
+      HiveConfig::kClusteredPartitionWriteSession, "true");
+  const auto outputDirectory = TempDirectoryPath::create();
+  const auto& path = outputDirectory->getPath();
+  auto dataSink = createDataSink(
+      ROW({{"c0", BIGINT()}, {"p0", VARCHAR()}}),
+      path,
+      dwio::common::FileFormat::DWRF,
+      {"p0"});
+
+  // Each pair of batches fills a file, so the writer of 'a' rotates on the
+  // second batch and has no open file when the input moves on to 'b'.
+  constexpr int32_t kBatchSize{2'000};
+  std::vector<std::vector<int64_t>> batches(2);
+  for (int32_t batch = 0; batch < batches.size(); ++batch) {
+    for (int32_t row = 0; row < kBatchSize; ++row) {
+      batches[batch].push_back((batch * kBatchSize + row) * 7'919 % 1'000'003);
+    }
+    dataSink->appendData(makeClusteredBatch(
+        batches[batch],
+        std::vector<std::optional<std::string>>(kBatchSize, "a")));
+  }
+  dataSink->appendData(makeClusteredBatch({-1}, {"b"}));
+  ASSERT_TRUE(dataSink->finish());
+  const auto commitMessages = dataSink->close();
+
+  std::vector<int64_t> expectedA = batches[0];
+  expectedA.insert(expectedA.end(), batches[1].begin(), batches[1].end());
+  const std::map<std::string, std::pair<int64_t, size_t>> expectedSummaries{
+      {"p0=a", {2 * kBatchSize, 1}},
+      {"p0=b", {1, 1}},
+  };
+  EXPECT_EQ(partitionSummaries(commitMessages), expectedSummaries);
+  EXPECT_THAT(
+      readPartitionFiles(path + "/p0=a"),
+      testing::ElementsAre(testing::ElementsAreArray(expectedA)));
+  EXPECT_THAT(
+      readPartitionFiles(path + "/p0=b"),
+      testing::ElementsAre(testing::ElementsAre(-1)));
+}
+
+TEST_F(HiveDataSinkTest, clusteredPartitionWriteFailsWhenPartitionReturns) {
+  connectorSessionProperties_->set(
+      HiveConfig::kClusteredPartitionWriteSession, "true");
+  const auto rowType = ROW({{"c0", BIGINT()}, {"p0", VARCHAR()}});
+  {
+    SCOPED_TRACE("Partition returns in a later batch");
+    const auto outputDirectory = TempDirectoryPath::create();
+    auto dataSink = createDataSink(
+        rowType,
+        outputDirectory->getPath(),
+        dwio::common::FileFormat::DWRF,
+        {"p0"});
+    dataSink->appendData(makeClusteredBatch({0, 1, 2}, {"a", "a", "b"}));
+    VELOX_ASSERT_THROW(
+        dataSink->appendData(makeClusteredBatch({3}, {"a"})),
+        "Input is not clustered by partition keys: partition returned after its writer was closed: p0=a");
+    dataSink->abort();
+  }
+  {
+    SCOPED_TRACE("Partition returns in the same batch");
+    const auto outputDirectory = TempDirectoryPath::create();
+    auto dataSink = createDataSink(
+        rowType,
+        outputDirectory->getPath(),
+        dwio::common::FileFormat::DWRF,
+        {"p0"});
+    VELOX_ASSERT_THROW(
+        dataSink->appendData(makeClusteredBatch({0, 1, 2}, {"a", "b", "a"})),
+        "Input is not clustered by partition keys: partition returned after its writer was closed: p0=a");
+    dataSink->abort();
+  }
+}
+
+TEST_F(HiveDataSinkTest, clusteredPartitionWriteAbortAndRetry) {
+  connectorSessionProperties_->set(
+      HiveConfig::kClusteredPartitionWriteSession, "true");
+  const auto rowType = ROW({{"c0", BIGINT()}, {"p0", VARCHAR()}});
+  const auto outputDirectory = TempDirectoryPath::create();
+  const auto& path = outputDirectory->getPath();
+  const auto makeDataSink = [&](const std::string& taskId) {
+    setConnectorQueryContext(
+        connector::ConnectorQueryCtx::Builder()
+            .operatorPool(opPool_.get())
+            .connectorPool(connectorPool_.get())
+            .sessionProperties(connectorSessionProperties_.get())
+            .queryId("query.HiveDataSinkTest")
+            .taskId(taskId)
+            .planNodeId("planNodeId.HiveDataSinkTest")
+            .build());
+    return std::make_shared<HiveDataSink>(
+        rowType,
+        createHiveInsertTableHandle(
+            rowType, path, dwio::common::FileFormat::DWRF, {"p0"}),
+        connectorQueryCtx_.get(),
+        CommitStrategy::kTaskCommit,
+        connectorConfig_);
+  };
+  const auto fileNames = [&]() {
+    std::set<std::string> names;
+    for (const auto& filePath : listFiles(path)) {
+      names.insert(fs::path(filePath).filename().string());
+    }
+    return names;
+  };
+
+  auto firstAttempt = makeDataSink("firstAttempt");
+  firstAttempt->appendData(makeClusteredBatch({0, 1, 2}, {"a", "b", "c"}));
+  firstAttempt->abort();
+  ASSERT_TRUE(firstAttempt->stats().empty());
+  VELOX_ASSERT_THROW(
+      firstAttempt->close(),
+      "Unexpected state transition from ABORTED to CLOSED");
+  // The closed files of a and b stay under uncommitted temporary names.
+  EXPECT_THAT(
+      readPartitionFiles(path + "/p0=a"),
+      testing::ElementsAre(testing::ElementsAre(0)));
+  EXPECT_THAT(
+      readPartitionFiles(path + "/p0=b"),
+      testing::ElementsAre(testing::ElementsAre(1)));
+  const auto firstAttemptFiles = fileNames();
+  ASSERT_FALSE(firstAttemptFiles.empty());
+  for (const auto& name : firstAttemptFiles) {
+    EXPECT_TRUE(name.starts_with(".tmp.velox.firstAttempt_")) << name;
+  }
+  firstAttempt.reset();
+
+  auto secondAttempt = makeDataSink("secondAttempt");
+  secondAttempt->appendData(makeClusteredBatch({0, 1, 2}, {"a", "b", "c"}));
+  ASSERT_TRUE(secondAttempt->finish());
+  const auto commitMessages = secondAttempt->close();
+  const std::map<std::string, std::pair<int64_t, size_t>> expectedSummaries{
+      {"p0=a", {1, 1}},
+      {"p0=b", {1, 1}},
+      {"p0=c", {1, 1}},
+  };
+  EXPECT_EQ(partitionSummaries(commitMessages), expectedSummaries);
+  for (const auto& message : commitMessages) {
+    const auto json = folly::parseJson(message);
+    for (const auto& fileInfo : json[HiveCommitMessage::kFileWriteInfos]) {
+      const auto writeFileName =
+          fileInfo[HiveCommitMessage::kWriteFileName].asString();
+      EXPECT_FALSE(firstAttemptFiles.contains(writeFileName)) << writeFileName;
+      EXPECT_TRUE(
+          fileInfo[HiveCommitMessage::kTargetFileName].asString().starts_with(
+              "secondAttempt_"));
+    }
+  }
+}
+
+TEST_F(HiveDataSinkTest, clusteredPartitionWriteEmptyInputAndNullKey) {
+  connectorSessionProperties_->set(
+      HiveConfig::kClusteredPartitionWriteSession, "true");
+  const auto rowType = ROW({{"c0", BIGINT()}, {"p0", VARCHAR()}});
+  {
+    SCOPED_TRACE("Empty input");
+    const auto outputDirectory = TempDirectoryPath::create();
+    auto dataSink = createDataSink(
+        rowType,
+        outputDirectory->getPath(),
+        dwio::common::FileFormat::DWRF,
+        {"p0"});
+    dataSink->appendData(makeClusteredBatch({}, {}));
+    ASSERT_TRUE(dataSink->finish());
+    EXPECT_THAT(dataSink->close(), testing::IsEmpty());
+    EXPECT_EQ(dataSink->stats().numWrittenFiles, 0);
+    EXPECT_THAT(listFiles(outputDirectory->getPath()), testing::IsEmpty());
+  }
+  {
+    SCOPED_TRACE("Null partition key");
+    const auto outputDirectory = TempDirectoryPath::create();
+    const auto& path = outputDirectory->getPath();
+    auto dataSink =
+        createDataSink(rowType, path, dwio::common::FileFormat::DWRF, {"p0"});
+    dataSink->appendData(makeClusteredBatch({0, 1}, {"a", std::nullopt}));
+    dataSink->appendData(makeClusteredBatch({2, 3}, {std::nullopt, "b"}));
+    ASSERT_TRUE(dataSink->finish());
+    const std::map<std::string, std::pair<int64_t, size_t>> expectedSummaries{
+        {"p0=__HIVE_DEFAULT_PARTITION__", {2, 1}},
+        {"p0=a", {1, 1}},
+        {"p0=b", {1, 1}},
+    };
+    EXPECT_EQ(partitionSummaries(dataSink->close()), expectedSummaries);
+    EXPECT_THAT(
+        readPartitionFiles(path + "/p0=__HIVE_DEFAULT_PARTITION__"),
+        testing::ElementsAre(testing::ElementsAre(1, 2)));
+  }
+}
+
+TEST_F(HiveDataSinkTest, clusteredPartitionWriteRejectsBucketedTable) {
+  connectorSessionProperties_->set(
+      HiveConfig::kClusteredPartitionWriteSession, "true");
+  const auto bucketProperty = std::make_shared<HiveBucketProperty>(
+      HiveBucketProperty::Kind::kHiveCompatible,
+      4,
+      std::vector<std::string>{"c0"},
+      std::vector<TypePtr>{BIGINT()},
+      std::vector<HiveSortingColumnPtr>{});
+  const auto outputDirectory = TempDirectoryPath::create();
+  VELOX_ASSERT_THROW(
+      createDataSink(
+          ROW({{"c0", BIGINT()}, {"p0", VARCHAR()}}),
+          outputDirectory->getPath(),
+          dwio::common::FileFormat::DWRF,
+          {"p0"},
+          bucketProperty),
+      "Clustered partition write is not supported for bucketed tables");
 }
 
 TEST_F(HiveDataSinkTest, fileRotationWriteIOTimeAccumulation) {
