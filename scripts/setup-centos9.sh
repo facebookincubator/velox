@@ -81,7 +81,7 @@ function install_build_prerequisites {
 function install_velox_deps_from_dnf {
   dnf_install libevent-devel c-ares-devel \
     openssl-devel re2-devel libzstd-devel lz4-devel double-conversion-devel \
-    libdwarf-devel elfutils-libelf-devel curl-devel libicu-devel bison flex \
+    libdwarf-devel elfutils-libelf-devel curl-devel libicu-devel libatomic bison flex \
     libsodium-devel zlib-devel gtest-devel gmock-devel xxhash-devel
 
   install_faiss_deps

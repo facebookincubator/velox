@@ -66,7 +66,7 @@ function install_velox_deps_from_dnf {
   dnf_install \
     bison boost-devel c-ares-devel curl-devel double-conversion-devel \
     elfutils-libelf-devel flex gflags-devel glog-devel gmock-devel \
-    gtest-devel libdwarf-devel libevent-devel libicu-devel \
+    gtest-devel libatomic libdwarf-devel libevent-devel libicu-devel \
     libsodium-devel libzstd-devel lz4-devel openssl-devel-engine \
     re2-devel snappy-devel xxhash-devel zlib-devel grpc-devel grpc-plugins
 
@@ -104,7 +104,7 @@ function install_velox_deps {
       export CXX=${CLANG_CXX}
     else
       # Activate gcc 14
-      export CXX=/usr/bin/gcc-14
+      export CC=/usr/bin/gcc-14
       export CXX=/usr/bin/g++-14
       set -u
     fi
@@ -125,7 +125,7 @@ function install_velox_deps {
       export CXX=${CLANG_CXX}
     else
       # Activate gcc 14
-      export CXX=/usr/bin/gcc-14
+      export CC=/usr/bin/gcc-14
       export CXX=/usr/bin/g++-14
       set -u
     fi
