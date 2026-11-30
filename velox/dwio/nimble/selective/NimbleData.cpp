@@ -34,9 +34,9 @@ void NimbleData::loadLazyInputStreams() {
 namespace {
 
 // Returns the descriptor of the stream that holds the nulls of a column of
-// 'type': the nulls stream of a row or flat map, or the lengths or offsets
-// stream of the other kinds. Returns nullptr for the kinds that decode their
-// nulls with their values.
+// 'type': the nulls stream of a row, flat map or Hybrid FlatMap, or the lengths
+// or offsets stream of the other kinds. Returns nullptr for the kinds that
+// decode their nulls with their values.
 const StreamDescriptor* nullsDescriptor(const Type& type) {
   switch (type.kind()) {
     case Kind::Scalar:
@@ -59,6 +59,8 @@ const StreamDescriptor* nullsDescriptor(const Type& type) {
       return &type.asSlidingWindowArray().offsetsDescriptor();
     case Kind::FlatMap:
       return &type.asFlatMap().nullsDescriptor();
+    case Kind::HybridFlatMap:
+      return &type.asHybridFlatMap().nullsDescriptor();
     default:
       NIMBLE_UNSUPPORTED("{}", toString(type.kind()));
   }
@@ -232,12 +234,13 @@ std::unique_ptr<ChunkedDecoder> NimbleData::makeNullsDecoder() {
     return nullptr;
   }
 
-  // Rows and flat maps decode only their nulls. The other kinds decode their
-  // lengths or offsets with their nulls.
+  // Rows, flat maps and Hybrid FlatMaps decode only their nulls. The other
+  // kinds decode their lengths or offsets with their nulls.
   const auto kind = nimbleType_->kind();
   return makeDecoder(
       *nullsDescriptor_,
-      /*decodeValuesWithNulls=*/kind != Kind::Row && kind != Kind::FlatMap);
+      /*decodeValuesWithNulls=*/kind != Kind::Row && kind != Kind::FlatMap &&
+          kind != Kind::HybridFlatMap);
 }
 
 bool NimbleData::rebindDecoder(ChunkedDecoder& decoder, uint32_t streamId) {

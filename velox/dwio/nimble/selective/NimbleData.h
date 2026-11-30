@@ -157,6 +157,12 @@ class NimbleData : public velox::dwio::common::FormatData {
   /// already returns the lengths.
   std::unique_ptr<ChunkedDecoder> makeLengthDecoder();
 
+  /// Returns a decoder of the stream of 'descriptor', or null when the stream
+  /// is absent from the stripe.
+  std::unique_ptr<ChunkedDecoder> makeDecoder(
+      const StreamDescriptor& descriptor,
+      bool decodeValuesWithNulls);
+
   bool nimblePreserveDictionaryEncoding() const {
     return preserveDictionaryEncoding_;
   }
@@ -168,10 +174,6 @@ class NimbleData : public velox::dwio::common::FormatData {
   void loadLazyInputStreams() override;
 
  private:
-  std::unique_ptr<ChunkedDecoder> makeDecoder(
-      const StreamDescriptor& descriptor,
-      bool decodeValuesWithNulls);
-
   // Makes the decoder of the stream of 'nullsDescriptor_' in the current
   // stripe. Returns nullptr if this column has no such stream, or the current
   // stripe lacks it.
@@ -183,9 +185,10 @@ class NimbleData : public velox::dwio::common::FormatData {
 
   const std::shared_ptr<const Type> nimbleType_;
 
-  // Descriptor of the stream that 'nullsDecoder_' decodes: the nulls of a row
-  // or flat map, or the lengths or offsets, with their nulls, of the other
-  // kinds. Null for the kinds that decode their nulls with their values.
+  // Descriptor of the stream that 'nullsDecoder_' decodes: the nulls of a row,
+  // flat map or Hybrid FlatMap, or the lengths or offsets, with their nulls, of
+  // the other kinds. Null for the kinds that decode their nulls with their
+  // values.
   const StreamDescriptor* const nullsDescriptor_;
 
   StripeStreams* const streams_;
