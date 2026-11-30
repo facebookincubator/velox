@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "velox/connectors/paimon/aggregate/JavaValues.h"
+#include "velox/connectors/paimon/aggregate/PaimonValues.h"
 
 #include <fmt/format.h>
 #include <folly/String.h>
@@ -35,7 +35,7 @@ using Ints = std::vector<std::optional<int32_t>>;
 constexpr auto kNaN = std::numeric_limits<double>::quiet_NaN();
 constexpr auto kInfinity = std::numeric_limits<double>::infinity();
 
-class JavaValuesTest : public testing::Test, public test::VectorTestBase {
+class PaimonValuesTest : public testing::Test, public test::VectorTestBase {
  protected:
   static void SetUpTestCase() {
     memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
@@ -67,7 +67,7 @@ class JavaValuesTest : public testing::Test, public test::VectorTestBase {
   }
 };
 
-TEST_F(JavaValuesTest, valueRef) {
+TEST_F(PaimonValuesTest, valueRef) {
   const auto vector = makeNullableFlatVector<int32_t>({1, std::nullopt});
   // A null vector stands for a null value.
   EXPECT_TRUE(ValueRef{}.isNull());
@@ -83,7 +83,7 @@ TEST_F(JavaValuesTest, valueRef) {
 
 // The functions that read arrays, maps and rows peel the dictionary and
 // constant wrappers of the value they read.
-TEST_F(JavaValuesTest, arrayElements) {
+TEST_F(PaimonValuesTest, arrayElements) {
   const auto arrays =
       makeArrayVectorFromJson<int32_t>({"[1, 2]", "[]", "[3, null, 4]"});
   EXPECT_EQ(ints(arrayElements({arrays.get(), 0})), (Ints{1, 2}));
@@ -109,7 +109,7 @@ TEST_F(JavaValuesTest, arrayElements) {
       ints(arrayElements({encodedElements.get(), 1})), (Ints{std::nullopt, 5}));
 }
 
-TEST_F(JavaValuesTest, mapEntries) {
+TEST_F(PaimonValuesTest, mapEntries) {
   const auto maps = makeMapVector(
       {0, 2, 2},
       makeFlatVector<int32_t>({2, 1, 3}),
@@ -130,7 +130,7 @@ TEST_F(JavaValuesTest, mapEntries) {
       std::make_pair(Ints{2, 1}, Ints{20, std::nullopt}));
 }
 
-TEST_F(JavaValuesTest, rowFields) {
+TEST_F(PaimonValuesTest, rowFields) {
   const auto rows = makeRowVector(
       {makeNullableFlatVector<int32_t>({1, std::nullopt, 3}),
        makeFlatVector<int32_t>({10, 20, 30})});
@@ -144,7 +144,7 @@ TEST_F(JavaValuesTest, rowFields) {
   EXPECT_EQ(valueAt<int32_t>(rowField({constant.get(), 3}, 1)), 20);
 }
 
-TEST_F(JavaValuesTest, writeValues) {
+TEST_F(PaimonValuesTest, writeValues) {
   const auto source = makeNullableFlatVector<int64_t>({10, std::nullopt, 30});
   {
     auto target = BaseVector::create(BIGINT(), 3, pool());
@@ -186,7 +186,7 @@ TEST_F(JavaValuesTest, writeValues) {
 
 // Expected values are Paimon Java 1.4.1's BinaryString.hashCode, which is
 // MurmurHashUtils.hashBytes with seed 42, on JDK 8.
-TEST_F(JavaValuesTest, hashBytes) {
+TEST_F(PaimonValuesTest, hashBytes) {
   struct TestParam {
     std::string bytes;
     int32_t expected;
@@ -219,7 +219,7 @@ TEST_F(JavaValuesTest, hashBytes) {
 
 // Expected values are Java's hashCode of the values Paimon Java 1.4.1 reads:
 // boxed primitives, BinaryString, Decimal and Timestamp, on JDK 8.
-TEST_F(JavaValuesTest, javaHashCode) {
+TEST_F(PaimonValuesTest, javaHashCode) {
   const auto hashOf = [](const VectorPtr& vector) {
     return javaHashCode(*vector->type(), {vector.get(), 0});
   };
@@ -400,7 +400,7 @@ TEST_F(JavaValuesTest, javaHashCode) {
 
 // Java's equals of boxed floating-point values compares bits after making
 // every NaN one value, so that NaN equals itself and -0.0 is not 0.0.
-TEST_F(JavaValuesTest, javaEquals) {
+TEST_F(PaimonValuesTest, javaEquals) {
   const auto equal =
       [](const VectorPtr& vector, vector_size_t left, vector_size_t right) {
         return javaEquals(
@@ -445,7 +445,7 @@ TEST_F(JavaValuesTest, javaEquals) {
 
 // Paimon Java's generated RecordEqualiser compares primitives with ==, so that
 // NaN is not equal to itself and -0.0 equals 0.0.
-TEST_F(JavaValuesTest, generatedEquals) {
+TEST_F(PaimonValuesTest, generatedEquals) {
   const auto equal =
       [](const VectorPtr& vector, vector_size_t left, vector_size_t right) {
         return generatedEquals(
@@ -523,7 +523,7 @@ TEST_F(JavaValuesTest, generatedEquals) {
 // Java's Double.compare and Float.compare, which order -0.0 before 0.0 and
 // NaN after positive infinity, and BinaryString.compareTo, which compares
 // unsigned bytes.
-TEST_F(JavaValuesTest, compareValues) {
+TEST_F(PaimonValuesTest, compareValues) {
   const auto compare =
       [](const VectorPtr& vector, vector_size_t left, vector_size_t right) {
         return aggregate::compareValues(*vector, left, *vector, right);
@@ -596,7 +596,7 @@ TEST_F(JavaValuesTest, compareValues) {
   EXPECT_GT(aggregate::compareValues(*strings, 0, *dictionary, 1), 0);
 }
 
-TEST_F(JavaValuesTest, typeProperties) {
+TEST_F(PaimonValuesTest, typeProperties) {
   // Paimon Java reads binaries as byte[] and arrays as ColumnarArray, which
   // compare by identity, and fails to hash the ColumnarRow and ColumnarMap
   // of rows and maps.

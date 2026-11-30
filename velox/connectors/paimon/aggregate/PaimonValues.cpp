@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "velox/connectors/paimon/aggregate/JavaValues.h"
+#include "velox/connectors/paimon/aggregate/PaimonValues.h"
 
 #include <cstring>
 
