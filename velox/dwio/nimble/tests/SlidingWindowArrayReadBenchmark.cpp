@@ -20,7 +20,11 @@
 
 #include "velox/common/file/File.h"
 #include "velox/common/memory/Memory.h"
+#include "velox/dwio/common/BufferedInput.h"
+#include "velox/dwio/common/ReaderFactory.h"
+#include "velox/dwio/common/ScanSpec.h"
 #include "velox/dwio/nimble/reader/BatchReader.h"
+#include "velox/dwio/nimble/selective/SelectiveNimbleReader.h"
 #include "velox/dwio/nimble/writer/Writer.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/FlatVector.h"
@@ -43,6 +47,10 @@ struct Fixture {
   std::shared_ptr<velox::memory::MemoryPool> leafPool;
   // Indexed by [withNulls][slidingWindow].
   std::string files[2][2];
+  // Files with a 'keep' column beside 'events', which selects every tenth row
+  // for the sparse selective reads. Indexed by [slidingWindow].
+  std::string filteredFiles[2];
+  velox::RowTypePtr filteredType;
 };
 
 std::unique_ptr<Fixture> fixture;
@@ -90,6 +98,24 @@ velox::RowVectorPtr makeRows(bool withNulls, velox::memory::MemoryPool* pool) {
       std::vector<velox::VectorPtr>{std::move(arrays)});
 }
 
+// Adds the 'keep' column to 'rows', true in every tenth row.
+velox::RowVectorPtr addKeepColumn(
+    const velox::RowVectorPtr& rows,
+    velox::memory::MemoryPool* pool) {
+  const auto numRows = rows->size();
+  auto keep = velox::BaseVector::create<velox::FlatVector<bool>>(
+      velox::BOOLEAN(), numRows, pool);
+  for (velox::vector_size_t i = 0; i < numRows; ++i) {
+    keep->set(i, i % 10 == 0);
+  }
+  return std::make_shared<velox::RowVector>(
+      pool,
+      fixture->filteredType,
+      /*nulls=*/nullptr,
+      numRows,
+      std::vector<velox::VectorPtr>{rows->childAt(0), std::move(keep)});
+}
+
 // Writes 'rows' to an in-memory Nimble file, as sliding window arrays when
 // 'slidingWindow' is set and as plain arrays otherwise.
 std::string writeFile(
@@ -130,6 +156,41 @@ void readFile(bool withNulls, bool slidingWindow) {
   }
 }
 
+// Reads a file with the 'keep' column through the selective reader in batches
+// of 'batch_size' rows. With 'sparse', a filter on 'keep' selects every tenth
+// row, and only those rows load 'events'.
+void selectiveReadFile(bool slidingWindow, bool sparse) {
+  folly::BenchmarkSuspender suspender;
+  auto file = std::make_shared<velox::InMemoryReadFile>(
+      fixture->filteredFiles[slidingWindow]);
+  auto scanSpec = std::make_shared<velox::common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*fixture->filteredType);
+  if (sparse) {
+    scanSpec->childByName("keep")->setFilter(
+        std::make_unique<velox::common::BoolValue>(true, false));
+  }
+  velox::dwio::common::ReaderOptions readerOptions(fixture->leafPool.get());
+  readerOptions.setScanSpec(scanSpec);
+  auto reader =
+      velox::dwio::common::getReaderFactory(
+          velox::dwio::common::FileFormat::NIMBLE)
+          ->createReader(
+              std::make_unique<velox::dwio::common::BufferedInput>(
+                  file, velox::FileIoContext{.pool = fixture->leafPool.get()}),
+              readerOptions);
+  velox::dwio::common::RowReaderOptions rowReaderOptions;
+  rowReaderOptions.setScanSpec(scanSpec);
+  auto rowReader = reader->createRowReader(rowReaderOptions);
+  velox::VectorPtr result = velox::BaseVector::create(
+      fixture->filteredType, 0, fixture->leafPool.get());
+  suspender.dismiss();
+  while (rowReader->next(FLAGS_batch_size, result) > 0) {
+    auto* rows = result->asUnchecked<velox::RowVector>();
+    folly::doNotOptimizeAway(
+        velox::BaseVector::loadedVectorShared(rows->childAt(0)));
+  }
+}
+
 } // namespace
 
 BENCHMARK(arrayRead) {
@@ -150,21 +211,54 @@ BENCHMARK_RELATIVE(slidingWindowArrayReadWithNulls) {
   readFile(/*withNulls=*/true, /*slidingWindow=*/true);
 }
 
+BENCHMARK_DRAW_LINE();
+
+BENCHMARK(selectiveArrayRead) {
+  selectiveReadFile(/*slidingWindow=*/false, /*sparse=*/false);
+}
+
+BENCHMARK_RELATIVE(selectiveSlidingWindowArrayRead) {
+  selectiveReadFile(/*slidingWindow=*/true, /*sparse=*/false);
+}
+
+BENCHMARK_DRAW_LINE();
+
+BENCHMARK(selectiveArrayReadSparse) {
+  selectiveReadFile(/*slidingWindow=*/false, /*sparse=*/true);
+}
+
+BENCHMARK_RELATIVE(selectiveSlidingWindowArrayReadSparse) {
+  selectiveReadFile(/*slidingWindow=*/true, /*sparse=*/true);
+}
+
 int main(int argc, char** argv) {
   folly::Init init{&argc, &argv};
   velox::memory::MemoryManager::initialize({});
+  nimble::registerSelectiveNimbleReaderFactory();
   fixture = std::make_unique<Fixture>();
   fixture->rootPool = velox::memory::memoryManager()->addRootPool(
       "sliding_window_array_read_benchmark");
   fixture->leafPool = fixture->rootPool->addLeafChild("reads");
+  fixture->filteredType = velox::ROW({
+      {"events", velox::ARRAY(velox::BIGINT())},
+      {"keep", velox::BOOLEAN()},
+  });
   for (const bool withNulls : {false, true}) {
     const auto rows = makeRows(withNulls, fixture->leafPool.get());
     for (const bool slidingWindow : {false, true}) {
       fixture->files[withNulls][slidingWindow] =
           writeFile(rows, slidingWindow, *fixture->rootPool);
     }
+    if (!withNulls) {
+      const auto filteredRows = addKeepColumn(rows, fixture->leafPool.get());
+      for (const bool slidingWindow : {false, true}) {
+        fixture->filteredFiles[slidingWindow] =
+            writeFile(filteredRows, slidingWindow, *fixture->rootPool);
+      }
+    }
   }
   folly::runBenchmarks();
+  nimble::unregisterSelectiveNimbleReaderFactory();
   fixture.reset();
   return 0;
 }
