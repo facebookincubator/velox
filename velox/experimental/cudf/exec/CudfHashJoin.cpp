@@ -1287,6 +1287,11 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::fullJoin(
   // rows can be emitted with NULL build columns after the loop.
   ProbeMatchTracker probeTracker(numProbeRows, stream, get_temp_mr());
 
+  // Precompute left (probe) table columns if needed (once, outside loop)
+  std::vector<ColumnOrView> leftPrecomputed;
+  auto extendedLeftView =
+      extendProbeTable(leftTableView, leftPrecomputed, stream);
+
   // Helper to accumulate build-side (right) match flags for a build batch.
   auto updateRightMatchedFlags = [&](size_t batchIdx,
                                      cudf::column_view matchedRightIndices,
@@ -1337,10 +1342,11 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::fullJoin(
 
     if (joinNode_->filter()) {
       // Apply filter and keep only pairs where the predicate passes.
+      auto extendedRightView = extendedBuildTable(i, rightTableView);
       auto [filteredLeftJoinIndices, filteredRightJoinIndices] =
           cudf::filter_join_indices(
-              leftTableView,
-              rightTableView,
+              extendedLeftView,
+              extendedRightView,
               leftIndicesCol,
               rightIndicesCol,
               tree_.back(),

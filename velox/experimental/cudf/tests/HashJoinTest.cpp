@@ -4838,12 +4838,13 @@ TEST_F(HashJoinTest, innerJoinWithDatePlusIntervalFilter) {
       .run();
 }
 
-// EXISTS and NOT EXISTS over a date range ending at a constant interval. AST
-// cannot add an interval to a date, so the filter reads plus(t_date, ...) from
-// a precomputed probe column and plus(u_date, ...) from a precomputed build
-// column, which semi and anti joins must pass to cuDF. For dates,
-// t_date < u_date + 1 day equals u_date >= t_date in the reference query.
-TEST_F(HashJoinTest, semiAndAntiJoinWithDatePlusConstantIntervalFilter) {
+// EXISTS, NOT EXISTS and FULL OUTER JOIN over a date range ending at a constant
+// interval. AST cannot add an interval to a date, so the filter reads
+// plus(t_date, ...) from a precomputed probe column and plus(u_date, ...) from
+// a precomputed build column, which semi, anti and full joins must pass to
+// cuDF. For dates, t_date < u_date + 1 day equals u_date >= t_date in the
+// reference query.
+TEST_F(HashJoinTest, semiAntiAndFullJoinWithDatePlusConstantIntervalFilter) {
   cudf_velox::registerPrestoFunctions(
       cudf_velox::CudfConfig::getInstance().functionNamePrefix);
 
@@ -4904,6 +4905,13 @@ TEST_F(HashJoinTest, semiAndAntiJoinWithDatePlusConstantIntervalFilter) {
           {"t_k", "t_date"},
           "SELECT t_k, t_date FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE " +
               matches + ")",
+      },
+      {
+          core::JoinType::kFull,
+          {"t_k", "t_date", "u_k", "u_date"},
+          "SELECT t.t_k, t.t_date, u.u_k, u.u_date FROM t FULL OUTER JOIN u "
+          "ON " +
+              matches,
       },
   };
   for (const auto& testCase : cases) {
