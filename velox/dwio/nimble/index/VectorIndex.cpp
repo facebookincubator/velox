@@ -465,6 +465,10 @@ const VectorIndex::IvfSearchOptions* gpuIvfSearchOptions(
       config.searchOptions->kind() != VectorIndex::SearchOptions::Kind::kIvf) {
     return nullptr;
   }
+  if (indexType == VectorIndexType::kIvfRaBitQ &&
+      !VectorIndex::kGpuIvfRaBitQEnabled) {
+    return nullptr;
+  }
   const auto* ivfOptions =
       velox::checkedPointerCast<const VectorIndex::IvfSearchOptions>(
           config.searchOptions.get());

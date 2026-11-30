@@ -2722,7 +2722,9 @@ TEST_F(VectorIndexGpuTest, gpuSearchFallsBackToCpu) {
       VectorIndexType::kHnswSq8,
       std::make_shared<VectorIndex::HnswSearchOptions>(32),
       true));
-  EXPECT_TRUE(usedGpu(VectorIndexType::kIvfRaBitQ, ivfOptions, true));
+  EXPECT_EQ(
+      usedGpu(VectorIndexType::kIvfRaBitQ, ivfOptions, true),
+      VectorIndex::kGpuIvfRaBitQEnabled);
   EXPECT_TRUE(usedGpu(
       VectorIndexType::kCagra,
       std::make_shared<VectorIndex::HnswSearchOptions>(32),
@@ -3070,6 +3072,9 @@ TEST_F(VectorIndexGpuTest, gpuSearchShortResultsWithRowSelection) {
 // large for the kernel's shared memory, and a large Top-K that probes only
 // some partitions.
 TEST_F(VectorIndexGpuTest, gpuRaBitQLargePartitionsAndTopK) {
+  if (!VectorIndex::kGpuIvfRaBitQEnabled) {
+    GTEST_SKIP() << "IVF-RaBitQ stays on the CPU until its GPU recall matches";
+  }
   {
     constexpr uint32_t kNumVectors{100'000};
     const auto data = generateRandomVectors(kNumVectors, kDimensions);
@@ -3194,6 +3199,9 @@ TEST_F(VectorIndexGpuTest, gpuCagraNeighborLimit) {
 }
 
 TEST_F(VectorIndexGpuTest, gpuRaBitQSearchAgreesWithCpu) {
+  if (!VectorIndex::kGpuIvfRaBitQEnabled) {
+    GTEST_SKIP() << "IVF-RaBitQ stays on the CPU until its GPU recall matches";
+  }
   constexpr uint32_t kNumVectors{500};
   constexpr uint32_t kNumQueries{20};
   constexpr uint32_t kNumNeighbors{10};
@@ -3330,6 +3338,10 @@ TEST_F(VectorIndexGpuTest, gpuNewIndexesAreThreadSafe) {
           std::make_shared<VectorIndex::IvfSearchOptions>(8)},
   };
   for (const auto& testCase : cases) {
+    if (!VectorIndex::kGpuIvfRaBitQEnabled &&
+        testCase.indexType == VectorIndexType::kIvfRaBitQ) {
+      continue;
+    }
     SCOPED_TRACE(static_cast<int>(testCase.indexType));
     const auto reader =
         readIndex(writeIndexFromVectors(makeConfig(testCase.indexType), data));
@@ -3433,6 +3445,10 @@ TEST_F(VectorIndexGpuTest, gpuIvfReturnsScoreOrderedResults) {
         VectorIndexType::kIvfPq,
         VectorIndexType::kIvfSq8,
         VectorIndexType::kIvfRaBitQ}) {
+    if (!VectorIndex::kGpuIvfRaBitQEnabled &&
+        type == VectorIndexType::kIvfRaBitQ) {
+      continue;
+    }
     SCOPED_TRACE(static_cast<int>(type));
     const auto reader =
         readIndex(writeIndexFromVectors(makeConfig(type), data));
@@ -3455,6 +3471,9 @@ TEST_F(VectorIndexGpuTest, gpuIvfReturnsScoreOrderedResults) {
 }
 
 TEST_F(VectorIndexGpuTest, gpuRaBitQFallsBackForLargePartialSearch) {
+  if (!VectorIndex::kGpuIvfRaBitQEnabled) {
+    GTEST_SKIP() << "IVF-RaBitQ stays on the CPU until its GPU recall matches";
+  }
   constexpr uint32_t kNumVectors{1'024};
   constexpr uint32_t kQueriedPartitionSize{32};
   auto data = generateRandomVectors(kNumVectors, kDimensions);
@@ -3540,6 +3559,9 @@ TEST_F(VectorIndexGpuTest, gpuSingleQuerySearchesWideCagraGraphs) {
 }
 
 TEST_F(VectorIndexGpuTest, gpuRaBitQFallsBackForOversizedSharedMemory) {
+  if (!VectorIndex::kGpuIvfRaBitQEnabled) {
+    GTEST_SKIP() << "IVF-RaBitQ stays on the CPU until its GPU recall matches";
+  }
   const auto data = generateRandomVectors(100'000, kDimensions);
   const auto index = readIndex(writeIndexFromVectors(
       makeConfig(

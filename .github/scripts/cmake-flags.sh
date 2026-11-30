@@ -82,7 +82,8 @@ adapters | dep-graph)
     # so keep WAVE and CUDF GCC-only.
     if [[ ${USE_CLANG:-false} != "true" ]]; then
       VELOX_ENABLE_CUDF=ON
-      CMAKE_FLAGS+=(-DVELOX_ENABLE_WAVE=ON -DVELOX_ENABLE_CUDF=ON)
+      # FAISS GPU runs its vector index tests on the T4 cudf-tests job.
+      CMAKE_FLAGS+=(-DVELOX_ENABLE_WAVE=ON -DVELOX_ENABLE_CUDF=ON -DVELOX_ENABLE_FAISS_GPU=ON)
     fi
   fi
   ;;

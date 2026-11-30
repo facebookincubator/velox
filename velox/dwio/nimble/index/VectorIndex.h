@@ -299,6 +299,11 @@ class VectorIndex {
   /// is visible.
   static bool gpuSearchAvailable();
 
+  /// Whether IVF-RaBitQ searches may run on the GPU. Off until GPU recall
+  /// matches the CPU: on random vectors, recall@10 was 35.5% on the GPU and
+  /// 49.5% on the CPU.
+  static constexpr bool kGpuIvfRaBitQEnabled{false};
+
   /// Searches query vectors together and preserves query order.
   SearchResults search(const SearchConfig& config) const;
 
