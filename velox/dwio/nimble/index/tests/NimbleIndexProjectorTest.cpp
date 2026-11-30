@@ -5313,6 +5313,87 @@ TEST_P(
       deserializeProjectedBatches(*projector, serializedBatches), expected);
 }
 
+TEST_P(NimbleIndexProjectorTest, projectsSlidingWindowArrayRows) {
+  // Decoded lookups read SlidingWindowArray columns through StreamReader. The
+  // lookups below read three stripes into one output, so the rows of each
+  // stripe go after those of the stripes before it. features holds such
+  // arrays under its flat-map keys, and row 4 has no key 2.
+  auto batch = vectorMaker_->rowVector(
+      {"key", "events", "features"},
+      {
+          vectorMaker_->flatVector<int64_t>({0, 1, 2, 3, 4, 5}),
+          vectorMaker_->arrayVectorNullable<int64_t>({
+              std::vector<std::optional<int64_t>>{1, 2, 3},
+              std::vector<std::optional<int64_t>>{2, 3, 4},
+              std::nullopt,
+              std::vector<std::optional<int64_t>>{},
+              std::vector<std::optional<int64_t>>{5, 6},
+              std::vector<std::optional<int64_t>>{6, 7},
+          }),
+          vectorMaker_->mapVector(
+              {0, 2, 4, 6, 8, 9},
+              vectorMaker_->flatVector<int32_t>(
+                  {1, 2, 1, 2, 1, 2, 1, 2, 1, 1, 2}),
+              vectorMaker_->arrayVector<int64_t>({
+                  {10, 11},
+                  {20},
+                  {11, 12},
+                  {20, 21},
+                  {12},
+                  {21},
+                  {12, 13},
+                  {22},
+                  {14},
+                  {14, 15},
+                  {22, 23},
+              })),
+      });
+  WriterOptions options;
+  options.clusterIndexConfig = makeClusterIndexConfig({"key"});
+  options.clusterIndexKeyStreamLayout = GetParam().keyStreamLayout;
+  options.slidingWindowArrayColumns = {"events", "features"};
+  options.flatMapColumns.emplace("features", std::set<std::string>{});
+  // Ends a stripe after every two-row batch.
+  options.flushPolicyFactory = [] {
+    return std::make_unique<LambdaFlushPolicy>(
+        /*shouldFlush=*/[](const StripeProgress&) { return true; });
+  };
+  std::vector<RowVectorPtr> batches;
+  for (vector_size_t row = 0; row < batch->size(); row += 2) {
+    batches.push_back(
+        std::dynamic_pointer_cast<RowVector>(batch->slice(row, 2)));
+  }
+  writeBatches(batches, std::move(options));
+
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("events");
+  subfields.emplace_back("features[1]");
+  subfields.emplace_back("features[2]");
+  auto projector = createProjector(subfields);
+  const auto& projectedRow = projector->projectedNimbleType()->asRow();
+  ASSERT_EQ(projectedRow.childAt(0)->kind(), Kind::SlidingWindowArray);
+  ASSERT_EQ(
+      projectedRow.childAt(1)->asFlatMap().childAt(0)->kind(),
+      Kind::SlidingWindowArray);
+  const auto keyType = ROW({"key"}, {BIGINT()});
+  // Key 1 is in the first stripe, and keys 3 to 5 span the last two.
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({
+      makePointLookup(keyType, {"key"}, 1),
+      makeRangeLookup(keyType, {"key"}, 3, 6),
+  });
+
+  const auto result = projectRows(*projector, *request, {});
+
+  const auto projected = vectorMaker_->rowVector(
+      {"events", "features"}, {batch->childAt(1), batch->childAt(2)});
+  auto expected = BaseVector::create(projected->type(), 4, leafPool_.get());
+  expected->copy(
+      projected.get(), /*targetIndex=*/0, /*sourceIndex=*/1, /*count=*/1);
+  expected->copy(
+      projected.get(), /*targetIndex=*/1, /*sourceIndex=*/3, /*count=*/3);
+  expectVectorRows(result.values, expected);
+}
+
 TEST_P(NimbleIndexProjectorTest, projectedTabletNullBarrierFlag) {
   constexpr vector_size_t kRows = 6;
   auto nestedValueType = ROW({{"score", INTEGER()}});
