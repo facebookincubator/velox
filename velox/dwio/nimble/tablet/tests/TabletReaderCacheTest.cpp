@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "folly/ScopeGuard.h"
@@ -33,6 +34,7 @@
 #include "velox/dwio/nimble/common/SchemaBuilder.h"
 #include "velox/dwio/nimble/common/SchemaSerialization.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
+#include "velox/dwio/nimble/common/tests/TestUtils.h"
 #include "velox/dwio/nimble/writer/Writer.h"
 #include "velox/vector/tests/utils/VectorMaker.h"
 
@@ -322,6 +324,20 @@ TEST_F(TabletReaderCacheTest, cacheHitAndMiss) {
   EXPECT_EQ(cache.stats().numElements, 2);
 }
 
+TEST_F(TabletReaderCacheTest, cachesCoexist) {
+  TabletReaderCache first(makeOptions());
+  TabletReaderCache second(makeOptions());
+
+  // Each cache builds its own tablet for the same file.
+  const auto file = writeTestFile();
+  auto readFile = makeReadFile("file", file);
+  auto firstCached = first.get(readFile, {});
+  auto secondCached = second.get(readFile, {});
+  verifySchema(firstCached);
+  verifySchema(secondCached);
+  EXPECT_NE(firstCached->tablet().get(), secondCached->tablet().get());
+}
+
 TEST_F(TabletReaderCacheTest, createBypassesCache) {
   std::vector<const CachedTabletReader*> created;
   std::vector<const CachedTabletReader*> released;
@@ -355,6 +371,33 @@ TEST_F(TabletReaderCacheTest, createBypassesCache) {
   const auto* uncachedEntry = uncached.get();
   uncached.reset();
   EXPECT_EQ(released, std::vector<const CachedTabletReader*>{uncachedEntry});
+}
+
+TEST_F(TabletReaderCacheTest, dropsCallerFileIoContext) {
+  TabletReaderCache cache(makeOptions());
+  const auto contents = writeTestFile();
+  TabletReader::Options tabletOptions;
+  tabletOptions.fileIoContext.fileOpts = {{"key", "value"}};
+  {
+    auto readFile =
+        std::make_shared<nimble::testing::FileOptsRecordingReadFile>(contents);
+    ASSERT_NE(cache.get(readFile, tabletOptions), nullptr);
+    EXPECT_THAT(
+        readFile->fileOpts(),
+        ::testing::AllOf(
+            ::testing::Not(::testing::IsEmpty()),
+            ::testing::Each(::testing::IsEmpty())));
+  }
+  {
+    auto readFile =
+        std::make_shared<nimble::testing::FileOptsRecordingReadFile>(contents);
+    ASSERT_NE(cache.create(readFile, tabletOptions), nullptr);
+    EXPECT_THAT(
+        readFile->fileOpts(),
+        ::testing::AllOf(
+            ::testing::Not(::testing::IsEmpty()),
+            ::testing::Each(::testing::IsEmpty())));
+  }
 }
 
 TEST_F(TabletReaderCacheTest, eviction) {

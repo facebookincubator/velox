@@ -37,33 +37,6 @@
 namespace facebook::velox::cudf_velox {
 namespace {
 
-int getNumCudaDevices() {
-  int numDevices{};
-  CUDF_CUDA_TRY(cudaGetDeviceCount(&numDevices));
-  return numDevices;
-}
-
-int getCurrentCudaDevice() {
-  int device{};
-  CUDF_CUDA_TRY(cudaGetDevice(&device));
-  return device;
-}
-
-CudaEvent& eventForThread() {
-  // Intentionally leak per-thread, per-device events to avoid CUDA calls from
-  // thread-local destructors after CUDA context teardown.
-  thread_local static std::vector<CudaEvent*> events(getNumCudaDevices());
-  auto const device = getCurrentCudaDevice();
-  VELOX_CHECK_GE(device, 0);
-  auto const deviceIndex = static_cast<size_t>(device);
-  VELOX_CHECK_LT(deviceIndex, events.size());
-
-  if (events[deviceIndex] == nullptr) {
-    events[deviceIndex] = new CudaEvent(cudaEventDisableTiming);
-  }
-  return *events[deviceIndex];
-}
-
 size_t maxBatchRows() {
   const auto& cudfConfig = CudfConfig::getInstance();
   if (cudfConfig.batchSizeMaxThreshold) {
@@ -102,7 +75,7 @@ std::unique_ptr<cudf::table> concatenateTables(
       tables.end(),
       std::back_inserter(tableViews),
       [&](const auto& tbl) { return tbl->view(); });
-  return cudf::concatenate(tableViews, stream, mr);
+  return cudf::concatenate(tableViews, stream, withTempMr(mr));
 }
 
 namespace {
@@ -145,13 +118,12 @@ std::unique_ptr<cudf::table> getConcatenatedTable(
 
   cudf::detail::join_streams(inputStreams, stream);
 
-  // Even for a single input table we must concatenate (copy) rather than
-  // release in-place: the output is owned by `stream` but the input buffer was
-  // allocated on a different stream, so releasing it would bind deallocation to
-  // the wrong stream.
-  auto output = cudf::concatenate(tableViews, stream, mr);
+  // Concatenate even a single input so the output is allocated from 'mr'.
+  // Releasing the input in place would return buffers from the producer's
+  // memory resource.
+  auto output = cudf::concatenate(tableViews, stream, withTempMr(mr));
 
-  orderCudfVectorDeallocationsAfterStream(tables, inputStreams, stream);
+  orderCudfVectorDeallocationsAfterStream(tables, stream);
   // Input tables are deallocated here when 'tables' goes out of scope.
   return output;
 }
@@ -198,13 +170,14 @@ std::vector<std::unique_ptr<cudf::table>> getConcatenatedTableBatched(
     }
 
     cudf::detail::join_streams(inputStreams, stream);
-    outputTables.push_back(cudf::concatenate(tableViews, stream, mr));
+    outputTables.push_back(
+        cudf::concatenate(tableViews, stream, withTempMr(mr)));
 
-    // Rebind deallocation to the output stream where possible, then release
-    // this group's inputs. Each completed output replaces its source inputs,
-    // so peak memory is approximately the original input footprint plus the
-    // largest output batch instead of the full input and output footprints.
-    orderCudfVectorDeallocationsAfterStream(batch, inputStreams, stream);
+    // Rebind deallocation to the output stream, then release this group's
+    // inputs. Each completed output replaces its source inputs, so peak memory
+    // is approximately the original input footprint plus the largest output
+    // batch instead of the full input and output footprints.
+    orderCudfVectorDeallocationsAfterStream(batch, stream);
     batch.clear();
 
     size_t retainedInputBatches =
@@ -328,21 +301,6 @@ std::string stripFunctionPrefix(
   return base;
 }
 
-void orderCudfVectorDeallocationsAfterStream(
-    std::span<const CudfVectorPtr> vectors,
-    std::span<const cuda::stream_ref> inputStreams,
-    cuda::stream_ref stream) {
-  bool allRebound = true;
-  for (const auto& vector : vectors) {
-    VELOX_CHECK_NOT_NULL(vector);
-    allRebound &= vector->rebindStream(stream);
-  }
-
-  if (!allRebound) {
-    streamsWaitForStream(eventForThread(), inputStreams, stream);
-  }
-}
-
 std::unique_ptr<cudf::column> makeAllNullColumn(
     const TypePtr& type,
     cudf::size_type numRows,
@@ -351,15 +309,12 @@ std::unique_ptr<cudf::column> makeAllNullColumn(
   switch (type->kind()) {
     case TypeKind::ARRAY: {
       // LIST: zeroed offsets (numRows + 1 zeros) + empty child + ALL_NULL mask.
-      cudf::numeric_scalar<int32_t> zeroScalar{0, true, stream, get_temp_mr()};
-      auto offsets =
-          cudf::make_column_from_scalar(zeroScalar, numRows + 1, stream, mr);
+      cudf::numeric_scalar<int32_t> zeroScalar{0, true, stream, tempMrs()};
+      auto offsets = cudf::make_column_from_scalar(
+          zeroScalar, numRows + 1, stream, withTempMr(mr));
       auto child = makeAllNullColumn(type->childAt(0), 0, stream, mr);
       auto nullMask = cudf::create_null_mask(
-          numRows,
-          cudf::mask_state::ALL_NULL,
-          stream,
-          cudf::memory_resources{mr, get_temp_mr()});
+          numRows, cudf::mask_state::ALL_NULL, stream, withTempMr(mr));
       return cudf::make_lists_column(
           numRows,
           std::move(offsets),
@@ -376,17 +331,14 @@ std::unique_ptr<cudf::column> makeAllNullColumn(
             makeAllNullColumn(type->childAt(i), numRows, stream, mr));
       }
       auto nullMask = cudf::create_null_mask(
-          numRows,
-          cudf::mask_state::ALL_NULL,
-          stream,
-          cudf::memory_resources{mr, get_temp_mr()});
+          numRows, cudf::mask_state::ALL_NULL, stream, withTempMr(mr));
       return cudf::make_structs_column(
           numRows,
           std::move(children),
           numRows,
           std::move(nullMask),
           stream,
-          mr);
+          withTempMr(mr));
     }
     default: {
       // Flat types (including STRING): use the scalar approach.
@@ -395,9 +347,10 @@ std::unique_ptr<cudf::column> makeAllNullColumn(
           cudfType,
           "All-null column creation is not implemented for type {}",
           type->toString());
-      auto nullScalar = cudf::make_default_constructed_scalar(
-          *cudfType, stream, get_temp_mr());
-      return cudf::make_column_from_scalar(*nullScalar, numRows, stream, mr);
+      auto nullScalar =
+          cudf::make_default_constructed_scalar(*cudfType, stream, tempMrs());
+      return cudf::make_column_from_scalar(
+          *nullScalar, numRows, stream, withTempMr(mr));
     }
   }
 }

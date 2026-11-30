@@ -31,6 +31,7 @@ velox_add_library(
   SignatureBinder.cpp
   VectorFunctionListener.cpp
   HEADERS
+  ExprConstants.h
   FunctionMetadata.h
   FunctionSignature.h
   ReverseSignatureBinder.h
@@ -50,6 +51,7 @@ velox_add_library(
   velox_expression
   BooleanMix.cpp
   CaseExpr.cpp
+  CaseExprBase.cpp
   CastExpr.cpp
   CastHooks.cpp
   CoalesceExpr.cpp
@@ -82,6 +84,7 @@ velox_add_library(
   HEADERS
   BooleanMix.h
   CaseExpr.h
+  CaseExprBase.h
   CastExpr-inl.h
   CastExpr.h
   CastHooks.h
@@ -97,7 +100,6 @@ velox_add_library(
   EvalCtx.h
   Expr.h
   ExprCompiler.h
-  ExprConstants.h
   ExprOptimizer.h
   ExprRewriteRegistry.h
   ExprStats.h

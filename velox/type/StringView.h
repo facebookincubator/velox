@@ -22,7 +22,6 @@
 #include <string_view>
 
 #include <folly/FBString.h>
-#include <folly/Format.h>
 #include <folly/Range.h>
 
 #include <fmt/format.h>
@@ -94,12 +93,11 @@ struct StringView {
       // this makes sure that inline strings can be compared for equality with 2
       // int64 compares.
       memset(prefix_, 0, kPrefixSize);
+      value_.data = nullptr;
       if (size_ == 0) {
         return;
       }
-      // small string: inlined. Zero the last 8 bytes first to allow for whole
-      // word comparison.
-      value_.data = nullptr;
+      // small string: inlined.
 #ifdef __GNUC__
       // Use asm volatile to prevent GCC's interprocedural analysis from
       // incorrectly concluding that size could exceed kInlineSize. This is a
@@ -310,21 +308,6 @@ struct StringView {
   std::string materialize() const {
     return std::string(*this);
   }
-
-  /// Searches for 'key == strings[i]' for i >= 0 < numStrings.
-  ///
-  /// If 'indices' is given, searches for 'key == strings[indices[i]]'. Returns
-  /// the first i for which the strings match or -1 if no match is found. Uses
-  /// SIMD to accelerate the search.
-  ///
-  /// Accesses StringView bodies in 32 byte vectors, thus expects up to 31 bytes
-  /// of addressable padding after out of line strings. This is the case for
-  /// velox Buffers.
-  static int32_t linearSearch(
-      StringView key,
-      const StringView* strings,
-      const int32_t* indices,
-      int32_t numStrings);
 
  private:
   int64_t sizeAndPrefixAsInt64() const {

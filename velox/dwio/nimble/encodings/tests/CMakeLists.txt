@@ -37,15 +37,19 @@ add_executable(
   ALPEncodingViewTest.cpp
   BufferedEncodingTest.cpp
   BlockBitPackingEncodingViewTest.cpp
+  BlockBitPackingV2EncodingViewTest.cpp
   ConstantEncodingViewTest.cpp
   ConstantEncodingTest.cpp
+  DecodedStringBuffersTest.cpp
   DictionaryEncodingTest.cpp
   DictionaryEncodingViewTest.cpp
   EliasFanoEncodingTest.cpp
   EliasFanoEncodingViewTest.cpp
   PartitionedEliasFanoEncodingTest.cpp
   PartitionedEliasFanoEncodingViewTest.cpp
+  ReversedEncodingTest.cpp
   EncodingLayoutTest.cpp
+  EncodingRebindTest.cpp
   EncodingSelectionTest.cpp
   EncodingSliceTest.cpp
   EncodingViewFactoryTest.cpp
@@ -55,6 +59,7 @@ add_executable(
   EncodingPrefixTest.cpp
   EncodingTypeDispatchTest.cpp
   FixedBitWidthEncodingViewTest.cpp
+  FixedBitWidthTypedLanesTest.cpp
   FsstEncodingTest.cpp
   FsstEncodingViewTest.cpp
   HuffmanEncodingTest.cpp
@@ -65,6 +70,7 @@ add_executable(
   FrequencyPartitionEncodingTest.cpp
   MainlyConstantEncodingTest.cpp
   MainlyConstantEncodingViewTest.cpp
+  MainlyIntegerEncodingTest.cpp
   NullableEncodingTest.cpp
   NullableEncodingViewTest.cpp
   OpenZLCompressorTest.cpp
@@ -75,6 +81,8 @@ add_executable(
   RLEEncodingTest.cpp
   SentinelEncodingTest.cpp
   SentinelEncodingViewTest.cpp
+  SequenceEncodingTest.cpp
+  SequenceEncodingViewTest.cpp
   SharedDictionaryBuilderTest.cpp
   SharedDictionaryEncodingTest.cpp
   SimdForBitpackEncodingViewTest.cpp
@@ -101,6 +109,7 @@ target_link_libraries(
   nimble_common
   nimble_tools_common
   velox_common_base
+  velox_test_util
   gmock
   gtest
   gtest_main

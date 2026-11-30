@@ -16,8 +16,9 @@
 #pragma once
 
 #include "velox/connectors/Connector.h"
-#include "velox/connectors/hive/FileColumnHandle.h"
-#include "velox/connectors/hive/FileTableHandle.h"
+#include "velox/connectors/common/FileColumnHandle.h"
+#include "velox/connectors/common/FileTableHandle.h"
+#include "velox/connectors/hive/HiveBucketProperty.h"
 #include "velox/core/ITypedExpr.h"
 #include "velox/type/Filter.h"
 #include "velox/type/Subfield.h"
@@ -25,7 +26,7 @@
 
 namespace facebook::velox::connector::hive {
 
-class HiveColumnHandle : public FileColumnHandle {
+class HiveColumnHandle : public connector::FileColumnHandle {
  public:
   struct ColumnParseParameters {
     enum PartitionDateValueFormat {
@@ -51,7 +52,7 @@ class HiveColumnHandle : public FileColumnHandle {
       TypePtr dataType,
       TypePtr hiveType,
       std::vector<common::Subfield> requiredSubfields = {},
-      std::vector<NamedExtraction> extractions = {},
+      std::vector<connector::NamedExtraction> extractions = {},
       ColumnParseParameters columnParseParameters = {},
       std::function<void(VectorPtr&)> postProcessor = {});
 
@@ -99,7 +100,7 @@ using HiveColumnHandlePtr = std::shared_ptr<const HiveColumnHandle>;
 using HiveColumnHandleMap =
     std::unordered_map<std::string, HiveColumnHandlePtr>;
 
-class HiveTableHandle : public FileTableHandle {
+class HiveTableHandle : public connector::FileTableHandle {
  public:
   /// @param sampleRate Sampling rate in (0, 1] range. 0.1 means 10% sampling.
   /// 1.0 means no sampling. Default is no sampling.
@@ -114,7 +115,8 @@ class HiveTableHandle : public FileTableHandle {
       std::vector<HiveColumnHandlePtr> filterColumnHandles = {},
       double sampleRate = 1.0,
       std::string dbName = "",
-      std::vector<int32_t> dataColumnFieldIds = {});
+      std::vector<int32_t> dataColumnFieldIds = {},
+      HiveBucketPropertyPtr bucketProperty = nullptr);
 
   /// Legacy constructor without indexColumns parameter for backward
   /// compatibility.
@@ -142,6 +144,13 @@ class HiveTableHandle : public FileTableHandle {
     return dataColumnFieldIds_;
   }
 
+  /// Returns how the table is bucketed, or nullptr if it is not bucketed. A
+  /// data source skips the splits of buckets that the filters on the bucket
+  /// columns exclude.
+  const HiveBucketPropertyPtr& bucketProperty() const {
+    return bucketProperty_;
+  }
+
   /// Returns the names of the index columns for the table.
   const std::vector<std::string>& indexColumns() const {
     return indexColumns_;
@@ -149,7 +158,8 @@ class HiveTableHandle : public FileTableHandle {
 
   /// Return filter column handles as FileColumnHandlePtr for the generic scan
   /// pipeline.
-  std::vector<FileColumnHandlePtr> filterColumnHandles() const override {
+  std::vector<connector::FileColumnHandlePtr> filterColumnHandles()
+      const override {
     return {filterColumnHandles_.begin(), filterColumnHandles_.end()};
   }
 
@@ -198,6 +208,7 @@ class HiveTableHandle : public FileTableHandle {
   const std::vector<int32_t> dataColumnFieldIds_;
   const std::vector<std::string> indexColumns_;
   const std::vector<HiveColumnHandlePtr> filterColumnHandles_;
+  const HiveBucketPropertyPtr bucketProperty_;
 };
 
 using HiveTableHandlePtr = std::shared_ptr<const HiveTableHandle>;

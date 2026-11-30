@@ -182,10 +182,15 @@ EncodingLayout EncodingLayoutCapture::capture(
       EncodingPrefix::prefixSize(encoding, options.useVarintRowCount);
   CompressionType compressionType = CompressionType::Uncompressed;
 
-  if (encodingType == EncodingType::FixedBitWidth ||
+  if (encodingType == EncodingType::Fsst) {
+    compressionType =
+        FsstEncoding::parseHeader(encoding, prefixSize).compressionType;
+  } else if (
+      encodingType == EncodingType::FixedBitWidth ||
       encodingType == EncodingType::Trivial ||
       encodingType == EncodingType::BlockBitPacking ||
-      encodingType == EncodingType::FOR || encodingType == EncodingType::Fsst) {
+      encodingType == EncodingType::BlockBitPackingV2 ||
+      encodingType == EncodingType::FOR) {
     compressionType =
         encoding::peek<uint8_t, CompressionType>(encoding.data() + prefixSize);
   }
@@ -199,6 +204,7 @@ EncodingLayout EncodingLayoutCapture::capture(
     case EncodingType::Prefix:
     case EncodingType::DeltaBlock:
     case EncodingType::EliasFano:
+    case EncodingType::Sequence:
     case EncodingType::SimdForBitpack:
     case EncodingType::FrequencyPartition:
     case EncodingType::Huffman:
@@ -286,15 +292,15 @@ EncodingLayout EncodingLayoutCapture::capture(
       break;
     }
     case EncodingType::PartitionedEliasFano: {
-      // PartitionedEliasFano nests three directories: partition offsets,
-      // partition bases and partition group offsets. The group streams that
-      // follow are always EliasFano and carry no selectable layout.
+      // PartitionedEliasFano nests two directories: partition offsets and
+      // partition bases. The group streams that follow are always EliasFano
+      // and carry no selectable layout.
       auto body = encoding.substr(prefixSize);
       encoding::readVarint32(body); // numPartitions
       encoding::readVarint32(body); // numGroups
 
-      children.reserve(3);
-      for (uint32_t child = 0; child < 3; ++child) {
+      children.reserve(2);
+      for (uint32_t child = 0; child < 2; ++child) {
         const auto bytes = encoding::readLengthPrefixedBytes(body);
         const char* pos = bytes.data();
         captureChild(
@@ -302,9 +308,11 @@ EncodingLayout EncodingLayoutCapture::capture(
       }
       break;
     }
-    case EncodingType::BlockBitPacking: {
-      // BlockBitPacking nests three per-block metadata sub-streams: baselines,
-      // bit widths, and data offsets.
+    case EncodingType::BlockBitPacking:
+    case EncodingType::BlockBitPackingV2: {
+      // Both BlockBitPacking versions nest three per-block metadata
+      // sub-streams right after numBlocks: baselines, bit widths, and data
+      // offsets.
       const char* pos = encoding.data() + prefixSize;
       encoding::readChar(pos); // compressionType
       varint::readVarint32(&pos); // blockSize
@@ -350,6 +358,19 @@ EncodingLayout EncodingLayoutCapture::capture(
     }
     case EncodingType::Fsst: {
       FsstEncoding::captureNestedEncoding(encoding, children, options);
+      break;
+    }
+    case EncodingType::MainlyInteger: {
+      // Children by EncodingIdentifiers::MainlyInteger: is-integer stream,
+      // integers, exceptions. A child the stream omits has no layout.
+      const char* pos = encoding.data() + prefixSize;
+      const char* const end = encoding.data() + encoding.size();
+      children.reserve(3);
+      const uint32_t isIntegerBytes = varint::readVarint32(&pos);
+      captureChild(children, pos, isIntegerBytes, options);
+      const uint32_t integerBytes = varint::readVarint32(&pos);
+      captureChild(children, pos, integerBytes, options);
+      captureChild(children, pos, static_cast<uint32_t>(end - pos), options);
       break;
     }
     case EncodingType::SparseBool: {
@@ -453,6 +474,14 @@ EncodingLayout EncodingLayoutCapture::capture(
       // For nullable encodings we only capture the data encoding part, so we
       // are "overwriting" the current captured node with the nested data node.
       return EncodingLayoutCapture::capture({pos, dataBytes}, options);
+    }
+    case EncodingType::Reversed: {
+      // Unlike Nullable and Sentinel, Reversed changes the values its nested
+      // stream holds, so the layout keeps the Reversed node and captures the
+      // nested stream as its only child.
+      children.emplace_back(
+          EncodingLayoutCapture::capture(encoding.substr(prefixSize), options));
+      break;
     }
     case EncodingType::Sentinel: {
       // For sentinel encodings we only capture the data encoding part, so we

@@ -11,22 +11,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
---- a/CMake/folly-deps.cmake
-+++ b/CMake/folly-deps.cmake
-@@ -171,7 +171,10 @@
- endif ()
- list(APPEND FOLLY_INCLUDE_DIRECTORIES ${FASTFLOAT_INCLUDE_DIR})
-
+--- a/cmake/folly-deps.cmake
++++ b/cmake/folly-deps.cmake
+@@ -161,7 +161,10 @@
+ # gflags is optional: without it, folly/portability/GFlags.h defines folly's
+ # flags as plain variables. The tests and benchmarks use gflags directly, so
+ # they still need it.
 -find_package(Gflags MODULE)
 +find_package(gflags)
 +set(LIBGFLAGS_FOUND ${gflags_FOUND})
 +set(LIBGFLAGS_LIBRARY ${gflags_LIBRARY})
 +set(LIBGFLAGS_INCLUDE_DIR "${gflags_INCLUDE_DIR}")
- if (NOT LIBGFLAGS_FOUND)
+ if (NOT LIBGFLAGS_FOUND AND (BUILD_TESTS OR BUILD_BENCHMARKS))
    # As a subproject gflags builds only its single-threaded library.
    set(GFLAGS_BUILD_gflags_LIB ON)
-@@ -201,7 +204,10 @@
-   set(FOLLY_LIBGFLAGS_INCLUDE ${LIBGFLAGS_INCLUDE_DIR})
+@@ -194,7 +197,10 @@
+   set(FOLLY_HAVE_LIBGFLAGS OFF)
  endif ()
 
 -find_package(Glog MODULE)

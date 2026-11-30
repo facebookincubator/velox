@@ -194,6 +194,12 @@ class SelectiveColumnReader {
   /// last 'read().
   virtual void getValues(const RowSet& rows, VectorPtr* result) = 0;
 
+  /// Called before read() with the vector getValues() will receive, which
+  /// still holds the previous batch. A reader whose result shares its buffers
+  /// drops the result's references to them when nothing else holds the
+  /// result, so that read() can write them in place. Does nothing by default.
+  virtual void releaseReusableResult(VectorPtr& /*result*/) {}
+
   // Returns the rows that were selected/visited by the last
   // read(). If 'this' has no filter, returns 'rows' passed to last
   // read().
@@ -336,6 +342,10 @@ class SelectiveColumnReader {
     allNull_ = true;
   }
 
+  bool allNull() const {
+    return allNull_;
+  }
+
   void incrementNumValues(vector_size_t size) {
     numValues_ += size;
   }
@@ -428,16 +438,14 @@ class SelectiveColumnReader {
   }
 
   /// Returns true if no filters or deterministic filters/hooks that discard
-  /// nulls. This is used at read prepare time. useFastPath() in DecoderUtil.h
-  /// is used at read time and is expected to produce the same result.
+  /// nulls, for a read whose rows have nulls when 'hasNulls' is true. This is
+  /// used at read prepare time, and at read time through useFastPath() in
+  /// DecoderUtil.h, so the reader and the decoders take the bulk path together.
+  bool useBulkPath(bool hasNulls) const;
+
+  /// Same as useBulkPath(bool) for the nulls this reader decoded.
   bool useBulkPath() const {
-    auto* filter = scanSpec_->filter();
-    return hasBulkPath() && process::hasSimd() &&
-        (!filter ||
-         (filter->isDeterministic() &&
-          (!nullsInReadRange_ || !filter->testNull()))) &&
-        (!scanSpec_->valueHook() || !nullsInReadRange_ ||
-         !scanSpec_->valueHook()->acceptsNulls());
+    return useBulkPath(nullsInReadRange_ != nullptr);
   }
 
   // true if 'this' has a fast path.
@@ -526,11 +534,39 @@ class SelectiveColumnReader {
     VELOX_UNREACHABLE("Only struct reader supports this method");
   }
 
+  /// Rebinds this reader to the unit of its file that 'params' reads, such as
+  /// another stripe, instead of the caller building a new reader for it, and
+  /// keeps the reader's buffers. Returns false if this reader cannot read that
+  /// unit, in which case it enqueues no stream. Readers that do not support
+  /// rebinding return false, the default.
+  virtual bool rebind(FormatParams& /*params*/) {
+    return false;
+  }
+
+  /// Returns true if rebind() can rebind this reader and every reader under
+  /// it. False by default.
+  virtual bool rebindable() const {
+    return false;
+  }
+
+  /// Drops the streams of the unit of its file that this reader read, and keeps
+  /// its buffers, so that a reader kept for a later rebind() keeps none of that
+  /// unit's data alive. Only rebindable() readers support it.
+  virtual void unbind() {
+    VELOX_UNREACHABLE("Unbinding a reader that cannot rebind.");
+  }
+
   memory::MemoryPool* memoryPool() const {
     return pool_;
   }
 
  protected:
+  // Resets the read position, the counts of parent nulls and the state of the
+  // last read, so that the next read starts at the first row of another
+  // stripe. Called by a reader that moves to another stripe instead of being
+  // replaced.
+  virtual void resetReadState();
+
   template <typename T>
   void prepareRead(
       int64_t offset,
@@ -550,8 +586,13 @@ class SelectiveColumnReader {
       if (!nullsInReadRange_) {
         nullsInReadRange_ = std::move(flatMapValueNullsInReadRange_);
       }
-    } else if (nullsInReadRange_ && !nullsInReadRange_->unique()) {
-      nullsInReadRange_.reset();
+    } else {
+      if (!nullsInReadRange_) {
+        nullsInReadRange_ = std::move(reusableNullsInReadRange_);
+      }
+      if (nullsInReadRange_ && !nullsInReadRange_->unique()) {
+        nullsInReadRange_.reset();
+      }
     }
     formatData_->readNulls(
         numRows, incomingNulls, nullsInReadRange_, readsNullsOnly);
@@ -650,8 +691,12 @@ class SelectiveColumnReader {
   }
 
   bool useOutputRows() const {
-    return scanSpec_->hasFilter() || hasDeletion();
+    return hasRowFilter() || hasDeletion();
   }
+
+  // True if the scan spec has a filter that can drop rows. An AlwaysTrue filter
+  // keeps every row, so the column visitors record no output rows for it.
+  bool hasRowFilter() const;
 
   memory::MemoryPool* const pool_;
 
@@ -765,6 +810,10 @@ class SelectiveColumnReader {
   BufferPtr flatMapValueNullsInReadRange_;
   VectorPtr flatMapValueFlatValues_;
   VectorPtr flatMapValueConstantNullValues_;
+
+  // The nulls buffer of a read without nulls, kept for the next read that has
+  // nulls.
+  BufferPtr reusableNullsInReadRange_;
 };
 
 template <>

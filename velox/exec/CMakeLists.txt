@@ -35,6 +35,7 @@ velox_add_library(
   ExchangeSink.cpp
   ExchangeSource.cpp
   ExchangeTransportRegistry.cpp
+  ExchangeWiring.cpp
   FileExchangeFormat.cpp
   FileExchangeSink.cpp
   FileExchangeSource.cpp
@@ -111,6 +112,7 @@ velox_add_library(
   TableWriteMerge.cpp
   TableWriter.cpp
   Task.cpp
+  TaskStats.cpp
   TaskStructs.cpp
   TaskTraceReader.cpp
   TaskTraceWriter.cpp
@@ -151,6 +153,7 @@ velox_add_library(
   ExchangeSink.h
   ExchangeSource.h
   ExchangeTransportRegistry.h
+  ExchangeWiring.h
   Expand.h
   FileExchangeFormat.h
   FileExchangeSink.h
@@ -164,15 +167,19 @@ velox_add_library(
   GroupId.h
   GroupingSet.h
   HashAggregation.h
+  HashAggregationStatNames.h
   HashBitRange.h
   HashBuild.h
+  HashBuildStatNames.h
   HashJoinBridge.h
   HashPartitionFunction.h
   HashProbe.h
+  HashProbeStatNames.h
   HashTable.h
   HashTableCache.h
   HilbertIndex.h
   IndexLookupJoin.h
+  IndexLookupJoinStatNames.h
   IndexLookupJoinBridge.h
   JoinBridge.h
   Limit.h
@@ -186,6 +193,7 @@ velox_add_library(
   MemoryReclaimer.h
   Merge.h
   MergeJoin.h
+  MergeJoinStatNames.h
   MergeSource.h
   MixedUnion.h
   NestedLoopJoinBuild.h
@@ -213,6 +221,8 @@ velox_add_library(
   PlanNodeStats.h
   PrefixSort.h
   ProbeOperatorState.h
+  PythonCall.h
+  PythonCallStatNames.h
   RoundRobinPartitionFunction.h
   RowContainer.h
   RowNumber.h
@@ -234,8 +244,10 @@ velox_add_library(
   StreamingEnforceDistinct.h
   Strings.h
   TableScan.h
+  TableScanStatNames.h
   TableWriteMerge.h
   TableWriter.h
+  TableWriterStatNames.h
   Task.h
   TaskStats.h
   TaskStructs.h
@@ -243,6 +255,7 @@ velox_add_library(
   TaskTraceWriter.h
   TopN.h
   TopNRowNumber.h
+  TopNRowNumberStatNames.h
   TraceUtil.h
   Unnest.h
   UnorderedStreamReader.h
@@ -252,7 +265,10 @@ velox_add_library(
   VectorSearchJoinBridge.h
   VectorSearchJoinBuild.h
   VectorSearchJoinProbe.h
+  VectorSearchJoinEmbeddings.h
+  VectorSearchJoinTable.h
   Window.h
+  WindowStatNames.h
   WindowFunction.h
   WindowPartition.h
 )
@@ -281,9 +297,22 @@ velox_link_libraries(
 )
 
 if(VELOX_ENABLE_FAISS)
-  velox_sources(velox_exec PRIVATE VectorSearchJoinBuild.cpp VectorSearchJoinProbe.cpp)
+  velox_sources(
+    velox_exec
+    PRIVATE
+      VectorSearchJoinBuild.cpp
+      VectorSearchJoinProbe.cpp
+      VectorSearchJoinEmbeddings.cpp
+      VectorSearchJoinTable.cpp
+  )
   velox_compile_definitions(velox_exec PRIVATE VELOX_ENABLE_FAISS)
   velox_link_libraries(velox_exec velox_vector_index)
+endif()
+
+if(VELOX_ENABLE_PYTHON_CALL)
+  velox_sources(velox_exec PRIVATE PythonCall.cpp)
+  velox_compile_definitions(velox_exec PRIVATE VELOX_ENABLE_PYTHON_CALL)
+  velox_link_libraries(velox_exec velox_exec_python)
 endif()
 
 if(VELOX_ENABLE_GEO)
@@ -307,6 +336,9 @@ if(${VELOX_ENABLE_BENCHMARKS})
 endif()
 
 add_subdirectory(prefixsort)
+if(VELOX_ENABLE_PYTHON_CALL)
+  add_subdirectory(python)
+endif()
 add_subdirectory(rpc)
 add_subdirectory(trace)
 add_subdirectory(window)

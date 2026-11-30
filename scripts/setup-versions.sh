@@ -22,17 +22,17 @@
 # Note: When updating FB_OS_VERSION, ensure that
 # CMake/third-party/FBThriftCppLibrary.cmake is updated
 # with the matching version from fbthrift:
-# <fbthrift_github>/build/fbcode_builder/CMake/FBThriftCppLibrary.cmake
+# <fbthrift_github>/tool/fbcode_builder/CMake/FBThriftCppLibrary.cmake
 # The new FB_OS version of fbthrift might require changes such that thrift
 # files are generated properly on all platforms.
-FB_OS_VERSION="v2026.10.26.00"
+FB_OS_VERSION="v2026.11.30.00"
 FMT_VERSION="11.2.0"
 BOOST_VERSION="boost-1.84.0"
 ARROW_VERSION="18.0.0"
 DUCKDB_VERSION="v0.8.1"
 PROTOBUF_VERSION="21.8"
 XSIMD_VERSION="10.0.0"
-SIMDJSON_VERSION="4.1.0"
+SIMDJSON_VERSION="4.3.0"
 CPR_VERSION="1.10.5"
 DOUBLE_CONVERSION_VERSION="v3.1.5"
 RANGE_V3_VERSION="0.12.0"

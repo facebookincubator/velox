@@ -33,6 +33,7 @@
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/common/Vector.h"
+#include "velox/dwio/nimble/encodings/ConstantEncoding.h"
 #include "velox/dwio/nimble/encodings/common/Encoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelection.h"
@@ -88,6 +89,8 @@ class HuffmanEncoding final
 
   void reset() final {
     currentRow_ = 0;
+    cursorRow_ = 0;
+    cursorBitOffset_ = 0;
   }
 
   void skip(uint32_t rowCount) final {
@@ -103,9 +106,15 @@ class HuffmanEncoding final
         visitor,
         params,
         [&](auto count) { skip(count); },
-        [&] { return decodeValue(currentRow_++); });
+        [&] {
+          seekCursor();
+          ++currentRow_;
+          return decodeNext();
+        });
   }
 
+  /// Emits a Constant encoding when 'values' holds one distinct value, which
+  /// has no Huffman code.
   static std::string_view encode(
       EncodingSelection<physicalType>& selection,
       std::span<const physicalType> values,
@@ -222,7 +231,18 @@ class HuffmanEncoding final
     assignCodeLengths(nodes, queue.top().node, 0, lengths);
   }
 
-  physicalType decodeValue(uint32_t row) const;
+  // Moves the decode cursor to currentRow_, decoding forward from the cursor
+  // when it is in the same checkpoint interval and behind currentRow_, and from
+  // currentRow_'s checkpoint otherwise.
+  void seekCursor();
+
+  // Returns the stream bits starting at 'bitOffset' in the low bits, at least
+  // kMaxCodeBits of them. The 4 bytes of decoder padding at the end of the
+  // stream keep the 4-byte load of any valid symbol in bounds.
+  uint32_t lookahead(uint32_t bitOffset) const;
+
+  // Decodes the value at the cursor and moves the cursor past it.
+  physicalType decodeNext();
 
   Vector<physicalType> alphabet_;
   Vector<DecodeEntry> decodeTable_;
@@ -231,6 +251,10 @@ class HuffmanEncoding final
   uint32_t bitstreamBytes_{0};
   uint8_t tableLog_{0};
   uint32_t currentRow_{0};
+  // Row and stream bit offset of the next value the cursor decodes. Sequential
+  // reads continue from it instead of restarting at a checkpoint for each row.
+  uint32_t cursorRow_{0};
+  uint32_t cursorBitOffset_{0};
 };
 
 template <typename T>
@@ -299,34 +323,56 @@ HuffmanEncoding<T>::HuffmanEncoding(
 }
 
 template <typename T>
-typename HuffmanEncoding<T>::physicalType HuffmanEncoding<T>::decodeValue(
-    uint32_t row) const {
-  const uint32_t checkpoint = row / kCheckpointStride;
-  uint32_t bitOffset = checkpoints_[checkpoint];
-  uint32_t current = checkpoint * kCheckpointStride;
-  while (current <= row) {
-    uint32_t bits = 0;
-    const uint32_t byteOffset = bitOffset >> 3;
-    const uint32_t available =
-        std::min<uint32_t>(4, bitstreamBytes_ - byteOffset);
-    std::memcpy(&bits, bitstream_ + byteOffset, available);
-    bits >>= bitOffset & 7;
-    const auto entry = decodeTable_[bits & ((1u << tableLog_) - 1)];
-    NIMBLE_CHECK_GT(entry.bits, 0);
-    bitOffset += entry.bits;
-    if (current++ == row) {
-      return alphabet_[entry.symbol];
-    }
+void HuffmanEncoding<T>::seekCursor() {
+  if (cursorRow_ == currentRow_) {
+    return;
   }
-  NIMBLE_UNREACHABLE("Invalid Huffman row {}", row);
+  const uint32_t checkpointRow = currentRow_ - currentRow_ % kCheckpointStride;
+  if (cursorRow_ > currentRow_ || cursorRow_ < checkpointRow) {
+    cursorRow_ = checkpointRow;
+    cursorBitOffset_ = checkpoints_[currentRow_ / kCheckpointStride];
+  }
+  const uint32_t mask = (1u << tableLog_) - 1;
+  while (cursorRow_ < currentRow_) {
+    const auto entry = decodeTable_[lookahead(cursorBitOffset_) & mask];
+    NIMBLE_CHECK_GT(entry.bits, 0);
+    cursorBitOffset_ += entry.bits;
+    ++cursorRow_;
+  }
+}
+
+template <typename T>
+uint32_t HuffmanEncoding<T>::lookahead(uint32_t bitOffset) const {
+  const uint32_t byteOffset = bitOffset >> 3;
+  NIMBLE_CHECK_FILE_LE(
+      byteOffset + sizeof(uint32_t),
+      bitstreamBytes_,
+      "Huffman symbol starts past the end of the stream");
+  uint32_t bits;
+  std::memcpy(&bits, bitstream_ + byteOffset, sizeof(bits));
+  return bits >> (bitOffset & 7);
+}
+
+template <typename T>
+typename HuffmanEncoding<T>::physicalType HuffmanEncoding<T>::decodeNext() {
+  const auto entry =
+      decodeTable_[lookahead(cursorBitOffset_) & ((1u << tableLog_) - 1)];
+  NIMBLE_CHECK_GT(entry.bits, 0);
+  cursorBitOffset_ += entry.bits;
+  ++cursorRow_;
+  return alphabet_[entry.symbol];
 }
 
 template <typename T>
 void HuffmanEncoding<T>::materialize(uint32_t rowCount, void* buffer) {
   NIMBLE_DCHECK_LE(currentRow_ + rowCount, this->rowCount_);
+  if (rowCount == 0) {
+    return;
+  }
+  seekCursor();
   auto* output = static_cast<physicalType*>(buffer);
   for (uint32_t i = 0; i < rowCount; ++i) {
-    output[i] = decodeValue(currentRow_ + i);
+    output[i] = decodeNext();
   }
   currentRow_ += rowCount;
 }
@@ -368,14 +414,14 @@ std::optional<uint64_t> HuffmanEncoding<T>::estimateSize(
 
 template <typename T>
 std::string_view HuffmanEncoding<T>::encode(
-    EncodingSelection<physicalType>&,
+    EncodingSelection<physicalType>& selection,
     std::span<const physicalType> values,
     Buffer& buffer,
     const Encoding::Options& options) {
   static_assert(
       std::is_integral_v<physicalType> && !std::is_same_v<physicalType, bool>);
-  if (values.size() < 2) {
-    NIMBLE_INCOMPATIBLE_ENCODING("Huffman encoding requires at least two rows");
+  if (values.empty()) {
+    NIMBLE_INCOMPATIBLE_ENCODING("Huffman encoding cannot be empty");
   }
 
   auto* pool = &buffer.getMemoryPool();
@@ -396,8 +442,11 @@ std::string_view HuffmanEncoding<T>::encode(
     ++frequencies[it->second];
   }
   if (alphabet.size() < 2) {
-    NIMBLE_INCOMPATIBLE_ENCODING(
-        "Huffman encoding requires at least two symbols");
+    // The reader requires at least two symbols. Selection never picks Huffman
+    // here, since estimateSize() declines it, but replaying a Huffman layout on
+    // a slice or a later chunk can pass a single symbol. MainlyConstant falls
+    // back to Constant for all-common data the same way.
+    return ConstantEncoding<T>::encode(selection, values, buffer, options);
   }
 
   Vector<TreeNode> nodes{pool};

@@ -13,9 +13,9 @@
 # limitations under the License.
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -343,19 +343,6 @@ target_link_libraries(folly_test_util
- apply_folly_compile_options_to_target(folly_test_util)
- list(APPEND FOLLY_INSTALL_TARGETS folly_test_util)
+@@ -406,19 +406,6 @@ install(
+   DESTINATION ${INCLUDE_INSTALL_DIR}/folly/test/common
+ )
 
 -install(
 -  TARGETS
@@ -33,7 +33,7 @@
  install(
    FILES
    ${CMAKE_CURRENT_BINARY_DIR}/folly/folly-config.h
-@@ -381,14 +368,6 @@ install(
+@@ -444,14 +431,6 @@ install(
    DESTINATION ${CMAKE_INSTALL_DIR}
    COMPONENT dev
  )

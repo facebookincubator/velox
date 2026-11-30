@@ -176,6 +176,10 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
     bool overloaded{false};
     /// True when the shared limiter already applied the overload.
     bool sharedOverloadHandled{false};
+    /// True when a rejection since the last take was not named as a lack of
+    /// capacity. Such a rejection keeps WINDOW_AIMD's driver backoff under any
+    /// policy.
+    bool nonCapacityOverload{false};
   };
 
   /// Pairs completed responses with their query-pool memory charge.
@@ -262,8 +266,16 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
     int64_t numCompletionsSignaled{0};
     // Rejected rows admitted again for another attempt.
     int64_t numCapacityRetries{0};
+    // Hinted rejections of a rate quota, retried or not.
+    int64_t numQuotaRejections{0};
+    // Hinted rejections for lack of serving capacity, retried or not.
+    int64_t numCapacityRejections{0};
     // Retries a hint's minRetries granted after its budget ran out.
     int64_t numCapacityRetryFloorRetries{0};
+    // Transport-reported overloaded attempts summed over completed rows.
+    int64_t numOverloadedAttempts{0};
+    // Successes whose response reported overloaded attempts.
+    int64_t numSuccessesAfterOverload{0};
   };
 
   explicit RPCState(std::shared_ptr<memory::MemoryPool> pool)
@@ -312,6 +324,11 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
   void setCapacityRetryEnabled(bool enabled) {
     capacityRetryEnabled_.store(enabled, std::memory_order_relaxed);
   }
+
+  /// Raises a PER_ROW window and its ceiling to 'maxWindow' when that is
+  /// higher. Never lowers either. Call before the first dispatch.
+  /// Thread-safe.
+  void raisePerRowMaxWindow(int64_t maxWindow);
 
   /// Set both the starting limit and the ceiling to maxWindow, overriding the
   /// per-mode default chosen in setStreamingMode(). This yields a fixed window
@@ -622,6 +639,10 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
   // driver thread (a potential deadlock TSAN flags).
   [[nodiscard]] std::vector<ContinuePromise> takeWaitersLocked();
 
+  // Counts a hinted rejection by the limit it hit. Must be called with mutex_
+  // held.
+  void countRejectionLocked(velox::rpc::CapacityRetryCause cause);
+
   // Extracts the ready batch referenced by 'it': computes its round-trip
   // latency, moves out the responses (capturing any error), erases the entry,
   // and decrements inFlight_. Must be called under mutex_ with 'it->future'
@@ -658,6 +679,9 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
   RetryFeedback retryFeedback_;
   // Rejected attempts sent back for another admission.
   int64_t numCapacityRetries_{0};
+  // Hinted rejections by the limit they hit; kUnknown counts in neither.
+  int64_t numQuotaRejections_{0};
+  int64_t numCapacityRejections_{0};
   // Retries scheduled past their hint's budget because of its minRetries.
   int64_t numCapacityRetryFloorRetries_{0};
   // Deadline (nanos) of the armed retry wake-up timer, or 0 when none is
@@ -697,6 +721,10 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
   int64_t rttMinNs_{std::numeric_limits<int64_t>::max()};
   int64_t rttMaxNs_{0};
   int64_t numRttSamples_{0};
+
+  // Reported as the OperatorSnapshot fields of the same names.
+  int64_t numOverloadedAttempts_{0};
+  int64_t numSuccessesAfterOverload_{0};
 
   // Latency-gradient concurrency window, fed RTT via onUnitSample(). Both modes
   // use the same learner; setStreamingMode() only picks the (start, max) pair:

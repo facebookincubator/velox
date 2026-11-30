@@ -20,7 +20,7 @@
 
 #include "velox/dwio/nimble/encodings/ALPEncoding.h"
 #include "velox/dwio/nimble/encodings/ALPRDEncoding.h"
-#include "velox/dwio/nimble/encodings/BlockBitPackingEncoding.h"
+#include "velox/dwio/nimble/encodings/BlockBitPackingV2Encoding.h"
 #include "velox/dwio/nimble/encodings/ConstantEncoding.h"
 #include "velox/dwio/nimble/encodings/DeltaBlockEncoding.h"
 #include "velox/dwio/nimble/encodings/DeltaEncoding.h"
@@ -32,11 +32,14 @@
 #include "velox/dwio/nimble/encodings/FsstEncoding.h"
 #include "velox/dwio/nimble/encodings/HuffmanEncoding.h"
 #include "velox/dwio/nimble/encodings/MainlyConstantEncoding.h"
+#include "velox/dwio/nimble/encodings/MainlyIntegerEncoding.h"
 #include "velox/dwio/nimble/encodings/NullableEncoding.h"
 #include "velox/dwio/nimble/encodings/PFOREncoding.h"
 #include "velox/dwio/nimble/encodings/PartitionedEliasFanoEncoding.h"
 #include "velox/dwio/nimble/encodings/RLEEncoding.h"
+#include "velox/dwio/nimble/encodings/ReversedEncoding.h"
 #include "velox/dwio/nimble/encodings/SentinelEncoding.h"
+#include "velox/dwio/nimble/encodings/SequenceEncoding.h"
 #include "velox/dwio/nimble/encodings/SimdForBitpackEncoding.h"
 #include "velox/dwio/nimble/encodings/SparseBoolEncoding.h"
 #ifdef NIMBLE_ENABLE_EXPERIMENTAL_ENCODINGS
@@ -46,6 +49,7 @@
 #include "velox/dwio/nimble/encodings/VarintEncoding.h"
 #include "velox/dwio/nimble/encodings/common/Encoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
+#include "velox/dwio/nimble/encodings/deprecated/BlockBitPackingEncoding.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 
 namespace facebook::nimble::test {
@@ -66,9 +70,15 @@ struct EncodingTypeTraits<nimble::ALPRDEncoding<T>> {
 };
 
 template <typename T>
-struct EncodingTypeTraits<nimble::BlockBitPackingEncoding<T>> {
+struct EncodingTypeTraits<nimble::deprecated::BlockBitPackingEncoding<T>> {
   static constexpr inline nimble::EncodingType encodingType =
       nimble::EncodingType::BlockBitPacking;
+};
+
+template <typename T>
+struct EncodingTypeTraits<nimble::BlockBitPackingV2Encoding<T>> {
+  static constexpr inline nimble::EncodingType encodingType =
+      nimble::EncodingType::BlockBitPackingV2;
 };
 
 template <typename T>
@@ -102,6 +112,12 @@ struct EncodingTypeTraits<nimble::PartitionedEliasFanoEncoding<T>> {
 };
 
 template <typename T>
+struct EncodingTypeTraits<nimble::ReversedEncoding<T>> {
+  static constexpr inline nimble::EncodingType encodingType =
+      nimble::EncodingType::Reversed;
+};
+
+template <typename T>
 struct EncodingTypeTraits<nimble::DictionaryEncoding<T>> {
   static constexpr inline nimble::EncodingType encodingType =
       nimble::EncodingType::Dictionary;
@@ -131,6 +147,12 @@ struct EncodingTypeTraits<nimble::FsstEncoding> {
       nimble::EncodingType::Fsst;
 };
 
+template <>
+struct EncodingTypeTraits<nimble::MainlyIntegerEncoding> {
+  static constexpr inline nimble::EncodingType encodingType =
+      nimble::EncodingType::MainlyInteger;
+};
+
 template <typename T>
 struct EncodingTypeTraits<nimble::HuffmanEncoding<T>> {
   static constexpr inline nimble::EncodingType encodingType =
@@ -153,6 +175,12 @@ template <typename T>
 struct EncodingTypeTraits<nimble::SentinelEncoding<T>> {
   static constexpr inline nimble::EncodingType encodingType =
       nimble::EncodingType::Sentinel;
+};
+
+template <typename T>
+struct EncodingTypeTraits<nimble::SequenceEncoding<T>> {
+  static constexpr inline nimble::EncodingType encodingType =
+      nimble::EncodingType::Sequence;
 };
 
 template <>
@@ -219,6 +247,12 @@ class Encoder {
             .compressionType = nimble::CompressionType::Zstd};
         information.parameters.zstd.compressionLevel = 3;
         return information;
+      }
+
+      if (compressionType_ == CompressionType::OpenZL) {
+        // OpenZL reads the payload's data type, so FixedBitWidth chunks can
+        // take typed lanes (Encoding::Options::fixedBitWidthTypedLanes).
+        return {.compressionType = CompressionType::OpenZL};
       }
 
 #ifdef DISABLE_META_INTERNAL_COMPRESSOR

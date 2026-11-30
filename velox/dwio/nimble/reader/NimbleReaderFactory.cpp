@@ -31,17 +31,14 @@ std::unique_ptr<dwio::common::Reader> NimbleReaderFactory::createReader(
   }
 
   addThreadLocalRuntimeStat("batchNimbleReader", RuntimeCounter(1));
-  auto reader = detail::createBatchReader(options, input->getReadFile());
-  VELOX_CHECK_NOT_NULL(
-      reader,
-      "The batch NIMBLE reader is not available in this build. Leave "
-      "selective_nimble_reader_enabled at its default to use the selective "
-      "reader.");
-  return reader;
+  return detail::createBatchReader(
+      options, input->getReadFile(), input->getInputStream()->fileIoContext());
 }
 
-void registerNimbleReaderFactory() {
-  dwio::common::registerReaderFactory(std::make_shared<NimbleReaderFactory>());
+void registerNimbleReaderFactory(
+    facebook::nimble::TabletReaderCache* tabletReaderCache) {
+  dwio::common::registerReaderFactory(
+      std::make_shared<NimbleReaderFactory>(tabletReaderCache));
 }
 
 void unregisterNimbleReaderFactory() {

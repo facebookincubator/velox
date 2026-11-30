@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <functional>
 #include <string_view>
 
 #include "velox/functions/prestosql/tests/CastBaseTest.h"
@@ -45,7 +46,7 @@ class TimestampWithTimeZoneCastTest : public functions::test::CastBaseTest {
     auto parsed =
         util::fromTimestampWithTimezoneString(
             str.c_str(), str.size(), util::TimestampParseMode::kPrestoCast)
-            .thenOrThrow(folly::identity, [&](const Status& status) {
+            .thenOrThrow(std::identity{}, [&](const Status& status) {
               VELOX_USER_FAIL("{}", status.message());
             });
 
@@ -454,20 +455,6 @@ TEST_F(TimestampWithTimeZoneCastTest, toDateUnsetSessionZoneRendersGmt) {
 
   auto result = evaluate("cast(c0 as date)", makeRowVector({input}));
   test::assertEqualVectors(expected, result);
-}
-
-TEST_F(TimestampWithTimeZoneCastTest, toDateInvalidSessionZoneThrows) {
-  queryCtx_->testingOverrideConfigUnsafe({
-      {core::QueryConfig::kSessionTimezone, "Not/AZone"},
-      {core::QueryConfig::kIgnoreTimeZoneLabel, "true"},
-  });
-
-  auto input = makeFlatVector<int64_t>(
-      {pack(0, tz::getTimeZoneID("-04:00"))}, TIMESTAMP_WITH_TIME_ZONE());
-
-  VELOX_ASSERT_THROW(
-      evaluate("cast(c0 as date)", makeRowVector({input})),
-      "Unknown time zone");
 }
 
 TEST_F(TimestampWithTimeZoneCastTest, toDateSessionZoneUsesDstOffset) {

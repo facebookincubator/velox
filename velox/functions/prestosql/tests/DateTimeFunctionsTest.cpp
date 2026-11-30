@@ -18,6 +18,7 @@
 
 #include <gmock/gmock.h>
 
+#include <functional>
 #include <utility>
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -544,7 +545,7 @@ TEST_F(DateTimeFunctionsTest, week) {
   const auto weekTimestamp = [&](std::string_view time) {
     auto ts = util::fromTimestampString(
                   time.data(), time.size(), util::TimestampParseMode::kIso8601)
-                  .thenOrThrow(folly::identity, [&](const Status& status) {
+                  .thenOrThrow(std::identity{}, [&](const Status& status) {
                     VELOX_USER_FAIL("{}", status.message());
                   });
     auto timestamp =
@@ -571,7 +572,7 @@ TEST_F(DateTimeFunctionsTest, weekTimestampWithTimezone) {
                                          const char* timezone) {
     auto ts = util::fromTimestampString(
                   time.data(), time.size(), util::TimestampParseMode::kIso8601)
-                  .thenOrThrow(folly::identity, [&](const Status& status) {
+                  .thenOrThrow(std::identity{}, [&](const Status& status) {
                     VELOX_USER_FAIL("{}", status.message());
                   });
 
@@ -856,8 +857,8 @@ TEST_F(DateTimeFunctionsTest, hourTimestampWithTimezoneGmtFallback) {
 }
 
 TEST_F(DateTimeFunctionsTest, hourTimestampWithTimezoneLegacyDefault) {
-  // Legacy mode must not resolve the unused invalid session zone.
-  setQueryTimeZone("Not/AZone");
+  // Legacy mode ignores the session zone.
+  setQueryTimeZone("Asia/Kathmandu");
   const auto hourTimestampWithTimezone =
       [&](std::optional<TimestampWithTimezone> timestampWithTimezone) {
         return evaluateOnce<int64_t>(
@@ -1275,10 +1276,8 @@ TEST_F(DateTimeFunctionsTest, timestampWithTimeZonePlusIntervalDayTime) {
       test("2024-11-03 01:30 America/Los_Angeles", 1 * kMillisInHour));
 }
 
-TEST_F(
-    DateTimeFunctionsTest,
-    timestampWithTimeZoneIntervalDayTimeIgnoresSessionZone) {
-  useSessionZoneForRendering("Not/AZone");
+TEST_F(DateTimeFunctionsTest, plusIntervalDayTimeKeepsZone) {
+  useSessionZoneForRendering("Asia/Kathmandu");
   auto input = makeRowVector({
       makeTimestampWithTimeZoneVector(0, "UTC"),
       makeNullableFlatVector<int64_t>({1'000}, INTERVAL_DAY_TIME()),
@@ -2306,12 +2305,6 @@ TEST_F(DateTimeFunctionsTest, millisecondTimestampWithTimezone) {
   EXPECT_EQ(
       20,
       millisecondTimestampWithTimezone(TimestampWithTimezone(-980, "+05:30")));
-
-  useSessionZoneForRendering("Not/AZone");
-  EXPECT_EQ(
-      123,
-      millisecondTimestampWithTimezone(
-          TimestampWithTimezone(4'000'000'000'123, "+05:30")));
 }
 
 TEST_F(DateTimeFunctionsTest, millisecondTime) {
@@ -2948,31 +2941,6 @@ TEST_F(DateTimeFunctionsTest, dateTruncTimestampWithTimezoneSessionZone) {
   // 00:45 UTC is 06:15 IST, whose hour boundary is 00:30 UTC.
   EXPECT_EQ(1800.0, truncHourEpoch(TimestampWithTimezone(2'700'000, "-04:00")));
   EXPECT_EQ(1800.0, truncHourEpoch(TimestampWithTimezone(2'700'000, "-07:00")));
-}
-
-TEST_F(
-    DateTimeFunctionsTest,
-    dateTruncSecondTimestampWithTimezoneIgnoresSessionZone) {
-  useSessionZoneForRendering("Not/AZone");
-  const auto timestampWithTimezone =
-      TimestampWithTimezone::pack(TimestampWithTimezone(1'234, "+05:30"));
-  const auto expected =
-      TimestampWithTimezone::pack(TimestampWithTimezone(1'000, "+05:30"));
-
-  EXPECT_EQ(
-      expected,
-      evaluateOnce<int64_t>(
-          "date_trunc('second', c0)",
-          TIMESTAMP_WITH_TIME_ZONE(),
-          timestampWithTimezone));
-  EXPECT_EQ(
-      expected,
-      evaluateOnce<int64_t>(
-          "date_trunc(c0, c1)",
-          makeRowVector({
-              makeNullableFlatVector<std::string>({"second"}, VARCHAR()),
-              makeTimestampWithTimeZoneVector(1'234, "+05:30"),
-          })));
 }
 
 TEST_F(DateTimeFunctionsTest, dateTruncTimestampWithTimezoneLegacyDefault) {
@@ -3655,42 +3623,31 @@ TEST_F(DateTimeFunctionsTest, dateAddHourTimestampWithTimezoneFallback) {
   useSessionZoneForRendering("America/Los_Angeles");
   // 00:30 PDT + 2 hours reaches the second 01:30, after the offset changes.
   // Calendar addition instead reaches 02:30 PST, one hour later.
-  const auto result = evaluateOnce<double>(
-      "to_unixtime(date_add('hour', 2, c0))",
-      TIMESTAMP_WITH_TIME_ZONE(),
-      TimestampWithTimezone::pack(
-          TimestampWithTimezone(1'730'619'000'000, "UTC")));
-  EXPECT_EQ(1'730'626'200.0, result);
-}
-
-TEST_F(
-    DateTimeFunctionsTest,
-    dateAddSubdayTimestampWithTimezoneIgnoresSessionZone) {
-  useSessionZoneForRendering("Not/AZone");
-  const auto timestampWithTimezone =
-      TimestampWithTimezone::pack(TimestampWithTimezone(0, "+05:30"));
-
   EXPECT_EQ(
-      7200.0,
+      1'730'626'200.0,
       evaluateOnce<double>(
           "to_unixtime(date_add('hour', 2, c0))",
           TIMESTAMP_WITH_TIME_ZONE(),
-          timestampWithTimezone));
+          TimestampWithTimezone::pack(
+              TimestampWithTimezone(1'730'619'000'000, "UTC"))));
   EXPECT_EQ(
-      7200.0,
+      1'730'626'200.0,
       evaluateOnce<double>(
           "to_unixtime(date_add(c0, 2, c1))",
           makeRowVector({
               makeNullableFlatVector<std::string>({"hour"}, VARCHAR()),
-              makeTimestampWithTimeZoneVector(0, "+05:30"),
+              makeTimestampWithTimeZoneVector(1'730'619'000'000, "UTC"),
           })));
 
-  VELOX_ASSERT_THROW(
-      evaluateOnce<int64_t>(
-          "date_add('day', 1, c0)",
+  // Day units use the session zone. A day after 2024-03-09 12:00 PST is
+  // 2024-03-10 12:00 PDT, 23 hours later, where the +05:30 label gives 24.
+  EXPECT_EQ(
+      1'710'097'200.0,
+      evaluateOnce<double>(
+          "to_unixtime(date_add('day', 1, c0))",
           TIMESTAMP_WITH_TIME_ZONE(),
-          timestampWithTimezone),
-      "Unknown time zone");
+          TimestampWithTimezone::pack(
+              TimestampWithTimezone(1'710'014'400'000, "+05:30"))));
 }
 
 TEST_F(DateTimeFunctionsTest, dateAddTime) {
@@ -4455,14 +4412,14 @@ TEST_F(DateTimeFunctionsTest, dateDiffTimestampWithTimezoneSessionZone) {
           })));
 }
 
-TEST_F(
-    DateTimeFunctionsTest,
-    dateDiffSubdayTimestampWithTimezoneIgnoresSessionZone) {
-  useSessionZoneForRendering("Not/AZone");
-  const auto from =
-      TimestampWithTimezone::pack(TimestampWithTimezone(0, "+05:30"));
-  const auto to =
-      TimestampWithTimezone::pack(TimestampWithTimezone(7'200'000, "-07:00"));
+TEST_F(DateTimeFunctionsTest, dateDiffHourFallback) {
+  useSessionZoneForRendering("America/Los_Angeles");
+  // 00:30 PDT to the second 01:30, after the offset changes, is 2 hours of
+  // elapsed time. The clock in Los Angeles moves 1 hour.
+  const auto from = TimestampWithTimezone::pack(
+      TimestampWithTimezone(1'730'619'000'000, "UTC"));
+  const auto to = TimestampWithTimezone::pack(
+      TimestampWithTimezone(1'730'626'200'000, "UTC"));
 
   EXPECT_EQ(
       2,
@@ -4477,8 +4434,8 @@ TEST_F(
           "date_diff(c0, c1, c2)",
           makeRowVector({
               makeNullableFlatVector<std::string>({"hour"}, VARCHAR()),
-              makeTimestampWithTimeZoneVector(0, "+05:30"),
-              makeTimestampWithTimeZoneVector(7'200'000, "-07:00"),
+              makeTimestampWithTimeZoneVector(1'730'619'000'000, "UTC"),
+              makeTimestampWithTimeZoneVector(1'730'626'200'000, "UTC"),
           })));
 }
 
@@ -6390,7 +6347,7 @@ TEST_F(DateTimeFunctionsTest, timeZoneMinute) {
 TEST_F(
     DateTimeFunctionsTest,
     timestampWithTimezoneOffsetAccessorsIgnoreSessionZone) {
-  useSessionZoneForRendering("Not/AZone");
+  useSessionZoneForRendering("Asia/Kathmandu");
 
   const auto evaluateOffset = [&](const char* expression,
                                   const char* timeZone) {
@@ -6972,7 +6929,7 @@ TEST_F(DateTimeFunctionsTest, toIso8601TimestampWithTimezoneLegacyDefault) {
 }
 
 TEST_F(DateTimeFunctionsTest, atTimezoneTest) {
-  useSessionZoneForRendering("Not/AZone");
+  useSessionZoneForRendering("Asia/Kathmandu");
 
   const auto at_timezone = [&](std::optional<int64_t> timestampWithTimezone,
                                std::optional<std::string> targetTimezone) {
