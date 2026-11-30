@@ -36,11 +36,22 @@ class ConstantEncodingView final : public TypedEncodingView<T> {
       const Encoding::Options& options)
       : TypedEncodingView<T>{data, pool, options} {
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::Constant);
+    bind(data);
+  }
+
+ private:
+  bool rebindImpl(std::string_view data) final {
+    bind(data);
+    return true;
+  }
+
+  // Reads the value of 'data', the encoding that the view is created over or
+  // rebound to.
+  void bind(std::string_view data) {
     const char* pos = data.data() + this->dataOffset_;
     value_ = encoding::read<physicalType>(pos);
   }
 
- private:
   // Passes the input string buffer, which a string value points into, or
   // copies the value once when the view has no input string buffer. Passes
   // nothing for an empty value.
@@ -63,7 +74,7 @@ class ConstantEncodingView final : public TypedEncodingView<T> {
     std::fill(output, output + length, value_);
   }
 
-  physicalType value_;
+  physicalType value_{};
 };
 
 } // namespace facebook::nimble

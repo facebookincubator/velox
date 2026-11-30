@@ -18,6 +18,7 @@
 #include "velox/connectors/common/FileSplitReader.h"
 #include "velox/connectors/paimon/PaimonConnectorSplit.h"
 #include "velox/connectors/paimon/PaimonDeletionVectorReader.h"
+#include "velox/connectors/paimon/PaimonMergeStream.h"
 #include "velox/connectors/paimon/PaimonTableHandle.h"
 
 namespace facebook::velox::connector::paimon {
@@ -30,12 +31,10 @@ namespace facebook::velox::connector::paimon {
 /// IcebergSplitReader.
 class PaimonSplitReader : public connector::FileSplitReader {
  public:
-  /// @param fileSplit FileConnectorSplit for the first data file.
   /// @param paimonSplit Complete logical split of data files.
   /// @param partitionKeys Borrowed partition-column handles for the scan,
   ///        distinct from the partition values in paimonSplit.
   PaimonSplitReader(
-      const std::shared_ptr<const connector::FileConnectorSplit>& fileSplit,
       std::shared_ptr<const PaimonConnectorSplit> paimonSplit,
       const std::shared_ptr<const PaimonTableHandle>& tableHandle,
       const std::unordered_map<std::string, connector::FileColumnHandlePtr>*
@@ -91,6 +90,14 @@ class PaimonSplitReader : public connector::FileSplitReader {
   virtual const uint64_t* rowSelection() const {
     return nullptr;
   }
+
+  // Opens a merge stream of each data file, in file order, which reads the
+  // merge columns of 'tableHandle' and then 'valueColumns' 'batchSize' rows at
+  // a time with no filters.
+  std::vector<std::unique_ptr<PaimonMergeStream>> openMergeStreams(
+      const PaimonTableHandle& tableHandle,
+      const RowTypePtr& valueColumns,
+      uint64_t batchSize);
 
  private:
   // Reuses the current reader or lazily prepares the next non-empty file.

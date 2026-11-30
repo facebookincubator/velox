@@ -15,11 +15,215 @@
  */
 #pragma once
 
+#include <limits>
+#include <optional>
+
 #include "velox/connectors/common/FileTableHandle.h"
 #include "velox/connectors/paimon/PaimonConnectorSplit.h"
 #include "velox/connectors/paimon/PaimonMergeEngine.h"
 
 namespace facebook::velox::connector::paimon {
+
+/// Names of the Paimon table options that PaimonTableHandle parses into
+/// PaimonTableHandle::MergeOptions, as Paimon Java's CoreOptions names them.
+class PaimonTableOptions {
+ public:
+  /// Merge engine of a primary-key table, one of the PaimonMergeEngine values.
+  static constexpr const char* kMergeEngine = "merge-engine";
+
+  /// Whether merge-on-read skips DELETE and UPDATE_BEFORE rows. When it is not
+  /// set, the first of the three fallback names below that is set applies,
+  /// whatever the merge engine.
+  static constexpr const char* kIgnoreDelete = "ignore-delete";
+
+  /// First fallback name of kIgnoreDelete.
+  static constexpr const char* kFirstRowIgnoreDelete =
+      "first-row.ignore-delete";
+
+  /// Second fallback name of kIgnoreDelete.
+  static constexpr const char* kDeduplicateIgnoreDelete =
+      "deduplicate.ignore-delete";
+
+  /// Third fallback name of kIgnoreDelete.
+  static constexpr const char* kPartialUpdateIgnoreDelete =
+      "partial-update.ignore-delete";
+
+  /// Comma-separated columns that order the rows of a key before their
+  /// sequence numbers do.
+  static constexpr const char* kSequenceField = "sequence.field";
+
+  /// Order of the sequence fields, 'ascending' or 'descending'.
+  static constexpr const char* kSequenceFieldSortOrder =
+      "sequence.field.sort-order";
+
+  /// Whether the rows of a key are ordered by the snapshot that committed them.
+  static constexpr const char* kSequenceSnapshotOrdering =
+      "sequence.snapshot-ordering";
+
+  /// How a primary-key table writes changelog files, one of the
+  /// PaimonChangelogProducer values.
+  static constexpr const char* kChangelogProducer = "changelog-producer";
+
+  /// Whether writes mark replaced rows in deletion vectors.
+  static constexpr const char* kDeletionVectorsEnabled =
+      "deletion-vectors.enabled";
+
+  /// Whether compaction looks up keys in higher levels even if no other option
+  /// asks for it.
+  static constexpr const char* kForceLookup = "force-lookup";
+
+  /// Aggregate function of the columns of an aggregation table that do not set
+  /// one with fieldAggregateFunction(), one of the PaimonAggregateFunction
+  /// values.
+  static constexpr const char* kFieldsDefaultAggregateFunction =
+      "fields.default-aggregate-function";
+
+  /// Whether a DELETE row of an aggregation table replaces the merged row of
+  /// its key.
+  static constexpr const char* kAggregationRemoveRecordOnDelete =
+      "aggregation.remove-record-on-delete";
+
+  /// Whether a DELETE row of a partial-update table without sequence groups
+  /// replaces the merged row of its key.
+  static constexpr const char* kPartialUpdateRemoveRecordOnDelete =
+      "partial-update.remove-record-on-delete";
+
+  /// Comma-separated sequence fields of a partial-update table whose sequence
+  /// groups let a DELETE row replace the merged row of its key.
+  static constexpr const char* kPartialUpdateRemoveRecordOnSequenceGroup =
+      "partial-update.remove-record-on-sequence-group";
+
+  /// Returns the name of the option that sets the aggregate function of
+  /// 'column' in an aggregation table, 'fields.<column>.aggregate-function'.
+  /// Its value is one of the PaimonAggregateFunction values.
+  static std::string fieldAggregateFunction(std::string_view column);
+
+  /// Returns the name of the option that makes the aggregate function of
+  /// 'column' in an aggregation table keep its value on DELETE and
+  /// UPDATE_BEFORE rows, 'fields.<column>.ignore-retract'.
+  static std::string fieldIgnoreRetract(std::string_view column);
+
+  /// Returns the name of the option that makes 'collect' and 'listagg' skip
+  /// the values of 'column' they already have, 'fields.<column>.distinct'.
+  static std::string fieldDistinct(std::string_view column);
+
+  /// Returns the name of the option that sets the delimiter 'listagg' joins
+  /// the strings of 'column' with, 'fields.<column>.list-agg-delimiter'.
+  static std::string fieldListAggDelimiter(std::string_view column);
+
+  /// Returns the name of the option that sets the comma-separated fields that
+  /// identify a row of the nested table in 'column' for 'nested_update' and
+  /// 'nested_partial_update', 'fields.<column>.nested-key'. See
+  /// PaimonTableHandle::MergeOptions::FieldAggregation::nestedKey.
+  static std::string fieldNestedKey(std::string_view column);
+
+  /// Returns the name of the option that sets the number of rows of the
+  /// nested table in 'column' from which 'nested_update' takes no more,
+  /// 'fields.<column>.count-limit'.
+  static std::string fieldCountLimit(std::string_view column);
+
+  /// Returns the name of the option that sets the field of the map values of
+  /// 'column' that orders them for 'merge_map_with_keytime',
+  /// 'fields.<column>.ts-field'.
+  static std::string fieldTsField(std::string_view column);
+};
+
+/// Values of the PaimonTableOptions::kChangelogProducer table option, which
+/// Paimon Java accepts in any capitalization.
+class PaimonChangelogProducer {
+ public:
+  /// Writes no changelog files.
+  static constexpr const char* kNone = "none";
+
+  /// Writes the input rows as changelog files when the writer flushes them.
+  static constexpr const char* kInput = "input";
+
+  /// Writes changelog files with each full compaction.
+  static constexpr const char* kFullCompaction = "full-compaction";
+
+  /// Writes changelog files with lookup compaction, which looks up keys in
+  /// higher levels.
+  static constexpr const char* kLookup = "lookup";
+};
+
+/// Names of the aggregate functions of the columns of an aggregation table, the
+/// values of the PaimonTableOptions::fieldAggregateFunction() and
+/// PaimonTableOptions::kFieldsDefaultAggregateFunction options, as Paimon
+/// Java's FieldAggregatorFactory implementations name them.
+class PaimonAggregateFunction {
+ public:
+  /// Takes the value of the last row. Paimon gives it to primary key columns,
+  /// whose rows of a key share one value.
+  static constexpr const char* kPrimaryKey = "primary-key";
+
+  /// Takes the value of the last row, even if it is null.
+  static constexpr const char* kLastValue = "last_value";
+
+  /// Takes the last non-null value. Columns take it when neither
+  /// PaimonTableOptions::fieldAggregateFunction() nor
+  /// PaimonTableOptions::kFieldsDefaultAggregateFunction sets their function.
+  static constexpr const char* kLastNonNullValue = "last_non_null_value";
+
+  /// Takes the value of the first row, even if it is null.
+  static constexpr const char* kFirstValue = "first_value";
+
+  /// Takes the first non-null value.
+  static constexpr const char* kFirstNonNullValue = "first_non_null_value";
+
+  /// Legacy name of kFirstNonNullValue.
+  static constexpr const char* kFirstNotNullValue = "first_not_null_value";
+
+  /// Adds the values.
+  static constexpr const char* kSum = "sum";
+
+  /// Multiplies the values.
+  static constexpr const char* kProduct = "product";
+
+  /// Takes the smallest value.
+  static constexpr const char* kMin = "min";
+
+  /// Takes the largest value.
+  static constexpr const char* kMax = "max";
+
+  /// Takes the logical AND of the values.
+  static constexpr const char* kBoolAnd = "bool_and";
+
+  /// Takes the logical OR of the values.
+  static constexpr const char* kBoolOr = "bool_or";
+
+  /// Concatenates strings with a delimiter.
+  static constexpr const char* kListAgg = "listagg";
+
+  /// Collects the elements of arrays into one array.
+  static constexpr const char* kCollect = "collect";
+
+  /// Merges maps.
+  static constexpr const char* kMergeMap = "merge_map";
+
+  /// Merges maps of rows, keeping for each key the row with the latest time.
+  static constexpr const char* kMergeMapWithKeyTime = "merge_map_with_keytime";
+
+  /// Merges nested tables, the arrays of rows of a column. A later row
+  /// replaces the row of its nested key, and without a nested key, the rows
+  /// add up.
+  static constexpr const char* kNestedUpdate = "nested_update";
+
+  /// Merges nested tables, the arrays of rows of a column, by nested key:
+  /// each field of the row of a key takes the last non-null value.
+  static constexpr const char* kNestedPartialUpdate = "nested_partial_update";
+
+  /// Unions 32-bit Roaring bitmaps.
+  static constexpr const char* kRoaringBitmap32 = "rbm32";
+
+  /// Unions 64-bit Roaring bitmaps.
+  static constexpr const char* kRoaringBitmap64 = "rbm64";
+
+  /// Unions HyperLogLog sketches.
+  static constexpr const char* kHllSketch = "hll_sketch";
+
+  /// Unions Theta sketches.
+  static constexpr const char* kThetaSketch = "theta_sketch";
+};
 
 /// Table handle for Paimon scans. Stores the fixed table definition and scan
 /// conditions, including a schema version ID and stable field IDs aligned with
@@ -86,6 +290,121 @@ class PaimonTableHandle final : public connector::FileTableHandle {
     /// sequence number 100 from snapshot 10 is then older than one with
     /// sequence number 2 from snapshot 11. Merge-on-read does not support it.
     bool sequenceSnapshotOrdering{false};
+
+    /// Whether compaction looks up keys in higher levels, so that a row of a
+    /// level above 0 already merges the rows of its key in higher levels. Then
+    /// merge-on-read merges the rows of a key in level 0 with only the first
+    /// row of the lowest level above 0, as Paimon Java's LookupMergeFunction
+    /// does for every merge engine but first-row. Set when 'changelog-producer'
+    /// is 'lookup', 'deletion-vectors.enabled' or 'force-lookup' is true, or
+    /// the merge engine is first-row.
+    bool needLookup{false};
+
+    /// Aggregate function of a column, from the 'fields.<column>.*' options.
+    /// Options that the function does not take keep their defaults.
+    struct FieldAggregation {
+      /// Name of the function, e.g. 'sum'.
+      std::string function;
+
+      /// The 'fields.<column>.ignore-retract' option: whether the function
+      /// keeps its value on DELETE and UPDATE_BEFORE rows.
+      bool ignoreRetract{false};
+
+      /// The 'fields.<column>.distinct' option of 'collect' and 'listagg':
+      /// whether the function skips the values it already has.
+      bool distinct{false};
+
+      /// The 'fields.<column>.list-agg-delimiter' option of 'listagg'.
+      std::string listAggDelimiter{","};
+
+      /// The 'fields.<column>.nested-key' option of 'nested_update' and
+      /// 'nested_partial_update'. The column of these functions is an array
+      /// of rows, a nested table in each value. The option names the fields
+      /// of these rows that identify a row of the nested table, as a primary
+      /// key does, and several names form a composite key. For a column of
+      /// type ARRAY(ROW(store, product, qty)), 'store,product' makes the rows
+      /// of the same store and product one row, which the functions merge.
+      /// Paimon Java trims the names.
+      ///
+      /// Unlike a common::Subfield, which is a path into Velox nested types
+      /// at any depth, the nested key is one level: each name is a field of
+      /// the rows of the nested table, not a path such as 'info.sku' into one
+      /// of their fields. Merging does not recurse either: an array, map or
+      /// row inside these rows is one value, which the functions replace as a
+      /// whole rather than merge.
+      std::vector<std::string> nestedKey;
+
+      /// The 'fields.<column>.count-limit' option of 'nested_update': once
+      /// the nested table has this many rows, null rows included, merging
+      /// takes no more rows. With a nested key, a row it takes can replace
+      /// the row of its key, so the result can have fewer rows.
+      int32_t countLimit{std::numeric_limits<int32_t>::max()};
+
+      /// The 'fields.<column>.ts-field' option of 'merge_map_with_keytime':
+      /// the field of the map values that orders them. Unset means the last
+      /// field.
+      std::optional<std::string> tsField;
+    };
+
+    /// Aggregate functions of the columns by column name, as Paimon Java
+    /// resolves them. Every column of an aggregation table has one: sequence
+    /// fields take 'last_value' and primary keys 'primary-key', and other
+    /// columns take 'fields.<column>.aggregate-function', or else
+    /// 'fields.default-aggregate-function', or else 'last_non_null_value'.
+    /// Of a partial-update table, primary keys take 'primary-key', and other
+    /// columns that are not sequence fields of a sequence group take the
+    /// function an option names, if any, which outside of sequence groups can
+    /// only be 'last_non_null_value'. Empty for other merge engines.
+    std::unordered_map<std::string, FieldAggregation> fieldAggregations;
+
+    /// The 'aggregation.remove-record-on-delete' option: whether a DELETE row
+    /// of an aggregation table replaces the merged row of its key, which the
+    /// key returns as a DELETE when that row comes last. Paimon Java also
+    /// rejects it with 'fields.<column>.ignore-retract' for the aggregate
+    /// functions of partial-update tables.
+    bool aggregationRemoveRecordOnDelete{false};
+
+    /// A sequence group of a partial-update table, from a
+    /// 'fields.<sequence fields>.sequence-group' = '<columns>' option.
+    ///
+    /// Without groups, each column of a partial-update table takes the last
+    /// non-null value of its key in write order. When several writers update
+    /// different columns of a table, a row that one of them writes late then
+    /// overwrites newer values. A sequence group orders its columns by their
+    /// own version, the sequence fields, instead. For example, with
+    /// 'fields.ship_time.sequence-group' = 'carrier,address':
+    /// - A row updates 'carrier' and 'address' only if its 'ship_time' is not
+    ///   smaller than that of the merged row, and then takes their values even
+    ///   if they are null.
+    /// - A row with a null 'ship_time' leaves the group as it is.
+    /// - Columns of no group still take their last non-null values.
+    ///
+    /// The aggregate function of a column of a group, if any, takes every row
+    /// of the key, and merges the rows older than the merged row in reverse.
+    struct SequenceGroup {
+      /// Columns that order the rows of a key for the group, compared in
+      /// order with nulls first.
+      std::vector<std::string> sequenceFields;
+
+      /// Other columns of the group.
+      std::vector<std::string> fields;
+    };
+
+    /// Sequence groups of a partial-update table in the order of their option
+    /// keys. A column is in at most one group. Empty for other merge engines.
+    std::vector<SequenceGroup> sequenceGroups;
+
+    /// The 'partial-update.remove-record-on-delete' option: whether a DELETE
+    /// row of a partial-update table replaces the merged row of its key, which
+    /// the key returns as a DELETE when that row comes last.
+    bool partialUpdateRemoveRecordOnDelete{false};
+
+    /// Sequence fields named by the
+    /// 'partial-update.remove-record-on-sequence-group' option. A DELETE row
+    /// that is not older than the merged row in the sequence group of one of
+    /// these columns replaces the merged row, which the key returns as a
+    /// DELETE when that row comes last.
+    std::vector<std::string> partialUpdateRemoveRecordOnSequenceGroup;
   };
 
   /// rowType includes partition columns; fieldIds follow its column order.

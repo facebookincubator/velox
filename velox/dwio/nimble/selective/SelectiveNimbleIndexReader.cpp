@@ -54,49 +54,72 @@ std::vector<velox::core::SortOrder> toVeloxSortOrders(
   return veloxSortOrders;
 }
 
+// Returns an empty RowVector of 'type' for the column readers to read into. It
+// holds a RowVector for each ROW field, recursively, since the struct readers
+// fill the vector that they are given. The other fields get no vector: their
+// readers set their own buffers, so empty vectors made up front would only add
+// allocations that the read replaces. A FlatMap read as a struct has one field
+// per key, so a lookup batch would make thousands of them per stripe fragment.
+VectorPtr makeReadOutput(const TypePtr& type, memory::MemoryPool* pool) {
+  const auto& rowType = type->asRow();
+  std::vector<VectorPtr> children(rowType.size());
+  for (size_t i = 0; i < children.size(); ++i) {
+    if (rowType.childAt(i)->isRow()) {
+      children[i] = makeReadOutput(rowType.childAt(i), pool);
+    }
+  }
+  return std::make_shared<RowVector>(
+      pool, type, /*nulls=*/nullptr, /*length=*/0, std::move(children));
+}
+
 } // namespace
 
 velox::RowTypePtr SelectiveNimbleIndexReader::adaptOutputTypeForReader(
     const velox::RowTypePtr& outputType,
     const velox::RowTypePtr& fileType,
     const velox::common::ScanSpec& scanSpec) {
-  bool needsAdaptation = false;
+  auto columnNames = outputType->names();
+  auto columnTypes = outputType->children();
+  bool adapted = false;
   for (size_t i = 0; i < outputType->size(); ++i) {
     const auto* childSpec = scanSpec.childByName(outputType->nameOf(i));
-    if (childSpec && childSpec->isFlatMapAsStruct()) {
-      needsAdaptation = true;
-      break;
-    }
-  }
-  if (!needsAdaptation) {
-    return outputType;
-  }
-
-  auto columnNames = outputType->names();
-  std::vector<velox::TypePtr> columnTypes;
-  columnTypes.reserve(outputType->size());
-
-  for (size_t i = 0; i < outputType->size(); ++i) {
-    const auto& fieldName = outputType->nameOf(i);
-    const auto* childSpec = scanSpec.childByName(fieldName);
-    NIMBLE_CHECK_NOT_NULL(childSpec);
     // fileTypeIdx may be nullopt when the column exists in the output schema
     // but not in the file schema (schema evolution).
-    auto fileTypeIdx = fileType->getChildIdxIfExists(fieldName);
-
-    if (childSpec->isFlatMapAsStruct() && fileTypeIdx.has_value()) {
+    const auto fileTypeIdx =
+        fileType->getChildIdxIfExists(outputType->nameOf(i));
+    if (childSpec != nullptr && childSpec->isFlatMapAsStruct() &&
+        fileTypeIdx.has_value()) {
       // Flatmap-as-struct: use the file's MAP type so the column reader knows
       // the physical format. The ScanSpec's isFlatMapAsStruct flag tells the
       // reader to produce struct output.
       NIMBLE_CHECK(
           outputType->childAt(i)->isRow() &&
           fileType->childAt(*fileTypeIdx)->isMap());
-      columnTypes.push_back(fileType->childAt(*fileTypeIdx));
-    } else {
-      columnTypes.push_back(outputType->childAt(i));
+      columnTypes[i] = fileType->childAt(*fileTypeIdx);
+      adapted = true;
     }
   }
-  return velox::ROW(std::move(columnNames), std::move(columnTypes));
+
+  // Adds the columns that 'scanSpec' reads only for their filters, with their
+  // file types, so that the column readers can read them. An index lookup
+  // leaves them out of its output type, as an index join does with a filter
+  // on a column that the query does not return. Their specs have no output
+  // channel, so the readers fill only the columns of 'outputType'.
+  for (const auto& childSpec : scanSpec.children()) {
+    if (childSpec->projectOut() || childSpec->isConstant() ||
+        outputType->containsChild(childSpec->fieldName())) {
+      continue;
+    }
+    const auto fileTypeIdx =
+        fileType->getChildIdxIfExists(childSpec->fieldName());
+    if (fileTypeIdx.has_value()) {
+      columnNames.push_back(childSpec->fieldName());
+      columnTypes.push_back(fileType->childAt(*fileTypeIdx));
+      adapted = true;
+    }
+  }
+  return adapted ? velox::ROW(std::move(columnNames), std::move(columnTypes))
+                 : outputType;
 }
 
 void SelectiveNimbleIndexReader::RequestState::incPendingStripes() {
@@ -521,7 +544,9 @@ void SelectiveNimbleIndexReader::initStripeColumnReader(uint32_t stripeIndex) {
         /*lazyColumnIo=*/false,
         /*dictionaryAwareReads=*/options_.nimbleDictionaryAwareReads(),
         /*scanFastPath=*/options_.nimbleScanFastPath(),
-        &flatMapKeyNodePool_);
+        &flatMapKeyNodePool_,
+        // produceOutput() copies every row right away, so fields read eagerly.
+        /*generateLazyChildren=*/false);
 
     columnReader_ = buildColumnReader(
         fileOutputType_,
@@ -548,8 +573,7 @@ uint64_t SelectiveNimbleIndexReader::readStripeFragment(RowVectorPtr& output) {
   const auto rowsToRead = segment.rowRange.endRow - segment.rowRange.startRow;
   NIMBLE_CHECK_GT(rowsToRead, 0);
 
-  VectorPtr readOutput =
-      BaseVector::create(outputType_, 0, readerBase_->pool());
+  VectorPtr readOutput = makeReadOutput(outputType_, readerBase_->pool());
   CpuWallTiming timing;
   {
     CpuWallTimer timer(timing);
@@ -727,7 +751,12 @@ SelectiveNimbleIndexReader::produceOutput() {
       totalOutputRows, readerBase_->pool());
   auto* rawInputHits = inputHits->asMutable<vector_size_t>();
 
-  // Build output for all ready requests.
+  // Build output for all ready requests. Collects the rows that each output
+  // chunk gives, indexed like 'outputSegments_', so that one copyRanges() call
+  // per chunk grows the nested children of 'output' once instead of once per
+  // request.
+  std::vector<std::vector<BaseVector::CopyRange>> chunkRanges(
+      outputSegments_.size());
   vector_size_t outputOffset = 0;
   for (auto requestIdx = nextOutputRequest_;
        requestIdx <= lastReadyOutputRequest_;
@@ -738,10 +767,13 @@ SelectiveNimbleIndexReader::produceOutput() {
     }
 
     for (const auto& ref : state.outputRefs) {
-      auto& chunk = outputSegments_[ref.chunkIndex];
-      const auto numRows = ref.rowRange.endRow - ref.rowRange.startRow;
-      output->copy(
-          chunk.data.get(), outputOffset, ref.rowRange.startRow, numRows);
+      const auto numRows = static_cast<vector_size_t>(
+          ref.rowRange.endRow - ref.rowRange.startRow);
+      chunkRanges[ref.chunkIndex].push_back({
+          static_cast<vector_size_t>(ref.rowRange.startRow),
+          outputOffset,
+          numRows,
+      });
 
       // Fill inputHits with the request index for each output row.
       std::fill(
@@ -750,10 +782,21 @@ SelectiveNimbleIndexReader::produceOutput() {
           requestIdx);
 
       outputOffset += numRows;
-      chunk.dropRef();
     }
   }
   NIMBLE_CHECK_EQ(outputOffset, totalOutputRows);
+
+  for (size_t chunkIndex = 0; chunkIndex < chunkRanges.size(); ++chunkIndex) {
+    const auto& ranges = chunkRanges[chunkIndex];
+    if (ranges.empty()) {
+      continue;
+    }
+    auto& chunk = outputSegments_[chunkIndex];
+    output->copyRanges(chunk.data.get(), ranges);
+    for (size_t i = 0; i < ranges.size(); ++i) {
+      chunk.dropRef();
+    }
+  }
 
   nextOutputRequest_ = lastReadyOutputRequest_ + 1;
   readyOutputRows_ = 0;

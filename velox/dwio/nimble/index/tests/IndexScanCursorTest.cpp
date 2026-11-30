@@ -417,7 +417,7 @@ TEST_P(IndexScanCursorTest, rejectsChecksumVerificationChangeDuringAScan) {
   auto cursor = makeCursor();
   cursor->setVerifyStreamChecksums(true);
   EXPECT_EQ(cursor->seekToFirst(), std::optional<RowRange>(RowRange{0, 12}));
-  NIMBLE_ASSERT_THROW(
+  NIMBLE_ASSERT_USER_THROW(
       cursor->setVerifyStreamChecksums(false),
       "Stream checksum verification must not change during a scan");
 

@@ -149,17 +149,6 @@ std::vector<std::string> makeFsstStrings(uint32_t numStrings) {
   return strings;
 }
 
-// Returns whether the view behind each of 'views' is destroyed.
-std::vector<bool> isExpired(
-    const std::vector<std::weak_ptr<const EncodingView>>& views) {
-  std::vector<bool> result;
-  result.reserve(views.size());
-  for (const auto& view : views) {
-    result.push_back(view.expired());
-  }
-  return result;
-}
-
 // Returns a Constant encoding of 'numRows' copies of 'value'. Its size does not
 // depend on 'numRows', so it can hold any number of rows.
 std::string encodeConstant(uint32_t numRows, int64_t value) {
@@ -301,15 +290,17 @@ class EncodingViewDecoderTest : public ::testing::Test {
     return buffer;
   }
 
-  // Creates the view of 'encoded' with 'options' and 'inputStringBuffer', as
-  // the factory of a StreamReader creates it. The decoder that calls the
-  // factory keeps 'inputStringBuffer' while the view is bound.
-  std::shared_ptr<const EncodingView> makeView(
+  // Returns the view of 'encoded' with 'options' and 'inputStringBuffer', as
+  // the factory of a StreamReader does: 'view' rebound to 'encoded' when it is
+  // not null and rebinds, or else a new view. The test keeps
+  // 'inputStringBuffer' alive while the view is bound.
+  std::unique_ptr<EncodingView> makeView(
       std::string_view encoded,
-      const velox::BufferPtr& inputStringBuffer,
+      velox::Buffer* inputStringBuffer,
+      std::unique_ptr<EncodingView> view,
       Encoding::Options options) {
-    options.inputStringBuffer = inputStringBuffer.get();
-    return createEncodingView(encoded, pool_.get(), options);
+    options.inputStringBuffer = inputStringBuffer;
+    return rebindEncodingView(std::move(view), encoded, pool_.get(), options);
   }
 
   std::unique_ptr<EncodingViewDecoder> makeDecoder(
@@ -332,18 +323,21 @@ class EncodingViewDecoderTest : public ::testing::Test {
         /*bufferPool=*/nullptr,
         [this](
             std::string_view encoded,
-            const velox::BufferPtr& inputStringBuffer) {
-          return makeView(encoded, inputStringBuffer, Encoding::Options{});
+            velox::Buffer* inputStringBuffer,
+            std::unique_ptr<EncodingView> view) {
+          return makeView(
+              encoded, inputStringBuffer, std::move(view), Encoding::Options{});
         });
   }
 
-  // Returns a decoder whose factory creates views with 'options', and keeps
-  // them in 'views' too, so that a test can ask them what they hold.
+  // Returns a decoder whose factory creates views with 'options', and adds
+  // them to 'views' too, so that a test can ask them what they hold while the
+  // decoder keeps them.
   std::unique_ptr<EncodingViewDecoder> makeDecoder(
       std::span<const std::string_view> chunks,
       std::span<const velox::BufferPtr> chunkBufferHolders,
       const Encoding::Options& options,
-      std::vector<std::shared_ptr<const EncodingView>>& views) {
+      std::vector<const EncodingView*>& views) {
     return std::make_unique<EncodingViewDecoder>(
         chunks,
         chunkBufferHolders,
@@ -351,10 +345,12 @@ class EncodingViewDecoderTest : public ::testing::Test {
         /*bufferPool=*/nullptr,
         [this, options, &views](
             std::string_view encoded,
-            const velox::BufferPtr& inputStringBuffer) {
-          auto view = makeView(encoded, inputStringBuffer, options);
-          views.push_back(view);
-          return view;
+            velox::Buffer* inputStringBuffer,
+            std::unique_ptr<EncodingView> view) {
+          auto result =
+              makeView(encoded, inputStringBuffer, std::move(view), options);
+          views.push_back(result.get());
+          return result;
         });
   }
 
@@ -370,15 +366,21 @@ class EncodingViewDecoderTest : public ::testing::Test {
     return options;
   }
 
-  // Returns a factory that records every view it creates in 'views'.
+  // Returns a factory that adds to 'passedViews' the view that the decoder
+  // passes with each chunk to rebind, or null, and to 'returnedViews' the view
+  // that it returns for the chunk.
   EncodingViewDecoder::EncodingViewFactory makeTrackingFactory(
-      std::vector<std::weak_ptr<const EncodingView>>& views) {
-    return [this, &views](
+      std::vector<const EncodingView*>& passedViews,
+      std::vector<const EncodingView*>& returnedViews) {
+    return [this, &passedViews, &returnedViews](
                std::string_view encoded,
-               const velox::BufferPtr& inputStringBuffer) {
-      auto view = makeView(encoded, inputStringBuffer, Encoding::Options{});
-      views.push_back(view);
-      return view;
+               velox::Buffer* inputStringBuffer,
+               std::unique_ptr<EncodingView> view) {
+      passedViews.push_back(view.get());
+      auto result = makeView(
+          encoded, inputStringBuffer, std::move(view), Encoding::Options{});
+      returnedViews.push_back(result.get());
+      return result;
     };
   }
 
@@ -669,8 +671,11 @@ TEST_F(EncodingViewDecoderTest, rebindRecyclesScratchInTheNewBufferPool) {
       pool_.get(),
       &firstPool,
       [this](
-          std::string_view encoded, const velox::BufferPtr& inputStringBuffer) {
-        return makeView(encoded, inputStringBuffer, Encoding::Options{});
+          std::string_view encoded,
+          velox::Buffer* inputStringBuffer,
+          std::unique_ptr<EncodingView> view) {
+        return makeView(
+            encoded, inputStringBuffer, std::move(view), Encoding::Options{});
       }};
   std::array<int64_t, 5> output{};
   std::array<uint64_t, 1> outputNulls{};
@@ -707,54 +712,164 @@ TEST_F(EncodingViewDecoderTest, rebindRecyclesScratchInTheNewBufferPool) {
   EXPECT_EQ(firstPool.size(), numScratchBuffers);
 }
 
-TEST_F(EncodingViewDecoderTest, releaseDropsViewsUntilRebound) {
+TEST_F(EncodingViewDecoderTest, rebindPassesViewsOfReleasedChunks) {
   const auto first = encode<int64_t>(std::vector<int64_t>{10, 11, 12});
   const auto second = encode<int64_t>(std::vector<int64_t>{20, 21});
-  std::vector<std::weak_ptr<const EncodingView>> views;
+  const auto constant = encodeConstant(/*numRows=*/2, /*value=*/30);
+  std::vector<const EncodingView*> passedViews;
+  std::vector<const EncodingView*> returnedViews;
   EncodingViewDecoder decoder{
       std::array<std::string_view, 2>{first, second},
       /*chunkBufferHolders=*/{},
       pool_.get(),
       /*bufferPool=*/nullptr,
-      makeTrackingFactory(views)};
-  ASSERT_THAT(isExpired(views), ::testing::ElementsAre(false, false));
+      makeTrackingFactory(passedViews, returnedViews)};
+  ASSERT_THAT(passedViews, ::testing::ElementsAre(nullptr, nullptr));
+  ASSERT_EQ(returnedViews.size(), 2);
+  const auto* firstView = returnedViews[0];
+  const auto* secondView = returnedViews[1];
+  std::vector<velox::BufferPtr> stringBuffers;
+  // Reads the next 'numRows' rows, which can span chunks.
+  const auto readNext = [&](uint32_t numRows) {
+    std::vector<int64_t> output(numRows);
+    EXPECT_EQ(
+        decoder.next(
+            numRows,
+            output.data(),
+            /*getOutputNulls=*/nullptr,
+            stringBuffers),
+        numRows);
+    return output;
+  };
 
+  // release() keeps the views, and rebind() passes the view of each chunk to
+  // the factory with the chunk at the same position, which rebinds it.
   decoder.release();
-  EXPECT_THAT(isExpired(views), ::testing::ElementsAre(true, true));
+  decoder.rebind(
+      std::array<std::string_view, 2>{second, first},
+      /*chunkBufferHolders=*/{},
+      /*bufferPool=*/nullptr);
+  EXPECT_THAT(
+      std::span{passedViews}.subspan(2),
+      ::testing::ElementsAre(firstView, secondView));
+  EXPECT_THAT(
+      std::span{returnedViews}.subspan(2),
+      ::testing::ElementsAre(firstView, secondView));
+  EXPECT_THAT(readNext(5), ::testing::ElementsAre(20, 21, 10, 11, 12));
 
+  // rebind() without release() passes the views too. The view of the second
+  // chunk does not rebind to a Constant encoding, so it becomes the spare of
+  // the position, and the chunk gets a new view.
+  passedViews.clear();
+  returnedViews.clear();
+  decoder.rebind(
+      std::array<std::string_view, 2>{first, constant},
+      /*chunkBufferHolders=*/{},
+      /*bufferPool=*/nullptr);
+  EXPECT_THAT(passedViews, ::testing::ElementsAre(firstView, nullptr));
+  ASSERT_EQ(returnedViews.size(), 2);
+  EXPECT_EQ(returnedViews[0], firstView);
+  EXPECT_EQ(returnedViews[1]->encodingType(), EncodingType::Constant);
+  EXPECT_THAT(readNext(5), ::testing::ElementsAre(10, 11, 12, 30, 30));
+
+  // A rebind to fewer chunks drops the views that no chunk takes, so the next
+  // rebind has no view for its second chunk.
+  passedViews.clear();
   decoder.rebind(
       std::array<std::string_view, 1>{second},
       /*chunkBufferHolders=*/{},
       /*bufferPool=*/nullptr);
-  EXPECT_THAT(isExpired(views), ::testing::ElementsAre(true, true, false));
-  EXPECT_EQ(decoder.remainingRows(), 2);
+  decoder.rebind(
+      std::array<std::string_view, 2>{first, second},
+      /*chunkBufferHolders=*/{},
+      /*bufferPool=*/nullptr);
+  EXPECT_THAT(
+      passedViews, ::testing::ElementsAre(firstView, firstView, nullptr));
+  EXPECT_THAT(readNext(5), ::testing::ElementsAre(10, 11, 12, 20, 21));
 }
 
-TEST_F(EncodingViewDecoderTest, failedRebindReleasesViews) {
+TEST_F(EncodingViewDecoderTest, rebindPassesTheSpareViewOfTheChunkEncoding) {
   const auto first = encode<int64_t>(std::vector<int64_t>{10, 11, 12});
   const auto second = encode<int64_t>(std::vector<int64_t>{20, 21});
-  const auto otherType = encode<int32_t>(std::vector<int32_t>{30});
-  std::vector<std::weak_ptr<const EncodingView>> views;
+  const auto constant = encodeConstant(/*numRows=*/2, /*value=*/30);
+  const auto otherConstant = encodeConstant(/*numRows=*/3, /*value=*/40);
+  std::vector<const EncodingView*> passedViews;
+  std::vector<const EncodingView*> returnedViews;
   EncodingViewDecoder decoder{
       std::array<std::string_view, 1>{first},
       /*chunkBufferHolders=*/{},
       pool_.get(),
       /*bufferPool=*/nullptr,
-      makeTrackingFactory(views)};
+      makeTrackingFactory(passedViews, returnedViews)};
+  ASSERT_EQ(returnedViews.size(), 1);
+  const auto* firstView = returnedViews[0];
+  std::vector<velox::BufferPtr> stringBuffers;
+  // Rebinds the decoder to 'chunk' and reads its rows. Returns the view that
+  // the decoder passed to the factory.
+  const auto rebindAndRead = [&](std::string_view chunk,
+                                 const std::vector<int64_t>& expected) {
+    passedViews.clear();
+    returnedViews.clear();
+    decoder.rebind(
+        std::array<std::string_view, 1>{chunk},
+        /*chunkBufferHolders=*/{},
+        /*bufferPool=*/nullptr);
+    std::vector<int64_t> output(expected.size());
+    EXPECT_EQ(
+        decoder.next(
+            static_cast<uint32_t>(output.size()),
+            output.data(),
+            /*getOutputNulls=*/nullptr,
+            stringBuffers),
+        output.size());
+    EXPECT_EQ(output, expected);
+    EXPECT_EQ(passedViews.size(), 1);
+    return passedViews.empty() ? nullptr : passedViews[0];
+  };
 
-  // The last chunk fails after the views of the earlier chunks are created.
+  // The view of the first chunk does not rebind to the Constant chunk, so it
+  // becomes the spare of the position, and the Constant chunk gets a new view.
+  EXPECT_EQ(rebindAndRead(constant, {30, 30}), nullptr);
+  ASSERT_EQ(returnedViews.size(), 1);
+  const auto* constantView = returnedViews[0];
+
+  // A chunk that switches back gets the spare, and the Constant view becomes
+  // the spare in turn.
+  EXPECT_EQ(rebindAndRead(second, {20, 21}), firstView);
+  EXPECT_EQ(rebindAndRead(otherConstant, {40, 40, 40}), constantView);
+  EXPECT_EQ(rebindAndRead(first, {10, 11, 12}), firstView);
+}
+
+TEST_F(EncodingViewDecoderTest, failedRebindDropsViews) {
+  const auto first = encode<int64_t>(std::vector<int64_t>{10, 11, 12});
+  const auto second = encode<int64_t>(std::vector<int64_t>{20, 21});
+  const auto otherType = encode<int32_t>(std::vector<int32_t>{30});
+  std::vector<const EncodingView*> passedViews;
+  std::vector<const EncodingView*> returnedViews;
+  EncodingViewDecoder decoder{
+      std::array<std::string_view, 1>{first},
+      /*chunkBufferHolders=*/{},
+      pool_.get(),
+      /*bufferPool=*/nullptr,
+      makeTrackingFactory(passedViews, returnedViews)};
+
+  // The last chunk fails after the views of the earlier chunks are rebound or
+  // created.
   NIMBLE_ASSERT_FILE_THROW(
       decoder.rebind(
           std::array<std::string_view, 3>{first, second, otherType},
           /*chunkBufferHolders=*/{},
           /*bufferPool=*/nullptr),
       "Encoding chunks of a stream must store the same data type");
-  EXPECT_THAT(isExpired(views), ::testing::ElementsAre(true, true, true, true));
 
+  // A view that failed to rebind can be unusable, so the next rebind gets no
+  // view to rebind.
+  passedViews.clear();
   decoder.rebind(
       std::array<std::string_view, 1>{second},
       /*chunkBufferHolders=*/{},
       /*bufferPool=*/nullptr);
+  EXPECT_THAT(passedViews, ::testing::ElementsAre(nullptr));
   EXPECT_EQ(decoder.remainingRows(), 2);
 }
 
@@ -767,9 +882,12 @@ TEST_F(EncodingViewDecoderTest, rebindUsesConstructorFactory) {
       /*chunkBufferHolders=*/{},
       pool_.get(),
       /*bufferPool=*/nullptr,
-      [&](std::string_view encoded, const velox::BufferPtr& inputStringBuffer) {
+      [&](std::string_view encoded,
+          velox::Buffer* inputStringBuffer,
+          std::unique_ptr<EncodingView> view) {
         ++numViews;
-        return makeView(encoded, inputStringBuffer, Encoding::Options{});
+        return makeView(
+            encoded, inputStringBuffer, std::move(view), Encoding::Options{});
       }};
   ASSERT_EQ(numViews, 1);
 
@@ -1036,7 +1154,7 @@ TEST_F(EncodingViewDecoderTest, keepsDecompressedStringsAfterTheDecoder) {
     // No buffer holds the chunk, and the view's decompressed payload holds
     // the strings, which the view passes to the read, so the output holds the
     // payload, with no copy.
-    std::vector<std::shared_ptr<const EncodingView>> views;
+    std::vector<const EncodingView*> views;
     const std::array<std::string_view, 1> chunks{stream};
     auto decoder = makeDecoder(
         chunks, /*chunkBufferHolders=*/{}, Encoding::Options{}, views);
@@ -1280,7 +1398,7 @@ TEST_F(EncodingViewDecoderTest, retainsStringsOfEveryEncoding) {
                 holders.back()->as<char>(), holders.back()->size());
           }
           {
-            std::vector<std::shared_ptr<const EncodingView>> views;
+            std::vector<const EncodingView*> views;
             auto decoder = makeDecoder(
                 chunks,
                 holdsChunks ? std::span<const velox::BufferPtr>{holders}
@@ -1391,8 +1509,9 @@ DEBUG_ONLY_TEST_F(
       /*bufferPool=*/nullptr,
       [this](
           std::string_view encoded,
-          const velox::BufferPtr& /*inputStringBuffer*/) {
-        return std::make_shared<OutsideBufferView>(encoded, pool_.get());
+          velox::Buffer* /*inputStringBuffer*/,
+          std::unique_ptr<EncodingView> /*view*/) {
+        return std::make_unique<OutsideBufferView>(encoded, pool_.get());
       }};
   const std::array<RowRange, 1> ranges{{{0, 2}}};
   std::array<std::string_view, 2> output{};
@@ -1465,7 +1584,7 @@ TEST_F(EncodingViewDecoderTest, holdsBufferThatFsstViewsDecodeReadInto) {
     std::vector<std::string_view> output(values.size());
     std::vector<velox::BufferPtr> stringBuffers;
     {
-      std::vector<std::shared_ptr<const EncodingView>> views;
+      std::vector<const EncodingView*> views;
       auto decoder =
           makeDecoder(chunks, /*chunkBufferHolders=*/{}, options, views);
       const std::array<RowRange, 1> ranges{{{0, kNumStrings}}};
@@ -1494,7 +1613,7 @@ TEST_F(EncodingViewDecoderTest, holdsBufferThatFsstViewsDecodeReadInto) {
     std::vector<std::string_view> output(rows.size());
     std::vector<velox::BufferPtr> stringBuffers;
     {
-      std::vector<std::shared_ptr<const EncodingView>> views;
+      std::vector<const EncodingView*> views;
       auto decoder =
           makeDecoder(chunks, /*chunkBufferHolders=*/{}, options, views);
       EXPECT_EQ(
@@ -1530,7 +1649,7 @@ TEST_F(EncodingViewDecoderTest, holdsBuffersOfTrivialAndCachedFsstChunks) {
   std::vector<std::string_view> output(values.size());
   std::vector<velox::BufferPtr> stringBuffers;
   {
-    std::vector<std::shared_ptr<const EncodingView>> views;
+    std::vector<const EncodingView*> views;
     auto decoder = makeDecoder(chunks, holders, sharedBufferOptions(), views);
     const std::array<RowRange, 1> ranges{
         {{0, static_cast<uint32_t>(values.size())}}};
@@ -1565,7 +1684,7 @@ TEST_F(EncodingViewDecoderTest, dropsStringStateAfterEachRead) {
   const std::array<velox::BufferPtr, 2> holders{holder, nullptr};
   const std::array<std::string_view, 2> chunks{
       std::string_view{holder->as<char>(), holder->size()}, fsst};
-  std::vector<std::shared_ptr<const EncodingView>> views;
+  std::vector<const EncodingView*> views;
   auto decoder = makeDecoder(chunks, holders, sharedBufferOptions(), views);
   {
     // The Trivial view passes the holder of its chunk, and the FSST view the
@@ -1629,7 +1748,7 @@ TEST_F(EncodingViewDecoderTest, holdsBufferThatNullableFsstViewsDecodeInto) {
   std::vector<velox::BufferPtr> stringBuffers;
   {
     // The Nullable view passes the read's addStringBuffer to its FSST child.
-    std::vector<std::shared_ptr<const EncodingView>> views;
+    std::vector<const EncodingView*> views;
     auto decoder = makeDecoder(
         chunks, /*chunkBufferHolders=*/{}, sharedBufferOptions(), views);
     const std::array<RowRange, 1> ranges{{{0, kNumRows}}};
