@@ -2329,7 +2329,6 @@ VectorPtr createDictionaryVector(
       "Only int32 indices are supported for arrow conversion");
   auto indices = wrapInBufferView(
       arrowArray.buffers[1], arrowArray.length * sizeof(vector_size_t));
-  auto type = importFromArrow(*arrowSchema.dictionary);
   auto wrapped = importFromArrowImpl(
       *arrowSchema.dictionary, *arrowArray.dictionary, pool, isViewer);
   return BaseVector::wrapInDictionary(
