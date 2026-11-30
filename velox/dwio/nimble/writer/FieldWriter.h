@@ -486,6 +486,11 @@ class FieldWriterContext {
           std::move(statsCollectors_[id]));
     }
 
+    for (auto id : slidingWindowArrayNodeIds()) {
+      statsCollectors_[id] = DeduplicatedStatisticsCollector::wrap(
+          std::move(statsCollectors_[id]));
+    }
+
     // Wrap shared stats collector for flatmap nodes last to fully protected
     // concurrent stats updates across flatmap value writers.
     wrapSharedStatsCollector(type, false);
