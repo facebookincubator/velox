@@ -125,8 +125,7 @@ __global__ void vectorDistanceKernel(
     int32_t* sizeMismatch) {
   const auto lane = static_cast<int>(threadIdx.x % kWarpSize);
   const auto firstRow =
-      (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) /
-      kWarpSize;
+      (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / kWarpSize;
   const auto rowStride =
       static_cast<int64_t>(gridDim.x) * blockDim.x / kWarpSize;
   bool mismatch{false};

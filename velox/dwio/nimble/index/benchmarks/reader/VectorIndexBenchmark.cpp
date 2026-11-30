@@ -442,7 +442,8 @@ class VectorIndexBenchmark {
 
   // Prints the complete configuration and serialized index size.
   void printConfiguration() const {
-    const auto indexParameters = options_.indexType == VectorIndexType::kHnswSq8 ||
+    const auto indexParameters =
+        options_.indexType == VectorIndexType::kHnswSq8 ||
             options_.indexType == VectorIndexType::kCagra
         ? fmt::format("hnsw_search_depth={}", options_.hnswSearchDepth)
         : fmt::format(

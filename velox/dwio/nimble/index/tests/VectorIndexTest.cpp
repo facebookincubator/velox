@@ -2553,10 +2553,11 @@ TEST_F(VectorIndexTest, gpuSearchMatchesCpu) {
       TestParam{VectorIndexType::kIvfPq, VectorDistanceMetric::kL2, 0.8},
   };
   for (const auto& param : testParams) {
-    SCOPED_TRACE(fmt::format(
-        "indexType={}, metric={}",
-        static_cast<int>(param.indexType),
-        static_cast<int>(param.metric)));
+    SCOPED_TRACE(
+        fmt::format(
+            "indexType={}, metric={}",
+            static_cast<int>(param.indexType),
+            static_cast<int>(param.metric)));
     const auto reader = readIndex(writeIndexFromVectors(
         makeConfig(param.indexType, param.metric, kDimensions, kNumPartitions),
         data));
@@ -2801,7 +2802,8 @@ TEST_F(VectorIndexTest, gpuCagraAppliesRowSelection) {
           .numQueries = 1,
           .queryVectors = query,
           .numNeighbors = kNumNeighbors,
-          .searchOptions = std::make_shared<VectorIndex::HnswSearchOptions>(128),
+          .searchOptions =
+              std::make_shared<VectorIndex::HnswSearchOptions>(128),
           .rowSelection = selections[selectionIndex],
           .useGpu = useGpu,
       });
@@ -2891,7 +2893,8 @@ TEST_F(VectorIndexTest, gpuHnswAppliesRowSelection) {
           .numQueries = 1,
           .queryVectors = query,
           .numNeighbors = kNumNeighbors,
-          .searchOptions = std::make_shared<VectorIndex::HnswSearchOptions>(128),
+          .searchOptions =
+              std::make_shared<VectorIndex::HnswSearchOptions>(128),
           .rowSelection = selections[selectionIndex],
           .useGpu = useGpu,
       });
@@ -3230,8 +3233,8 @@ TEST_F(VectorIndexTest, gpuRaBitQSearchAgreesWithCpu) {
   const auto data = generateRandomVectors(kNumVectors, kDimensions);
   const auto queries =
       generateRandomVectors(kNumQueries, kDimensions, /*seed=*/99);
-  const auto reader = readIndex(writeIndexFromVectors(
-      makeConfig(VectorIndexType::kIvfRaBitQ), data));
+  const auto reader = readIndex(
+      writeIndexFromVectors(makeConfig(VectorIndexType::kIvfRaBitQ), data));
   const auto options = std::make_shared<VectorIndex::IvfSearchOptions>(8);
   const auto search = [&](bool useGpu) {
     return reader->search({
@@ -3343,8 +3346,8 @@ TEST_F(VectorIndexTest, gpuNewIndexesAreThreadSafe) {
   };
   for (const auto& testCase : cases) {
     SCOPED_TRACE(static_cast<int>(testCase.indexType));
-    const auto reader = readIndex(
-        writeIndexFromVectors(makeConfig(testCase.indexType), data));
+    const auto reader =
+        readIndex(writeIndexFromVectors(makeConfig(testCase.indexType), data));
     const auto search = [&] {
       return reader->search({
           .numQueries = kNumQueries,

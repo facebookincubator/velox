@@ -170,9 +170,7 @@ std::unique_ptr<faiss::Index> createFaissIndex(
   }
   if (config.indexType == VectorIndexType::kCagra) {
     auto index = std::make_unique<faiss::IndexHNSWCagra>(
-        dimensions,
-        static_cast<int>(config.hnswNumConnections),
-        faissMetric);
+        dimensions, static_cast<int>(config.hnswNumConnections), faissMetric);
     index->hnsw.efConstruction = kHnswConstructionSearchDepth;
     return index;
   }

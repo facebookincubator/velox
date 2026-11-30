@@ -247,8 +247,8 @@ std::shared_ptr<const GpuVectorIndex> GpuVectorIndex::create(
       std::vector<float> vectors(
           static_cast<size_t>(numVectors) * static_cast<size_t>(dimensions));
       ivf->reconstruct_n(0, numVectors, vectors.data());
-      auto nLists = static_cast<uint32_t>(
-          std::min<int64_t>(ivf->nlist, numVectors));
+      auto nLists =
+          static_cast<uint32_t>(std::min<int64_t>(ivf->nlist, numVectors));
       auto bits = static_cast<uint32_t>(ivf->rabitq.nb_bits);
       if (bits < 1) {
         bits = 1;
@@ -262,8 +262,7 @@ std::shared_ptr<const GpuVectorIndex> GpuVectorIndex::create(
       params.bits_per_dim = bits;
       auto dataset = raft::make_host_matrix_view<const float, int64_t>(
           vectors.data(), numVectors, static_cast<int64_t>(dimensions));
-      auto built =
-          cuvs::neighbors::ivf_rabitq::build(handle, params, dataset);
+      auto built = cuvs::neighbors::ivf_rabitq::build(handle, params, dataset);
       auto raBitQ =
           std::make_unique<IvfRaBitQIndex>(std::move(built), nLists, bits);
       return std::shared_ptr<const GpuVectorIndex>(
@@ -305,8 +304,7 @@ GpuVectorIndex::GpuVectorIndex(
       cagraDegree_{cagraDegree},
       raBitQ_{std::move(raBitQ)} {
   NIMBLE_CHECK(
-      index_ != nullptr || raBitQ_ != nullptr,
-      "GPU vector index is empty");
+      index_ != nullptr || raBitQ_ != nullptr, "GPU vector index is empty");
 }
 
 GpuVectorIndex::~GpuVectorIndex() {
@@ -356,8 +354,8 @@ bool GpuVectorIndex::search(
           cudaMemcpyHostToDevice,
           stream));
       cuvs::neighbors::ivf_rabitq::search_params searchParams;
-      searchParams.n_probes = static_cast<uint32_t>(std::min<size_t>(
-          params.nprobe, raBitQ_->nLists));
+      searchParams.n_probes = static_cast<uint32_t>(
+          std::min<size_t>(params.nprobe, raBitQ_->nLists));
       searchParams.mode = raBitQ_->bitsPerDim <= 1
           ? cuvs::neighbors::ivf_rabitq::search_mode::LUT16
           : cuvs::neighbors::ivf_rabitq::search_mode::QUANT4;
@@ -440,8 +438,8 @@ std::unique_ptr<faiss::Index> buildGpuCagraIndex(
       numConnections < 1) {
     return nullptr;
   }
-  const auto graphDegree = cappedGraphDegree(
-      static_cast<size_t>(numConnections) * 2, numVectors);
+  const auto graphDegree =
+      cappedGraphDegree(static_cast<size_t>(numConnections) * 2, numVectors);
   if (graphDegree < 4) {
     return nullptr;
   }

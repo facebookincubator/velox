@@ -580,8 +580,7 @@ const VectorIndex::HnswSearchOptions* gpuGraphSearchOptions(
       (indexType != VectorIndexType::kHnswSq8 &&
        indexType != VectorIndexType::kCagra) ||
       !GpuVectorIndex::supports(indexType) ||
-      config.searchOptions->kind() !=
-          VectorIndex::SearchOptions::Kind::kHnsw) {
+      config.searchOptions->kind() != VectorIndex::SearchOptions::Kind::kHnsw) {
     return nullptr;
   }
   const auto* options =

@@ -255,7 +255,10 @@ if(VELOX_ENABLE_FAISS)
     )
     if(faiss_SOURCE_DIR)
       target_include_directories(
-        velox_exec_VectorSearchJoinGpuTest BEFORE PRIVATE "${faiss_SOURCE_DIR}")
+        velox_exec_VectorSearchJoinGpuTest
+        BEFORE
+        PRIVATE "${faiss_SOURCE_DIR}"
+      )
     endif()
   endif()
 endif()
