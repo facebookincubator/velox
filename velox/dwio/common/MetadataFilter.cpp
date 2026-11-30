@@ -70,7 +70,7 @@ class MetadataFilter::LeafNode : public Node {
 
 struct MetadataFilter::ConditionNode : Node {
   static std::unique_ptr<Node> create(
-      bool conjuction,
+      bool conjunction,
       std::vector<std::unique_ptr<Node>> args);
 
   static std::unique_ptr<Node> fromExpression(
@@ -180,22 +180,14 @@ std::unique_ptr<MetadataFilter::Node> MetadataFilter::ConditionNode::create(
   return std::make_unique<OrNode>(std::move(args));
 }
 
-namespace {
-
-const core::CallTypedExpr* asCall(const core::ITypedExpr* expr) {
-  return dynamic_cast<const core::CallTypedExpr*>(expr);
-}
-
-} // namespace
-
 std::unique_ptr<MetadataFilter::Node> MetadataFilter::Node::fromExpression(
     const core::ITypedExpr& expr,
     core::ExpressionEvaluator* evaluator,
     bool negated) {
-  auto* call = asCall(&expr);
-  if (!call) {
+  if (!expr.isCallKind()) {
     return nullptr;
   }
+  const auto* call = expr.asUnchecked<core::CallTypedExpr>();
   if (call->name() == expression::kAnd) {
     return ConditionNode::fromExpression(
         call->inputs(), evaluator, true, negated);
@@ -204,13 +196,13 @@ std::unique_ptr<MetadataFilter::Node> MetadataFilter::Node::fromExpression(
     return ConditionNode::fromExpression(
         call->inputs(), evaluator, false, negated);
   }
-  if (call->name() == "not") {
+  const auto& parser = exec::ExprToSubfieldFilterParser::getInstance();
+  if (parser->isNegation(*call)) {
     return fromExpression(*call->inputs()[0], evaluator, !negated);
   }
   try {
     auto subfieldAndFilter =
-        exec::ExprToSubfieldFilterParser::getInstance()
-            ->leafCallToSubfieldFilter(*call, evaluator, negated);
+        parser->toSubfieldFilter(*call, evaluator, negated);
     if (!subfieldAndFilter.has_value()) {
       return nullptr;
     }
