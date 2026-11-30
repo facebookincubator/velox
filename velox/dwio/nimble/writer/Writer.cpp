@@ -1440,6 +1440,14 @@ DictionaryConfigs collectDictionaryConfigs(
   for (const auto& columnDictionary : dictionaryEncodingConfig.columns) {
     const auto subfield = parseValueStreamSubfield(columnDictionary.fieldPath);
     const auto& fieldType = resolveValueStreamSubfield(type, subfield);
+
+    // Hybrid FlatMap splits a column's values into one stream per group, while
+    // a shared dictionary configuration targets a single stream.
+    NIMBLE_USER_CHECK(
+        !context.hasHybridFlatMapNodeId(
+            type.childByName(subfield.baseName())->id()),
+        "Shared dictionary column cannot target a Hybrid FlatMap column: {}.",
+        columnDictionary.fieldPath);
     const auto& valueType =
         resolveDictionaryValueType(fieldType, columnDictionary.fieldPath);
     const auto valueNodeId = static_cast<uint32_t>(valueType.id());
@@ -1587,6 +1595,9 @@ void configureAddedType(
             flatMapKeyEncodingLayouts) {
   if (type.kind() == Kind::Row) {
     streamContext(type.asRow().nullsDescriptor()).setIsNullStream(true);
+  } else if (type.kind() == Kind::HybridFlatMap) {
+    streamContext(type.asHybridFlatMap().nullsDescriptor())
+        .setIsNullStream(true);
   } else if (type.kind() == Kind::FlatMap) {
     streamContext(type.asFlatMap().nullsDescriptor()).setIsNullStream(true);
     FlatmapEncodingLayoutContext::KeyEncodingMap keyEncodings;
@@ -1701,6 +1712,9 @@ std::unique_ptr<FieldWriter> createRootFieldWriter(
     }
   }
 
+  context.addHybridFlatMapColumns(
+      *type, context.options().hybridFlatMapColumns);
+
   if (context.options().enableStatsCollection) {
     context.initStatsCollectors(type);
   }
@@ -1750,20 +1764,6 @@ void initializeEncodingLayouts(
     streamContext(builder.descriptor()).setEncoding(*encodingLayout); \
   }
 
-    if (typeBuilder.kind() == Kind::FlatMap) {
-      if (encodingLayoutTree.schemaKind() == Kind::Map) {
-        // Schema evolution - If a map is converted to flatmap, we should not
-        // fail, but also not try to replay captured encodings.
-        return;
-      }
-      NIMBLE_CHECK_EQ(
-          encodingLayoutTree.schemaKind(),
-          Kind::FlatMap,
-          "Incompatible encoding layout node. Expecting flatmap node.");
-      const auto& mapBuilder = typeBuilder.asFlatMap();
-      SET_STREAM_CONTEXT(mapBuilder, nullsDescriptor, FlatMap::NullsStream);
-      return;
-    }
     switch (typeBuilder.kind()) {
       case Kind::Scalar: {
         NIMBLE_CHECK_EQ(
@@ -1911,11 +1911,48 @@ void initializeEncodingLayouts(
         break;
       }
       case Kind::FlatMap: {
-        NIMBLE_UNREACHABLE("Flatmap handled already");
+        if (encodingLayoutTree.schemaKind() == Kind::Map) {
+          // Schema evolution - If a map is converted to flatmap, we should not
+          // fail, but also not try to replay captured encodings.
+          return;
+        }
+        NIMBLE_CHECK_EQ(
+            encodingLayoutTree.schemaKind(),
+            Kind::FlatMap,
+            "Incompatible encoding layout node. Expecting flatmap node.");
+        const auto& mapBuilder = typeBuilder.asFlatMap();
+        SET_STREAM_CONTEXT(mapBuilder, nullsDescriptor, FlatMap::NullsStream);
+        break;
       }
       case Kind::HybridFlatMap: {
-        NIMBLE_UNSUPPORTED(
-            "Hybrid FlatMap is supported only by the serialized-value writer.");
+        // Schema evolution: the layout was captured while the column was a
+        // MAP. No MAP stream matches a Hybrid FlatMap stream. The column has no
+        // lengths or keys stream, and each group holds its values key by key
+        // instead of row by row. So the writer picks the column's encodings.
+        if (encodingLayoutTree.schemaKind() == Kind::Map) {
+          return;
+        }
+        NIMBLE_CHECK_EQ(
+            encodingLayoutTree.schemaKind(),
+            Kind::HybridFlatMap,
+            "Incompatible encoding layout node. Expecting Hybrid FlatMap node.");
+        const auto& hybridMapBuilder = typeBuilder.asHybridFlatMap();
+        SET_STREAM_CONTEXT(
+            hybridMapBuilder, nullsDescriptor, FlatMap::NullsStream);
+        if (encodingLayoutTree.childrenCount() > 0) {
+          NIMBLE_CHECK_EQ(
+              encodingLayoutTree.childrenCount(),
+              1,
+              "Invalid encoding layout tree. Hybrid FlatMap node should have exactly one child.");
+          // The groups share one value type, so the layout's child applies to
+          // the value subtree of each group.
+          for (size_t i = 0; i < hybridMapBuilder.groupCount(); ++i) {
+            initializeEncodingLayouts(
+                hybridMapBuilder.groupAt(i).valueType,
+                encodingLayoutTree.child(0));
+          }
+        }
+        break;
       }
     }
 #undef SET_STREAM_CONTEXT
@@ -2296,6 +2333,13 @@ void Writer::checkTopLevelNulls(const velox::VectorPtr& input) {
     NIMBLE_USER_CHECK(
         !batchHasTopLevelNulls,
         "Nimble files with chunk stats cannot contain top-level null rows");
+  }
+  // The Hybrid FlatMap batch reader rejects the scatter bitmap that top-level
+  // null rows produce.
+  if (!context_->options().hybridFlatMapColumns.empty()) {
+    NIMBLE_USER_CHECK(
+        !batchHasTopLevelNulls,
+        "Nimble files with Hybrid FlatMap columns cannot contain top-level null rows");
   }
   hasTopLevelNulls_ = hasTopLevelNulls_ || batchHasTopLevelNulls;
 }
