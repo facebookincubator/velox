@@ -44,10 +44,11 @@ struct GpuLocalVectorIndexOptions {
 /// and cuVS. kFlat, kIvfFlat, kIvfSq and kCagra indexes are copied to the
 /// device as they are: the first three by cuVS-backed cloning, and kCagra from
 /// its stored IndexHNSWCagra. A kHnswSq index is the one type rebuilt, as a
-/// CAGRA graph over its reconstructed embeddings, so its scores come from
-/// full-precision embeddings rather than the 8-bit codes. 'hnsw.efSearch' is
-/// CAGRA's intermediate result count. Searches on one device run one at a
-/// time. Throws if 'options.device' is not a CUDA device.
+/// CAGRA graph over its decoded embeddings. The CPU SQ8 path scores the same
+/// decoded floats, so scores match, but the graph can return different
+/// neighbors. 'hnsw.efSearch' is CAGRA's intermediate result count. Searches
+/// on one device run one at a time. Throws if 'options.device' is not a CUDA
+/// device.
 std::shared_ptr<const LocalVectorIndexAccelerator>
 makeGpuLocalVectorIndexAccelerator(
     const GpuLocalVectorIndexOptions& options = {});

@@ -292,7 +292,8 @@ class VectorIndexTest : public ::testing::Test {
       uint32_t dimensions,
       uint32_t numNeighbors,
       uint32_t numProbes,
-      VectorDistanceMetric metric) {
+      VectorDistanceMetric metric,
+      bool useGpu = false) {
     const auto numData = dataVectors.size() / dimensions;
     const auto numQueries = queryVectors.size() / dimensions;
 
@@ -379,6 +380,7 @@ class VectorIndexTest : public ::testing::Test {
           .numNeighbors = numNeighbors,
           .searchOptions =
               std::make_shared<VectorIndex::IvfSearchOptions>(numProbes),
+          .useGpu = useGpu,
       };
       const auto searchResult = reader->search(searchConfig);
       const auto results = searchResult.results(0);
@@ -2525,10 +2527,18 @@ double meanRowIdOverlap(
   return totalOverlap / static_cast<double>(expected.numQueries());
 }
 
-TEST_F(VectorIndexTest, gpuSearchMatchesCpu) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
+// Tests that need a GPU. The fixture skips them once, in SetUp().
+class VectorIndexGpuTest : public VectorIndexTest {
+ protected:
+  void SetUp() override {
+    VectorIndexTest::SetUp();
+    if (!VectorIndex::gpuSearchAvailable()) {
+      GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
+    }
   }
+};
+
+TEST_F(VectorIndexGpuTest, gpuSearchMatchesCpu) {
   struct TestParam {
     VectorIndexType indexType;
     VectorDistanceMetric metric;
@@ -2595,11 +2605,7 @@ TEST_F(VectorIndexTest, gpuSearchMatchesCpu) {
   }
 }
 
-TEST_F(VectorIndexTest, gpuIvfPqReturnsShortResults) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
-
+TEST_F(VectorIndexGpuTest, gpuIvfPqReturnsShortResults) {
   constexpr uint32_t kNumVectors{1'024};
   constexpr uint32_t kNumNearVectors{256};
   constexpr uint32_t kDimensions{8};
@@ -2637,10 +2643,7 @@ TEST_F(VectorIndexTest, gpuIvfPqReturnsShortResults) {
   }
 }
 
-TEST_F(VectorIndexTest, gpuSearchAppliesRowSelection) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuSearchAppliesRowSelection) {
   constexpr uint32_t kNumVectors{500};
   constexpr uint32_t kNumNeighbors{20};
   const auto data = generateRandomVectors(kNumVectors, kDimensions);
@@ -2688,10 +2691,7 @@ TEST_F(VectorIndexTest, gpuSearchAppliesRowSelection) {
   }
 }
 
-TEST_F(VectorIndexTest, gpuSearchFallsBackToCpu) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuSearchFallsBackToCpu) {
   constexpr uint32_t kNumVectors{500};
   const auto data = generateRandomVectors(kNumVectors, kDimensions);
   const auto query = generateRandomVectors(1, kDimensions, /*seed=*/99);
@@ -2734,10 +2734,7 @@ TEST_F(VectorIndexTest, gpuSearchFallsBackToCpu) {
   EXPECT_TRUE(usedGpu(VectorIndexType::kIvfFlat, ivfOptions, true));
 }
 
-TEST_F(VectorIndexTest, gpuCagraSearchAgreesWithCpu) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuCagraSearchAgreesWithCpu) {
   constexpr uint32_t kNumVectors{1'000};
   constexpr uint32_t kNumQueries{20};
   constexpr uint32_t kNumNeighbors{10};
@@ -2775,10 +2772,7 @@ TEST_F(VectorIndexTest, gpuCagraSearchAgreesWithCpu) {
   }
 }
 
-TEST_F(VectorIndexTest, gpuCagraAppliesRowSelection) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuCagraAppliesRowSelection) {
   constexpr uint32_t kNumVectors{500};
   constexpr uint32_t kNumNeighbors{10};
   const auto data = generateRandomVectors(kNumVectors, kDimensions);
@@ -2825,10 +2819,7 @@ TEST_F(VectorIndexTest, gpuCagraAppliesRowSelection) {
   }
 }
 
-TEST_F(VectorIndexTest, gpuHnswSearchAgreesWithCpu) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuHnswSearchAgreesWithCpu) {
   constexpr uint32_t kNumVectors{500};
   constexpr uint32_t kNumQueries{20};
   constexpr uint32_t kNumNeighbors{10};
@@ -2866,10 +2857,7 @@ TEST_F(VectorIndexTest, gpuHnswSearchAgreesWithCpu) {
   }
 }
 
-TEST_F(VectorIndexTest, gpuHnswAppliesRowSelection) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuHnswAppliesRowSelection) {
   constexpr uint32_t kNumVectors{500};
   constexpr uint32_t kNumNeighbors{10};
   const auto data = generateRandomVectors(kNumVectors, kDimensions);
@@ -2919,10 +2907,7 @@ TEST_F(VectorIndexTest, gpuHnswAppliesRowSelection) {
 // The probed partition holds fewer vectors than requested, so the search
 // returns fewer results. cuVS leaves the unfilled slots in an unspecified
 // state, which must neither fail the row ID validation nor reach the results.
-TEST_F(VectorIndexTest, gpuSearchShortResults) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuSearchShortResults) {
   constexpr uint32_t kNumVectors{1'000};
   constexpr uint32_t kNumQueries{20};
   constexpr uint32_t kNumPartitions{16};
@@ -2988,10 +2973,7 @@ TEST_F(VectorIndexTest, gpuSearchShortResults) {
   }
 }
 
-TEST_F(VectorIndexTest, gpuIvfPqCandidateBufferLimit) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuIvfPqCandidateBufferLimit) {
   constexpr uint32_t kNumVectors{1'000};
   constexpr uint32_t kNumPartitions{16};
   constexpr uint32_t kNumNeighbors{257};
@@ -3035,10 +3017,7 @@ TEST_F(VectorIndexTest, gpuIvfPqCandidateBufferLimit) {
 }
 
 // A row selection that passes few or no rows leaves most slots unfilled.
-TEST_F(VectorIndexTest, gpuSearchShortResultsWithRowSelection) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuSearchShortResultsWithRowSelection) {
   constexpr uint32_t kNumVectors{1'000};
   constexpr uint32_t kNumNeighbors{300};
   constexpr uint32_t kNumPartitions{16};
@@ -3090,10 +3069,7 @@ TEST_F(VectorIndexTest, gpuSearchShortResultsWithRowSelection) {
 // RaBitQ stays on the CPU where the pinned cuVS search fails: a partition too
 // large for the kernel's shared memory, and a large Top-K that probes only
 // some partitions.
-TEST_F(VectorIndexTest, gpuRaBitQLargePartitionsAndTopK) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuRaBitQLargePartitionsAndTopK) {
   {
     constexpr uint32_t kNumVectors{100'000};
     const auto data = generateRandomVectors(kNumVectors, kDimensions);
@@ -3158,10 +3134,7 @@ TEST_F(VectorIndexTest, gpuRaBitQLargePartitionsAndTopK) {
 }
 
 // A wide CAGRA graph still searches for a single query.
-TEST_F(VectorIndexTest, gpuWideCagraGraphSingleQuery) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuWideCagraGraphSingleQuery) {
   constexpr uint32_t kNumVectors{2'000};
   constexpr uint32_t kNumNeighbors{10};
   const auto data = generateRandomVectors(kNumVectors, kDimensions);
@@ -3192,10 +3165,7 @@ TEST_F(VectorIndexTest, gpuWideCagraGraphSingleQuery) {
 }
 
 // CAGRA searches up to 1,024 neighbors on the GPU, as the local vector index.
-TEST_F(VectorIndexTest, gpuCagraNeighborLimit) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuCagraNeighborLimit) {
   constexpr uint32_t kNumVectors{2'000};
   const auto data = generateRandomVectors(kNumVectors, kDimensions);
   const auto query = generateRandomVectors(1, kDimensions, /*seed=*/99);
@@ -3223,18 +3193,16 @@ TEST_F(VectorIndexTest, gpuCagraNeighborLimit) {
   }
 }
 
-TEST_F(VectorIndexTest, gpuRaBitQSearchAgreesWithCpu) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuRaBitQSearchAgreesWithCpu) {
   constexpr uint32_t kNumVectors{500};
   constexpr uint32_t kNumQueries{20};
   constexpr uint32_t kNumNeighbors{10};
   const auto data = generateRandomVectors(kNumVectors, kDimensions);
   const auto queries =
       generateRandomVectors(kNumQueries, kDimensions, /*seed=*/99);
-  const auto reader = readIndex(
-      writeIndexFromVectors(makeConfig(VectorIndexType::kIvfRaBitQ), data));
+  const auto written =
+      writeIndexFromVectors(makeConfig(VectorIndexType::kIvfRaBitQ), data);
+  const auto reader = readIndex(written);
   const auto options = std::make_shared<VectorIndex::IvfSearchOptions>(8);
   const auto search = [&](bool useGpu) {
     return reader->search({
@@ -3255,12 +3223,32 @@ TEST_F(VectorIndexTest, gpuRaBitQSearchAgreesWithCpu) {
   }
   // The GPU index is a cuVS IVF-RaBitQ index of the decoded vectors.
   EXPECT_GE(meanRowIdOverlap(gpuResults, cpuResults), 0.2);
+
+  // Recall against exact neighbors for each path. Probing all partitions
+  // leaves only quantization error.
+  const auto cpuRecall = computeRecall(
+      written,
+      data,
+      queries,
+      kDimensions,
+      kNumNeighbors,
+      /*numProbes=*/8,
+      VectorDistanceMetric::kL2,
+      /*useGpu=*/false);
+  const auto gpuRecall = computeRecall(
+      written,
+      data,
+      queries,
+      kDimensions,
+      kNumNeighbors,
+      /*numProbes=*/8,
+      VectorDistanceMetric::kL2,
+      /*useGpu=*/true);
+  LOG(INFO) << "RaBitQ CPU: " << cpuRecall.debugString()
+            << "; GPU: " << gpuRecall.debugString();
 }
 
-TEST_F(VectorIndexTest, gpuRaBitQStaysOnCpu) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuRaBitQStaysOnCpu) {
   constexpr uint32_t kNumVectors{500};
   constexpr uint32_t kNumNeighbors{10};
   const auto data = generateRandomVectors(kNumVectors, kDimensions);
@@ -3319,10 +3307,7 @@ TEST_F(VectorIndexTest, gpuRaBitQStaysOnCpu) {
   }
 }
 
-TEST_F(VectorIndexTest, gpuNewIndexesAreThreadSafe) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuNewIndexesAreThreadSafe) {
   constexpr uint32_t kNumVectors{500};
   constexpr uint32_t kNumQueries{8};
   constexpr int kNumThreads{4};
@@ -3371,10 +3356,7 @@ TEST_F(VectorIndexTest, gpuNewIndexesAreThreadSafe) {
   }
 }
 
-TEST_F(VectorIndexTest, gpuSearchIsThreadSafe) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuSearchIsThreadSafe) {
   constexpr uint32_t kNumVectors{2'000};
   constexpr uint32_t kNumQueries{16};
   constexpr int kNumThreads{8};
@@ -3404,10 +3386,7 @@ TEST_F(VectorIndexTest, gpuSearchIsThreadSafe) {
   }
 }
 
-TEST_F(VectorIndexTest, gpuIvfFiltersWithFewerRowsThanRequested) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuIvfFiltersWithFewerRowsThanRequested) {
   constexpr uint32_t kNumVectors{12'000};
   const auto data = generateRandomVectors(kNumVectors, kDimensions);
   const auto query = generateRandomVectors(1, kDimensions, /*seed=*/99);
@@ -3442,10 +3421,7 @@ TEST_F(VectorIndexTest, gpuIvfFiltersWithFewerRowsThanRequested) {
   }
 }
 
-TEST_F(VectorIndexTest, gpuIvfReturnsScoreOrderedResults) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuIvfReturnsScoreOrderedResults) {
   constexpr uint32_t kNumVectors{12'000};
   constexpr uint32_t kNumQueries{19};
   constexpr uint32_t kNumNeighbors{1'025};
@@ -3478,10 +3454,7 @@ TEST_F(VectorIndexTest, gpuIvfReturnsScoreOrderedResults) {
   }
 }
 
-TEST_F(VectorIndexTest, gpuRaBitQFallsBackForLargePartialSearch) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuRaBitQFallsBackForLargePartialSearch) {
   constexpr uint32_t kNumVectors{1'024};
   constexpr uint32_t kQueriedPartitionSize{32};
   auto data = generateRandomVectors(kNumVectors, kDimensions);
@@ -3517,10 +3490,7 @@ TEST_F(VectorIndexTest, gpuRaBitQFallsBackForLargePartialSearch) {
   EXPECT_EQ(allPartitions.results(0).size(), 300);
 }
 
-TEST_F(VectorIndexTest, gpuCagraFallsBackAboveSupportedNeighborCount) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuCagraFallsBackAboveSupportedNeighborCount) {
   const auto data = generateRandomVectors(4096, kDimensions);
   for (auto type : {VectorIndexType::kCagra, VectorIndexType::kHnswSq8}) {
     SCOPED_TRACE(static_cast<int>(type));
@@ -3543,10 +3513,7 @@ TEST_F(VectorIndexTest, gpuCagraFallsBackAboveSupportedNeighborCount) {
   }
 }
 
-TEST_F(VectorIndexTest, gpuSingleQuerySearchesWideCagraGraphs) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuSingleQuerySearchesWideCagraGraphs) {
   const auto data = generateRandomVectors(4096, kDimensions);
   for (auto kind : {VectorIndexType::kCagra, VectorIndexType::kHnswSq8}) {
     SCOPED_TRACE(static_cast<int>(kind));
@@ -3572,10 +3539,7 @@ TEST_F(VectorIndexTest, gpuSingleQuerySearchesWideCagraGraphs) {
   }
 }
 
-TEST_F(VectorIndexTest, gpuRaBitQFallsBackForOversizedSharedMemory) {
-  if (!VectorIndex::gpuSearchAvailable()) {
-    GTEST_SKIP() << "Requires FAISS GPU support and a CUDA device";
-  }
+TEST_F(VectorIndexGpuTest, gpuRaBitQFallsBackForOversizedSharedMemory) {
   const auto data = generateRandomVectors(100'000, kDimensions);
   const auto index = readIndex(writeIndexFromVectors(
       makeConfig(

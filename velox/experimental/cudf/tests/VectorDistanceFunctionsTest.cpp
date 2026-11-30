@@ -184,6 +184,40 @@ TEST_F(CudfVectorDistanceFunctionsTest, coalesceKeepsLazyDistanceOnCpu) {
       makeFlatVector<double>({0.8, 5.0}), result);
 }
 
+// The CPU never evaluates a distance call on a row its guard excludes, so a
+// size mismatch there is not an error. The GPU evaluates both branches or both
+// AND inputs on every row, so these must stay on the CPU.
+TEST_F(CudfVectorDistanceFunctionsTest, guardedSizeMismatchKeepsDistanceOnCpu) {
+  const auto input = makeRowVector({
+      makeArrayVector<double>({{1.0, 2.0, 3.0}, {1.0, 2.0}}),
+      makeArrayVector<double>({{1.0, 2.0, 3.0}, {1.0, 2.0, 3.0}}),
+  });
+  const auto rowType = asRowType(input->type());
+
+  const std::vector<std::string> guardedSqls = {
+      "case when cardinality(c0) = cardinality(c1) then dot_product(c0, c1) end",
+      "cardinality(c0) = cardinality(c1) and dot_product(c0, c1) > 0.0",
+  };
+  for (const auto& sql : guardedSqls) {
+    EXPECT_FALSE(
+        cudf_velox::canExprRunOnGpu(
+            makeTypedExpr(sql, rowType), execCtx_.queryCtx(), pool()))
+        << sql;
+  }
+
+  auto ifExprSet = compileExpression(guardedSqls[0], rowType);
+  auto ifResult =
+      functions::test::FunctionBaseTest::evaluate(*ifExprSet, input);
+  facebook::velox::test::assertEqualVectors(
+      makeNullableFlatVector<double>({14.0, std::nullopt}), ifResult);
+
+  auto andExprSet = compileExpression(guardedSqls[1], rowType);
+  auto andResult =
+      functions::test::FunctionBaseTest::evaluate(*andExprSet, input);
+  facebook::velox::test::assertEqualVectors(
+      makeFlatVector<bool>({true, false}), andResult);
+}
+
 class CudfFaissVectorDistanceFunctionsTest
     : public CudfVectorDistanceFunctionsTest {
  protected:

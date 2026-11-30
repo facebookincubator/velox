@@ -336,6 +336,30 @@ const CudfExpressionEvaluatorEntry* findBestEvaluator(
   return best;
 }
 
+bool containsVectorDistanceCall(const core::TypedExprPtr& expr) {
+  if (expr->isCallKind()) {
+    // Presto function names may have a registration prefix.
+    const auto& name = expr->asUnchecked<core::CallTypedExpr>()->name();
+    if (name.ends_with("cosine_similarity") || name.ends_with("l2_squared") ||
+        name.ends_with("dot_product")) {
+      return true;
+    }
+  }
+  return std::ranges::any_of(expr->inputs(), containsVectorDistanceCall);
+}
+
+// Returns true if 'expr' is an AND or OR with a distance call in an input. The
+// CPU masks errors on rows another input decides, but AST and the GPU
+// evaluate every input on every row, so such a node stays on the CPU.
+bool logicalNeedsCpuForVectorDistance(const core::TypedExprPtr& expr) {
+  if (!expr->isCallKind()) {
+    return false;
+  }
+  const auto& name = expr->asUnchecked<core::CallTypedExpr>()->name();
+  return (name == "and" || name == "or") &&
+      std::ranges::any_of(expr->inputs(), containsVectorDistanceCall);
+}
+
 // Returns true if the tree holds a CAST from VARCHAR, which fails on a string
 // that spells no value of the target type; a TRY_CAST gives NULL instead.
 bool containsFailingCastFromVarchar(const core::TypedExprPtr& expr) {
@@ -408,6 +432,14 @@ bool canBeEvaluatedByCudf(
     LOG_FALLBACK(
         fmt::format(
             "CAST from VARCHAR beside another argument stays on the CPU: {}",
+            expr->toString()));
+    return false;
+  }
+
+  if (logicalNeedsCpuForVectorDistance(expr)) {
+    LOG_FALLBACK(
+        fmt::format(
+            "Distance call beside another AND or OR input stays on the CPU: {}",
             expr->toString()));
     return false;
   }
@@ -2020,18 +2052,6 @@ class SwitchFunction : public CudfFunction {
   std::unique_ptr<cudf::scalar> right_;
 };
 
-bool containsVectorDistanceCall(const core::TypedExprPtr& expr) {
-  if (expr->isCallKind()) {
-    // Presto function names may have a registration prefix.
-    const auto& name = expr->asUnchecked<core::CallTypedExpr>()->name();
-    if (name.ends_with("cosine_similarity") || name.ends_with("l2_squared") ||
-        name.ends_with("dot_product")) {
-      return true;
-    }
-  }
-  return std::ranges::any_of(expr->inputs(), containsVectorDistanceCall);
-}
-
 class CoalesceFunction : public CudfFunction {
  public:
   CoalesceFunction(const core::TypedExprPtr& expr, memory::MemoryPool* pool) {
@@ -3456,8 +3476,13 @@ bool registerBuiltinFunctions(const std::string& prefix) {
            .build()},
       /*overwrite=*/true,
       [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
-        return !expr->inputs()[0]->isConstantKind() &&
-            supportsImplicitNullElse(expr->type());
+        // Branches run only on rows their condition selects on the CPU. The
+        // GPU evaluates both branches on every row, so decline a distance call.
+        const auto& inputs = expr->inputs();
+        return !inputs[0]->isConstantKind() &&
+            supportsImplicitNullElse(expr->type()) &&
+            std::none_of(
+                inputs.begin() + 1, inputs.end(), containsVectorDistanceCall);
       });
   registerCudfFunctions(
       {"switch", "if"},
@@ -3471,7 +3496,10 @@ bool registerBuiltinFunctions(const std::string& prefix) {
            .build()},
       /*overwrite=*/true,
       [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
-        return !expr->inputs()[0]->isConstantKind();
+        const auto& inputs = expr->inputs();
+        return !inputs[0]->isConstantKind() &&
+            std::none_of(
+                inputs.begin() + 1, inputs.end(), containsVectorDistanceCall);
       });
 
   registerCudfFunctions(

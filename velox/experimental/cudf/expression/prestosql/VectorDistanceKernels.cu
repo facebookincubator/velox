@@ -265,7 +265,11 @@ VectorDistanceResult vectorDistance(
       "vectorDistance column operands must have the same size");
 
   auto result = cudf::make_numeric_column(
-      resultType<T>(), numRows, cudf::mask_state::UNALLOCATED, stream, mr);
+      resultType<T>(),
+      numRows,
+      cudf::mask_state::UNALLOCATED,
+      stream,
+      withTempMr(mr));
   if (numRows == 0) {
     return {std::move(result), false};
   }
@@ -287,7 +291,7 @@ VectorDistanceResult vectorDistance(
     return values;
   };
   const auto columnOperand = [&](const cudf::column_view& column) {
-    return cudf::column_device_view::create(column, stream, mr);
+    return cudf::column_device_view::create(column, stream, withTempMr(mr));
   };
 
   auto* out = result->mutable_view().template data<T>();
@@ -334,7 +338,8 @@ VectorDistanceResult vectorDistance(
   const bool mismatch = sizeMismatch.value(stream) != 0;
   const cudf::column_view validView(
       cudf::data_type{cudf::type_id::BOOL8}, numRows, valid.data(), nullptr, 0);
-  auto [nullMask, nullCount] = cudf::bools_to_mask(validView, stream, mr);
+  auto [nullMask, nullCount] =
+      cudf::bools_to_mask(validView, stream, withTempMr(mr));
   if (nullCount > 0) {
     result->set_null_mask(std::move(*nullMask), nullCount);
   }

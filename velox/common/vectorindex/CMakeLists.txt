@@ -79,7 +79,7 @@ if(VELOX_ENABLE_FAISS)
       velox_vector_index
       velox_exception
       FAISS::faiss
-      CUDA::cudart_static
+      CUDA::cudart
       cuvs::cuvs
       cuvs::cuvs_cpp_headers
       glog::glog
