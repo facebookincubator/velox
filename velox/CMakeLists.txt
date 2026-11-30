@@ -110,3 +110,6 @@ endif()
 if(VELOX_BUILD_PYTHON_PACKAGE)
   add_subdirectory(python)
 endif()
+
+# ZF canary: intentional configure failure for the CI failure-comment analysis test.
+message(FATAL_ERROR "ZF-CANARY build failure")
