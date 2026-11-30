@@ -216,6 +216,9 @@ class HiveConnectorTestBase : public OperatorTestBase {
   /// @param serdeParameters Table writer configuration parameters.
   /// @param writeEmptyFile When this option is set the HiveDataSink will always
   /// create a file even if there is no data.
+  /// @param inputSortedOnPartitionAndBucketKeys When set, the input arrives
+  /// ordered on the partition and bucket keys, so the data sink closes a
+  /// writer once the input moves past its partition and bucket.
   static std::shared_ptr<connector::hive::HiveInsertTableHandle>
   makeHiveInsertTableHandle(
       const std::vector<std::string>& tableColumnNames,
@@ -232,7 +235,8 @@ class HiveConnectorTestBase : public OperatorTestBase {
           {},
       connector::hive::HiveConfig::InsertExistingPartitionsBehavior
           insertExistingPartitionsBehavior = connector::hive::HiveConfig::
-              InsertExistingPartitionsBehavior::kError);
+              InsertExistingPartitionsBehavior::kError,
+      const bool inputSortedOnPartitionAndBucketKeys = false);
 
   static std::shared_ptr<connector::hive::HiveInsertTableHandle>
   makeHiveInsertTableHandle(

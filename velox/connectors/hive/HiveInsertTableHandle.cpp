@@ -94,7 +94,8 @@ HiveInsertTableHandle::HiveInsertTableHandle(
     const std::unordered_map<std::string, std::string>& serdeParameters,
     bool writeEmptyFile,
     FileNameGeneratorPtr fileNameGenerator,
-    const std::unordered_map<std::string, std::string>& storageParameters)
+    const std::unordered_map<std::string, std::string>& storageParameters,
+    bool inputSortedOnPartitionAndBucketKeys)
     : HiveInsertTableHandle(
           std::move(inputColumns),
           std::move(locationHandle),
@@ -105,7 +106,8 @@ HiveInsertTableHandle::HiveInsertTableHandle(
           serdeParameters,
           writeEmptyFile,
           std::move(fileNameGenerator),
-          storageParameters) {}
+          storageParameters,
+          inputSortedOnPartitionAndBucketKeys) {}
 
 HiveInsertTableHandle::HiveInsertTableHandle(
     std::vector<std::shared_ptr<const HiveColumnHandle>> inputColumns,
@@ -118,7 +120,8 @@ HiveInsertTableHandle::HiveInsertTableHandle(
     const std::unordered_map<std::string, std::string>& serdeParameters,
     bool writeEmptyFile,
     FileNameGeneratorPtr fileNameGenerator,
-    const std::unordered_map<std::string, std::string>& storageParameters)
+    const std::unordered_map<std::string, std::string>& storageParameters,
+    bool inputSortedOnPartitionAndBucketKeys)
     : inputColumns_(std::move(inputColumns)),
       locationHandle_(std::move(locationHandle)),
       insertExistingPartitionsBehavior_(insertExistingPartitionsBehavior),
@@ -130,7 +133,9 @@ HiveInsertTableHandle::HiveInsertTableHandle(
       fileNameGenerator_(std::move(fileNameGenerator)),
       storageParameters_(storageParameters),
       partitionChannels_(computePartitionChannels(inputColumns_)),
-      nonPartitionChannels_(computeNonPartitionChannels(inputColumns_)) {
+      nonPartitionChannels_(computeNonPartitionChannels(inputColumns_)),
+      inputSortedOnPartitionAndBucketKeys_(
+          inputSortedOnPartitionAndBucketKeys) {
   if (compressionKind.has_value()) {
     VELOX_CHECK(
         compressionKind.value() != common::CompressionKind_MAX,
@@ -271,6 +276,8 @@ folly::dynamic HiveInsertTableHandle::serialize() const {
   obj["storageParameters"] = storageParams;
 
   obj["writeEmptyFile"] = writeEmptyFile_;
+  obj["inputSortedOnPartitionAndBucketKeys"] =
+      inputSortedOnPartitionAndBucketKeys_;
   obj["fileNameGenerator"] = fileNameGenerator_->serialize();
   if (insertExistingPartitionsBehavior_.has_value()) {
     obj["insertExistingPartitionsBehavior"] =
@@ -313,6 +320,8 @@ HiveInsertTableHandlePtr HiveInsertTableHandle::create(
   }
 
   bool writeEmptyFile = obj["writeEmptyFile"].asBool();
+  const bool inputSortedOnPartitionAndBucketKeys =
+      obj.getDefault("inputSortedOnPartitionAndBucketKeys", false).asBool();
 
   auto fileNameGenerator =
       ISerializable::deserialize<FileNameGenerator>(obj["fileNameGenerator"]);
@@ -334,7 +343,8 @@ HiveInsertTableHandlePtr HiveInsertTableHandle::create(
       serdeParameters,
       writeEmptyFile,
       fileNameGenerator,
-      storageParameters));
+      storageParameters,
+      inputSortedOnPartitionAndBucketKeys));
 }
 
 void HiveInsertTableHandle::registerSerDe() {

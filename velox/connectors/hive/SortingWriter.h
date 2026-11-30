@@ -100,7 +100,7 @@ class SortingWriter : public dwio::common::Writer {
   // Returns 'batch' as is when there is no dedupe key or no duplicate row.
   RowVectorPtr dedupe(const RowVectorPtr& batch);
 
-  const std::unique_ptr<dwio::common::Writer> outputWriter_;
+  std::unique_ptr<dwio::common::Writer> outputWriter_;
   const vector_size_t maxOutputRowsConfig_;
   const uint64_t maxOutputBytesConfig_;
   const uint64_t finishTimeSliceLimitMs_;
@@ -115,6 +115,9 @@ class SortingWriter : public dwio::common::Writer {
   std::vector<VectorPtr> lastKeys_;
   uint64_t dedupedRows_{0};
   uint64_t dedupeNs_{0};
+
+  // Runtime stats of the output writer, kept when close() releases it.
+  folly::F14FastMap<std::string, RuntimeMetric> outputWriterStats_;
 };
 
 } // namespace facebook::velox::connector::hive
