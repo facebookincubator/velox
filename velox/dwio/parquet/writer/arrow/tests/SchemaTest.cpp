@@ -2464,8 +2464,9 @@ class TestDecimalSchemaElementConstruction
     TestSchemaElementConstruction::inspect();
     ASSERT_EQ(*element_->precision(), precision_);
     ASSERT_EQ(*element_->scale(), scale_);
-    ASSERT_EQ(*element_->logicalType()->get_DECIMAL().precision(), precision_);
-    ASSERT_EQ(*element_->logicalType()->get_DECIMAL().scale(), scale_);
+    ASSERT_EQ(
+        *element_->logicalType()->DECIMAL().value().precision(), precision_);
+    ASSERT_EQ(*element_->logicalType()->DECIMAL().value().scale(), scale_);
     return;
   }
 
@@ -2588,22 +2589,23 @@ template <>
 void TestTemporalSchemaElementConstruction::inspect<
     facebook::velox::parquet::thrift::TimeType>() {
   TestSchemaElementConstruction::inspect();
-  ASSERT_EQ(*element_->logicalType()->get_TIME().isAdjustedToUTC(), adjusted_);
+  ASSERT_EQ(
+      *element_->logicalType()->TIME().value().isAdjustedToUTC(), adjusted_);
   using TimeUnitType = facebook::velox::parquet::thrift::TimeUnit::Type;
   switch (unit_) {
     case LogicalType::TimeUnit::kMillis:
       ASSERT_TRUE(
-          element_->logicalType()->get_TIME().unit()->getType() ==
+          element_->logicalType()->TIME().value().unit()->getType() ==
           TimeUnitType::MILLIS);
       break;
     case LogicalType::TimeUnit::kMicros:
       ASSERT_TRUE(
-          element_->logicalType()->get_TIME().unit()->getType() ==
+          element_->logicalType()->TIME().value().unit()->getType() ==
           TimeUnitType::MICROS);
       break;
     case LogicalType::TimeUnit::kNanos:
       ASSERT_TRUE(
-          element_->logicalType()->get_TIME().unit()->getType() ==
+          element_->logicalType()->TIME().value().unit()->getType() ==
           TimeUnitType::NANOS);
       break;
     case LogicalType::TimeUnit::kUnknown:
@@ -2618,22 +2620,23 @@ void TestTemporalSchemaElementConstruction::inspect<
     facebook::velox::parquet::thrift::TimestampType>() {
   TestSchemaElementConstruction::inspect();
   ASSERT_EQ(
-      *element_->logicalType()->get_TIMESTAMP().isAdjustedToUTC(), adjusted_);
+      *element_->logicalType()->TIMESTAMP().value().isAdjustedToUTC(),
+      adjusted_);
   using TimeUnitType = facebook::velox::parquet::thrift::TimeUnit::Type;
   switch (unit_) {
     case LogicalType::TimeUnit::kMillis:
       ASSERT_TRUE(
-          element_->logicalType()->get_TIMESTAMP().unit()->getType() ==
+          element_->logicalType()->TIMESTAMP().value().unit()->getType() ==
           TimeUnitType::MILLIS);
       break;
     case LogicalType::TimeUnit::kMicros:
       ASSERT_TRUE(
-          element_->logicalType()->get_TIMESTAMP().unit()->getType() ==
+          element_->logicalType()->TIMESTAMP().value().unit()->getType() ==
           TimeUnitType::MICROS);
       break;
     case LogicalType::TimeUnit::kNanos:
       ASSERT_TRUE(
-          element_->logicalType()->get_TIMESTAMP().unit()->getType() ==
+          element_->logicalType()->TIMESTAMP().value().unit()->getType() ==
           TimeUnitType::NANOS);
       break;
     case LogicalType::TimeUnit::kUnknown:
@@ -2800,8 +2803,8 @@ class TestIntegerSchemaElementConstruction
 
   void inspect() {
     TestSchemaElementConstruction::inspect();
-    ASSERT_EQ(*element_->logicalType()->get_INTEGER().bitWidth(), width_);
-    ASSERT_EQ(*element_->logicalType()->get_INTEGER().isSigned(), signed_);
+    ASSERT_EQ(*element_->logicalType()->INTEGER().value().bitWidth(), width_);
+    ASSERT_EQ(*element_->logicalType()->INTEGER().value().isSigned(), signed_);
     return;
   }
 
