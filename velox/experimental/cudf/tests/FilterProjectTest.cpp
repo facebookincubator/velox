@@ -860,6 +860,21 @@ TEST_F(CudfFilterProjectTest, lengthFunction) {
   testLengthFunction(vectors);
 }
 
+// GPU SFI reads a child's result as the type the plan gives it, so the child
+// has to finalize that result: length() counts characters into INT32 and casts
+// to its BIGINT result type only on finalize.
+TEST_F(CudfFilterProjectTest, gpuSfiOverLength) {
+  auto data = makeRowVector({makeNullableFlatVector<std::string>(
+      {"", "a", "abc", std::nullopt, "hello, world"})});
+  auto plan = PlanBuilder()
+                  .values({data})
+                  .project({"bitwise_not(length(c0))"})
+                  .planNode();
+  auto expected = makeRowVector(
+      {makeNullableFlatVector<int64_t>({-1, -2, -4, std::nullopt, -13})});
+  AssertQueryBuilder(plan).assertResults(expected);
+}
+
 TEST_F(CudfFilterProjectTest, yearFunction) {
   // Update row type to use TIMESTAMP directly
   auto rowType =
@@ -2039,13 +2054,14 @@ TEST_F(CudfFilterProjectTest, round) {
              .planNode();
   AssertQueryBuilder(plan).assertResults(data);
 
+  // Velox's round returns an integral argument unchanged for negative digits,
+  // and GPU SFI runs Velox's own body.
   plan = PlanBuilder()
              .setParseOptions(options)
              .values({data})
              .project({"round(c0, -3) as c1"})
              .planNode();
-  auto expected = makeRowVector({makeFlatVector<int64_t>({4000, 456789000})});
-  AssertQueryBuilder(plan).assertResults(expected);
+  AssertQueryBuilder(plan).assertResults(data);
 }
 
 TEST_F(CudfFilterProjectTest, roundDecimal) {

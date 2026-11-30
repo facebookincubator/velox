@@ -55,3 +55,41 @@ function(velox_cudf_use_gpu_shadows target)
       $<$<COMPILE_LANGUAGE:CUDA>:--diag-error=940>
   )
 endfunction()
+
+# The simple functions compiled for the device, with the registry they register
+# into, which registerPrestoFunctions() and registerSparkFunctions() fill. Only
+# its CUDA sources get the shadow include path, and it exposes only cudf, rmm
+# and standard library types, so no shadowed type reaches a real-Velox
+# translation unit. GpuSparkFunctions.cu needs only Presto's structs, so it is
+# built whether or not the Spark functions are, as SparkFunctions.cpp is.
+add_library(
+  velox_cudf_gpu_simple_functions
+  GpuFunctionRegistry.cpp
+  GpuPrestoFunctions.cu
+  GpuSparkFunctions.cu
+)
+
+velox_cudf_use_gpu_shadows(velox_cudf_gpu_simple_functions)
+
+# Whole-program device compilation: every kernel is instantiated in the
+# translation unit that launches it, and the host reaches them only through
+# GpuLaunchFn. Separable compilation would add a device-link step that each
+# consumer would have to repeat.
+set_target_properties(
+  velox_cudf_gpu_simple_functions
+  PROPERTIES CUDA_SEPARABLE_COMPILATION OFF POSITION_INDEPENDENT_CODE ON
+)
+
+# cudf is PUBLIC because GpuFunctionRegistry.h, which consumers include, names
+# cudf types in GpuLaunchFn.
+target_link_libraries(velox_cudf_gpu_simple_functions PUBLIC cudf::cudf PRIVATE velox_expression)
+
+# The evaluator, compiled against real Velox headers. It reaches the device code
+# above only through GpuLaunchFn, a function pointer over cudf and rmm types.
+add_library(velox_cudf_gpu_function_bridge GpuSfiExpression.cpp)
+
+target_link_libraries(
+  velox_cudf_gpu_function_bridge
+  PUBLIC velox_cudf_gpu_simple_functions
+  PRIVATE velox_cudf_expression velox_cudf_expression_registry
+)

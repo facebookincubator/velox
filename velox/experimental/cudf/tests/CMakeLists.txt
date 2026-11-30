@@ -167,6 +167,27 @@ set_target_properties(velox_cudf_gpu_shadow_compile_test PROPERTIES CUDA_SEPARAB
 velox_cudf_use_gpu_shadows(velox_cudf_gpu_shadow_compile_test)
 target_link_libraries(velox_cudf_gpu_shadow_compile_test PRIVATE Folly::folly fmt::fmt)
 
+# GPU SFI registry, on the host: the launchers are stand-ins that are never
+# invoked.
+velox_add_cudf_test(
+  NAME velox_cudf_gpu_function_registry_test
+  SOURCES GpuFunctionRegistryTest.cpp
+  LIBS velox_cudf_gpu_function_bridge velox_function_registry velox_functions_prestosql
+)
+
+# GPU SFI semantics, on the device. Compiled against the GPU shadows like the
+# registrations, so it instantiates the same functions.
+velox_add_cudf_test(
+  NAME velox_cudf_gpu_function_semantics_test
+  SOURCES StreamDelay.cu GpuFunctionSemanticsTest.cu
+  LIBS cudf::cudf fmt::fmt
+)
+set_target_properties(
+  velox_cudf_gpu_function_semantics_test
+  PROPERTIES CUDA_SEPARABLE_COMPILATION OFF
+)
+velox_cudf_use_gpu_shadows(velox_cudf_gpu_function_semantics_test)
+
 velox_add_cudf_test(
   NAME velox_cudf_enforce_single_row_test
   SOURCES Main.cpp EnforceSingleRowTest.cpp
