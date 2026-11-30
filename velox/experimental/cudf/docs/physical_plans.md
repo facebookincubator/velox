@@ -40,7 +40,12 @@ source, which turns down table handles it cannot read; exchanges are
 recognized through their explicit transport. Unsupported ordinary operators
 remain CPU operators when `Config::allowCpuFallback` is true, and the rewriter
 logs the reason for each one. When it is false, the rewrite fails on the first
-such operator. The caller sets this field, for example from its own session
+such operator. That includes a leaf: a table scan that cuDF cannot read, an
+exchange whose transport is not UCX, or an Arrow stream. Values is the one
+leaf that may stay on the CPU either way, because it hands over vectors the
+plan already holds. The general driver adapter differs for a table scan: it
+keeps a scan that cuDF cannot read on the CPU without failing. The
+caller sets this field, for example from its own session
 property; the rewriter does not read `cudf.allow_cpu_fallback`, which only the
 general driver adapter uses.
 

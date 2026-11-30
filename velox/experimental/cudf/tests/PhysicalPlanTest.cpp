@@ -27,6 +27,7 @@
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+#include "velox/vector/arrow/Abi.h"
 
 #include <gmock/gmock.h>
 
@@ -1183,6 +1184,52 @@ TEST_F(PhysicalPlanTest, callerDisablesCpuFallback) {
   VELOX_ASSERT_USER_THROW(
       strictRewrite(scaled),
       "CPU fallback is disabled for unsupported plan node LocalPartition (1)");
+
+  // A leaf is checked too. Values is the one leaf that may stay on the CPU.
+  {
+    auto exchange = std::make_shared<core::ExchangeNode>(
+        "exchange",
+        ROW("k", BIGINT()),
+        "Presto",
+        std::string{core::TransportKind::kInMemory});
+    EXPECT_EQ(rewrite(exchange), exchange);
+    VELOX_ASSERT_USER_THROW(
+        strictRewrite(exchange),
+        "CPU fallback is disabled for unsupported plan node Exchange (exchange): Exchange transport is not UCX: in-memory");
+  }
+  {
+    auto mergeExchange = std::make_shared<core::MergeExchangeNode>(
+        "merge",
+        ROW("k", BIGINT()),
+        std::vector<core::FieldAccessTypedExprPtr>{
+            std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "k")},
+        std::vector<core::SortOrder>{core::kAscNullsLast},
+        "Presto",
+        std::string{core::TransportKind::kInMemory});
+    EXPECT_EQ(rewrite(mergeExchange), mergeExchange);
+    VELOX_ASSERT_USER_THROW(
+        strictRewrite(mergeExchange),
+        "CPU fallback is disabled for unsupported plan node MergeExchange (merge): Exchange transport is not UCX: in-memory");
+  }
+  {
+    auto arrowStream = std::make_shared<core::ArrowStreamNode>(
+        "arrow", ROW("k", BIGINT()), std::make_shared<ArrowArrayStream>());
+    EXPECT_EQ(rewrite(arrowStream), arrowStream);
+    VELOX_ASSERT_USER_THROW(
+        strictRewrite(arrowStream),
+        "CPU fallback is disabled for unsupported plan node ArrowStream (arrow): ArrowStream has no cuDF plan node");
+  }
+  {
+    auto plan = values();
+    EXPECT_EQ(strictRewrite(plan), plan);
+  }
+  {
+    auto scan = PlanBuilder().tableScan(ROW("k", BIGINT())).planNode();
+    EXPECT_EQ(rewrite(scan), scan);
+    VELOX_ASSERT_USER_THROW(
+        strictRewrite(scan),
+        "CPU fallback is disabled for unsupported plan node TableScan (0): TableScan connector is not CudfHiveConnector or CudfIcebergConnector");
+  }
 }
 
 TEST_F(PhysicalPlanTest, httpAndUcxOutputContracts) {

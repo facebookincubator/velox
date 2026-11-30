@@ -243,6 +243,15 @@ TEST_F(PlanRewriterHiveTest, scanWithUnsupportedRemainingFilterStaysOnCpu) {
                   .endTableScan()
                   .singleAggregation({}, {"count(c0)", "min(c1)", "max(c1)"})
                   .planNode();
+
+  // The fixture disables CPU fallback, and this scan needs it.
+  VELOX_ASSERT_USER_THROW(
+      rewriteToCudfPlan(plan, queryCtx_),
+      "CPU fallback is disabled for unsupported plan node TableScan (0): TableScan is not supported by the cuDF data source: Remaining filter is not supported by cuDF");
+  queryCtx_ = core::QueryCtx::create(
+      executor_.get(),
+      core::QueryConfig({{CudfConfig::kCudfAllowCpuFallback, "true"}}));
+
   auto physical = rewriteToCudfPlan(plan, queryCtx_);
   ASSERT_TRUE(physical->is<CudfToVeloxNode>());
   auto aggregation = physical->sources()[0];

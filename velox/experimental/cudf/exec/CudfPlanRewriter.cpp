@@ -579,7 +579,14 @@ class Rewriter {
                 false),
             Mode::kGpu};
       }
-      return {node, device ? Mode::kGpu : Mode::kCpu};
+      if (device) {
+        return {node, Mode::kGpu};
+      }
+      checkCpuFallback(
+          node,
+          fmt::format(
+              "Exchange transport is not UCX: {}", exchange->transportKind()));
+      return {node, Mode::kCpu};
     }
 
     if (auto scan =
@@ -588,9 +595,7 @@ class Rewriter {
       if (isGpuTableScan(*scan, *queryCtx_, &reason)) {
         return {node, Mode::kGpu};
       }
-      if (gpuEnabled()) {
-        LOG_FALLBACK("{}, PlanNode id: {}", reason, node->id());
-      }
+      checkCpuFallback(node, reason);
       return {node, Mode::kCpu};
     }
 
@@ -702,7 +707,9 @@ class Rewriter {
   RewriteResult rewriteGenericNode(
       const core::PlanNodePtr& node,
       const std::string& reason) {
-    if (!node->sources().empty()) {
+    // Values hands over vectors the plan already holds, so it may stay on the
+    // CPU when CPU fallback is disabled.
+    if (!node->is<core::ValuesNode>()) {
       checkCpuFallback(node, reason);
     }
     std::vector<core::PlanNodePtr> newSources;
