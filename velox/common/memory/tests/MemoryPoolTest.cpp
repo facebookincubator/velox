@@ -533,12 +533,20 @@ TEST_P(MemoryPoolTest, reportExternalAllocationRejectsNonPositiveSize) {
 }
 
 DEBUG_ONLY_TEST_P(MemoryPoolTest, memoryLeakCheck) {
+  const int64_t kChunkSize{32L * MB};
+  MemoryManager::Options options;
+  options.allocatorCapacity = 2 * kChunkSize;
+  options.arbitratorCapacity = options.allocatorCapacity;
+  setupMemory(options);
   auto manager = getMemoryManager();
   auto root = manager->addRootPool();
 
   auto child = root->addLeafChild("elastic_quota", isLeafThreadSafe_);
-  const int64_t kChunkSize{32L * MB};
   void* oneChunk = child->allocate(kChunkSize);
+  // Other threads run in this process by now, and the default death test
+  // style forks it, so the child can deadlock on a lock one of them held. The
+  // threadsafe style runs the death test in a fresh copy of the test binary.
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   // The libstdc++ terminate handler prints the exception type before it calls
   // what(), so the match does not depend on what() building its message.
   // EXPECT_DEATH keeps going when the match fails, so the chunk is freed and

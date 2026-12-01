@@ -24,7 +24,7 @@
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/connectors/common/BufferedInputBuilder.h"
-#include "velox/connectors/common/FileConnectorUtil.h"
+#include "velox/connectors/common/FileSplitReader.h"
 #include "velox/connectors/hive/HiveConnectorSplit.h"
 #include "velox/connectors/hive/TableHandle.h"
 #include "velox/connectors/hive/iceberg/IcebergMetadataColumns.h"
@@ -50,7 +50,6 @@ CudfEqualityDeleteFileReader::CudfEqualityDeleteFileReader(
     const std::shared_ptr<const velox_hive::HiveConfig>& hiveConfig,
     const std::shared_ptr<::facebook::velox::io::IoStatistics>& ioStatistics,
     const std::shared_ptr<::facebook::velox::IoStats>& ioStats,
-    ::facebook::velox::dwio::common::RuntimeStats& runtimeStats,
     const std::string& connectorId)
     : equalityColumnNames_(equalityColumnNames) {
   VELOX_CHECK(
@@ -87,18 +86,22 @@ CudfEqualityDeleteFileReader::CudfEqualityDeleteFileReader(
   dwio::common::ReaderOptions deleteReaderOpts(pool_);
   deleteReaderOpts.setDataIoStats(ioStatistics);
   deleteReaderOpts.setMetadataIoStats(ioStatistics);
-  ::facebook::velox::connector::configureReaderOptions(
+  ::facebook::velox::connector::FileSplitReader::configureReaderOptions(
       hiveConfig,
       connectorQueryCtx,
-      deleteFileSchema,
       deleteSplit,
+      deleteFileSchema,
       /*tableParameters=*/{},
+      /*serdeParameters=*/{},
       deleteReaderOpts);
 
   const FileHandleKey fileHandleKey{
       .filename = deleteFile.filePath,
       .tokenProvider = connectorQueryCtx->fsTokenProvider()};
-  auto deleteFileHandleCachePtr = fileHandleFactory->generate(fileHandleKey);
+  FileProperties fileProperties;
+  fileProperties.cancellationToken = connectorQueryCtx->cancellationToken();
+  auto deleteFileHandleCachePtr =
+      fileHandleFactory->generate(fileHandleKey, &fileProperties);
   auto deleteFileInput =
       ::facebook::velox::connector::BufferedInputBuilder::getInstance()->create(
           *deleteFileHandleCachePtr,
@@ -123,29 +126,17 @@ CudfEqualityDeleteFileReader::CudfEqualityDeleteFileReader(
       dwio::common::getReaderFactory(deleteReaderOpts.fileFormat())
           ->createReader(std::move(deleteFileInput), deleteReaderOpts);
 
-  if (!::facebook::velox::connector::testFilters(
-          scanSpec.get(),
-          deleteReader.get(),
-          deleteSplit->filePath,
-          deleteSplit->partitionKeys,
-          {},
-          hiveConfig->readTimestampPartitionValueAsLocalTime(
-              connectorQueryCtx->sessionProperties()))) {
-    runtimeStats.skippedSplitBytes += static_cast<int64_t>(deleteSplit->length);
-    numDeleteKeys_ = 0;
-    return;
-  }
-
   dwio::common::RowReaderOptions deleteRowReaderOpts;
-  ::facebook::velox::connector::configureRowReaderOptions(
-      {},
+  ::facebook::velox::connector::FileSplitReader::configureRowReaderOptions(
+      nullptr,
+      nullptr,
+      deleteSplit,
       scanSpec,
       nullptr,
       deleteFileSchema,
-      deleteSplit,
       nullptr,
-      nullptr,
-      nullptr,
+      {},
+      /*serdeParameters=*/{},
       deleteRowReaderOpts);
 
   auto deleteRowReader = deleteReader->createRowReader(deleteRowReaderOpts);
@@ -190,7 +181,7 @@ void CudfEqualityDeleteFileReader::directReadEqualityDeleteFile(
   auto stream = cudfGlobalStreamPool().get_stream();
   auto mr = get_output_mr();
   deleteKeyTable_ = castDecimalColumnsToVeloxTypes(
-      cudf::io::read_parquet(options, stream, mr).tbl,
+      cudf::io::read_parquet(options, stream, withTempMr(mr)).tbl,
       equalityColumnTypes,
       /*numPrependedColumns=*/0,
       stream,
@@ -272,7 +263,7 @@ void CudfEqualityDeleteFileReader::applyDeletes(
   // side to know which data rows to delete.
   const auto probeTable = table.select(equalityColumnIndices_);
   const auto probeIndices =
-      deleteHashJoin_->inner_join(probeTable, stream, get_temp_mr()).first;
+      deleteHashJoin_->inner_join(probeTable, stream, tempMrs()).first;
 
   // Clear `deleteMask` at probe positions if any
   if (not probeIndices->is_empty()) {

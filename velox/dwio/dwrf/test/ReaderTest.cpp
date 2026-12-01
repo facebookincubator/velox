@@ -22,13 +22,15 @@
 #include "folly/executors/ManualExecutor.h"
 #include "folly/lang/Assume.h"
 #include "folly/synchronization/Baton.h"
+#include "velox/common/base/RandomUtil.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/file/tests/TestUtils.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/connectors/common/ExtractionUtils.h"
-#include "velox/connectors/common/FileConnectorUtil.h"
+#include "velox/connectors/common/FileDataSource.h"
 #include "velox/dwio/common/ExecutorBarrier.h"
 #include "velox/dwio/common/FileSink.h"
+#include "velox/dwio/common/Mutation.h"
 #include "velox/dwio/common/ParallelUnitLoader.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
 #include "velox/dwio/dwrf/common/Common.h"
@@ -801,111 +803,6 @@ TEST_F(TestReader, testBlockedIoCallbackFiredBlocking) {
   EXPECT_GE(metricToIncrement, 0);
 }
 
-TEST_F(TestReader, DISABLED_testBlockedIoCallbackFiredNonBlocking) {
-  RowReaderOptions rowReaderOpts;
-  std::optional<uint64_t> metricToIncrement;
-
-  rowReaderOpts.setBlockedOnIoCallback(
-      [&metricToIncrement](
-          std::chrono::high_resolution_clock::duration blockedTime) {
-        const auto blockedTimeMs =
-            std::chrono::duration_cast<std::chrono::milliseconds>(blockedTime)
-                .count();
-        if (metricToIncrement) {
-          *metricToIncrement += blockedTimeMs;
-        } else {
-          metricToIncrement = blockedTimeMs;
-        }
-      });
-  rowReaderOpts.setEagerFirstStripeLoad(false);
-
-  dwio::common::ReaderOptions readerOpts{pool()};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(getFMLargeFile(), readerOpts.memoryPool()),
-      readerOpts);
-  auto rowReader = reader->createRowReader(rowReaderOpts);
-  EXPECT_EQ(metricToIncrement, std::nullopt);
-  VectorPtr batch;
-
-  auto units = rowReader->prefetchUnits().value();
-
-  // Blocking prefetch all stripes
-  for (auto& unit : units) {
-    unit.prefetch();
-    // Since these are not blocking a read, metric should not be incremented.
-    EXPECT_EQ(metricToIncrement, std::nullopt);
-  }
-
-  do {
-    bool result = rowReader->next(1000, batch);
-    if (!result) {
-      break;
-    }
-  } while (true);
-
-  // Reading prefetched stripes should not increment metric, but it should set
-  // the metric from nullopt to 0, indicating we've hit the read path
-  EXPECT_EQ(metricToIncrement, 0);
-}
-
-TEST_F(TestReader, DISABLED_testBlockedIoCallbackFiredWithFirstStripeLoad) {
-  RowReaderOptions rowReaderOpts;
-  std::optional<uint64_t> metricToIncrement;
-
-  rowReaderOpts.setBlockedOnIoCallback(
-      [&metricToIncrement](
-          std::chrono::high_resolution_clock::duration blockedTime) {
-        const auto blockedTimeMs =
-            std::chrono::duration_cast<std::chrono::milliseconds>(blockedTime)
-                .count();
-        if (metricToIncrement) {
-          *metricToIncrement += blockedTimeMs;
-        } else {
-          metricToIncrement = blockedTimeMs;
-        }
-      });
-
-  rowReaderOpts.setEagerFirstStripeLoad(true);
-
-  dwio::common::ReaderOptions readerOpts{pool()};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(getFMLargeFile(), readerOpts.memoryPool()),
-      readerOpts);
-  EXPECT_EQ(metricToIncrement, std::nullopt);
-  auto rowReader = reader->createRowReader(rowReaderOpts);
-  // Expect metric has now been populated, due to the initial blocking IO of
-  // loadCurrentStripe()
-  EXPECT_GE(metricToIncrement, 0);
-  auto metricAfterFirstStripe = metricToIncrement;
-  VectorPtr batch;
-
-  auto units = rowReader->prefetchUnits().value();
-  EXPECT_EQ(metricToIncrement, metricAfterFirstStripe);
-
-  // Blocking prefetch all stripes
-  for (auto& unit : units) {
-    unit.prefetch();
-    // Since these are not blocking a read, metric should not be incremented
-    EXPECT_EQ(metricToIncrement, metricAfterFirstStripe);
-  }
-
-  do {
-    bool result = rowReader->next(1000, batch);
-    if (!result) {
-      break;
-    }
-  } while (true);
-
-  // Reading prefetched stripes should not affect metric
-  EXPECT_EQ(metricToIncrement, metricAfterFirstStripe);
-}
-
 TEST_F(TestReader, testEstimatedSize) {
   dwio::common::ReaderOptions readerOpts{pool()};
   readerOpts.setDataIoStats(dataIoStats_);
@@ -960,8 +857,8 @@ TEST_F(TestReader, testSubfieldEstimatedSize) {
   auto subfields = makeSubfields({"a", "b.b"});
   folly::F14FastMap<std::string, std::vector<const common::Subfield*>>
       subfieldsByName = groupSubfields(subfields);
-  auto scanSpec = velox::connector::makeScanSpec(
-      outputType, subfieldsByName, {}, {}, schema, {}, {}, {}, true, pool());
+  auto scanSpec = velox::connector::FileDataSource::makeScanSpec(
+      outputType, subfieldsByName, {}, schema, {}, {}, {}, true, pool());
   readerOpts.setScanSpec(scanSpec);
 
   auto reader = DwrfReader::create(
@@ -980,8 +877,8 @@ TEST_F(TestReader, testSubfieldEstimatedSize) {
   auto subfields2 = makeSubfields({"a", "b"});
   folly::F14FastMap<std::string, std::vector<const common::Subfield*>>
       subfields2ByName = groupSubfields(subfields2);
-  auto scanSpec2 = velox::connector::makeScanSpec(
-      outputType, subfields2ByName, {}, {}, schema, {}, {}, {}, true, pool());
+  auto scanSpec2 = velox::connector::FileDataSource::makeScanSpec(
+      outputType, subfields2ByName, {}, schema, {}, {}, {}, true, pool());
   readerOpts2.setScanSpec(scanSpec2);
 
   auto reader2 = DwrfReader::create(
@@ -1553,7 +1450,7 @@ std::pair<std::unique_ptr<DwrfReader>, RowVectorPtr> readWithColumnMapping(
       readerOpts,
       std::make_unique<BufferedInput>(
           std::make_shared<InMemoryReadFile>(std::move(data)),
-          readerOpts.memoryPool()));
+          FileIoContext{.pool = &readerOpts.memoryPool()}));
 
   // Read all columns using the reader's (possibly renamed) schema.
   RowReaderOptions rowReaderOpts;
@@ -2046,7 +1943,8 @@ TEST_F(TestReader, testEmptyFile) {
   sink.write(std::move(buf));
   std::string data(sink.data(), sink.size());
   auto input = std::make_unique<BufferedInput>(
-      std::make_shared<InMemoryReadFile>(std::move(data)), *pool());
+      std::make_shared<InMemoryReadFile>(std::move(data)),
+      FileIoContext{.pool = pool()});
 
   dwio::common::ReaderOptions readerOpts{pool()};
   readerOpts.setDataIoStats(dataIoStats_);
@@ -2153,7 +2051,8 @@ void testBufferLifeCycle(
 
   std::string data(sinkPtr->data(), sinkPtr->size());
   auto input = std::make_unique<BufferedInput>(
-      std::make_shared<InMemoryReadFile>(std::move(data)), *pool);
+      std::make_shared<InMemoryReadFile>(std::move(data)),
+      FileIoContext{.pool = pool});
 
   dwio::common::ReaderOptions readerOpts{pool};
   readerOpts.setDataIoStats(dataIoStats);
@@ -2215,7 +2114,8 @@ void testFlatmapAsMapFieldLifeCycle(
 
   std::string data(sinkPtr->data(), sinkPtr->size());
   auto input = std::make_unique<BufferedInput>(
-      std::make_shared<InMemoryReadFile>(std::move(data)), *pool);
+      std::make_shared<InMemoryReadFile>(std::move(data)),
+      FileIoContext{.pool = pool});
 
   dwio::common::ReaderOptions readerOpts{pool};
   readerOpts.setDataIoStats(dataIoStats);
@@ -2449,13 +2349,50 @@ createWriterReader(
       std::move(flushPolicy));
   std::string data(sinkPtr->data(), sinkPtr->size());
   auto input = std::make_unique<BufferedInput>(
-      std::make_shared<InMemoryReadFile>(std::move(data)), *pool);
+      std::make_shared<InMemoryReadFile>(std::move(data)),
+      FileIoContext{.pool = pool});
   dwio::common::ReaderOptions readerOpts(pool);
   readerOpts.setDataIoStats(dataIoStats);
   readerOpts.setMetadataIoStats(metadataIoStats);
   readerOpts.setFileFormat(FileFormat::DWRF);
   auto reader = DwrfReader::create(std::move(input), readerOpts);
   return std::make_pair(std::move(writer), std::move(reader));
+}
+
+TEST_F(TestReader, partitionColumnsWithExtraFileFields) {
+  const auto fileData = makeRowVector(
+      {"data", "$row_group_id", "$row_number"},
+      {makeFlatVector<int64_t>({10, 20}),
+       makeFlatVector<StringView>({"group-a", "group-b"}),
+       makeFlatVector<int64_t>({0, 1})});
+  const auto contentSchema = ROW("data", BIGINT());
+  const auto requestedSchema = ROW({
+      {"data", BIGINT()},
+      {"ds", VARCHAR()},
+      {"pipeline", VARCHAR()},
+      {"ts", VARCHAR()},
+  });
+  const auto expected = makeRowVector(
+      requestedSchema->names(),
+      {fileData->childAt(0),
+       makeNullConstant(TypeKind::VARCHAR, 2),
+       makeNullConstant(TypeKind::VARCHAR, 2),
+       makeNullConstant(TypeKind::VARCHAR, 2)});
+  auto [writer, reader] =
+      createWriterReader({fileData}, pool(), dataIoStats_, metadataIoStats_);
+
+  for (bool projectSelectedType : {false, true}) {
+    SCOPED_TRACE(projectSelectedType);
+    RowReaderOptions options;
+    options.select(
+        std::make_shared<ColumnSelector>(requestedSchema, contentSchema));
+    options.setProjectSelectedType(projectSelectedType);
+    auto rowReader = reader->createRowReader(options);
+    VectorPtr result;
+    ASSERT_EQ(2, rowReader->next(2, result));
+    assertEqualVectors(expected, result);
+    EXPECT_EQ(0, rowReader->next(2, result));
+  }
 }
 
 struct FlatMapReaderWithKeyFilter {
@@ -2749,6 +2686,228 @@ TEST_F(TestReader, reuseRowNumberColumn) {
     ASSERT_EQ(rowReader->next(3, result), 3);
     ASSERT_NE(rowNum.get(), result->asUnchecked<RowVector>()->childAt(1).get());
   }
+}
+
+// Three stripes of 2,500 rows each, holding values 0-7,499, with a row index
+// stride of 1,000.
+class SplitRowRangeTest : public TestReader {
+ protected:
+  void SetUp() override {
+    std::vector<std::vector<int32_t>> values(3);
+    for (int32_t i = 0; i < 7'500; ++i) {
+      values[i / 2'500].push_back(i);
+    }
+    batches_ = createBatches(values);
+    schema_ = asRowType(batches_[0]->type());
+    auto config = std::make_shared<dwrf::Config>();
+    config->set(dwrf::Config::ROW_INDEX_STRIDE, static_cast<uint32_t>(1'000));
+    auto sink = std::make_unique<MemorySink>(
+        1 << 20, FileSink::Options{.pool = pool()});
+    auto* sinkPtr = sink.get();
+    writer_ = E2EWriterTestUtil::writeData(
+        std::move(sink), schema_, batches_, config, [] {
+          return std::make_unique<RowThresholdFlushPolicy>(2'500);
+        });
+    data_ = std::string(sinkPtr->data(), sinkPtr->size());
+    reader_ = createReader(nullptr);
+    ASSERT_EQ(reader_->getFooter().stripesSize(), 3);
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_EQ(reader_->getFooter().stripes(i).numberOfRows(), 2'500);
+    }
+  }
+
+  // Opens the written file, sampling its rows with 'randomSkip' if set.
+  std::unique_ptr<DwrfReader> createReader(
+      std::shared_ptr<random::RandomSkipTracker> randomSkip) {
+    dwio::common::ReaderOptions readerOpts(pool());
+    readerOpts.setDataIoStats(dataIoStats_);
+    readerOpts.setMetadataIoStats(metadataIoStats_);
+    readerOpts.setFileFormat(FileFormat::DWRF);
+    readerOpts.setRandomSkip(std::move(randomSkip));
+    return DwrfReader::create(
+        std::make_unique<BufferedInput>(
+            std::make_shared<InMemoryReadFile>(data_),
+            FileIoContext{.pool = pool()}),
+        readerOpts);
+  }
+
+  RowReaderOptions options(
+      SplitRowRange range,
+      std::unique_ptr<common::Filter> filter = nullptr,
+      bool selective = true) {
+    RowReaderOptions result;
+    if (selective) {
+      auto spec = std::make_shared<common::ScanSpec>("<root>");
+      spec->addAllChildFields(*schema_);
+      if (filter) {
+        spec->childByName("c0")->setFilter(std::move(filter));
+      }
+      result.setScanSpec(spec);
+    }
+    result.setSplitRowRange(range);
+    return result;
+  }
+
+  // Reads all rows in batches of 700 and returns the values.
+  std::vector<int32_t> read(RowReader& rowReader) {
+    std::vector<int32_t> values;
+    auto output = BaseVector::create(schema_, 0, pool());
+    while (rowReader.next(700, output) > 0) {
+      DecodedVector column(*output->as<RowVector>()->childAt(0));
+      for (vector_size_t i = 0; i < output->size(); ++i) {
+        values.push_back(column.valueAt<int32_t>(i));
+      }
+    }
+    return values;
+  }
+
+  std::vector<int32_t> read(const RowReaderOptions& options) {
+    return read(*reader_->createRowReader(options));
+  }
+
+  static std::vector<int32_t> rows(int32_t begin, int32_t end) {
+    std::vector<int32_t> result(end - begin);
+    std::iota(result.begin(), result.end(), begin);
+    return result;
+  }
+
+  static constexpr uint64_t kAll{std::numeric_limits<uint64_t>::max()};
+
+  std::vector<VectorPtr> batches_;
+  RowTypePtr schema_;
+  std::unique_ptr<dwrf::Writer> writer_;
+  std::string data_;
+  std::unique_ptr<DwrfReader> reader_;
+};
+
+TEST_F(SplitRowRangeTest, selective) {
+  EXPECT_EQ(read(options({0, kAll})), rows(0, 7'500));
+  EXPECT_EQ(read(options({1, 2})), rows(1, 3));
+  // Starts past the first stride and crosses a stride boundary.
+  EXPECT_EQ(read(options({1'500, 800})), rows(1'500, 2'300));
+  // Crosses a stripe.
+  EXPECT_EQ(read(options({2'400, 300})), rows(2'400, 2'700));
+  EXPECT_EQ(read(options({7'000, kAll})), rows(7'000, 7'500));
+  EXPECT_EQ(read(options({7'499, 1})), rows(7'499, 7'500));
+  EXPECT_TRUE(read(options({7'500, 1})).empty());
+  EXPECT_TRUE(read(options({3, 0})).empty());
+}
+
+TEST_F(SplitRowRangeTest, nonSelective) {
+  EXPECT_EQ(read(options({1'500, 800}, nullptr, false)), rows(1'500, 2'300));
+  EXPECT_EQ(read(options({2'400, 300}, nullptr, false)), rows(2'400, 2'700));
+}
+
+TEST_F(SplitRowRangeTest, countsRowsFromSplitStart) {
+  // The byte range holds the second and third stripes.
+  const auto offset = reader_->getFooter().stripes(1).offset();
+  auto opts = options({0, 2});
+  opts.range(offset, kAll / 2);
+  EXPECT_EQ(read(opts), rows(2'500, 2'502));
+
+  opts = options({4'000, kAll});
+  opts.range(offset, kAll / 2);
+  EXPECT_EQ(read(opts), rows(6'500, 7'500));
+
+  opts = options({5'000, 1});
+  opts.range(offset, kAll / 2);
+  EXPECT_TRUE(read(opts).empty());
+}
+
+TEST_F(SplitRowRangeTest, filter) {
+  EXPECT_EQ(
+      read(options(
+          {1'400, 3'000},
+          std::make_unique<common::BigintRange>(1'500, 1'700, false))),
+      rows(1'500, 1'701));
+
+  // Starting mid-stride in the first stripe still skips the strides there
+  // that the filter rejects: here, rows 1,000-1,999.
+  auto rowReader = reader_->createRowReader(options(
+      {500, 2'000},
+      std::make_unique<common::BigintRange>(2'000, 7'499, false)));
+  EXPECT_EQ(read(*rowReader), rows(2'000, 2'500));
+  dwio::common::RuntimeStats stats;
+  rowReader->updateRuntimeStats(stats);
+  EXPECT_EQ(stats.skippedStrides, 1);
+}
+
+TEST_F(SplitRowRangeTest, rowNumbers) {
+  auto opts = options({2'400, 300});
+  RowNumberColumnInfo rowNumberColumnInfo;
+  rowNumberColumnInfo.insertPosition = 1;
+  rowNumberColumnInfo.name = "";
+  opts.setRowNumberColumnInfo(rowNumberColumnInfo);
+  auto rowReader = reader_->createRowReader(opts);
+  verifyRowNumbers(*rowReader, pool(), 300);
+}
+
+// Sampling a range keeps the rows that trying each row of the range in turn
+// would keep. The range is read twice with the same sampler, like two splits
+// of a scan, so the sampler must also end each read in the right state.
+TEST_F(SplitRowRangeTest, randomSampling) {
+  const std::vector<SplitRowRange> ranges = {
+      {0, kAll},
+      {1, 2},
+      {1'500, 800},
+      {2'400, 300},
+      {2'600, 4'000},
+      {7'000, kAll},
+  };
+  for (const auto& range : ranges) {
+    // The low rates skip whole stripes, including the range's partial first
+    // and last stripes.
+    for (const double sampleRate : {0.5, 0.1, 0.001, 0.0005, 0.0002}) {
+      for (uint32_t seed = 1; seed <= 50; ++seed) {
+        SCOPED_TRACE(
+            fmt::format(
+                "range={}/{} sampleRate={} seed={}",
+                range.firstRow,
+                range.numRows,
+                sampleRate,
+                seed));
+        random::setSeed(seed);
+        auto randomSkip =
+            std::make_shared<random::RandomSkipTracker>(sampleRate);
+        auto reader = createReader(randomSkip);
+        dwio::common::Mutation mutation;
+        mutation.randomSkip = randomSkip.get();
+        std::vector<int32_t> actual;
+        auto output = BaseVector::create(schema_, 0, pool());
+        for (int i = 0; i < 2; ++i) {
+          auto rowReader = reader->createRowReader(options(range));
+          while (rowReader->next(700, output, &mutation) > 0) {
+            DecodedVector column(*output->as<RowVector>()->childAt(0));
+            for (vector_size_t row = 0; row < output->size(); ++row) {
+              actual.push_back(column.valueAt<int32_t>(row));
+            }
+          }
+        }
+
+        random::setSeed(seed);
+        random::RandomSkipTracker expectedSkip(sampleRate);
+        const auto begin = static_cast<int32_t>(range.firstRow);
+        const auto end = static_cast<int32_t>(
+            begin + std::min<uint64_t>(range.numRows, 7'500 - begin));
+        std::vector<int32_t> expected;
+        for (int i = 0; i < 2; ++i) {
+          for (const auto row : rows(begin, end)) {
+            if (expectedSkip.testOne()) {
+              expected.push_back(row);
+            }
+          }
+        }
+        EXPECT_EQ(actual, expected);
+      }
+    }
+  }
+}
+
+TEST_F(SplitRowRangeTest, seekNotSupported) {
+  auto rowReader = reader_->createDwrfRowReader(options({1, 2}));
+  VELOX_ASSERT_THROW(
+      rowReader->seekToRow(5),
+      "Seeking is not supported with a split row range");
 }
 
 TEST_F(TestReader, explicitRowNumberColumn) {
@@ -3398,6 +3557,296 @@ TEST_F(TestReader, readFlatMapsAsFlatMapsWithSharedMapValues) {
   assertEqualVectors(makeFlatVector<int64_t>({8, 9}), values);
 }
 
+TEST_F(TestReader, deltaUpdateOfAllNullColumnWithPreviousBatchHeld) {
+  // Require exclusive ownership, as an updater that modifies values in place.
+  class ExclusiveUpdater : public DeltaColumnUpdater {
+   public:
+    void update(const RowSet& /*rows*/, VectorPtr& result) override {
+      VELOX_CHECK_NOT_NULL(result);
+      VELOX_CHECK_EQ(result.use_count(), 1);
+      ++numUpdates;
+    }
+
+    int32_t numUpdates{0};
+  };
+
+  constexpr vector_size_t kNumRows{100};
+  constexpr vector_size_t kBatchSize{20};
+  auto input = makeRowVector({
+      makeNullConstant(TypeKind::BIGINT, kNumRows),
+      makeFlatVector<int64_t>(kNumRows, std::identity{}),
+  });
+  auto [writer, reader] =
+      createWriterReader({input}, pool(), dataIoStats_, metadataIoStats_);
+  auto schema = asRowType(input->type());
+  auto scanSpec = std::make_shared<common::ScanSpec>("<root>");
+  scanSpec->addAllChildFields(*schema);
+  ExclusiveUpdater updater;
+  scanSpec->childByName("c0")->setDeltaUpdate(&updater);
+  RowReaderOptions rowReaderOptions;
+  rowReaderOptions.setScanSpec(scanSpec);
+  auto rowReader = reader->createRowReader(rowReaderOptions);
+
+  VectorPtr batch = BaseVector::create(schema, 0, pool());
+  VectorPtr previousValues;
+  auto expected = makeNullConstant(TypeKind::BIGINT, kBatchSize);
+  int32_t numBatches{0};
+  while (rowReader->next(kBatchSize, batch) > 0) {
+    auto values = BaseVector::loadedVectorShared(
+        batch->asUnchecked<RowVector>()->childAt(0));
+    ASSERT_EQ(values->size(), batch->size());
+    assertEqualVectors(expected, values);
+    if (previousValues) {
+      ASSERT_NE(previousValues.get(), values.get());
+      assertEqualVectors(expected, previousValues);
+    }
+    previousValues = std::move(values);
+    ++numBatches;
+  }
+  EXPECT_EQ(numBatches, kNumRows / kBatchSize);
+  EXPECT_EQ(updater.numUpdates, numBatches);
+}
+
+TEST_F(TestReader, readFlatMapsAsFlatMapsReusingBuffers) {
+  constexpr vector_size_t kNumRows{400};
+  constexpr int32_t kNumKeys{8};
+  std::vector<vector_size_t> offsets;
+  std::vector<int32_t> keys;
+  std::vector<vector_size_t> arrayOffsets;
+  std::vector<int64_t> elements;
+  std::vector<vector_size_t> nullRows;
+  for (vector_size_t row = 0; row < kNumRows; ++row) {
+    offsets.push_back(keys.size());
+    if (row % 11 == 5) {
+      nullRows.push_back(row);
+      continue;
+    }
+    for (int32_t key = 0; key < kNumKeys; ++key) {
+      if (key == 0 || (row + key) % 3 != 0) {
+        keys.push_back(key);
+        arrayOffsets.push_back(elements.size());
+        for (int32_t i = 0; i < (row + key) % 4; ++i) {
+          elements.push_back(row * 100 + key * 10 + i);
+        }
+      }
+    }
+  }
+  auto input = makeRowVector({
+      makeMapVector(
+          offsets,
+          makeFlatVector(keys),
+          makeArrayVector(arrayOffsets, makeFlatVector(elements)),
+          nullRows),
+      makeMapVector<int32_t, float>(
+          kNumRows,
+          [](auto /*row*/) { return 4; },
+          [](auto index) {
+            return index % 4 == 3 ? 100 : (index / 4 * 7 + index % 4 * 11) % 30;
+          },
+          [](auto index) { return index * 0.5f; },
+          nullptr,
+          [](auto index) { return index % 4 != 3 && index % 5 == 0; }),
+      makeFlatVector<int64_t>(kNumRows, std::identity{}),
+  });
+  auto config = std::make_shared<dwrf::Config>();
+  config->set(dwrf::Config::FLATTEN_MAP, true);
+  config->set(dwrf::Config::MAP_FLAT_COLS, {0, 1});
+  auto [writer, reader] = createWriterReader(
+      {input}, pool(), dataIoStats_, metadataIoStats_, config);
+  auto schema = asRowType(input->type());
+
+  auto makeRowReader = [&](std::string_view filteredColumn,
+                           std::unique_ptr<common::Filter> filter) {
+    auto scanSpec = std::make_shared<common::ScanSpec>("<root>");
+    scanSpec->addAllChildFields(*schema);
+    if (filter) {
+      scanSpec->childByName(std::string(filteredColumn))
+          ->setFilter(std::move(filter));
+    }
+    RowReaderOptions rowReaderOptions;
+    rowReaderOptions.setScanSpec(scanSpec);
+    rowReaderOptions.setPreserveFlatMapsInMemory(true);
+    return reader->createRowReader(rowReaderOptions);
+  };
+  auto loadFlatMaps = [](const VectorPtr& batch) {
+    auto* row = batch->asUnchecked<RowVector>();
+    for (column_index_t i = 0; i < 2; ++i) {
+      auto& column = row->childAt(i);
+      column = BaseVector::loadedVectorShared(column);
+      VELOX_CHECK_EQ(column->encoding(), VectorEncoding::Simple::FLAT_MAP);
+    }
+  };
+  auto expectBuffersReused = [](const VectorPtr& batch,
+                                int32_t batchIndex,
+                                std::vector<const Buffer*>& lastBuffers) {
+    auto* row = batch->asUnchecked<RowVector>();
+    size_t index{0};
+    for (column_index_t column = 0; column < 2; ++column) {
+      auto* flatMap = row->childAt(column)->asUnchecked<FlatMapVector>();
+      for (column_index_t i = 0; i < flatMap->numDistinctKeys(); ++i, ++index) {
+        auto values = flatMap->mapValuesAt(i);
+        if (values->encoding() == VectorEncoding::Simple::ARRAY) {
+          values = values->asUnchecked<ArrayVector>()->elements();
+        }
+        if (!values->isFlatEncoding()) {
+          continue;
+        }
+        lastBuffers.resize(std::max(lastBuffers.size(), index + 1));
+        const auto* buffer = values->values().get();
+        if (batchIndex >= 4 && lastBuffers[index] != nullptr) {
+          EXPECT_EQ(buffer, lastBuffers[index])
+              << "batch " << batchIndex << ", column " << column << ", key "
+              << i;
+        }
+        lastBuffers[index] = buffer;
+      }
+    }
+  };
+  auto readReleasingBatches =
+      [&](RowReader& rowReader,
+          const std::vector<vector_size_t>& expectedRows) {
+        VectorPtr batch = BaseVector::create(schema, 0, pool());
+        uint64_t numAllocs{0};
+        std::vector<const Buffer*> lastBuffers;
+        vector_size_t offset{0};
+        for (int32_t i = 0; rowReader.next(20, batch) > 0; ++i) {
+          const auto numAllocsBefore = pool()->stats().numAllocs;
+          loadFlatMaps(batch);
+          if (i >= 4) {
+            numAllocs += pool()->stats().numAllocs - numAllocsBefore;
+          }
+          expectBuffersReused(batch, i, lastBuffers);
+          for (vector_size_t row = 0; row < batch->size(); ++row) {
+            EXPECT_TRUE(batch->equalValueAt(
+                input.get(), row, expectedRows.at(offset + row)))
+                << "row " << expectedRows.at(offset + row);
+          }
+          offset += batch->size();
+        }
+        EXPECT_EQ(offset, expectedRows.size());
+        return numAllocs;
+      };
+
+  {
+    SCOPED_TRACE("Batches released before the next read");
+    std::vector<vector_size_t> expectedRows(kNumRows);
+    std::iota(expectedRows.begin(), expectedRows.end(), 0);
+    auto rowReader = makeRowReader("c2", nullptr);
+    EXPECT_EQ(readReleasingBatches(*rowReader, expectedRows), 0);
+  }
+
+  {
+    SCOPED_TRACE("Filtered batches released before the next read");
+    std::vector<vector_size_t> expectedRows;
+    for (vector_size_t row = 0; row < kNumRows; ++row) {
+      if (row % 11 != 5) {
+        expectedRows.push_back(row);
+      }
+    }
+    auto rowReader = makeRowReader("c0", std::make_unique<common::IsNotNull>());
+    readReleasingBatches(*rowReader, expectedRows);
+  }
+
+  {
+    SCOPED_TRACE("Batches and map values held by a consumer");
+    constexpr std::array<vector_size_t, 8> kNumPassingPerBatch{
+        2, 10, 1, 7, 10, 0, 3, 9};
+    std::vector<int64_t> passingIds;
+    for (vector_size_t row = 0; row < kNumRows; ++row) {
+      if (row % 10 < kNumPassingPerBatch[row / 10 % 8]) {
+        passingIds.push_back(row);
+      }
+    }
+    auto rowReader =
+        makeRowReader("c2", common::createBigintValues(passingIds, false));
+    VectorPtr batch = BaseVector::create(schema, 0, pool());
+    std::vector<std::pair<VectorPtr, vector_size_t>> heldColumns;
+    std::vector<std::pair<VectorPtr, VectorPtr>> heldValues;
+    vector_size_t offset{0};
+    for (int32_t i = 0; rowReader->next(10, batch) > 0; ++i) {
+      if (batch->size() == 0) {
+        continue;
+      }
+      loadFlatMaps(batch);
+      auto* row = batch->asUnchecked<RowVector>();
+      for (column_index_t column = 0; column < 2; ++column) {
+        if (i % 2 == 1) {
+          heldColumns.emplace_back(row->childAt(column), offset);
+        } else {
+          const auto& values =
+              row->childAt(column)->asUnchecked<FlatMapVector>()->mapValuesAt(
+                  0);
+          heldValues.emplace_back(values, BaseVector::copy(*values));
+        }
+      }
+      offset += batch->size();
+    }
+    ASSERT_EQ(offset, passingIds.size());
+    ASSERT_FALSE(heldColumns.empty());
+    for (size_t i = 0; i < heldColumns.size(); ++i) {
+      const auto& [column, columnOffset] = heldColumns[i];
+      const auto& expected = input->childAt(i % 2);
+      for (vector_size_t row = 0; row < column->size(); ++row) {
+        ASSERT_TRUE(column->equalValueAt(
+            expected.get(), row, passingIds[columnOffset + row]))
+            << "row " << passingIds[columnOffset + row];
+      }
+    }
+    for (const auto& [values, copy] : heldValues) {
+      assertEqualVectors(copy, values);
+    }
+  }
+}
+
+TEST_F(TestReader, readPlainColumnReusingResults) {
+  constexpr vector_size_t kNumRows{400};
+  constexpr vector_size_t kBatchSize{20};
+  auto input = makeRowVector({
+      makeFlatVector<int64_t>(
+          kNumRows,
+          [](auto row) { return row; },
+          [](auto row) { return row / kBatchSize % 2 == 0 && row % 3 == 0; }),
+  });
+  auto [writer, reader] =
+      createWriterReader({input}, pool(), dataIoStats_, metadataIoStats_);
+  auto schema = asRowType(input->type());
+  auto scanSpec = std::make_shared<common::ScanSpec>("<root>");
+  scanSpec->addAllChildFields(*schema);
+  scanSpec->childByName("c0")->setFilter(
+      std::make_unique<common::BigintRange>(0, kNumRows, true));
+  RowReaderOptions rowReaderOptions;
+  rowReaderOptions.setScanSpec(scanSpec);
+  auto rowReader = reader->createRowReader(rowReaderOptions);
+
+  VectorPtr batch = BaseVector::create(schema, 0, pool());
+  const BaseVector* lastColumn{nullptr};
+  uint64_t numAllocsWithNulls{0};
+  uint64_t numAllocsWithoutNulls{0};
+  vector_size_t offset{0};
+  for (int32_t i = 0;; ++i) {
+    const auto numAllocsBefore = pool()->stats().numAllocs;
+    if (rowReader->next(kBatchSize, batch) == 0) {
+      break;
+    }
+    const auto numAllocs = pool()->stats().numAllocs - numAllocsBefore;
+    if (i >= 2) {
+      (i % 2 == 0 ? numAllocsWithNulls : numAllocsWithoutNulls) += numAllocs;
+    }
+    const auto* column = batch->asUnchecked<RowVector>()->childAt(0).get();
+    if (i >= 1) {
+      EXPECT_EQ(column, lastColumn) << "batch " << i;
+    }
+    lastColumn = column;
+    for (vector_size_t row = 0; row < batch->size(); ++row) {
+      EXPECT_TRUE(batch->equalValueAt(input.get(), row, offset + row))
+          << "row " << offset + row;
+    }
+    offset += batch->size();
+  }
+  EXPECT_EQ(offset, kNumRows);
+  EXPECT_EQ(numAllocsWithNulls, numAllocsWithoutNulls);
+}
+
 TEST_F(TestReader, readStructWithWholeBatchFiltered) {
   // Test reading a struct with a pushdown filter that filters out all rows
   // for a certain batch.
@@ -3633,7 +4082,7 @@ TEST_F(TestReader, skipLongString) {
   // whose values are repeated 'a' to 'y' respectively.
   auto input = std::make_unique<BufferedInput>(
       std::make_shared<LocalReadFile>(getExampleFilePath("long_string.dwrf")),
-      *pool());
+      FileIoContext{.pool = pool()});
   dwio::common::ReaderOptions readerOpts(pool());
   readerOpts.setDataIoStats(dataIoStats_);
   readerOpts.setMetadataIoStats(metadataIoStats_);
@@ -3869,7 +4318,8 @@ TEST_F(TestReader, boundedPrefetchReadsAfterRejectedEstimation) {
     SCOPED_TRACE(preload);
     auto readFile =
         std::make_shared<velox::tests::utils::CountingReadFile>(data);
-    auto input = std::make_unique<BufferedInput>(readFile, *pool());
+    auto input = std::make_unique<BufferedInput>(
+        readFile, FileIoContext{.pool = pool()});
     dwio::common::ReaderOptions readerOptions(pool());
     readerOptions.setFileFormat(FileFormat::DWRF);
     readerOptions.setFilePreloadThreshold(0);
@@ -3947,7 +4397,8 @@ DEBUG_ONLY_TEST_F(TestReader, queuedLoadCancelledBeforeReaderDestruction) {
 
   std::string data(sinkPtr->data(), sinkPtr->size());
   auto input = std::make_unique<BufferedInput>(
-      std::make_shared<InMemoryReadFile>(std::move(data)), *pool());
+      std::make_shared<InMemoryReadFile>(std::move(data)),
+      FileIoContext{.pool = pool()});
 
   std::atomic<int> asyncLoadsStarted{0};
   std::atomic<int> loadsCompleted{0};
@@ -4443,10 +4894,9 @@ TEST_F(TestReader, extractionMapKeysIoReduction) {
     // Disable file preloading so small files don't bypass per-stream IO.
     auto input = std::make_unique<BufferedInput>(
         std::make_shared<InMemoryReadFile>(fileData),
-        *pool(),
+        FileIoContext{.pool = pool()},
         MetricsLog::voidLog(),
         ioStats.get(),
-        /*ioStats=*/nullptr,
         /*maxMergeDistance=*/0);
     dwio::common::ReaderOptions readerOpts(pool());
     readerOpts.setDataIoStats(ioStats);
@@ -4690,10 +5140,9 @@ TEST_F(TestReader, extractionNestedChainScanSpec) {
     // Disable file preloading so small files don't bypass per-stream IO.
     auto input = std::make_unique<BufferedInput>(
         std::make_shared<InMemoryReadFile>(largeFileData),
-        *pool(),
+        FileIoContext{.pool = pool()},
         MetricsLog::voidLog(),
         ioStats.get(),
-        /*ioStats=*/nullptr,
         /*maxMergeDistance=*/0);
     dwio::common::ReaderOptions readerOpts(pool());
     readerOpts.setDataIoStats(ioStats);

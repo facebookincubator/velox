@@ -83,9 +83,13 @@ ColumnOrView SplitFunction::eval(
     std::vector<ColumnOrView>& inputColumns,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) const {
-  const cudf::string_scalar delimiter(delimiter_, true, stream, mr);
+  const cudf::string_scalar delimiter(delimiter_, true, stream, withTempMr(mr));
   return cudf::strings::split_record(
-      asView(inputColumns[0]), delimiter, maxNumSplits_, stream, mr);
+      asView(inputColumns[0]),
+      delimiter,
+      maxNumSplits_,
+      stream,
+      withTempMr(mr));
 }
 
 } // namespace facebook::velox::cudf_velox::prestosql

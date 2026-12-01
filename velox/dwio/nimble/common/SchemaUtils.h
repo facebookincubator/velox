@@ -55,8 +55,12 @@ ScalarKind hybridFlatMapKeyKind(
     std::string_view columnName);
 
 /// Returns descriptor offsets in dense projected-stream order.
-/// FlatMap value streams precede their corresponding in-map stream.
-std::vector<uint32_t> projectionStreamOffsets(const Type& type);
+/// FlatMap value streams precede their corresponding in-map stream. When
+/// `stringStreams` is not null, sets it to whether each of those streams, in
+/// the same order, holds strings: the values of a String or Binary scalar.
+std::vector<uint32_t> projectionStreamOffsets(
+    const Type& type,
+    std::vector<bool>* stringStreams);
 
 /// Parses a Velox subfield path used to identify a value stream.
 velox::common::Subfield parseValueStreamSubfield(std::string_view fieldPath);
@@ -73,12 +77,16 @@ const TypeBuilder& resolveValueStreamSubfield(
 
 /// Encoding types for top-level columns extracted from a nimble file schema.
 /// Records which columns use encoding-specific types (ArrayWithOffsets,
-/// SlidingWindowMap, FlatMap), enabling the Serializer
+/// SlidingWindowArray, SlidingWindowMap, FlatMap), enabling the Serializer
 /// to produce output consistent with the file's encoding. A FlatMap column
-/// that is also in dictionaryArrayColumns or deduplicatedMapColumns holds
-/// ArrayWithOffsets or SlidingWindowMap values under every key.
+/// that is also in dictionaryArrayColumns, slidingWindowArrayColumns or
+/// deduplicatedMapColumns holds ArrayWithOffsets, SlidingWindowArray or
+/// SlidingWindowMap values under every key.
 struct ColumnEncodings {
   folly::F14FastSet<std::string> dictionaryArrayColumns;
+  /// Array columns, or FlatMap columns of arrays, written with
+  /// WriterOptions::slidingWindowArrayColumns.
+  folly::F14FastSet<std::string> slidingWindowArrayColumns;
   folly::F14FastSet<std::string> deduplicatedMapColumns;
   folly::F14FastSet<std::string> flatMapColumns;
 };
@@ -108,13 +116,16 @@ using ProjectedHybridFlatMaps =
 /// - Deep projection: "struct.nested_struct.field", "map[\"key\"].field", etc.
 ///
 /// When columnEncodings is provided, creates encoding-specific nimble types
-/// (ArrayWithOffsets, SlidingWindowMap, FlatMap) to match data serialized with
-/// these encodings. When empty (default), uses plain nimble types.
+/// (ArrayWithOffsets, SlidingWindowArray, SlidingWindowMap, FlatMap) to match
+/// data serialized with these encodings. When empty (default), uses plain
+/// nimble types. Projected Hybrid FlatMap nodes read their groups with `pool`,
+/// which they require (SchemaReader::getSchema()).
 std::shared_ptr<const Type> buildProjectedNimbleType(
     const velox::RowType& type,
     const std::vector<velox::common::Subfield>& projectedSubfields,
     const ColumnEncodings& columnEncodings = {},
-    const ProjectedHybridFlatMaps& projectedHybridFlatMaps = {});
+    const ProjectedHybridFlatMaps& projectedHybridFlatMaps = {},
+    velox::memory::MemoryPool* pool = nullptr);
 
 /// Contains a projected Nimble schema and its mapping to source streams.
 struct NimbleTypeProjection {
@@ -122,9 +133,10 @@ struct NimbleTypeProjection {
   std::vector<uint32_t> streamOffsets;
   /// Marks streams whose presence requires retaining the input decode barrier.
   /// This includes Row/FlatMap null streams, Hybrid FlatMap group key streams,
-  /// and the offsets and lengths streams of ArrayWithOffsets and
-  /// SlidingWindowMap, whose offsets index the distinct values of their own
-  /// stripe.
+  /// the offsets and lengths streams of ArrayWithOffsets and SlidingWindowMap,
+  /// whose offsets index the distinct values of their own stripe, and those of
+  /// SlidingWindowArray, whose offsets are positions in the elements of their
+  /// own stripe.
   std::vector<bool> barrierStreams;
 };
 
@@ -136,9 +148,11 @@ struct NimbleTypeProjection {
 /// group selects the whole Default group and callers filter its keys. A column
 /// with no selected group holds a keyless Default group whose streams map to no
 /// source stream, so non-null rows decode as empty maps and null rows stay
-/// null.
+/// null. Hybrid FlatMap nodes read their groups with `pool`, which they
+/// require.
 NimbleTypeProjection buildProjectedNimbleType(
     const Type* type,
-    const std::vector<velox::common::Subfield>& projectedSubfields);
+    const std::vector<velox::common::Subfield>& projectedSubfields,
+    velox::memory::MemoryPool* pool = nullptr);
 
 } // namespace facebook::nimble

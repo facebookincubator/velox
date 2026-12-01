@@ -117,6 +117,12 @@ class HiveConnectorTestBase : public OperatorTestBase {
       int64_t splitWeight = 0,
       bool cacheable = true);
 
+  /// Makes a split that covers the whole of 'file'.
+  static std::shared_ptr<connector::hive::HiveConnectorSplit>
+  makeHiveConnectorSplit(const std::shared_ptr<TempFilePath>& file) {
+    return makeHiveConnectorSplit(file->getPath());
+  }
+
   static std::shared_ptr<connector::hive::HiveConnectorSplit>
   makeHiveConnectorSplit(
       const std::string& filePath,
@@ -208,7 +214,7 @@ class HiveConnectorTestBase : public OperatorTestBase {
   /// @param locationHandle Location handle for the table write.
   /// @param compressionKind compression algorithm to use for table write.
   /// @param serdeParameters Table writer configuration parameters.
-  /// @param ensureFiles When this option is set the HiveDataSink will always
+  /// @param writeEmptyFile When this option is set the HiveDataSink will always
   /// create a file even if there is no data.
   static std::shared_ptr<connector::hive::HiveInsertTableHandle>
   makeHiveInsertTableHandle(
@@ -221,11 +227,12 @@ class HiveConnectorTestBase : public OperatorTestBase {
           dwio::common::FileFormat::DWRF,
       const std::optional<common::CompressionKind> compressionKind = {},
       const std::unordered_map<std::string, std::string>& serdeParameters = {},
-      const std::shared_ptr<dwio::common::WriterOptions>& writerOptions =
-          nullptr,
-      const bool ensureFiles = false,
+      const bool writeEmptyFile = false,
       const std::unordered_map<std::string, std::string>& storageParameters =
-          {});
+          {},
+      connector::hive::HiveConfig::InsertExistingPartitionsBehavior
+          insertExistingPartitionsBehavior = connector::hive::HiveConfig::
+              InsertExistingPartitionsBehavior::kError);
 
   static std::shared_ptr<connector::hive::HiveInsertTableHandle>
   makeHiveInsertTableHandle(
@@ -236,9 +243,7 @@ class HiveConnectorTestBase : public OperatorTestBase {
       const dwio::common::FileFormat tableStorageFormat =
           dwio::common::FileFormat::DWRF,
       const std::optional<common::CompressionKind> compressionKind = {},
-      const std::shared_ptr<dwio::common::WriterOptions>& writerOptions =
-          nullptr,
-      const bool ensureFiles = false);
+      const bool writeEmptyFile = false);
 
   static std::shared_ptr<connector::hive::HiveColumnHandle> regularColumn(
       const std::string& name,

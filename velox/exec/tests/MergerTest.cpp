@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <folly/executors/ManualExecutor.h>
 #include <folly/system/HardwareConcurrency.h>
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/file/FileSystems.h"
@@ -91,7 +92,10 @@ class MergerTest : public OperatorTestBase {
   std::pair<
       std::vector<std::vector<RowVectorPtr>>,
       std::vector<std::vector<std::unique_ptr<SpillReadFile>>>>
-  generateInputs(size_t numStreams, size_t vectorSize) {
+  generateInputs(
+      size_t numStreams,
+      size_t vectorSize,
+      memory::MemoryPool* readPool) {
     std::vector<std::vector<RowVectorPtr>> totalVectors;
     std::vector<std::vector<std::unique_ptr<SpillReadFile>>>
         spillReadFilesGroups;
@@ -107,7 +111,8 @@ class MergerTest : public OperatorTestBase {
             SpillReadFile::create(
                 spillFile,
                 spillConfig_.readBufferSize,
-                pool_.get(),
+                readPool,
+                /*readAheadExecutor=*/nullptr,
                 spillStats_.get()));
       }
       spillReadFilesGroups.emplace_back(std::move(spillReadFiles));
@@ -238,7 +243,13 @@ class MergerTest : public OperatorTestBase {
       std::vector<std::vector<std::unique_ptr<SpillReadFile>>>
           spillReadFilesGroups,
       vector_size_t outputBatchRows,
-      int queueSize) const {
+      int queueSize,
+      memory::MemoryPool* readPool,
+      folly::Executor* executor = nullptr) const {
+    auto spillConfig = spillConfig_;
+    if (executor != nullptr) {
+      spillConfig.executor = executor;
+    }
     return std::make_shared<SpillMerger>(
         sortingKeys_,
         inputType_,
@@ -246,9 +257,9 @@ class MergerTest : public OperatorTestBase {
         outputBatchRows,
         std::numeric_limits<int64_t>::max(),
         queueSize,
-        &spillConfig_,
+        &spillConfig,
         spillStats_,
-        pool());
+        readPool);
   }
 
   static std::vector<RowVectorPtr> getOutputFromSpillMerger(
@@ -416,15 +427,42 @@ TEST_F(MergerTest, spillMerger) {
     SCOPED_TRACE(testData.debugString());
     const auto sources =
         createMergeSources(testData.numSources, testData.queueSize);
-    auto [inputs, filesGroup] = generateInputs(testData.numSources, 16);
+    auto [inputs, filesGroup] = generateInputs(testData.numSources, 16, pool());
     ASSERT_EQ(filesGroup.size(), testData.numSources);
     const auto spillMerger = createSpillMerger(
-        std::move(filesGroup), testData.maxOutputRows, testData.queueSize);
+        std::move(filesGroup),
+        testData.maxOutputRows,
+        testData.queueSize,
+        pool());
     spillMerger->start();
     const auto results = getOutputFromSpillMerger(spillMerger.get());
     const auto expectedResults = makeExpectedResults(inputs, 16);
     checkResults(expectedResults, results);
   }
+}
+
+TEST_F(MergerTest, destroySpillMerger) {
+  folly::ManualExecutor executor;
+  auto queryPool = memory::memoryManager()->addRootPool();
+  auto spillPool = queryPool->addLeafChild("spill");
+  auto [inputs, filesGroup] =
+      generateInputs(/*numStreams=*/1, /*vectorSize=*/1, spillPool.get());
+  auto merger = createSpillMerger(
+      std::move(filesGroup),
+      /*outputBatchRows=*/1,
+      /*queueSize=*/1,
+      spillPool.get(),
+      &executor);
+  std::weak_ptr<SpillMerger> weakMerger = merger;
+  std::weak_ptr<memory::MemoryPool> weakPool = queryPool;
+  merger->start();
+
+  merger.reset();
+  spillPool.reset();
+  queryPool.reset();
+  EXPECT_TRUE(weakMerger.expired());
+  EXPECT_TRUE(weakPool.expired());
+  EXPECT_EQ(1, executor.drain());
 }
 
 DEBUG_ONLY_TEST_F(MergerTest, spillMergerException) {
@@ -454,9 +492,9 @@ DEBUG_ONLY_TEST_F(MergerTest, spillMergerException) {
   const auto numSources = 5;
   const auto queueSize = 2;
   const auto sources = createMergeSources(numSources, queueSize);
-  auto [inputs, filesGroup] = generateInputs(numSources, 16);
+  auto [inputs, filesGroup] = generateInputs(numSources, 16, pool());
   const auto spillMerger =
-      createSpillMerger(std::move(filesGroup), 100, queueSize);
+      createSpillMerger(std::move(filesGroup), 100, queueSize, pool());
   spillMerger->start();
   VELOX_ASSERT_THROW(getOutputFromSpillMerger(spillMerger.get()), errorMessage);
 }

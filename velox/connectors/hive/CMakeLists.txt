@@ -37,11 +37,11 @@ velox_add_library(
   HiveConfigProvider.cpp
   HiveConnector.cpp
   HiveConnectorSplit.cpp
-  HiveConnectorUtil.cpp
   HiveDataSink.cpp
   HiveDataSource.cpp
   HiveIndexSource.cpp
   HiveIndexSourceUtils.cpp
+  HiveInsertTableHandle.cpp
   HivePartitionName.cpp
   HiveSplitReader.cpp
   PartitionIdGenerator.cpp
@@ -58,11 +58,11 @@ velox_add_library(
   HiveConfigProvider.h
   HiveConnector.h
   HiveConnectorSplit.h
-  HiveConnectorUtil.h
   HiveDataSink.h
   HiveDataSource.h
   HiveIndexSource.h
   HiveIndexSourceUtils.h
+  HiveInsertTableHandle.h
   HivePartitionFunction.h
   HivePartitionName.h
   HiveSplitReader.h

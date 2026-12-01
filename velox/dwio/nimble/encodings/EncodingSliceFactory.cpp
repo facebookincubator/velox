@@ -36,11 +36,13 @@
 #include "velox/dwio/nimble/encodings/PFOREncoding.h"
 #include "velox/dwio/nimble/encodings/PartitionedEliasFanoEncoding.h"
 #include "velox/dwio/nimble/encodings/RLEEncoding.h"
+#include "velox/dwio/nimble/encodings/ReversedEncoding.h"
 #include "velox/dwio/nimble/encodings/SequenceEncoding.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/SimdForBitpackEncoding.h"
 #include "velox/dwio/nimble/encodings/SparseBoolEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
+#include "velox/dwio/nimble/encodings/VarintEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
@@ -268,6 +270,46 @@ std::string_view sliceBlockBitPackingV2(
           encoded, offset, length, buffer, options));
 }
 
+std::string_view sliceVarint(
+    std::string_view encoded,
+    DataType dataType,
+    uint32_t offset,
+    uint32_t length,
+    Buffer& buffer,
+    const Encoding::Options& options) {
+  switch (dataType) {
+    case DataType::Int32:
+      return VarintEncoding<int32_t>::slice(
+          encoded, offset, length, buffer, options);
+    case DataType::Uint32:
+      return VarintEncoding<uint32_t>::slice(
+          encoded, offset, length, buffer, options);
+    case DataType::Int64:
+      return VarintEncoding<int64_t>::slice(
+          encoded, offset, length, buffer, options);
+    case DataType::Uint64:
+      return VarintEncoding<uint64_t>::slice(
+          encoded, offset, length, buffer, options);
+    case DataType::Float:
+      return VarintEncoding<float>::slice(
+          encoded, offset, length, buffer, options);
+    case DataType::Double:
+      return VarintEncoding<double>::slice(
+          encoded, offset, length, buffer, options);
+    case DataType::Undefined:
+    case DataType::Int8:
+    case DataType::Uint8:
+    case DataType::Int16:
+    case DataType::Uint16:
+    case DataType::Bool:
+    case DataType::String:
+    default:
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "Varint encoding only supports 4 and 8 byte numeric types, got {}.",
+          dataType);
+  }
+}
+
 std::string_view sliceEliasFano(
     std::string_view encoded,
     DataType dataType,
@@ -306,6 +348,20 @@ std::string_view slicePartitionedEliasFano(
       T,
       PartitionedEliasFanoEncoding<T>::slice(
           encoded, offset, length, buffer, options));
+}
+
+std::string_view sliceReversed(
+    std::string_view encoded,
+    DataType dataType,
+    uint32_t offset,
+    uint32_t length,
+    Buffer& buffer,
+    const Encoding::Options& options) {
+  // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
+  NIMBLE_RETURN_BY_INTEGER_DATA_TYPE(
+      dataType,
+      T,
+      ReversedEncoding<T>::slice(encoded, offset, length, buffer, options));
 }
 
 std::string_view slicePFOR(
@@ -434,6 +490,8 @@ std::string_view EncodingSliceFactory::slice(
     case EncodingType::BlockBitPackingV2:
       return sliceBlockBitPackingV2(
           encoded, dataType, offset, length, buffer, options);
+    case EncodingType::Varint:
+      return sliceVarint(encoded, dataType, offset, length, buffer, options);
     case EncodingType::EliasFano:
       return sliceEliasFano(encoded, dataType, offset, length, buffer, options);
     case EncodingType::PartitionedEliasFano:
@@ -441,6 +499,8 @@ std::string_view EncodingSliceFactory::slice(
           encoded, dataType, offset, length, buffer, options);
     case EncodingType::Sequence:
       return sliceSequence(encoded, dataType, offset, length, buffer, options);
+    case EncodingType::Reversed:
+      return sliceReversed(encoded, dataType, offset, length, buffer, options);
     case EncodingType::PFOR:
       return slicePFOR(encoded, dataType, offset, length, buffer, options);
     case EncodingType::SimdForBitpack:

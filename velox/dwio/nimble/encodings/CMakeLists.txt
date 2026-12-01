@@ -34,6 +34,7 @@ add_library(
   FsstEncoding.cpp
   HuffmanEncoding.h
   MainlyConstantEncoding.cpp
+  MainlyIntegerEncoding.cpp
   PrefixEncoding.cpp
   RLEEncoding.cpp
   SharedDictionaryCatalog.cpp
@@ -68,10 +69,13 @@ add_library(
   selection/EncodingSelectionPolicy.cpp
   selection/NestedAlpSizeEstimation.cpp
   selection/Statistics.cpp
+  views/DecodedStringBuffers.cpp
+  views/DecodedStringBuffers.h
   views/EncodingView.cpp
   views/DeltaBlockEncodingView.h
   views/EliasFanoEncodingView.h
   views/PartitionedEliasFanoEncodingView.h
+  views/ReversedEncodingView.h
   views/EncodingViewFactory.cpp
   views/FsstEncodingView.cpp
   views/HuffmanEncodingView.h
@@ -124,10 +128,12 @@ add_library(
   SharedDictionaryBuilder.h
   SentinelEncoding.h
   SequenceEncoding.h
+  ReversedEncoding.h
   RLEEncoding.h
   PrefixEncoding.h
   PFOREncoding.h
   NullableEncoding.h
+  MainlyIntegerEncoding.h
   MainlyConstantEncoding.h
   FsstEncoding.h
   FrequencyPartitionEncoding.h
@@ -185,6 +191,7 @@ target_link_libraries(
   nimble_shared_dictionary_fb
   velox_common_base
   velox_fastpforlib
+  velox_test_util
   fsst
   Folly::folly
   absl::flat_hash_map

@@ -254,9 +254,11 @@ class VectorHasher {
   };
 
   // Updates the value id in 'result' for 'rows' in 'values'. If some value does
-  // not have an id, result is not modified at the position and the position is
-  // removed from 'rows'. This behavior corresponds to hash join probe, where we
-  // have a miss if any of the keys has a value that is not represented.
+  // not have an id, the position is removed from 'rows'. 'result' is
+  // unspecified at positions that are not in 'rows' on return: the range lookup
+  // writes whole SIMD batches. This behavior corresponds to hash join probe,
+  // where we have a miss if any of the keys has a value that is not
+  // represented.
   //
   // This method can be called concurrently from multiple threads. To allow for
   // that the caller must provide 'scratchMemory'. Values in 'rows' are
@@ -641,10 +643,9 @@ class VectorHasher {
     return (group[nullByte] & nullMask) != 0;
   }
 
+  // Reads a key from packed row storage, which may be unaligned for T.
   template <typename T>
-  static inline T valueAt(const char* group, int32_t offset) {
-    return *reinterpret_cast<const T*>(group + offset);
-  }
+  static T valueAt(const char* group, int32_t offset);
 
   template <bool typeProvidesCustomComparison, TypeKind Kind>
   void hashValues(const SelectivityVector& rows, bool mix, uint64_t* result);

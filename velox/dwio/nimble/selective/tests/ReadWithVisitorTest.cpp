@@ -27,6 +27,7 @@
 
 #include <cstddef>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <bit>
 
@@ -451,7 +452,8 @@ class ReadWithVisitorTest : public ::testing::Test,
     readerOpts.setDataIoStats(dataIoStats_);
     readerOpts.setMetadataIoStats(metadataIoStats_);
     ctx->readerBase = ReaderBase::create(
-        std::make_unique<dwio::common::BufferedInput>(readFile, *pool()),
+        std::make_unique<dwio::common::BufferedInput>(
+            readFile, FileIoContext{.pool = pool()}),
         readerOpts);
 
     ctx->streams = std::make_unique<StripeStreams>(ctx->readerBase);
@@ -1246,8 +1248,8 @@ class ReadWithVisitorTest : public ::testing::Test,
       bool nullable,
       bool nullAllowed) {
     using Bits = std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>;
-    constexpr Bits kNaNBits =
-        sizeof(T) == 4 ? 0x7fc00000ULL : 0x7ff8000000000000ULL;
+    constexpr Bits kNaNBits = static_cast<Bits>(
+        sizeof(T) == 4 ? 0x7fc00000ULL : 0x7ff8000000000000ULL);
     constexpr Bits kSignBit = Bits{1} << (sizeof(T) * 8 - 1);
     constexpr vector_size_t kRows{257};
     std::vector<T> data(kRows);
@@ -1327,15 +1329,22 @@ class ReadWithVisitorTest : public ::testing::Test,
     dispatchCallReadWithVisitor(*encoding, visitor, params);
 
     const auto& cache = reader->scanState().filterCache;
-    ASSERT_EQ(cache.size(), encoding->dictionarySize());
-    for (uint32_t index = 0; index < encoding->dictionarySize(); ++index) {
-      const auto value =
-          *static_cast<const T*>(encoding->dictionaryEntry(index));
-      EXPECT_EQ(
-          cache[index],
-          common::applyFilter(filter, value)
-              ? dwio::common::FilterResult::kSuccess
-              : dwio::common::FilterResult::kFailure);
+
+    // A filter that keeps nulls on a read with nulls takes the regular read,
+    // which never builds the verdict cache.
+    if (nullable && nullAllowed) {
+      EXPECT_TRUE(cache.empty());
+    } else {
+      ASSERT_EQ(cache.size(), encoding->dictionarySize());
+      for (uint32_t index = 0; index < encoding->dictionarySize(); ++index) {
+        const auto value =
+            *static_cast<const T*>(encoding->dictionaryEntry(index));
+        EXPECT_EQ(
+            cache[index],
+            common::applyFilter(filter, value)
+                ? dwio::common::FilterResult::kSuccess
+                : dwio::common::FilterResult::kFailure);
+      }
     }
     // Values compare as bit patterns so NaN payloads and signed zeros match
     // exactly. Null rows compare as nullopt.
@@ -1539,10 +1548,13 @@ class ReadWithVisitorTest : public ::testing::Test,
             reader->outputRows().begin(), reader->outputRows().end());
         EXPECT_EQ(actualRows, expectedRows);
 
-        // A filter-only read on the default path leaves numValues to
+        // A filter-only read on the regular path leaves numValues to
         // ChunkedDecoder, which sets it to the output row count after each
-        // chunk.
-        if (dictionaryAwareReads || !filterOnly) {
+        // chunk. Dictionary-aware reads take the regular path too when the
+        // filter keeps nulls and the read has nulls.
+        const bool fusedRead =
+            dictionaryAwareReads && !(nullAllowed && rawNulls != nullptr);
+        if (fusedRead || !filterOnly) {
           EXPECT_EQ(reader->numValues(), expectedRows.size());
         }
         if (!filterOnly) {
@@ -1585,13 +1597,14 @@ class ReadWithVisitorTest : public ::testing::Test,
   // dictionary with 'indicesLayout' indices on the dictionary-aware path, for
   // every null pattern and every pass/fail pattern of the selected rows, and
   // checks output rows, values and null bits against a row-by-row reference.
-  // The BigintRange [200, 800] accepts nulls, so the nulls between the first
-  // and last non-null rows go through FusedDictionaryIndicesHook::
-  // mergeBulkNulls. A passing row holds 300 plus its row number and a failing
-  // row holds its row number. With 'singleValue', every non-null row holds 500
-  // or 100 instead, so all indices are 0, as ConstantEncoding needs.
+  // The BigintRange [200, 800] accepts nulls. useBulkPath() declines that
+  // filter when the read has nulls, so DictionaryEncoding takes its regular
+  // read then, and its fused read when the read has no nulls. A passing row
+  // holds 300 plus its row number and a failing row holds its row number. With
+  // 'singleValue', every non-null row holds 500 or 100 instead, so all indices
+  // are 0, as ConstantEncoding needs.
   template <bool kIsDense>
-  void testDictionaryAwareNullMerge(
+  void testDictionaryAwareNullAcceptingFilter(
       const EncodingLayout& indicesLayout,
       bool singleValue,
       bool scanFastPath,
@@ -1701,7 +1714,12 @@ class ReadWithVisitorTest : public ::testing::Test,
           const std::vector<vector_size_t> actualRows(
               reader->outputRows().begin(), reader->outputRows().end());
           ASSERT_EQ(actualRows, expectedRows);
-          ASSERT_EQ(reader->numValues(), expectedRows.size());
+
+          // A read with nulls takes the regular read. Filter-only, it leaves
+          // numValues to ChunkedDecoder.
+          if (!filterOnly || rawNulls == nullptr) {
+            ASSERT_EQ(reader->numValues(), expectedRows.size());
+          }
           if (!filterOnly) {
             const auto values = getValues<int64_t>(reader);
             const auto& resultNulls = reader->resultNullsForTest();
@@ -4447,6 +4465,181 @@ TEST_F(ReadWithVisitorTest, encodingLevelFixedBitWidthBigintRangeSparse) {
   }
 }
 
+TEST_F(ReadWithVisitorTest, encodingLevelReversedBigintRangeSparse) {
+  // Descends across zero over several of the batches Reversed decodes at once,
+  // so the sparse rows skip within and across batches. With nulls, the visitor
+  // also counts the non-null rows to skip in the nested Reversed stream.
+  constexpr int kRows = 3'000;
+  const auto value = [](auto row) { return int64_t{1'000} - row; };
+  const EncodingLayout layout{
+      EncodingType::Reversed,
+      {},
+      CompressionType::Uncompressed,
+      {EncodingLayout{
+          EncodingType::EliasFano, {}, CompressionType::Uncompressed}}};
+
+  for (const bool nullable : {false, true}) {
+    SCOPED_TRACE(fmt::format("nullable={}", nullable));
+    const auto isNull = [&](auto row) { return nullable && row % 7 == 0; };
+
+    auto input = makeRowVector({makeFlatVector<int64_t>(kRows, value)});
+    auto rowType = asRowType(input->type());
+    auto ctx = makeFileContext(input);
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*rowType);
+    scanSpec->childByName("c0")->setFilter(
+        std::make_unique<common::BigintRange>(-1'500, 500, false));
+    auto root = buildReader(*ctx, rowType, *scanSpec);
+
+    auto* structReader =
+        dynamic_cast<dwio::common::SelectiveStructColumnReaderBase*>(
+            root.get());
+    auto* reader = static_cast<IntegerColumnReaderTestAccessor*>(
+        dynamic_cast<IntegerColumnReader*>(structReader->children()[0]));
+    ASSERT_NE(reader, nullptr);
+
+    std::vector<vector_size_t> rowVec;
+    for (int i = 0; i < kRows; i += 3) {
+      rowVec.push_back(i);
+    }
+    RowSet rows(rowVec.data(), rowVec.size());
+
+    reader->doPrepareRead<int64_t>(0, rows, nullptr);
+
+    std::vector<int64_t> nonNullValues;
+    Vector<bool> notNulls(pool(), kRows, true);
+    for (int row = 0; row < kRows; ++row) {
+      notNulls[row] = !isNull(row);
+      if (!isNull(row)) {
+        nonNullValues.push_back(value(row));
+      }
+    }
+    Buffer buffer(*pool());
+    const auto encoded = encodeConstantTestChunk(
+        layout, nonNullValues, notNulls, nullable, buffer);
+    auto encoding = EncodingFactory().create(
+        *pool(), encoded, nullptr, Encoding::Options{});
+    ASSERT_EQ(
+        encoding->encodingType(),
+        nullable ? EncodingType::Nullable : EncodingType::Reversed);
+
+    common::BigintRange filter(-1'500, 500, false);
+    dwio::common::ExtractToReader extractValues(reader);
+    constexpr bool kIsDense = false;
+    DecoderVisitor<
+        int64_t,
+        common::BigintRange,
+        dwio::common::ExtractToReader,
+        kIsDense>
+        visitor(filter, reader, rows, extractValues);
+    auto params = makeReadWithVisitorParams(visitor, rows, pool());
+
+    dispatchCallReadWithVisitor(*encoding, visitor, params);
+
+    std::vector<int64_t> expectedValues;
+    for (const auto row : rowVec) {
+      if (!isNull(row) && value(row) >= -1'500 && value(row) <= 500) {
+        expectedValues.push_back(value(row));
+      }
+    }
+    ASSERT_EQ(reader->numValues(), expectedValues.size());
+    EXPECT_THAT(
+        getValues<int64_t>(reader), testing::ElementsAreArray(expectedValues));
+  }
+}
+
+TEST_F(
+    ReadWithVisitorTest,
+    encodingLevelReversedMixedReadOperationsPreservePosition) {
+  constexpr uint32_t kRows = 3'000;
+  const auto value = [](auto row) { return int64_t{1'000} - row; };
+  std::vector<int64_t> data(kRows);
+  for (uint32_t row = 0; row < kRows; ++row) {
+    data[row] = value(row);
+  }
+  auto input = makeRowVector({makeFlatVector<int64_t>(kRows, value)});
+  auto rowType = asRowType(input->type());
+  auto ctx = makeFileContext(input);
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*rowType);
+  auto root = buildReader(*ctx, rowType, *scanSpec);
+  auto* structReader =
+      dynamic_cast<dwio::common::SelectiveStructColumnReaderBase*>(root.get());
+  ASSERT_NE(structReader, nullptr);
+  auto* reader = static_cast<IntegerColumnReaderTestAccessor*>(
+      dynamic_cast<IntegerColumnReader*>(structReader->children()[0]));
+  ASSERT_NE(reader, nullptr);
+
+  const EncodingLayout layout{
+      EncodingType::Reversed,
+      {},
+      CompressionType::Uncompressed,
+      {EncodingLayout{
+          EncodingType::EliasFano, {}, CompressionType::Uncompressed}}};
+  Buffer buffer(*pool());
+  auto encoding = createFromCustomLayout(layout, data, *pool(), buffer);
+  ASSERT_EQ(encoding->encodingType(), EncodingType::Reversed);
+  const std::vector<vector_size_t> rowNumbers{0, 1, 2};
+  const RowSet rows(rowNumbers.data(), rowNumbers.size());
+  const auto readFirstRows = [&]() {
+    reader->doPrepareRead<int64_t>(0, rows, nullptr);
+    common::AlwaysTrue filter;
+    dwio::common::ExtractToReader extractValues(reader);
+    DecoderVisitor<
+        int64_t,
+        common::AlwaysTrue,
+        dwio::common::ExtractToReader,
+        /*isDense=*/true>
+        visitor(filter, reader, rows, extractValues);
+    auto params = makeReadWithVisitorParams(visitor, rows, pool());
+    dispatchCallReadWithVisitor(*encoding, visitor, params);
+    ASSERT_EQ(visitor.rowIndex(), rows.size());
+    ASSERT_EQ(reader->numValues(), rows.size());
+    EXPECT_THAT(
+        getValues<int64_t>(reader),
+        testing::ElementsAreArray(data.begin(), data.begin() + rows.size()));
+  };
+  uint32_t position{0};
+  const auto checkMaterialize = [&](uint32_t numRows) {
+    SCOPED_TRACE(fmt::format("position={}, numRows={}", position, numRows));
+    std::vector<int64_t> output(numRows);
+    encoding->materialize(numRows, output.data());
+    EXPECT_THAT(
+        output,
+        testing::ElementsAreArray(
+            data.begin() + position, data.begin() + position + numRows));
+    position += numRows;
+  };
+
+  // Leave unread rows in the visitor's first decoded batch.
+  readFirstRows();
+  position = static_cast<uint32_t>(rows.size());
+  checkMaterialize(7);
+  encoding->skip(1'010);
+  position += 1'010;
+
+  // Consume both the decoded batch's tail and rows from the nested stream.
+  checkMaterialize(20);
+  encoding->skip(1'100);
+  position += 1'100;
+  checkMaterialize(kRows - position);
+
+  // Skip across the decoded batch's tail into the nested stream.
+  encoding->reset();
+  readFirstRows();
+  position = static_cast<uint32_t>(rows.size());
+  encoding->skip(1'050);
+  position += 1'050;
+  checkMaterialize(17);
+
+  // Reset while the visitor still has unread rows in its decoded batch.
+  encoding->reset();
+  readFirstRows();
+  encoding->reset();
+  position = 0;
+  checkMaterialize(kRows);
+}
+
 TEST_F(ReadWithVisitorTest, encodingLevelAlpFloatingPointRangeSparse) {
   constexpr int kRows = 120;
   constexpr double kLower = -1.25;
@@ -5267,8 +5460,11 @@ TEST_F(ReadWithVisitorTest, encodingLevelDictionaryIsNullSparse) {
       const std::vector<vector_size_t> actualRows(
           reader->outputRows().begin(), reader->outputRows().end());
       EXPECT_EQ(actualRows, expectedRows);
-      EXPECT_EQ(reader->numValues(), expectedRows.size());
+
+      // IsNull keeps nulls and the read has nulls, so it takes the regular
+      // read. Filter-only, that leaves numValues to ChunkedDecoder.
       if (!filterOnly) {
+        EXPECT_EQ(reader->numValues(), expectedRows.size());
         const auto& resultNulls = reader->resultNullsForTest();
         ASSERT_NE(resultNulls, nullptr);
         for (size_t index = 0; index < expectedRows.size(); ++index) {
@@ -5437,14 +5633,16 @@ TEST_F(ReadWithVisitorTest, encodingLevelDictionaryIndexEncodings) {
   }
 }
 
-// Checks dictionary-aware reads against a row-by-row reference for every null
-// pattern and every pass/fail pattern of 8 rows, so mergeBulkNulls runs on both
-// branches, including at the threshold between them, with and without earlier
-// output from leading nulls. Trivial indices reach the hook through
-// processFixedWidthRun. RLE, MainlyConstant and Constant indices call it from
-// their own bulkScan, and Constant takes the bulk path only with scanFastPath.
-// The sparse reads select every other row.
-TEST_F(ReadWithVisitorTest, encodingLevelDictionaryAwareNullMergeExhaustive) {
+// Checks dictionary-aware reads with a filter that keeps nulls against a
+// row-by-row reference for every null pattern and every pass/fail pattern of 8
+// rows. Reads with nulls take the regular read and reads without take the fused
+// read. The index encodings cover both ways indices reach the fused hook:
+// Trivial through processFixedWidthRun, and RLE, MainlyConstant and Constant
+// from their own bulkScan, Constant only with scanFastPath. The sparse reads
+// select every other row.
+TEST_F(
+    ReadWithVisitorTest,
+    encodingLevelDictionaryAwareNullAcceptingFilterExhaustive) {
   constexpr vector_size_t kSelectedRows{8};
 
   // An index encoding and the read options it needs.
@@ -5462,13 +5660,13 @@ TEST_F(ReadWithVisitorTest, encodingLevelDictionaryAwareNullMergeExhaustive) {
   };
   for (const auto& indicesCase : indicesCases) {
     SCOPED_TRACE(indicesCase.name);
-    testDictionaryAwareNullMerge</*kIsDense=*/true>(
+    testDictionaryAwareNullAcceptingFilter</*kIsDense=*/true>(
         indicesCase.layout,
         indicesCase.singleValue,
         indicesCase.scanFastPath,
         kSelectedRows,
         /*rowStep=*/1);
-    testDictionaryAwareNullMerge</*kIsDense=*/false>(
+    testDictionaryAwareNullAcceptingFilter</*kIsDense=*/false>(
         indicesCase.layout,
         indicesCase.singleValue,
         indicesCase.scanFastPath,
