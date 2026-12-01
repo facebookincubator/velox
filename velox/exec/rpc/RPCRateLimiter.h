@@ -398,6 +398,10 @@ class RPCRateLimiter : public std::enable_shared_from_this<RPCRateLimiter> {
   static void setDefaultCapacity(int64_t capacity);
   static int64_t defaultCapacity();
 
+  /// Returns 'decreaseFactor' as a limiter applies it: clamped to [0.01, 0.99],
+  /// or the default when it is NaN.
+  static double effectiveDecreaseFactor(double decreaseFactor);
+
   /// Restores this backend to its as-constructed state. Intended only for
   /// tests. Resets in place rather than being destroyed and recreated, because
   /// outstanding tokens hold a back-pointer here and release through it.
