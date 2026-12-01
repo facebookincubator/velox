@@ -43,14 +43,14 @@ MaterializedPartitionedOutput::MaterializedPartitionedOutput(
           planNode->outputType(),
           planNode->outputType())),
       keyChannels_(toChannels(planNode->inputType(), planNode->keys())),
+      partitionFunctionSpec_(planNode->partitionFunctionSpecPtr()),
       partitionFunction_(
           broadcast_ || numDestinations_ == 1
               ? nullptr
-              : planNode->partitionFunctionSpec().create(
-                    numDestinations_,
-                    false)),
+              : partitionFunctionSpec_->create(numDestinations_, false)),
       replicateNullsAndAny_(planNode->isReplicateNullsAndAny()),
       buffer_(manager->buffer(ctx->task->taskId())),
+      bufferGeneration_(buffer_ != nullptr ? buffer_->generation() : 0),
       targetSizeInBytes_(manager->outputBatchSizeBytes(numDestinations_)),
       rowGroupMaxBytes_(buffer_->partitionDrainThreshold()),
       fixedRowSize_(
@@ -269,7 +269,27 @@ void MaterializedPartitionedOutput::expandReplicateRows(
   }
 }
 
+void MaterializedPartitionedOutput::maybeUpdatePartitioning() {
+  const auto generation = buffer_->generation();
+  if (generation == bufferGeneration_) {
+    return;
+  }
+  VELOX_CHECK_EQ(rowCount_, 0);
+  bufferGeneration_ = generation;
+  numDestinations_ = buffer_->numPartitions();
+  rowGroupMaxBytes_ = buffer_->partitionDrainThreshold();
+  partitionFunction_ = broadcast_ || numDestinations_ == 1
+      ? nullptr
+      : partitionFunctionSpec_->create(numDestinations_, false);
+}
+
+bool MaterializedPartitionedOutput::startDrain() {
+  flushBatch();
+  return false;
+}
+
 void MaterializedPartitionedOutput::addInput(RowVectorPtr input) {
+  maybeUpdatePartitioning();
   auto rawInput = input;
   initializeInput(std::move(input));
   VELOX_CHECK_NOT_NULL(output_);
@@ -333,7 +353,8 @@ void MaterializedPartitionedOutput::flushRowGroup(
   }
   rowGroup->append(totalBytes);
 
-  buffer_->enqueue(partition, std::move(rowGroup));
+  buffer_->enqueue(
+      partition, std::move(rowGroup), static_cast<int32_t>(rowIndices.size()));
   rowIndices.clear();
 }
 

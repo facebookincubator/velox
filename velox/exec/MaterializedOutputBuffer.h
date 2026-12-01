@@ -35,6 +35,37 @@
 
 namespace facebook::velox::exec {
 
+/// Size of one partition in a unit of work.
+struct PartitionSize {
+  int32_t partition;
+  int64_t numRows;
+  int64_t numBytes;
+
+  bool operator==(const PartitionSize& other) const = default;
+};
+
+/// Sparse per partition sizes of a unit of work: the partitions with more
+/// than kOutlierFactor times the mean bytes, and a histogram of the others.
+struct PartitionSizes {
+  static constexpr int64_t kOutlierFactor = 2;
+
+  /// Partitions with numBytes > kOutlierFactor x (total bytes / number of
+  /// partitions), ascending by partition.
+  std::vector<PartitionSize> outliers;
+
+  /// histogram[k] counts the partitions with floor(log2(numBytes)) == k.
+  /// Empty partitions are not counted.
+  std::vector<int32_t> histogram;
+};
+
+/// What closeUnitOfWork() returns.
+struct ClosedUnitOfWork {
+  CommittedExchangeOutput output;
+  int64_t numRows{0};
+  int64_t numBytes{0};
+  PartitionSizes partitionSizes;
+};
+
 /// Shared buffer between materialized output operators and an ExchangeSink.
 /// Appenders enqueue without locking. A CAS-elected flusher serializes sink
 /// appends for each partition, while cooperative high/low-watermark
@@ -64,6 +95,35 @@ class MaterializedOutputBuffer {
 
   /// Enqueues a serialized RowGroup for a partition.
   void enqueue(int32_t partition, std::unique_ptr<folly::IOBuf> rowGroup);
+
+  /// Enqueues a serialized RowGroup of 'numRows' rows for a partition, and
+  /// counts its rows for the partition sizes of the unit of work.
+  void enqueue(
+      int32_t partition,
+      std::unique_ptr<folly::IOBuf> rowGroup,
+      int32_t numRows);
+
+  /// Ends the current unit of work: drains every partition, commits the sink,
+  /// and returns its output, row and byte counts and partition sizes. After
+  /// this the buffer accepts no rows until openUnitOfWork(). The caller makes
+  /// sure that no producer enqueues meanwhile, e.g. by holding a task barrier.
+  ClosedUnitOfWork closeUnitOfWork();
+
+  /// Starts the next unit of work after closeUnitOfWork(), writing to 'sink'
+  /// with 'numPartitions' partitions, and increases generation(). Producers
+  /// re-read numPartitions() when generation() changes.
+  void openUnitOfWork(
+      std::shared_ptr<ExchangeSink> sink,
+      int32_t numPartitions);
+
+  /// Returns the unit of work closed last, by closeUnitOfWork() or
+  /// noMoreData(), or nullopt if none.
+  std::optional<ClosedUnitOfWork> lastClosedUnitOfWork() const;
+
+  /// Returns the number of units of work opened after the first.
+  int64_t generation() const {
+    return generation_;
+  }
 
   /// Drains at the high watermark, then parks until below the low watermark.
   BlockingReason isBlocked(ContinueFuture* future);
@@ -149,6 +209,9 @@ class MaterializedOutputBuffer {
 
     folly::UMPMCQueue<std::unique_ptr<folly::IOBuf>, false> rowGroupsQueue_;
     std::atomic_int64_t bufferedBytes_{0};
+    // Rows and bytes enqueued in the current unit of work.
+    std::atomic_int64_t numRows_{0};
+    std::atomic_int64_t numBytes_{0};
     std::atomic<bool> flushing_{false};
     std::atomic<bool> closed_{false};
     const int32_t partition_;
@@ -157,6 +220,15 @@ class MaterializedOutputBuffer {
   };
 
   void initializePartitions();
+
+  // Sets the partition count and the drain thresholds that depend on it.
+  void setNumPartitions(int32_t numPartitions, int64_t requestedDrainThreshold);
+
+  PartitionSizes makePartitionSizes(int64_t totalBytes) const;
+
+  // Commits the sink, records the closed unit of work, and moves to kClosed.
+  // Requires 'lifecycleMutex_'.
+  ClosedUnitOfWork finishUnitOfWorkLocked();
 
   int64_t drainPartitionInternal(int32_t partition, int64_t targetBytes);
 
@@ -178,15 +250,23 @@ class MaterializedOutputBuffer {
 
   static void freeTrackedIOBuf(void* buffer, void* userData);
 
-  const int32_t numPartitions_;
+  // The partition count, drain thresholds and sink change only between units
+  // of work, when no producer runs.
+  int32_t numPartitions_;
   const int64_t maxBufferedBytes_;
-  const int64_t partitionDrainThreshold_;
-  const int64_t reclaimDrainThresholdBytes_;
-  const int64_t drainChunkThresholdBytes_;
+  const int64_t requestedPartitionDrainThreshold_;
+  int64_t partitionDrainThreshold_{0};
+  int64_t reclaimDrainThresholdBytes_{0};
+  int64_t drainChunkThresholdBytes_{0};
   const int64_t highWatermarkBytes_;
   const int64_t lowWatermarkBytes_;
   const std::shared_ptr<memory::MemoryPool> pool_;
-  const std::shared_ptr<ExchangeSink> sink_;
+  std::shared_ptr<ExchangeSink> sink_;
+  std::atomic_int64_t generation_{0};
+  // True after closeUnitOfWork() until openUnitOfWork().
+  bool unitOfWorkClosed_{false};
+  // Guarded by 'lifecycleMutex_'.
+  std::optional<ClosedUnitOfWork> lastClosed_;
 
   std::atomic<State> state_{State::kActive};
   std::atomic_int64_t bufferedBytes_{0};

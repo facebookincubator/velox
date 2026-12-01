@@ -120,8 +120,15 @@ void Exchange::getSplits(ContinueFuture* future) {
   }
 }
 
+bool Exchange::driverDraining() const {
+  const auto* driver = operatorCtx_->driver();
+  return driver != nullptr && driver->isDraining();
+}
+
 BlockingReason Exchange::isBlocked(ContinueFuture* future) {
-  if (!currentPages_.empty() || atEnd_) {
+  // While the driver drains the operators after this one, the client has
+  // nothing more to give until the barrier ends.
+  if (!currentPages_.empty() || atEnd_ || drainPending_ || driverDraining()) {
     return BlockingReason::kNotBlocked;
   }
 
@@ -131,8 +138,13 @@ BlockingReason Exchange::isBlocked(ContinueFuture* future) {
   }
 
   ContinueFuture dataFuture;
+  bool drained{false};
   currentPages_ = exchangeClient_->next(
-      driverId_, preferredOutputBatchBytes_, &atEnd_, &dataFuture);
+      driverId_, preferredOutputBatchBytes_, &atEnd_, &dataFuture, &drained);
+  if (drained) {
+    drainPending_ = true;
+    return BlockingReason::kNotBlocked;
+  }
   if (!currentPages_.empty() || atEnd_) {
     if (atEnd_ && !noMoreSplits_) {
       // The task stores 'no more splits' before it tells the client, so the
@@ -171,6 +183,14 @@ bool Exchange::isFinished() {
 }
 
 RowVectorPtr Exchange::getOutput() {
+  if (drainPending_) {
+    drainPending_ = false;
+    operatorCtx_->driver()->drainOutput();
+    return nullptr;
+  }
+  if (driverDraining()) {
+    return nullptr;
+  }
   auto* serde = getSerde();
   if (serde->supportsAppendInDeserialize()) {
     return getOutputFromColumnarPages(serde);

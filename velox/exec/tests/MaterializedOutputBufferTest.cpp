@@ -240,6 +240,65 @@ TEST_F(MaterializedOutputBufferTest, rejectsEnqueueAfterClose) {
       buffer.enqueue(0, makeData("late")), "enqueue called after noMoreData()");
 }
 
+TEST_F(MaterializedOutputBufferTest, unitsOfWork) {
+  auto firstSink = createSink(2);
+  MaterializedOutputBuffer buffer(2, firstSink, 1 << 20);
+  buffer.setNumDrivers(1);
+  EXPECT_EQ(buffer.generation(), 0);
+
+  buffer.enqueue(0, makeData("aaaa"), 2);
+  buffer.enqueue(1, makeData("bb"), 1);
+  const auto closed = buffer.closeUnitOfWork();
+  EXPECT_TRUE(firstSink->finished_);
+  EXPECT_EQ(firstSink->chainAppendBytes_, 6);
+  EXPECT_EQ(closed.numRows, 3);
+  EXPECT_EQ(closed.numBytes, 6);
+  EXPECT_EQ(closed.output.locations.size(), 2);
+  VELOX_ASSERT_THROW(
+      buffer.enqueue(0, makeData("x"), 1), "enqueue called after noMoreData()");
+
+  // The next unit of work has its own sink and partition count.
+  auto secondSink = createSink(3);
+  buffer.openUnitOfWork(secondSink, 3);
+  EXPECT_EQ(buffer.generation(), 1);
+  EXPECT_EQ(buffer.numPartitions(), 3);
+  buffer.enqueue(2, makeData("ccc"), 1);
+  EXPECT_TRUE(buffer.noMoreDrivers());
+  EXPECT_TRUE(secondSink->finished_);
+  EXPECT_EQ(secondSink->chainAppendBytes_, 3);
+  EXPECT_EQ(firstSink->chainAppendBytes_, 6);
+  EXPECT_EQ(buffer.outputLocations().size(), 3);
+}
+
+TEST_F(MaterializedOutputBufferTest, openUnitOfWorkRequiresClose) {
+  MaterializedOutputBuffer buffer(1, createSink(1), 1 << 20);
+  VELOX_ASSERT_THROW(
+      buffer.openUnitOfWork(createSink(1), 1),
+      "openUnitOfWork() must follow closeUnitOfWork()");
+  buffer.noMoreData();
+  VELOX_ASSERT_THROW(
+      buffer.openUnitOfWork(createSink(1), 1),
+      "openUnitOfWork() must follow closeUnitOfWork()");
+  VELOX_ASSERT_THROW(
+      buffer.closeUnitOfWork(),
+      "closeUnitOfWork() requires an open unit of work");
+}
+
+TEST_F(MaterializedOutputBufferTest, partitionSizes) {
+  // Partition bytes: 0 -> 0, 1 -> 1, 2 -> 3, 3 -> 20. The mean is 6, so only
+  // partition 3 is over twice the mean.
+  MaterializedOutputBuffer buffer(4, createSink(4), 1 << 20);
+  buffer.enqueue(1, makeData("a"), 1);
+  buffer.enqueue(2, makeData("bbb"), 3);
+  buffer.enqueue(3, makeData(std::string(20, 'c')), 7);
+  const auto closed = buffer.closeUnitOfWork();
+  EXPECT_EQ(
+      closed.partitionSizes.outliers, std::vector<PartitionSize>({{3, 7, 20}}));
+  // floor(log2) of 1, 3 and 20 are 0, 1 and 4.
+  EXPECT_EQ(
+      closed.partitionSizes.histogram, std::vector<int32_t>({1, 1, 0, 0, 1}));
+}
+
 TEST_F(MaterializedOutputBufferTest, configurableOutputBatchSize) {
   ExchangeSink::Factory sinkFactory =
       [](const std::string&,

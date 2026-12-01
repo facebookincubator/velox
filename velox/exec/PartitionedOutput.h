@@ -186,6 +186,9 @@ class PartitionedOutput : public Operator {
   /// a non-blocked state, otherwise blocked.
   RowVectorPtr getOutput() override;
 
+  /// Moves the rows serialized so far to the output buffer.
+  bool startDrain() override;
+
   /// always true but the caller will check isBlocked before adding input, hence
   /// the blocked state does not accumulate input.
   bool needsInput() const override {
