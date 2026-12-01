@@ -1717,6 +1717,7 @@ Note: These configurations are experimental and subject to change.
      - bool
      - true
      - If true, allow falling back to Velox CPU execution when an operation is not supported in cuDF execution. If false, an error will be thrown if an operation is not supported in cuDF execution.
+       Applies only while cuDF is enabled: a query with ``cudf.enabled`` set to false runs on the CPU whatever this value is.
    * - cudf.debug_enabled
      - bool
      - false

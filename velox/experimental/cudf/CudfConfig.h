@@ -84,7 +84,8 @@ struct CudfConfig {
   /// Enable debug printing.
   bool debugEnabled{false};
 
-  /// Allow fallback to CPU operators if GPU operator replacement fails.
+  /// Allow fallback to CPU operators if GPU operator replacement fails. Applies
+  /// only to a query with cuDF enabled; one that turned it off runs on the CPU.
   bool allowCpuFallback{true};
 
   /// Enable GPU exchange operators (UcxExchange / UcxPartitionedOutput). This

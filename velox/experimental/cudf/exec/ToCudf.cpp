@@ -355,8 +355,9 @@ struct CudfDriverAdapter {
   bool operator()(const exec::DriverFactory& factory, exec::Driver& driver) {
     const auto& queryConfig = driver.driverCtx()->queryConfig();
     auto state = CompileState(factory, driver);
-    // Checked on its own: kCudfAllowCpuFallback governs failed conversions
-    // only, not whether one is attempted.
+    // Checked on its own: kCudfAllowCpuFallback is a policy for a query that
+    // uses cuDF, deciding what happens when a conversion fails. It does not
+    // apply to a query that turned cuDF off.
     if (!queryConfig.get<bool>(
             CudfConfig::kCudfEnabled, CudfConfig::getInstance().enabled)) {
       checkTableScansReadOnCpu(state);
