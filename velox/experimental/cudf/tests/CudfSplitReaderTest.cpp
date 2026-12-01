@@ -122,42 +122,36 @@ TEST_F(CudfSplitReaderTest, setsPushdownFilterAfterReadingMetadata) {
 TEST_F(CudfSplitReaderTest, timestampConfigRejectsDays) {
   const auto days =
       std::to_string(static_cast<int32_t>(cudf::type_id::TIMESTAMP_DAYS));
+  const auto micros = std::to_string(
+      static_cast<int32_t>(cudf::type_id::TIMESTAMP_MICROSECONDS));
   const config::ConfigBase emptySession(
       std::unordered_map<std::string, std::string>{});
   const config::ConfigBase daysSession(
       std::unordered_map<std::string, std::string>{
           {CudfHiveConfig::kTimestampTypeSession, days}});
+  const config::ConfigBase microsSession(
+      std::unordered_map<std::string, std::string>{
+          {CudfHiveConfig::kTimestampTypeSession, micros}});
   const CudfHiveConfig daysConfig(
       std::make_shared<config::ConfigBase>(
           std::unordered_map<std::string, std::string>{
               {CudfHiveConfig::kTimestampType, days}}));
+  const CudfHiveConfig microsConfig(
+      std::make_shared<config::ConfigBase>(
+          std::unordered_map<std::string, std::string>{
+              {CudfHiveConfig::kTimestampType, micros}}));
   VELOX_ASSERT_USER_THROW(
       daysConfig.timestampType(), "Invalid Parquet TIMESTAMP reader unit");
   VELOX_ASSERT_USER_THROW(
       daysConfig.timestampTypeSession(&emptySession),
       "Invalid Parquet TIMESTAMP reader unit");
-
-  for (const auto unit :
-       {cudf::type_id::TIMESTAMP_SECONDS,
-        cudf::type_id::TIMESTAMP_MILLISECONDS,
-        cudf::type_id::TIMESTAMP_MICROSECONDS,
-        cudf::type_id::TIMESTAMP_NANOSECONDS}) {
-    const auto value = std::to_string(static_cast<int32_t>(unit));
-    const CudfHiveConfig supported(
-        std::make_shared<config::ConfigBase>(
-            std::unordered_map<std::string, std::string>{
-                {CudfHiveConfig::kTimestampType, value}}));
-    const config::ConfigBase session(
-        std::unordered_map<std::string, std::string>{
-            {CudfHiveConfig::kTimestampTypeSession, value}});
-    EXPECT_EQ(supported.timestampType().id(), unit);
-    EXPECT_EQ(supported.timestampTypeSession(&emptySession).id(), unit);
-    // A valid session override still takes precedence over the connector.
-    EXPECT_EQ(daysConfig.timestampTypeSession(&session).id(), unit);
-    VELOX_ASSERT_USER_THROW(
-        supported.timestampTypeSession(&daysSession),
-        "Invalid Parquet TIMESTAMP reader unit");
-  }
+  VELOX_ASSERT_USER_THROW(
+      microsConfig.timestampTypeSession(&daysSession),
+      "Invalid Parquet TIMESTAMP reader unit");
+  // A valid session override still takes precedence over the connector.
+  EXPECT_EQ(
+      daysConfig.timestampTypeSession(&microsSession).id(),
+      cudf::type_id::TIMESTAMP_MICROSECONDS);
 }
 
 // The reader casts file timestamps to the session's

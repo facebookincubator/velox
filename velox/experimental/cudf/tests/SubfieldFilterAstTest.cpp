@@ -1820,34 +1820,30 @@ TEST_F(SubfieldFilterAstTest, timestampNotEqualOfTick) {
   }
 }
 
-// No column value equals a timestamp between ticks, so only nulls fail.
-TEST_F(SubfieldFilterAstTest, timestampNotEqualBetweenTicks) {
-  for (const bool nullAllowed : {false, true}) {
-    assertTimestampFilterShape(
-        *timestampNotEqual(Timestamp(-1, 1), nullAllowed),
-        cudf::type_id::TIMESTAMP_MILLISECONDS,
-        cudf::ast::ast_operator::NOT,
-        0);
-  }
-}
-
-// No column value equals a timestamp beyond the unit's range either.
-TEST_F(SubfieldFilterAstTest, timestampNotEqualBeyondUnitRange) {
-  for (const auto excluded :
-       {Timestamp(Timestamp::kMinSeconds, 1),
-        Timestamp(Timestamp::kMaxSeconds, Timestamp::kMaxNanos - 1)}) {
+// No column value equals a timestamp between ticks or beyond the unit's range,
+// so only nulls fail.
+TEST_F(SubfieldFilterAstTest, timestampNotEqualOfUnrepresentable) {
+  for (const auto& [excluded, unit] :
+       {std::pair{Timestamp(-1, 1), cudf::type_id::TIMESTAMP_MILLISECONDS},
+        std::pair{
+            Timestamp(Timestamp::kMinSeconds, 1),
+            cudf::type_id::TIMESTAMP_NANOSECONDS},
+        std::pair{
+            Timestamp(Timestamp::kMaxSeconds, Timestamp::kMaxNanos - 1),
+            cudf::type_id::TIMESTAMP_NANOSECONDS}}) {
     for (const bool nullAllowed : {false, true}) {
       assertTimestampFilterShape(
           *timestampNotEqual(excluded, nullAllowed),
-          cudf::type_id::TIMESTAMP_NANOSECONDS,
+          unit,
           cudf::ast::ast_operator::NOT,
           0);
     }
   }
 }
 
-// At Velox's endpoints only one range survives, which is not a <> predicate.
-TEST_F(SubfieldFilterAstTest, timestampMultiRangeAtEndpoint) {
+// These multi-ranges are not <> predicates: a single range at Velox's
+// endpoints, a hole wider than one value, and a bounded outside range.
+TEST_F(SubfieldFilterAstTest, timestampMultiRangeNotRewritten) {
   for (const auto unit :
        {cudf::type_id::TIMESTAMP_MILLISECONDS,
         cudf::type_id::TIMESTAMP_NANOSECONDS}) {
@@ -1866,16 +1862,6 @@ TEST_F(SubfieldFilterAstTest, timestampMultiRangeAtEndpoint) {
           unit,
           cudf::ast::ast_operator::EQUAL,
           0);
-    }
-  }
-}
-
-// A wider hole or a bounded outside range is not a <> predicate.
-TEST_F(SubfieldFilterAstTest, timestampMultiRangeWithWiderHole) {
-  for (const auto unit :
-       {cudf::type_id::TIMESTAMP_MILLISECONDS,
-        cudf::type_id::TIMESTAMP_NANOSECONDS}) {
-    for (const bool nullAllowed : {false, true}) {
       std::vector<std::unique_ptr<common::Filter>> unbounded;
       unbounded.push_back(common::Filter::lessThan(Timestamp(-1, 0)));
       unbounded.push_back(common::Filter::greaterThan(Timestamp(0, 0)));
