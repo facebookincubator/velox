@@ -20,6 +20,7 @@
 
 namespace facebook::velox::dwio::common {
 
+// When "clearBits" is true, everything that is not preserved is zeroed.
 template <typename T>
 inline void ensureCapacity(
     BufferPtr& data,
