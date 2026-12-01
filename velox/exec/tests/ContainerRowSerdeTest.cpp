@@ -264,6 +264,14 @@ TEST_F(ContainerRowSerdeTest, arrayOfBigint) {
   testRoundTrip(data);
 }
 
+TEST_F(ContainerRowSerdeTest, arrayOfUnknown) {
+  auto elements = BaseVector::createNullConstant(UNKNOWN(), 3, pool());
+  auto data = makeArrayVector({0, 0}, elements);
+
+  testRoundTrip(data);
+  testCompare(data);
+}
+
 TEST_F(ContainerRowSerdeTest, arrayOfString) {
   auto data = makeArrayVector<std::string>({
       {"a", "b", "Longer string ...."},
