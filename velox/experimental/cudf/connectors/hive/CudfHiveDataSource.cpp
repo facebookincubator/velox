@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnectorSplit.h"
@@ -376,13 +377,26 @@ std::optional<std::string> unsupportedFiltersReason(
   return std::nullopt;
 }
 
+// Returns true if cuDF is registered in this process and the catalog behind
+// 'connectorQueryCtx' did not turn it off through its 'cudf.enabled' session
+// property. An absent property means the process-wide CudfConfig default. A
+// connector sees only its catalog's session properties, never the query
+// config, which is why this can disagree with CudfDriverAdapter.
+bool cudfIsEnabledForCatalog(const ConnectorQueryCtx& connectorQueryCtx) {
+  if (!cudfIsRegistered()) {
+    return false;
+  }
+  return connectorQueryCtx.sessionProperties()->get<bool>(
+      CudfConfig::kCudfEnabled, CudfConfig::getInstance().enabled);
+}
+
 } // namespace
 
 std::optional<std::string> CudfHiveDataSource::cannotReadReason(
     const RowTypePtr& outputType,
     const ConnectorTableHandlePtr& tableHandle,
     const ConnectorQueryCtx& connectorQueryCtx) {
-  if (!cudfIsEnabled(connectorQueryCtx)) {
+  if (!cudfIsEnabledForCatalog(connectorQueryCtx)) {
     return fmt::format(
         "cuDF is disabled by the session properties of the catalog being read, or by the process-wide default: {}",
         tableHandle->connectorId());
@@ -940,11 +954,11 @@ std::optional<RowVectorPtr> CudfHiveDataSource::next(
   }
 
   // Only a cuDF connector constructs this data source, and only when
-  // cudfIsEnabled() held, so cuDF was registered when the scan started. The
-  // host branches below are reached only if unregisterCudf() runs while this
-  // scan does, which is not supported: it leaves the operators this driver
-  // was already compiled with, so they would be handed a host vector, and it
-  // resets memory resources the scan's stream is still using.
+  // cudfIsEnabledForCatalog() held, so cuDF was registered when the scan
+  // started. The host branches below are reached only if unregisterCudf() runs
+  // while this scan does, which is not supported: it leaves the operators this
+  // driver was already compiled with, so they would be handed a host vector,
+  // and it resets memory resources the scan's stream is still using.
   RowVectorPtr output;
   if (cudfIsRegistered()) {
     output = std::make_shared<CudfVector>(

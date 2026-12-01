@@ -53,7 +53,8 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   /// 'outputType' on the GPU for the query behind 'connectorQueryCtx', and
   /// otherwise why it does not, so that a caller reporting the fallback names
   /// the cause and not just the scan. It reads on the GPU when:
-  ///  - cuDF is enabled for the catalog being read, see cudfIsEnabled(),
+  ///  - cuDF is registered and the catalog's 'cudf.enabled' session property
+  ///    does not turn it off (an absent one means the process-wide default),
   ///  - 'outputType' is representable in cuDF,
   ///  - 'tableHandle' is a Hive table handle,
   ///  - no rows are sampled,

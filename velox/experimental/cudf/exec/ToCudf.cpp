@@ -34,7 +34,6 @@
 
 #include "folly/Conv.h"
 #include "velox/common/base/Exceptions.h"
-#include "velox/connectors/Connector.h"
 #include "velox/exec/TableScan.h"
 
 #include <cudf/detail/nvtx/ranges.hpp>
@@ -374,15 +373,6 @@ static bool isCudfRegistered = false;
 
 bool cudfIsRegistered() {
   return isCudfRegistered;
-}
-
-bool cudfIsEnabled(
-    const ::facebook::velox::connector::ConnectorQueryCtx& connectorQueryCtx) {
-  if (!cudfIsRegistered()) {
-    return false;
-  }
-  return connectorQueryCtx.sessionProperties()->get<bool>(
-      CudfConfig::kCudfEnabled, CudfConfig::getInstance().enabled);
 }
 
 void registerCudf() {
