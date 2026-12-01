@@ -1591,19 +1591,29 @@ TEST_F(TableScanTest, partitionKeyRemainingFilter) {
       ROW({"ds"}, {VARCHAR()}), "length(ds) = 2", "SELECT 'bb' FROM tmp", 0);
 }
 
-// A split round-trips through its serialized form with its partition keys,
-// NULL ones included.
+// A split round-trips through its serialized form with its file format and
+// partition keys, NULL ones included. A split serialized without a format is
+// Parquet.
 TEST_F(TableScanTest, partitionedSplitSerde) {
-  auto split = CudfHiveConnectorSplitBuilder("/path/to/file.parquet")
+  auto split = CudfHiveConnectorSplitBuilder("/path/to/file.nimble")
+                   .fileFormat(dwio::common::FileFormat::NIMBLE)
                    .infoColumn("$file_size", "123")
                    .partitionKey("ds", "2021-12-02")
                    .partitionKey("region", std::nullopt)
                    .build();
-  auto copy = cudf_velox::connector::hive::CudfHiveConnectorSplit::create(
-      split->serialize());
+  auto serialized = split->serialize();
+  auto copy =
+      cudf_velox::connector::hive::CudfHiveConnectorSplit::create(serialized);
   EXPECT_EQ(copy->filePath, split->filePath);
+  EXPECT_EQ(copy->fileFormat, dwio::common::FileFormat::NIMBLE);
   EXPECT_EQ(copy->infoColumns, split->infoColumns);
   EXPECT_EQ(copy->partitionKeys, split->partitionKeys);
+
+  serialized.erase("fileFormat");
+  EXPECT_EQ(
+      cudf_velox::connector::hive::CudfHiveConnectorSplit::create(serialized)
+          ->fileFormat,
+      dwio::common::FileFormat::PARQUET);
 }
 
 TEST_F(TableScanTest, filterPushdown) {

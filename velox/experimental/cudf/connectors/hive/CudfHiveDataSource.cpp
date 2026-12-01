@@ -667,6 +667,7 @@ void CudfHiveDataSource::convertSplit(std::shared_ptr<ConnectorSplit> split) {
   }
 
   auto cudfHiveSplitBuilder = CudfHiveConnectorSplitBuilder(cleanedPath)
+                                  .fileFormat(hiveSplit->fileFormat)
                                   .start(hiveSplit->start)
                                   .length(hiveSplit->length)
                                   .connectorId(hiveSplit->connectorId)
