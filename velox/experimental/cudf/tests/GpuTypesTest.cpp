@@ -17,7 +17,9 @@
 #include "velox/experimental/cudf/functions/GpuExec.h"
 #include "velox/experimental/cudf/types/GpuTimestamp.cuh"
 
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/type/SimpleFunctionTags.h"
+#include "velox/type/tz/TimeZoneMap.h"
 
 #include <gtest/gtest.h>
 
@@ -79,6 +81,41 @@ TEST(GpuTypesTest, gpuTimestampOrdering) {
       EXPECT_EQ(left >= right, i >= j);
     }
   }
+}
+
+// A custom type with a custom comparison arrives in a view, as on the CPU,
+// and leaves as its physical type.
+TEST(GpuTypesTest, resolverCustomType) {
+  using R = GpuExec::resolver<TimestampWithTimezone>;
+  static_assert(
+      std::is_same_v<R::in_type, GpuCustomTypeView<TimestampWithTimezoneT>>);
+  static_assert(std::is_same_v<R::out_type, int64_t>);
+  static_assert(std::is_same_v<R::null_free_in_type, R::in_type>);
+}
+
+// The view compares by instant, as TimestampWithTimeZoneType does, and does
+// not convert to the packed bits, which a generic comparison would otherwise
+// order by zone key.
+TEST(GpuTypesTest, customTypeViewComparesByInstant) {
+  using View = GpuCustomTypeView<TimestampWithTimezoneT>;
+  static_assert(!std::is_convertible_v<View, int64_t>);
+  static_assert(std::is_trivially_copyable_v<View>);
+
+  const auto utc = tz::getTimeZoneID("UTC");
+  const auto kolkata = tz::getTimeZoneID("Asia/Kolkata");
+  const View instantInUtc{pack(1'000, utc)};
+  const View instantInKolkata{pack(1'000, kolkata)};
+  const View laterInUtc{pack(1'001, utc)};
+
+  EXPECT_EQ(*instantInUtc, pack(1'000, utc));
+  EXPECT_TRUE(instantInUtc == instantInKolkata);
+  EXPECT_FALSE(instantInUtc != instantInKolkata);
+  EXPECT_TRUE(instantInUtc <= instantInKolkata);
+  EXPECT_TRUE(instantInUtc >= instantInKolkata);
+  EXPECT_FALSE(instantInUtc < instantInKolkata);
+  EXPECT_TRUE(instantInKolkata < laterInUtc);
+  EXPECT_TRUE(laterInUtc > instantInKolkata);
+  EXPECT_FALSE(laterInUtc <= instantInKolkata);
 }
 
 } // namespace
