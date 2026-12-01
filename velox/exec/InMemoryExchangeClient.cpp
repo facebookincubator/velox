@@ -149,6 +149,10 @@ void InMemoryExchangeClient::addRemoteTaskId(std::string_view remoteTaskId) {
       return;
     }
     const auto& ownedRemoteTaskId = *remoteTaskIdIt;
+    if (barrierActive_ && !closed_) {
+      heldRemoteTaskIds_.push_back(ownedRemoteTaskId);
+      return;
+    }
 
     std::shared_ptr<ExchangeSource> source;
     try {
@@ -192,7 +196,51 @@ void InMemoryExchangeClient::addRemoteTaskId(std::string_view remoteTaskId) {
 }
 
 void InMemoryExchangeClient::noMoreRemoteTasks() {
+  {
+    std::lock_guard<std::mutex> l(queue_->mutex());
+    if (barrierActive_ && !closed_) {
+      noMoreRemoteTasksHeld_ = true;
+      return;
+    }
+  }
   queue_->noMoreSources();
+}
+
+void InMemoryExchangeClient::requestBarrier() {
+  std::vector<ContinuePromise> promises;
+  {
+    std::lock_guard<std::mutex> l(queue_->mutex());
+    VELOX_CHECK(!barrierActive_, "A barrier is already active");
+    VELOX_CHECK(!queue_->hasNoMoreSources());
+    barrierActive_ = true;
+    promises = queue_->requestBarrierLocked();
+  }
+  for (auto& promise : promises) {
+    promise.setValue();
+  }
+}
+
+void InMemoryExchangeClient::releaseBarrier() {
+  std::vector<std::string> heldRemoteTaskIds;
+  bool noMoreRemoteTasks{false};
+  {
+    std::lock_guard<std::mutex> l(queue_->mutex());
+    VELOX_CHECK(barrierActive_, "No barrier is active");
+    barrierActive_ = false;
+    queue_->clearBarrierLocked();
+    heldRemoteTaskIds.swap(heldRemoteTaskIds_);
+    for (const auto& remoteTaskId : heldRemoteTaskIds) {
+      remoteTaskIds_.erase(remoteTaskId);
+    }
+    noMoreRemoteTasks = noMoreRemoteTasksHeld_;
+    noMoreRemoteTasksHeld_ = false;
+  }
+  for (const auto& remoteTaskId : heldRemoteTaskIds) {
+    addRemoteTaskId(remoteTaskId);
+  }
+  if (noMoreRemoteTasks) {
+    queue_->noMoreSources();
+  }
 }
 
 void InMemoryExchangeClient::close() {
@@ -271,6 +319,18 @@ std::vector<std::unique_ptr<SerializedPageBase>> InMemoryExchangeClient::next(
     uint32_t maxBytes,
     bool* atEnd,
     ContinueFuture* future) {
+  return next(consumerId, maxBytes, atEnd, future, /*drained=*/nullptr);
+}
+
+std::vector<std::unique_ptr<SerializedPageBase>> InMemoryExchangeClient::next(
+    int consumerId,
+    uint32_t maxBytes,
+    bool* atEnd,
+    ContinueFuture* future,
+    bool* drained) {
+  if (drained != nullptr) {
+    *drained = false;
+  }
   std::vector<RequestSpec> requestSpecs;
   std::vector<std::unique_ptr<SerializedPageBase>> pages;
   ContinuePromise stalePromise = ContinuePromise::makeEmpty();
@@ -283,8 +343,8 @@ std::vector<std::unique_ptr<SerializedPageBase>> InMemoryExchangeClient::next(
 
     *atEnd = false;
     pages = queue_->dequeueLocked(
-        consumerId, maxBytes, atEnd, future, &stalePromise);
-    if (*atEnd) {
+        consumerId, maxBytes, atEnd, future, &stalePromise, drained);
+    if (*atEnd || (drained != nullptr && *drained)) {
       return pages;
     }
 

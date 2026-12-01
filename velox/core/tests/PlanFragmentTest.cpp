@@ -338,8 +338,15 @@ TEST_F(PlanFragmentTest, executionStrategyToString) {
 }
 
 TEST_F(PlanFragmentTest, supportsBarrier) {
-  // Plan fragment with plan node not supporting barrier.
-  {
+  const std::vector<std::pair<core::JoinType, bool>> hashJoinSettings{
+      {core::JoinType::kInner, true},
+      {core::JoinType::kLeft, true},
+      {core::JoinType::kAnti, true},
+      {core::JoinType::kRight, false},
+      {core::JoinType::kFull, false},
+  };
+  for (const auto& [joinType, supportsBarrier] : hashJoinSettings) {
+    SCOPED_TRACE(core::JoinTypeName::toName(joinType));
     PlanBuilder builder;
     const auto plan = builder.newPlan()
                           .tableScan(rowType_)
@@ -351,10 +358,12 @@ TEST_F(PlanFragmentTest, supportsBarrier) {
                                   .project({"c0 AS u0", "c1 AS u1", "c2 AS u2"})
                                   .planNode(),
                               {"t1"},
-                              core::JoinType::kAnti)
+                              joinType)
                           .planNode();
     const PlanFragment planFragment{plan};
-    ASSERT_TRUE(planFragment.firstNodeNotSupportingBarrier() != nullptr);
+    ASSERT_EQ(
+        planFragment.firstNodeNotSupportingBarrier() == nullptr,
+        supportsBarrier);
   }
   // Plan fragment with plan node supporting barrier.
   {

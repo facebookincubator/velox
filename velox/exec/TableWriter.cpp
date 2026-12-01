@@ -223,7 +223,39 @@ BlockingReason TableWriter::isBlocked(ContinueFuture* future) {
   return BlockingReason::kNotBlocked;
 }
 
+bool TableWriter::startDrain() {
+  VELOX_CHECK(isDraining());
+  VELOX_CHECK_NULL(
+      statsCollector_,
+      "Barrier is not supported by a table writer that collects column statistics");
+  return numWrittenRows_ > 0;
+}
+
+RowVectorPtr TableWriter::getDrainOutput() {
+  if (numWrittenRows_ == 0) {
+    finishDrain();
+    return nullptr;
+  }
+  if (!finishDataSink()) {
+    blockingReason_ = BlockingReason::kYield;
+    blockingFuture_ = ContinueFuture{folly::Unit{}};
+    return nullptr;
+  }
+  const auto fragments = closeDataSink();
+  const auto stats = dataSink_->stats();
+  updateStats(stats);
+  closedSinksWrittenBytes_ += stats.numWrittenBytes;
+  auto output = makeOutput(fragments, /*lastOutput=*/false);
+  numWrittenRows_ = 0;
+  createDataSink();
+  closed_ = false;
+  return output;
+}
+
 RowVectorPtr TableWriter::getOutput() {
+  if (isDraining()) {
+    return getDrainOutput();
+  }
   // Making sure the output is read only once after the write is fully done.
   if (!noMoreInput_ || finished_) {
     return nullptr;
@@ -251,7 +283,12 @@ RowVectorPtr TableWriter::getOutput() {
   VELOX_CHECK_LE(duplicateRows, numWrittenRows_);
   numWrittenRows_ -= duplicateRows;
   updateStats(dataSink_->stats());
+  return makeOutput(fragments, /*lastOutput=*/true);
+}
 
+RowVectorPtr TableWriter::makeOutput(
+    const std::vector<std::string>& fragments,
+    bool lastOutput) {
   if (outputType_->size() == 1) {
     // NOTE: this is for non-prestissimo use cases.
     return std::make_shared<RowVector>(
@@ -293,7 +330,7 @@ RowVectorPtr TableWriter::getOutput() {
   }
 
   // 3. Set commitcontext column.
-  const std::string commitContext = createTableCommitContext(true);
+  const std::string commitContext = createTableCommitContext(lastOutput);
   auto commitContextVector = std::make_shared<ConstantVector<StringView>>(
       pool(),
       numOutputRows,
@@ -332,7 +369,8 @@ std::string TableWriter::createTableCommitContext(bool lastOutput) {
 void TableWriter::updateStats(const connector::DataSink::Stats& stats) {
   {
     auto lockedStats = stats_.wlock();
-    lockedStats->physicalWrittenBytes = stats.numWrittenBytes;
+    lockedStats->physicalWrittenBytes =
+        closedSinksWrittenBytes_ + stats.numWrittenBytes;
     if (!closed_) {
       // NOTE: the other stats is only set when hive data sink is closed.
       VELOX_CHECK_EQ(stats.numWrittenFiles, 0);

@@ -1162,6 +1162,14 @@ void HashProbe::checkStateTransition(ProbeOperatorState state) {
   }
 }
 
+bool HashProbe::startDrain() {
+  VELOX_CHECK_NULL(input_);
+  VELOX_CHECK(
+      !isSpillInput() && !hasMoreSpillData(),
+      "Barrier is not supported by a hash probe with spilled input");
+  return false;
+}
+
 RowVectorPtr HashProbe::getOutput() {
   // Release the extra unused memory reserved for output processing.
   SCOPE_EXIT {

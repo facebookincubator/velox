@@ -1791,12 +1791,14 @@ void Task::removeDriver(std::shared_ptr<Task> self, Driver* driver) {
   bool allFinished = true;
   EventCompletionNotifier stateChangeNotifier;
   EventCompletionNotifier allDriversClosedNotifier;
+  std::vector<ContinuePromise> barrierPromises;
   {
     std::lock_guard<std::timed_mutex> taskLock(self->mutex_);
     for (auto& driverPtr : self->drivers_) {
       if (driverPtr.get() != driver) {
         continue;
       }
+      self->finishRemovedDriverBarrierLocked(*driver, barrierPromises);
 
       // Mark the closure of another driver for its split group (even in
       // ungrouped execution mode).
@@ -1845,6 +1847,9 @@ void Task::removeDriver(std::shared_ptr<Task> self, Driver* driver) {
   }
   stateChangeNotifier.notify();
   allDriversClosedNotifier.notify();
+  for (auto& promise : barrierPromises) {
+    promise.setValue();
+  }
 
   if (!foundDriver) {
     LOG(WARNING) << "Trying to remove a Driver twice from its Task";
@@ -2077,7 +2082,9 @@ bool Task::addSplitLocked(
     return true;
   }
   VELOX_CHECK(
-      !barrierRequested_, "Can't add new split under barrier processing");
+      !barrierRequested_ || barrierAtHead_ ||
+          splitsState.exchangeClient != nullptr,
+      "Can't add new split under barrier processing");
 
   ++taskStats_.numTotalSplits;
   ++taskStats_.numQueuedSplits;
@@ -2248,11 +2255,96 @@ SplitsStore* Task::getOrCreateSplitsStoreLocked(
 }
 
 ContinueFuture Task::requestBarrier() {
-  ensureBarrierSupport();
-  return startBarrier("Task::requestBarrier");
+  return requestBarrier(BarrierOptions{});
 }
 
-ContinueFuture Task::startBarrier(std::string_view comment) {
+ContinueFuture Task::requestBarrier(const BarrierOptions& options) {
+  ensureBarrierSupport();
+  return startBarrier("Task::requestBarrier", options);
+}
+
+namespace {
+void collectBarrierNodes(
+    const core::PlanNode& node,
+    std::vector<core::PlanNodeId>& ids) {
+  const auto& sources = node.sources();
+  if (sources.empty()) {
+    if (std::find(ids.begin(), ids.end(), node.id()) == ids.end()) {
+      ids.push_back(node.id());
+    }
+    return;
+  }
+  const bool probeOnly =
+      isIndexLookupJoin(&node) || node.is<core::HashJoinNode>();
+  const auto numSources = probeOnly ? 1 : sources.size();
+  for (auto i = 0; i < numSources; ++i) {
+    collectBarrierNodes(*sources[i], ids);
+  }
+}
+} // namespace
+
+std::vector<core::PlanNodeId> Task::defaultBarrierNodes() const {
+  std::vector<core::PlanNodeId> ids;
+  collectBarrierNodes(*planFragment_.planNode, ids);
+  return ids;
+}
+
+folly::F14FastSet<uint32_t> Task::barrierPipelines(
+    const std::vector<core::PlanNodeId>& nodes) const {
+  folly::F14FastSet<core::PlanNodeId> reached(nodes.begin(), nodes.end());
+  folly::F14FastSet<uint32_t> pipelineIds;
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (uint32_t i = 0; i < driverFactories_.size(); ++i) {
+      const auto& factory = *driverFactories_[i];
+      if (pipelineIds.contains(i) || !reached.contains(factory.leafNodeId())) {
+        continue;
+      }
+      pipelineIds.insert(i);
+      // A pipeline that feeds a local exchange feeds the pipeline that starts
+      // with the exchange's plan node.
+      if (factory.consumerNode != nullptr) {
+        reached.insert(factory.consumerNode->id());
+      }
+      changed = true;
+    }
+  }
+  return pipelineIds;
+}
+
+void Task::startNodeBarrierLocked(
+    const core::PlanNodeId& planNodeId,
+    bool atHead,
+    std::vector<ContinuePromise>& promises) {
+  auto& splitsState = getPlanNodeSplitsStateLocked(planNodeId);
+  VELOX_CHECK(
+      !splitsState.noMoreSplits,
+      "Can't start barrier on task which has already received no more splits");
+  if (splitsState.exchangeClient != nullptr) {
+    VELOX_CHECK(
+        splitsState.exchangeClient->supportsBarrier(),
+        "Exchange client of plan node doesn't support barriers: {}",
+        planNodeId);
+    splitsState.exchangeClient->requestBarrier();
+    return;
+  }
+  VELOX_CHECK(
+      splitsState.sourceIsTableScan,
+      "Barrier source node must be a table scan or an exchange: {}",
+      planNodeId);
+  auto* splitsStore =
+      getOrCreateSplitsStoreLocked(splitsState, kUngroupedGroupId);
+  const auto numDrivers = numDriversPerLeafNode_.at(planNodeId);
+  if (atHead) {
+    splitsStore->requestBarrierAtHead(numDrivers, promises);
+  } else {
+    splitsStore->requestBarrier(numDrivers, promises);
+  }
+}
+
+ContinueFuture Task::startBarrier(
+    std::string_view comment,
+    const BarrierOptions& options) {
   ensureBarrierSupport();
   std::vector<ContinuePromise> promises;
   SCOPE_EXIT {
@@ -2261,7 +2353,10 @@ ContinueFuture Task::startBarrier(std::string_view comment) {
     }
   };
 
-  const auto leafPlanNodeIds = planFragment_.planNode->leafPlanNodeIds();
+  auto nodes = options.nodes;
+  if (nodes.empty()) {
+    nodes = defaultBarrierNodes();
+  }
   std::lock_guard<std::timed_mutex> l(mutex_);
   auto [promise, future] =
       makeVeloxContinuePromiseContract(std::string{comment});
@@ -2270,45 +2365,110 @@ ContinueFuture Task::startBarrier(std::string_view comment) {
     return std::move(future);
   }
 
-  for (const auto& leafPlanNode : leafPlanNodeIds) {
-    auto& splitState = getPlanNodeSplitsStateLocked(leafPlanNode);
-    VELOX_CHECK(splitState.sourceIsTableScan);
-    if (splitState.noMoreSplits) {
+  if (barrierRequested_) {
+    VELOX_CHECK(
+        nodes == barrierNodes_ && options.atHead == barrierAtHead_ &&
+            options.hold == barrierHold_,
+        "A barrier is already in progress with different options");
+    barrierFinishPromises_.push_back(std::move(promise));
+    return std::move(future);
+  }
+  VELOX_CHECK(
+      !barrierHeld_, "Can't start a barrier before resuming the held one");
+  VELOX_CHECK_EQ(
+      planFragment_.executionStrategy,
+      core::ExecutionStrategy::kUngrouped,
+      "Barriers are supported only in ungrouped execution");
+  for (const auto& node : nodes) {
+    const auto& splitsState = getPlanNodeSplitsStateLocked(node);
+    if (splitsState.noMoreSplits) {
       VELOX_FAIL(
           "Can't start barrier on task which has already received no more splits");
     }
   }
 
   barrierFinishPromises_.push_back(std::move(promise));
-  if (barrierRequested_.exchange(true)) {
-    return std::move(future);
-  }
+  barrierRequested_ = true;
+  barrierNodes_ = nodes;
+  barrierAtHead_ = options.atHead;
+  barrierHold_ = options.hold;
 
   barrierWatch_.reset();
   ++taskStats_.numBarriers;
 
-  promises.reserve(leafPlanNodeIds.size());
-  for (const auto& leafPlanNode : leafPlanNodeIds) {
-    const auto barrierSplit =
-        Split::createBarrier(numDriversPerLeafNode_.at(leafPlanNode));
-    auto& splitState = getPlanNodeSplitsStateLocked(leafPlanNode);
-    addSplitLocked(splitState, barrierSplit, promises);
+  // Drivers go under the barrier first: an exchange client may hand the
+  // barrier to a consumer before the task lock is released.
+  startDriverBarriersLocked(barrierPipelines(nodes));
+  for (const auto& node : nodes) {
+    startNodeBarrierLocked(node, options.atHead, promises);
   }
-  startDriverBarriersLocked();
+  if (numDriversUnderBarrier_ == 0) {
+    endBarrierLocked(promises);
+  }
   return std::move(future);
 }
 
-void Task::startDriverBarriersLocked() {
+void Task::startDriverBarriersLocked(
+    const folly::F14FastSet<uint32_t>& pipelineIds) {
   VELOX_CHECK(underBarrier());
   VELOX_CHECK_EQ(numDriversUnderBarrier_, 0);
   for (auto& driver : drivers_) {
-    // We only support barrier on sequential mode so all the drivers must
-    // present when task is still running.
-    VELOX_CHECK_NOT_NULL(driver);
+    // A driver that has finished is not part of the barrier.
+    if (driver == nullptr ||
+        !pipelineIds.contains(driver->driverCtx()->pipelineId)) {
+      continue;
+    }
     driver->startBarrier();
     ++numDriversUnderBarrier_;
   }
-  VELOX_CHECK_EQ(numDriversUnderBarrier_, drivers_.size());
+}
+
+void Task::resumeAfterBarrier() {
+  std::vector<ContinuePromise> promises;
+  {
+    std::lock_guard<std::timed_mutex> l(mutex_);
+    VELOX_CHECK(barrierHeld_, "No barrier is held");
+    barrierHeld_ = false;
+    releaseBarrierNodesLocked(promises);
+  }
+  for (auto& promise : promises) {
+    promise.setValue();
+  }
+}
+
+bool Task::barrierHeld() const {
+  std::lock_guard<std::timed_mutex> l(mutex_);
+  return barrierHeld_;
+}
+
+void Task::releaseBarrierNodesLocked(std::vector<ContinuePromise>& promises) {
+  for (const auto& node : barrierNodes_) {
+    auto& splitsState = getPlanNodeSplitsStateLocked(node);
+    if (splitsState.exchangeClient != nullptr) {
+      splitsState.exchangeClient->releaseBarrier();
+      continue;
+    }
+    getOrCreateSplitsStoreLocked(splitsState, kUngroupedGroupId)
+        ->finishBarrier(promises);
+  }
+  barrierNodes_.clear();
+}
+
+void Task::withSplitsStore(
+    const core::PlanNodeId& planNodeId,
+    const std::function<void(SplitsStore&, std::vector<ContinuePromise>&)>&
+        func) {
+  std::vector<ContinuePromise> promises;
+  {
+    std::lock_guard<std::timed_mutex> l(mutex_);
+    auto& splitsState = getPlanNodeSplitsStateLocked(planNodeId);
+    func(
+        *getOrCreateSplitsStoreLocked(splitsState, kUngroupedGroupId),
+        promises);
+  }
+  for (auto& promise : promises) {
+    promise.setValue();
+  }
 }
 
 void Task::finishDriverBarrier() {
@@ -2329,6 +2489,18 @@ void Task::finishDriverBarrier() {
   }
 }
 
+void Task::finishRemovedDriverBarrierLocked(
+    const Driver& driver,
+    std::vector<ContinuePromise>& promises) {
+  if (!underBarrier() || !driver.hasBarrier()) {
+    return;
+  }
+  VELOX_CHECK_GT(numDriversUnderBarrier_, 0);
+  if (--numDriversUnderBarrier_ == 0) {
+    endBarrierLocked(promises);
+  }
+}
+
 void Task::endBarrierLocked(std::vector<ContinuePromise>& promises) {
   VELOX_CHECK(underBarrier());
   promises.reserve(barrierFinishPromises_.size());
@@ -2337,6 +2509,11 @@ void Task::endBarrierLocked(std::vector<ContinuePromise>& promises) {
   }
   barrierFinishPromises_.clear();
   barrierRequested_ = false;
+  if (barrierHold_) {
+    barrierHeld_ = true;
+  } else {
+    releaseBarrierNodesLocked(promises);
+  }
   RECORD_HISTOGRAM_METRIC_VALUE(
       kMetricTaskBarrierProcessTimeMs, barrierWatch_.elapsed().count());
 }
@@ -2464,7 +2641,7 @@ BlockingReason Task::getSplitOrFuture(
     auto& splitsState = getPlanNodeSplitsStateLocked(planNodeId);
     auto* splitsStore = getOrCreateSplitsStoreLocked(splitsState, splitGroupId);
     const auto numQueuedBefore = taskStats_.numQueuedTableScanSplits;
-    notBlocked = splitsStore->nextSplit(
+    notBlocked = splitsStore->getNextSplit(
         driverId, maxPreloadSplits, preload, split, future);
     // Wake status waiters when the scan split queue drains while more splits
     // may still arrive, so a coordinator can refill before the task starves.

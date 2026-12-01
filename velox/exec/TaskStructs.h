@@ -25,6 +25,7 @@
 
 #include <folly/CPortability.h>
 #include <folly/container/F14Map.h>
+#include <folly/container/F14Set.h>
 
 #include <limits>
 #include <memory>
@@ -116,6 +117,40 @@ class SplitsStore {
       const ConnectorSplitPreloadFunc& preload,
       Split& split,
       ContinueFuture& future) = 0;
+
+  /// Puts a barrier ahead of the queued splits. Each of 'numDrivers' drivers
+  /// gets the barrier at its next getNextSplit() call, before any queued
+  /// split. Splits queued or added while the barrier is on are given out after
+  /// it ends (finishBarrier()). Appends the waiters to wake to 'promises'.
+  virtual void requestBarrierAtHead(
+      uint32_t numDrivers,
+      std::vector<ContinuePromise>& promises);
+
+  /// Returns the next split for 'driverId' as nextSplit() does, and enforces
+  /// the barrier: a barrier at the head comes before queued splits, and a
+  /// driver that has taken the barrier gets no split until finishBarrier().
+  /// Task calls this rather than nextSplit().
+  bool getNextSplit(
+      uint32_t driverId,
+      int maxPreloadSplits,
+      const ConnectorSplitPreloadFunc& preload,
+      Split& split,
+      ContinueFuture& future);
+
+  /// Called when 'driverId' takes a barrier ahead of the queued splits: the
+  /// split it took last is done. A store that tracks splits until the driver
+  /// asks for the next one records the end here.
+  virtual void finishRunningSplit(uint32_t /*driverId*/) {}
+
+  /// Ends the current barrier. Drivers that have taken it may take splits
+  /// again, and barrier splits not taken, e.g. by drivers that finished, are
+  /// dropped. Appends the waiters to wake to 'promises'.
+  void finishBarrier(std::vector<ContinuePromise>& promises);
+
+  /// Returns true from the barrier request until finishBarrier().
+  bool hasBarrier() const {
+    return barrierActive_;
+  }
 
   /// Return whether all splits has been consumed and there will be no more
   /// splits.
@@ -209,6 +244,17 @@ class SplitsStore {
 
   // The map from driver id to barrier splits.
   std::unordered_map<uint32_t, Split> barrierSplits_;
+
+  // True from a barrier request until finishBarrier().
+  bool barrierActive_{false};
+
+  // True if the current barrier comes before the queued splits.
+  bool barrierAtHead_{false};
+
+  // Drivers that have taken the current barrier. They wait for
+  // finishBarrier(), so that no split started after the barrier is processed
+  // while other drivers still drain.
+  folly::F14FastSet<uint32_t> driversPastBarrier_;
 
   // Blocking promises given out when out of splits to distribute.
   std::vector<ContinuePromise> promises_;

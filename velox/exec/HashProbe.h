@@ -56,6 +56,11 @@ class HashProbe : public Operator {
 
   RowVectorPtr getOutput() override;
 
+  /// Holds no probe rows across getOutput() calls, so a barrier has nothing to
+  /// drain. The hash table persists across barriers. Probing spilled
+  /// partitions is not supported under a barrier.
+  bool startDrain() override;
+
   BlockingReason isBlocked(ContinueFuture* future) override;
 
   bool isFinished() override;

@@ -170,16 +170,7 @@ MaterializedOutputBuffer::MaterializedOutputBuffer(
     std::shared_ptr<memory::MemoryPool> pool)
     : numPartitions_(numPartitions),
       maxBufferedBytes_(maxBufferedBytes),
-      partitionDrainThreshold_(computePartitionDrainThreshold(
-          numPartitions,
-          maxBufferedBytes,
-          requestedPartitionDrainThreshold)),
-      reclaimDrainThresholdBytes_(
-          std::max<int64_t>(
-              1,
-              partitionDrainThreshold_ * kReclaimDrainThresholdRatio)),
-      drainChunkThresholdBytes_(
-          partitionDrainThreshold_ * kDrainChunkMultiplier),
+      requestedPartitionDrainThreshold_(requestedPartitionDrainThreshold),
       highWatermarkBytes_(
           maxBufferedBytes_ * kHighWatermarkNumerator / kWatermarkDenominator),
       lowWatermarkBytes_(
@@ -187,7 +178,22 @@ MaterializedOutputBuffer::MaterializedOutputBuffer(
       pool_(std::move(pool)),
       sink_(std::move(sink)) {
   VELOX_CHECK_NOT_NULL(sink_);
+  setNumPartitions(numPartitions, requestedPartitionDrainThreshold_);
   initializePartitions();
+}
+
+void MaterializedOutputBuffer::setNumPartitions(
+    int32_t numPartitions,
+    int64_t requestedDrainThreshold) {
+  numPartitions_ = numPartitions;
+  partitionDrainThreshold_ = computePartitionDrainThreshold(
+      numPartitions, maxBufferedBytes_, requestedDrainThreshold);
+  reclaimDrainThresholdBytes_ = std::max<int64_t>(
+      1,
+      static_cast<int64_t>(
+          static_cast<double>(partitionDrainThreshold_) *
+          kReclaimDrainThresholdRatio));
+  drainChunkThresholdBytes_ = partitionDrainThreshold_ * kDrainChunkMultiplier;
 }
 
 MaterializedOutputBuffer::~MaterializedOutputBuffer() {
@@ -209,6 +215,7 @@ void MaterializedOutputBuffer::initializePartitions() {
       lowWatermarkBytes_,
       "reclaim drain threshold is too high for the low watermark");
 
+  partitionBuffers_.clear();
   partitionBuffers_.reserve(numPartitions_);
   for (int32_t partition = 0; partition < numPartitions_; ++partition) {
     partitionBuffers_.push_back(
@@ -239,6 +246,13 @@ void MaterializedOutputBuffer::freeTrackedIOBuf(void* buffer, void* userData) {
 void MaterializedOutputBuffer::enqueue(
     int32_t partition,
     std::unique_ptr<folly::IOBuf> rowGroup) {
+  enqueue(partition, std::move(rowGroup), 0);
+}
+
+void MaterializedOutputBuffer::enqueue(
+    int32_t partition,
+    std::unique_ptr<folly::IOBuf> rowGroup,
+    int32_t numRows) {
   VELOX_CHECK_GE(partition, 0);
   VELOX_CHECK_LT(partition, numPartitions_);
   if (state_ == State::kAborted) {
@@ -256,8 +270,10 @@ void MaterializedOutputBuffer::enqueue(
              peakBytes, currentBytes, std::memory_order_relaxed)) {
   }
 
-  const auto drainedBytes =
-      partitionBuffers_[partition]->enqueue(std::move(rowGroup));
+  auto& partitionBuffer = *partitionBuffers_[partition];
+  partitionBuffer.numRows_ += numRows;
+  partitionBuffer.numBytes_ += rowGroupBytes;
+  const auto drainedBytes = partitionBuffer.enqueue(std::move(rowGroup));
   if (drainedBytes > 0) {
     updateDrainStats(drainedBytes);
     const auto hasBlockedDrivers = blockedPromises_.withRLock(
@@ -416,9 +432,7 @@ void MaterializedOutputBuffer::noMoreData() {
         updateDrainStats(drainedBytes);
       }
     }
-    output_ = sink_->finish();
-    state_ = State::kClosed;
-    maybeWakeBlockedDrivers();
+    finishUnitOfWorkLocked();
   } catch (...) {
     state_ = State::kAborted;
     for (auto& partition : partitionBuffers_) {
@@ -432,6 +446,101 @@ void MaterializedOutputBuffer::noMoreData() {
     maybeWakeBlockedDrivers();
     throw;
   }
+}
+
+ClosedUnitOfWork MaterializedOutputBuffer::closeUnitOfWork() {
+  std::lock_guard<std::mutex> lock(lifecycleMutex_);
+  VELOX_CHECK_EQ(
+      state_.load(),
+      State::kActive,
+      "closeUnitOfWork() requires an open unit of work");
+  state_ = State::kDraining;
+  try {
+    for (auto& partition : partitionBuffers_) {
+      const auto drainedBytes = partition->finish(true);
+      if (drainedBytes > 0) {
+        updateDrainStats(drainedBytes);
+      }
+    }
+    auto closed = finishUnitOfWorkLocked();
+    unitOfWorkClosed_ = true;
+    return closed;
+  } catch (...) {
+    state_ = State::kAborted;
+    for (auto& partition : partitionBuffers_) {
+      partition->finish(false);
+    }
+    bufferedBytes_ = 0;
+    try {
+      sink_->abort();
+    } catch (...) {
+    }
+    maybeWakeBlockedDrivers();
+    throw;
+  }
+}
+
+void MaterializedOutputBuffer::openUnitOfWork(
+    std::shared_ptr<ExchangeSink> sink,
+    int32_t numPartitions) {
+  VELOX_CHECK_NOT_NULL(sink);
+  std::lock_guard<std::mutex> lock(lifecycleMutex_);
+  VELOX_CHECK(
+      unitOfWorkClosed_ && state_ == State::kClosed,
+      "openUnitOfWork() must follow closeUnitOfWork()");
+  sink_ = std::move(sink);
+  setNumPartitions(numPartitions, requestedPartitionDrainThreshold_);
+  initializePartitions();
+  output_.reset();
+  unitOfWorkClosed_ = false;
+  ++generation_;
+  state_ = State::kActive;
+}
+
+ClosedUnitOfWork MaterializedOutputBuffer::finishUnitOfWorkLocked() {
+  ClosedUnitOfWork closed;
+  closed.output = sink_->finish();
+  for (const auto& partition : partitionBuffers_) {
+    closed.numRows += partition->numRows_;
+    closed.numBytes += partition->numBytes_;
+  }
+  closed.partitionSizes = makePartitionSizes(closed.numBytes);
+  output_ = closed.output;
+  lastClosed_ = closed;
+  state_ = State::kClosed;
+  maybeWakeBlockedDrivers();
+  return closed;
+}
+
+std::optional<ClosedUnitOfWork> MaterializedOutputBuffer::lastClosedUnitOfWork()
+    const {
+  std::lock_guard<std::mutex> lock(lifecycleMutex_);
+  return lastClosed_;
+}
+
+PartitionSizes MaterializedOutputBuffer::makePartitionSizes(
+    int64_t totalBytes) const {
+  PartitionSizes sizes;
+  const double outlierBytes =
+      static_cast<double>(PartitionSizes::kOutlierFactor) *
+      static_cast<double>(totalBytes) / numPartitions_;
+  for (int32_t partition = 0; partition < numPartitions_; ++partition) {
+    const auto& partitionBuffer = *partitionBuffers_[partition];
+    const int64_t numBytes = partitionBuffer.numBytes_;
+    if (numBytes == 0) {
+      continue;
+    }
+    if (numBytes > outlierBytes) {
+      sizes.outliers.push_back(
+          {partition, partitionBuffer.numRows_.load(), numBytes});
+    }
+    const auto bucket = 63 - __builtin_clzll(static_cast<uint64_t>(numBytes));
+    if (sizes.histogram.size() <= bucket) {
+      sizes.histogram.resize(bucket + 1, 0);
+    }
+    ++sizes.histogram[bucket];
+  }
+  return sizes;
 }
 
 void MaterializedOutputBuffer::abort() {

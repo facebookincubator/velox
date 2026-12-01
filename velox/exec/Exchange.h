@@ -42,6 +42,8 @@ struct RemoteConnectorSplit : public connector::ConnectorSplit {
   }
 };
 
+class ExchangeRowFilter;
+
 class Exchange : public SourceOperator {
  public:
   /// Takes an InMemoryExchangeClient because this operator reads the client's
@@ -66,6 +68,12 @@ class Exchange : public SourceOperator {
 
   bool isFinished() override;
 
+  /// Holds no rows across getOutput() calls once the client reports the
+  /// barrier, so there is nothing to drain.
+  bool startDrain() override {
+    return false;
+  }
+
  protected:
   virtual VectorSerde* getSerde();
 
@@ -89,6 +97,22 @@ class Exchange : public SourceOperator {
   RowVectorPtr getOutputFromColumnarPages(VectorSerde* serde);
 
   RowVectorPtr getOutputFromRowPages(VectorSerde* serde);
+
+  // Rows [begin, end) of 'result_' deserialized from one page with a row
+  // filter. Row 'begin' is row 'firstRowInPage' of the page.
+  struct FilteredRange {
+    vector_size_t begin;
+    vector_size_t end;
+    int64_t firstRowInPage;
+    std::shared_ptr<const ExchangeRowFilter> filter;
+  };
+
+  // Returns 'result_' with the rows that the filters of 'ranges' drop removed,
+  // or null if none is left.
+  RowVectorPtr applyRowFilters(const std::vector<FilteredRange>& ranges);
+
+  // Returns true while the driver drains the operators of its pipeline.
+  bool driverDraining() const;
 
   // Returns the number of rows to fill the next output batch to.
   uint64_t targetNumRows() const;
@@ -124,10 +148,21 @@ class Exchange : public SourceOperator {
   std::vector<std::unique_ptr<SerializedPageBase>> currentPages_;
   bool atEnd_{false};
 
+  // True if the client has reported the barrier and the driver has not yet
+  // been told to drain.
+  bool drainPending_{false};
+
   // Memory holders for deserialization across 'getOutput' calls.
   // The merged pages for row serialization.
   std::unique_ptr<SerializedPageBase> mergedRowPage_;
   std::unique_ptr<RowIterator> rowIterator_;
+
+  // Rows read so far from the page being deserialized.
+  int64_t pageRowsRead_{0};
+  // Row pages: filter of the page being read, which is then read by itself.
+  std::shared_ptr<const ExchangeRowFilter> rowPageFilter_;
+  // Row pages: true if 'mergedRowPage_' holds only the first page.
+  bool singleRowPage_{false};
 
   // State for columnar page deserialization.
   // Index of the current page in 'currentPages_' being processed.

@@ -51,6 +51,10 @@ class TableWriter : public Operator {
 
   RowVectorPtr getOutput() override;
 
+  /// Closes the files written so far and outputs their fragments, then
+  /// continues with new files, so that each barrier ends a set of files.
+  bool startDrain() override;
+
   bool isFinished() override {
     return finished_;
   }
@@ -128,6 +132,16 @@ class TableWriter : public Operator {
     Operator* const op_;
   };
 
+  // Finishes and closes the data sink at a barrier, returns its fragments as
+  // a non-final output page, and opens a new data sink for the rows after the
+  // barrier. Calls finishDrain() when there is nothing more to output.
+  RowVectorPtr getDrainOutput();
+
+  // Returns the output page with the written row count and 'fragments'.
+  RowVectorPtr makeOutput(
+      const std::vector<std::string>& fragments,
+      bool lastOutput);
+
   void createDataSink();
 
   bool finishDataSink();
@@ -191,7 +205,10 @@ class TableWriter : public Operator {
 
   bool finished_{false};
   bool closed_{false};
+  // Rows written since the last output page.
   int64_t numWrittenRows_{0};
+  // Bytes written by the data sinks closed at barriers.
+  uint64_t closedSinksWrittenBytes_{0};
 };
 
 // TODO: TableWriteTraits got moved to velox/core as it pertains to plan
