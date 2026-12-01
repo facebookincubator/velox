@@ -27,20 +27,57 @@
 namespace facebook::velox::exec {
 
 /// Writes one task attempt's partitioned output to durable files.
+///
+/// A sink may also write one unit of work of a task that cuts its output
+/// into units of work (BatchWave). It is then named by the unit of work
+/// rather than the task, and finish() also writes a manifest of the committed
+/// locations, so that a reader that knows only the unit of work finds them:
+///
+///   auto options = FileExchangeSink::unitOfWorkOptions(
+///       rootDir, exchangeId, numPartitions, gen, uow);
+///   auto sink = FileExchangeSink::create(options, taskId, pool);
+///   ...
+///   sink->finish();
+///   auto locations = FileExchangeSink::readManifest(
+///       rootDir, exchangeId, FileExchangeSink::unitOfWorkSinkId(gen, uow));
 class FileExchangeSink final : public ExchangeSink {
  public:
-  /// Creates a sink from serialized transport options.
+  /// Creates a sink from serialized transport options: {rootDir, exchangeId,
+  /// numPartitions}, and 'sinkId' for a unit of work. Without 'sinkId' the
+  /// sink is named by 'taskId' and writes no manifest.
   static std::shared_ptr<ExchangeSink> create(
       const std::string& config,
       const std::string& taskId,
       memory::MemoryPool* pool);
 
   /// Creates paged output files lazily for non-empty destination partitions.
+  /// 'sinkId' names the files; a sink with 'writeManifest' writes the
+  /// manifest of its committed locations in finish().
   FileExchangeSink(
       std::string rootDir,
       std::string exchangeId,
-      std::string taskId,
-      int32_t numPartitions);
+      std::string sinkId,
+      int32_t numPartitions,
+      bool writeManifest = false);
+
+  /// The sink id of unit of work 'uow' of gen 'gen'.
+  static std::string unitOfWorkSinkId(int32_t gen, int64_t uow);
+
+  /// The transport options of the sink of unit of work 'uow' of gen 'gen'.
+  static std::string unitOfWorkOptions(
+      const std::string& rootDir,
+      const std::string& exchangeId,
+      int32_t numPartitions,
+      int32_t gen,
+      int64_t uow);
+
+  /// Returns the committed locations, by partition, that the sink 'sinkId'
+  /// of 'exchangeId' wrote in its manifest. Throws if the manifest does not
+  /// exist: the unit of work was not finished.
+  static folly::F14FastMap<int32_t, std::string> readManifest(
+      const std::string& rootDir,
+      const std::string& exchangeId,
+      const std::string& sinkId);
 
   /// Appends one length-delimited serialized page to a partition file.
   void append(int32_t partition, std::string_view page) override;
@@ -68,6 +105,9 @@ class FileExchangeSink final : public ExchangeSink {
     uint32_t checksum{~0U};
   };
 
+  // Writes the manifest of 'output'.
+  void writeManifest(const CommittedExchangeOutput& output) const;
+
   // Returns the directory containing one partition's task files.
   std::string partitionDir(int32_t partition) const;
 
@@ -85,10 +125,12 @@ class FileExchangeSink final : public ExchangeSink {
   const std::string rootDir_;
   // Identifier shared by all tasks writing one exchange.
   const std::string exchangeId_;
-  // Identifier of the task attempt owned by this sink.
-  const std::string taskId_;
+  // Names this sink's files: the task attempt, or the unit of work.
+  const std::string sinkId_;
   // Fixed number of destination partitions.
   const int32_t numPartitions_;
+  // Writes the manifest of committed locations in finish().
+  const bool writeManifest_;
   // Filesystem selected from the root directory URI.
   const std::shared_ptr<filesystems::FileSystem> fileSystem_;
 
