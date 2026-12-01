@@ -193,7 +193,9 @@ CudfSplitReader::CudfSplitReader(
     const std::shared_ptr<CudfHiveConfig>& cudfHiveConfig,
     const std::shared_ptr<io::IoStatistics>& ioStatistics,
     const std::shared_ptr<IoStats>& ioStats,
-    const cudf::ast::expression* subfieldFilterAst)
+    const cudf::ast::expression* subfieldFilterAst,
+    const common::SubfieldFilters* subfieldFilters,
+    RowTypePtr subfieldFilterType)
     : NvtxHelper(
           nvtx3::rgb{80, 171, 241},
           std::nullopt,
@@ -208,11 +210,14 @@ CudfSplitReader::CudfSplitReader(
       connectorQueryCtx_(connectorQueryCtx),
       ioStatistics_(ioStatistics),
       ioStats_(ioStats),
+      subfieldFilters_(subfieldFilters),
       cudfHiveConfig_(cudfHiveConfig),
       pool_(connectorQueryCtx->memoryPool()),
       baseReaderOpts_(pool_),
+      subfieldFilterType_(std::move(subfieldFilterType)),
       subfieldFilterAst_(subfieldFilterAst),
       pushdownFilterExpr_(subfieldFilterAst) {
+  VELOX_CHECK_NOT_NULL(subfieldFilters_);
   VELOX_CHECK_GE(
       readColumnNames_.size(),
       readColumnTypes_.size(),
@@ -343,9 +348,165 @@ std::pair<std::size_t, std::size_t> CudfSplitReader::computeSplitRowRange()
   return {startRow, numRows};
 }
 
-void CudfSplitReader::setPushdownFilter(const cudf::ast::expression* filter) {
-  VELOX_CHECK_NOT_NULL(filter);
-  pushdownFilterExpr_ = filter;
+namespace {
+
+std::optional<cudf::type_id> parquetIntegerType(
+    const cudf::io::parquet::SchemaElement& schema) {
+  using LogicalType = cudf::io::parquet::LogicalType;
+  using ParquetType = cudf::io::parquet::Type;
+
+  if (schema.logical_type.has_value()) {
+    if (schema.logical_type->type != LogicalType::INTEGER) {
+      return std::nullopt;
+    }
+    const auto isSigned = schema.logical_type->is_signed();
+    switch (schema.logical_type->bit_width()) {
+      case 8:
+        return isSigned ? cudf::type_id::INT8 : cudf::type_id::UINT8;
+      case 16:
+        return isSigned ? cudf::type_id::INT16 : cudf::type_id::UINT16;
+      case 32:
+        return isSigned ? cudf::type_id::INT32 : cudf::type_id::UINT32;
+      case 64:
+        return isSigned ? cudf::type_id::INT64 : cudf::type_id::UINT64;
+      default:
+        VELOX_FAIL(
+            "Invalid Parquet integer bit width: {}",
+            schema.logical_type->bit_width());
+    }
+  }
+  switch (schema.type) {
+    case ParquetType::INT32:
+      return cudf::type_id::INT32;
+    case ParquetType::INT64:
+      return cudf::type_id::INT64;
+    default:
+      return std::nullopt;
+  }
+}
+
+std::optional<SubfieldFilterDecimalType> parquetDecimalType(
+    const cudf::io::parquet::SchemaElement& schema) {
+  using ParquetType = cudf::io::parquet::Type;
+
+  if (!schema.logical_type.has_value() ||
+      schema.logical_type->type != cudf::io::parquet::LogicalType::DECIMAL) {
+    if (const auto integerType = parquetIntegerType(schema)) {
+      return SubfieldFilterDecimalType{*integerType, 0};
+    }
+    return std::nullopt;
+  }
+
+  const auto scale = schema.decimal_scale;
+  VELOX_CHECK_EQ(
+      schema.logical_type->scale(),
+      scale,
+      "Parquet decimal logical type and schema element scales differ");
+  auto decimalType = [&]() -> cudf::type_id {
+    switch (schema.type) {
+      case ParquetType::INT32:
+        return cudf::type_id::DECIMAL32;
+      case ParquetType::INT64:
+        return cudf::type_id::DECIMAL64;
+      case ParquetType::FIXED_LEN_BYTE_ARRAY:
+        VELOX_CHECK_GT(
+            schema.type_length,
+            0,
+            "Invalid fixed-length Parquet decimal width");
+        if (std::cmp_less_equal(schema.type_length, sizeof(int32_t))) {
+          return cudf::type_id::DECIMAL32;
+        }
+        if (std::cmp_less_equal(schema.type_length, sizeof(int64_t))) {
+          return cudf::type_id::DECIMAL64;
+        }
+        if (std::cmp_less_equal(schema.type_length, sizeof(int128_t))) {
+          return cudf::type_id::DECIMAL128;
+        }
+        VELOX_FAIL(
+            "Unsupported fixed-length Parquet decimal width: {}",
+            schema.type_length);
+      case ParquetType::BYTE_ARRAY: {
+        const auto precision = schema.logical_type->precision();
+        VELOX_CHECK_GT(
+            precision, 0, "Parquet decimal is missing a valid precision");
+        VELOX_CHECK_LE(
+            precision,
+            LongDecimalType::kMaxPrecision,
+            "Parquet decimal precision exceeds the maximum supported precision");
+        if (precision <= std::numeric_limits<int32_t>::digits10) {
+          return cudf::type_id::DECIMAL32;
+        }
+        if (precision <= std::numeric_limits<int64_t>::digits10) {
+          return cudf::type_id::DECIMAL64;
+        }
+        return cudf::type_id::DECIMAL128;
+      }
+      default:
+        VELOX_FAIL(
+            "Unsupported physical Parquet type for decimal column: {}",
+            static_cast<int32_t>(schema.type));
+    }
+  }();
+  return SubfieldFilterDecimalType{decimalType, scale};
+}
+
+SubfieldFilterDecimalTypes parquetDecimalTypes(
+    std::span<const cudf::io::parquet::SchemaElement> metadataSchema,
+    const RowTypePtr& readerSchema,
+    bool fileColumnNamesReadAsLowerCase) {
+  VELOX_CHECK(
+      !metadataSchema.empty(), "Cannot build a filter from an empty schema");
+
+  SubfieldFilterDecimalTypes decimalTypes;
+  for (const auto childIndex : metadataSchema.front().children_idx) {
+    VELOX_CHECK_LT(
+        childIndex,
+        metadataSchema.size(),
+        "Parquet schema child index out of range");
+    const auto& child = metadataSchema[childIndex];
+    const auto name = fileColumnNamesReadAsLowerCase
+        ? functions::stringImpl::utf8StrToLowerCopy(child.name)
+        : child.name;
+    if (!readerSchema->containsChild(name)) {
+      continue;
+    }
+    const auto& logicalType = readerSchema->findChild(name);
+    if (logicalType->isDecimal()) {
+      if (auto decimalType = parquetDecimalType(child)) {
+        if (cudf::is_fixed_point(cudf::data_type{decimalType->type})) {
+          const auto [_, tableScale] = getDecimalPrecisionScale(*logicalType);
+          VELOX_CHECK_LE(
+              decimalType->scale,
+              tableScale,
+              "Parquet decimal scale of '{}' exceeds the table scale",
+              name);
+        }
+        decimalTypes.emplace(name, *decimalType);
+      }
+    }
+  }
+  return decimalTypes;
+}
+
+} // namespace
+
+void CudfSplitReader::setupDecimalPushdownFilter() {
+  if (subfieldFilters_->empty() or
+      not hasDecimalSubfieldFilter(*subfieldFilters_, subfieldFilterType_)) {
+    return;
+  }
+  pushdownFilterTree_ = cudf::ast::tree{};
+  pushdownFilterScalars_.clear();
+  const auto decimalTypes = parquetDecimalTypes(
+      fileMetaDatas_.front().schema,
+      subfieldFilterType_,
+      caseInsensitiveColumnNames_);
+  pushdownFilterExpr_ = &createAstFromSubfieldFilters(
+      *subfieldFilters_,
+      pushdownFilterTree_,
+      pushdownFilterScalars_,
+      subfieldFilterType_,
+      &decimalTypes);
   hasSplitSpecificPushdownFilter_ = true;
 }
 
@@ -355,6 +516,7 @@ void CudfSplitReader::prepareSplit(dwio::common::RuntimeStats& runtimeStats) {
   if (emptySplit_) {
     return;
   }
+  setupDecimalPushdownFilter();
   prepareSplitInternal(runtimeStats);
 
   // Update runtime stats.
@@ -522,6 +684,8 @@ void CudfSplitReader::resetSplit() {
   dataSource_.reset();
   fileMetaDatas_.clear();
   pushdownFilterExpr_ = subfieldFilterAst_;
+  pushdownFilterTree_ = cudf::ast::tree{};
+  pushdownFilterScalars_.clear();
   hasSplitSpecificPushdownFilter_ = false;
   emptySplit_ = false;
   fileColumnNames_.clear();

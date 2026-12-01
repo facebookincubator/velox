@@ -67,7 +67,8 @@ class CudfIcebergSplitReader : public CudfSplitReader {
       const std::shared_ptr<io::IoStatistics>& ioStatistics,
       const std::shared_ptr<IoStats>& ioStats,
       const cudf::ast::expression* subfieldFilterAst,
-      const common::SubfieldFilters* subfieldFilters);
+      const common::SubfieldFilters* subfieldFilters,
+      RowTypePtr subfieldFilterType);
 
  protected:
   // Sets up delete file readers and column projection after base state reset.
@@ -241,11 +242,6 @@ class CudfIcebergSplitReader : public CudfSplitReader {
   const std::unordered_map<std::string, int32_t> sourceFieldIds_;
 
   std::shared_ptr<const velox_hive::HiveConfig> hiveConfig_;
-
-  // Subfield filters the pushed AST was built from, used to fold the filter on
-  // an injected column against the constant that column holds. Owned by the
-  // data source, which outlives the split reader.
-  const common::SubfieldFilters* subfieldFilters_;
 
   // Delete files that apply to the split, owned by `icebergSplit_`.
   std::vector<const velox_iceberg::IcebergDeleteFile*> positionalDeleteFiles_;

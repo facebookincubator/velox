@@ -20,6 +20,7 @@
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnectorSplit.h"
 #include "velox/experimental/cudf/connectors/hive/CudfSplitReaderByteFetch.h"
 #include "velox/experimental/cudf/exec/NvtxHelper.h"
+#include "velox/experimental/cudf/expression/SubfieldFiltersToAst.h"
 
 #include "velox/common/io/IoStatistics.h"
 #include "velox/common/io/Options.h"
@@ -27,13 +28,16 @@
 #include "velox/connectors/hive/FileHandle.h"
 #include "velox/connectors/hive/TableHandle.h"
 #include "velox/dwio/common/Statistics.h"
+#include "velox/type/Filter.h"
 #include "velox/type/Type.h"
 
+#include <cudf/ast/expressions.hpp>
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/experimental/hybrid_scan_multifile.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/io/parquet_schema.hpp>
 #include <cudf/io/types.hpp>
+#include <cudf/scalar/scalar.hpp>
 
 #include <optional>
 #include <span>
@@ -69,6 +73,11 @@ std::optional<cudf::type_id> constantTimestampType(
 
 class CudfSplitReader : public NvtxHelper {
  public:
+  /// @param subfieldFilterAst Logical AST of 'subfieldFilters', or null when
+  /// there are none.
+  /// @param subfieldFilters Subfield filters of the scan. Must stay alive until
+  /// prepareSplit() returns.
+  /// @param subfieldFilterType Row type the subfield filter ASTs index.
   CudfSplitReader(
       std::shared_ptr<CudfHiveConnectorSplit> split,
       std::shared_ptr<const ::facebook::velox::connector::hive::HiveTableHandle>
@@ -81,21 +90,15 @@ class CudfSplitReader : public NvtxHelper {
       const std::shared_ptr<CudfHiveConfig>& cudfHiveConfig,
       const std::shared_ptr<io::IoStatistics>& ioStatistics,
       const std::shared_ptr<IoStats>& ioStats,
-      const cudf::ast::expression* subfieldFilterAst);
+      const cudf::ast::expression* subfieldFilterAst,
+      const common::SubfieldFilters* subfieldFilters,
+      RowTypePtr subfieldFilterType);
 
   virtual ~CudfSplitReader();
 
-  /// Reads and returns the Parquet file metadatas, cached until prepareSplit()
-  /// hands them to the cuDF reader. Returns no metadata when the split is
-  /// empty.
-  const std::vector<cudf::io::parquet::FileMetaData>& fileMetaDatas();
-
-  /// Sets the split-specific pushdown filter. The expression must remain alive
-  /// while the split is being read.
-  void setPushdownFilter(const cudf::ast::expression* filter);
-
-  /// Opens the cuDF reader and sets up its options. Returns early without
-  /// updating runtime statistics when the split is empty.
+  /// Opens the cuDF reader and sets up its options. A decimal subfield filter
+  /// is pushed down against the split's Parquet decimal types. Returns early
+  /// without updating runtime statistics when the split is empty.
   /// @param runtimeStats Reference to the DataSource's runtime statistics
   void prepareSplit(dwio::common::RuntimeStats& runtimeStats);
 
@@ -137,6 +140,10 @@ class CudfSplitReader : public NvtxHelper {
   const CudfHiveConfig& cudfHiveConfig() const {
     return *cudfHiveConfig_;
   }
+
+  // Reads and returns the Parquet file metadatas, cached until prepareSplit()
+  // hands them to the cuDF reader. Returns no metadata when the split is empty.
+  const std::vector<cudf::io::parquet::FileMetaData>& fileMetaDatas();
 
   // Performs split-specific setup after the Parquet footer is loaded.
   virtual void prepareSplitInternal(dwio::common::RuntimeStats& runtimeStats);
@@ -200,6 +207,10 @@ class CudfSplitReader : public NvtxHelper {
   std::shared_ptr<io::IoStatistics> ioStatistics_;
   std::shared_ptr<IoStats> ioStats_;
 
+  // Owned by the data source. Read only until prepareSplit() returns, since a
+  // preloaded reader outlives the data source that prepared it.
+  const common::SubfieldFilters* subfieldFilters_;
+
   cuda::stream_ref stream_{cudaStream_t{cudaStreamDefault}};
 
   // Parquet metadata(s) for the current split(s).
@@ -251,6 +262,10 @@ class CudfSplitReader : public NvtxHelper {
     ByteRangeFetch fetch;
   };
 
+  // Pushes the subfield filter down against the Parquet decimal types of the
+  // split when it filters a decimal column.
+  void setupDecimalPushdownFilter();
+
   // Setup the cuDF reader options
   void setupReaderOptions();
 
@@ -286,7 +301,11 @@ class CudfSplitReader : public NvtxHelper {
   std::size_t passReadLimit_{0};
 
   dwio::common::ReaderOptions baseReaderOpts_;
+  const RowTypePtr subfieldFilterType_;
   const cudf::ast::expression* subfieldFilterAst_;
+  // Storage of the split-specific pushdown filter.
+  std::vector<std::unique_ptr<cudf::scalar>> pushdownFilterScalars_;
+  cudf::ast::tree pushdownFilterTree_;
   cudf::ast::expression const* pushdownFilterExpr_;
   bool hasSplitSpecificPushdownFilter_{false};
   // Set when an ignored missing data file leaves nothing to read.

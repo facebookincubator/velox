@@ -623,6 +623,57 @@ TEST_F(TableScanTest, preloadSplits) {
 
 // A busy IO thread pool never runs the queued preload tasks, so every split is
 // prepared inline by the driver that comes to read it.
+// A preloaded split keeps its decimal filter, built against the split's own
+// Parquet decimal types, after the data source that prepared it is gone.
+TEST_F(TableScanTest, preloadSplitsWithDecimalFilter) {
+  auto rowType = ROW({{"c0", DECIMAL(12, 4)}, {"c1", BIGINT()}});
+  auto filePaths = makeFilePaths(4);
+  std::vector<RowVectorPtr> tableVectors;
+  for (int64_t i = 0; i < filePaths.size(); ++i) {
+    writeCompactDecimalParquet(
+        filePaths[i],
+        makeRowVector(
+            {"c0", "c1"},
+            {makeFlatVector<int64_t>({30000000, 123}, DECIMAL(9, 2)),
+             makeFlatVector<int64_t>({i, i})}));
+    tableVectors.push_back(makeRowVector(
+        {"c0", "c1"},
+        {makeFlatVector<int64_t>({3000000000, 12300}, DECIMAL(12, 4)),
+         makeFlatVector<int64_t>({i, i})}));
+  }
+  createDuckDbTable(tableVectors);
+
+  auto filters = common::test::SubfieldFiltersBuilder()
+                     .add(
+                         "c0",
+                         std::make_unique<common::BigintRange>(
+                             int64_t{3000000000},
+                             int64_t{3000000000},
+                             /*nullAllowed*/ false))
+                     .build();
+  auto plan = PlanBuilder()
+                  .startTableScan()
+                  .outputType(rowType)
+                  .tableHandle(makeTableHandle(
+                      "parquet_table", rowType, std::move(filters), nullptr))
+                  .assignments(
+                      facebook::velox::exec::test::HiveConnectorTestBase::
+                          allRegularColumns(rowType))
+                  .endTableScan()
+                  .planNode();
+  auto task =
+      AssertQueryBuilder(plan, duckDbQueryRunner_)
+          .config(core::QueryConfig::kMaxSplitPreloadPerDriver, "4")
+          .splits(makeCudfHiveConnectorSplits(filePaths))
+          .assertResults(
+              "SELECT * FROM tmp WHERE c0 = CAST('300000.0000' AS DECIMAL(12, 4))");
+
+  const auto planStats = PlanNodeStats::extract(task->taskStats(), plan->id());
+  EXPECT_EQ(
+      planStats.customSum(std::string(TableScanStatNames::kPreloadedSplits)),
+      filePaths.size());
+}
+
 TEST_F(TableScanTest, preloadingSplitClose) {
   auto filePaths = makeFilePaths(20);
   auto vectors = makeVectors(20, 100);
