@@ -32,6 +32,26 @@ target_link_libraries(
   GTest::gmock
 )
 
+if(VELOX_ENABLE_ARROW)
+  add_executable(velox_arrow_serializer_test ArrowSerializerTest.cpp)
+
+  add_test(
+    NAME velox_arrow_serializer_test
+    COMMAND velox_arrow_serializer_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  target_link_libraries(
+    velox_arrow_serializer_test
+    arrow
+    velox_arrow_serializer
+    velox_gtest_utils
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
+  )
+endif()
+
 # Split velox_serializer_test into individual test binaries for parallel
 # execution.
 set(
