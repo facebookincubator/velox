@@ -85,12 +85,14 @@ adapters | dep-graph)
       CMAKE_FLAGS+=(-DVELOX_ENABLE_WAVE=ON -DVELOX_ENABLE_CUDF=ON)
       # FAISS GPU runs its vector index tests on the T4 cudf-tests job, so the
       # build also needs Nimble, whose index tests cover the GPU search. The
-      # adapters image has OpenZL and FlatBuffers, and FSST is vendored. Bundled
-      # cuVS needs Python 3.10+, but the image has 3.9, so the workflow installs
-      # python3.12 before the build.
+      # adapters image has FlatBuffers, and FSST is vendored. Its installed
+      # OpenZL package references zstd::libzstd and LZ4::lz4 targets that do not
+      # exist, so OpenZL is bundled. Bundled cuVS needs Python 3.10+, but the
+      # image has 3.9, so the workflow installs python3.12 before the build.
       CMAKE_FLAGS+=(
         -DVELOX_ENABLE_FAISS_GPU=ON
         -DVELOX_ENABLE_NIMBLE=ON
+        -Dopenzl_SOURCE=BUNDLED
         -DPython_EXECUTABLE=/usr/bin/python3.12
       )
     fi
