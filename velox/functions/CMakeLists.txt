@@ -18,6 +18,7 @@ velox_link_libraries(velox_function_registry velox_expression velox_type velox_c
 velox_link_libraries(velox_coverage_util velox_function_registry)
 add_subdirectory(lib)
 add_subdirectory(axiom)
+add_subdirectory(flinksql)
 if(${VELOX_ENABLE_PRESTO_FUNCTIONS})
   add_subdirectory(prestosql)
 endif()

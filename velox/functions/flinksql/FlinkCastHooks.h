@@ -18,14 +18,14 @@
 
 #include "velox/expression/PrestoCastHooks.h"
 
-namespace facebook::velox::exec {
+namespace facebook::velox::functions::flinksql {
 
 /// Provides cast hooks following Flink semantics. Identical to Presto's hooks
 /// except that a fraction is cut toward zero, not rounded, when casting a
 /// DECIMAL, REAL or DOUBLE to an integer type (CAST(2.5 AS INT) is 2).
-class FlinkCastHooks : public PrestoCastHooks {
+class FlinkCastHooks : public exec::PrestoCastHooks {
  public:
-  using PrestoCastHooks::PrestoCastHooks;
+  using exec::PrestoCastHooks::PrestoCastHooks;
 
   /// Cuts the fraction of a DECIMAL toward zero when casting to an integer
   /// type.
@@ -35,9 +35,9 @@ class FlinkCastHooks : public PrestoCastHooks {
 
   /// Cuts the fraction of a REAL or DOUBLE toward zero when casting to an
   /// integer type.
-  PolicyType getPolicy() const override {
-    return PolicyType::FlinkCastPolicy;
+  exec::PolicyType getPolicy() const override {
+    return exec::PolicyType::FlinkCastPolicy;
   }
 };
 
-} // namespace facebook::velox::exec
+} // namespace facebook::velox::functions::flinksql
