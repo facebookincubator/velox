@@ -66,7 +66,7 @@ current capacity, the memory arbitration either increases the query’s capacity
 by reclaiming the used memory from the other queries with larger capacities, or
 reclaiming from the query itself if it exceeds per-query memory limit, to free
 up space within its current capacity. The memory reclaim is achieved through
-techniques like <a class="reference external" href="https://facebookincubator.github.io/velox/develop/spilling.html">disk spilling</a>.</p>
+techniques like <a class="reference external" href="https://velox-lib.io/docs/develop/spilling.html">disk spilling</a>.</p>
 <p>Velox provides transparent file cache to accelerate table scan through the hot
 data reuse and prefetch. The file cache is integrated with the memory system to
 achieve dynamic memory sharing between file cache and query memory. When a
@@ -108,7 +108,7 @@ used memory from the other queries which has the largest capacity in the
 system, or reclaiming from the request query pool itself to free up space
 within its current capacity if it exceeds the per-query memory limit or it has
 the largest capacity in the system. The used memory reclaim is achieved through
-techniques like <a class="reference external" href="https://facebookincubator.github.io/velox/develop/spilling.html">disk spilling</a>. If the memory arbitration succeeds, the leaf
+techniques like <a class="reference external" href="https://velox-lib.io/docs/develop/spilling.html">disk spilling</a>. If the memory arbitration succeeds, the leaf
 operator pool can proceed with the actual memory allocation from memory
 allocator. However, if the memory arbitration fails, then the query which has
 the largest capacity in the system is chosen to fail with query memory capacity
@@ -152,7 +152,7 @@ queries. It ensures the total allocated query memory capacity is within the
 query memory limit (specified by <em>MemoryManager::Options::arbitratorCapacity</em>). The
 memory arbitrator also prevents each individual query running out of its
 per-query memory limit (specified by <em>QueryConfig::query_max_memory_per_node</em>) by
-reclaiming overused memory through <a class="reference external" href="https://facebookincubator.github.io/velox/develop/spilling.html">disk spilling</a> (refer to <a class="reference external" href="#memory-arbitrator">memory arbitrator
+reclaiming overused memory through <a class="reference external" href="https://velox-lib.io/docs/develop/spilling.html">disk spilling</a> (refer to <a class="reference external" href="#memory-arbitrator">memory arbitrator
 section</a> for details).</p>
 <p>After setting up the Velox memory system, the memory manager manages the memory
 pools for query execution. When a query starts, it creates a root query pool
@@ -176,11 +176,11 @@ by the query pool’s destructor to remove itself from the tracked list
 (<em>MemoryManager::pools_</em>). The <em>QueryCtx</em> object owns the query pool which stays
 alive until the query finishes.</p>
 <p>The memory manager creates and owns a system root pool for Velox internal
-operations such as <a class="reference external" href="https://facebookincubator.github.io/velox/develop/spilling.html">disk spilling</a>. The difference between system root pool and
+operations such as <a class="reference external" href="https://velox-lib.io/docs/develop/spilling.html">disk spilling</a>. The difference between system root pool and
 user created query root pool is that there is no per-query memory limit for the
 system root pool so it doesn’t participate in the memory arbitration. The
 reason is that the system operations are not executed on behalf of a particular
-user query. Take <a class="reference external" href="https://facebookincubator.github.io/velox/develop/spilling.html">disk spilling</a> for example, it is triggered by memory
+user query. Take <a class="reference external" href="https://velox-lib.io/docs/develop/spilling.html">disk spilling</a> for example, it is triggered by memory
 arbitration to free up used memory from the queries. We don’t expect
 significant memory usage during a system operation, and eventually the memory
 allocator guarantees the actual allocated memory are within the system memory
@@ -527,7 +527,7 @@ related methods are used in the memory arbitration and reclaim process.</p>
 queries to achieve fair memory sharing and prevent a query from running out of
 its memory limit. To arbitrate memory capacity between running queries, the
 memory arbitrator needs to be able to reclaim the used memory from a query
-through techniques such as <a class="reference external" href="https://facebookincubator.github.io/velox/develop/spilling.html">disk spilling</a>, and then transfer the freed memory
+through techniques such as <a class="reference external" href="https://velox-lib.io/docs/develop/spilling.html">disk spilling</a>, and then transfer the freed memory
 between queries by adjusting their memory pool’s capacities accordingly (see
 <a class="reference external" href="#memory-arbitration-process">memory arbitration process section</a> for detail).</p>
 <p>The <em>MemoryArbitrator</em> is defined to support different implementations for
