@@ -8,6 +8,19 @@ In the function descriptions, a function is marked as *ANSI compliant*
 if it adheres to ANSI standard, subject to the :doc:`spark.ansi_enabled <configs>`
 configuration. Otherwise, it simply follows Spark's semantics in ANSI OFF mode.
 
+Some Spark functions attach a Spark error condition to their errors as the error
+code ``SPARK:<condition>``, for example ``SPARK:DIVIDE_BY_ZERO`` for division by
+zero in :spark:func:`checked_divide`. ``<condition>`` is the name Spark uses in
+`error-conditions.json <https://github.com/apache/spark/blob/master/common/utils/src/main/resources/error/error-conditions.json>`_,
+and the ``SPARK:`` prefix tells these codes apart from the error codes of other
+engines. Engines such as Gluten can use the code to raise the matching Spark
+exception instead of parsing the error message, which may change. Other errors
+have no ``SPARK:`` code. Functions set the code with the
+``SPARK_USER_RETURN*`` macros in ``velox/functions/sparksql/SparkErrors.h``,
+using the constants in ``velox/functions/sparksql/SparkErrorCodes.h``. When
+error details are skipped, for example under ``TRY``, no message or code is
+built.
+
 .. toctree::
     :maxdepth: 1
 
