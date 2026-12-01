@@ -66,6 +66,12 @@ class Exchange : public SourceOperator {
 
   bool isFinished() override;
 
+  /// Holds no rows across getOutput() calls once the client reports the
+  /// barrier, so there is nothing to drain.
+  bool startDrain() override {
+    return false;
+  }
+
  protected:
   virtual VectorSerde* getSerde();
 
@@ -89,6 +95,9 @@ class Exchange : public SourceOperator {
   RowVectorPtr getOutputFromColumnarPages(VectorSerde* serde);
 
   RowVectorPtr getOutputFromRowPages(VectorSerde* serde);
+
+  // Returns true while the driver drains the operators of its pipeline.
+  bool driverDraining() const;
 
   // Returns the number of rows to fill the next output batch to.
   uint64_t targetNumRows() const;
@@ -123,6 +132,10 @@ class Exchange : public SourceOperator {
 
   std::vector<std::unique_ptr<SerializedPageBase>> currentPages_;
   bool atEnd_{false};
+
+  // True if the client has reported the barrier and the driver has not yet
+  // been told to drain.
+  bool drainPending_{false};
 
   // Memory holders for deserialization across 'getOutput' calls.
   // The merged pages for row serialization.

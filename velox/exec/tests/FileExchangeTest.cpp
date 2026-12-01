@@ -14,11 +14,13 @@
  * limitations under the License.
  */
 
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 
 #include <fmt/format.h>
+#include <folly/ScopeGuard.h>
 #include <folly/hash/Checksum.h>
 #include <folly/testing/TestUtil.h>
 #include <gtest/gtest.h>
@@ -256,6 +258,34 @@ TEST_F(FileExchangeTest, chainedPageIsOnePage) {
   EXPECT_EQ(pageData(*pages[0]), "first second");
 }
 
+TEST_F(FileExchangeTest, chainedPageIsOneAppend) {
+  std::atomic<int32_t> numAppends{0};
+  auto fileSystem = tests::utils::faultyFileSystem();
+  fileSystem->setFileInjectionHook([&](tests::utils::FaultFileOperation* op) {
+    if (op->type == tests::utils::FaultFileOperation::Type::kAppend) {
+      ++numAppends;
+    }
+  });
+  SCOPE_EXIT {
+    fileSystem->clearFileFaultInjections();
+  };
+  FileExchangeSink sink(
+      fmt::format("faulty:{}", rootDirectory_), "exchange", "task", 1);
+  auto page = folly::IOBuf::copyBuffer("first ", 6);
+  page->appendToChain(folly::IOBuf::copyBuffer("second ", 7));
+  page->appendToChain(folly::IOBuf::copyBuffer("third", 5));
+  sink.append(0, std::move(page));
+  const auto output = sink.finish();
+
+  EXPECT_EQ(numAppends, 1);
+  EXPECT_EQ(
+      output.locations.at(0),
+      fileLocation(
+          fmt::format(
+              "faulty:{}/exchange/partition_0/task.bin", rootDirectory_),
+          fileContents({"first second third"})));
+}
+
 TEST_F(FileExchangeTest, closePreventsReads) {
   FileExchangeSink sink(rootDirectory_, "exchange", "task", 1);
   sink.append(0, "page");
@@ -280,6 +310,43 @@ TEST_F(FileExchangeTest, emptyPartitionsHaveNoCommittedLocation) {
   EXPECT_EQ(output.locations.size(), 1);
   EXPECT_EQ(output.locations.count(0), 0);
   EXPECT_EQ(output.locations.count(1), 1);
+}
+
+// A unit of work's sink is named by its gen and unit of work, so that the
+// units of work of one task do not overwrite each other, and its manifest
+// gives a reader the committed locations from the unit of work alone.
+TEST_F(FileExchangeTest, unitOfWorkManifest) {
+  for (const int64_t uow : {7, 8}) {
+    auto sink = FileExchangeSink::create(
+        FileExchangeSink::unitOfWorkOptions(
+            rootDirectory_, "exchange", 3, 2, uow),
+        "task",
+        pool_.get());
+    sink->append(0, fmt::format("uow {}", uow));
+    sink->append(2, "page");
+    const auto output = sink->finish();
+    const auto manifest = FileExchangeSink::readManifest(
+        rootDirectory_, "exchange", FileExchangeSink::unitOfWorkSinkId(2, uow));
+    EXPECT_EQ(manifest, output.locations);
+    EXPECT_EQ(manifest.size(), 2);
+    EXPECT_EQ(
+        file_exchange::ExchangeOutputFile::deserialize(manifest.at(0)).path,
+        fmt::format("{}/exchange/partition_0/g2_u{}.bin", rootDirectory_, uow));
+  }
+
+  // A sink named by its task writes no manifest.
+  auto sink = FileExchangeSink::create(
+      R"({"rootDir": ")" + rootDirectory_ +
+          R"(", "exchangeId": "other", "numPartitions": 1})",
+      "task",
+      pool_.get());
+  sink->append(0, "page");
+  sink->finish();
+  EXPECT_FALSE(
+      std::filesystem::exists(
+          fmt::format("{}/other/manifests", rootDirectory_)));
+  EXPECT_ANY_THROW(
+      FileExchangeSink::readManifest(rootDirectory_, "exchange", "g2_u9"));
 }
 
 TEST_F(FileExchangeTest, missingFileIsRejected) {

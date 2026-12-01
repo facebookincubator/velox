@@ -42,8 +42,8 @@ void ExchangeQueue::close() {
 }
 
 int64_t ExchangeQueue::minOutputBatchBytesLocked() const {
-  // Allow to unblock if no more input.
-  if (noMoreInput_) {
+  // Allow to unblock if no more input, or no more input before a barrier.
+  if (noMoreInput_ || barrierReachedLocked()) {
     return 0;
   }
   // At most 1% of received bytes so far to minimize latency for small
@@ -56,7 +56,8 @@ void ExchangeQueue::enqueueLocked(
     std::vector<ContinuePromise>& promises) {
   if (page == nullptr) {
     ++numCompleted_;
-    auto completedPromises = checkNoMoreInput();
+    auto completedPromises =
+        barrierReachedLocked() ? clearAllPromisesLocked() : checkNoMoreInput();
     promises.reserve(promises.size() + completedPromises.size());
     for (auto& promise : completedPromises) {
       promises.push_back(std::move(promise));
@@ -106,13 +107,42 @@ void ExchangeQueue::addPromiseLocked(
   VELOX_CHECK_LE(promises_.size(), numberOfConsumers_);
 }
 
+std::vector<ContinuePromise> ExchangeQueue::requestBarrierLocked() {
+  VELOX_CHECK(!barrierPending_, "A barrier is already pending");
+  barrierPending_ = true;
+  barrierConsumers_.clear();
+  if (barrierReachedLocked()) {
+    return clearAllPromisesLocked();
+  }
+  return {};
+}
+
+void ExchangeQueue::clearBarrierLocked() {
+  barrierPending_ = false;
+  barrierConsumers_.clear();
+}
+
 std::vector<std::unique_ptr<SerializedPageBase>> ExchangeQueue::dequeueLocked(
     int consumerId,
     uint32_t maxBytes,
     bool* atEnd,
     ContinueFuture* future,
     ContinuePromise* stalePromise) {
+  return dequeueLocked(
+      consumerId, maxBytes, atEnd, future, stalePromise, /*drained=*/nullptr);
+}
+
+std::vector<std::unique_ptr<SerializedPageBase>> ExchangeQueue::dequeueLocked(
+    int consumerId,
+    uint32_t maxBytes,
+    bool* atEnd,
+    ContinueFuture* future,
+    ContinuePromise* stalePromise,
+    bool* drained) {
   VELOX_CHECK_NOT_NULL(future);
+  if (drained != nullptr) {
+    *drained = false;
+  }
   TestValue::adjust(
       "facebook::velox::exec::ExchangeQueue::dequeueLocked", this);
   if (!error_.empty()) {
@@ -136,6 +166,11 @@ std::vector<std::unique_ptr<SerializedPageBase>> ExchangeQueue::dequeueLocked(
       if (noMoreInput_) {
         *atEnd = true;
       } else if (pages.empty()) {
+        if (drained != nullptr && barrierReachedLocked() &&
+            barrierConsumers_.insert(consumerId).second) {
+          *drained = true;
+          return pages;
+        }
         addPromiseLocked(consumerId, future, stalePromise);
       }
       return pages;

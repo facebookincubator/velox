@@ -117,6 +117,7 @@ class MaterializedPartitionedOutputTest : public OperatorTestBase {
   struct RunResult {
     std::shared_ptr<Task> task;
     std::shared_ptr<RecordingSinkState> sink;
+    std::shared_ptr<MaterializedOutputBufferManager> manager;
   };
 
   RunResult runPlan(
@@ -150,7 +151,7 @@ class MaterializedPartitionedOutputTest : public OperatorTestBase {
     } else {
       EXPECT_TRUE(TaskMonitor::waitForCompletion(*task, 10'000'000));
     }
-    return {std::move(task), std::move(sink)};
+    return {std::move(task), std::move(sink), std::move(manager)};
   }
 
   RunResult runExchangeWrite(
@@ -266,6 +267,27 @@ TEST_F(MaterializedPartitionedOutputTest, outputBufferDescription) {
       std::string::npos);
 
   manager->removeTask(task->taskId());
+}
+
+// The manager keeps a task's last closed unit of work after it drops the
+// task's buffer.
+TEST_F(MaterializedPartitionedOutputTest, lastClosedUnitOfWorkAfterRemoval) {
+  auto data = makeRowVector({makeFlatVector<int32_t>({1, 2, 3, 4, 5, 6})});
+
+  auto result = runExchangeWrite({data}, 4);
+  const auto& taskId = result.task->taskId();
+  const auto closed = result.manager->lastClosedUnitOfWork(taskId);
+  ASSERT_TRUE(closed.has_value());
+  EXPECT_EQ(closed->numRows, 6);
+  EXPECT_GT(closed->numBytes, 0);
+
+  result.manager->removeTask(taskId);
+  EXPECT_FALSE(result.manager->stats(taskId).has_value());
+  const auto removed = result.manager->lastClosedUnitOfWork(taskId);
+  ASSERT_TRUE(removed.has_value());
+  EXPECT_EQ(removed->numRows, 6);
+  EXPECT_EQ(removed->numBytes, closed->numBytes);
+  EXPECT_FALSE(result.manager->lastClosedUnitOfWork("unknown").has_value());
 }
 
 TEST_F(MaterializedPartitionedOutputTest, largeDataEndToEnd) {

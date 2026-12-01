@@ -46,6 +46,10 @@ class MaterializedPartitionedOutput : public Operator {
 
   void noMoreInput() override;
 
+  /// Moves the rows staged so far to the output buffer, so that a unit of
+  /// work closed after the barrier has all rows before it.
+  bool startDrain() override;
+
   BlockingReason isBlocked(ContinueFuture* future) override;
 
   bool isFinished() override;
@@ -98,19 +102,26 @@ class MaterializedPartitionedOutput : public Operator {
   // Publishes buffer and sink counters as operator runtime statistics.
   void recordBufferStats();
 
+  // Adopts the partition count of a new unit of work of the buffer.
+  void maybeUpdatePartitioning();
+
   bool shouldReplicate() const {
     return !broadcast_ && replicateNullsAndAny_ && numDestinations_ > 1;
   }
 
-  const int32_t numDestinations_;
+  // Changes when the buffer opens a unit of work with another partition count.
+  int32_t numDestinations_;
   const bool broadcast_;
   const std::vector<column_index_t> outputChannels_;
   const std::vector<column_index_t> keyChannels_;
+  const core::PartitionFunctionSpecPtr partitionFunctionSpec_;
   std::unique_ptr<core::PartitionFunction> partitionFunction_;
   const bool replicateNullsAndAny_;
   const std::shared_ptr<MaterializedOutputBuffer> buffer_;
+  // The buffer generation the partitioning above is for.
+  int64_t bufferGeneration_;
   const int64_t targetSizeInBytes_;
-  const int64_t rowGroupMaxBytes_;
+  int64_t rowGroupMaxBytes_;
   const std::optional<int32_t> fixedRowSize_;
 
   BlockingReason blockingReason_{BlockingReason::kNotBlocked};
