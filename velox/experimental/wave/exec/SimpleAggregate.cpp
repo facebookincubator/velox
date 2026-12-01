@@ -15,6 +15,7 @@
  */
 
 #include "velox/experimental/wave/exec/ToWave.h"
+#include "velox/experimental/wave/exec/WaveRegistry.h"
 #include "velox/functions/prestosql/aggregates/AggregateNames.h"
 
 namespace facebook::velox::wave {
@@ -31,7 +32,7 @@ class SimpleAggregate : public AggregateGenerator {
     std::vector<TypePtr> types;
     types.push_back(update.result->type);
     types.push_back(update.result->type);
-    state.functionReferenced(binaryFunc_, types, types[0]);
+    state.functionReferenced(reduceFunction(), types, types[0]);
   }
 
   void generateInclude(
@@ -43,6 +44,9 @@ class SimpleAggregate : public AggregateGenerator {
 
   std::pair<int32_t, int32_t> accumulatorSizeAndAlign(
       const AggregateUpdate& update) const override {
+    if (isChecked(update)) {
+      return {sizeof(int64_t) * 2, sizeof(int64_t)};
+    }
     return std::make_pair<int32_t, int32_t>(
         cudaTypeSize(*update.result->type),
         cudaTypeAlign(*update.result->type));
@@ -52,6 +56,9 @@ class SimpleAggregate : public AggregateGenerator {
       CompileState& state,
       const AggregateProbe& probe,
       const AggregateUpdate& update) const override {
+    if (isChecked(update)) {
+      return "CheckedSum ";
+    }
     std::stringstream out;
     out << cudaTypeName(*update.result->type) << " ";
     return out.str();
@@ -59,6 +66,10 @@ class SimpleAggregate : public AggregateGenerator {
 
   std::string generateInit(CompileState& state, const AggregateUpdate& update)
       const override {
+    if (isChecked(update)) {
+      return fmt::format(
+          "  row->acc{} = CheckedSum{{0, 0}};\n", update.accumulatorIdx);
+    }
     return fmt::format("  row->acc{} = 0;\n", update.accumulatorIdx);
   }
 
@@ -73,9 +84,19 @@ class SimpleAggregate : public AggregateGenerator {
     if (probe.keys.empty()) {
       VELOX_NYI();
     } else {
+      VELOX_CHECK(!update.args.empty());
       auto nullIdx = update.accumulatorIdx + probe.keys.size();
-      auto reduceName = "plus";
-      // fmt::format("plus<{}>", cudaTypeName(*update.args[0]->type));
+      if (isChecked(update)) {
+        state.generated() << fmt::format(
+            "  checkedSumAccumulate(peers, leader, laneId, &row->acc{}, keyNulls, &row->nulls{}, {}, {}, {});\n",
+            update.accumulatorIdx,
+            nullIdx / 32,
+            1U << nullIdx,
+            state.operandValue(update.args[0]),
+            state.isNull(update.args[0]));
+        return;
+      }
+      const auto reduceName = reduceFunction();
       state.generated() << fmt::format(
           "  simpleAccumulate(peers, leader, laneId, &row->acc{}, keyNulls, &row->nulls{}, {}, {}, {}, {});\n",
           update.accumulatorIdx,
@@ -91,8 +112,18 @@ class SimpleAggregate : public AggregateGenerator {
       CompileState& state,
       const AggregateProbe& probe,
       const AggregateUpdate& update) const override {
+    VELOX_CHECK(!update.args.empty());
     auto& out = state.generated();
-
+    if (isChecked(update)) {
+      out << fmt::format(
+          "checkedSumReduce({}, {}, laneStatus, accNulls, &row->acc{}, &row->nulls{}, {}, &shared->data);\n",
+          state.operandValue(update.args[0]),
+          state.isNull(update.args[0]),
+          update.accumulatorIdx,
+          update.accumulatorIdx / 32,
+          1U << (update.accumulatorIdx & 31));
+      return;
+    }
     out << fmt::format(
         "sumReduce<{}>({}, {}, laneStatus, accNulls, &row->acc{}, &row->nulls{}, {}, &shared->data);\n",
         cudaTypeName(*update.args[0]->type),
@@ -134,6 +165,22 @@ class SimpleAggregate : public AggregateGenerator {
       const AggregateUpdate& update) const override {
     auto ord = state.ordinal(*update.result);
     auto nthNull = update.accumulatorIdx + probe.keys.size();
+    if (isChecked(update)) {
+      return fmt::format(
+          "   setNull(operands, {}, blockBase, (readRow->nulls{} & (1U << {})) == 0);\n"
+          "    if (sumOverflows(readRow->acc{})) {{\n"
+          "      setError(shared, laneStatus, nullptr, {});\n"
+          "    }}\n"
+          "    flatResult<int64_t>(operands, {}, blockBase) =\n"
+          "        static_cast<int64_t>(readRow->acc{}.low);\n",
+          ord,
+          nthNull / 32,
+          nthNull & 31,
+          update.accumulatorIdx,
+          kIntegerOverflowMessage,
+          ord,
+          update.accumulatorIdx);
+    }
     return fmt::format(
         "   setNull(operands, {}, blockBase, (readRow->nulls{} & (1U << {})) == 0);\n"
         "    flatResult<{}>(operands, {}, blockBase) = readRow->acc{};\n",
@@ -146,6 +193,21 @@ class SimpleAggregate : public AggregateGenerator {
   }
 
  protected:
+  // The device function that combines two values of the accumulator. The
+  // scalar functions check for overflow and take status arguments, so the
+  // reduction has its own registration.
+  std::string reduceFunction() const {
+    VELOX_CHECK_EQ(binaryFunc_, "plus");
+    return "aggregate_plus";
+  }
+
+  // True for a sum of BIGINT, which checks for overflow.
+  static bool isChecked(const AggregateUpdate& update) {
+    return update.result->type->kind() == TypeKind::BIGINT &&
+        !update.args.empty() &&
+        update.args[0]->type->kind() == TypeKind::BIGINT;
+  }
+
   std::string binaryFunc_;
 };
 

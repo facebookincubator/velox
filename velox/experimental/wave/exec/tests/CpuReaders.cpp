@@ -1,5 +1,5 @@
 /*
- * Copyright (c) Facebook, Inc. and its affiliates.
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,16 +14,13 @@
  * limitations under the License.
  */
 
-#pragma once
+#include "velox/dwio/nimble/reader/NimbleReaderFactory.h"
+#include "velox/experimental/wave/exec/tests/TrainingDataGenerator.h"
 
-#include "velox/experimental/wave/common/StringView.h"
+namespace facebook::velox::wave::test {
 
-namespace facebook::velox::wave {
-
-__device__ StringView StringView::cas(StringView compare, StringView val) {
-  StringView old;
-  old.data_ = atomicCAS(&data_, compare.data_, val.data_);
-  return old;
+void registerCpuReaders() {
+  velox::nimble::registerNimbleReaderFactory();
 }
 
-} // namespace facebook::velox::wave
+} // namespace facebook::velox::wave::test

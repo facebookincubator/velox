@@ -27,6 +27,8 @@
 #include <cstring>
 #include <mutex>
 #include <sstream>
+#include <unordered_map>
+#include <vector>
 
 namespace facebook::velox::wave {
 
@@ -111,6 +113,7 @@ Device* setDriverDevice(int32_t deviceId) {
   device->minor = prop.minor;
   device->globalMB = prop.totalGlobalMem >> 20;
   device->numSM = prop.multiProcessorCount;
+  device->maxThreadsPerSM = prop.maxThreadsPerMultiProcessor;
   device->sharedMemPerSM = prop.sharedMemPerMultiprocessor;
   device->L2Size = prop.l2CacheSize;
   device->persistingL2MaxSize = prop.persistingL2CacheMaxSize;
@@ -300,6 +303,17 @@ void freeHostMapped(void* hostAddress) {
   cuMemFreeHost(hostAddress);
 }
 
+const char* deviceAllocationEnd(const void* address) {
+  CUdeviceptr base;
+  size_t size;
+  if (cuMemGetAddressRange(
+          &base, &size, reinterpret_cast<CUdeviceptr>(address)) !=
+      CUDA_SUCCESS) {
+    return nullptr;
+  }
+  return reinterpret_cast<const char*>(base) + size;
+}
+
 void Stream::hostToDeviceAsync(
     void* deviceAddress,
     const void* hostAddress,
@@ -356,8 +370,48 @@ void Stream::addCallback(std::function<void()> callback) {
   CUDA_CHECK(cudaLaunchHostFunc(stream_->stream, readyCallback, cdata));
 }
 
+namespace {
+// Events without timing, by device. Creating and destroying events takes a
+// driver lock that the drivers of a query contend on, so they are reused.
+class EventPool {
+ public:
+  cudaEvent_t get(int32_t device) {
+    {
+      std::lock_guard<std::mutex> l(mutex_);
+      auto& events = events_[device];
+      if (!events.empty()) {
+        auto event = events.back();
+        events.pop_back();
+        return event;
+      }
+    }
+    cudaEvent_t event;
+    CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+    return event;
+  }
+
+  void release(int32_t device, cudaEvent_t event) {
+    std::lock_guard<std::mutex> l(mutex_);
+    events_[device].push_back(event);
+  }
+
+ private:
+  std::mutex mutex_;
+  std::unordered_map<int32_t, std::vector<cudaEvent_t>> events_;
+};
+
+EventPool& eventPool() {
+  static auto* pool = new EventPool();
+  return *pool;
+}
+} // namespace
+
 struct EventImpl {
   ~EventImpl() {
+    if (pooled) {
+      eventPool().release(device, event);
+      return;
+    }
     auto err = cudaEventDestroy(event);
     if (err != cudaSuccess) {
       // Do not throw because it can shadow other more important exceptions.  As
@@ -366,12 +420,19 @@ struct EventImpl {
     }
   }
   cudaEvent_t event;
+  int32_t device{0};
+  bool pooled{false};
 };
 
 Event::Event(bool withTime) : hasTiming_(withTime) {
   event_ = std::make_unique<EventImpl>();
-  CUDA_CHECK(cudaEventCreateWithFlags(
-      &event_->event, withTime ? 0 : cudaEventDisableTiming));
+  if (withTime) {
+    CUDA_CHECK(cudaEventCreateWithFlags(&event_->event, 0));
+    return;
+  }
+  CUDA_CHECK(cudaGetDevice(&event_->device));
+  event_->event = eventPool().get(event_->device);
+  event_->pooled = true;
 }
 
 Event::~Event() {}

@@ -21,13 +21,35 @@
 #include "velox/experimental/wave/exec/TableScan.h"
 #include "velox/experimental/wave/exec/ToWave.h"
 #include "velox/experimental/wave/exec/Values.h"
-#include "velox/experimental/wave/exec/WaveDriver.h"
+#include "velox/expression/CoalesceExpr.h"
 #include "velox/expression/ConstantExpr.h"
 #include "velox/expression/FieldReference.h"
 #include "velox/expression/ScopedVarSetter.h"
+#include "velox/expression/TryExpr.h"
 
 DEFINE_int32(ld_cost, 10, "Cost of load from memory");
 DEFINE_int32(st_cost, 40, "Cost of store to memory");
+DEFINE_int32(
+    wave_kernel_break_cost,
+    30,
+    "Fixed cost per row of a kernel break: launch, sync and status traffic");
+DEFINE_int32(
+    wave_max_parallel_boxes,
+    8,
+    "Maximum number of parallel kernel boxes for independent expressions");
+DEFINE_int32(
+    wave_parallel_min_cost,
+    40,
+    "Minimum cost per row of independent expressions to consider running "
+    "them in parallel kernel boxes");
+DEFINE_int32(
+    wave_assumed_array_size,
+    8,
+    "Assumed number of elements of an array or map for costing");
+DEFINE_int32(
+    wave_assumed_string_bytes,
+    24,
+    "Assumed number of bytes of a string for costing");
 
 namespace facebook::velox::wave {
 
@@ -177,36 +199,205 @@ std::vector<AbstractOperand*> CompileState::rowTypeToOperands(
   return ops;
 }
 
-AbstractOperand* CompileState::switchOperand(
-    const exec::SwitchExpr& switchExpr,
+namespace {
+bool mayRaise(const AbstractOperand* op);
+} // namespace
+
+AbstractOperand* CompileState::keepErrors(AbstractOperand* op) {
+  auto* kept = newOperand(op->type, "r");
+  kept->expr = op->expr;
+  kept->isDeferError = true;
+  kept->cost = 1;
+  kept->costWithChildren = op->costWithChildren + 1;
+  kept->inputs = {op};
+  return kept;
+}
+
+AbstractOperand* CompileState::conditionalOperand(
+    const Expr& expr,
+    ConditionalKind kind,
     Scope* scope) {
-  auto& inputs = switchExpr.inputs();
+  const bool isSwitch = kind == ConditionalKind::kSwitch;
+  const bool isConjunct =
+      kind == ConditionalKind::kAnd || kind == ConditionalKind::kOr;
+  auto& inputs = expr.inputs();
   std::vector<AbstractOperand*> opInputs;
+  int32_t cost = 1;
   Scope clauseScope(scope);
-  for (auto i = 0; i < inputs.size(); i += 2) {
-    opInputs.push_back(exprToOperand(*inputs[i], &clauseScope));
-    if (i + 1 < inputs.size()) {
-      opInputs.push_back(exprToOperand(*inputs[i + 1], &clauseScope));
+  for (auto i = 0; i < inputs.size(); ++i) {
+    if (!isSwitch || i % 2 == 0) {
+      clauseScope.operandMap.clear();
     }
-    clauseScope.operandMap.clear();
+    auto* input = exprToOperand(*inputs[i], &clauseScope);
+    cost += input->costWithChildren;
+    if (isConjunct && mayRaise(input)) {
+      // The error is kept until a later input decides the row.
+      input = keepErrors(input);
+    }
+    opInputs.push_back(input);
   }
-  auto result = newOperand(switchExpr.type(), "r");
-  result->expr = &switchExpr;
+  // The operands of the inputs that come from the enclosing scopes are shared
+  // with other expressions.
+  folly::F14FastSet<AbstractOperand*> outer;
+  for (auto* enclosing = scope; enclosing; enclosing = enclosing->parent) {
+    for (auto& [value, op] : enclosing->operandMap) {
+      outer.insert(op);
+    }
+  }
+  folly::F14FastSet<AbstractOperand*> visited;
+  std::vector<AbstractOperand*> sharedOps;
+  std::function<void(AbstractOperand*)> findShared = [&](AbstractOperand* op) {
+    if (op->constant || !visited.insert(op).second) {
+      return;
+    }
+    if (outer.contains(op)) {
+      sharedOps.push_back(op);
+      return;
+    }
+    for (auto* input : op->inputs) {
+      findShared(input);
+    }
+  };
+  for (auto* input : opInputs) {
+    findShared(input);
+  }
+  auto result = newOperand(expr.type(), "r");
+  result->expr = &expr;
+  result->conditional = kind;
+  result->conditionalShared = std::move(sharedOps);
+  result->cost = 1;
+  result->costWithChildren = cost;
   result->inputs = std::move(opInputs);
-  scope->operandMap[Value(&switchExpr)] = result;
+  scope->operandMap[toValue(expr)] = result;
   return result;
 }
 
-bool functionRetriable(const Expr& expr) {
-  if (expr.name() == "CONCAT") {
-    return true;
+void newKernel(PipelineCandidate& candidate);
+
+namespace {
+std::atomic<int64_t> parallelLevelCounter{0};
+
+const FunctionMetadata* exprMetadata(const Expr& expr) {
+  std::vector<TypePtr> types;
+  for (auto& input : expr.inputs()) {
+    types.push_back(input->type());
   }
-  return false;
+  return waveRegistry().tryMetadata(FunctionKey(expr.name(), types));
+}
+
+int32_t assumedElements(const Type& type) {
+  switch (type.kind()) { // NOLINT(clang-diagnostic-switch-enum)
+    case TypeKind::VARCHAR:
+    case TypeKind::VARBINARY:
+      return FLAGS_wave_assumed_string_bytes;
+    case TypeKind::ARRAY:
+    case TypeKind::MAP:
+      return FLAGS_wave_assumed_array_size;
+    default:
+      return 0;
+  }
+}
+} // namespace
+
+int64_t numParallelKernelLevels() {
+  return parallelLevelCounter;
+}
+
+bool functionRetriable(const Expr& expr) {
+  auto* metadata = exprMetadata(expr);
+  return metadata && (metadata->allocates || metadata->mayGiveUp);
 }
 
 int32_t functionCost(const Expr& expr) {
-  // Arithmetic
-  return 1;
+  auto* metadata = exprMetadata(expr);
+  if (!metadata) {
+    return 1;
+  }
+  int32_t cost = metadata->cost;
+  for (auto& input : expr.inputs()) {
+    cost += metadata->costPerElement * assumedElements(*input->type());
+  }
+  return cost;
+}
+
+namespace {
+// Returns the subfield step of 'expr' if it is a struct field access or an
+// element_at of a map with a constant key, e.g. ".a" or "[12]", and sets
+// 'input' to the accessed expression. Returns nullopt otherwise.
+std::optional<std::string> subfieldStep(const Expr& expr, const Expr*& input) {
+  if (auto* reference = dynamic_cast<const exec::FieldReference*>(&expr)) {
+    if (reference->inputs().size() != 1) {
+      return std::nullopt;
+    }
+    input = reference->inputs()[0].get();
+    return "." + reference->name();
+  }
+  if (expr.name() != "element_at" || expr.inputs().size() != 2 ||
+      !expr.inputs()[0]->type()->isMap()) {
+    return std::nullopt;
+  }
+  auto* key = dynamic_cast<const exec::ConstantExpr*>(expr.inputs()[1].get());
+  if (!key || key->value()->isNullAt(0)) {
+    return std::nullopt;
+  }
+  input = expr.inputs()[0].get();
+  const auto& value = key->value();
+  switch (value->typeKind()) { // NOLINT(clang-diagnostic-switch-enum)
+    case TypeKind::INTEGER:
+      return fmt::format(
+          "[{}]", value->as<SimpleVector<int32_t>>()->valueAt(0));
+    case TypeKind::BIGINT:
+      return fmt::format(
+          "[{}]", value->as<SimpleVector<int64_t>>()->valueAt(0));
+    default:
+      return std::nullopt;
+  }
+}
+} // namespace
+
+AbstractOperand* FOLLY_NULLABLE
+CompileState::dereferenceOperand(const Expr& expr, Scope* scope) {
+  std::vector<std::string> steps;
+  const Expr* current = &expr;
+  for (;;) {
+    const Expr* input = nullptr;
+    auto step = subfieldStep(*current, input);
+    if (!step.has_value()) {
+      break;
+    }
+    steps.push_back(std::move(*step));
+    VELOX_CHECK_NOT_NULL(input);
+    current = input;
+  }
+  auto* base = dynamic_cast<const exec::FieldReference*>(current);
+  if (steps.empty() || !base || !base->inputs().empty()) {
+    return nullptr;
+  }
+  auto* baseOperand = exprToOperand(*current, scope);
+  VELOX_CHECK_NOT_NULL(baseOperand);
+  auto& segment = segments_[baseOperand->definingSegment];
+  if (segment.boundary != BoundaryType::kSource || segment.steps.empty() ||
+      segment.steps[0]->kind() != StepKind::kTableScan) {
+    return nullptr;
+  }
+  auto path = baseOperand->label;
+  for (auto it = steps.rbegin(); it != steps.rend(); ++it) {
+    path += *it;
+  }
+  auto* subfield = toSubfield(path);
+  auto& scan = segment.steps[0]->as<TableScanStep>();
+  auto it = scan.defines.find(Value(subfield));
+  if (it != scan.defines.end()) {
+    return markUse(it->second);
+  }
+  auto* op = newOperand(expr.type(), path);
+  op->definingSegment = baseOperand->definingSegment;
+  op->sourceNullable = true;
+  op->needsStore = true;
+  scan.defines[Value(subfield)] = op;
+  scan.results.push_back(op);
+  segment.topLevelDefined.push_back(op);
+  return markUse(op);
 }
 
 AbstractOperand* CompileState::exprToOperand(const Expr& expr, Scope* scope) {
@@ -214,6 +405,19 @@ AbstractOperand* CompileState::exprToOperand(const Expr& expr, Scope* scope) {
   auto op = scope->findValue(value);
   if (op) {
     return op;
+  }
+  if (auto* field = dynamic_cast<const exec::FieldReference*>(&expr);
+      field && !field->inputs().empty()) {
+    auto* result = dereferenceOperand(expr, scope);
+    VELOX_CHECK_NOT_NULL(
+        result,
+        "Only struct fields of scan columns are supported: {}",
+        expr.toString());
+    return result;
+  }
+  if (auto* result = dereferenceOperand(expr, scope)) {
+    // A map element with a constant key read from a scan column.
+    return result;
   }
   if (auto* field = dynamic_cast<const exec::FieldReference*>(&expr)) {
     auto subfield = toSubfield(field->name());
@@ -232,8 +436,20 @@ AbstractOperand* CompileState::exprToOperand(const Expr& expr, Scope* scope) {
     }
     return op;
   } else if (auto special = dynamic_cast<const exec::SpecialForm*>(&expr)) {
-    if (auto* switchExpr = dynamic_cast<const exec::SwitchExpr*>(special)) {
-      return switchOperand(*switchExpr, scope);
+    if (dynamic_cast<const exec::SwitchExpr*>(special)) {
+      return conditionalOperand(expr, ConditionalKind::kSwitch, scope);
+    }
+    if (expr.isAnd() || expr.isOr()) {
+      return conditionalOperand(
+          expr,
+          expr.isAnd() ? ConditionalKind::kAnd : ConditionalKind::kOr,
+          scope);
+    }
+    if (dynamic_cast<const exec::CoalesceExpr*>(special)) {
+      return conditionalOperand(expr, ConditionalKind::kCoalesce, scope);
+    }
+    if (dynamic_cast<const exec::TryExpr*>(special)) {
+      return tryOperand(expr, scope);
     }
     VELOX_UNSUPPORTED("No special forms: {}", expr.toString(1));
   }
@@ -244,14 +460,176 @@ AbstractOperand* CompileState::exprToOperand(const Expr& expr, Scope* scope) {
 
     totalCost += inputs.back()->costWithChildren;
   }
+  if (expr.propagatesNulls() ||
+      (!expr.isSpecialForm() &&
+       expr.vectorFunctionMetadata().defaultNullBehavior)) {
+    // A null literal argument makes the result null without running the
+    // function. Null checks look only at computed operands, not at literals.
+    for (auto* input : inputs) {
+      if (input->literalNull) {
+        auto* result = newOperand(expr.type(), "null");
+        result->constant = BaseVector::createNullConstant(
+            expr.type(), 1, input->constant->pool());
+        result->literalNull = true;
+        scope->operandMap[value] = result;
+        return result;
+      }
+    }
+  }
+  if (!expr.isSpecialForm() &&
+      expr.vectorFunctionMetadata().defaultNullBehavior) {
+    // A conditional argument is computed before the null check of the call.
+    // A null in another argument cancels its error, as in Velox, which does
+    // not evaluate it on the rows that are already null.
+    for (auto& input : inputs) {
+      if (input->conditional != ConditionalKind::kNone && mayRaise(input)) {
+        input = keepErrors(input);
+      }
+    }
+  }
   auto result = newOperand(expr.type(), "r");
   result->retriable = functionRetriable(expr);
+  if (auto* metadata = exprMetadata(expr)) {
+    result->varlenAllocates = metadata->allocates;
+    result->varlenMayGiveUp = metadata->mayGiveUp;
+    result->varlenUnitsPerRow = metadata->unitsPerRow;
+    result->varlenLevels = metadata->allocationLevels;
+  }
   result->expr = &expr;
   result->cost = functionCost(expr);
   result->costWithChildren = totalCost + result->cost;
   result->inputs = std::move(inputs);
   scope->operandMap[value] = result;
   return result;
+}
+
+namespace {
+// True if computing 'op' may raise an error that TRY would catch.
+bool mayRaise(const AbstractOperand* op) {
+  if (op->constant || op->expr == nullptr) {
+    return false;
+  }
+  if (op->isTry) {
+    return false;
+  }
+  if (op->isDeferError) {
+    return true;
+  }
+  if (auto* metadata = exprMetadata(*op->expr);
+      metadata != nullptr && metadata->maySetStatus) {
+    return true;
+  }
+  for (auto* input : op->inputs) {
+    if (mayRaise(input)) {
+      return true;
+    }
+  }
+  return false;
+}
+} // namespace
+
+AbstractOperand* CompileState::tryOperand(const Expr& tryExpr, Scope* scope) {
+  VELOX_CHECK_EQ(tryExpr.inputs().size(), 1);
+  // Subexpressions under TRY are not shared with the outside, where an error
+  // must fail the query.
+  Scope tryScope(scope);
+  auto* input = exprToOperand(*tryExpr.inputs()[0], &tryScope);
+  if (!mayRaise(input)) {
+    return input;
+  }
+  auto* result = newOperand(tryExpr.type(), "r");
+  result->expr = &tryExpr;
+  result->isTry = true;
+  result->cost = 1;
+  result->costWithChildren = input->costWithChildren + 1;
+  result->inputs = {input};
+  scope->operandMap[toValue(tryExpr)] = result;
+  return result;
+}
+
+namespace {
+// Adds 1 to 'numTrees' for each computed operand in the tree of 'op', counting
+// each operand once per tree.
+void countTrees(
+    AbstractOperand* op,
+    folly::F14FastSet<AbstractOperand*>& visited,
+    folly::F14FastMap<AbstractOperand*, int32_t>& numTrees) {
+  if (op->constant || op->inputs.empty() || !visited.insert(op).second) {
+    return;
+  }
+  ++numTrees[op];
+  for (auto* input : op->inputs) {
+    countTrees(input, visited, numTrees);
+  }
+}
+
+// Replaces the inputs of the operands in the tree of 'op' that have an
+// operand in 'replacements'.
+void replaceInputs(
+    AbstractOperand* op,
+    const folly::F14FastMap<AbstractOperand*, AbstractOperand*>& replacements,
+    folly::F14FastSet<AbstractOperand*>& visited) {
+  if (op->constant || !visited.insert(op).second) {
+    return;
+  }
+  for (auto& input : op->inputs) {
+    replaceInputs(input, replacements, visited);
+    // The wrapper of a shared operand keeps the operand as input.
+    if (auto it = replacements.find(input);
+        it != replacements.end() && it->second != op) {
+      input = it->second;
+    }
+  }
+}
+} // namespace
+
+void CompileState::shareSubexpressions(std::vector<AbstractOperand*>& exprs) {
+  folly::F14FastMap<AbstractOperand*, int32_t> numTrees;
+  for (auto* expr : exprs) {
+    folly::F14FastSet<AbstractOperand*> visited;
+    countTrees(expr, visited, numTrees);
+  }
+  std::vector<AbstractOperand*> shared;
+  for (auto& [op, count] : numTrees) {
+    if (count > 1) {
+      shared.push_back(op);
+    }
+  }
+  if (shared.empty()) {
+    return;
+  }
+  // An input is created before the operands that use it.
+  std::sort(shared.begin(), shared.end(), [](auto* left, auto* right) {
+    return left->id < right->id;
+  });
+  folly::F14FastMap<AbstractOperand*, AbstractOperand*> replacements;
+  auto& segment = segments_.back();
+  for (auto* op : shared) {
+    const bool isResult =
+        std::find(exprs.begin(), exprs.end(), op) != exprs.end();
+    // A result fails the query on error in any row.
+    if (isResult || !mayRaise(op)) {
+      segment.shared.push_back(op);
+      continue;
+    }
+    auto* result = newOperand(op->type, "r");
+    result->expr = op->expr;
+    result->isDeferError = true;
+    result->cost = 1;
+    result->costWithChildren = op->costWithChildren + 1;
+    result->inputs = {op};
+    replacements[op] = result;
+    segment.shared.push_back(result);
+  }
+  folly::F14FastSet<AbstractOperand*> visited;
+  for (auto* expr : exprs) {
+    replaceInputs(expr, replacements, visited);
+  }
+  for (auto& [value, op] : topScope_.operandMap) {
+    if (auto it = replacements.find(op); it != replacements.end()) {
+      op = it->second;
+    }
+  }
 }
 
 Segment& CompileState::addSegment(
@@ -307,6 +685,7 @@ std::vector<AbstractOperand*> CompileState::tryExprSet(
     auto* subfield = toSubfield(outputType->nameOf(outputIdx));
     resultSubfield.push_back(subfield);
   }
+  shareSubexpressions(result);
   for (auto i = 0; i < result.size(); ++i) {
     topScope_.operandMap[Value(resultSubfield[i])] = result[i];
     segments_.back().projectedName.push_back(resultSubfield[i]);
@@ -695,6 +1074,91 @@ bool shouldDelay(const AbstractOperand* op, const OperandFlags& flags) {
   return true;
 }
 
+namespace {
+bool isExpressionStep(const KernelStep* step) {
+  auto kind = step->kind();
+  return kind == StepKind::kOperand || kind == StepKind::kNullCheck ||
+      kind == StepKind::kEndNullCheck || kind == StepKind::kTryBegin ||
+      kind == StepKind::kSwitch;
+}
+
+bool boxIsPure(const KernelBox& box) {
+  for (auto* step : box.steps) {
+    if (!isExpressionStep(step)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool boxHasRetriable(const KernelBox& box) {
+  for (auto* step : box.steps) {
+    if (step->kind() == StepKind::kOperand &&
+        step->as<Compute>().operand->retriable) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// True if 'op' or an unplaced operand under it is a retriable call.
+bool containsRetriable(PipelineCandidate& candidate, AbstractOperand* op) {
+  if (op->constant || !candidate.flags(op).definedIn.empty()) {
+    return false;
+  }
+  if (op->retriable) {
+    return true;
+  }
+  for (auto* input : op->inputs) {
+    if (containsRetriable(candidate, input)) {
+      return true;
+    }
+  }
+  return false;
+}
+} // namespace
+
+void CompileState::endRetriableBox(PipelineCandidate& candidate) {
+  if (boxHasRetriable(*candidate.currentBox)) {
+    newKernel(candidate);
+  }
+}
+
+void CompileState::placeRetriable(
+    PipelineCandidate& candidate,
+    const std::vector<AbstractOperand*>& ops) {
+  for (auto* op : ops) {
+    if (containsRetriable(candidate, op)) {
+      placeExpr(candidate, op, false);
+    }
+  }
+}
+
+namespace {
+// True if 'op' is null for a null input. Velox does not mark a call over a
+// conditional or TRY as propagating nulls. These are placed before the null
+// check of the call, see placeTriesUnder(), which then checks their result.
+bool propagatesNulls(const AbstractOperand& op) {
+  if (op.expr->propagatesNulls()) {
+    return true;
+  }
+  if (op.expr->isSpecialForm() ||
+      !op.expr->vectorFunctionMetadata().defaultNullBehavior) {
+    return false;
+  }
+  for (auto* input : op.inputs) {
+    if (input->constant || input->inputs.empty() || input->isTry ||
+        input->isDeferError || input->conditional != ConditionalKind::kNone) {
+      continue;
+    }
+    if (!input->expr || !propagatesNulls(*input)) {
+      return false;
+    }
+  }
+  return true;
+}
+} // namespace
+
 void CompileState::placeExpr(
     PipelineCandidate& candidate,
     AbstractOperand* op,
@@ -709,7 +1173,25 @@ void CompileState::placeExpr(
     if (mayDelay && shouldDelay(op, flags)) {
       return;
     }
-    bool checkNulls = !insideNullPropagating_ && op->expr->propagatesNulls();
+    // A kernel with a retriable call is relaunched for the retried rows. Only
+    // expressions may be in the box so that running it again is idempotent.
+    if (placeDepth_ == 0 && containsRetriable(candidate, op) &&
+        !boxIsPure(*candidate.currentBox)) {
+      newKernel(candidate);
+    }
+    ScopedVarSetter depth(&placeDepth_, placeDepth_ + 1);
+    if (op->isTry || op->isDeferError) {
+      placeTry(candidate, op);
+      return;
+    }
+    if (op->conditional != ConditionalKind::kNone) {
+      placeConditional(candidate, op);
+      return;
+    }
+    bool checkNulls = !insideNullPropagating_ && propagatesNulls(*op);
+    if (checkNulls) {
+      placeTriesUnder(candidate, op);
+    }
     ScopedVarSetter s(&insideNullPropagating_, true, checkNulls);
     NullCheck* check;
     if (checkNulls) {
@@ -726,12 +1208,279 @@ void CompileState::placeExpr(
     auto inst = makeStep<Compute>();
     inst->operand = op;
     candidate.currentBox->steps.push_back(inst);
+    if (op->retriable) {
+      // Rows done before a retry load the result. A parallel kernel for rows
+      // given up on reads the inputs from memory.
+      flags.needStore = true;
+      if (op->varlenMayGiveUp) {
+        for (auto* input : op->inputs) {
+          if (!input->constant) {
+            candidate.flags(input).needStore = true;
+          }
+        }
+      }
+    }
     if (checkNulls) {
       auto end = makeStep<EndNullCheck>();
       check->endIdx = candidate.currentBox->steps.size();
       end->result = op;
       end->label = check->label;
       candidate.currentBox->steps.push_back(end);
+    }
+  }
+}
+
+void CompileState::placeTry(PipelineCandidate& candidate, AbstractOperand* op) {
+  ScopedVarSetter nulls(&insideNullPropagating_, false);
+  auto* begin = makeStep<TryBegin>();
+  begin->label = ++labelCounter_;
+  begin->deferError = op->isDeferError;
+  begin->result = op;
+  candidate.currentBox->steps.push_back(begin);
+  VELOX_CHECK(!op->inputs.empty());
+  placeExpr(candidate, op->inputs[0], false);
+  candidate.flags(op).definedIn = CodePosition(
+      candidate.steps.size() - 1,
+      candidate.boxIdx,
+      candidate.currentBox->steps.size());
+  auto* compute = makeStep<Compute>();
+  compute->operand = op;
+  candidate.currentBox->steps.push_back(compute);
+}
+
+void CompileState::placeConditional(
+    PipelineCandidate& candidate,
+    AbstractOperand* op) {
+  ScopedVarSetter nulls(&insideNullPropagating_, false);
+  // An operand shared with other expressions is computed for all rows, before
+  // the branches.
+  for (auto* shared : op->conditionalShared) {
+    placeExpr(candidate, shared, false);
+  }
+  const auto label = ++labelCounter_;
+  auto addStep = [&](SwitchStep::Part part,
+                     int32_t clause,
+                     AbstractOperand* operand,
+                     bool isElse) {
+    auto* step = makeStep<SwitchStep>();
+    step->part = part;
+    step->label = label;
+    step->clause = clause;
+    step->operand = operand;
+    step->isElse = isElse;
+    step->result = op;
+    candidate.currentBox->steps.push_back(step);
+  };
+  addStep(SwitchStep::Part::kBegin, 0, nullptr, false);
+  const auto numInputs = static_cast<int32_t>(op->inputs.size());
+  if (op->conditional != ConditionalKind::kSwitch) {
+    for (auto i = 0; i < numInputs; ++i) {
+      placeExpr(candidate, op->inputs[i], false);
+      addStep(SwitchStep::Part::kInput, i, op->inputs[i], i == numInputs - 1);
+    }
+  }
+  for (auto i = 0;
+       op->conditional == ConditionalKind::kSwitch && i + 1 < numInputs;
+       i += 2) {
+    placeExpr(candidate, op->inputs[i], false);
+    addStep(SwitchStep::Part::kCondition, i / 2, op->inputs[i], false);
+    placeExpr(candidate, op->inputs[i + 1], false);
+    addStep(SwitchStep::Part::kValue, i / 2, op->inputs[i + 1], false);
+  }
+  if (op->conditional == ConditionalKind::kSwitch) {
+    AbstractOperand* elseValue = nullptr;
+    if (numInputs % 2 == 1) {
+      elseValue = op->inputs.back();
+      placeExpr(candidate, elseValue, false);
+    }
+    addStep(SwitchStep::Part::kValue, numInputs / 2, elseValue, true);
+  }
+  candidate.flags(op).definedIn = CodePosition(
+      candidate.steps.size() - 1,
+      candidate.boxIdx,
+      candidate.currentBox->steps.size());
+  auto* compute = makeStep<Compute>();
+  compute->operand = op;
+  candidate.currentBox->steps.push_back(compute);
+}
+
+void CompileState::placeTriesUnder(
+    PipelineCandidate& candidate,
+    AbstractOperand* op) {
+  for (auto* input : op->inputs) {
+    if (input->constant || !candidate.flags(input).definedIn.empty()) {
+      continue;
+    }
+    if (input->isTry || input->isDeferError ||
+        input->conditional != ConditionalKind::kNone) {
+      placeExpr(candidate, input, false);
+    } else {
+      placeTriesUnder(candidate, input);
+    }
+  }
+}
+
+namespace {
+// Adds 1 to 'numUsers' for each computed, unplaced operand in the tree of
+// 'op', counting each operand once per tree.
+void countUsers(
+    PipelineCandidate& candidate,
+    AbstractOperand* op,
+    folly::F14FastSet<AbstractOperand*>& visited,
+    folly::F14FastMap<AbstractOperand*, int32_t>& numUsers) {
+  if (op->constant || op->inputs.empty() ||
+      !candidate.flags(op).definedIn.empty() || !visited.insert(op).second) {
+    return;
+  }
+  ++numUsers[op];
+  for (auto* input : op->inputs) {
+    countUsers(candidate, input, visited, numUsers);
+  }
+}
+
+// Returns the cost of the computed, unplaced operands in the tree of 'op' that
+// are not shared with other trees.
+int64_t unsharedCost(
+    PipelineCandidate& candidate,
+    AbstractOperand* op,
+    const folly::F14FastMap<AbstractOperand*, int32_t>& numUsers) {
+  if (op->constant || op->inputs.empty() ||
+      !candidate.flags(op).definedIn.empty()) {
+    return 0;
+  }
+  auto it = numUsers.find(op);
+  if (it != numUsers.end() && it->second > 1) {
+    return 0;
+  }
+  int64_t cost = op->cost;
+  for (auto* input : op->inputs) {
+    cost += unsharedCost(candidate, input, numUsers);
+  }
+  return cost;
+}
+
+// Splits 'costs' into at most 'n' runs of consecutive items with about equal
+// total cost. Returns the index of the first item of each run.
+std::vector<int32_t> partitionByCost(
+    const std::vector<int64_t>& costs,
+    int32_t n) {
+  int64_t total = 0;
+  for (auto cost : costs) {
+    total += cost;
+  }
+  std::vector<int32_t> starts = {0};
+  int64_t sum = 0;
+  for (auto i = 0; i < costs.size(); ++i) {
+    if (starts.size() < n && i > starts.back() &&
+        sum >= total * static_cast<int64_t>(starts.size()) / n) {
+      starts.push_back(i);
+    }
+    sum += costs[i];
+  }
+  return starts;
+}
+} // namespace
+
+std::vector<AbstractOperand*> CompileState::placeParallel(
+    PipelineCandidate& candidate,
+    const std::vector<AbstractOperand*>& ops,
+    bool mayDelay) {
+  std::vector<AbstractOperand*> exprs;
+  for (auto* op : ops) {
+    if (op->constant || op->inputs.empty() ||
+        !candidate.flags(op).definedIn.empty() ||
+        (mayDelay && shouldDelay(op, candidate.flags(op))) ||
+        std::find(exprs.begin(), exprs.end(), op) != exprs.end()) {
+      continue;
+    }
+    exprs.push_back(op);
+  }
+  if (exprs.size() < 2) {
+    return {};
+  }
+  folly::F14FastMap<AbstractOperand*, int32_t> numUsers;
+  for (auto* op : exprs) {
+    folly::F14FastSet<AbstractOperand*> visited;
+    countUsers(candidate, op, visited, numUsers);
+  }
+  // Operands in more than one tree are computed before the parallel boxes.
+  // This includes an expression that is an input of another.
+  std::vector<AbstractOperand*> shared;
+  for (auto& [op, count] : numUsers) {
+    if (count > 1) {
+      shared.push_back(op);
+    }
+  }
+  std::vector<AbstractOperand*> independent;
+  std::vector<int64_t> costs;
+  int64_t total = 0;
+  for (auto* op : exprs) {
+    if (numUsers[op] > 1) {
+      continue;
+    }
+    independent.push_back(op);
+    costs.push_back(unsharedCost(candidate, op, numUsers));
+    total += costs.back();
+  }
+  if (independent.size() < 2 || total < FLAGS_wave_parallel_min_cost) {
+    return {};
+  }
+  // Splitting in n boxes saves (n - 1) / n of the cost and costs a kernel
+  // break, storing results that would otherwise stay in registers and
+  // reloading the inputs in each box.
+  int32_t bestN = 1;
+  int64_t bestGain = 0;
+  const int32_t maxN = std::min(
+      static_cast<int32_t>(independent.size()), FLAGS_wave_max_parallel_boxes);
+  for (auto n = 2; n <= maxN; ++n) {
+    int64_t extra = FLAGS_wave_kernel_break_cost +
+        (mayDelay ? FLAGS_st_cost * static_cast<int64_t>(independent.size())
+                  : 0) +
+        FLAGS_ld_cost * (n - 1);
+    int64_t gain = total - total / n - extra;
+    if (gain > bestGain) {
+      bestGain = gain;
+      bestN = n;
+    }
+  }
+  if (bestN < 2) {
+    return {};
+  }
+  // Deterministic order for the shared operands.
+  std::sort(shared.begin(), shared.end(), [](auto* left, auto* right) {
+    return left->id < right->id;
+  });
+  for (auto* op : shared) {
+    placeExpr(candidate, op, false);
+  }
+  if (!candidate.currentBox->steps.empty()) {
+    newKernel(candidate);
+  }
+  auto starts = partitionByCost(costs, bestN);
+  VELOX_CHECK(!candidate.steps.empty());
+  auto& level = candidate.steps.back();
+  level.resize(starts.size());
+  for (auto box = 0; box < starts.size(); ++box) {
+    candidate.boxIdx = box;
+    candidate.currentBox = &level[box];
+    auto end = box + 1 < starts.size() ? starts[box + 1] : independent.size();
+    for (auto i = starts[box]; i < end; ++i) {
+      placeExpr(candidate, independent[i], false);
+    }
+  }
+  ++parallelLevelCounter;
+  newKernel(candidate);
+  return independent;
+}
+
+void CompileState::placeExprs(
+    PipelineCandidate& candidate,
+    const std::vector<AbstractOperand*>& ops,
+    bool mayDelay) {
+  auto placed = placeParallel(candidate, ops, mayDelay);
+  for (auto* op : ops) {
+    if (std::find(placed.begin(), placed.end(), op) == placed.end()) {
+      placeExpr(candidate, op, mayDelay);
     }
   }
 }
@@ -871,25 +1620,26 @@ void CompileState::planSegment(
       break;
     }
     case BoundaryType::kExpr: {
-      bool mayDelay = hasSink(segmentIdx);
-      for (auto i = 0; i < segment.topLevelDefined.size(); ++i) {
-        auto* op = segment.topLevelDefined[i];
-        placeExpr(candidate, op, mayDelay);
+      for (auto* op : segment.shared) {
+        placeExpr(candidate, op, false);
       }
+      placeExprs(candidate, segment.topLevelDefined, hasSink(segmentIdx));
       break;
     }
     case BoundaryType::kFilter: {
       auto& filter = segment.steps[0]->as<Filter>();
+      placeRetriable(candidate, {filter.flag});
+      endRetriableBox(candidate);
       placeExpr(candidate, filter.flag, false);
       candidate.currentBox->steps.push_back(&filter);
-      bool mayDelay = hasSink(segmentIdx);
-      for (auto i = 0; i < segment.topLevelDefined.size(); ++i) {
-        placeExpr(candidate, segment.topLevelDefined[i], mayDelay);
-      }
+      placeExprs(candidate, segment.topLevelDefined, hasSink(segmentIdx));
       break;
     }
     case BoundaryType::kHashBuild: {
       auto& build = segment.steps[0]->as<JoinBuild>();
+      placeRetriable(candidate, build.keys);
+      placeRetriable(candidate, build.dependent);
+      endRetriableBox(candidate);
       for (auto* op : build.keys) {
         placeExpr(candidate, op, true);
       }
@@ -901,6 +1651,8 @@ void CompileState::planSegment(
     }
     case BoundaryType::kJoin: {
       auto& probe = segment.steps[0]->as<JoinProbe>();
+      placeRetriable(candidate, probe.keys);
+      endRetriableBox(candidate);
       for (auto& key : probe.keys) {
         placeExpr(candidate, key, true);
       }
@@ -918,6 +1670,18 @@ void CompileState::planSegment(
       if (candidate.steps.back().size() > 1) {
         newKernel(candidate);
       }
+      // Retriable calls in keys and arguments go in a kernel before the
+      // probe.
+      for (auto* step : segment.steps) {
+        if (step->kind() == StepKind::kAggregateProbe) {
+          auto& probe = step->as<AggregateProbe>();
+          placeRetriable(candidate, probe.keys);
+          for (auto* update : probe.updates) {
+            placeRetriable(candidate, update->args);
+          }
+        }
+      }
+      endRetriableBox(candidate);
       // Append the aggregate probe and updates. May inline all or have a
       // wider kernel for updates if many updates and few top level rows.
       placeAggregation(candidate, segment);

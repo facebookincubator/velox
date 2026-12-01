@@ -173,6 +173,7 @@ class WaveDriver : public exec::SourceOperator {
       std::shared_ptr<GpuArena> arena,
       std::vector<std::unique_ptr<WaveOperator>> waveOperators,
       std::vector<OperandId> resultOrder_,
+      std::vector<std::pair<int32_t, Variant>> constantResults,
       std::shared_ptr<WaveRuntimeObjects> runtime);
 
   RowVectorPtr getOutput() override;
@@ -251,6 +252,17 @@ class WaveDriver : public exec::SourceOperator {
   /// have to be at end before the aggregation is read.
   bool maybeWaitForPeers();
 
+  // Runs the pipelines from the last continuable one. Returns a result batch
+  // or nullptr if blocked or at end.
+  RowVectorPtr advancePipelines();
+
+  // Waits for the streams on device of the pipelines that end in a sink if
+  // the Task pipeline has state shared between WaveDrivers. A driver outside of
+  // getOutput() is not stopped by 'barrier_', so its kernels must not be
+  // running when another driver gets exclusive access to, e.g., rehash a shared
+  // hash table.
+  void waitForKernelsOnSharedState();
+
   // Carries out advance actions like rehashing tables or getting more memory.
   // Synchronizes with 'barrier_' if needed.
   void prepareAdvance(
@@ -304,6 +316,10 @@ class WaveDriver : public exec::SourceOperator {
 
   // Top level column order in getOutput result.
   std::vector<OperandId> resultOrder_;
+
+  // Indices in 'resultOrder_' of the result columns that are constants, and
+  // their values. These are not computed on device.
+  std::vector<std::pair<int32_t, Variant>> constantResults_;
 
   /// Owns 'subfields_', 'operands_' and 'states_'
   std::shared_ptr<WaveRuntimeObjects> runtime_;

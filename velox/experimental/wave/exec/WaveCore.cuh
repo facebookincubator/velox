@@ -17,6 +17,7 @@
 
 #include "velox/experimental/wave/common/Scan.cuh"
 #include "velox/experimental/wave/exec/ExprKernel.h"
+#include "velox/experimental/wave/exec/Varlen.cuh"
 #include "velox/experimental/wave/vector/Operand.h"
 
 namespace facebook::velox::wave {
@@ -32,18 +33,72 @@ inline T* __device__ gridStatus(const WaveShared* shared, int32_t gridState) {
       gridState);
 }
 
+/// Sets the lane status to kError. If 'errorSink' is nullptr, the kernel
+/// fails with 'messageEnum'. Otherwise the error is deferred: inside TRY, or
+/// inside a null propagating expression, where a null elsewhere in the
+/// expression cancels it. The first message is kept in '*errorSink'.
 inline __device__ void setError(
     WaveShared* shared,
     ErrorCode& laneStatus,
-    bool insideTry,
+    int32_t* errorSink,
     int32_t messageEnum,
     int64_t extra = 0) {
   laneStatus = ErrorCode::kError;
-  if (insideTry) {
+  if (errorSink) {
+    if (*errorSink == 0) {
+      *errorSink = messageEnum;
+    }
     return;
   }
   auto* error = gridStatus<KernelError>(shared, 0);
-  error->messageEnum = messageEnum;
+  atomicMax(
+      &error->errorKey,
+      errorKey(
+          shared->blockBase + static_cast<int32_t>(threadIdx.x), messageEnum));
+}
+
+/// Sets 'result' to 'x' + 'y'. Returns true if the sum does not fit in T.
+template <typename T>
+__device__ inline bool addOverflows(T x, T y, T& result) {
+  if constexpr (sizeof(T) < sizeof(int64_t)) {
+    const int64_t wide = static_cast<int64_t>(x) + y;
+    result = static_cast<T>(wide);
+    return wide != result;
+  } else {
+    result =
+        static_cast<T>(static_cast<uint64_t>(x) + static_cast<uint64_t>(y));
+    return ((x ^ result) & (y ^ result)) < 0;
+  }
+}
+
+/// Sets 'result' to 'x' - 'y'. Returns true if the difference does not fit
+/// in T.
+template <typename T>
+__device__ inline bool subtractOverflows(T x, T y, T& result) {
+  if constexpr (sizeof(T) < sizeof(int64_t)) {
+    const int64_t wide = static_cast<int64_t>(x) - y;
+    result = static_cast<T>(wide);
+    return wide != result;
+  } else {
+    result =
+        static_cast<T>(static_cast<uint64_t>(x) - static_cast<uint64_t>(y));
+    return ((x ^ y) & (x ^ result)) < 0;
+  }
+}
+
+/// Sets 'result' to 'x' * 'y'. Returns true if the product does not fit in
+/// T.
+template <typename T>
+__device__ inline bool multiplyOverflows(T x, T y, T& result) {
+  if constexpr (sizeof(T) < sizeof(int64_t)) {
+    const int64_t wide = static_cast<int64_t>(x) * y;
+    result = static_cast<T>(wide);
+    return wide != result;
+  } else {
+    result =
+        static_cast<T>(static_cast<uint64_t>(x) * static_cast<uint64_t>(y));
+    return __mul64hi(x, y) != (result >> 63);
+  }
 }
 
 template <typename T>
@@ -105,7 +160,7 @@ __device__ __forceinline__ bool operandOrNull(
   if (op->nulls && op->nulls[index] == kNull) {
     return false;
   }
-  value = reinterpret_cast<const T*>(op->base)[index];
+  value = ValueAt<T>::get(op, index);
   return true;
 }
 
@@ -122,7 +177,7 @@ bool __device__ __forceinline__ valueOrNull(
     if (op->nulls && op->nulls[index] == kNull) {
       return false;
     }
-    value = reinterpret_cast<const T*>(op->base)[index];
+    value = ValueAt<T>::get(op, index);
     return true;
   }
   if (auto indicesInOp = op->indices) {
@@ -141,7 +196,7 @@ bool __device__ __forceinline__ valueOrNull(
   if (op->nulls && op->nulls[index] == kNull) {
     return false;
   }
-  value = reinterpret_cast<const T*>(op->base)[index];
+  value = ValueAt<T>::get(op, index);
   return true;
 }
 
@@ -165,7 +220,7 @@ nonNullOperand(Operand** operands, OperandIndex opIdx, int32_t blockBase) {
   auto index = threadIdx.x;
   if (!kMayWrap) {
     index = (index + blockBase) & op->indexMask;
-    return reinterpret_cast<const T*>(op->base)[index];
+    return ValueAt<T>::get(op, index);
   }
   if (auto indicesInOp = op->indices) {
     auto indices = indicesInOp[blockBase / kBlockSize];
@@ -177,7 +232,7 @@ nonNullOperand(Operand** operands, OperandIndex opIdx, int32_t blockBase) {
   } else {
     index = (index + blockBase) & op->indexMask;
   }
-  return reinterpret_cast<const T*>(op->base)[index];
+  return ValueAt<T>::get(op, index);
 }
 
 bool __device__ __forceinline__
@@ -242,19 +297,81 @@ __device__ inline T& flatResult(Operand* op, int32_t blockBase) {
   return flatResult<T>(&op, 0, blockBase);
 }
 
+/// Stores 'value' as the lane's result in 'opIdx' and sets it not null.
+template <typename T>
+__device__ inline void storeResult(
+    Operand** operands,
+    OperandIndex opIdx,
+    int32_t blockBase,
+    const T& value) {
+  auto* op = operands[opIdx];
+  if (op->nulls) {
+    op->nulls[blockBase + threadIdx.x] = kNotNull;
+  }
+  StoreAt<T>::put(op, blockBase + threadIdx.x, value);
+}
+
+/// Returns true if the lane's result in the variable length result 'opIdx' was
+/// computed by an earlier launch or by a parallel kernel.
+__device__ inline bool
+varlenRowDone(Operand** operands, OperandIndex opIdx, int32_t blockBase) {
+  auto state = operands[opIdx]->varlen->rowState[blockBase + threadIdx.x];
+  return state == static_cast<uint8_t>(VarlenRowState::kDone) ||
+      state == static_cast<uint8_t>(VarlenRowState::kGiveUpDone);
+}
+
+/// Returns true if the parallel kernel raised an error inside TRY for the
+/// lane's row of the variable length result 'opIdx'.
+__device__ inline bool
+varlenRowError(Operand** operands, OperandIndex opIdx, int32_t blockBase) {
+  return operands[opIdx]->varlen->rowState[blockBase + threadIdx.x] ==
+      static_cast<uint8_t>(VarlenRowState::kGiveUpError);
+}
+
+/// Records that a lane of this kernel ran out of space or gave up, so that
+/// kernels launched after it in the wave do nothing until the retry.
+__device__ inline void setRetryPending(WaveShared* shared) {
+  if (shared->retryPending) {
+    *shared->retryPending = shared->launchSeq;
+  }
+}
+
+/// Returns true if the call with the variable length result 'opIdx' turned
+/// the lane off in the previous launch: the row ran out of space or gave up.
+/// The kernel box of the call runs again for the lane.
+__device__ inline bool
+varlenRowRetry(Operand** operands, OperandIndex opIdx, int32_t blockBase) {
+  auto state = operands[opIdx]->varlen->rowState[blockBase + threadIdx.x];
+  return state >= static_cast<uint8_t>(VarlenRowState::kNoSpace);
+}
+
+__device__ inline void setVarlenRowState(
+    Operand** operands,
+    OperandIndex opIdx,
+    int32_t blockBase,
+    VarlenRowState state) {
+  operands[opIdx]->varlen->rowState[blockBase + threadIdx.x] =
+      static_cast<uint8_t>(state);
+}
+
 #define GENERATED_PREAMBLE(blockOffset)                                        \
+  if (params.retryPending && *params.retryPending != 0 &&                      \
+      *params.retryPending < params.launchSeq) {                               \
+    return;                                                                    \
+  }                                                                            \
   extern __shared__ char sharedChar[];                                         \
   WaveShared* shared = reinterpret_cast<WaveShared*>(sharedChar);              \
   if (threadIdx.x == 0) {                                                      \
     shared->operands = params.operands[0];                                     \
     shared->numBlocks = params.numBlocks;                                      \
     shared->numRowsPerThread = params.numRowsPerThread;                        \
-    auto startBlock = blockIdx.x * shared->numRowsPerThread;                   \
-    auto branchIdx = startBlock / shared->numBlocks;                           \
-    startBlock = startBlock - (shared->numBlocks * branchIdx);                 \
+    int32_t blocksPerBranch =                                                  \
+        (shared->numBlocks + shared->numRowsPerThread - 1) /                   \
+        shared->numRowsPerThread;                                              \
+    auto branchIdx = blockIdx.x / blocksPerBranch;                             \
+    int32_t startBlock =                                                       \
+        (blockIdx.x - branchIdx * blocksPerBranch) * shared->numRowsPerThread; \
     shared->programIdx = branchIdx;                                            \
-    startBlock =                                                               \
-        (startBlock / shared->numRowsPerThread) * shared->numRowsPerThread;    \
     int32_t numBlocksAbove = shared->numBlocks - startBlock;                   \
     if (numBlocksAbove < shared->numRowsPerThread) {                           \
       shared->numRowsPerThread = numBlocksAbove;                               \
@@ -265,6 +382,8 @@ __device__ inline T& flatResult(Operand* op, int32_t blockBase) {
     shared->states = params.operatorStates[0];                                 \
     shared->nthBlock = 0;                                                      \
     shared->streamIdx = params.streamIdx;                                      \
+    shared->launchSeq = params.launchSeq;                                      \
+    shared->retryPending = params.retryPending;                                \
     shared->localContinue = false;                                             \
     shared->isContinue = params.startPC != nullptr;                            \
     if (shared->isContinue) {                                                  \
@@ -288,6 +407,26 @@ __device__ inline T& flatResult(Operand* op, int32_t blockBase) {
         threadIdx.x < shared->numRows ? ErrorCode::kOk : ErrorCode::kInactive; \
   } else {                                                                     \
     laneStatus = shared->status->errors[threadIdx.x];                          \
+  }
+
+#define PROGRAM_EPILOGUE_MULTI()                          \
+  if (laneStatus == ErrorCode::kError ||                  \
+      laneStatus == ErrorCode::kInsufficientMemory) {     \
+    shared->status->errors[threadIdx.x] = laneStatus;     \
+  }                                                       \
+  __syncthreads();                                        \
+  if (threadIdx.x == 0) {                                 \
+    if (++shared->nthBlock >= shared->numRowsPerThread) { \
+      shared->stop = true;                                \
+    } else {                                              \
+      ++shared->status;                                   \
+      shared->numRows = shared->status->numRows;          \
+      shared->blockBase += kBlockSize;                    \
+    }                                                     \
+  }                                                       \
+  __syncthreads();                                        \
+  if (!shared->stop) {                                    \
+    goto nextBlock;                                       \
   }
 
 #define PROGRAM_EPILOGUE()                                \

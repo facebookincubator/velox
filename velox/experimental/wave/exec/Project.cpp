@@ -79,6 +79,20 @@ std::vector<AdvanceResult> Project::canAdvance(WaveStream& stream) {
   return {};
 }
 
+bool Project::needsRetry(WaveStream& stream) const {
+  for (auto& level : levels_) {
+    for (auto& program : level) {
+      for (auto& instruction : program->instructions()) {
+        auto* varlen = dynamic_cast<const AbstractVarlen*>(instruction.get());
+        if (varlen && varlen->needsRetry(stream)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 void Project::callUpdateStatus(
     WaveStream& stream,
     const std::vector<WaveStream*>& otherStreams,
@@ -142,10 +156,6 @@ void Project::schedule(WaveStream& stream, int32_t maxRows) {
               blocksPerExe,
               inputControl,
               out);
-          out->prefetch(
-              getDevice(),
-              control->deviceData->as<char>(),
-              control->deviceData->size());
           stream.setState(WaveStream::State::kParallel);
           stream.checkExecutables();
           {
