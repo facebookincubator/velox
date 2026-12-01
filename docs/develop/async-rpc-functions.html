@@ -363,7 +363,10 @@ Minus one, the default, keeps the session’s precedence: a positive
 and a positive <code class="docutils literal notranslate"><span class="pre">rpc.ratelimiter.max_limit</span></code> (default 200) replaces
 <code class="docutils literal notranslate"><span class="pre">configuredCeiling()</span></code>. With <code class="docutils literal notranslate"><span class="pre">rpc.ratelimiter.tighten_limit</span></code> set to true,
 <code class="docutils literal notranslate"><span class="pre">max_limit</span></code> can only lower <code class="docutils literal notranslate"><span class="pre">configuredCeiling()</span></code> instead of replacing it:
-the smaller of the two applies.
+the smaller of the two applies. Unless the session sets <code class="docutils literal notranslate"><span class="pre">min_limit</span></code>, the floor
+is then at most the ceiling times <code class="docutils literal notranslate"><span class="pre">rpc.ratelimiter.decrease_factor</span></code>, so the
+first overload can still lower the limit of a function that declares a ceiling
+below the default floor. A floor the session sets stays as given.
 <code class="docutils literal notranslate"><span class="pre">hard_limit</span></code> of zero or more lets the function’s bounds win, since session
 properties apply to every function in the query while a function declares
 bounds for its own backend, and <code class="docutils literal notranslate"><span class="pre">max_limit</span></code> no longer applies. A positive
