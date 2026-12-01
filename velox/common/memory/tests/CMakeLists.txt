@@ -25,6 +25,7 @@ add_executable(
   CustomMemoryPoolTest.cpp
   CustomMemoryRegistrationTest.cpp
   DynamicMmapAllocatorTest.cpp
+  ExternalArbitratorTest.cpp
   HashStringAllocatorTest.cpp
   MemoryAllocatorTest.cpp
   MemoryArbitratorTest.cpp
