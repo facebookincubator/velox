@@ -152,7 +152,8 @@ std::unique_ptr<cudf::column> castDecimalColumns(
   return col;
 }
 
-// TIMESTAMP_DAYS represents DATE and must not follow the timestamp setting.
+// Recursively casts each timestamp leaf to 'target'. TIMESTAMP_DAYS represents
+// DATE and keeps its type.
 std::unique_ptr<cudf::column> castTimestampColumns(
     std::unique_ptr<cudf::column> column,
     cudf::data_type target,
@@ -195,7 +196,7 @@ std::unique_ptr<cudf::table> castDecimalColumnsToVeloxTypes(
   return std::make_unique<cudf::table>(std::move(columns));
 }
 
-std::optional<cudf::type_id> constantTimestampType(
+cudf::type_id constantTimestampType(
     const CudfHiveConfig& config,
     const config::ConfigBase* session) {
   return config.timestampTypeSession(session).id();
@@ -369,10 +370,11 @@ void CudfSplitReader::setPushdownFilter(const cudf::ast::expression* filter) {
 }
 
 void CudfSplitReader::setNativeTimestampFilter(
-    const cudf::ast::expression* filter) {
+    const cudf::ast::expression* filter,
+    cudf::data_type timestampType) {
   VELOX_CHECK_NOT_NULL(filter);
   subfieldFilterAst_ = filter;
-  preserveNativeTimestamps_ = true;
+  nativeTimestampType_ = timestampType;
 }
 
 void CudfSplitReader::prepareSplit(dwio::common::RuntimeStats& runtimeStats) {
@@ -410,7 +412,7 @@ std::optional<CudfSplitReader::TableChunk> CudfSplitReader::next(
 
   // The virtual read includes Iceberg deletes and deferred subfield filters.
   // Only surviving values are rounded, before Hive remaining filters run.
-  if (preserveNativeTimestamps_) {
+  if (nativeTimestampType_) {
     auto columns = chunkOpt->table->release();
     const auto target = cudfHiveConfig_->timestampTypeSession(
         connectorQueryCtx_->sessionProperties());
@@ -752,10 +754,8 @@ void CudfSplitReader::setupReaderOptions() {
           .allow_mismatched_pq_schemas(
               cudfHiveConfig_->isAllowMismatchedCudfHiveSchemasSession(
                   sessionProperties))
-          .timestamp_type(
-              preserveNativeTimestamps_
-                  ? cudf::data_type{cudf::type_id::EMPTY}
-                  : cudfHiveConfig_->timestampTypeSession(sessionProperties))
+          .timestamp_type(nativeTimestampType_.value_or(
+              cudfHiveConfig_->timestampTypeSession(sessionProperties)))
           // cuDF currently only folds ASCII letters, unlike the CPU reader's
           // UTF-8 folding, so non-ASCII names (rare case) that differ in case
           // do not match.
@@ -830,33 +830,8 @@ CudfSplitReader::fileMetaDatas() {
 void CudfSplitReader::createCudfReader() {
   fileMetaDatas();
 
-  const auto& schema = fileMetaDatas_.front().schema;
-  if (preserveNativeTimestamps_) {
-    // Native INT96 decoding uses int64 nanoseconds, unlike decoding directly
-    // to the requested unit. Reject every read INT96 leaf before that narrower
-    // representation can overflow, including nested and hidden delete keys.
-    for (size_t index = 1; index < schema.size(); ++index) {
-      if (schema[index].type != cudf::io::parquet::Type::INT96) {
-        continue;
-      }
-      auto topLevel = index;
-      while (schema[topLevel].parent_idx != 0) {
-        topLevel = schema[topLevel].parent_idx;
-      }
-      const auto name = caseInsensitiveColumnNames_
-          ? functions::stringImpl::utf8StrToLowerCopy(schema[topLevel].name)
-          : schema[topLevel].name;
-      if (std::ranges::find(readColumnNames_, name) != readColumnNames_.end()) {
-        VELOX_UNSUPPORTED(
-            "Timestamp range filters are not supported when reading Parquet "
-            "INT96 column '{}': native nanosecond decoding cannot preserve "
-            "the full INT96 timestamp range",
-            name);
-      }
-    }
-  }
-
   // Check if we are reading all columns in order
+  const auto& schema = fileMetaDatas_.front().schema;
   readAllFileColumns_ = std::ranges::equal(
       schema.front().children_idx, readColumnNames_, {}, [&](auto childIdx) {
         const auto& name = schema[childIdx].name;

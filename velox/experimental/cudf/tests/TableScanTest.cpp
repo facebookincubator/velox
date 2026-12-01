@@ -95,7 +95,7 @@ StatsFilterMetrics readParquetWithStatsFilter(
   cudf::ast::tree tree;
   std::vector<std::unique_ptr<cudf::scalar>> scalars;
   auto const& expr = createAstFromSubfieldFilters(
-      filters, tree, scalars, rowType, nullptr, timestampType);
+      filters, tree, scalars, rowType, {.timestampType = timestampType});
 
   auto options =
       cudf::io::parquet_reader_options::builder(cudf::io::source_info(filePath))
@@ -2387,6 +2387,72 @@ TEST_F(TableScanTest, mixedFileTimestampUnits) {
           {"ms", "us"},
           {makeFlatVector<Timestamp>({Timestamp(0, 1'000'000)}),
            makeFlatVector<Timestamp>({Timestamp(0, 0)})}));
+}
+
+// A file with INT96 has all its timestamps, including nanosecond INT64 ones,
+// read and filtered as microseconds before the cast to the session unit. The
+// filters keep sub-millisecond values, and the year 2500, beyond the
+// nanosecond range, survives the read.
+TEST_F(TableScanTest, int96TimestampFilter) {
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+  const Timestamp year2500(16'725'225'600, 0);
+  auto input = makeRowVector(
+      {"int96", "int64"},
+      {makeFlatVector<Timestamp>(
+           {Timestamp(1, 0), Timestamp(1, 500'000), year2500}),
+       makeFlatVector<Timestamp>(
+           {Timestamp(2, 0), Timestamp(2, 500'000), Timestamp(3, 0)})});
+  const auto stream = cudf::get_default_stream();
+  auto table = with_arrow::toCudfTable(
+      input, pool(), stream, cudf::get_current_device_resource_ref());
+  auto columns = table->release();
+  columns[1] = cudf::cast(
+      columns[1]->view(),
+      cudf::data_type{cudf::type_id::TIMESTAMP_NANOSECONDS},
+      stream,
+      cudf::get_current_device_resource_ref());
+  table = std::make_unique<cudf::table>(std::move(columns));
+  cudf::io::table_input_metadata metadata(table->view());
+  metadata.column_metadata[0].set_name("int96").set_int96_timestamps(true);
+  metadata.column_metadata[1].set_name("int64");
+  auto file = TempFilePath::create();
+  cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(
+          cudf::io::sink_info{file->getPath()}, table->view())
+          .metadata(metadata)
+          .build(),
+      stream);
+  // Either filter keeps the last two rows.
+  const auto expected = makeRowVector(
+      {"int96", "int64"},
+      {makeFlatVector<Timestamp>({Timestamp(1, 0), year2500}),
+       makeFlatVector<Timestamp>({Timestamp(2, 0), Timestamp(3, 0)})});
+  for (const auto& filter :
+       {"int96 > timestamp '1970-01-01 00:00:01'",
+        "int64 > timestamp '1970-01-01 00:00:02'"}) {
+    SCOPED_TRACE(filter);
+    auto plan = PlanBuilder(pool())
+                    .startTableScan()
+                    .connectorId(kCudfHiveConnectorId)
+                    .outputType(input->rowType())
+                    .dataColumns(input->rowType())
+                    .subfieldFilter(filter)
+                    .endTableScan()
+                    .planNode();
+    AssertQueryBuilder(plan)
+        .connectorSessionProperty(
+            kCudfHiveConnectorId,
+            cudf_velox::connector::hive::CudfHiveConfig::kTimestampTypeSession,
+            std::to_string(
+                static_cast<int>(cudf::type_id::TIMESTAMP_MILLISECONDS)))
+        .split(makeCudfHiveSplit(file->getPath()))
+        .assertResults(expected);
+  }
 }
 
 // Rebuild both physical decimal widths and timestamp units on every split.

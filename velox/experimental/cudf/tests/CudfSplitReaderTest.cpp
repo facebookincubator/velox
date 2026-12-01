@@ -131,11 +131,11 @@ TEST_F(CudfSplitReaderTest, timestampConfigRejectsDays) {
       std::make_shared<config::ConfigBase>(
           std::unordered_map<std::string, std::string>{
               {CudfHiveConfig::kTimestampType, days}}));
-  VELOX_ASSERT_THROW(
-      daysConfig.timestampType(), "TIMESTAMP_DAYS is not supported");
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW(
+      daysConfig.timestampType(), "Invalid Parquet TIMESTAMP reader unit");
+  VELOX_ASSERT_USER_THROW(
       daysConfig.timestampTypeSession(&emptySession),
-      "TIMESTAMP_DAYS is not supported");
+      "Invalid Parquet TIMESTAMP reader unit");
 
   for (const auto unit :
        {cudf::type_id::TIMESTAMP_SECONDS,
@@ -154,9 +154,9 @@ TEST_F(CudfSplitReaderTest, timestampConfigRejectsDays) {
     EXPECT_EQ(supported.timestampTypeSession(&emptySession).id(), unit);
     // A valid session override still takes precedence over the connector.
     EXPECT_EQ(daysConfig.timestampTypeSession(&session).id(), unit);
-    VELOX_ASSERT_THROW(
+    VELOX_ASSERT_USER_THROW(
         supported.timestampTypeSession(&daysSession),
-        "TIMESTAMP_DAYS is not supported");
+        "Invalid Parquet TIMESTAMP reader unit");
   }
 }
 

@@ -62,7 +62,7 @@ std::unique_ptr<cudf::table> castDecimalColumnsToVeloxTypes(
 /// Returns the type a TIMESTAMP constant takes to match the split reader's
 /// timestamp columns: the session's timestamp type setting, or the connector's
 /// when the session sets none. Unsupported units are rejected by the config.
-std::optional<cudf::type_id> constantTimestampType(
+cudf::type_id constantTimestampType(
     const CudfHiveConfig& config,
     const config::ConfigBase* session);
 
@@ -93,9 +93,14 @@ class CudfSplitReader : public NvtxHelper {
   /// while the split is being read.
   void setPushdownFilter(const cudf::ast::expression* filter);
 
-  // Keeps file timestamp precision through pushdown and deferred filtering.
-  // The logical-width filter must use the same native timestamp units.
-  void setNativeTimestampFilter(const cudf::ast::expression* filter);
+  /// Replaces the logical subfield filter with 'filter', built against the
+  /// types the file's timestamps are read as, and makes the reader read them
+  /// as 'timestampType', or at their native units if it is EMPTY, and cast
+  /// them to the session unit after filtering. 'filter' must remain alive
+  /// while the split is being read.
+  void setNativeTimestampFilter(
+      const cudf::ast::expression* filter,
+      cudf::data_type timestampType);
 
   /// Opens the cuDF reader and sets up its options. Returns early without
   /// updating runtime statistics when the split is empty.
@@ -228,7 +233,9 @@ class CudfSplitReader : public NvtxHelper {
   // count comes from the Parquet footer.
   bool noColumnsToRead_{false};
 
-  bool preserveNativeTimestamps_{false};
+  // Set by setNativeTimestampFilter(): the type timestamps are read as before
+  // filtering, EMPTY for their native units.
+  std::optional<cudf::data_type> nativeTimestampType_;
 
  private:
   // Stores row group indices for one Parquet source.

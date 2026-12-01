@@ -203,8 +203,11 @@ SubfieldFilterTimestampTypes parquetTimestampTypes(
     bool fileColumnNamesReadAsLowerCase) {
   using ParquetType = cudf::io::parquet::Type;
   using ConvertedType = cudf::io::parquet::ConvertedType;
+  VELOX_CHECK(!schema.empty(), "Cannot build a filter from an empty schema");
   SubfieldFilterTimestampTypes types;
   for (const auto index : schema.front().children_idx) {
+    VELOX_CHECK_LT(
+        index, schema.size(), "Parquet schema child index out of range");
     const auto& column = schema[index];
     std::optional<cudf::type_id> type;
     if (column.type == ParquetType::INT96) {
@@ -232,6 +235,26 @@ SubfieldFilterTimestampTypes parquetTimestampTypes(
     }
   }
   return types;
+}
+
+// Returns the type the reader reads the timestamps of a file with 'schema' as
+// for filtering: EMPTY, for each column's native unit, unless the file has
+// INT96. cuDF reads INT96 natively as int64 nanoseconds, which overflow outside
+// 1677-2262, and reads all of a file's timestamps as one type, so a file with
+// INT96 is read as microseconds, or as a nanosecond session unit. Microseconds
+// cover SQL timestamps but drop sub-microsecond digits.
+cudf::data_type parquetTimestampReadType(
+    std::span<const cudf::io::parquet::SchemaElement> schema,
+    cudf::type_id sessionType) {
+  if (std::ranges::none_of(schema, [](const auto& element) {
+        return element.type == cudf::io::parquet::Type::INT96;
+      })) {
+    return cudf::data_type{cudf::type_id::EMPTY};
+  }
+  return cudf::data_type{
+      sessionType == cudf::type_id::TIMESTAMP_NANOSECONDS
+          ? sessionType
+          : cudf::type_id::TIMESTAMP_MICROSECONDS};
 }
 
 // Returns whether a constant-folded filter keeps every row. A null constant
@@ -638,14 +661,15 @@ CudfHiveDataSource::CudfHiveDataSource(
     auto const readerFilterType = getTableRowType();
     hasDecimalSubfieldFilter_ =
         hasDecimalSubfieldFilter(subfieldFilters_, readerFilterType);
+    hasTimestampSubfieldFilter_ =
+        hasTimestampSubfieldFilter(subfieldFilters_, readerFilterType);
     subfieldFilterAst_ = &createAstFromSubfieldFilters(
         subfieldFilters_,
         subfieldTree_,
         subfieldScalars_,
         readerFilterType,
-        /*decimalTypes=*/nullptr,
-        constantTimestampType(
-            *cudfHiveConfig_, connectorQueryCtx_->sessionProperties()));
+        {.timestampType = constantTimestampType(
+             *cudfHiveConfig_, connectorQueryCtx_->sessionProperties())});
   }
 
   {
@@ -750,29 +774,28 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
     return;
   }
 
-  const auto readerFilterType = getTableRowType();
-  bool hasTimestampFilter = false;
-  for (const auto& [subfield, filter] : subfieldFilters_) {
-    if (filter &&
-        (filter->kind() == common::FilterKind::kTimestampRange ||
-         filter->kind() == common::FilterKind::kMultiRange) &&
-        readerFilterType->findChild(subfield.baseName())->isTimestamp()) {
-      hasTimestampFilter = true;
-      break;
-    }
-  }
-
   // An empty split has no footer to build the filter from.
-  if ((hasDecimalSubfieldFilter_ or hasTimestampFilter) and
+  if ((hasDecimalSubfieldFilter_ or hasTimestampSubfieldFilter_) and
       not cudfSplitReader_->fileMetaDatas().empty()) {
     const auto& fileMetadatas = cudfSplitReader_->fileMetaDatas();
+    const auto readerFilterType = getTableRowType();
     const HiveConfig hiveConfig(cudfHiveConfig_->config());
     const auto fileColumnNamesReadAsLowerCase =
         hiveConfig.isFileColumnNamesReadAsLowerCase(
             connectorQueryCtx_->sessionProperties());
-    const auto timestampTypes = parquetTimestampTypes(
-        fileMetadatas.front().schema, fileColumnNamesReadAsLowerCase);
-    if (hasTimestampFilter) {
+    const auto timestampType = constantTimestampType(
+        *cudfHiveConfig_, connectorQueryCtx_->sessionProperties());
+    SubfieldFilterTimestampTypes timestampTypes;
+    if (hasTimestampSubfieldFilter_) {
+      const auto& schema = fileMetadatas.front().schema;
+      const auto readType = parquetTimestampReadType(schema, timestampType);
+      timestampTypes =
+          parquetTimestampTypes(schema, fileColumnNamesReadAsLowerCase);
+      if (readType.id() != cudf::type_id::EMPTY) {
+        for (auto& [_, type] : timestampTypes) {
+          type = readType.id();
+        }
+      }
       subfieldTree_ = cudf::ast::tree{};
       subfieldScalars_.clear();
       subfieldFilterAst_ = &createAstFromSubfieldFilters(
@@ -780,11 +803,8 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
           subfieldTree_,
           subfieldScalars_,
           readerFilterType,
-          /*decimalTypes=*/nullptr,
-          constantTimestampType(
-              *cudfHiveConfig_, connectorQueryCtx_->sessionProperties()),
-          &timestampTypes);
-      cudfSplitReader_->setNativeTimestampFilter(subfieldFilterAst_);
+          {.timestampTypes = &timestampTypes, .timestampType = timestampType});
+      cudfSplitReader_->setNativeTimestampFilter(subfieldFilterAst_, readType);
     }
     pushdownFilterTree_ = cudf::ast::tree{};
     pushdownFilterScalars_.clear();
@@ -797,10 +817,9 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
         pushdownFilterTree_,
         pushdownFilterScalars_,
         readerFilterType,
-        &decimalTypes,
-        constantTimestampType(
-            *cudfHiveConfig_, connectorQueryCtx_->sessionProperties()),
-        hasTimestampFilter ? &timestampTypes : nullptr);
+        {.decimalTypes = &decimalTypes,
+         .timestampTypes = &timestampTypes,
+         .timestampType = timestampType});
     cudfSplitReader_->setPushdownFilter(&filter);
   }
   cudfSplitReader_->prepareSplit(runtimeStats_);
@@ -1139,7 +1158,8 @@ CudfHiveDataSource::makePartitionKeyScalars(cuda::stream_ref stream) const {
     scalars.push_back(makeScalarFromConstantExpr(
         std::make_shared<core::ConstantTypedExpr>(constant),
         pool_,
-        partitionKey.type->isTimestamp() ? timestampType : std::nullopt,
+        partitionKey.type->isTimestamp() ? std::make_optional(timestampType)
+                                         : std::nullopt,
         stream));
   }
   return scalars;

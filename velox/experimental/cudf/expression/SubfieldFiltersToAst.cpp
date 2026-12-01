@@ -51,6 +51,18 @@ std::optional<SubfieldFilterDecimalType> subfieldDecimalType(
   return std::nullopt;
 }
 
+std::optional<cudf::type_id> subfieldTimestampType(
+    const std::string& fieldName,
+    const SubfieldFilterPhysicalTypes& physicalTypes) {
+  if (physicalTypes.timestampTypes != nullptr) {
+    if (const auto it = physicalTypes.timestampTypes->find(fieldName);
+        it != physicalTypes.timestampTypes->end()) {
+      return it->second;
+    }
+  }
+  return physicalTypes.timestampType;
+}
+
 struct RescaledDecimal {
   int128_t floor;
   int128_t ceil;
@@ -658,8 +670,7 @@ cudf::ast::expression const& createAstFromSubfieldFilterImpl(
     cudf::ast::tree& tree,
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const RowTypePtr& inputRowSchema,
-    const SubfieldFilterDecimalTypes* decimalTypes,
-    std::optional<cudf::type_id> timestampType);
+    const SubfieldFilterPhysicalTypes& physicalTypes);
 
 cudf::ast::expression const& createAstFromFiltersOr(
     const common::Subfield& subfield,
@@ -667,8 +678,7 @@ cudf::ast::expression const& createAstFromFiltersOr(
     cudf::ast::tree& tree,
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const RowTypePtr& inputRowSchema,
-    const SubfieldFilterDecimalTypes* decimalTypes,
-    std::optional<cudf::type_id> timestampType) {
+    const SubfieldFilterPhysicalTypes& physicalTypes) {
   using Op = cudf::ast::ast_operator;
   using Operation = cudf::ast::operation;
 
@@ -678,13 +688,7 @@ cudf::ast::expression const& createAstFromFiltersOr(
   exprRefs.reserve(filters.size());
   for (const auto* subFilter : filters) {
     auto const& subExpr = createAstFromSubfieldFilterImpl(
-        subfield,
-        *subFilter,
-        tree,
-        scalars,
-        inputRowSchema,
-        decimalTypes,
-        timestampType);
+        subfield, *subFilter, tree, scalars, inputRowSchema, physicalTypes);
     exprRefs.push_back(&subExpr);
   }
 
@@ -701,8 +705,7 @@ cudf::ast::expression const& createAstFromSubfieldFilterImpl(
     cudf::ast::tree& tree,
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const RowTypePtr& inputRowSchema,
-    const SubfieldFilterDecimalTypes* decimalTypes,
-    std::optional<cudf::type_id> timestampType) {
+    const SubfieldFilterPhysicalTypes& physicalTypes) {
   // The GPU scan check asks canCreateAstFromSubfieldFilter() too, so it lists
   // what converts for both.
   if (!canCreateAstFromSubfieldFilter(subfield, filter)) {
@@ -722,6 +725,8 @@ cudf::ast::expression const& createAstFromSubfieldFilterImpl(
 
   auto columnIndex = inputRowSchema->getChildIdx(fieldName);
   auto const& columnRef = tree.push(cudf::ast::column_reference(columnIndex));
+  const auto* decimalTypes = physicalTypes.decimalTypes;
+  const auto timestampType = subfieldTimestampType(fieldName, physicalTypes);
 
   using Op = cudf::ast::ast_operator;
   using Operation = cudf::ast::operation;
@@ -874,13 +879,7 @@ cudf::ast::expression const& createAstFromSubfieldFilterImpl(
         ranges.push_back(range.get());
       }
       return createAstFromFiltersOr(
-          subfield,
-          ranges,
-          tree,
-          scalars,
-          inputRowSchema,
-          decimalTypes,
-          timestampType);
+          subfield, ranges, tree, scalars, inputRowSchema, physicalTypes);
     }
 
     case common::FilterKind::kMultiRange: {
@@ -914,13 +913,7 @@ cudf::ast::expression const& createAstFromSubfieldFilterImpl(
             });
       }
       return createAstFromFiltersOr(
-          subfield,
-          valueFilters,
-          tree,
-          scalars,
-          inputRowSchema,
-          decimalTypes,
-          timestampType);
+          subfield, valueFilters, tree, scalars, inputRowSchema, physicalTypes);
     }
 
     case common::FilterKind::kNegatedBigintRange: {
@@ -974,6 +967,21 @@ bool hasDecimalSubfieldFilter(
   return false;
 }
 
+bool hasTimestampSubfieldFilter(
+    const common::SubfieldFilters& subfieldFilters,
+    const RowTypePtr& inputRowSchema) {
+  for (const auto& [subfield, filter] : subfieldFilters) {
+    if (filter &&
+        (filter->kind() == common::FilterKind::kTimestampRange ||
+         filter->kind() == common::FilterKind::kMultiRange) &&
+        inputRowSchema->containsChild(subfield.baseName()) &&
+        inputRowSchema->findChild(subfield.baseName())->isTimestamp()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool canCreateAstFromSubfieldFilter(
     const common::Subfield& subfield,
     const common::Filter& filter) {
@@ -1020,16 +1028,9 @@ cudf::ast::expression const& createAstFromSubfieldFilter(
     cudf::ast::tree& tree,
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const RowTypePtr& inputRowSchema,
-    const SubfieldFilterDecimalTypes* decimalTypes,
-    std::optional<cudf::type_id> timestampType) {
+    const SubfieldFilterPhysicalTypes& physicalTypes) {
   auto const& expression = createAstFromSubfieldFilterImpl(
-      subfield,
-      filter,
-      tree,
-      scalars,
-      inputRowSchema,
-      decimalTypes,
-      timestampType);
+      subfield, filter, tree, scalars, inputRowSchema, physicalTypes);
   if (filter.testNull() && filter.kind() != common::FilterKind::kIsNull &&
       filter.kind() != common::FilterKind::kIsNotNull) {
     using Op = cudf::ast::ast_operator;
@@ -1051,9 +1052,7 @@ cudf::ast::expression const& createAstFromSubfieldFilters(
     cudf::ast::tree& tree,
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const RowTypePtr& inputRowSchema,
-    const SubfieldFilterDecimalTypes* decimalTypes,
-    std::optional<cudf::type_id> timestampType,
-    const SubfieldFilterTimestampTypes* timestampTypes) {
+    const SubfieldFilterPhysicalTypes& physicalTypes) {
   using Op = cudf::ast::ast_operator;
   using Operation = cudf::ast::operation;
 
@@ -1064,21 +1063,8 @@ cudf::ast::expression const& createAstFromSubfieldFilters(
     if (!filterPtr) {
       continue;
     }
-    auto columnTimestampType = timestampType;
-    if (timestampTypes) {
-      if (const auto it = timestampTypes->find(subfield.baseName());
-          it != timestampTypes->end()) {
-        columnTimestampType = it->second;
-      }
-    }
     auto const& expr = createAstFromSubfieldFilter(
-        subfield,
-        *filterPtr,
-        tree,
-        scalars,
-        inputRowSchema,
-        decimalTypes,
-        columnTimestampType);
+        subfield, *filterPtr, tree, scalars, inputRowSchema, physicalTypes);
     exprRefs.push_back(&expr);
   }
 

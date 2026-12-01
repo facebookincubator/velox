@@ -45,12 +45,30 @@ struct SubfieldFilterDecimalType {
 using SubfieldFilterDecimalTypes =
     std::unordered_map<std::string, SubfieldFilterDecimalType>;
 
-// Native file units for top-level timestamp fields; absent fields use the
-// constant timestamp type (e.g. injected Iceberg columns).
+/// cuDF timestamp type each top-level TIMESTAMP input field is read as.
 using SubfieldFilterTimestampTypes =
     std::unordered_map<std::string, cudf::type_id>;
 
+/// Physical cuDF types of the filtered input fields where they differ from
+/// their Velox types.
+struct SubfieldFilterPhysicalTypes {
+  /// Storage types of decimal fields. Absent fields use their Velox types.
+  const SubfieldFilterDecimalTypes* decimalTypes{nullptr};
+  /// Types of TIMESTAMP fields read from a file. Absent fields, e.g. injected
+  /// Iceberg columns, use 'timestampType'.
+  const SubfieldFilterTimestampTypes* timestampTypes{nullptr};
+  /// Type of the other TIMESTAMP fields. A TimestampRange filter on such a
+  /// field requires it.
+  std::optional<cudf::type_id> timestampType{std::nullopt};
+};
+
 bool hasDecimalSubfieldFilter(
+    const common::SubfieldFilters& subfieldFilters,
+    const RowTypePtr& inputRowSchema);
+
+/// Returns whether a subfield filter bounds a TIMESTAMP field, so that its
+/// AST depends on the type the field is read as.
+bool hasTimestampSubfieldFilter(
     const common::SubfieldFilters& subfieldFilters,
     const RowTypePtr& inputRowSchema);
 
@@ -62,27 +80,24 @@ bool canCreateAstFromSubfieldFilter(
     const common::Subfield& subfield,
     const common::Filter& filter);
 
-// Convert subfield filters to cudf AST. 'timestampType' is the cuDF type of
-// the TIMESTAMP columns being filtered; a TimestampRange filter requires it.
+/// Converts 'filter' on 'subfield' to a cuDF AST over fields with
+/// 'physicalTypes'.
 cudf::ast::expression const& createAstFromSubfieldFilter(
     const common::Subfield& subfield,
     const common::Filter& filter,
     cudf::ast::tree& tree,
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const RowTypePtr& inputRowSchema,
-    const SubfieldFilterDecimalTypes* decimalTypes = nullptr,
-    std::optional<cudf::type_id> timestampType = std::nullopt);
+    const SubfieldFilterPhysicalTypes& physicalTypes = {});
 
-// Build a single AST expression representing logical AND of all filters in
-// 'subfieldFilters'. The resulting expression reference is owned by the passed
-// 'tree'. Per-column timestamp types override 'timestampType'.
+/// Builds a single AST expression representing logical AND of all filters in
+/// 'subfieldFilters', over fields with 'physicalTypes'. The resulting
+/// expression reference is owned by the passed 'tree'.
 cudf::ast::expression const& createAstFromSubfieldFilters(
     const common::SubfieldFilters& subfieldFilters,
     cudf::ast::tree& tree,
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const RowTypePtr& inputRowSchema,
-    const SubfieldFilterDecimalTypes* decimalTypes = nullptr,
-    std::optional<cudf::type_id> timestampType = std::nullopt,
-    const SubfieldFilterTimestampTypes* timestampTypes = nullptr);
+    const SubfieldFilterPhysicalTypes& physicalTypes = {});
 
 } // namespace facebook::velox::cudf_velox

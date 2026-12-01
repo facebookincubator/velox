@@ -765,11 +765,10 @@ void CudfIcebergSplitReader::applyEqualityDeletes(cudf::table_view input) {
         readColumnNames_,
         deleteMaskView_,
         stream_,
-        preserveNativeTimestamps_
-            ? std::make_optional(
-                  cudfHiveConfig().timestampTypeSession(
-                      connectorQueryCtx_->sessionProperties()))
-            : std::nullopt);
+        nativeTimestampType_ ? std::make_optional(
+                                   cudfHiveConfig().timestampTypeSession(
+                                       connectorQueryCtx_->sessionProperties()))
+                             : std::nullopt);
   }
 }
 

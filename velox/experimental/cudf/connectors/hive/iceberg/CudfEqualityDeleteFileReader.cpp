@@ -267,8 +267,8 @@ void CudfEqualityDeleteFileReader::applyDeletes(
   auto probeTable = table.select(equalityColumnIndices_);
   std::vector<std::unique_ptr<cudf::column>> timestampKeys;
   if (timestampType) {
-    // Preserve the pre-native-filter reader's equality-key precision without
-    // rounding the original columns used by deferred timestamp filters.
+    // Match the keys at the session unit, as when the data is read at that
+    // unit, but keep the columns deferred timestamp filters use unrounded.
     std::vector<cudf::column_view> keys(probeTable.begin(), probeTable.end());
     for (auto& key : keys) {
       if (cudf::is_timestamp(key.type()) &&
