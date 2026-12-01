@@ -35,6 +35,7 @@
 #include "folly/Conv.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/connectors/Connector.h"
+#include "velox/exec/TableScan.h"
 
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -318,29 +319,52 @@ bool CompileState::compile(bool allowCpuFallback) {
   return replacementsMade;
 }
 
+namespace {
+
+// Fails the query if a connector would hand one of the TableScans of 'state'
+// a GPU data source. The driver adapter leaves a query that turned cuDF off on
+// CPU operators, which cannot consume the vectors such a data source produces.
+// A connector reads 'cudf.enabled' from its catalog's session properties, not
+// from the query config, so this happens when the engine did not copy the
+// query's value there.
+//
+// Asks the connector's whole decision, not 'cudf.enabled' alone: a scan the
+// connector turns down for an unsupported type or filter reads on the CPU
+// already, and the query runs.
+void checkTableScansReadOnCpu(const CompileState& state) {
+  for (const auto* op : state.driver_.operators()) {
+    if (!op->is<exec::TableScan>()) {
+      continue;
+    }
+    const auto tableScanNode =
+        std::dynamic_pointer_cast<const core::TableScanNode>(
+            state.getPlanNode(op->planNodeId()));
+    VELOX_CHECK_NOT_NULL(tableScanNode);
+    VELOX_USER_CHECK(
+        tableScanCannotReadReason(op, *tableScanNode).has_value(),
+        "cudf.enabled must be false in the connector session properties of "
+        "each catalog a query reads when the query config sets it to false: {}",
+        tableScanNode->tableHandle()->connectorId());
+  }
+}
+
+} // namespace
+
 struct CudfDriverAdapter {
   // Call operator needed by DriverAdapter
   bool operator()(const exec::DriverFactory& factory, exec::Driver& driver) {
     const auto& queryConfig = driver.driverCtx()->queryConfig();
+    auto state = CompileState(factory, driver);
     // Checked on its own: kCudfAllowCpuFallback governs failed conversions
     // only, not whether one is attempted.
-    //
-    // TODO: Returning here leaves the query on the CPU, but a connector whose
-    // catalog did not get the same value still hands out a GPU data source,
-    // and that only fails later, inside a CPU operator reading a CudfVector.
-    // Raise a named user error here instead, by looping over this driver's
-    // TableScans and asking CudfHiveDataSource::cannotReadReason() for each.
-    // Asking on cudf.enabled alone would reject a query that runs correctly
-    // today, because a scan the connector turns down for an unsupported type
-    // or filter reads on the CPU already.
     if (!queryConfig.get<bool>(
             CudfConfig::kCudfEnabled, CudfConfig::getInstance().enabled)) {
+      checkTableScansReadOnCpu(state);
       return false;
     }
     const auto allowCpuFallback = queryConfig.get<bool>(
         CudfConfig::kCudfAllowCpuFallback,
         CudfConfig::getInstance().allowCpuFallback);
-    auto state = CompileState(factory, driver);
     return state.compile(allowCpuFallback);
   }
 };

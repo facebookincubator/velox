@@ -1685,10 +1685,12 @@ Note: These configurations are experimental and subject to change.
        without an entry falls back to this process-wide value. Setting the
        query config alone therefore only does what the query asked for while
        this value agrees with it. A query that sets the query config to false
-       where this value is true gets GPU vectors from the cuDF connectors into
-       the CPU operators the rest of the query is compiled from, which fails
-       the query. A query that sets the query config to true where this value
-       is false runs on the GPU but reads its tables on the CPU.
+       where this value is true fails with a user error naming the catalog,
+       since the cuDF connectors would hand GPU vectors to the CPU operators
+       the rest of the query is compiled from; a scan the connector reads on
+       the CPU anyway, for an unsupported type or filter, still runs. A query
+       that sets the query config to true where this value is false runs on
+       the GPU but reads its tables on the CPU.
    * - cudf.memory_resource
      - string
      - async

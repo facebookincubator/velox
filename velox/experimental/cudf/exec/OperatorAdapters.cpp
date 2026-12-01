@@ -182,6 +182,30 @@ bool containsLegacyCastDependentCast(const core::TypedExprPtr& expr) {
 
 } // namespace
 
+std::optional<std::string> tableScanCannotReadReason(
+    const exec::Operator* op,
+    const core::TableScanNode& tableScanNode) {
+  const auto& connectorId = tableScanNode.tableHandle()->connectorId();
+  const auto scanConnector =
+      velox::connector::ConnectorRegistry::tryGet(connectorId);
+  if (!std::dynamic_pointer_cast<connector::hive::CudfHiveConnector>(
+          scanConnector) &&
+      !std::dynamic_pointer_cast<
+          connector::hive::iceberg::CudfIcebergConnector>(scanConnector)) {
+    return fmt::format(
+        "Connector is not CudfHiveConnector or CudfIcebergConnector: {}",
+        connectorId);
+  }
+  // cannotReadReason() allocates only from the operator pool, so no connector
+  // pool is needed.
+  const auto connectorQueryCtx = op->operatorCtx()->createConnectorQueryCtx(
+      connectorId, tableScanNode.id(), /*connectorPool=*/nullptr);
+  return connector::hive::CudfHiveDataSource::cannotReadReason(
+      tableScanNode.outputType(),
+      tableScanNode.tableHandle(),
+      *connectorQueryCtx);
+}
+
 /// TableScanAdapter - Keeps original operator (produces GPU output)
 class TableScanAdapter : public OperatorAdapter {
  public:
@@ -203,38 +227,10 @@ class TableScanAdapter : public OperatorAdapter {
           planNode->id());
       return false;
     }
-    auto const& connector = velox::connector::ConnectorRegistry::tryGet(
-        tableScanNode->tableHandle()->connectorId());
-    auto cudfHiveConnector = std::dynamic_pointer_cast<
-        facebook::velox::cudf_velox::connector::hive::CudfHiveConnector>(
-        connector);
-    auto cudfIcebergConnector =
-        std::dynamic_pointer_cast<facebook::velox::cudf_velox::connector::hive::
-                                      iceberg::CudfIcebergConnector>(connector);
-
-    if (cudfHiveConnector == nullptr && cudfIcebergConnector == nullptr) {
-      LOG_FALLBACK(
-          "TableScan connector is not CudfHiveConnector or CudfIcebergConnector, PlanNode id: {}",
-          planNode->id());
-      return false;
-    }
-
-    // Ask with the ConnectorQueryCtx the TableScan creates for the connector,
-    // so that this decision matches the data source the connector picks.
-    // cannotReadReason() allocates only from the operator pool, so no
-    // connector pool is needed.
-    const auto connectorQueryCtx = op->operatorCtx()->createConnectorQueryCtx(
-        tableScanNode->tableHandle()->connectorId(),
-        planNode->id(),
-        /*connectorPool=*/nullptr);
-
     // The connector's whole decision, asked here so that a scan it reads on
     // the CPU is not compiled as a GPU scan.
-    if (const auto reason = facebook::velox::cudf_velox::connector::hive::
-            CudfHiveDataSource::cannotReadReason(
-                tableScanNode->outputType(),
-                tableScanNode->tableHandle(),
-                *connectorQueryCtx)) {
+    if (const auto reason = tableScanCannotReadReason(op, *tableScanNode);
+        reason.has_value()) {
       LOG_FALLBACK(
           "TableScan is not read on the GPU by the cuDF data source, PlanNode id: {}: {}",
           planNode->id(),
