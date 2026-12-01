@@ -593,13 +593,9 @@ const cudf::ast::expression& compareTimestampTicks(
   return tree.push(cudf::ast::operation{op, columnRef, literal});
 }
 
-// Converts a TimestampRange to comparisons with literals of the column's
-// timestamp type T. Column values are whole ticks of T, so rounding the lower
-// bound up and the upper bound down to ticks keeps the result exact, including
-// for the +/-1ns that encodes an exclusive bound. A bound beyond the range of
-// T drops its side of the range or rejects all values. The literals are built
-// from the rounded ticks rather than with makeScalarFromValue, which takes a
-// Timestamp and converts it with toNanos()/toMicros() without rounding.
+// Converts 'range' to comparisons with literals of timestamp type T. Column
+// values are whole ticks of T, so rounding the bounds inward to ticks is exact.
+// A bound beyond T's range drops its side or rejects all values.
 template <typename T>
 const cudf::ast::expression& buildTimestampRangeExpr(
     const common::TimestampRange& range,
@@ -1001,6 +997,8 @@ bool canCreateAstFromSubfieldFilter(
     case common::FilterKind::kDoubleRange:
     case common::FilterKind::kFloatRange:
     case common::FilterKind::kBytesRange:
+    // The cuDF scan does not read a Parquet DATE column as a TIMESTAMP, with or
+    // without this filter.
     case common::FilterKind::kTimestampRange:
     case common::FilterKind::kBoolValue:
     case common::FilterKind::kIsNull:
