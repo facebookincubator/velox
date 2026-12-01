@@ -561,30 +561,32 @@ void Status::moveFrom(Status& s) {
 /// have to construct a format string from ours ("({} vs. {})") plus
 /// theirs by adding a space and shuffling arguments. If they don't (exactly 3
 /// arguments), we can just pass our own format string and arguments straight
-/// through.
-#define _VELOX_RETURN_OP_WITH_USER_FMT_HELPER(  \
-    implmacro, expr1, expr2, op, user_fmt, ...) \
-  implmacro(                                    \
-      (expr1)op(expr2),                         \
-      #expr1 " " #op " " #expr2,                \
-      "({} vs. {}) " user_fmt,                  \
-      expr1,                                    \
-      expr2,                                    \
+/// through. 'error' builds the returned Status, as in _VELOX_RETURN_IMPL.
+#define _VELOX_RETURN_OP_WITH_USER_FMT_HELPER( \
+    error, expr1, expr2, op, user_fmt, ...)    \
+  _VELOX_RETURN_IMPL(                          \
+      (expr1)op(expr2),                        \
+      #expr1 " " #op " " #expr2,               \
+      error,                                   \
+      "({} vs. {}) " user_fmt,                 \
+      expr1,                                   \
+      expr2,                                   \
       ##__VA_ARGS__)
 
-#define _VELOX_RETURN_OP_HELPER(implmacro, expr1, expr2, op, ...) \
-  do {                                                            \
-    if constexpr (FOLLY_PP_DETAIL_NARGS(__VA_ARGS__) > 0) {       \
-      _VELOX_RETURN_OP_WITH_USER_FMT_HELPER(                      \
-          implmacro, expr1, expr2, op, __VA_ARGS__);              \
-    } else {                                                      \
-      implmacro(                                                  \
-          (expr1)op(expr2),                                       \
-          #expr1 " " #op " " #expr2,                              \
-          "({} vs. {})",                                          \
-          expr1,                                                  \
-          expr2);                                                 \
-    }                                                             \
+#define _VELOX_RETURN_OP_HELPER(error, expr1, expr2, op, ...) \
+  do {                                                        \
+    if constexpr (FOLLY_PP_DETAIL_NARGS(__VA_ARGS__) > 0) {   \
+      _VELOX_RETURN_OP_WITH_USER_FMT_HELPER(                  \
+          error, expr1, expr2, op, __VA_ARGS__);              \
+    } else {                                                  \
+      _VELOX_RETURN_IMPL(                                     \
+          (expr1)op(expr2),                                   \
+          #expr1 " " #op " " #expr2,                          \
+          error,                                              \
+          "({} vs. {})",                                      \
+          expr1,                                              \
+          expr2);                                             \
+    }                                                         \
   } while (0)
 
 #define _VELOX_USER_RETURN_IMPL(expr, exprStr, ...) \
@@ -593,7 +595,7 @@ void Status::moveFrom(Status& s) {
 
 #define _VELOX_USER_RETURN_OP(expr1, expr2, op, ...) \
   _VELOX_RETURN_OP_HELPER(                           \
-      _VELOX_USER_RETURN_IMPL, expr1, expr2, op, ##__VA_ARGS__)
+      ::facebook::velox::Status::UserError, expr1, expr2, op, ##__VA_ARGS__)
 
 // For all below macros, an additional message can be passed using a
 // format string and arguments, as with `fmt::format`.

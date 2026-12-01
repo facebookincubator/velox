@@ -15,16 +15,15 @@
  */
 #pragma once
 
-#include <folly/FixedString.h>
+#include <string_view>
 
 /// Error codes for Spark error conditions, as defined in Spark's
 /// common/utils/src/main/resources/error/error-conditions.json. Each code is
 /// "SPARK:<condition>". The "SPARK:" prefix tells them apart from the error
-/// codes of other engines.
+/// codes of other engines. See SparkErrors.h for how to use and add them.
 namespace facebook::velox::functions::sparksql::spark_error_code {
 
 /// Spark error condition DIVIDE_BY_ZERO.
-inline constexpr auto kDivideByZero =
-    folly::makeFixedString("SPARK:DIVIDE_BY_ZERO");
+inline constexpr std::string_view kDivideByZero = "SPARK:DIVIDE_BY_ZERO";
 
 } // namespace facebook::velox::functions::sparksql::spark_error_code

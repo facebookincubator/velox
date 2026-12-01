@@ -16,16 +16,31 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/Status.h"
 #include "velox/functions/sparksql/SparkErrorCodes.h"
 
-/// Helpers for Spark functions to report errors that map to a Spark error
-/// condition. The condition is attached to the error as an error code from
-/// SparkErrorCodes.h, e.g. "SPARK:DIVIDE_BY_ZERO". The error message is
-/// unchanged. Engines such as Gluten use the error code to raise the matching
-/// Spark exception.
+/// Macros for Spark functions to report an error that Spark raises with an
+/// error condition from error-conditions.json, e.g. DIVIDE_BY_ZERO. They work
+/// like the VELOX_USER_RETURN* macros in Status.h and also attach the condition
+/// to the returned Status as the error code "SPARK:<condition>". The code stays
+/// on the error when it is thrown, so engines such as Gluten can raise the
+/// matching Spark exception without parsing the message.
+///
+/// Use them instead of VELOX_USER_RETURN* when Spark raises the error with a
+/// condition, and document the code in the function's entry in
+/// velox/docs/functions/spark. Other user errors keep using VELOX_USER_RETURN*.
+///
+/// To add a code, add a constant k<Condition> with the value
+/// "SPARK:<CONDITION>" to SparkErrorCodes.h. The macros take the constant's
+/// name. For example, CheckedDivideFunction reports DIVIDE_BY_ZERO with:
+///
+///   SPARK_USER_RETURN_EQ(kDivideByZero, b, 0, "division by zero");
+///
+/// To check another comparison, add a macro in the same way as
+/// SPARK_USER_RETURN_EQ.
 
 namespace facebook::velox::functions::sparksql::detail {
 
@@ -33,46 +48,27 @@ namespace facebook::velox::functions::sparksql::detail {
 /// Without a message (error details are skipped, e.g. under TRY), no code is
 /// attached to keep TRY cheap.
 struct SparkUserError {
-  const char* errorCode;
+  std::string_view errorCode;
 
   Status operator()() const {
     return Status::UserError();
   }
 
   Status operator()(std::string message) const {
-    return Status::UserError(std::move(message)).withErrorCode(errorCode);
+    return Status::UserError(std::move(message))
+        .withErrorCode(std::string(errorCode));
   }
 };
 
 } // namespace facebook::velox::functions::sparksql::detail
 
-/// Same as _VELOX_USER_RETURN_IMPL, but sets 'errorCode', one of the
-/// spark_error_code constants.
-#define _SPARK_USER_RETURN_IMPL(errorCode, expr, exprStr, ...)        \
-  _VELOX_RETURN_IMPL(                                                 \
-      expr,                                                           \
-      exprStr,                                                        \
-      ::facebook::velox::functions::sparksql::detail::SparkUserError{ \
-          (errorCode).c_str()},                                       \
-      ##__VA_ARGS__)
+#define _SPARK_USER_ERROR(errorCode)                                    \
+  ::facebook::velox::functions::sparksql::detail::SparkUserError {      \
+    ::facebook::velox::functions::sparksql::spark_error_code::errorCode \
+  }
 
-#define _SPARK_USER_RETURN_OP(errorCode, expr1, expr2, op, user_fmt, ...) \
-  _SPARK_USER_RETURN_IMPL(                                                \
-      errorCode,                                                          \
-      (expr1)op(expr2),                                                   \
-      #expr1 " " #op " " #expr2,                                          \
-      "({} vs. {}) " user_fmt,                                            \
-      expr1,                                                              \
-      expr2,                                                              \
-      ##__VA_ARGS__)
-
-/// Returns a user error Status with 'errorCode' (a spark_error_code constant)
-/// if 'expr' is true. An error message can be passed as with
-/// VELOX_USER_RETURN.
-#define SPARK_USER_RETURN(errorCode, expr, ...) \
-  _SPARK_USER_RETURN_IMPL(errorCode, expr, #expr, ##__VA_ARGS__)
-
-/// Same as VELOX_USER_RETURN_EQ(e1, e2, user_fmt, ...) but sets 'errorCode' (a
-/// spark_error_code constant). A message format string is required.
-#define SPARK_USER_RETURN_EQ(errorCode, e1, e2, user_fmt, ...) \
-  _SPARK_USER_RETURN_OP(errorCode, e1, e2, ==, user_fmt, ##__VA_ARGS__)
+/// Same as VELOX_USER_RETURN_EQ(e1, e2, ...), but sets the error code
+/// 'errorCode', the name of a constant in SparkErrorCodes.h.
+#define SPARK_USER_RETURN_EQ(errorCode, e1, e2, ...) \
+  _VELOX_RETURN_OP_HELPER(                           \
+      _SPARK_USER_ERROR(errorCode), e1, e2, ==, ##__VA_ARGS__)

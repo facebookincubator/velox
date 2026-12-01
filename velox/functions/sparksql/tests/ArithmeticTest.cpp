@@ -277,7 +277,8 @@ class ArithmeticTest : public SparkFunctionBaseTest {
       const std::string& func,
       const std::optional<T> a,
       const std::optional<T> b,
-      const std::string& errorMessage) {
+      const std::string& errorMessage,
+      const std::optional<std::string_view>& errorCode = std::nullopt) {
     auto res = evaluateOnce<T>(fmt::format("try({}(c0, c1))", func), a, b);
     ASSERT_TRUE(!res.has_value());
     try {
@@ -286,6 +287,11 @@ class ArithmeticTest : public SparkFunctionBaseTest {
     } catch (const std::exception& e) {
       ASSERT_TRUE(
           std::string(e.what()).find(errorMessage) != std::string::npos);
+      if (errorCode.has_value()) {
+        const auto* userError = dynamic_cast<const VeloxUserError*>(&e);
+        ASSERT_NE(userError, nullptr);
+        ASSERT_EQ(userError->errorCode(), errorCode.value());
+      }
     }
   }
 
@@ -301,8 +307,10 @@ class ArithmeticTest : public SparkFunctionBaseTest {
   void assertErrorForCheckedDivide(
       const std::optional<T> a,
       const std::optional<T> b,
-      const std::string& errorMessage) {
-    assertErrorForCheckedArithmetic("checked_divide", a, b, errorMessage);
+      const std::string& errorMessage,
+      const std::optional<std::string_view>& errorCode = std::nullopt) {
+    assertErrorForCheckedArithmetic(
+        "checked_divide", a, b, errorMessage, errorCode);
   }
 
   template <typename T>
@@ -1030,31 +1038,37 @@ TEST_F(ArithmeticTest, tryArithmeticKeepsArgumentErrors) {
 }
 
 TEST_F(ArithmeticTest, checkedDivide) {
-  assertErrorForCheckedDivide<int32_t>(1, 0, "division by zero");
-  // Division by zero carries the Spark error condition as the error code.
-  // Errors not yet mapped to a Spark condition keep the default code.
-  VELOX_ASSERT_USER_THROW_CODE(
-      checkedDivide<int32_t>(1, 0),
-      spark_error_code::kDivideByZero,
-      "division by zero");
-  VELOX_ASSERT_USER_THROW_CODE(
-      checkedDivide<double>(1.0, 0.0),
-      spark_error_code::kDivideByZero,
-      "division by zero");
-  VELOX_ASSERT_USER_THROW_CODE(
-      checkedDivide<int32_t>(INT32_MIN, -1),
-      error_code::kInvalidArgument,
-      "Arithmetic overflow: -2147483648 / -1");
-  assertErrorForCheckedDivide<int8_t>(
-      INT8_MIN, -1, "Arithmetic overflow: -128 / -1");
-  assertErrorForCheckedDivide<int16_t>(
-      INT16_MIN, -1, "Arithmetic overflow: -32768 / -1");
+  // Division by zero reports the Spark error condition as the error code.
+  // Overflow is not mapped to a Spark condition and keeps the default code.
   assertErrorForCheckedDivide<int32_t>(
-      INT32_MIN, -1, "Arithmetic overflow: -2147483648 / -1");
+      1, 0, "division by zero", spark_error_code::kDivideByZero);
+  assertErrorForCheckedDivide<double>(
+      1.0, 0.0, "division by zero", spark_error_code::kDivideByZero);
+  const std::string_view invalidArgument = error_code::kInvalidArgument.c_str();
+  assertErrorForCheckedDivide<int8_t>(
+      INT8_MIN, -1, "Arithmetic overflow: -128 / -1", invalidArgument);
+  assertErrorForCheckedDivide<int16_t>(
+      INT16_MIN, -1, "Arithmetic overflow: -32768 / -1", invalidArgument);
+  assertErrorForCheckedDivide<int32_t>(
+      INT32_MIN, -1, "Arithmetic overflow: -2147483648 / -1", invalidArgument);
   assertErrorForCheckedDivide<int64_t>(
-      INT64_MIN, -1, "Arithmetic overflow: -9223372036854775808 / -1");
+      INT64_MIN,
+      -1,
+      "Arithmetic overflow: -9223372036854775808 / -1",
+      invalidArgument);
   EXPECT_EQ(checkedDivide<float>(kInf, 1), kInf);
   EXPECT_EQ(checkedDivide<double>(kInfDouble, 1), kInfDouble);
+
+  // AND evaluates checked_divide with errors captured and raises the captured
+  // error when no other conjunct is false. The captured error keeps the code.
+  const std::optional<int32_t> one = 1;
+  const std::optional<int32_t> zero = 0;
+  const std::optional<bool> isTrue = true;
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluateOnce<bool>(
+          "equalto(checked_divide(c0, c1), c0) and c2", one, zero, isTrue),
+      spark_error_code::kDivideByZero,
+      "division by zero");
 }
 
 TEST_F(ArithmeticTest, checkedDiv) {
