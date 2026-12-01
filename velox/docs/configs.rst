@@ -1677,20 +1677,21 @@ Note: These configurations are experimental and subject to change.
      - bool
      - true
      - If true, enable cuDF. By default, it is enabled if compiled with cuDF.
-       A query may override it, in which case it has to be set in two places:
-       the query config, which the cuDF driver adapter reads, and the
-       connector session properties of each catalog the query reads, which is
-       where the cuDF connectors read it. A connector is handed only its own
-       catalog's session properties and never the query config, so a catalog
-       without an entry falls back to this process-wide value. Setting the
-       query config alone therefore only does what the query asked for while
-       this value agrees with it. A query that sets the query config to false
-       where this value is true fails with a user error naming the catalog,
-       since the cuDF connectors would hand GPU vectors to the CPU operators
-       the rest of the query is compiled from; a scan the connector reads on
-       the CPU anyway, for an unsupported type or filter, still runs. A query
-       that sets the query config to true where this value is false runs on
-       the GPU but reads its tables on the CPU.
+       A query may override it, and then has to set it in two places:
+
+       * the query config, which the cuDF driver adapter reads, and
+       * the connector session properties of each catalog the query reads,
+         which is where the cuDF connectors read it. A catalog without an
+         entry falls back to this process-wide value.
+
+       If the two resolve to different values for a catalog:
+
+       * Query config false, catalog true: the query fails with a user error
+         naming the catalog, since the cuDF connectors would hand GPU vectors
+         to CPU operators. A scan the connector reads on the CPU anyway, for
+         an unsupported type or filter, still runs.
+       * Query config true, catalog false: the query runs on the GPU but reads
+         that catalog's tables on the CPU.
    * - cudf.memory_resource
      - string
      - async
@@ -1751,6 +1752,11 @@ Reader options map to `libcudf parquet_reader_options <https://docs.rapids.ai/ap
      - Type
      - Default Value
      - Description
+   * - cudf.enabled (see Cudf-specific Configuration)
+     - cudf.enabled
+     - bool
+     - the process-wide cudf.enabled
+     - Whether the cuDF connectors read this catalog on the GPU. A query that overrides ``cudf.enabled`` has to set this session property to the same value as its query config; see ``cudf.enabled`` above.
    * - cudf.hive.use-buffered-input
      - cudf.hive.use_buffered_input
      - bool
