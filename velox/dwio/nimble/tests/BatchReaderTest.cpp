@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include <folly/system/HardwareConcurrency.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <array>
 #include <atomic>
@@ -63,6 +64,7 @@
 #include "velox/dwio/nimble/tablet/BlockCache.h"
 #include "velox/dwio/nimble/tablet/TabletReader.h"
 #include "velox/dwio/nimble/tablet/tests/TabletTestUtils.h"
+#include "velox/dwio/nimble/tests/HybridFlatMapGroup.h"
 #include "velox/dwio/nimble/tests/SharedDictionaryTestUtils.h"
 #include "velox/dwio/nimble/writer/Writer.h"
 #include "velox/type/CppToType.h"
@@ -632,6 +634,8 @@ class BatchReaderTest : public ::testing::TestWithParam<TestParam> {
   void verifyFlatMapNullValuesThenNonNullAcrossChunks();
 
   void verifyFlatMapAllNullValuesAcrossChunks();
+
+  void verifyHybridFlatMapNullAndEmptyMaps();
 
   nimble::WriterOptions createFlatMapWriterOptions() const {
     nimble::WriterOptions options;
@@ -1503,9 +1507,13 @@ nimble::EncodingLayout makeFsstEncodingLayout() {
       {},
       nimble::CompressionType::Uncompressed,
       {nimble::EncodingLayout{
-          nimble::EncodingType::Trivial,
-          {},
-          nimble::CompressionType::Uncompressed}}};
+           nimble::EncodingType::Trivial,
+           {},
+           nimble::CompressionType::Uncompressed},
+       nimble::EncodingLayout{
+           nimble::EncodingType::Trivial,
+           {},
+           nimble::CompressionType::Uncompressed}}};
 }
 
 // A StripeGroup metadata format: a layout, and for kStreamMajor whether it uses
@@ -5112,6 +5120,93 @@ TEST_P(BatchReaderChunkedTest, flatMapAllNullValuesAcrossChunks) {
   verifyFlatMapAllNullValuesAcrossChunks();
 }
 
+void BatchReaderTest::verifyHybridFlatMapNullAndEmptyMaps() {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  const auto makeStripe = [&](const std::vector<std::string>& maps) {
+    return vectorMaker.rowVector(
+        {"hybrid_map"},
+        {vectorMaker.mapVectorFromJson<int32_t, int64_t>(maps)});
+  };
+  constexpr int32_t kNumRows{20};
+  std::vector<std::string> manyMaps;
+  manyMaps.reserve(kNumRows);
+  for (int32_t row = 0; row < kNumRows; ++row) {
+    manyMaps.push_back(row % 3 == 0 ? "null" : fmt::format("{{1: {}}}", row));
+  }
+  manyMaps[1] = "{1: null}";
+  manyMaps[2] = "{1: 2, 7: 72}";
+  // Key 7 is in Default. Both groups have keys in every stripe.
+  const std::vector<velox::VectorPtr> stripes{
+      makeStripe({"{1: 10, 7: 70}", "null", "{}", "{2: null}"}),
+      makeStripe(manyMaps),
+  };
+
+  auto writerOptions = createFlatMapWriterOptions();
+  writerOptions.hybridFlatMapColumns.emplace(
+      "hybrid_map",
+      nimble::test::makeHybridFlatMap(
+          nimble::ScalarKind::Int32,
+          {{"1", "2"}},
+          nimble::HybridFlatMap::KeyPresenceMode::kBitmap));
+  // With chunking on, the last stripe's nulls stream and explicit group
+  // value stream exceed this size and split into several chunks.
+  writerOptions.maxStreamChunkRawSize = 16;
+  const auto file = nimble::test::createNimbleFile(
+      *rootPool_, stripes, std::move(writerOptions));
+
+  auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+  auto tablet = nimble::TabletReader::create(
+      readFile, leafPool_.get(), makeTestTabletOptions(leafPool_.get()));
+  ASSERT_EQ(tablet->stripeCount(), stripes.size());
+
+  auto reader = createBatchReader(readFile, *leafPool_);
+  const auto& hybridMap =
+      reader->schema()->asRow().childAt(0)->asHybridFlatMap();
+  ASSERT_EQ(hybridMap.groupCount(), 2);
+  EXPECT_THAT(hybridMap.groupAt(0).groupKeys, testing::ElementsAre("1", "2"));
+  EXPECT_THAT(hybridMap.defaultGroup().groupKeys, testing::ElementsAre("7"));
+
+  velox::VectorPtr result;
+  for (const auto& expected : stripes) {
+    ASSERT_TRUE(reader->next(expected->size(), result));
+    ASSERT_EQ(result->size(), expected->size());
+    for (velox::vector_size_t row = 0; row < expected->size(); ++row) {
+      EXPECT_TRUE(vectorEquals(expected, result, row))
+          << "Mismatch at row " << row;
+    }
+  }
+  EXPECT_FALSE(reader->next(1, result));
+
+  if (enableChunking()) {
+    const auto stripeId = tablet->stripeIdentifier(tablet->stripeCount() - 1);
+    const auto countChunks = [&](const nimble::StreamDescriptor& descriptor) {
+      const std::vector<uint32_t> streamIds{descriptor.offset()};
+      auto streamLoaders = tablet->load(stripeId, streamIds);
+      nimble::InMemoryChunkedStream chunkedStream{
+          *leafPool_, std::move(streamLoaders[0])};
+      uint32_t numChunks{0};
+      while (chunkedStream.hasNext()) {
+        chunkedStream.nextChunk();
+        ++numChunks;
+      }
+      return numChunks;
+    };
+    EXPECT_GT(countChunks(hybridMap.nullsDescriptor()), 1);
+    EXPECT_GT(
+        countChunks(
+            hybridMap.groupAt(0).valueType->asScalar().scalarDescriptor()),
+        1);
+  }
+}
+
+TEST_P(BatchReaderTest, hybridFlatMapNullAndEmptyMaps) {
+  verifyHybridFlatMapNullAndEmptyMaps();
+}
+
+TEST_P(BatchReaderChunkedTest, hybridFlatMapNullAndEmptyMaps) {
+  verifyHybridFlatMapNullAndEmptyMaps();
+}
+
 // Verify mixed in-map streams: some keys present in all rows (all-true,
 // skipped), some keys present in only some rows (not all-true, written).
 TEST_P(BatchReaderTest, flatMapSkipAllTrueInMapStreamMixed) {
@@ -7075,7 +7170,7 @@ TEST_P(BatchReaderTest, rangeReads) {
   });
 }
 
-TEST_P(BatchReaderTest, DISABLED_testScalarFieldLifeCycle) {
+TEST_P(BatchReaderTest, testScalarFieldLifeCycle) {
   const auto testScalarFieldLifeCycle =
       [&](const std::shared_ptr<const velox::RowType> schema,
           int32_t batchSize,
@@ -7085,18 +7180,21 @@ TEST_P(BatchReaderTest, DISABLED_testScalarFieldLifeCycle) {
         EXPECT_TRUE(reader->next(batchSize, result));
         // Hold the reference to values Buffers
         auto child = result->as<velox::RowVector>()->childAt(0);
-        velox::BaseVector* rowPtr = result.get();
         velox::Buffer* rawNulls = child->nulls().get();
         velox::BufferPtr values = child->values();
         // Reset the child so that it can be reused
         child.reset();
+
+        // Observe the RowVector without owning it, so the reader can still
+        // reuse it. The pointer expires when the RowVector is destroyed.
+        std::weak_ptr<velox::BaseVector> row = result;
         EXPECT_TRUE(reader->next(batchSize, result));
         child = result->as<velox::RowVector>()->childAt(0);
         if (rawNulls && child->nulls().get()) {
           EXPECT_EQ(rawNulls, child->nulls().get());
         }
         EXPECT_NE(values.get(), child->values().get());
-        EXPECT_EQ(rowPtr, result.get());
+        EXPECT_EQ(row.lock().get(), result.get());
 
         // Hold the reference to NULL buffer
         velox::BufferPtr nulls = child->nulls();
@@ -7108,7 +7206,7 @@ TEST_P(BatchReaderTest, DISABLED_testScalarFieldLifeCycle) {
           EXPECT_NE(nulls.get(), child->nulls().get());
         }
         EXPECT_EQ(rawValues, child->values().get());
-        EXPECT_EQ(rowPtr, result.get());
+        EXPECT_EQ(row.lock().get(), result.get());
 
         rawNulls = nulls.get();
         // Don't release the child ScalarVector to row vector. With
@@ -7117,7 +7215,7 @@ TEST_P(BatchReaderTest, DISABLED_testScalarFieldLifeCycle) {
         EXPECT_TRUE(reader->next(batchSize, result));
         auto child1 = result->as<velox::RowVector>()->childAt(0);
         EXPECT_NE(child, child1);
-        EXPECT_NE(rowPtr, result.get());
+        EXPECT_NE(row.lock().get(), result.get());
       };
 
   const uint32_t seed = FLAGS_reader_tests_seed > 0 ? FLAGS_reader_tests_seed
