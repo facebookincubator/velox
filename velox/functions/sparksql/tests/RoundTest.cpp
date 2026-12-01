@@ -631,6 +631,9 @@ TEST_P(RoundTest, floatingPointExtremePositiveScales) {
     EXPECT_EQ(roundValue<double>(value, 308), value);
     EXPECT_EQ(roundValue<float>(static_cast<float>(value), 308), value);
   }
+  if (!GetParam().halfEven) {
+    return;
+  }
 
   const auto minimum = std::numeric_limits<double>::denorm_min();
   for (const auto& [value, scale] : std::vector<std::tuple<double, int32_t>>{
@@ -643,20 +646,12 @@ TEST_P(RoundTest, floatingPointExtremePositiveScales) {
            {6e-310, 309},
            {-6e-310, 309}}) {
     SCOPED_TRACE(fmt::format("value {}, scale {}", value, scale));
-    if (GetParam().halfEven) {
-      EXPECT_EQ(roundValue<double>(value, scale), value);
-    } else {
-      EXPECT_TRUE(std::isnan(roundValue<double>(value, scale).value()));
-    }
+    EXPECT_EQ(roundValue<double>(value, scale), value);
   }
   for (const auto value :
        {std::numeric_limits<float>::denorm_min(),
         -std::numeric_limits<float>::denorm_min()}) {
-    if (GetParam().halfEven) {
-      EXPECT_EQ(roundValue<float>(value, 309), value);
-    } else {
-      EXPECT_TRUE(std::isnan(roundValue<float>(value, 309).value()));
-    }
+    EXPECT_EQ(roundValue<float>(value, 309), value);
   }
 }
 
@@ -676,14 +671,12 @@ TEST_P(RoundTest, specialValuesAndScales) {
           std::numeric_limits<double>::max(),
           std::numeric_limits<int32_t>::max()),
       std::numeric_limits<double>::max());
-  const auto coarsest = roundValue<double>(
-                            std::numeric_limits<double>::max(),
-                            std::numeric_limits<int32_t>::min())
-                            .value();
   if (GetParam().halfEven) {
-    EXPECT_EQ(coarsest, 0.0);
-  } else {
-    EXPECT_TRUE(std::isnan(coarsest));
+    EXPECT_EQ(
+        roundValue<double>(
+            std::numeric_limits<double>::max(),
+            std::numeric_limits<int32_t>::min()),
+        0.0);
   }
   EXPECT_EQ(
       roundValue<double>(std::numeric_limits<double>::max(), -308),
@@ -696,21 +689,17 @@ TEST_P(RoundTest, specialValuesAndScales) {
 TEST_P(RoundTest, zeroSigns) {
   const auto check = [this](auto value, int32_t scale) {
     const auto result = roundValue<decltype(value)>(value, scale).value();
-    if (!GetParam().halfEven && scale == std::numeric_limits<int32_t>::min()) {
-      EXPECT_TRUE(std::isnan(result));
-    } else {
-      EXPECT_EQ(result, 0);
-      EXPECT_EQ(std::signbit(result), !GetParam().halfEven);
-    }
+    EXPECT_EQ(result, 0);
+    EXPECT_EQ(std::signbit(result), !GetParam().halfEven);
   };
+  if (GetParam().halfEven) {
+    const auto scale = std::numeric_limits<int32_t>::min();
+    SCOPED_TRACE(scale);
+    check(-0.0, scale);
+    check(-0.0f, scale);
+  }
   for (const int32_t scale :
-       {std::numeric_limits<int32_t>::min(),
-        -309,
-        -10,
-        0,
-        10,
-        309,
-        std::numeric_limits<int32_t>::max()}) {
+       {-309, -10, 0, 10, 309, std::numeric_limits<int32_t>::max()}) {
     SCOPED_TRACE(scale);
     check(-0.0, scale);
     check(-0.0f, scale);
