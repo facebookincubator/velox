@@ -23,7 +23,6 @@
 /// codes of other engines. See SparkErrors.h for how to use and add them.
 namespace facebook::velox::functions::sparksql::spark_error_code {
 
-/// Spark error condition DIVIDE_BY_ZERO.
 inline constexpr std::string_view kDivideByZero = "SPARK:DIVIDE_BY_ZERO";
 
 } // namespace facebook::velox::functions::sparksql::spark_error_code

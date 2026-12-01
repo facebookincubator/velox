@@ -35,12 +35,12 @@
 ///
 /// To add a code, add a constant k<Condition> with the value
 /// "SPARK:<CONDITION>" to SparkErrorCodes.h. The macros take the constant's
-/// name. For example, CheckedDivideFunction reports DIVIDE_BY_ZERO with:
+/// name as their first argument, followed by the arguments of the matching
+/// VELOX_USER_RETURN* macro: SPARK_USER_RETURN, SPARK_USER_RETURN_EQ, _NE,
+/// _GT, _GE, _LT and _LE. For example, CheckedDivideFunction reports
+/// DIVIDE_BY_ZERO with:
 ///
 ///   SPARK_USER_RETURN_EQ(kDivideByZero, b, 0, "division by zero");
-///
-/// To check another comparison, add a macro in the same way as
-/// SPARK_USER_RETURN_EQ.
 
 namespace facebook::velox::functions::sparksql::detail {
 
@@ -67,8 +67,23 @@ struct SparkUserError {
     ::facebook::velox::functions::sparksql::spark_error_code::errorCode \
   }
 
-/// Same as VELOX_USER_RETURN_EQ(e1, e2, ...), but sets the error code
-/// 'errorCode', the name of a constant in SparkErrorCodes.h.
+#define _SPARK_USER_RETURN_OP(errorCode, e1, e2, op, ...) \
+  _VELOX_RETURN_OP_HELPER(                                \
+      _SPARK_USER_ERROR(errorCode), e1, e2, op, ##__VA_ARGS__)
+
+/// Same as VELOX_USER_RETURN*(...), but sets the error code 'errorCode', the
+/// name of a constant in SparkErrorCodes.h.
+#define SPARK_USER_RETURN(errorCode, expr, ...) \
+  _VELOX_RETURN_IMPL(expr, #expr, _SPARK_USER_ERROR(errorCode), ##__VA_ARGS__)
 #define SPARK_USER_RETURN_EQ(errorCode, e1, e2, ...) \
-  _VELOX_RETURN_OP_HELPER(                           \
-      _SPARK_USER_ERROR(errorCode), e1, e2, ==, ##__VA_ARGS__)
+  _SPARK_USER_RETURN_OP(errorCode, e1, e2, ==, ##__VA_ARGS__)
+#define SPARK_USER_RETURN_NE(errorCode, e1, e2, ...) \
+  _SPARK_USER_RETURN_OP(errorCode, e1, e2, !=, ##__VA_ARGS__)
+#define SPARK_USER_RETURN_GT(errorCode, e1, e2, ...) \
+  _SPARK_USER_RETURN_OP(errorCode, e1, e2, >, ##__VA_ARGS__)
+#define SPARK_USER_RETURN_GE(errorCode, e1, e2, ...) \
+  _SPARK_USER_RETURN_OP(errorCode, e1, e2, >=, ##__VA_ARGS__)
+#define SPARK_USER_RETURN_LT(errorCode, e1, e2, ...) \
+  _SPARK_USER_RETURN_OP(errorCode, e1, e2, <, ##__VA_ARGS__)
+#define SPARK_USER_RETURN_LE(errorCode, e1, e2, ...) \
+  _SPARK_USER_RETURN_OP(errorCode, e1, e2, <=, ##__VA_ARGS__)
