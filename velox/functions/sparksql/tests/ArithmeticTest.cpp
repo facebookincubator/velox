@@ -278,21 +278,13 @@ class ArithmeticTest : public SparkFunctionBaseTest {
       const std::optional<T> a,
       const std::optional<T> b,
       const std::string& errorMessage,
-      const std::optional<std::string_view>& errorCode = std::nullopt) {
+      std::string_view errorCode = error_code::kInvalidArgument.c_str()) {
     auto res = evaluateOnce<T>(fmt::format("try({}(c0, c1))", func), a, b);
     ASSERT_TRUE(!res.has_value());
-    try {
-      evaluateOnce<T>(fmt::format("{}(c0, c1)", func), a, b);
-      FAIL() << "Expected an error";
-    } catch (const std::exception& e) {
-      ASSERT_TRUE(
-          std::string(e.what()).find(errorMessage) != std::string::npos);
-      if (errorCode.has_value()) {
-        const auto* userError = dynamic_cast<const VeloxUserError*>(&e);
-        ASSERT_NE(userError, nullptr);
-        ASSERT_EQ(userError->errorCode(), errorCode.value());
-      }
-    }
+    VELOX_ASSERT_USER_THROW_CODE(
+        evaluateOnce<T>(fmt::format("{}(c0, c1)", func), a, b),
+        errorCode,
+        errorMessage);
   }
 
   template <typename T>
@@ -308,7 +300,7 @@ class ArithmeticTest : public SparkFunctionBaseTest {
       const std::optional<T> a,
       const std::optional<T> b,
       const std::string& errorMessage,
-      const std::optional<std::string_view>& errorCode = std::nullopt) {
+      std::string_view errorCode = error_code::kInvalidArgument.c_str()) {
     assertErrorForCheckedArithmetic(
         "checked_divide", a, b, errorMessage, errorCode);
   }
@@ -1044,18 +1036,14 @@ TEST_F(ArithmeticTest, checkedDivide) {
       1, 0, "division by zero", spark_error_code::kDivideByZero);
   assertErrorForCheckedDivide<double>(
       1.0, 0.0, "division by zero", spark_error_code::kDivideByZero);
-  const std::string_view invalidArgument = error_code::kInvalidArgument.c_str();
   assertErrorForCheckedDivide<int8_t>(
-      INT8_MIN, -1, "Arithmetic overflow: -128 / -1", invalidArgument);
+      INT8_MIN, -1, "Arithmetic overflow: -128 / -1");
   assertErrorForCheckedDivide<int16_t>(
-      INT16_MIN, -1, "Arithmetic overflow: -32768 / -1", invalidArgument);
+      INT16_MIN, -1, "Arithmetic overflow: -32768 / -1");
   assertErrorForCheckedDivide<int32_t>(
-      INT32_MIN, -1, "Arithmetic overflow: -2147483648 / -1", invalidArgument);
+      INT32_MIN, -1, "Arithmetic overflow: -2147483648 / -1");
   assertErrorForCheckedDivide<int64_t>(
-      INT64_MIN,
-      -1,
-      "Arithmetic overflow: -9223372036854775808 / -1",
-      invalidArgument);
+      INT64_MIN, -1, "Arithmetic overflow: -9223372036854775808 / -1");
   EXPECT_EQ(checkedDivide<float>(kInf, 1), kInf);
   EXPECT_EQ(checkedDivide<double>(kInfDouble, 1), kInfDouble);
 
