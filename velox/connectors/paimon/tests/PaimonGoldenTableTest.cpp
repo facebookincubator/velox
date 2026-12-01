@@ -24,6 +24,7 @@
 #include <folly/json.h>
 #include <gtest/gtest.h>
 
+#include "velox/common/encode/Base64.h"
 #include "velox/connectors/ConnectorRegistry.h"
 #include "velox/connectors/paimon/PaimonColumnHandle.h"
 #include "velox/connectors/paimon/PaimonConnector.h"
@@ -36,6 +37,7 @@
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/exec/tests/utils/QueryAssertions.h"
 #include "velox/type/fbhive/HiveTypeParser.h"
+#include "velox/vector/ComplexVector.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
@@ -50,8 +52,118 @@ folly::dynamic readJson(const std::string& path) {
   return folly::parseJson(contents.str());
 }
 
+// Returns 'type' with each map replaced by an array of its (key, value)
+// entries, whose order comparisons of maps ignore.
+TypePtr entryArrays(const TypePtr& type) {
+  switch (type->kind()) {
+    case TypeKind::MAP:
+      return ARRAY(ROW(
+          {{"key", entryArrays(type->childAt(0))},
+           {"value", entryArrays(type->childAt(1))}}));
+    case TypeKind::ARRAY:
+      return ARRAY(entryArrays(type->childAt(0)));
+    case TypeKind::ROW: {
+      const auto& rowType = type->asRow();
+      std::vector<TypePtr> children;
+      children.reserve(rowType.size());
+      for (const auto& child : rowType.children()) {
+        children.emplace_back(entryArrays(child));
+      }
+      return ROW(
+          std::vector<std::string>(rowType.names()), std::move(children));
+    }
+    case TypeKind::BOOLEAN:
+    case TypeKind::TINYINT:
+    case TypeKind::SMALLINT:
+    case TypeKind::INTEGER:
+    case TypeKind::BIGINT:
+    case TypeKind::HUGEINT:
+    case TypeKind::REAL:
+    case TypeKind::DOUBLE:
+    case TypeKind::VARCHAR:
+    case TypeKind::VARBINARY:
+    case TypeKind::TIMESTAMP:
+    case TypeKind::UNKNOWN:
+    case TypeKind::FUNCTION:
+    case TypeKind::OPAQUE:
+    case TypeKind::INVALID:
+      return type;
+    default:
+      VELOX_FAIL("Unknown TypeKind: {}", static_cast<int>(type->kind()));
+  }
+}
+
+// Returns 'vector', a vector whose maps, arrays and rows are flat, with each
+// map replaced by an array of its (key, value) entries.
+VectorPtr entryArrays(const VectorPtr& vector) {
+  auto* pool = vector->pool();
+  switch (vector->typeKind()) {
+    case TypeKind::MAP: {
+      const auto* map = vector->asChecked<MapVector>();
+      std::vector<VectorPtr> fields{
+          entryArrays(map->mapKeys()), entryArrays(map->mapValues())};
+      const auto size = fields[0]->size();
+      const auto entryType =
+          ROW({{"key", fields[0]->type()}, {"value", fields[1]->type()}});
+      auto entries = std::make_shared<RowVector>(
+          pool, entryType, /*nulls=*/nullptr, size, std::move(fields));
+      return std::make_shared<ArrayVector>(
+          pool,
+          entryArrays(vector->type()),
+          map->nulls(),
+          map->size(),
+          map->offsets(),
+          map->sizes(),
+          std::move(entries));
+    }
+    case TypeKind::ARRAY: {
+      const auto* array = vector->asChecked<ArrayVector>();
+      return std::make_shared<ArrayVector>(
+          pool,
+          entryArrays(vector->type()),
+          array->nulls(),
+          array->size(),
+          array->offsets(),
+          array->sizes(),
+          entryArrays(array->elements()));
+    }
+    case TypeKind::ROW: {
+      const auto* row = vector->asChecked<RowVector>();
+      std::vector<VectorPtr> children;
+      children.reserve(row->childrenSize());
+      for (const auto& child : row->children()) {
+        children.emplace_back(entryArrays(child));
+      }
+      return std::make_shared<RowVector>(
+          pool,
+          entryArrays(vector->type()),
+          row->nulls(),
+          row->size(),
+          std::move(children));
+    }
+    case TypeKind::BOOLEAN:
+    case TypeKind::TINYINT:
+    case TypeKind::SMALLINT:
+    case TypeKind::INTEGER:
+    case TypeKind::BIGINT:
+    case TypeKind::HUGEINT:
+    case TypeKind::REAL:
+    case TypeKind::DOUBLE:
+    case TypeKind::VARCHAR:
+    case TypeKind::VARBINARY:
+    case TypeKind::TIMESTAMP:
+    case TypeKind::UNKNOWN:
+    case TypeKind::FUNCTION:
+    case TypeKind::OPAQUE:
+    case TypeKind::INVALID:
+      return vector;
+    default:
+      VELOX_FAIL("Unknown TypeKind: {}", static_cast<int>(vector->typeKind()));
+  }
+}
+
 // Returns the value of 'json', a value of expected.json, as a Variant of
-// 'type'.
+// 'type', with maps as entryArrays() returns them.
 Variant toVariant(const folly::dynamic& json, const TypePtr& type) {
   if (json.isNull()) {
     return Variant::null(type->kind());
@@ -73,6 +185,8 @@ Variant toVariant(const folly::dynamic& json, const TypePtr& type) {
       return Variant(json.asDouble());
     case TypeKind::VARCHAR:
       return Variant(json.asString());
+    case TypeKind::VARBINARY:
+      return Variant::binary(encoding::Base64::decode(json.asString()));
     case TypeKind::ARRAY: {
       std::vector<Variant> elements;
       for (const auto& element : json) {
@@ -81,13 +195,14 @@ Variant toVariant(const folly::dynamic& json, const TypePtr& type) {
       return Variant::array(std::move(elements));
     }
     case TypeKind::MAP: {
-      std::map<Variant, Variant> entries;
+      std::vector<Variant> entries;
       for (const auto& entry : json) {
-        entries.emplace(
-            toVariant(entry[0], type->childAt(0)),
-            toVariant(entry[1], type->childAt(1)));
+        entries.emplace_back(
+            Variant::row(
+                {toVariant(entry[0], type->childAt(0)),
+                 toVariant(entry[1], type->childAt(1))}));
       }
-      return Variant::map(std::move(entries));
+      return Variant::array(std::move(entries));
     }
     case TypeKind::ROW: {
       std::vector<Variant> children;
@@ -192,8 +307,8 @@ class PaimonGoldenTableTest : public exec::test::HiveConnectorTestBase {
     HiveConnectorTestBase::TearDown();
   }
 
-  // Reads all columns of 'golden' with Velox and compares the rows with what
-  // Paimon Java read.
+  // Reads all columns of 'golden' with Velox and compares the rows, and the
+  // order of the entries of their maps, with what Paimon Java read.
   void assertGoldenRows(const GoldenTable& golden) {
     connector::ColumnHandleMap assignments;
     for (column_index_t i = 0; i < golden.rowType->size(); ++i) {
@@ -217,7 +332,9 @@ class PaimonGoldenTableTest : public exec::test::HiveConnectorTestBase {
                             .copyResults(pool());
     EXPECT_TRUE(
         exec::test::assertEqualResults(
-            golden.expectedRows, golden.rowType, {result}));
+            golden.expectedRows,
+            entryArrays(golden.rowType),
+            {std::static_pointer_cast<RowVector>(entryArrays(result))}));
   }
 };
 
@@ -237,6 +354,39 @@ TEST_F(PaimonGoldenTableTest, javaTables) {
       "sequence_field",
       // A raw split whose compacted file has a deletion vector.
       "deletion_vectors",
+      // A merge split of an aggregation table with retracts and a key that
+      // has only an UPDATE_BEFORE row.
+      "aggregation",
+      // A merge split of an aggregation table whose DELETE rows replace the
+      // merged row.
+      "aggregation_remove_record_on_delete",
+      // A merge split of an aggregation table whose compaction looks up keys.
+      "aggregation_lookup",
+      // A merge split of an aggregation table whose collection functions order
+      // their results as Java's HashSet and HashMap do, with retracts.
+      "aggregation_collections",
+      // A merge split of an aggregation table whose Roaring bitmaps merge into
+      // arrays, runs and a tree of 64-bit keys, with a single-row key and nulls
+      // that keep a bitmap stored without runOptimize.
+      "aggregation_bitmaps",
+      // A merge split of an aggregation table whose theta and HLL sketches
+      // merge in list, set and HLL modes, of HLL sketches of other lgK and
+      // types, with a single-row key and nulls.
+      "aggregation_sketches",
+      // A merge split of a partial-update table.
+      "partial_update",
+      // A merge split of a partial-update table that skips DELETE and
+      // UPDATE_BEFORE rows, of which the first of a key sets the merged row.
+      "partial_update_ignore_delete",
+      // A merge split of a partial-update table whose DELETE rows replace the
+      // merged row.
+      "partial_update_remove_record_on_delete",
+      // A merge split of a partial-update table with sequence groups, aggregate
+      // functions in them, retracts and a DELETE that removes a key.
+      "partial_update_sequence_group",
+      // A merge split of a partial-update table whose sequence group collects
+      // arrays and merges maps of older rows.
+      "partial_update_collections",
   };
   for (const auto& name : cases) {
     SCOPED_TRACE(name);

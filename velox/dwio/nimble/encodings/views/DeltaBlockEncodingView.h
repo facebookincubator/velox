@@ -51,6 +51,27 @@ class DeltaBlockEncodingView final : public TypedEncodingView<T> {
         "DeltaBlockEncodingView only supports non-bool integral types.");
 
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::DeltaBlock);
+    bind(data);
+  }
+
+  ~DeltaBlockEncodingView() override {
+    this->releaseVectorBuffer(blockOffsets_);
+    this->releaseVectorBuffer(bitWidths_);
+    this->releaseVectorBuffer(blockBases_);
+  }
+
+ private:
+  bool rebindImpl(std::string_view data) final {
+    bind(data);
+    return true;
+  }
+
+  // Reads the block size and the base, bit width and offset of each block of
+  // 'data', the encoding that the view is created over or rebound to. Takes a
+  // new id, so that the read cache of a thread that read the previous encoding
+  // starts over even when the packed data of 'data' lies at the same address.
+  void bind(std::string_view data) {
+    viewId_ = nextViewId();
     const char* pos = data.data() + this->dataOffset_;
     blockSize_ = static_cast<uint16_t>(varint::readVarint32(&pos));
     numBlocks_ = varint::readVarint32(&pos);
@@ -74,16 +95,10 @@ class DeltaBlockEncodingView final : public TypedEncodingView<T> {
     packedData_ = pos;
   }
 
-  ~DeltaBlockEncodingView() override {
-    this->releaseVectorBuffer(blockOffsets_);
-    this->releaseVectorBuffer(bitWidths_);
-    this->releaseVectorBuffer(blockBases_);
-  }
-
- private:
   // Monotonic per-instantiation id. A freed view's address can be reused by a
   // new view, so the pointer is not a safe key for the shared thread-local
-  // cache; a never-reused id disambiguates instances across their lifetimes.
+  // cache; a never-reused id, which the view takes at each binding,
+  // disambiguates views and their bindings.
   static uint64_t nextViewId() {
     static std::atomic_uint64_t counter{1};
     return counter.fetch_add(1, std::memory_order_relaxed);
@@ -176,7 +191,7 @@ class DeltaBlockEncodingView final : public TypedEncodingView<T> {
     }
   }
 
-  const uint64_t viewId_{nextViewId()};
+  uint64_t viewId_{0};
   uint16_t blockSize_{0};
   uint32_t numBlocks_{0};
   Vector<physicalType> blockBases_;

@@ -161,7 +161,11 @@ class Connection:
 
     def end(self) -> None:
         self.send(worker.END, b"")
-        self.test.assertEqual(self.receive(), (worker.END, b""))
+        message_type, payload = self.receive()
+        self.test.assertEqual(message_type, worker.END)
+        stats = json.loads(payload)
+        self.test.assertGreater(stats["cpuSeconds"], 0)
+        self.test.assertGreater(stats["peakMemoryBytes"], 0)
         self.thread.join(timeout=10)
         self.test.assertEqual(self.status, 0)
 
@@ -196,12 +200,11 @@ def unnamed_pairs(num_rows: int) -> pa.StructArray:
     )
 
 
-def invalid_utf8() -> pa.Array:
-    """Returns a VARCHAR array of one value that is not valid UTF-8."""
-    offsets = pa.py_buffer(b"\x00\x00\x00\x00\x02\x00\x00\x00")
-    return pa.Array.from_buffers(
-        pa.string(), 1, cast(Any, [None, offsets, pa.py_buffer(b"\xff\xfe")])
-    )
+def invalid_utf8(arrow_type: pa.DataType) -> pa.Array:
+    """Returns a VARCHAR array of 'arrow_type', utf8 or utf8_view, with one value
+    that is not valid UTF-8."""
+    binary_type = pa.binary_view() if arrow_type == pa.string_view() else pa.binary()
+    return cast(pa.Array, pa.array([b"\xff\xfe"], binary_type)).view(arrow_type)
 
 
 def list_layouts() -> list[tuple[Any, list[str]]]:
@@ -343,6 +346,14 @@ ARGUMENT_CASES: list[tuple[Any, str]] = [
     (pa.array(["abc"], pa.large_string()), "'abc'"),
     (pa.array([b"\x01\x02"]), "bytearray(b'\\x01\\x02')"),
     (pa.array([b"\x01"], pa.large_binary()), "bytearray(b'\\x01')"),
+    (pa.array(["abc"], pa.string_view()), "'abc'"),
+    (
+        pa.array(["longer than twelve bytes"], pa.string_view()),
+        "'longer than twelve bytes'",
+    ),
+    (pa.array([b"\x01\x02"], pa.binary_view()), "bytearray(b'\\x01\\x02')"),
+    (pa.array([["x"]], pa.list_(pa.string_view())), "['x']"),
+    (pa.array([[("k", 1)]], pa.map_(pa.string_view(), pa.int32())), "{'k': 1}"),
     (pa.array([datetime.date(2025, 1, 2)]), "datetime.date(2025, 1, 2)"),
     (pa.array([decimal.Decimal("1.25")], pa.decimal128(10, 2)), "Decimal('1.25')"),
     (pa.array([[1, None, 3]], pa.list_(pa.int32())), "[1, None, 3]"),
@@ -407,6 +418,9 @@ RESULT_CASES: list[tuple[pa.DataType, object, object]] = [
     (pa.large_string(), "abc", "abc"),
     (pa.binary(), bytearray(b"ab"), b"ab"),
     (pa.binary(), b"ab", b"ab"),
+    (pa.string_view(), "longer than twelve bytes", "longer than twelve bytes"),
+    (pa.binary_view(), b"ab", b"ab"),
+    (pa.list_(pa.string_view()), ("x",), ["x"]),
     (pa.date32(), datetime.date(2025, 1, 2), datetime.date(2025, 1, 2)),
     (pa.decimal128(10, 2), decimal.Decimal("1.5"), decimal.Decimal("1.50")),
     (pa.decimal128(10, 2), decimal.Decimal("-0.00"), decimal.Decimal("0.00")),
@@ -692,6 +706,46 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(results(result, 0), ([[1, 2], [1, 2]], [None, None]))
         connection.end()
 
+    def test_run_end_encoded_arguments(self) -> None:
+        # A constant arrives as a run-end encoded column. Each run's value is
+        # repeated for its rows, a null run included, also in a slice. A
+        # value a function can change in place is converted for each row, so
+        # a change stays in its row.
+        def grow(value: Any) -> int:
+            value.append(0)
+            return len(value)
+
+        connection = self.connect()
+        connection.start(
+            [
+                Spec("identity", lambda value: value, [0], pa.int64()),
+                Spec("identity", lambda value: value, [1], pa.string()),
+                Spec("grow", grow, [2], pa.int64()),
+                Spec("grow", grow, [3], pa.int64()),
+            ]
+        )
+        result = connection.run_batch(
+            [
+                pa.RunEndEncodedArray.from_arrays(
+                    pa.array([2, 3, 5], pa.int32()), pa.array([7, None, 9])
+                ),
+                pa.RunEndEncodedArray.from_arrays(
+                    pa.array([2, 6], pa.int32()), pa.array(["a", "b"])
+                ).slice(1, 5),
+                pa.RunEndEncodedArray.from_arrays(
+                    pa.array([5], pa.int32()), pa.array([[1, 2]])
+                ),
+                pa.RunEndEncodedArray.from_arrays(
+                    pa.array([5], pa.int32()), pa.array([b"x"])
+                ),
+            ]
+        )
+        self.assertEqual(results(result, 0), ([7, 7, None, 9, 9], [None] * 5))
+        self.assertEqual(results(result, 1), (["a", "b", "b", "b", "b"], [None] * 5))
+        self.assertEqual(results(result, 2), ([3] * 5, [None] * 5))
+        self.assertEqual(results(result, 3), ([2] * 5, [None] * 5))
+        connection.end()
+
     def test_timestamp_arguments(self) -> None:
         self.assert_values(
             [(array, [shown]) for array, shown in TIMESTAMP_ARGUMENT_CASES],
@@ -722,13 +776,18 @@ class WorkerTest(unittest.TestCase):
                 Spec("date", repr, [4], pa.string()),
                 Spec("varchar", repr, [5], pa.string()),
                 Spec("varchar_key", repr, [6], pa.string()),
+                Spec("varchar_view", repr, [7], pa.string()),
+                Spec("varchar_view_key", repr, [8], pa.string()),
             ]
         )
-        invalid_utf8_key = pa.MapArray.from_arrays(
-            cast(Any, pa.array([0, 1], pa.int32())),
-            cast(Any, invalid_utf8()),
-            cast(Any, pa.array([1], pa.int32())),
-        )
+
+        def invalid_utf8_key(arrow_type: pa.DataType) -> pa.Array:
+            return pa.MapArray.from_arrays(
+                cast(Any, pa.array([0, 1], pa.int32())),
+                cast(Any, invalid_utf8(arrow_type)),
+                cast(Any, pa.array([1], pa.int32())),
+            )
+
         result = connection.run_batch(
             [
                 pa.array([300_000_000_000], seconds),
@@ -736,8 +795,10 @@ class WorkerTest(unittest.TestCase):
                 pa.array([{"t": 300_000_000_000}], pa.struct([pa.field("t", seconds)])),
                 pa.array([[("k", 300_000_000_000)]], pa.map_(pa.string(), seconds)),
                 far_date,
-                invalid_utf8(),
-                invalid_utf8_key,
+                invalid_utf8(pa.string()),
+                invalid_utf8_key(pa.string()),
+                invalid_utf8(pa.string_view()),
+                invalid_utf8_key(pa.string_view()),
             ]
         )
         invalid = (
@@ -751,6 +812,8 @@ class WorkerTest(unittest.TestCase):
                 "date argument has no Python value: date value out of range",
                 f"varchar {invalid}",
                 f"varchar_key {invalid}",
+                f"varchar_view {invalid}",
+                f"varchar_view_key {invalid}",
             ]
         ):
             self.assertEqual(results(result, i), ([None], [message]))
@@ -1173,6 +1236,14 @@ class WorkerTest(unittest.TestCase):
                 connection.send(worker.SETUP, payload)
                 connection.assert_error(f"ProtocolError: {message}")
 
+    def test_old_pyarrow(self) -> None:
+        connection = self.connect()
+        with mock.patch.object(worker.pa, "__version__", "15.0.2"):
+            connection.send(worker.SETUP, b"")
+            connection.assert_error(
+                "RuntimeError: Python UDFs require pyarrow 16 or later; found 15.0.2"
+            )
+
     def test_pickled_function_errors(self) -> None:
         schema = pa.schema([pa.field("f0", pa.string())]).serialize().to_pybytes()
         good = json.dumps(header([Spec("f", repr, [0], pa.string())])).encode()
@@ -1276,7 +1347,7 @@ class WorkerTest(unittest.TestCase):
         )
         self.assertEqual(worker.read_message(stream)[0], worker.READY)
         worker.write_message(stream, worker.END, b"")
-        self.assertEqual(worker.read_message(stream), (worker.END, b""))
+        self.assertEqual(worker.read_message(stream)[0], worker.END)
         thread.join(timeout=10)
         self.assertEqual(status, [0])
         stream.close()

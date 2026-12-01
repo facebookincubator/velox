@@ -16,6 +16,7 @@
 
 #include "velox/dwio/nimble/encodings/views/FsstEncodingView.h"
 
+#include <folly/container/F14Set.h>
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -29,6 +30,50 @@
 #include "velox/dwio/nimble/encodings/views/DecodedStringBuffers.h"
 
 namespace facebook::nimble {
+
+namespace {
+
+// Reads the lengths of all 'rowCount' rows from 'encoded', which must hold
+// non-null Uint32 values. 'name' names the lengths in the errors.
+std::vector<uint32_t> readLengths(
+    std::string_view encoded,
+    std::string_view name,
+    uint32_t rowCount,
+    velox::memory::MemoryPool& pool,
+    const Encoding::Options& options) {
+  // Checks the data type in the prefix before the encoding is created: a string
+  // encoding would write through the factory, which returns no buffer.
+  auto prefixData = encoded;
+  const auto prefix =
+      EncodingPrefix::consume(prefixData, options.useVarintRowCount);
+  NIMBLE_CHECK_FILE_EQ(
+      EncodingPrefix::dataType(prefix),
+      DataType::Uint32,
+      "{} encoding must contain Uint32 values.",
+      name);
+  auto noStringBufferFactory = [](uint32_t) -> void* { return nullptr; };
+  const auto encoding =
+      EncodingFactory().create(pool, encoded, noStringBufferFactory, options);
+  NIMBLE_CHECK_NOT_NULL(encoding);
+  NIMBLE_CHECK_FILE(
+      !encoding->isNullable(),
+      "{} encoding must not be nullable: {}",
+      name,
+      encoding->encodingType());
+  NIMBLE_CHECK_FILE_EQ(
+      encoding->rowCount(),
+      rowCount,
+      "{} row count does not match the parent encoding.",
+      name);
+
+  std::vector<uint32_t> lengths(rowCount);
+  if (!lengths.empty()) {
+    encoding->materialize(rowCount, lengths.data());
+  }
+  return lengths;
+}
+
+} // namespace
 
 struct FsstEncodingView::DecodedChunk {
   // Pool-owned decompressed strings of this chunk remain valid until every
@@ -75,7 +120,8 @@ FsstEncodingView::FsstEncodingView(
   }
 
   if (options.cacheEncodingView) {
-    initializeCached(header.lengths);
+    encodedLengths_ = header.lengths;
+    encodedDecodedLengths_ = header.decodedLengths;
   } else {
     initializeUncached(header.lengths);
   }
@@ -100,44 +146,71 @@ void FsstEncodingView::initializeUncached(std::string_view encodedLengths) {
       "FSST lengths row count does not match the parent encoding.");
 }
 
-void FsstEncodingView::initializeCached(std::string_view encodedLengths) {
-  auto noStringBufferFactory = [](uint32_t) -> void* { return nullptr; };
-  auto lengthsEncoding = EncodingFactory().create(
-      *this->pool_, encodedLengths, noStringBufferFactory, this->options_);
-  NIMBLE_CHECK_NOT_NULL(lengthsEncoding);
-  NIMBLE_CHECK_FILE_EQ(
-      lengthsEncoding->dataType(),
-      DataType::Uint32,
-      "FSST lengths encoding must contain Uint32 values.");
-  NIMBLE_CHECK_FILE(
-      !lengthsEncoding->isNullable(),
-      "FSST lengths encoding must not be nullable: {}",
-      lengthsEncoding->encodingType());
-  NIMBLE_CHECK_FILE_EQ(
-      lengthsEncoding->rowCount(),
-      this->rowCount_,
-      "FSST lengths row count does not match the parent encoding.");
+void FsstEncodingView::ensureCompressedLengths() const {
+  folly::call_once(compressedLengthsRead_, [&] {
+    const auto lengths = readLengths(
+        encodedLengths_,
+        "FSST lengths",
+        this->rowCount_,
+        *this->pool_,
+        this->options_);
+    const auto compressedBytes = FsstEncoding::validateCompressedLengths(
+        lengths, blob_, /*blobOffset=*/0);
+    NIMBLE_CHECK_FILE_EQ(
+        compressedBytes,
+        blob_.size(),
+        "FSST compressed lengths do not match the blob size.");
 
-  std::vector<uint32_t> lengths(this->rowCount_);
-  if (!lengths.empty()) {
-    lengthsEncoding->materialize(
-        static_cast<uint32_t>(lengths.size()), lengths.data());
-  }
-  const auto compressedBytes =
-      FsstEncoding::validateCompressedLengths(lengths, blob_, /*blobOffset=*/0);
-  NIMBLE_CHECK_FILE_EQ(
-      compressedBytes,
-      blob_.size(),
-      "FSST compressed lengths do not match the blob size.");
+    compressedOffsets_.resize(this->rowCount_ + 1);
+    for (uint32_t row = 0; row < this->rowCount_; ++row) {
+      compressedOffsets_[row + 1] = compressedOffsets_[row] + lengths[row];
+    }
+    const auto numChunks = this->rowCount_ / kRowsPerChunk +
+        (this->rowCount_ % kRowsPerChunk != 0);
+    decodedChunks_.wlock()->resize(numChunks);
+    rowsReadAlone_ = std::make_unique<std::atomic_uint32_t[]>(numChunks);
+  });
+}
 
-  compressedOffsets_.resize(this->rowCount_ + 1);
-  for (uint32_t row = 0; row < this->rowCount_; ++row) {
-    compressedOffsets_[row + 1] = compressedOffsets_[row] + lengths[row];
+void FsstEncodingView::ensureDecodedLengths() const {
+  folly::call_once(decodedLengthsRead_, [&] {
+    decodedLengths_ = readLengths(
+        encodedDecodedLengths_,
+        "FSST decoded lengths",
+        this->rowCount_,
+        *this->pool_,
+        this->options_);
+  });
+}
+
+size_t FsstEncodingView::getDecodedLengths(uint32_t firstRow, uint32_t endRow)
+    const {
+  size_t numDecodedBytes{0};
+  for (auto row = firstRow; row < endRow; ++row) {
+    FsstEncoding::validateDecodedLength(
+        compressedOffsets_[row + 1] - compressedOffsets_[row],
+        decodedLengths_[row]);
+    numDecodedBytes += decodedLengths_[row];
   }
-  const auto numChunks =
-      this->rowCount_ / kRowsPerChunk + (this->rowCount_ % kRowsPerChunk != 0);
-  decodedChunks_.wlock()->resize(numChunks);
-  rowsReadAlone_ = std::make_unique<std::atomic_uint32_t[]>(numChunks);
+  return numDecodedBytes;
+}
+
+FsstEncodingView::DecodeGroup FsstEncodingView::nextDecodeGroup(
+    uint32_t firstRow,
+    uint32_t endRow) const {
+  size_t numDecodedBytes{0};
+  auto row = firstRow;
+  for (; row < endRow; ++row) {
+    const auto decodedLength = decodedLengths_[row];
+    if (row > firstRow &&
+        numDecodedBytes + decodedLength > kMaxBytesPerDecode) {
+      break;
+    }
+    FsstEncoding::validateDecodedLength(
+        compressedOffsets_[row + 1] - compressedOffsets_[row], decodedLength);
+    numDecodedBytes += decodedLength;
+  }
+  return {row, numDecodedBytes};
 }
 
 std::string_view FsstEncodingView::readTypedAt(uint32_t index) const {
@@ -147,6 +220,7 @@ std::string_view FsstEncodingView::readTypedAt(uint32_t index) const {
     const auto begin = lengths_->sum(0, index);
     return decodeValue(index, begin, size, *decodedStrings_.wlock());
   }
+  ensureCompressedLengths();
   const auto chunk = chunkForRead(rowChunk(index), /*numRows=*/1);
   if (chunk != nullptr) {
     return valueAt(*chunk, index % kRowsPerChunk);
@@ -174,6 +248,7 @@ void FsstEncodingView::readPhysical(
     }
     return;
   }
+  ensureCompressedLengths();
 
   // Counts the rows of each chunk that a range across chunks asks for, so that
   // the chunks it decodes share one buffer.
@@ -236,6 +311,7 @@ void FsstEncodingView::readPhysicalAt(
     }
     return;
   }
+  ensureCompressedLengths();
 
   // Reads each run of indices in one chunk from the chunk or alone, as
   // chunkForRead() decides for the run.
@@ -272,7 +348,12 @@ uint32_t FsstEncodingView::read(
   NIMBLE_CHECK_LE(indices.size(), std::numeric_limits<uint32_t>::max());
   this->checkReadIndices(indices);
   auto* values = static_cast<std::string_view*>(output);
+  if (indices.size() > this->rowCount_) {
+    decodeDistinctRows(indices, addStringBuffer, values);
+    return static_cast<uint32_t>(indices.size());
+  }
   if (cachesDecodedChunks()) {
+    ensureCompressedLengths();
     decodeRows(indices, addStringBuffer, values);
     return static_cast<uint32_t>(indices.size());
   }
@@ -328,29 +409,34 @@ uint32_t FsstEncodingView::read(
         values);
     return numRows;
   }
-
-  // Returns whether a chunk that the ranges ask for rows of is decoded, so
-  // that the read takes the strings of those rows from the chunk.
-  const auto spansDecodedChunk = [&] {
-    const auto chunks = decodedChunks_.rlock();
-    for (const auto& range : ranges) {
-      for (auto chunkIndex = rowChunk(range.startRow);
-           chunkIndex <= rowChunk(range.endRow - 1);
-           ++chunkIndex) {
-        if ((*chunks)[chunkIndex] != nullptr) {
-          return true;
-        }
-      }
-    }
-    return false;
-  };
-  if (addStringBuffer != nullptr && !spansDecodedChunk()) {
-    decodeRanges(ranges, /*chunks=*/{}, addStringBuffer, values);
-    return numRows;
-  }
+  ensureCompressedLengths();
 
   const auto firstChunkIndex = rowChunk(ranges.front().startRow);
   const auto lastChunkIndex = rowChunk(ranges.back().endRow - 1);
+  if (addStringBuffer != nullptr) {
+    // Takes the rows of the chunks that are decoded already from them, and
+    // neither decodes nor caches a chunk, so that what the read keeps does not
+    // depend on earlier reads. 'chunks' stays empty when no chunk is decoded,
+    // so that decodeRanges() decodes every row without looking up its chunk.
+    std::vector<std::shared_ptr<const DecodedChunk>> chunks;
+    {
+      const auto decodedChunks = decodedChunks_.rlock();
+      for (auto chunkIndex = firstChunkIndex; chunkIndex <= lastChunkIndex;
+           ++chunkIndex) {
+        const auto& chunk = (*decodedChunks)[chunkIndex];
+        if (chunk == nullptr) {
+          continue;
+        }
+        if (chunks.empty()) {
+          chunks.resize(lastChunkIndex - firstChunkIndex + 1);
+        }
+        chunks[chunkIndex - firstChunkIndex] = chunk;
+      }
+    }
+    decodeRanges(ranges, chunks, addStringBuffer, values);
+    return numRows;
+  }
+
   ScopedVector<uint32_t> numChunkRows{
       lastChunkIndex - firstChunkIndex + 1,
       this->pool_,
@@ -367,19 +453,6 @@ uint32_t FsstEncodingView::read(
     }
   }
   prepareChunks(firstChunkIndex, {numChunkRows.data(), numChunkRows.size()});
-  if (addStringBuffer != nullptr) {
-    // Decides for each chunk once, as the loop below does, whether the read
-    // takes its rows from the chunk.
-    std::vector<std::shared_ptr<const DecodedChunk>> chunks(
-        numChunkRows.size());
-    for (uint32_t i{0}; i < numChunkRows.size(); ++i) {
-      if (numChunkRows[i] > 0) {
-        chunks[i] = chunkForRead(firstChunkIndex + i, numChunkRows[i]);
-      }
-    }
-    decodeRanges(ranges, chunks, addStringBuffer, values);
-    return numRows;
-  }
 
   // The rows of the current chunk that the read decodes alone, as one batch.
   // decodeRowBatch() decodes them under one lock when the read leaves the
@@ -753,6 +826,32 @@ class BulkStringDecoder {
     return {decoded, decodedSize};
   }
 
+  // Decodes 'compressed', the compressed strings of several rows, with one call
+  // right after the strings in the buffer, and checks that they decode to
+  // 'numDecodedBytes' bytes, the sum of the decoded lengths of the rows. The
+  // buffer must have room for them: reserve(). 'compressed' must be
+  // validated, as for the decode() of one string.
+  void decode(std::string_view compressed, size_t numDecodedBytes) {
+    size_t decodedSize{0};
+    if (!compressed.empty()) {
+      NIMBLE_CHECK_GE(
+          buffer_.size() - usedBytes_,
+          numDecodedBytes + kDecoderPadding,
+          "The buffer must have room for the decoded strings.");
+      decodedSize = nimble_fsst_decompress(
+          &decoder_,
+          compressed.size(),
+          reinterpret_cast<const unsigned char*>(compressed.data()),
+          buffer_.size() - usedBytes_,
+          reinterpret_cast<unsigned char*>(buffer_.data() + usedBytes_));
+    }
+    NIMBLE_CHECK_FILE_EQ(
+        decodedSize,
+        numDecodedBytes,
+        "FSST decoded size does not match the decoded lengths.");
+    usedBytes_ += decodedSize;
+  }
+
   // Returns where the next string goes, right after the strings in the
   // buffer, or null before the first buffer and after finish().
   const char* position() const {
@@ -829,20 +928,15 @@ class BulkStringDecoder {
 
 namespace {
 
-// Passes the buffer of each of 'chunks', the decoded chunks that a read took
-// strings from or null, to 'addStringBuffer', once for each run of chunks that
-// share it.
-template <typename Chunks>
-void addChunkBuffers(
-    const Chunks& chunks,
-    const std::function<void(velox::BufferPtr)>& addStringBuffer) {
-  const velox::Buffer* prevData{nullptr};
-  for (const auto& chunk : chunks) {
-    if (chunk != nullptr && chunk->data != nullptr &&
-        chunk->data.get() != prevData) {
-      addStringBuffer(chunk->data);
-      prevData = chunk->data.get();
-    }
+// Passes 'buffer', the buffer of a decoded chunk that a read takes strings
+// from, to 'addStringBuffer' unless 'chunkBufferSet' holds it, and adds it
+// there: chunks can share a buffer, which a read passes once.
+void addChunkBuffer(
+    const velox::BufferPtr& buffer,
+    const std::function<void(velox::BufferPtr)>& addStringBuffer,
+    folly::F14FastSet<const velox::Buffer*>& chunkBufferSet) {
+  if (buffer != nullptr && chunkBufferSet.insert(buffer.get()).second) {
+    addStringBuffer(buffer);
   }
 }
 
@@ -904,36 +998,69 @@ void FsstEncodingView::decodeRanges(
         rowChunk(ranges.back().endRow - 1) - firstChunkIndex + 1,
         "Chunks must hold an entry for each chunk that the ranges span.");
   }
-  auto stringDecoder = makeBulkStringDecoder(addStringBuffer);
-  reserveDecodeBuffer(ranges, chunks, stringDecoder);
-  if (chunks.empty()) {
-    uint32_t outputOffset{0};
-    for (const auto& range : ranges) {
-      for (auto row = range.startRow; row < range.endRow; ++row) {
-        output[outputOffset++] = stringDecoder.decode(compressedValue(row));
-      }
-    }
-    stringDecoder.finish();
-    return;
+
+  uint32_t numRows{0};
+  for (const auto& range : ranges) {
+    numRows += range.numRows();
+  }
+  const bool useDecodedLengths = !encodedDecodedLengths_.empty() &&
+      (folly::test_once(decodedLengthsRead_) ||
+       numRows >= this->rowCount_ / kMinRowsFractionForDecodedLengths);
+  if (useDecodedLengths) {
+    ensureDecodedLengths();
   }
 
+  auto stringDecoder = makeBulkStringDecoder(addStringBuffer);
+  reserveDecodeBuffer(ranges, chunks, stringDecoder);
+  folly::F14FastSet<const velox::Buffer*> chunkBufferSet;
+  const DecodedChunk* prevChunk{nullptr};
   uint32_t outputOffset{0};
   for (const auto& range : ranges) {
-    for (auto row = range.startRow; row < range.endRow; ++row) {
-      const auto& chunk = chunks[rowChunk(row) - firstChunkIndex];
-      output[outputOffset++] = chunk != nullptr
-          ? valueAt(*chunk, row % kRowsPerChunk)
-          : stringDecoder.decode(compressedValue(row));
+    for (auto row = range.startRow; row < range.endRow;) {
+      const auto chunkIndex = rowChunk(row);
+      const auto endRow = std::min(
+          range.endRow, chunkIndex * kRowsPerChunk + chunkRows(chunkIndex));
+      const auto* chunk =
+          chunks.empty() ? nullptr : chunks[chunkIndex - firstChunkIndex].get();
+      if (chunk != nullptr) {
+        if (chunk != prevChunk) {
+          addChunkBuffer(chunk->data, addStringBuffer, chunkBufferSet);
+          prevChunk = chunk;
+        }
+        for (auto i = row; i < endRow; ++i) {
+          output[outputOffset++] = valueAt(*chunk, i % kRowsPerChunk);
+        }
+      } else if (useDecodedLengths) {
+        for (auto groupRow = row; groupRow < endRow;) {
+          const auto group = nextDecodeGroup(groupRow, endRow);
+          stringDecoder.reserve(group.numDecodedBytes);
+          const auto* strings = stringDecoder.position();
+          stringDecoder.decode(
+              compressedValues(groupRow, group.endRow), group.numDecodedBytes);
+          for (auto i = groupRow; i < group.endRow; ++i) {
+            const auto size = decodedLengths_[i];
+            output[outputOffset++] = size == 0
+                ? std::string_view{}
+                : std::string_view{strings, size};
+            strings += size;
+          }
+          groupRow = group.endRow;
+        }
+      } else {
+        for (auto i = row; i < endRow; ++i) {
+          output[outputOffset++] = stringDecoder.decode(compressedValue(i));
+        }
+      }
+      row = endRow;
     }
   }
   stringDecoder.finish();
-  addChunkBuffers(chunks, addStringBuffer);
 }
 
 void FsstEncodingView::reserveDecodeBuffer(
     std::span<const uint32_t> indices,
     std::span<const size_t> runEnds,
-    std::span<const std::shared_ptr<const DecodedChunk>> runChunks,
+    std::span<const DecodedChunk* const> runChunks,
     detail::BulkStringDecoder& stringDecoder) const {
   if (stringDecoder.sharesBuffers()) {
     return;
@@ -955,11 +1082,20 @@ void FsstEncodingView::decodeRows(
     std::span<const uint32_t> indices,
     const std::function<void(velox::BufferPtr)>& addStringBuffer,
     std::string_view* output) const {
-  // Splits the indices into runs in one chunk, as readPhysicalAt() does. Keeps
-  // where each run ends, and the chunk that the read takes the strings of the
-  // run from, or null when it decodes them itself.
-  std::vector<size_t> runEnds;
-  std::vector<std::shared_ptr<const DecodedChunk>> runChunks;
+  // Splits the indices into runs in one chunk, as readPhysicalAt() does, and
+  // decides for each run whether the read takes its strings from the chunk
+  // before it decodes any string, since a chunk that chunkForRead() decodes
+  // takes a room of the shared buffers. Keeps where each run ends, and the
+  // chunk of the run, or null when the read decodes its strings itself. The
+  // cache keeps every chunk that chunkForRead() returns while the view lives.
+  ScopedVector<size_t> runEnds{
+      indices.size(), this->pool_, this->options_.bufferPool};
+  ScopedVector<const DecodedChunk*> runChunks{
+      indices.size(), this->pool_, this->options_.bufferPool};
+
+  // Both start empty, and keep the capacity, which the runs never exceed.
+  runEnds.resize(0);
+  runChunks.resize(0);
   size_t runBegin{0};
   while (runBegin < indices.size()) {
     const auto chunkIndex = rowChunk(indices[runBegin]);
@@ -969,15 +1105,24 @@ void FsstEncodingView::decodeRows(
     }
     runEnds.push_back(runEnd);
     runChunks.push_back(
-        chunkForRead(chunkIndex, static_cast<uint32_t>(runEnd - runBegin)));
+        chunkForRead(chunkIndex, static_cast<uint32_t>(runEnd - runBegin))
+            .get());
     runBegin = runEnd;
   }
   auto stringDecoder = makeBulkStringDecoder(addStringBuffer);
-  reserveDecodeBuffer(indices, runEnds, runChunks, stringDecoder);
+  reserveDecodeBuffer(
+      indices,
+      {runEnds.data(), runEnds.size()},
+      {runChunks.data(), runChunks.size()},
+      stringDecoder);
+  folly::F14FastSet<const velox::Buffer*> chunkBufferSet;
   size_t outputIndex{0};
   for (size_t run{0}; run < runEnds.size(); ++run) {
     // @lint-ignore CLANGTIDY facebook-hte-LocalUncheckedArrayBounds
-    const auto& chunk = runChunks[run];
+    const auto* chunk = runChunks[run];
+    if (chunk != nullptr) {
+      addChunkBuffer(chunk->data, addStringBuffer, chunkBufferSet);
+    }
     for (; outputIndex < runEnds[run]; ++outputIndex) {
       const auto row = indices[outputIndex];
       output[outputIndex] = chunk != nullptr
@@ -986,7 +1131,6 @@ void FsstEncodingView::decodeRows(
     }
   }
   stringDecoder.finish();
-  addChunkBuffers(runChunks, addStringBuffer);
 }
 
 void FsstEncodingView::reserveDecodeBuffer(
@@ -1022,6 +1166,49 @@ void FsstEncodingView::decodeRows(
     output[i] = stringDecoder.decode({blob_.data() + offsets[i], sizes[i]});
   }
   stringDecoder.finish();
+}
+
+void FsstEncodingView::decodeDistinctRows(
+    std::span<const uint32_t> indices,
+    const std::function<void(velox::BufferPtr)>& addStringBuffer,
+    std::string_view* output) const {
+  constexpr auto kUnread = std::numeric_limits<uint32_t>::max();
+
+  // Marks the rows that 'indices' ask for, then gives each its position among
+  // them, in row order.
+  ScopedVector<uint32_t> positions{
+      this->rowCount_, this->pool_, this->options_.bufferPool};
+  std::fill(positions.begin(), positions.end(), kUnread);
+  for (const auto index : indices) {
+    positions[index] = 0;
+  }
+  ScopedVector<uint32_t> rows{
+      this->rowCount_, this->pool_, this->options_.bufferPool};
+
+  // Starts empty, and keeps the capacity, which the rows never exceed.
+  rows.resize(0);
+  for (uint32_t row{0}; row < this->rowCount_; ++row) {
+    if (positions[row] != kUnread) {
+      positions[row] = static_cast<uint32_t>(rows.size());
+      rows.push_back(row);
+    }
+  }
+  ScopedVector<std::string_view> values{
+      rows.size(), this->pool_, this->options_.bufferPool};
+
+  // A row that the read set null would be a position among 'rows', not among
+  // 'indices', so the caller's setNull must not take it.
+  const std::function<void(uint32_t)> setNull = [](uint32_t row) {
+    NIMBLE_UNREACHABLE("An FSST view must not set a null: {}", row);
+  };
+  read(
+      std::span<const uint32_t>{rows.data(), rows.size()},
+      setNull,
+      addStringBuffer,
+      values.data());
+  for (size_t i{0}; i < indices.size(); ++i) {
+    output[i] = values[positions[indices[i]]];
+  }
 }
 
 void FsstEncodingView::reserveDecodeBuffer(
@@ -1063,21 +1250,49 @@ FsstEncodingView::decodeChunks(std::span<const uint32_t> chunkIndices) const {
       };
   auto stringDecoder = makeBulkStringDecoder(setBuffer);
 
-  // Reserves room for every string of the chunks, so that they lie in the one
-  // buffer that every chunk holds.
-  reserveDecodeBuffer(chunkIndices, numCompressedBytes, stringDecoder);
   std::vector<std::shared_ptr<DecodedChunk>> chunks;
   chunks.reserve(chunkIndices.size());
-  for (const auto chunkIndex : chunkIndices) {
-    const auto firstRow = chunkIndex * kRowsPerChunk;
-    const auto endRow = firstRow + chunkRows(chunkIndex);
-    auto& chunk = chunks.emplace_back(std::make_shared<DecodedChunk>());
-    chunk->strings = stringDecoder.position();
-    chunk->offsets.resize(endRow - firstRow + 1);
-    size_t offset{0};
-    for (auto row = firstRow; row < endRow; ++row) {
-      offset += stringDecoder.decode(compressedValue(row)).size();
-      chunk->offsets[row - firstRow + 1] = offset;
+  if (!encodedDecodedLengths_.empty()) {
+    ensureDecodedLengths();
+
+    // The decoded lengths give the offset of every string and the bytes that
+    // the strings of the chunks take, so the chunks reserve exactly that room,
+    // and one call decodes all strings of a chunk.
+    size_t numDecodedBytes{0};
+    for (const auto chunkIndex : chunkIndices) {
+      const auto firstRow = chunkIndex * kRowsPerChunk;
+      const auto endRow = firstRow + chunkRows(chunkIndex);
+      auto& chunk = chunks.emplace_back(std::make_shared<DecodedChunk>());
+      numDecodedBytes += getDecodedLengths(firstRow, endRow);
+      chunk->offsets.resize(endRow - firstRow + 1);
+      for (auto row = firstRow; row < endRow; ++row) {
+        chunk->offsets[row - firstRow + 1] =
+            chunk->offsets[row - firstRow] + decodedLengths_[row];
+      }
+    }
+    stringDecoder.reserve(numDecodedBytes);
+    for (size_t i{0}; i < chunks.size(); ++i) {
+      const auto firstRow = chunkIndices[i] * kRowsPerChunk;
+      const auto endRow = firstRow + chunkRows(chunkIndices[i]);
+      chunks[i]->strings = stringDecoder.position();
+      stringDecoder.decode(
+          compressedValues(firstRow, endRow), chunks[i]->offsets.back());
+    }
+  } else {
+    // Reserves room for every string of the chunks, so that they lie in the one
+    // buffer that every chunk holds.
+    reserveDecodeBuffer(chunkIndices, numCompressedBytes, stringDecoder);
+    for (const auto chunkIndex : chunkIndices) {
+      const auto firstRow = chunkIndex * kRowsPerChunk;
+      const auto endRow = firstRow + chunkRows(chunkIndex);
+      auto& chunk = chunks.emplace_back(std::make_shared<DecodedChunk>());
+      chunk->strings = stringDecoder.position();
+      chunk->offsets.resize(endRow - firstRow + 1);
+      size_t offset{0};
+      for (auto row = firstRow; row < endRow; ++row) {
+        offset += stringDecoder.decode(compressedValue(row)).size();
+        chunk->offsets[row - firstRow + 1] = offset;
+      }
     }
   }
   stringDecoder.finish();

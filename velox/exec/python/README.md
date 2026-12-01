@@ -16,9 +16,10 @@ A worker runs every function of one PythonCall node, sharing one data stream:
   worker computes `g` and passes its results to `f` without a round trip
   through Velox. Only the functions the node outputs return results.
 - The worker runs each entry of `functions` at most once per row, and does
-  not look for duplicates. The executor lists each distinct call once: a call
-  that several functions read, or that is both read and output, as `f(a)` in
-  `f(a), g(f(a))`, is one entry.
+  not look for duplicates. The executor lists each distinct deterministic
+  call once: a call that several functions read, or that is both read and
+  output, as `f(a)` in `f(a), g(f(a))`, is one entry. Each call that involves
+  a nondeterministic function is an entry of its own.
 - A worker runs in one Python environment, so functions that need different
   environments run in different workers.
 
@@ -33,10 +34,10 @@ inherited:
 
 `<interpreter>` comes from the resolver for the PythonCall node's environment
 URI: a Python interpreter, version 3.10 or later, or a program that acts as
-one. It must run `worker.py` as `__main__` with pyarrow importable (the tests
-run pyarrow 18), and pyspark for ROW arguments (see PySpark functions). The
-socket closes when the worker exits. User code's stdout and stderr are
-separate from the socket; the executor logs them.
+one. It must run `worker.py` as `__main__` with pyarrow 16 or later importable
+(the tests run pyarrow 18), and pyspark for ROW arguments (see PySpark
+functions). The socket closes when the worker exits. User code's stdout and
+stderr are separate from the socket: the worker inherits the host process's.
 
 ## Messages
 
@@ -50,14 +51,15 @@ the payload.
 | `BATCH` | 3 | to worker | an Arrow IPC stream with one record batch: the argument columns |
 | `RESULT` | 4 | to executor | an Arrow IPC stream with one record batch: the results |
 | `ERROR` | 5 | to executor | JSON: `{"message": ..., "traceback": ...}` |
-| `END` | 6 | both | empty |
+| `END` | 6 | both | to the worker, empty; to the executor, JSON: `{"cpuSeconds": ..., "peakMemoryBytes": ...}` |
 
 The executor sends `SETUP`, and the worker answers `READY`. Then each `BATCH`
 is answered by one `RESULT`, in order. The executor may send the next `BATCH`
 before reading the previous `RESULT`, but must keep reading while it writes:
 the worker writes each `RESULT` before it reads the next `BATCH`, so an
 executor that only writes deadlocks once both sockets' buffers fill. The
-executor sends `END`; the worker answers `END` and exits with status 0.
+executor sends `END`; the worker answers `END` with the CPU time and peak
+resident memory it used, and exits with status 0.
 
 ```mermaid
 sequenceDiagram
@@ -73,7 +75,7 @@ sequenceDiagram
     W->>E: RESULT 1 (per output function: results, errors)
     W->>E: RESULT 2
     E->>W: END
-    W->>E: END
+    W->>E: END (cpuSeconds, peakMemoryBytes)
     Note over W: exit 0
     Note over E,W: on a failure outside a row, at any point:
     W->>E: ERROR (message, traceback)
@@ -172,6 +174,17 @@ A call fails its row, and only its row, when:
 The worker calls the function on the remaining rows. Whether a failed row
 fails the query is the operator's decision.
 
+#### Copies of a batch's values
+
+The executor copies a batch's string and binary values once, into the socket.
+They go to Arrow as views over Velox's own string buffers, and the executor
+writes the IPC stream straight to the socket, sizing it first for the message
+header. Other values are copied only where Arrow's layout differs from
+Velox's, such as the 16-byte views, which hold strings of up to 12 bytes, and
+timestamps, converted to microseconds. A dictionary-encoded column is copied
+flat first; a constant goes as one run. The worker copies the values twice
+more: out of the socket, and into the Python objects a function receives.
+
 ### ERROR
 
 `ERROR` reports a failure outside a row, after which the worker exits with
@@ -201,8 +214,8 @@ messages name types as Velox does.
 | BOOLEAN | bool | `bool` | |
 | TINYINT, SMALLINT, INTEGER, BIGINT | int8, int16, int32, int64 | `int` | (must be within the type's range) |
 | REAL, DOUBLE | float, double | `float` | `int` within ±2^53 (for REAL, ±2^24); for REAL, a `float` must be within its range |
-| VARCHAR | utf8, large_utf8 | `str` | (must be valid UTF-8) |
-| VARBINARY | binary, large_binary | `bytearray` | `bytes` |
+| VARCHAR | utf8_view; the worker also reads utf8 and large_utf8 | `str` | (must be valid UTF-8) |
+| VARBINARY | binary_view; the worker also reads binary and large_binary | `bytearray` | `bytes` |
 | DATE | date32 | `datetime.date` | (not `datetime`) |
 | TIMESTAMP | timestamp of any unit, without a time zone | naive `datetime.datetime` in the session time zone, to the microsecond | a `datetime` with a time zone; must not be more precise than the unit |
 | DECIMAL | decimal128 | `decimal.Decimal` | (must fit the precision and scale) |
@@ -210,8 +223,13 @@ messages name types as Velox does.
 | MAP | map | `dict` | (keys must not be `None`) |
 | ROW | struct | `pyspark.sql.Row` | `tuple` by position; `dict` by field name, missing fields NULL and extra fields an error |
 
-- Arrays must be plain: dictionary, view and run-end encodings are not
-  accepted. MAP keys must not contain a MAP, which Python cannot hash.
+- Arrays must be plain, except that a `BATCH` column may be run-end encoded,
+  with any number of runs, as a constant column arrives. The worker converts a
+  run's value once and repeats it for the run's rows, except a value a
+  function can change in place, as a list, dict or bytearray, or a Row that
+  can hold one, which it converts for each row. Dictionary encoding and list
+  views are not accepted, nor are encodings inside a column or inside run
+  values. MAP keys must not contain a MAP, which Python cannot hash.
 - The worker does not check that a MAP result's keys are distinct in Velox:
   keys distinct in Python can be equal once stored, such as REAL keys or
   timestamps in seconds, and equality is Velox's to decide. The executor
@@ -242,7 +260,9 @@ unchanged:
   values they expect: VARBINARY is `bytearray`, and ROW is `pyspark.sql.Row`, a
   tuple whose fields are reachable by name and by position.
 
-The worker needs pyarrow, and pyspark in two cases:
+pyarrow 16 is the first version with Arrow's string and binary views; the
+worker answers `ERROR` to `SETUP` with an older one. It needs pyspark in two
+cases:
 
 - A function reads a ROW, from a column or another function, since ROW
   arguments arrive as `pyspark.sql.Row`. The worker checks this by type, in

@@ -34,6 +34,7 @@
 #include "velox/dwio/nimble/encodings/common/Encoding.h"
 #include "velox/dwio/nimble/encodings/views/DecodedStringBuffers.h"
 #include "velox/dwio/nimble/reader/Decoder.h"
+#include "velox/dwio/nimble/reader/FieldReader.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/ComplexVector.h"
 
@@ -72,12 +73,12 @@ class StreamReader {
     uint32_t minStreamsPerDecodeTask{1};
 
     /// Names the top-level FlatMap columns of the projected schema, which must
-    /// then be a Row, that the reader returns as structs instead of maps. A
-    /// struct has one field per key that the schema gives its column, in the
-    /// schema's key order, typed as the map's values. A field is null in a row
-    /// that lacks its key. For example, a column "features" whose keys in the
-    /// schema are "a" and "b" reads as ROW(a, b), and the map {"b": 2} reads
-    /// as {a: null, b: 2}.
+    /// then be a Row, that the reader returns as structs instead of maps. The
+    /// names are those of requestedType when it is set. A struct has one field
+    /// per key that the schema gives its column, in the schema's key order,
+    /// typed as the map's values. A field is null in a row that lacks its key.
+    /// For example, a column "features" whose keys in the schema are "a" and
+    /// "b" reads as ROW(a, b), and the map {"b": 2} reads as {a: null, b: 2}.
     folly::F14FastSet<std::string> readFlatMapFieldAsStruct{};
 
     /// Keeps the buffers that the strings of each stream decode into from one
@@ -91,6 +92,25 @@ class StreamReader {
     /// reader holds no buffer between bindings, which suits a reader that
     /// waits between point lookups.
     bool keepDecodedStringBuffersAcrossStripes{false};
+
+    /// Reuses the key nodes of FlatMap readers across stripes, for keys whose
+    /// streams keep their decoders, instead of building them for each stripe
+    /// with another stream presence pattern. stats() counts the reused nodes.
+    /// See FieldReaderParams::reuseFlatMapKeyNodes.
+    bool reuseFlatMapKeyNodes{true};
+
+    /// Velox type of the rows that the reader returns, instead of the type
+    /// that the projected schema converts to. The schema must then be a Row,
+    /// and the type a ROW with one child per column, matched by position. The
+    /// reader names the columns as the type does, which can differ from the
+    /// schema. A column reads as the logical type of its child, such as DATE
+    /// over Int32 values or a DECIMAL of up to 18 digits over Int64 values. A
+    /// child can also widen its column: integers to a larger integer type,
+    /// such as Int32 to BIGINT, and Float to DOUBLE. Any other scalar type
+    /// fails, including a DECIMAL of more than 18 digits. A FlatMap column
+    /// that readFlatMapFieldAsStruct names keeps its MAP type here, and
+    /// outputType() types it as a struct.
+    velox::TypePtr requestedType{};
 
     /// Returns true when the reader can decode child fields in parallel.
     bool parallelDecodeEnabled() const {
@@ -107,9 +127,10 @@ class StreamReader {
 
   ~StreamReader();
 
-  /// Returns the Velox type of the rows that the reader returns: that of the
-  /// projected schema, with each column that Options::readFlatMapFieldAsStruct
-  /// names typed as a ROW of its keys.
+  /// Returns the Velox type of the rows that the reader returns:
+  /// Options::requestedType, or that of the projected schema when it is null,
+  /// with each column that Options::readFlatMapFieldAsStruct names typed as a
+  /// ROW of its keys.
   const velox::TypePtr& outputType() const {
     return outputType_;
   }
@@ -138,6 +159,35 @@ class StreamReader {
       velox::vector_size_t outputOffset,
       velox::VectorPtr& output);
 
+  /// Decodes source ranges of the stripe bound by setStreams() into the rows
+  /// of `output` that `outputRanges` place them at, without rebinding it.
+  /// Source ranges must be non-empty, ordered by `startRow`, and disjoint.
+  /// `outputRanges` holds one range per source range, in the same order. Range
+  /// i places the rows of source range i: its `count` is their number, and its
+  /// `sourceIndex` the number of rows of the source ranges before it. Its
+  /// `targetIndex` is the output row of the first of them. Targets can be in
+  /// any order, such as descending, but must lie in `output` and must not
+  /// overlap. To place the rows of one source range apart, split the range.
+  /// For example, source ranges [0, 2) and [5, 6) go to output rows 4, 5 and 1
+  /// with output ranges {0, 4, 2} and {2, 1, 1}, as {sourceIndex, targetIndex,
+  /// count}. The other rows of `output` keep their values. `output` must be of
+  /// outputType(). String outputs retain backing buffers as with the overloads
+  /// above. Inputs and output must remain valid until the returned task
+  /// completes.
+  folly::coro::Task<void> co_read(
+      std::span<const RowRange> sourceRanges,
+      std::span<const velox::BaseVector::CopyRange> outputRanges,
+      velox::VectorPtr& output);
+
+  /// Decodes as the co_read() above does, and returns once `output` holds the
+  /// rows. Requires a reader that decodes serially, without
+  /// Options::parallelDecodeEnabled(), so that the read runs to completion on
+  /// the calling thread instead of waiting for decode tasks on an executor.
+  void read(
+      std::span<const RowRange> sourceRanges,
+      std::span<const velox::BaseVector::CopyRange> outputRanges,
+      velox::VectorPtr& output);
+
   /// Binds one stripe's already-loaded streams for decoding. `streams` must
   /// follow the same layout as in co_read(). The stream storage must outlive
   /// this binding.
@@ -164,14 +214,18 @@ class StreamReader {
   /// `options` configure the encodings of the chunks of this binding only, so
   /// each stripe can decode with options of its own. The decoders and the
   /// views of their encodings take scratch buffers from `options.bufferPool`
-  /// when it is not null. The pool must outlive this binding, which ends with
-  /// reset(), the next binding or the destruction of the reader, and must not
-  /// serve another thread until then. The views of the chunks of each stream
-  /// of strings, cached or not, decode strings into buffers that they share,
-  /// which the reader keeps for each stream and starts over at each binding,
-  /// unless Options::keepDecodedStringBuffersAcrossStripes is set, so that a
-  /// read of a stream holds a few buffers instead of at least one for each
-  /// chunk. A dense read of FSST strings, such as a scan, decodes its rows
+  /// when it is not null. A view outlives its binding, so that the next
+  /// binding of its stream rebinds it to the chunk at its position when the
+  /// chunk has the same encoding and data type (EncodingView::rebind())
+  /// instead of creating a view. The views keep the scratch buffers that they
+  /// reuse and return them to the pool of their last binding when they are
+  /// destroyed, so the pool must outlive the reader, and must not serve
+  /// another thread while a stripe is bound. The views of the chunks of each
+  /// stream of strings, cached or not, decode strings into buffers that they
+  /// share, which the reader keeps for each stream and starts over at each
+  /// binding, unless Options::keepDecodedStringBuffersAcrossStripes is set, so
+  /// that a read of a stream holds a few buffers instead of at least one for
+  /// each chunk. A dense read of FSST strings, such as a scan, decodes its rows
   /// straight into them, and holds just the buffers of its rows.
   /// `options.decodedStringBuffers` must be null.
   void setStreams(
@@ -180,9 +234,17 @@ class StreamReader {
       const SharedDictionaryAlphabets& alphabets,
       const Encoding::Options& options);
 
+  /// Returns whether the stream at each index, in the layout of setStreams(),
+  /// holds strings: the values of a String or Binary scalar. setStreams()
+  /// keeps the buffers of these streams only, so a caller need not create
+  /// buffers for the others.
+  const std::vector<bool>& stringStreams() const {
+    return stringStreams_;
+  }
+
   /// Decodes the next rows from the currently bound stripe asynchronously.
-  /// Reuses uniquely owned vectors. Supplied output must match the projected
-  /// schema; reset incompatible output before calling.
+  /// Reuses uniquely owned vectors. Supplied output must match outputType();
+  /// reset incompatible output before calling.
   /// `output` must remain valid until the returned task completes.
   folly::coro::Task<void> co_next(uint32_t numRows, velox::VectorPtr& output);
 
@@ -191,16 +253,24 @@ class StreamReader {
   folly::coro::Task<void> co_skip(uint32_t numRows);
 
   /// Releases the currently bound stripe. The cached reader stays for the next
-  /// stripe, and so do the buffers that strings decode into with
-  /// Options::keepDecodedStringBuffersAcrossStripes.
+  /// stripe, and so do the views of the chunks, which read the bytes of the
+  /// stripe no more, for the next binding to rebind, and, with
+  /// Options::keepDecodedStringBuffersAcrossStripes, the buffers that strings
+  /// decode into.
   void reset();
+
+  /// Returns the counters of the field readers of this reader, across the
+  /// stripes that it read.
+  const FieldReader::Stats& stats() const {
+    return stats_;
+  }
 
  private:
   // Keeps the decoders of the present streams together with the FieldReader
   // tree built over them for one stream-presence pattern. Binding another
   // stripe with the same pattern replaces the decoders' views and keeps the
-  // tree. Another pattern keeps the decoders of the streams that stay present
-  // and rebuilds the tree.
+  // tree. Another pattern rebuilds the tree, and keeps the decoder of each
+  // stream that the stripe lacks for when the stream returns.
   struct CachedReader;
 
   // Initializes the schema-derived reader factory and stream offsets.
@@ -228,8 +298,9 @@ class StreamReader {
   void loadChunks(std::string_view stream, size_t streamIndex);
 
   // Rebuilds the FieldReader tree over one stripe's streams in the cached
-  // reader. Rebinds the decoders of the streams that stay present, creates the
-  // decoders of new streams and drops those of absent streams.
+  // reader. Rebinds the decoders of the present streams, creating those of
+  // streams that it has not seen, and keeps the decoders of absent streams
+  // for when the streams return.
   void rebuildReader(
       std::span<const std::string_view> streams,
       const SharedDictionaryAlphabets& alphabets);
@@ -248,13 +319,16 @@ class StreamReader {
       const SharedDictionaryAlphabets& alphabets,
       const std::function<void()>& bindDecoder);
 
-  // Creates the view of the encoding of one chunk for the decoders, with
+  // Returns the view of the encoding of one chunk for the decoders, with
   // options_ and 'inputStringBuffer', the buffer that holds the chunk or null,
-  // as what its Encoding::Options::inputStringBuffer points to. The reader
-  // keeps the buffer until the binding ends.
-  std::shared_ptr<const EncodingView> makeEncodingView(
+  // as what its Encoding::Options::inputStringBuffer points to: 'view', the
+  // view of a chunk of an earlier binding of the stream, rebound to the
+  // encoding when it rebinds, or else a new view. The reader keeps the buffer
+  // until the binding ends.
+  std::unique_ptr<EncodingView> makeEncodingView(
       std::string_view encoding,
-      velox::Buffer* inputStringBuffer);
+      velox::Buffer* inputStringBuffer,
+      std::unique_ptr<EncodingView> view);
 
   // Returns the buffers that the views of the chunks in loadedChunks_, those
   // of the stream of strings at 'streamIndex', share to decode strings into,
@@ -292,6 +366,9 @@ class StreamReader {
 
   // Descriptor offsets corresponding positionally to input projection streams.
   std::vector<uint32_t> inputOffsets_;
+
+  // See stats(). Declared before readerFactory_, whose factories update it.
+  FieldReader::Stats stats_;
 
   // Builds a FieldReader tree for each stream binding.
   std::unique_ptr<FieldReaderFactory> readerFactory_;

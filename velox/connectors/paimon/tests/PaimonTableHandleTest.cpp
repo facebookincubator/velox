@@ -606,6 +606,459 @@ TEST_F(PaimonTableHandleTest, needLookup) {
       "Paimon table option must be true or false: deletion-vectors.enabled");
 }
 
+TEST_F(PaimonTableHandleTest, fieldAggregations) {
+  const auto make = [](std::unordered_map<std::string, std::string> options) {
+    return PaimonTableHandle(
+        "test-paimon",
+        "orders",
+        0,
+        rowType(),
+        {7, 8, 20},
+        PaimonTableType::kPrimaryKey,
+        {"p"},
+        std::move(options),
+        /*subfieldFilters=*/{},
+        /*remainingFilter=*/nullptr,
+        /*filterColumnHandles=*/{},
+        /*sampleRate=*/1.0,
+        /*dbName=*/"",
+        /*primaryKeys=*/{"id", "p"});
+  };
+  struct TestParam {
+    std::unordered_map<std::string, std::string> options;
+    std::string valueFunction;
+    bool valueIgnoreRetract;
+    bool removeRecordOnDelete;
+
+    std::string debugString() const {
+      std::vector<std::string> entries;
+      entries.reserve(options.size());
+      for (const auto& [key, value] : options) {
+        entries.push_back(fmt::format("{}={}", key, value));
+      }
+      std::sort(entries.begin(), entries.end());
+      return fmt::format(
+          "options [{}], valueFunction {}, valueIgnoreRetract {}, "
+          "removeRecordOnDelete {}",
+          fmt::join(entries, ", "),
+          valueFunction,
+          valueIgnoreRetract,
+          removeRecordOnDelete);
+    }
+  };
+  // Primary keys always take 'primary-key', and sequence fields 'last_value'.
+  const std::vector<TestParam> testSettings{
+      {{}, "last_non_null_value", false, false},
+      {{{"fields.default-aggregate-function", "sum"}}, "sum", false, false},
+      {{{"fields.default-aggregate-function", "sum"},
+        {"fields.value.aggregate-function", "max"}},
+       "max",
+       false,
+       false},
+      {{{"fields.value.aggregate-function", "sum"},
+        {"sequence.field", "value"}},
+       "last_value",
+       false,
+       false},
+      {{{"fields.id.aggregate-function", "sum"},
+        {"fields.p.aggregate-function", "sum"}},
+       "last_non_null_value",
+       false,
+       false},
+      {{{"fields.value.aggregate-function", "sum"},
+        {"fields.value.ignore-retract", "TRUE"}},
+       "sum",
+       true,
+       false},
+      {{{"aggregation.remove-record-on-delete", "true"}},
+       "last_non_null_value",
+       false,
+       true},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    auto options = testData.options;
+    options.emplace("merge-engine", "aggregation");
+    const auto handle = make(std::move(options));
+    const auto& mergeOptions = handle.mergeOptions();
+    const auto& aggregations = mergeOptions.fieldAggregations;
+    ASSERT_EQ(aggregations.size(), 3);
+    EXPECT_EQ(aggregations.at("id").function, "primary-key");
+    EXPECT_FALSE(aggregations.at("id").ignoreRetract);
+    EXPECT_EQ(aggregations.at("p").function, "primary-key");
+    EXPECT_EQ(aggregations.at("value").function, testData.valueFunction);
+    EXPECT_EQ(
+        aggregations.at("value").ignoreRetract, testData.valueIgnoreRetract);
+    EXPECT_EQ(
+        mergeOptions.aggregationRemoveRecordOnDelete,
+        testData.removeRecordOnDelete);
+  }
+
+  // Other merge engines aggregate no column.
+  EXPECT_TRUE(make({{"fields.value.aggregate-function", "sum"}})
+                  .mergeOptions()
+                  .fieldAggregations.empty());
+  VELOX_ASSERT_USER_THROW(
+      make(
+          {{"merge-engine", "aggregation"},
+           {"fields.value.ignore-retract", "yes"}}),
+      "Paimon table option must be true or false: fields.value.ignore-retract");
+  VELOX_ASSERT_USER_THROW(
+      make(
+          {{"merge-engine", "aggregation"},
+           {"aggregation.remove-record-on-delete", "1"}}),
+      "Paimon table option must be true or false: "
+      "aggregation.remove-record-on-delete");
+}
+
+// The 'fields.<column>.*' options of aggregate functions, which Paimon Java's
+// CoreOptions reads only for the functions that take them.
+TEST_F(PaimonTableHandleTest, fieldAggregationOptions) {
+  const auto make = [](std::unordered_map<std::string, std::string> options) {
+    options.emplace("merge-engine", "aggregation");
+    return PaimonTableHandle(
+        "test-paimon",
+        "orders",
+        0,
+        ROW({{"id", BIGINT()}, {"a", VARCHAR()}, {"b", VARCHAR()}}),
+        {1, 2, 3},
+        PaimonTableType::kPrimaryKey,
+        /*partitionKeys=*/{},
+        std::move(options),
+        /*subfieldFilters=*/{},
+        /*remainingFilter=*/nullptr,
+        /*filterColumnHandles=*/{},
+        /*sampleRate=*/1.0,
+        /*dbName=*/"",
+        /*primaryKeys=*/{"id"});
+  };
+  {
+    const auto handle = make({
+        {"fields.a.aggregate-function", "listagg"},
+        {"fields.a.distinct", "TRUE"},
+        {"fields.a.list-agg-delimiter", ";"},
+        {"fields.b.aggregate-function", "collect"},
+        {"fields.b.distinct", "true"},
+        {"fields.b.list-agg-delimiter", ";"},
+    });
+    const auto& aggregations = handle.mergeOptions().fieldAggregations;
+    EXPECT_TRUE(aggregations.at("a").distinct);
+    EXPECT_EQ(aggregations.at("a").listAggDelimiter, ";");
+    EXPECT_TRUE(aggregations.at("b").distinct);
+    EXPECT_EQ(aggregations.at("b").listAggDelimiter, ",");
+    EXPECT_FALSE(aggregations.at("id").distinct);
+  }
+  {
+    // An empty delimiter stays empty.
+    const auto handle = make({
+        {"fields.a.aggregate-function", "listagg"},
+        {"fields.a.list-agg-delimiter", ""},
+    });
+    EXPECT_EQ(
+        handle.mergeOptions().fieldAggregations.at("a").listAggDelimiter, "");
+  }
+  {
+    // Like Java's String.split, the nested key drops trailing empty fields,
+    // and Java trims the field names.
+    const auto handle = make({
+        {"fields.a.aggregate-function", "nested_update"},
+        {"fields.a.nested-key", " k1 , k2,,"},
+        {"fields.a.count-limit", "+10"},
+        {"fields.a.distinct", "yes"},
+        {"fields.b.aggregate-function", "merge_map_with_keytime"},
+        {"fields.b.ts-field", "updated"},
+        {"fields.b.nested-key", "k"},
+        {"fields.b.count-limit", "x"},
+    });
+    const auto& aggregations = handle.mergeOptions().fieldAggregations;
+    EXPECT_EQ(
+        aggregations.at("a").nestedKey, (std::vector<std::string>{"k1", "k2"}));
+    EXPECT_EQ(aggregations.at("a").countLimit, 10);
+    EXPECT_FALSE(aggregations.at("a").distinct);
+    EXPECT_FALSE(aggregations.at("a").tsField.has_value());
+    EXPECT_EQ(aggregations.at("b").tsField, "updated");
+    EXPECT_TRUE(aggregations.at("b").nestedKey.empty());
+    EXPECT_EQ(
+        aggregations.at("b").countLimit, std::numeric_limits<int32_t>::max());
+  }
+  {
+    // Only nested_update takes a count limit, which is the largest int by
+    // default.
+    const auto handle = make({
+        {"fields.a.aggregate-function", "nested_partial_update"},
+        {"fields.a.nested-key", "k"},
+        {"fields.a.count-limit", "x"},
+        {"fields.b.aggregate-function", "nested_update"},
+    });
+    const auto& aggregations = handle.mergeOptions().fieldAggregations;
+    EXPECT_EQ(aggregations.at("a").nestedKey, (std::vector<std::string>{"k"}));
+    EXPECT_EQ(
+        aggregations.at("a").countLimit, std::numeric_limits<int32_t>::max());
+    EXPECT_EQ(
+        aggregations.at("b").countLimit, std::numeric_limits<int32_t>::max());
+  }
+  VELOX_ASSERT_USER_THROW(
+      make(
+          {{"fields.a.aggregate-function", "collect"},
+           {"fields.a.distinct", "yes"}}),
+      "Paimon table option must be true or false: fields.a.distinct");
+
+  // Java's Integer.parseInt parses the count limit. The magnitude of a number
+  // out of range fails once it passes 2^31, the magnitude of the smallest int.
+  struct TestParam {
+    std::string countLimit;
+    std::optional<int32_t> expected;
+    // Prefix of the error of a number out of range.
+    std::string errorPrefix;
+
+    std::string debugString() const {
+      return fmt::format("countLimit '{}'", countLimit);
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"10", 10, ""},
+      {"-1", -1, ""},
+      {"007", 7, ""},
+      {"2147483647", std::numeric_limits<int32_t>::max(), ""},
+      {"-2147483648", std::numeric_limits<int32_t>::min(), ""},
+      {"2147483648", std::nullopt, "(2147483648 vs. 2147483647) "},
+      {"-2147483649", std::nullopt, "(2147483649 vs. 2147483648) "},
+      {"99999999999999999999", std::nullopt, "(9999999999 vs. 2147483648) "},
+      {"", std::nullopt, ""},
+      {"-", std::nullopt, ""},
+      {"1.5", std::nullopt, ""},
+      {"1x", std::nullopt, ""},
+      {" 1", std::nullopt, ""},
+      {"1 ", std::nullopt, ""},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto makeHandle = [&]() {
+      return make(
+          {{"fields.a.aggregate-function", "nested_update"},
+           {"fields.a.count-limit", testData.countLimit}});
+    };
+    if (!testData.expected.has_value()) {
+      VELOX_ASSERT_USER_THROW(
+          makeHandle(),
+          testData.errorPrefix +
+              "Paimon table option must be an integer: fields.a.count-limit");
+      continue;
+    }
+    EXPECT_EQ(
+        makeHandle().mergeOptions().fieldAggregations.at("a").countLimit,
+        *testData.expected);
+  }
+}
+
+TEST_F(PaimonTableHandleTest, fieldOptionNames) {
+  EXPECT_EQ(
+      PaimonTableOptions::fieldAggregateFunction("a"),
+      "fields.a.aggregate-function");
+  EXPECT_EQ(
+      PaimonTableOptions::fieldIgnoreRetract("a"), "fields.a.ignore-retract");
+  EXPECT_EQ(PaimonTableOptions::fieldDistinct("a"), "fields.a.distinct");
+  EXPECT_EQ(
+      PaimonTableOptions::fieldListAggDelimiter("a"),
+      "fields.a.list-agg-delimiter");
+  EXPECT_EQ(PaimonTableOptions::fieldNestedKey("a"), "fields.a.nested-key");
+  EXPECT_EQ(PaimonTableOptions::fieldCountLimit("a"), "fields.a.count-limit");
+  EXPECT_EQ(PaimonTableOptions::fieldTsField("a"), "fields.a.ts-field");
+  // Java keeps the column name as is, dots included.
+  EXPECT_EQ(PaimonTableOptions::fieldDistinct("s.x"), "fields.s.x.distinct");
+}
+
+// Partial-update options as Paimon Java's PartialUpdateMergeFunction.Factory
+// parses and checks them.
+TEST_F(PaimonTableHandleTest, partialUpdateOptions) {
+  const auto make = [](std::unordered_map<std::string, std::string> options) {
+    options.emplace("merge-engine", "partial-update");
+    return PaimonTableHandle(
+        "test-paimon",
+        "orders",
+        0,
+        ROW(
+            {{"id", BIGINT()},
+             {"a", BIGINT()},
+             {"b", BIGINT()},
+             {"c", BIGINT()},
+             {"s", BIGINT()},
+             {"t", BIGINT()}}),
+        {1, 2, 3, 4, 5, 6},
+        PaimonTableType::kPrimaryKey,
+        /*partitionKeys=*/{},
+        std::move(options),
+        /*subfieldFilters=*/{},
+        /*remainingFilter=*/nullptr,
+        /*filterColumnHandles=*/{},
+        /*sampleRate=*/1.0,
+        /*dbName=*/"",
+        /*primaryKeys=*/{"id"});
+  };
+  {
+    // Groups follow their option keys, and like Java's String.split, list
+    // options drop trailing empty fields. Primary keys take 'primary-key', and
+    // other columns only the functions they name.
+    const auto handle = make({
+        {"fields.t.sequence-group", "c"},
+        {"fields.s.sequence-group", "a,b,,"},
+        {"fields.a.aggregate-function", "sum"},
+        {"fields.a.ignore-retract", "true"},
+        {"partial-update.remove-record-on-sequence-group", "t"},
+    });
+    const auto& options = handle.mergeOptions();
+    ASSERT_EQ(options.sequenceGroups.size(), 2);
+    EXPECT_EQ(
+        options.sequenceGroups[0].sequenceFields,
+        (std::vector<std::string>{"s"}));
+    EXPECT_EQ(
+        options.sequenceGroups[0].fields, (std::vector<std::string>{"a", "b"}));
+    EXPECT_EQ(
+        options.sequenceGroups[1].sequenceFields,
+        (std::vector<std::string>{"t"}));
+    EXPECT_EQ(
+        options.sequenceGroups[1].fields, (std::vector<std::string>{"c"}));
+    ASSERT_EQ(options.fieldAggregations.size(), 2);
+    EXPECT_EQ(options.fieldAggregations.at("id").function, "primary-key");
+    EXPECT_EQ(options.fieldAggregations.at("a").function, "sum");
+    EXPECT_TRUE(options.fieldAggregations.at("a").ignoreRetract);
+    EXPECT_FALSE(options.partialUpdateRemoveRecordOnDelete);
+    EXPECT_EQ(
+        options.partialUpdateRemoveRecordOnSequenceGroup,
+        (std::vector<std::string>{"t"}));
+  }
+  {
+    // The default function applies to the columns of groups. A group with
+    // several sequence fields lists them in order.
+    const auto handle = make({
+        {"fields.t,s.sequence-group", "a,b,c"},
+        {"fields.default-aggregate-function", "max"},
+        {"fields.c.aggregate-function", "last_value"},
+    });
+    const auto& options = handle.mergeOptions();
+    ASSERT_EQ(options.sequenceGroups.size(), 1);
+    EXPECT_EQ(
+        options.sequenceGroups[0].sequenceFields,
+        (std::vector<std::string>{"t", "s"}));
+    ASSERT_EQ(options.fieldAggregations.size(), 4);
+    EXPECT_EQ(options.fieldAggregations.at("a").function, "max");
+    EXPECT_EQ(options.fieldAggregations.at("b").function, "max");
+    EXPECT_EQ(options.fieldAggregations.at("c").function, "last_value");
+  }
+  {
+    // As in Java, a group that lists its own sequence field keeps it a
+    // sequence field, and a list of only commas has no columns.
+    const auto handle = make({
+        {"fields.s.sequence-group", "s,a"},
+        {"fields.t.sequence-group", ","},
+    });
+    const auto& options = handle.mergeOptions();
+    ASSERT_EQ(options.sequenceGroups.size(), 2);
+    EXPECT_EQ(
+        options.sequenceGroups[0].sequenceFields,
+        (std::vector<std::string>{"s"}));
+    EXPECT_EQ(
+        options.sequenceGroups[0].fields, (std::vector<std::string>{"a"}));
+    EXPECT_EQ(
+        options.sequenceGroups[1].sequenceFields,
+        (std::vector<std::string>{"t"}));
+    EXPECT_TRUE(options.sequenceGroups[1].fields.empty());
+  }
+  {
+    // Columns outside of groups take only 'last_non_null_value'.
+    const auto handle = make({
+        {"fields.c.aggregate-function", "last_non_null_value"},
+        {"partial-update.remove-record-on-delete", "true"},
+    });
+    const auto& options = handle.mergeOptions();
+    EXPECT_TRUE(options.sequenceGroups.empty());
+    EXPECT_EQ(
+        options.fieldAggregations.at("c").function, "last_non_null_value");
+    EXPECT_TRUE(options.partialUpdateRemoveRecordOnDelete);
+  }
+  // Aggregate functions of partial-update tables check this option too.
+  EXPECT_TRUE(make({{"aggregation.remove-record-on-delete", "true"}})
+                  .mergeOptions()
+                  .aggregationRemoveRecordOnDelete);
+  // Other merge engines have no sequence group.
+  EXPECT_TRUE(PaimonTableHandle(
+                  "test-paimon",
+                  "orders",
+                  0,
+                  rowType(),
+                  {7, 8, 20},
+                  PaimonTableType::kPrimaryKey,
+                  {"p"},
+                  {{"fields.id.sequence-group", "value"}})
+                  .mergeOptions()
+                  .sequenceGroups.empty());
+
+  struct TestParam {
+    std::unordered_map<std::string, std::string> options;
+    std::string error;
+
+    std::string debugString() const {
+      std::vector<std::string> entries;
+      entries.reserve(options.size());
+      for (const auto& [key, value] : options) {
+        entries.push_back(fmt::format("{}={}", key, value));
+      }
+      std::sort(entries.begin(), entries.end());
+      return fmt::format("options [{}]", fmt::join(entries, ", "));
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {{{"fields.s.sequence-group", "a,x"}},
+       "Unknown Paimon sequence group column: x"},
+      {{{"fields.x.sequence-group", "a"}},
+       "Unknown Paimon sequence group column: x"},
+      {{{"fields.s.sequence-group", "a, b"}},
+       "Unknown Paimon sequence group column:  b"},
+      {{{"fields.,.sequence-group", "a"}},
+       "Paimon sequence group must have a sequence field: "
+       "fields.,.sequence-group"},
+      {{{"fields.s.sequence-group", "a,a"}},
+       "Paimon sequence groups define a column more than once: a"},
+      {{{"fields.s.sequence-group", "a"}, {"fields.t.sequence-group", "a"}},
+       "Paimon sequence groups define a column more than once: a"},
+      {{{"fields.s.sequence-group", "a"}, {"fields.a.sequence-group", "b"}},
+       "Paimon sequence groups define a column more than once: a"},
+      {{{"fields.s,t.sequence-group", "a"}, {"fields.t.sequence-group", "b"}},
+       "Paimon sequence groups define a column more than once: t"},
+      {{{"fields.b.aggregate-function", "sum"}},
+       "Paimon partial-update column takes an aggregate function outside of "
+       "a sequence group: b"},
+      {{{"fields.s.sequence-group", "a,b"},
+        {"fields.default-aggregate-function", "sum"}},
+       "Paimon partial-update column takes an aggregate function outside of "
+       "a sequence group: c"},
+      {{{"partial-update.remove-record-on-delete", "true"},
+        {"ignore-delete", "true"}},
+       "Paimon table options 'ignore-delete' and "
+       "'partial-update.remove-record-on-delete' cannot both be true"},
+      {{{"fields.s.sequence-group", "a"},
+        {"partial-update.remove-record-on-sequence-group", "s"},
+        {"partial-update.ignore-delete", "true"}},
+       "Paimon table option 'partial-update.remove-record-on-sequence-group' "
+       "cannot be set when 'ignore-delete' is true"},
+      {{{"fields.s.sequence-group", "a"},
+        {"partial-update.remove-record-on-delete", "true"}},
+       "Paimon table option 'partial-update.remove-record-on-delete' cannot "
+       "be true for a table with sequence groups"},
+      {{{"fields.s.sequence-group", "a"},
+        {"partial-update.remove-record-on-sequence-group", "s,a"}},
+       "Paimon table option 'partial-update.remove-record-on-sequence-group' "
+       "names a column that is not a sequence field: a"},
+      {{{"partial-update.remove-record-on-delete", "yes"}},
+       "Paimon table option must be true or false: "
+       "partial-update.remove-record-on-delete"},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    VELOX_ASSERT_USER_THROW(make(testData.options), testData.error);
+  }
+}
+
 TEST_F(PaimonTableHandleTest, malformedWire) {
   const auto good = table()->serialize();
   auto obj = good;

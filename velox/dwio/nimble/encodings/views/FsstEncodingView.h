@@ -17,6 +17,7 @@
 
 #include <folly/Synchronized.h>
 #include <folly/container/F14Map.h>
+#include <folly/synchronization/CallOnce.h>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -65,12 +66,15 @@ class BulkStringDecoder;
 /// itself. It takes the rows of decoded chunks from them, decodes every other
 /// row straight into its output, in a region of its own, which fills the rest
 /// of a buffer and then new buffers, and passes the buffers of those chunks
-/// and of the region. A read of ranges that spans no decoded chunk decodes all
-/// of its rows this way, without building the offsets of whole chunks or
-/// reading the strings out of them. The read caches none of the rows it
-/// decodes into its region, so a read of the same rows decodes them again.
-/// Without Encoding::Options::decodedStringBuffers, a decode sizes its buffer
-/// to exactly the bytes that its strings decode to.
+/// and of the region, each once. A read of ranges takes rows only from the
+/// chunks that are decoded already, and neither decodes nor caches a chunk, so
+/// that what it keeps does not depend on earlier reads. A read of indices
+/// decides for each run of indices in one chunk, as readPhysicalAt() does. A
+/// read caches none of the rows it decodes into its region, so a read of the
+/// same rows decodes them again, and a read of more indices than the view has
+/// rows, such as the reads of the alphabet of a Dictionary, decodes each row
+/// that they ask for once. Without Encoding::Options::decodedStringBuffers, a
+/// decode sizes its buffer to exactly the bytes that its strings decode to.
 ///
 /// A read holds a lock of the view while it decodes rows alone, so concurrent
 /// reads of one view decode such rows one read at a time. Views that share
@@ -88,7 +92,8 @@ class FsstEncodingView final : public TypedEncodingView<std::string_view> {
   /// Reads selected rows. Given an `addStringBuffer`, takes the rows of the
   /// chunks that a cached view decodes for them from those chunks, as
   /// readPhysicalAt() decides, and decodes the other rows into a region of the
-  /// read with decodeRows().
+  /// read with decodeRows(). Reads more indices than the view has rows with
+  /// decodeDistinctRows().
   uint32_t read(
       std::span<const uint32_t> indices,
       const std::function<void(uint32_t)>& setNull,
@@ -98,9 +103,9 @@ class FsstEncodingView final : public TypedEncodingView<std::string_view> {
   /// Reads ordered, disjoint row ranges. A cached view first counts the rows
   /// that the ranges ask for in each chunk, so that it decides once for all of
   /// them whether to decode the chunk. Given an `addStringBuffer`, a cached
-  /// view whose chunks that the ranges ask for are all undecoded decodes every
-  /// row with decodeRanges() instead, and other views decode the rows that no
-  /// decoded chunk holds with decodeRanges() or decodeRows().
+  /// view takes the rows of the chunks that are decoded already from them and
+  /// decodes the others with decodeRanges() instead, and decodes no chunk, and
+  /// other views decode every row with decodeRows().
   uint32_t read(
       std::span<const RowRange> ranges,
       const std::function<void(uint32_t)>& setNull,
@@ -120,10 +125,34 @@ class FsstEncodingView final : public TypedEncodingView<std::string_view> {
   //
   // TODO: Retune with a benchmark that reads the same rows more than once.
   static constexpr uint32_t kMinRowsToDecodeChunk = kRowsPerChunk / 4;
+
+  // decodeRanges() decodes rows with the decoded lengths, which it reads for
+  // every row of the view, only if its ranges hold at least one over this many
+  // of the view's rows, or if an earlier read has read them. A view of a take
+  // is new for each take.
+  //
+  // TODO: Retune with a benchmark.
+  static constexpr uint32_t kMinRowsFractionForDecodedLengths = 8;
+
+  // Limits the bytes that one decode call of decodeRanges() takes to this many,
+  // unless one row has more, as FsstEncoding does. A call takes one room of the
+  // shared buffers, so this keeps a room far below
+  // DecodedStringBuffers::kMaxBufferBytes, and a string over the limit alone in
+  // its room.
+  static constexpr size_t kMaxBytesPerDecode = 64 * 1'024;
   static constexpr size_t kMaxSymbolLength = 8;
 
   struct DecodedChunk;
   class DecodedStrings;
+
+  // The rows that one decode call of decodeRanges() takes.
+  struct DecodeGroup {
+    // The row after the last row of the group.
+    uint32_t endRow;
+
+    // The bytes that the strings of the group decode to.
+    size_t numDecodedBytes;
+  };
 
   std::string_view readTypedAt(uint32_t index) const final;
 
@@ -138,10 +167,30 @@ class FsstEncodingView final : public TypedEncodingView<std::string_view> {
       std::span<const uint32_t> indices,
       std::string_view* output) const final;
 
-  // Reads the length of every row once and keeps the compressed offset of every
-  // row, so that reads decode chunks of rows. Checks every length against the
-  // blob.
-  void initializeCached(std::string_view encodedLengths);
+  // Reads the compressed length of every row and keeps the compressed offset of
+  // every row, so that reads decode chunks of rows. Checks every length against
+  // the blob. A cached view does this once, in its first read, so a view that
+  // no read uses costs nothing, and the lengths of a cached view fail in its
+  // first read, not when the view is created.
+  void ensureCompressedLengths() const;
+
+  // Reads the decoded length of every row, once, in the first decode of a
+  // chunk.
+  void ensureDecodedLengths() const;
+
+  // Validates the decoded length of each of the rows 'firstRow' to 'endRow' of
+  // a cached view against the compressed length of its row, with
+  // FsstEncoding::validateDecodedLength(), and returns the number of decoded
+  // bytes of the rows. The view must have read its decoded lengths.
+  size_t getDecodedLengths(uint32_t firstRow, uint32_t endRow) const;
+
+  // Returns the group of rows from 'firstRow' to before 'endRow' of a cached
+  // view that one decode call takes: at most kMaxBytesPerDecode bytes. The
+  // first row always joins, so a row over the byte limit stands alone.
+  // Validates the decoded length of each row of the group like
+  // getDecodedLengths(). 'firstRow' must be less than 'endRow', and the view
+  // must have read its decoded lengths.
+  DecodeGroup nextDecodeGroup(uint32_t firstRow, uint32_t endRow) const;
 
   // Keeps the lengths stream as a view and decodes only the strings that reads
   // ask for, which skips the validation of every length that a cached view
@@ -171,6 +220,14 @@ class FsstEncodingView final : public TypedEncodingView<std::string_view> {
   // bytes before it decodes the rows, so that its buffer holds no more than
   // their strings take.
   size_t decodedBytes(uint32_t startRow, uint32_t endRow) const;
+
+  // Returns the compressed bytes of the strings of the rows 'firstRow' to
+  // 'endRow' of a cached view, one after another.
+  std::string_view compressedValues(uint32_t firstRow, uint32_t endRow) const {
+    return {
+        blob_.data() + compressedOffsets_[firstRow],
+        compressedOffsets_[endRow] - compressedOffsets_[firstRow]};
+  }
 
   // Decodes the string of 'row' alone from its compressed bytes, which start
   // at 'compressedBegin', for a read without cacheEncodingView or a read of a
@@ -208,7 +265,8 @@ class FsstEncodingView final : public TypedEncodingView<std::string_view> {
   // Returns the decoded chunk for a read of 'numRows' of its rows. Decodes the
   // chunk and caches it for later reads once reads, this one included, have
   // asked for kMinRowsToDecodeChunk of its rows. Returns nullptr while they
-  // have asked for fewer, and the read then decodes its rows with decodeRows().
+  // have asked for fewer, and the read then decodes its rows itself: alone, or
+  // into its region when it is given an addStringBuffer.
   std::shared_ptr<const DecodedChunk> chunkForRead(
       uint32_t chunkIndex,
       uint32_t numRows) const;
@@ -244,8 +302,9 @@ class FsstEncodingView final : public TypedEncodingView<std::string_view> {
   // Decodes the chunks 'chunkIndices' into one region, which they share, and
   // builds the offsets of each into it. chunkForRead() decodes one chunk with
   // it, and prepareChunks() several. Reserves room for all their strings
-  // first with reserveDecodeBuffer(), so that the region never moves.
-  // 'chunkIndices' must not be empty.
+  // first, so that the region never moves: exactly the bytes that they decode
+  // to when the encoding has decoded lengths, and else with
+  // reserveDecodeBuffer(). 'chunkIndices' must not be empty.
   std::vector<std::shared_ptr<DecodedChunk>> decodeChunks(
       std::span<const uint32_t> chunkIndices) const;
 
@@ -261,12 +320,15 @@ class FsstEncodingView final : public TypedEncodingView<std::string_view> {
   // Reads the rows of 'ranges' of a cached view for a read given an
   // addStringBuffer. Takes the rows of each chunk that 'chunks' holds from
   // it, and decodes every other row straight into 'output', in a region of
-  // buffers from makeBulkStringDecoder(), and caches nothing. 'chunks' is
-  // empty, or holds the chunk or null for each chunk from the first that the
-  // ranges span. Passes the buffers of the chunks it read from and of the
-  // region that hold its strings to 'addStringBuffer'. Without shared buffers,
-  // reserves exactly the bytes that its strings decode to first. 'ranges' must
-  // be checked and not empty.
+  // buffers from makeBulkStringDecoder(), and caches nothing. The rows of a
+  // range in one chunk are decoded in groups, one call for each group of
+  // nextDecodeGroup(), when the encoding has decoded lengths and the ranges
+  // hold enough rows of the view to read them, and one string at a time
+  // otherwise. 'chunks' is empty, or holds the decoded chunk or null for each
+  // chunk from the first that the ranges span. Passes the buffers of the chunks
+  // it read from and of the region that hold its strings to 'addStringBuffer',
+  // each once. Without shared buffers, reserves exactly the bytes that its
+  // strings decode to first. 'ranges' must be checked and not empty.
   void decodeRanges(
       std::span<const RowRange> ranges,
       std::span<const std::shared_ptr<const DecodedChunk>> chunks,
@@ -280,7 +342,7 @@ class FsstEncodingView final : public TypedEncodingView<std::string_view> {
   void reserveDecodeBuffer(
       std::span<const uint32_t> indices,
       std::span<const size_t> runEnds,
-      std::span<const std::shared_ptr<const DecodedChunk>> runChunks,
+      std::span<const DecodedChunk* const> runChunks,
       detail::BulkStringDecoder& stringDecoder) const;
 
   // Does what decodeRanges() does for the rows 'indices' of a cached view, in
@@ -313,14 +375,47 @@ class FsstEncodingView final : public TypedEncodingView<std::string_view> {
       const std::function<void(velox::BufferPtr)>& addStringBuffer,
       std::string_view* output) const;
 
+  // Reads 'indices', more of them than the view has rows, for a read given an
+  // addStringBuffer: reads each row that they ask for once, then gathers, so
+  // that a row that they repeat, such as an entry of the alphabet of a
+  // Dictionary, decodes once rather than once for each index. 'indices' must
+  // be checked. Takes no setNull, since an FSST view holds no nulls.
+  void decodeDistinctRows(
+      std::span<const uint32_t> indices,
+      const std::function<void(velox::BufferPtr)>& addStringBuffer,
+      std::string_view* output) const;
+
   // Imported FSST symbol table used to decode every chunk in this view.
   fsst_decoder_t decoder_{};
 
   // Compressed string payload, either borrowed from input or pool-owned.
   std::string_view blob_;
 
-  // Prefix sums mapping row indices to byte offsets in blob_.
-  std::vector<size_t> compressedOffsets_;
+  // The nested encodings of the compressed and of the decoded lengths. Both are
+  // empty for a view without caching, and the decoded lengths are empty for an
+  // encoding without them, which decodeChunks() decodes one string at a time.
+  // Neither is read when the view is created, and a take that reads few rows of
+  // each chunk decodes no chunk, so it would pay for the decoded lengths of
+  // every row.
+  std::string_view encodedLengths_;
+  std::string_view encodedDecodedLengths_;
+
+  // Set by ensureCompressedLengths(), which every read of a cached view calls
+  // first.
+  mutable folly::once_flag compressedLengthsRead_;
+
+  // Prefix sums mapping row indices to byte offsets in blob_. Read once, under
+  // compressedLengthsRead_.
+  mutable std::vector<size_t> compressedOffsets_;
+
+  // Set by ensureDecodedLengths(), which the first decodeChunks() of an
+  // encoding with decoded lengths calls.
+  mutable folly::once_flag decodedLengthsRead_;
+
+  // The decoded length of each row, which lets decodeChunks() reserve the bytes
+  // of the strings of chunks exactly and decode each chunk with one call. Read
+  // once, under decodedLengthsRead_.
+  mutable std::vector<uint32_t> decodedLengths_;
 
   // TODO: Limit the number of chunks cached by each FSST view.
   // Lazily decoded chunks indexed by chunk number and shared across readers.
@@ -328,8 +423,9 @@ class FsstEncodingView final : public TypedEncodingView<std::string_view> {
       decodedChunks_;
 
   // Counts, for each chunk, the rows that reads asked for while the chunk was
-  // not decoded, which they decoded alone. Set only for cached views.
-  std::unique_ptr<std::atomic_uint32_t[]> rowsReadAlone_;
+  // not decoded, which they decoded themselves. Set only for cached views,
+  // under compressedLengthsRead_.
+  mutable std::unique_ptr<std::atomic_uint32_t[]> rowsReadAlone_;
 
   // Reads the compressed length of one row at a time. Set only for single
   // access, which keeps no offsets and no chunks.

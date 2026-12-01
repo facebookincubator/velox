@@ -17,6 +17,7 @@
 #include "velox/dwio/nimble/encodings/views/EncodingView.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace facebook::nimble {
 
@@ -24,6 +25,52 @@ EncodingView::~EncodingView() {
   if (auto* bufferPool = options_.bufferPool) {
     bufferPool->release(std::move(decompressedPayload_));
   }
+}
+
+bool EncodingView::rebind(
+    std::string_view data,
+    const Encoding::Options& options) {
+#ifndef NDEBUG
+  // Only debug builds check the prefix: a reader rebinds the view of every
+  // chunk of every stream that it binds for each stripe.
+  auto body = data;
+  EncodingPrefix::consume(body, options.useVarintRowCount);
+#endif
+  if (EncodingPrefix::encodingType(data) != encodingType_ ||
+      EncodingPrefix::dataType(data) != dataType_) {
+    return false;
+  }
+  const auto prevData = data_;
+  // Moves the options out, which hold a shared_ptr, instead of copying them.
+  auto prevOptions = std::move(options_);
+  const auto prevRowCount = rowCount_;
+  const auto prevDataOffset = dataOffset_;
+  // decompressPayload() expands a compressed payload of the new encoding only
+  // into an empty slot. The previous payload stays alive until rebindImpl()
+  // succeeds, since a view that does not rebind keeps reading it, and then
+  // goes back to the buffer pool, which keeps it for a later decompression
+  // unless strings that the view returned still hold it.
+  auto prevPayload = std::move(decompressedPayload_);
+  data_ = data;
+  options_ = options;
+  rowCount_ = EncodingPrefix::readRowCount(data, options.useVarintRowCount);
+  dataOffset_ = EncodingPrefix::prefixSize(data, options.useVarintRowCount);
+  if (rebindImpl(data)) {
+    if (auto* bufferPool = options_.bufferPool) {
+      bufferPool->release(std::move(prevPayload));
+    }
+    return true;
+  }
+
+  // rebindImpl() returns false only for a view that does not support
+  // rebinding, before it reads 'data', so restoring the fields leaves the view
+  // bound to its encoding.
+  data_ = prevData;
+  options_ = std::move(prevOptions);
+  rowCount_ = prevRowCount;
+  dataOffset_ = prevDataOffset;
+  decompressedPayload_ = std::move(prevPayload);
+  return false;
 }
 
 uint32_t EncodingView::read(

@@ -60,7 +60,6 @@ class MergeTableHandle final : public connector::FileTableHandle {
 } // namespace
 
 PaimonSplitReader::PaimonSplitReader(
-    const std::shared_ptr<const connector::FileConnectorSplit>& fileSplit,
     std::shared_ptr<const PaimonConnectorSplit> paimonSplit,
     const std::shared_ptr<const PaimonTableHandle>& tableHandle,
     const std::unordered_map<std::string, connector::FileColumnHandlePtr>*
@@ -75,7 +74,7 @@ PaimonSplitReader::PaimonSplitReader(
     folly::Executor* executor,
     const std::shared_ptr<common::ScanSpec>& scanSpec)
     : connector::FileSplitReader(
-          fileSplit,
+          /*fileSplit=*/nullptr,
           tableHandle,
           partitionKeys,
           connectorQueryCtx,
@@ -97,6 +96,9 @@ PaimonSplitReader::PaimonSplitReader(
   for (const auto& dataFile : dataFiles) {
     fileSplits_.emplace_back(makeFileConnectorSplit(*paimonSplit_, dataFile));
   }
+  // The base reader starts with the first file. Its constructor only stores
+  // the split, so the split is set here instead.
+  fileSplit_ = fileSplits_.front();
 }
 
 void PaimonSplitReader::prepareSplit(
@@ -212,6 +214,7 @@ void PaimonSplitReader::maybeCreateDeletionVectorReader() {
 std::vector<std::unique_ptr<PaimonMergeStream>>
 PaimonSplitReader::openMergeStreams(
     const PaimonTableHandle& tableHandle,
+    const RowTypePtr& valueColumns,
     uint64_t batchSize) {
   VELOX_CHECK_GT(batchSize, 0);
   const auto& dataFiles = paimonSplit_->dataFiles();
@@ -221,10 +224,11 @@ PaimonSplitReader::openMergeStreams(
       fileConfig_->isFileColumnNamesReadAsLowerCase(
           connectorQueryCtx_->sessionProperties()) &&
       dataFiles.front().fileFormat != dwio::common::FileFormat::NIMBLE;
-  const auto mergeColumns = std::make_shared<const PaimonMergeColumns>(
-      PaimonMergeColumns::create(tableHandle, lowerCaseSystemColumns));
+  const auto layout =
+      std::make_shared<const PaimonMergeLayout>(PaimonMergeLayout::create(
+          tableHandle, valueColumns, lowerCaseSystemColumns));
   const auto mergeTableHandle =
-      std::make_shared<MergeTableHandle>(tableHandle, mergeColumns->type);
+      std::make_shared<MergeTableHandle>(tableHandle, layout->type);
   // Merge reads have no filters, so they skip no file.
   dwio::common::RuntimeStats mergeRuntimeStats;
 
@@ -239,10 +243,10 @@ PaimonSplitReader::openMergeStreams(
     // the MergeTableHandle TODO describes. 'outputSubfields' stays empty, since
     // the merge compares whole keys and sequence fields.
     const auto scanSpec = connector::FileDataSource::makeScanSpec(
-        mergeColumns->type,
+        layout->type,
         /*outputSubfields=*/{},
         /*subfieldFilters=*/{},
-        mergeColumns->type,
+        layout->type,
         /*partitionKeys=*/{},
         /*infoColumns=*/{},
         /*specialColumns=*/{},
@@ -254,7 +258,7 @@ PaimonSplitReader::openMergeStreams(
         partitionKeys_,
         connectorQueryCtx_,
         fileConfig_,
-        mergeColumns->type,
+        layout->type,
         dataIoStats_,
         metadataIoStats_,
         ioStats_,
@@ -277,7 +281,7 @@ PaimonSplitReader::openMergeStreams(
             dataFile,
             std::move(reader),
             std::move(deletionVectorReader),
-            mergeColumns,
+            layout,
             batchSize,
             pool_));
   }

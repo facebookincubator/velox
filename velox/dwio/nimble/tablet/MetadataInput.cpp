@@ -177,6 +177,30 @@ void MetadataInput::executeIoGroups(std::vector<IoGroup>& ioGroups) const {
   // RequestContext that holds a velox::ScopedFileIoContext.
   const auto& fileIoContext =
       velox::ScopedFileIoContext::resolve(fileIoContext_);
+  const auto readGroup = [this, &fileIoContext](const IoGroup& group) {
+    // Measure at nanosecond resolution so that fast reads still register a
+    // non-zero scan time; truncating to microseconds would lose
+    // sub-microsecond reads entirely.
+    uint64_t storageReadNs{0};
+    {
+      velox::NanosecondTimer ioTimer(&storageReadNs);
+      file_->preadv(group.offset, group.ranges, fileIoContext);
+    }
+    ioStats_->storageReadLatencyUs().increment(storageReadNs / 1'000);
+    ioStats_->incTotalScanTimeNs(storageReadNs);
+  };
+
+  QueryIoLatencyGuard queryIoGuard{ioStats_.get()};
+  // Without an executor or a second group, no read runs in parallel, so this
+  // thread reads the groups without an AsyncSource for each. Its allocation,
+  // locks and CPU-time clock reads would cost each load, such as the stripe
+  // metadata load of a point lookup.
+  if (executor_ == nullptr || ioGroups.size() <= 1) {
+    for (const auto& group : ioGroups) {
+      readGroup(group);
+    }
+    return;
+  }
 
   // Shared with the executor tasks below, which can outlive this call.
   std::vector<std::shared_ptr<velox::AsyncSource<folly::Unit>>> asyncIos;
@@ -184,31 +208,19 @@ void MetadataInput::executeIoGroups(std::vector<IoGroup>& ioGroups) const {
   for (const auto& group : ioGroups) {
     asyncIos.emplace_back(
         std::make_shared<velox::AsyncSource<folly::Unit>>(
-            [this, &group, &fileIoContext]() {
-              // Measure at nanosecond resolution so that fast reads still
-              // register a non-zero scan time; truncating to microseconds would
-              // lose sub-microsecond reads entirely.
-              uint64_t storageReadNs{0};
-              {
-                velox::NanosecondTimer ioTimer(&storageReadNs);
-                file_->preadv(group.offset, group.ranges, fileIoContext);
-              }
-              ioStats_->storageReadLatencyUs().increment(storageReadNs / 1'000);
-              ioStats_->incTotalScanTimeNs(storageReadNs);
+            [&readGroup, &group]() {
+              readGroup(group);
               return std::make_unique<folly::Unit>();
             }));
   }
 
-  QueryIoLatencyGuard queryIoGuard{ioStats_.get()};
-  if (executor_ != nullptr && asyncIos.size() > 1) {
-    // Queues every group but the first. This thread reads the first group
-    // below, which gives the executor time to start the others.
-    for (size_t i = 1; i < asyncIos.size(); ++i) {
-      // move() below reads any group whose task has not started, so a task can
-      // run after this call returns. It then finds its read done and exits
-      // without touching 'group', 'fileIoContext' or this object.
-      executor_->add([asyncIo = asyncIos[i]]() { asyncIo->prepare(); });
-    }
+  // Queues every group but the first. This thread reads the first group below,
+  // which gives the executor time to start the others.
+  for (size_t i = 1; i < asyncIos.size(); ++i) {
+    // move() below reads any group whose task has not started, so a task can
+    // run after this call returns. It then finds its read done and exits
+    // without touching 'group', 'readGroup' or this object.
+    executor_->add([asyncIo = asyncIos[i]]() { asyncIo->prepare(); });
   }
   std::exception_ptr error;
   for (size_t i = 0; i < asyncIos.size(); ++i) {
