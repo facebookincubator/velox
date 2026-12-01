@@ -17,14 +17,12 @@
 #pragma once
 
 #include <string>
-#include <vector>
-
-#include "velox/exec/AggregateUtil.h"
 
 namespace facebook::velox::functions::aggregate::sparksql {
 
-std::vector<exec::AggregateRegistrationResult> registerBitwiseXorAggregate(
-    const std::string& name,
+/// Registers 'bit_and', 'bit_or' and 'bit_xor' with the given prefix.
+void registerBitwiseAggregates(
+    const std::string& prefix,
     bool withCompanionFunctions,
     bool overwrite);
 
