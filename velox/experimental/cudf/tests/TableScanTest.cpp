@@ -256,21 +256,30 @@ class TableScanTest : public virtual CudfHiveConnectorTestBase {
     return PlanNodeStats::extract(task->taskStats(), "0");
   }
 
+  // Returns whether the connector read the scan 'planNodeId' with the cuDF data
+  // source, the only one that reports kDwioStorageReadBytes. It reports it only
+  // for bytes read from storage, so each scan reads a file no earlier scan
+  // read, which is not yet cached.
+  static bool wasCudfDataSourceUsed(
+      const std::shared_ptr<Task>& task,
+      const core::PlanNodeId& planNodeId) {
+    return PlanNodeStats::extract(task->taskStats(), planNodeId)
+        .hasCustomStat(
+            cudf_velox::connector::hive::CudfHiveDataSource::
+                kDwioStorageReadBytes);
+  }
+
   // Returns whether the scan ran on the GPU, and expects the table scan adapter
   // and the connector to agree on it. The adapter adds a CudfToVelox operator
-  // after a GPU scan, and only the cuDF data source reports
-  // kDwioStorageReadBytes. It reports it only for bytes read from storage, so
-  // each scan reads a file no earlier scan read, which is not yet cached.
+  // after a GPU scan whose consumer runs on the CPU; see
+  // wasCudfDataSourceUsed() for the connector's side.
   static bool wasCudfScanUsed(
       const std::shared_ptr<Task>& task,
       const core::PlanNodeId& planNodeId) {
-    const auto scanStats =
-        PlanNodeStats::extract(task->taskStats(), planNodeId);
     const bool adapterUsedCudf =
-        scanStats.operatorStats.count("CudfToVelox") > 0;
-    const bool connectorUsedCudf = scanStats.hasCustomStat(
-        cudf_velox::connector::hive::CudfHiveDataSource::kDwioStorageReadBytes);
-    EXPECT_EQ(adapterUsedCudf, connectorUsedCudf);
+        PlanNodeStats::extract(task->taskStats(), planNodeId)
+            .operatorStats.count("CudfToVelox") > 0;
+    EXPECT_EQ(adapterUsedCudf, wasCudfDataSourceUsed(task, planNodeId));
     return adapterUsedCudf;
   }
 
@@ -644,7 +653,10 @@ TEST_F(TableScanTest, dataSourceFollowsQueryCudfEnabled) {
 
 // A real scan is what puts the adapter's decision and the connector's in one
 // pipeline, so it is what catches them disagreeing; wasCudfScanUsed() asserts
-// they agree. See 'cudf.enabled' in docs/configs.rst for the two inputs.
+// they agree. Each case also runs a project after the scan, which must run on
+// the GPU exactly when the query config allows it, with a CudfFromVelox after
+// a scan the connector reads on the CPU. See 'cudf.enabled' in
+// docs/configs.rst for the two inputs.
 TEST_F(TableScanTest, scanFollowsQueryCudfEnabledEndToEnd) {
   const auto rowType = ROW("c0", BIGINT());
   const auto data = makeRowVector({"c0"}, {makeFlatVector<int64_t>({1, 2, 3})});
@@ -673,34 +685,60 @@ TEST_F(TableScanTest, scanFollowsQueryCudfEnabledEndToEnd) {
     };
     config.enabled = processWideEnabled;
 
-    const auto scanPlan = PlanBuilder(pool_.get())
-                              .startTableScan()
-                              .connectorId(kCudfHiveConnectorId)
-                              .outputType(rowType)
-                              .dataColumns(rowType)
-                              .assignments(assignments)
-                              .endTableScan()
-                              .planNode();
+    const auto run = [&](const core::PlanNodePtr& plan,
+                         const RowVectorPtr& expected) {
+      // A file no earlier scan read; see wasCudfDataSourceUsed().
+      const auto filePath = TempFilePath::create();
+      writeToFile(filePath->getPath(), data);
 
-    // A file no earlier scan read; see wasCudfScanUsed().
-    const auto filePath = TempFilePath::create();
-    writeToFile(filePath->getPath(), data);
+      AssertQueryBuilder builder(plan);
+      builder.config(CudfConfig::kCudfEnabled, queryConfigEnabled);
+      if (sessionProperty.has_value()) {
+        builder.connectorSessionProperty(
+            kCudfHiveConnectorId,
+            CudfConfig::kCudfEnabled,
+            *sessionProperty ? "true" : "false");
+      }
 
-    AssertQueryBuilder builder(scanPlan);
-    builder.config(CudfConfig::kCudfEnabled, queryConfigEnabled);
-    if (sessionProperty.has_value()) {
-      builder.connectorSessionProperty(
-          kCudfHiveConnectorId,
-          CudfConfig::kCudfEnabled,
-          *sessionProperty ? "true" : "false");
+      std::shared_ptr<Task> task;
+      const auto actual =
+          builder.splits(makeCudfHiveConnectorSplits({filePath}))
+              .copyResults(pool(), task);
+      assertEqualResults({expected}, {actual});
+      return task;
+    };
+
+    core::PlanNodeId scanNodeId;
+    const auto makeScan = [&]() {
+      return PlanBuilder(pool_.get())
+          .startTableScan()
+          .connectorId(kCudfHiveConnectorId)
+          .outputType(rowType)
+          .dataColumns(rowType)
+          .assignments(assignments)
+          .endTableScan()
+          .capturePlanNodeId(scanNodeId);
+    };
+
+    {
+      SCOPED_TRACE("scan only");
+      const auto task = run(makeScan().planNode(), data);
+      EXPECT_EQ(wasCudfScanUsed(task, scanNodeId), expectCudfScan);
     }
 
-    std::shared_ptr<Task> task;
-    const auto actual = builder.splits(makeCudfHiveConnectorSplits({filePath}))
-                            .copyResults(pool(), task);
-
-    assertEqualResults({data}, {actual});
-    EXPECT_EQ(wasCudfScanUsed(task, scanPlan->id()), expectCudfScan);
+    {
+      SCOPED_TRACE("scan followed by a project");
+      const auto task =
+          run(makeScan().project({"c0 + 1 AS c1"}).planNode(),
+              makeRowVector({"c1"}, {makeFlatVector<int64_t>({2, 3, 4})}));
+      EXPECT_EQ(wasCudfDataSourceUsed(task, scanNodeId), expectCudfScan);
+      const auto operatorStats = task->taskStats().operatorStats();
+      EXPECT_EQ(
+          operatorStats.count("CudfFilterProject") > 0, queryConfigEnabled);
+      EXPECT_EQ(
+          operatorStats.count("CudfFromVelox") > 0,
+          queryConfigEnabled && !expectCudfScan);
+    }
   };
 
   // The baseline the other cases vary from: both inputs say the query may use
@@ -727,6 +765,14 @@ TEST_F(TableScanTest, scanFollowsQueryCudfEnabledEndToEnd) {
       /*queryConfigEnabled=*/true,
       /*sessionProperty=*/std::nullopt,
       /*expectCudfScan=*/false);
+
+  // The same setup with the value copied into the catalog, the only case where
+  // the catalog's value turns a scan on: the scan reads on the GPU too.
+  testScan(
+      /*processWideEnabled=*/false,
+      /*queryConfigEnabled=*/true,
+      /*sessionProperty=*/true,
+      /*expectCudfScan=*/true);
 
   // The query turned cuDF off and the engine copied that to the catalog. The
   // whole pipeline is CPU, which is the case the connector gating added.
