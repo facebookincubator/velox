@@ -369,14 +369,23 @@ TEST_P(RoundTest, tryAndPartialSelection) {
       evaluate(expression("c0, cast(-1 as integer)"), input, selected),
       selected);
 
-  assertEqualVectors(
-      GetParam().ansiEnabled ? makeNullableFlatVector<int8_t>(
-                                   {std::nullopt, std::nullopt, std::nullopt})
-                             : makeFlatVector<int8_t>({-126, -126, -126}),
-      evaluate(
-          fmt::format("try({})", expression("c0, c1")),
-          makeRowVector(
-              {makeConstant<int8_t>(127, 3), makeConstant<int32_t>(-1, 3)})));
+  const auto arguments =
+      GetParam().halfEven ? "c0, cast(-1 as integer)" : "c0, c1";
+  for (const auto& [value, rounded, overflows] :
+       std::vector<std::tuple<int8_t, int8_t, bool>>{
+           {25, roundedEvenTie, false}, {127, -126, true}, {-128, 126, true}}) {
+    SCOPED_TRACE(static_cast<int32_t>(value));
+    assertEqualVectors(
+        GetParam().ansiEnabled && overflows
+            ? makeNullableFlatVector<int8_t>(
+                  {std::nullopt, std::nullopt, std::nullopt})
+            : makeFlatVector<int8_t>({rounded, rounded, rounded}),
+        evaluate(
+            fmt::format("try({})", expression(arguments)),
+            makeRowVector(
+                {makeConstant<int8_t>(value, 3),
+                 makeConstant<int32_t>(-1, 3)})));
+  }
 }
 
 TEST_P(RoundTest, scaleColumnContract) {
