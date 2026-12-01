@@ -18,6 +18,7 @@
 #include "velox/common/Casts.h"
 #include "velox/common/encode/Base64.h"
 #include "velox/core/PlanNode.h"
+#include "velox/expression/ExprConstants.h"
 
 #include "velox/common/EnumDefine.h"
 #include "velox/core/FixedPointPlanNodes.h"
@@ -538,7 +539,7 @@ PlanNodePtr AggregationNode::create(const folly::dynamic& obj, void* context) {
       obj.count("mayRetainInput")
           ? std::optional<bool>(obj["mayRetainInput"].asBool())
           : std::nullopt,
-      deserializeSingleSource(obj, context));
+      std::move(source));
 }
 
 namespace {
@@ -1605,32 +1606,57 @@ AbstractJoinNode::AbstractJoinNode(
       sources_({std::move(left), std::move(right)}),
       outputType_(std::move(outputType)) {}
 
-void AbstractJoinNode::validate() const {
-  VELOX_CHECK(!leftKeys_.empty(), "JoinNode requires at least one join key");
+namespace {
+// Checks that 'leftKeys' and 'rightKeys' are columns of 'leftType' and
+// 'rightType', as many on each side, with matching types.
+void checkJoinKeys(
+    const std::vector<FieldAccessTypedExprPtr>& leftKeys,
+    const std::vector<FieldAccessTypedExprPtr>& rightKeys,
+    const RowTypePtr& leftType,
+    const RowTypePtr& rightType) {
   VELOX_CHECK_EQ(
-      leftKeys_.size(),
-      rightKeys_.size(),
+      leftKeys.size(),
+      rightKeys.size(),
       "JoinNode requires same number of join keys on left and right sides");
-  auto leftType = sources_[0]->outputType();
-  for (const auto& key : leftKeys_) {
+  for (const auto& key : leftKeys) {
     VELOX_CHECK(
         leftType->containsChild(key->name()),
         "Left side join key not found in left side output: {}",
         key->name());
   }
-  auto rightType = sources_[1]->outputType();
-  for (const auto& key : rightKeys_) {
+  for (const auto& key : rightKeys) {
     VELOX_CHECK(
         rightType->containsChild(key->name()),
         "Right side join key not found in right side output: {}",
         key->name());
   }
-  for (auto i = 0; i < leftKeys_.size(); ++i) {
+  for (auto i = 0; i < leftKeys.size(); ++i) {
     VELOX_CHECK_EQ(
-        leftKeys_[i]->type()->kind(),
-        rightKeys_[i]->type()->kind(),
+        leftKeys[i]->type()->kind(),
+        rightKeys[i]->type()->kind(),
         "Join key types on the left and right sides must match");
   }
+}
+
+// Writes the join keys as 'left=right AND ...'.
+void addJoinKeysDetails(
+    std::stringstream& stream,
+    const std::vector<FieldAccessTypedExprPtr>& leftKeys,
+    const std::vector<FieldAccessTypedExprPtr>& rightKeys) {
+  for (auto i = 0; i < leftKeys.size(); ++i) {
+    if (i > 0) {
+      stream << " AND ";
+    }
+    stream << leftKeys[i]->name() << "=" << rightKeys[i]->name();
+  }
+}
+} // namespace
+
+void AbstractJoinNode::validate() const {
+  VELOX_CHECK(!leftKeys_.empty(), "JoinNode requires at least one join key");
+  const auto& leftType = sources_[0]->outputType();
+  const auto& rightType = sources_[1]->outputType();
+  checkJoinKeys(leftKeys_, rightKeys_, leftType, rightType);
 
   auto numOutputColumns = outputType_->size();
   if (isLeftSemiProjectJoin() || isRightSemiProjectJoin()) {
@@ -1678,13 +1704,7 @@ void AbstractJoinNode::validate() const {
 
 void AbstractJoinNode::addDetails(std::stringstream& stream) const {
   stream << JoinTypeName::toName(joinType_) << " ";
-
-  for (auto i = 0; i < leftKeys_.size(); ++i) {
-    if (i > 0) {
-      stream << " AND ";
-    }
-    stream << leftKeys_[i]->name() << "=" << rightKeys_[i]->name();
-  }
+  addJoinKeysDetails(stream, leftKeys_, rightKeys_);
 
   if (filter_) {
     stream << ", filter: " << filter_->toString();
@@ -2361,14 +2381,12 @@ RowTypePtr getWindowOutputType(
       windowFunctions.size(),
       "Number of window column names must be equal to number of window functions");
 
-  std::vector<std::string> names = inputType->names();
-  std::vector<TypePtr> types = inputType->children();
-
-  for (int32_t i = 0; i < windowColumnNames.size(); i++) {
-    names.push_back(windowColumnNames[i]);
-    types.push_back(windowFunctions[i].functionCall->type());
+  std::vector<TypePtr> types;
+  types.reserve(windowFunctions.size());
+  for (const auto& windowFunction : windowFunctions) {
+    types.push_back(windowFunction.functionCall->type());
   }
-  return ROW(std::move(names), std::move(types));
+  return inputType->unionWith(windowColumnNames, types);
 }
 
 void addWindowFunction(
@@ -2621,13 +2639,7 @@ PlanNodePtr WindowNode::create(const folly::dynamic& obj, void* context) {
 RowTypePtr getMarkDistinctOutputType(
     const RowTypePtr& inputType,
     const std::vector<std::string>& markerNames) {
-  std::vector<std::string> names = inputType->names();
-  std::vector<TypePtr> types = inputType->children();
-  for (const auto& name : markerNames) {
-    names.emplace_back(name);
-    types.emplace_back(BOOLEAN());
-  }
-  return ROW(std::move(names), std::move(types));
+  return inputType->unionWith(markerNames, BOOLEAN());
 }
 
 MarkDistinctNode::MarkDistinctNode(
@@ -2783,12 +2795,7 @@ PlanNodePtr EnforceDistinctNode::create(
 RowTypePtr getMarkSortedOutputType(
     const RowTypePtr& inputType,
     const std::string& markerName) {
-  std::vector<std::string> names = inputType->names();
-  std::vector<TypePtr> types = inputType->children();
-
-  names.emplace_back(markerName);
-  types.emplace_back(BOOLEAN());
-  return ROW(std::move(names), std::move(types));
+  return inputType->unionWith(markerName, BOOLEAN());
 }
 
 MarkSortedNode::MarkSortedNode(
@@ -2856,13 +2863,7 @@ namespace {
 RowTypePtr getRowNumberOutputType(
     const RowTypePtr& inputType,
     const std::string& rowNumberColumnName) {
-  std::vector<std::string> names = inputType->names();
-  std::vector<TypePtr> types = inputType->children();
-
-  names.push_back(rowNumberColumnName);
-  types.push_back(BIGINT());
-
-  return ROW(std::move(names), std::move(types));
+  return inputType->unionWith(rowNumberColumnName, BIGINT());
 }
 
 RowTypePtr getOptionalRowNumberOutputType(
@@ -2948,36 +2949,22 @@ PlanNodePtr RowNumberNode::create(const folly::dynamic& obj, void* context) {
 }
 
 namespace {
-std::unordered_map<TopNRowNumberNode::RankFunction, std::string>
-rankFunctionNames() {
-  return {
-      {TopNRowNumberNode::RankFunction::kRowNumber, "row_number"},
-      {TopNRowNumberNode::RankFunction::kRank, "rank"},
-      {TopNRowNumberNode::RankFunction::kDenseRank, "dense_rank"},
-  };
+const auto& rankFunctionNames() {
+  static const folly::
+      F14FastMap<TopNRowNumberNode::RankFunction, std::string_view>
+          kNames = {
+              {TopNRowNumberNode::RankFunction::kRowNumber, "row_number"},
+              {TopNRowNumberNode::RankFunction::kRank, "rank"},
+              {TopNRowNumberNode::RankFunction::kDenseRank, "dense_rank"},
+          };
+  return kNames;
 }
 } // namespace
 
-// static
-const char* TopNRowNumberNode::rankFunctionName(
-    TopNRowNumberNode::RankFunction function) {
-  static const auto kFunctionNames = rankFunctionNames();
-  auto it = kFunctionNames.find(function);
-  VELOX_CHECK(
-      it != kFunctionNames.cend(),
-      "Invalid rank function {}",
-      static_cast<int>(function));
-  return it->second.c_str();
-}
-
-// static
-TopNRowNumberNode::RankFunction TopNRowNumberNode::rankFunctionFromName(
-    std::string_view name) {
-  static const auto kFunctionNames = invertMap(rankFunctionNames());
-  auto it = kFunctionNames.find(name.data());
-  VELOX_CHECK(it != kFunctionNames.cend(), "Invalid rank function {}", name);
-  return it->second;
-}
+VELOX_DEFINE_EMBEDDED_ENUM_NAME(
+    TopNRowNumberNode,
+    RankFunction,
+    rankFunctionNames)
 
 TopNRowNumberNode::TopNRowNumberNode(
     PlanNodeId id,
@@ -2987,6 +2974,7 @@ TopNRowNumberNode::TopNRowNumberNode(
     std::vector<SortOrder> sortingOrders,
     const std::optional<std::string>& rowNumberColumnName,
     int32_t limit,
+    bool partial,
     PlanNodePtr source)
     : PlanNode(std::move(id)),
       function_(function),
@@ -2994,6 +2982,7 @@ TopNRowNumberNode::TopNRowNumberNode(
       sortingKeys_{std::move(sortingKeys)},
       sortingOrders_{std::move(sortingOrders)},
       limit_{limit},
+      partial_{partial},
       sources_{std::move(source)},
       outputType_{getOptionalRowNumberOutputType(
           sources_[0]->outputType(),
@@ -3009,6 +2998,11 @@ TopNRowNumberNode::TopNRowNumberNode(
       "Number of sorting keys must be greater than zero");
 
   VELOX_USER_CHECK_GT(limit, 0, "Limit must be greater than zero");
+
+  VELOX_USER_CHECK(
+      !partial_ || !rowNumberColumnName.has_value(),
+      "Partial TopNRowNumber must not have a row number column: {}",
+      rowNumberColumnName.value_or(""));
 
   std::unordered_set<std::string> keyNames;
   for (const auto& key : partitionKeys_) {
@@ -3027,7 +3021,7 @@ TopNRowNumberNode::TopNRowNumberNode(
 }
 
 void TopNRowNumberNode::addDetails(std::stringstream& stream) const {
-  stream << rankFunctionName(function_) << " ";
+  stream << toName(function_) << " ";
 
   if (!partitionKeys_.empty()) {
     stream << "partition by (";
@@ -3040,11 +3034,15 @@ void TopNRowNumberNode::addDetails(std::stringstream& stream) const {
   stream << ") ";
 
   stream << "limit " << limit_;
+
+  if (partial_) {
+    stream << " partial";
+  }
 }
 
 folly::dynamic TopNRowNumberNode::serialize() const {
   auto obj = PlanNode::serialize();
-  obj["function"] = rankFunctionName(function_);
+  obj["function"] = toName(function_);
   obj["partitionKeys"] = ISerializable::serialize(partitionKeys_);
   obj["sortingKeys"] = ISerializable::serialize(sortingKeys_);
   obj["sortingOrders"] = serializeSortingOrders(sortingOrders_);
@@ -3052,6 +3050,7 @@ folly::dynamic TopNRowNumberNode::serialize() const {
     obj["rowNumberColumnName"] = outputType_->names().back();
   }
   obj["limit"] = limit_;
+  obj["partial"] = partial_;
   return obj;
 }
 
@@ -3066,7 +3065,7 @@ PlanNodePtr TopNRowNumberNode::create(
     const folly::dynamic& obj,
     void* context) {
   auto source = deserializeSingleSource(obj, context);
-  auto function = rankFunctionFromName(obj["function"].asString());
+  auto function = toRankFunction(obj["function"].asString());
   auto partitionKeys = deserializeFields(obj["partitionKeys"], context);
   auto sortingKeys = deserializeFields(obj["sortingKeys"], context);
 
@@ -3077,6 +3076,11 @@ PlanNodePtr TopNRowNumberNode::create(
     rowNumberColumnName = obj["rowNumberColumnName"].asString();
   }
 
+  // Plans serialized before 'partial' existed mark a partial step by leaving
+  // out the row number column.
+  const bool partial = obj.count("partial") ? obj["partial"].asBool()
+                                            : !rowNumberColumnName.has_value();
+
   return std::make_shared<TopNRowNumberNode>(
       deserializePlanNodeId(obj),
       function,
@@ -3085,6 +3089,7 @@ PlanNodePtr TopNRowNumberNode::create(
       sortingOrders,
       rowNumberColumnName,
       obj["limit"].asInt(),
+      partial,
       source);
 }
 
@@ -3877,11 +3882,228 @@ PlanNodePtr SpatialJoinNode::create(const folly::dynamic& obj, void* context) {
       outputType);
 }
 
+namespace {
+const auto& indexSideNames() {
+  static const folly::
+      F14FastMap<VectorSearchJoinNode::IndexSide, std::string_view>
+          kNames = {
+              {VectorSearchJoinNode::IndexSide::kProbe, "PROBE"},
+              {VectorSearchJoinNode::IndexSide::kBuild, "BUILD"},
+          };
+  return kNames;
+}
+} // namespace
+
+VELOX_DEFINE_EMBEDDED_ENUM_NAME(VectorSearchJoinNode, IndexSide, indexSideNames)
+
+VectorSearchJoinNode::VectorSearchJoinNode(
+    const PlanNodeId& id,
+    JoinType joinType,
+    std::vector<FieldAccessTypedExprPtr> leftKeys,
+    std::vector<FieldAccessTypedExprPtr> rightKeys,
+    IndexSide indexSide,
+    FieldAccessTypedExprPtr embedding,
+    FieldAccessTypedExprPtr index,
+    std::string format,
+    common::vectorindex::VectorIndexMetric metric,
+    int64_t k,
+    std::vector<std::pair<std::string, std::string>> searchOptions,
+    std::optional<std::string> idName,
+    std::optional<std::string> scoreName,
+    PlanNodePtr left,
+    PlanNodePtr right,
+    RowTypePtr outputType)
+    : PlanNode(id),
+      joinType_(joinType),
+      leftKeys_(std::move(leftKeys)),
+      rightKeys_(std::move(rightKeys)),
+      indexSide_(indexSide),
+      embedding_(std::move(embedding)),
+      index_(std::move(index)),
+      format_(std::move(format)),
+      metric_(metric),
+      k_(k),
+      searchOptions_(std::move(searchOptions)),
+      idName_(std::move(idName)),
+      scoreName_(std::move(scoreName)),
+      sources_({std::move(left), std::move(right)}),
+      outputType_(std::move(outputType)) {
+  VELOX_USER_CHECK(
+      joinType_ == JoinType::kInner || joinType_ == JoinType::kLeft ||
+          joinType_ == JoinType::kRight,
+      "The join type is not supported by vector search join: {}",
+      JoinTypeName::toName(joinType_));
+  VELOX_USER_CHECK(
+      joinType_ !=
+          (indexSide_ == IndexSide::kBuild ? JoinType::kRight
+                                           : JoinType::kLeft),
+      "Vector search join may not preserve the index side: {}",
+      JoinTypeName::toName(joinType_));
+  const auto& leftType = sources_[0]->outputType();
+  const auto& rightType = sources_[1]->outputType();
+  checkJoinKeys(leftKeys_, rightKeys_, leftType, rightType);
+
+  const bool indexOnProbe = indexSide_ == IndexSide::kProbe;
+  const auto& queryType = indexOnProbe ? rightType : leftType;
+  const auto& indexType = indexOnProbe ? leftType : rightType;
+  VELOX_USER_CHECK(
+      queryType->containsChild(embedding_->name()),
+      "Embedding not found in the output of the side without the index: {}",
+      embedding_->name());
+  VELOX_USER_CHECK(
+      embedding_->type()->equivalent(*ARRAY(REAL())),
+      "Embedding must be ARRAY(REAL): {}",
+      embedding_->type()->toString());
+  VELOX_USER_CHECK(
+      indexType->containsChild(index_->name()),
+      "Index not found in the output of the index side: {}",
+      index_->name());
+  VELOX_USER_CHECK(
+      index_->type()->isVarbinary(),
+      "Index must be VARBINARY: {}",
+      index_->type()->toString());
+
+  VELOX_USER_CHECK(
+      !format_.empty(), "Vector search join requires a vector index format");
+  VELOX_USER_CHECK_GE(k_, 1, "Vector search join requires k of at least 1");
+
+  VELOX_USER_CHECK(
+      !idName_.has_value() || idName_ != scoreName_,
+      "Vector search join id and score must have different names: {}",
+      idName_.value_or(""));
+  std::vector<std::string> sourceNames;
+  std::vector<TypePtr> sourceTypes;
+  for (auto i = 0; i < outputType_->size(); ++i) {
+    const auto& name = outputType_->nameOf(i);
+    const auto& type = outputType_->childAt(i);
+    if (name == idName_) {
+      VELOX_USER_CHECK(
+          type->isBigint(),
+          "Vector search join id must be BIGINT: {}",
+          type->toString());
+    } else if (name == scoreName_) {
+      VELOX_USER_CHECK(
+          type->isReal(),
+          "Vector search join score must be REAL: {}",
+          type->toString());
+    } else {
+      VELOX_USER_CHECK_NE(
+          name,
+          index_->name(),
+          "Vector search join output may not include the index");
+      sourceNames.push_back(name);
+      sourceTypes.push_back(type);
+    }
+  }
+  for (const auto& name : {idName_, scoreName_}) {
+    if (!name.has_value()) {
+      continue;
+    }
+    VELOX_USER_CHECK(
+        outputType_->containsChild(*name),
+        "Vector search join id or score is not an output column: {}",
+        *name);
+    VELOX_USER_CHECK(
+        !leftType->containsChild(*name),
+        "Vector search join id or score name is also a left side column: {}",
+        *name);
+    VELOX_USER_CHECK(
+        !rightType->containsChild(*name),
+        "Vector search join id or score name is also a right side column: {}",
+        *name);
+  }
+  const auto numSourceColumns = sourceNames.size();
+  checkJoinOutput(
+      leftType,
+      rightType,
+      ROW(std::move(sourceNames), std::move(sourceTypes)),
+      numSourceColumns);
+}
+
+void VectorSearchJoinNode::addDetails(std::stringstream& stream) const {
+  stream << JoinTypeName::toName(joinType_) << " ";
+  addJoinKeysDetails(stream, leftKeys_, rightKeys_);
+  if (!leftKeys_.empty()) {
+    stream << ", ";
+  }
+  stream << embedding_->name() << " nearest in " << index_->name() << " ("
+         << format_ << ", " << metric_ << "), k: " << k_;
+  if (indexSide_ == IndexSide::kProbe) {
+    stream << ", index: " << toName(indexSide_);
+  }
+  for (const auto& [key, value] : searchOptions_) {
+    stream << ", " << key << ": " << value;
+  }
+}
+
+folly::dynamic VectorSearchJoinNode::serialize() const {
+  auto obj = PlanNode::serialize();
+  obj["joinType"] = JoinTypeName::toName(joinType_);
+  obj["leftKeys"] = ISerializable::serialize(leftKeys_);
+  obj["rightKeys"] = ISerializable::serialize(rightKeys_);
+  obj["indexSide"] = toName(indexSide_);
+  obj["embedding"] = embedding_->serialize();
+  obj["index"] = index_->serialize();
+  obj["format"] = format_;
+  obj["metric"] = common::vectorindex::VectorIndexMetricName::toName(metric_);
+  obj["k"] = k_;
+  auto options = folly::dynamic::array();
+  for (const auto& [key, value] : searchOptions_) {
+    options.push_back(folly::dynamic::array(key, value));
+  }
+  obj["searchOptions"] = std::move(options);
+  if (idName_.has_value()) {
+    obj["idName"] = *idName_;
+  }
+  if (scoreName_.has_value()) {
+    obj["scoreName"] = *scoreName_;
+  }
+  obj["outputType"] = outputType_->serialize();
+  return obj;
+}
+
+void VectorSearchJoinNode::accept(
+    const PlanNodeVisitor& visitor,
+    PlanNodeVisitorContext& context) const {
+  visitor.visit(*this, context);
+}
+
+PlanNodePtr VectorSearchJoinNode::create(
+    const folly::dynamic& obj,
+    void* context) {
+  auto sources = deserializeSources(obj, context);
+  VELOX_CHECK_EQ(2, sources.size());
+  std::vector<std::pair<std::string, std::string>> searchOptions;
+  for (const auto& option : obj["searchOptions"]) {
+    searchOptions.emplace_back(option[0].asString(), option[1].asString());
+  }
+  return std::make_shared<VectorSearchJoinNode>(
+      deserializePlanNodeId(obj),
+      JoinTypeName::toJoinType(obj["joinType"].asString()),
+      deserializeFields(obj["leftKeys"], context),
+      deserializeFields(obj["rightKeys"], context),
+      toIndexSide(obj["indexSide"].asString()),
+      deserializeField(obj["embedding"]),
+      deserializeField(obj["index"]),
+      obj["format"].asString(),
+      common::vectorindex::VectorIndexMetricName::toVectorIndexMetric(
+          obj["metric"].asString()),
+      obj["k"].asInt(),
+      std::move(searchOptions),
+      obj.count("idName") ? std::optional(obj["idName"].asString())
+                          : std::nullopt,
+      obj.count("scoreName") ? std::optional(obj["scoreName"].asString())
+                             : std::nullopt,
+      sources[0],
+      sources[1],
+      deserializeRowType(obj["outputType"]));
+}
+
 TopNNode::TopNNode(
     const PlanNodeId& id,
     const std::vector<FieldAccessTypedExprPtr>& sortingKeys,
     const std::vector<SortOrder>& sortingOrders,
-    int32_t count,
+    int64_t count,
     bool isPartial,
     const PlanNodePtr& source)
     : PlanNode(id),
@@ -4228,9 +4450,11 @@ void PlanNode::registerSerDe() {
   registry.Register("OrderByNode", OrderByNode::create);
   registry.Register("PartitionedOutputNode", PartitionedOutputNode::create);
   registry.Register("ProjectNode", ProjectNode::create);
+  registry.Register("PythonCallNode", PythonCallNode::create);
   registry.Register("ParallelProjectNode", ParallelProjectNode::create);
   registry.Register("RowNumberNode", RowNumberNode::create);
   registry.Register("SpatialJoinNode", SpatialJoinNode::create);
+  registry.Register("VectorSearchJoinNode", VectorSearchJoinNode::create);
   registry.Register("TableScanNode", TableScanNode::create);
   registry.Register("TableWriteNode", TableWriteNode::create);
   registry.Register("TableWriteMergeNode", TableWriteMergeNode::create);
@@ -4242,6 +4466,9 @@ void PlanNode::registerSerDe() {
   registry.Register("MarkDistinctNode", MarkDistinctNode::create);
   registry.Register("MixedUnionNode", MixedUnionNode::create);
   registry.Register("RPCNode", RPCNode::create);
+  registry.Register("RpcSubmitNode", RPCNode::create);
+  registry.Register("RpcPollNode", RPCNode::create);
+  registry.Register("RpcCollectNode", RPCNode::create);
   registry.Register("FixedPointNode", FixedPointNode::create);
   registry.Register("StateSourceNode", StateSourceNode::create);
   registry.Register("StateHashJoinNode", StateHashJoinNode::create);
@@ -4260,7 +4487,7 @@ folly::dynamic PlanNode::serialize() const {
       serializedSources.push_back(source->serialize());
     }
 
-    obj["sources"] = serializedSources;
+    obj["sources"] = std::move(serializedSources);
   }
 
   return obj;
@@ -4519,14 +4746,24 @@ RPCNode::RPCNode(
     std::string outputColumn,
     RowTypePtr outputType,
     rpc::RPCStreamingMode streamingMode,
-    int32_t dispatchBatchSize)
+    int32_t dispatchBatchSize,
+    std::string executionPhase)
     : PlanNode(id),
       sources_{std::move(source)},
       call_(std::move(call)),
       outputColumn_(std::move(outputColumn)),
       outputType_(std::move(outputType)),
       streamingMode_(streamingMode),
-      dispatchBatchSize_(dispatchBatchSize) {
+      dispatchBatchSize_(dispatchBatchSize),
+      executionPhase_(std::move(executionPhase)) {
+  VELOX_USER_CHECK(
+      executionPhase_ == "INLINE" || executionPhase_ == "SUBMIT" ||
+          executionPhase_ == "POLL" || executionPhase_ == "COLLECT",
+      "Unknown RPC execution phase");
+  VELOX_USER_CHECK(
+      executionPhase_ == "INLINE" ||
+          streamingMode_ == rpc::RPCStreamingMode::kBatch,
+      "Deferred RPC requires BATCH dispatch");
   VELOX_CHECK_NOT_NULL(call_, "RPCNode call must not be null");
   VELOX_CHECK(
       outputType_->containsChild(outputColumn_),
@@ -4538,6 +4775,19 @@ RPCNode::RPCNode(
       call_->type()->toString(),
       outputType_->findChild(outputColumn_)->toString(),
       outputColumn_);
+}
+
+std::string_view RPCNode::name() const {
+  if (executionPhase_ == "SUBMIT") {
+    return "RpcSubmit";
+  }
+  if (executionPhase_ == "POLL") {
+    return "RpcPoll";
+  }
+  if (executionPhase_ == "COLLECT") {
+    return "RpcCollect";
+  }
+  return "RPC";
 }
 
 void RPCNode::addDetails(std::stringstream& stream) const {
@@ -4567,6 +4817,7 @@ folly::dynamic RPCNode::serialize() const {
   obj["streamingMode"] =
       streamingMode_ == rpc::RPCStreamingMode::kBatch ? "BATCH" : "PER_ROW";
   obj["dispatchBatchSize"] = dispatchBatchSize_;
+  obj["executionPhase"] = executionPhase_;
   return obj;
 }
 
@@ -4600,7 +4851,13 @@ PlanNodePtr RPCNode::create(const folly::dynamic& obj, void* context) {
     outputType = ROW(std::move(names), std::move(types));
   }
 
-  auto streamingMode = obj["streamingMode"].asString() == "BATCH"
+  const std::string streamingModeName =
+      obj.count("streamingMode") ? obj["streamingMode"].asString() : "PER_ROW";
+  VELOX_USER_CHECK(
+      streamingModeName == "PER_ROW" || streamingModeName == "BATCH",
+      "RPCNode streaming mode must be PER_ROW or BATCH: {}",
+      streamingModeName);
+  auto streamingMode = streamingModeName == "BATCH"
       ? rpc::RPCStreamingMode::kBatch
       : rpc::RPCStreamingMode::kPerRow;
   auto dispatchBatchSize =
@@ -4612,7 +4869,238 @@ PlanNodePtr RPCNode::create(const folly::dynamic& obj, void* context) {
       std::move(outputColumn),
       std::move(outputType),
       streamingMode,
-      dispatchBatchSize);
+      dispatchBatchSize,
+      obj.count("executionPhase") ? obj["executionPhase"].asString()
+                                  : "INLINE");
+}
+
+namespace {
+
+// Checks that each input of 'call', at any depth, is a column of 'sourceType',
+// a constant, or a call of a function in 'functions', and that calls of one
+// function have one result type. Records in 'resultTypes' the functions
+// called.
+void checkPythonCall(
+    const CallTypedExpr& call,
+    const RowType& sourceType,
+    const folly::F14FastMap<std::string, PythonCallNode::Function>& functions,
+    folly::F14FastMap<std::string, TypePtr>& resultTypes) {
+  VELOX_USER_CHECK(
+      call.name() != expression::kTry,
+      "TRY must wrap a whole Python call, not an argument: {}",
+      call.toString());
+  VELOX_USER_CHECK(
+      functions.contains(call.name()),
+      "Python call must name a function of the node: {}",
+      call.name());
+  const auto [it, inserted] = resultTypes.emplace(call.name(), call.type());
+  VELOX_USER_CHECK(
+      inserted || it->second->equivalent(*call.type()),
+      "Python calls of one function must have one result type: {}",
+      call.name());
+  for (const auto& input : call.inputs()) {
+    if (input->isCallKind()) {
+      checkPythonCall(
+          *input->asUnchecked<CallTypedExpr>(),
+          sourceType,
+          functions,
+          resultTypes);
+      continue;
+    }
+    if (input->isConstantKind()) {
+      continue;
+    }
+    const auto field = TypedExprs::asFieldAccess(input);
+    VELOX_USER_CHECK_NOT_NULL(
+        field,
+        "Python call argument must be a column, a constant, or a Python call: {}",
+        input->toString());
+    VELOX_USER_CHECK(
+        field->isInputColumn(),
+        "Python call argument must be a column of the input: {}",
+        input->toString());
+    const auto index = sourceType.getChildIdxIfExists(field->name());
+    VELOX_USER_CHECK(
+        index.has_value(),
+        "Python call argument must be a column of the input: {}",
+        field->name());
+    VELOX_USER_CHECK(
+        sourceType.childAt(index.value())->equivalent(*field->type()),
+        "Python call argument type must match its column: {}",
+        field->name());
+  }
+}
+
+void checkPythonCallOutputType(
+    const RowType& outputType,
+    const RowType& sourceType,
+    const std::vector<std::string>& names,
+    const std::vector<CallTypedExprPtr>& calls) {
+  for (size_t i = 0; i < names.size(); ++i) {
+    const auto index = outputType.getChildIdxIfExists(names[i]);
+    VELOX_USER_CHECK(
+        index.has_value(),
+        "PythonCallNode output must have each call's column: {}",
+        names[i]);
+    VELOX_USER_CHECK(
+        outputType.childAt(index.value())->equivalent(*calls[i]->type()),
+        "PythonCallNode output column type must match its call: {}",
+        names[i]);
+  }
+  for (size_t i = 0; i < outputType.size(); ++i) {
+    const auto& name = outputType.nameOf(i);
+    if (std::find(names.begin(), names.end(), name) != names.end()) {
+      continue;
+    }
+    const auto index = sourceType.getChildIdxIfExists(name);
+    VELOX_USER_CHECK(
+        index.has_value(),
+        "PythonCallNode output column must be a call or an input column: {}",
+        name);
+    VELOX_USER_CHECK(
+        sourceType.childAt(index.value())->equivalent(*outputType.childAt(i)),
+        "PythonCallNode output column type must match its input column: {}",
+        name);
+  }
+}
+
+} // namespace
+
+PythonCallNode::PythonCallNode(
+    const PlanNodeId& id,
+    std::string environmentUri,
+    std::string pythonVersion,
+    folly::F14FastMap<std::string, Function> functions,
+    std::vector<std::string> names,
+    std::vector<CallTypedExprPtr> calls,
+    RowTypePtr outputType,
+    PlanNodePtr source)
+    : PlanNode(id),
+      environmentUri_{std::move(environmentUri)},
+      pythonVersion_{std::move(pythonVersion)},
+      functions_{std::move(functions)},
+      names_{std::move(names)},
+      calls_{std::move(calls)},
+      outputType_{std::move(outputType)},
+      sources_{std::move(source)} {
+  VELOX_USER_CHECK(!environmentUri_.empty(), "Python environment must be set");
+  VELOX_USER_CHECK(!pythonVersion_.empty(), "Python version must be set");
+  VELOX_USER_CHECK(!calls_.empty(), "PythonCallNode must have a call");
+  VELOX_USER_CHECK_EQ(
+      names_.size(),
+      calls_.size(),
+      "PythonCallNode must have one name per call");
+
+  const auto& sourceType = *sources_[0]->outputType();
+  folly::F14FastSet<std::string> uniqueNames;
+  for (const auto& name : names_) {
+    VELOX_USER_CHECK(
+        uniqueNames.insert(name).second,
+        "Python call names must be unique: {}",
+        name);
+    VELOX_USER_CHECK(
+        !sourceType.containsChild(name),
+        "Python call name must differ from the input's columns: {}",
+        name);
+  }
+
+  folly::F14FastMap<std::string, TypePtr> resultTypes;
+  for (const auto& call : calls_) {
+    VELOX_USER_CHECK_NOT_NULL(call, "Python call must be set");
+    if (call->name() == expression::kTry) {
+      VELOX_USER_CHECK_EQ(
+          call->inputs().size(), 1, "TRY must wrap one Python call");
+      const auto inner =
+          std::dynamic_pointer_cast<const CallTypedExpr>(call->inputs()[0]);
+      VELOX_USER_CHECK_NOT_NULL(inner, "TRY must wrap a Python call");
+      VELOX_USER_CHECK(
+          call->type()->equivalent(*inner->type()),
+          "TRY type must match its Python call: {}",
+          call->toString());
+      checkPythonCall(*inner, sourceType, functions_, resultTypes);
+    } else {
+      checkPythonCall(*call, sourceType, functions_, resultTypes);
+    }
+  }
+  for (const auto& [name, function] : functions_) {
+    VELOX_USER_CHECK_NE(
+        name,
+        expression::kTry,
+        "Python function must not be named try, which means TRY");
+    VELOX_USER_CHECK(
+        resultTypes.contains(name),
+        "Python function of the node must be called: {}",
+        name);
+    VELOX_USER_CHECK(
+        !function.name.empty(), "Python function must have a name: {}", name);
+    VELOX_USER_CHECK(
+        !function.pickledFunction.empty(),
+        "Python function must have pickled code: {}",
+        name);
+  }
+  checkPythonCallOutputType(*outputType_, sourceType, names_, calls_);
+}
+
+void PythonCallNode::addDetails(std::stringstream& stream) const {
+  stream << "environment: " << environmentUri_ << ", python " << pythonVersion_;
+  for (size_t i = 0; i < calls_.size(); ++i) {
+    stream << ", " << names_[i] << " := " << calls_[i]->toString();
+  }
+}
+
+folly::dynamic PythonCallNode::serialize() const {
+  auto obj = PlanNode::serialize();
+  obj["environmentUri"] = environmentUri_;
+  obj["pythonVersion"] = pythonVersion_;
+  folly::dynamic functions = folly::dynamic::object;
+  for (const auto& [name, function] : functions_) {
+    functions[name] = folly::dynamic::object("name", function.name)(
+        "pickledFunction", encoding::Base64::encode(function.pickledFunction))(
+        "deterministic", function.deterministic);
+  }
+  obj["functions"] = std::move(functions);
+  obj["names"] = ISerializable::serialize(names_);
+  folly::dynamic calls = folly::dynamic::array;
+  for (const auto& call : calls_) {
+    calls.push_back(call->serialize());
+  }
+  obj["calls"] = std::move(calls);
+  obj["outputType"] = outputType_->serialize();
+  return obj;
+}
+
+// static
+PlanNodePtr PythonCallNode::create(const folly::dynamic& obj, void* context) {
+  auto sources = ISerializable::deserialize<std::vector<PlanNode>>(
+      obj["sources"], context);
+  VELOX_CHECK_EQ(sources.size(), 1);
+  folly::F14FastMap<std::string, Function> functions;
+  for (const auto& [name, function] : obj["functions"].items()) {
+    functions.emplace(
+        name.asString(),
+        Function{
+            .name = function["name"].asString(),
+            .pickledFunction = encoding::Base64::decode(
+                function["pickledFunction"].asString()),
+            .deterministic = function["deterministic"].asBool(),
+        });
+  }
+  std::vector<CallTypedExprPtr> calls;
+  for (const auto& call : obj["calls"]) {
+    auto typedCall = std::dynamic_pointer_cast<const CallTypedExpr>(
+        ISerializable::deserialize<ITypedExpr>(call, context));
+    VELOX_CHECK_NOT_NULL(typedCall, "Python call must be a CallTypedExpr");
+    calls.push_back(std::move(typedCall));
+  }
+  return std::make_shared<PythonCallNode>(
+      obj["id"].asString(),
+      obj["environmentUri"].asString(),
+      obj["pythonVersion"].asString(),
+      std::move(functions),
+      ISerializable::deserialize<std::vector<std::string>>(obj["names"]),
+      std::move(calls),
+      ISerializable::deserialize<RowType>(obj["outputType"], context),
+      std::move(sources[0]));
 }
 
 } // namespace facebook::velox::core

@@ -59,6 +59,21 @@ enum class FilterKind {
 VELOX_DECLARE_ENUM_NAME(FilterKind);
 
 class Filter;
+class AlwaysTrue;
+class IsNull;
+class IsNotNull;
+class BoolValue;
+class BigintRange;
+class NegatedBigintRange;
+class HugeintRange;
+template <typename T>
+class FloatingPointRange;
+class BytesRange;
+class NegatedBytesRange;
+class TimestampRange;
+class BytesValues;
+class NegatedBytesValues;
+class MultiRange;
 using FilterPtr = std::shared_ptr<Filter>;
 
 using SubfieldFilters = std::unordered_map<Subfield, FilterPtr>;
@@ -288,6 +303,176 @@ class Filter : public velox::ISerializable {
       filter = newFilter;
     }
   }
+
+  /// Combines 'disjuncts' using 'OR' logic: returns a filter that accepts a
+  /// value when any of 'disjuncts' accepts it. Returns nullptr for
+  /// combinations it does not support. Requires at least two disjuncts.
+  static std::unique_ptr<Filter> makeOr(
+      std::vector<std::unique_ptr<Filter>> disjuncts);
+
+  // Factories. Each returns a filter that accepts the values satisfying a
+  // comparison with constants and, if 'nullAllowed' is true, NULL. A
+  // comparison no value satisfies returns AlwaysFalse, or IsNull if
+  // 'nullAllowed' is true.
+
+  static std::unique_ptr<AlwaysTrue> alwaysTrue();
+  static std::unique_ptr<IsNull> isNull();
+  static std::unique_ptr<IsNotNull> isNotNull();
+  static std::unique_ptr<BoolValue> boolEqual(
+      bool value,
+      bool nullAllowed = false);
+
+  static std::unique_ptr<BigintRange> equal(
+      int64_t value,
+      bool nullAllowed = false);
+  static std::unique_ptr<NegatedBigintRange> notEqual(
+      int64_t value,
+      bool nullAllowed = false);
+  static std::unique_ptr<Filter> lessThan(
+      int64_t max,
+      bool nullAllowed = false);
+  static std::unique_ptr<BigintRange> lessThanOrEqual(
+      int64_t max,
+      bool nullAllowed = false);
+  static std::unique_ptr<Filter> greaterThan(
+      int64_t min,
+      bool nullAllowed = false);
+  static std::unique_ptr<BigintRange> greaterThanOrEqual(
+      int64_t min,
+      bool nullAllowed = false);
+  static std::unique_ptr<BigintRange>
+  between(int64_t min, int64_t max, bool nullAllowed = false);
+  static std::unique_ptr<NegatedBigintRange>
+  notBetween(int64_t lower, int64_t upper, bool nullAllowed = false);
+  static std::unique_ptr<Filter> in(
+      const std::vector<int64_t>& values,
+      bool nullAllowed = false);
+  static std::unique_ptr<Filter> in(
+      std::initializer_list<int64_t> values,
+      bool nullAllowed = false);
+  static std::unique_ptr<Filter> notIn(
+      const std::vector<int64_t>& values,
+      bool nullAllowed = false);
+  static std::unique_ptr<Filter> notIn(
+      std::initializer_list<int64_t> values,
+      bool nullAllowed = false);
+
+  /// Combines BigintRange filters, IsNull and AlwaysFalse using 'OR' logic.
+  static std::unique_ptr<Filter> bigintOr(
+      std::unique_ptr<Filter> a,
+      std::unique_ptr<Filter> b,
+      bool nullAllowed = false);
+
+  static std::unique_ptr<HugeintRange> equalHugeint(
+      int128_t value,
+      bool nullAllowed = false);
+  static std::unique_ptr<Filter> lessThanHugeint(
+      int128_t max,
+      bool nullAllowed = false);
+  static std::unique_ptr<HugeintRange> lessThanOrEqualHugeint(
+      int128_t max,
+      bool nullAllowed = false);
+  static std::unique_ptr<Filter> greaterThanHugeint(
+      int128_t min,
+      bool nullAllowed = false);
+  static std::unique_ptr<HugeintRange> greaterThanOrEqualHugeint(
+      int128_t min,
+      bool nullAllowed = false);
+  static std::unique_ptr<HugeintRange>
+  betweenHugeint(int128_t min, int128_t max, bool nullAllowed = false);
+
+  static std::unique_ptr<FloatingPointRange<double>> lessThanDouble(
+      double max,
+      bool nullAllowed = false);
+  static std::unique_ptr<FloatingPointRange<double>> lessThanOrEqualDouble(
+      double max,
+      bool nullAllowed = false);
+  static std::unique_ptr<FloatingPointRange<double>> greaterThanDouble(
+      double min,
+      bool nullAllowed = false);
+  static std::unique_ptr<FloatingPointRange<double>> greaterThanOrEqualDouble(
+      double min,
+      bool nullAllowed = false);
+  static std::unique_ptr<FloatingPointRange<double>>
+  betweenDouble(double min, double max, bool nullAllowed = false);
+
+  static std::unique_ptr<FloatingPointRange<float>> lessThanFloat(
+      float max,
+      bool nullAllowed = false);
+  static std::unique_ptr<FloatingPointRange<float>> lessThanOrEqualFloat(
+      float max,
+      bool nullAllowed = false);
+  static std::unique_ptr<FloatingPointRange<float>> greaterThanFloat(
+      float min,
+      bool nullAllowed = false);
+  static std::unique_ptr<FloatingPointRange<float>> greaterThanOrEqualFloat(
+      float min,
+      bool nullAllowed = false);
+  static std::unique_ptr<FloatingPointRange<float>>
+  betweenFloat(float min, float max, bool nullAllowed = false);
+
+  static std::unique_ptr<BytesValues> equal(
+      const std::string& value,
+      bool nullAllowed = false);
+  static std::unique_ptr<BytesRange> lessThan(
+      std::string max,
+      bool nullAllowed = false);
+  static std::unique_ptr<BytesRange> lessThanOrEqual(
+      std::string max,
+      bool nullAllowed = false);
+  static std::unique_ptr<BytesRange> greaterThan(
+      std::string min,
+      bool nullAllowed = false);
+  static std::unique_ptr<BytesRange> greaterThanOrEqual(
+      std::string min,
+      bool nullAllowed = false);
+  static std::unique_ptr<BytesRange>
+  between(std::string min, std::string max, bool nullAllowed = false);
+  static std::unique_ptr<BytesRange>
+  betweenExclusive(std::string min, std::string max, bool nullAllowed = false);
+  static std::unique_ptr<NegatedBytesRange>
+  notBetween(std::string min, std::string max, bool nullAllowed = false);
+  static std::unique_ptr<NegatedBytesRange> notBetweenExclusive(
+      std::string min,
+      std::string max,
+      bool nullAllowed = false);
+  static std::unique_ptr<BytesValues> in(
+      const std::vector<std::string>& values,
+      bool nullAllowed = false);
+  static std::unique_ptr<BytesValues> in(
+      std::initializer_list<std::string> values,
+      bool nullAllowed = false);
+  static std::unique_ptr<NegatedBytesValues> notIn(
+      const std::vector<std::string>& values,
+      bool nullAllowed = false);
+  static std::unique_ptr<NegatedBytesValues> notIn(
+      std::initializer_list<std::string> values,
+      bool nullAllowed = false);
+
+  static std::unique_ptr<TimestampRange> equal(
+      const Timestamp& value,
+      bool nullAllowed = false);
+  static std::unique_ptr<Filter> lessThan(
+      Timestamp max,
+      bool nullAllowed = false);
+  static std::unique_ptr<TimestampRange> lessThanOrEqual(
+      const Timestamp& max,
+      bool nullAllowed = false);
+  static std::unique_ptr<Filter> greaterThan(
+      Timestamp min,
+      bool nullAllowed = false);
+  static std::unique_ptr<TimestampRange> greaterThanOrEqual(
+      const Timestamp& min,
+      bool nullAllowed = false);
+  static std::unique_ptr<TimestampRange>
+  between(const Timestamp& min, const Timestamp& max, bool nullAllowed = false);
+
+  /// Combines 'a' and 'b' into a MultiRange.
+  template <typename T>
+  static std::unique_ptr<MultiRange> orFilter(
+      std::unique_ptr<T> a,
+      std::unique_ptr<T> b,
+      bool nullAllowed = false);
 
   virtual std::string toString() const;
 
@@ -613,6 +798,27 @@ class IsNotNull final : public Filter {
 
   bool testInt64(int64_t /* unused */) const final {
     return true;
+  }
+
+  // All non-null values pass. Avoids Filter::genericTestValues.
+  xsimd::batch_bool<int64_t> testValues(xsimd::batch<int64_t>) const final {
+    return xsimd::batch_bool<int64_t>(true);
+  }
+
+  xsimd::batch_bool<int32_t> testValues(xsimd::batch<int32_t>) const final {
+    return xsimd::batch_bool<int32_t>(true);
+  }
+
+  xsimd::batch_bool<int16_t> testValues(xsimd::batch<int16_t>) const final {
+    return xsimd::batch_bool<int16_t>(true);
+  }
+
+  xsimd::batch_bool<double> testValues(xsimd::batch<double>) const final {
+    return xsimd::batch_bool<double>(true);
+  }
+
+  xsimd::batch_bool<float> testValues(xsimd::batch<float>) const final {
+    return xsimd::batch_bool<float>(true);
   }
 
   bool testInt128(const int128_t& /* unused */) const final {
@@ -972,6 +1178,17 @@ class HugeintRange final : public Filter {
     return !(min > upper_ || max < lower_);
   }
 
+  // A narrower integral column may be read as a long decimal, which leaves the
+  // physical value as the decimal's unscaled value. Widening it to int128 is
+  // exact, so the int128 tests answer the int64 forms.
+  bool testInt64(int64_t value) const final {
+    return testInt128(value);
+  }
+
+  bool testInt64Range(int64_t min, int64_t max, bool hasNull) const final {
+    return testInt128Range(min, max, hasNull);
+  }
+
   int128_t lower() const {
     return lower_;
   }
@@ -1303,6 +1520,9 @@ class BigintValuesUsingBitmask final : public Filter {
   const int64_t max_;
 };
 
+/// IN-list filter for integral types backed by a bloom filter, which allows
+/// false positives. May also hold an exact filter, such as x <> 0, that values
+/// must pass in addition to the bloom filter.
 class BigintValuesUsingBloomFilter final : public Filter {
  public:
   static int64_t numBlocks(int64_t capacity) {
@@ -1315,7 +1535,8 @@ class BigintValuesUsingBloomFilter final : public Filter {
         filter_(blocks_) {}
 
   bool testInt64(int64_t value) const final {
-    return filter_.mayContain(hash(value));
+    return filter_.mayContain(hash(value)) &&
+        (!exact_ || exact_->testInt64(value));
   }
 
   xsimd::batch_bool<int64_t> testValues(xsimd::batch<int64_t> x) const final {
@@ -1330,17 +1551,11 @@ class BigintValuesUsingBloomFilter final : public Filter {
     return genericTestValues(x, [this](int16_t x) { return testInt64(x); });
   }
 
-  bool testInt64Range(int64_t /*min*/, int64_t /*max*/, bool /*hasNull*/)
-      const final {
-    return true;
+  bool testInt64Range(int64_t min, int64_t max, bool hasNull) const final {
+    return !exact_ || exact_->testInt64Range(min, max, hasNull);
   }
 
-  std::unique_ptr<Filter> clone(
-      std::optional<bool> nullAllowed) const override {
-    return std::unique_ptr<BigintValuesUsingBloomFilter>(
-        new BigintValuesUsingBloomFilter(
-            nullAllowed.value_or(nullAllowed_), blocks_));
-  }
+  std::unique_ptr<Filter> clone(std::optional<bool> nullAllowed) const override;
 
   folly::dynamic serialize() const override;
 
@@ -1370,16 +1585,25 @@ class BigintValuesUsingBloomFilter final : public Filter {
     return folly::hasher<int64_t>()(value);
   }
 
-  // Private constructor used by clone() and create().
+  // Private constructor used by clone(), create() and mergeWith().
   BigintValuesUsingBloomFilter(
       bool nullAllowed,
-      std::vector<SplitBlockBloomFilter::Block> blocks)
+      std::vector<SplitBlockBloomFilter::Block> blocks,
+      std::shared_ptr<const Filter> exact)
       : Filter(true, nullAllowed, FilterKind::kBigintValuesUsingBloomFilter),
         blocks_(std::move(blocks)),
-        filter_(blocks_) {}
+        filter_(blocks_),
+        exact_(std::move(exact)) {}
+
+  // Returns this bloom filter that also applies 'other' exactly.
+  std::unique_ptr<Filter> mergeWithExact(const Filter& other) const;
 
   std::vector<SplitBlockBloomFilter::Block> blocks_;
   SplitBlockBloomFilter filter_;
+
+  // Filter this bloom filter was merged with. Every value must pass it. Allows
+  // nulls exactly when this filter does. Null if there was no such merge.
+  std::shared_ptr<const Filter> exact_;
 };
 
 // NOT IN-list filter for integral data types. Implemented as a hash table. Good
@@ -1402,7 +1626,9 @@ class NegatedBigintValuesUsingHashTable final : public Filter {
       bool nullAllowed)
       : Filter(true, nullAllowed, other.kind()),
         nonNegated_(
-            std::make_unique<BigintValuesUsingHashTable>(*other.nonNegated_)) {}
+            std::make_unique<BigintValuesUsingHashTable>(
+                *other.nonNegated_,
+                !nullAllowed)) {}
 
   folly::dynamic serialize() const override;
 
@@ -1488,7 +1714,9 @@ class NegatedBigintValuesUsingBitmask final : public Filter {
         min_(other.min_),
         max_(other.max_),
         nonNegated_(
-            std::make_unique<BigintValuesUsingBitmask>(*other.nonNegated_)) {}
+            std::make_unique<BigintValuesUsingBitmask>(
+                *other.nonNegated_,
+                !nullAllowed)) {}
 
   folly::dynamic serialize() const override;
 
@@ -1933,6 +2161,12 @@ class BytesRange final : public AbstractRange {
     VELOX_CHECK(!lowerUnbounded_ || !upperUnbounded_);
   }
 
+  /// A member-wise copy or move would leave the views pointing into 'other'.
+  BytesRange(const BytesRange& other)
+      : BytesRange(other, other.nullAllowed()) {}
+
+  BytesRange& operator=(const BytesRange&) = delete;
+
   BytesRange(const BytesRange& other, bool nullAllowed)
       : AbstractRange(
             other.lowerUnbounded_,
@@ -2095,7 +2329,8 @@ class NegatedBytesRange final : public Filter {
 
   NegatedBytesRange(const NegatedBytesRange& other, bool nullAllowed)
       : Filter(true, nullAllowed, other.kind()),
-        nonNegated_(std::make_unique<BytesRange>(*other.nonNegated_)) {}
+        nonNegated_(
+            std::make_unique<BytesRange>(*other.nonNegated_, nullAllowed)) {}
 
   folly::dynamic serialize() const override;
 
@@ -2379,7 +2614,8 @@ class NegatedBytesValues final : public Filter {
 
   NegatedBytesValues(const NegatedBytesValues& other, bool nullAllowed)
       : Filter(true, nullAllowed, other.kind()),
-        nonNegated_(std::make_unique<BytesValues>(*other.nonNegated_)) {}
+        nonNegated_(
+            std::make_unique<BytesValues>(*other.nonNegated_, !nullAllowed)) {}
 
   folly::dynamic serialize() const override;
 
@@ -2548,6 +2784,15 @@ std::unique_ptr<Filter> createHugeintValues(
 std::unique_ptr<Filter> createNegatedBigintValues(
     const std::vector<int64_t>& values,
     bool nullAllowed);
+
+template <typename T>
+std::unique_ptr<MultiRange>
+Filter::orFilter(std::unique_ptr<T> a, std::unique_ptr<T> b, bool nullAllowed) {
+  std::vector<std::unique_ptr<Filter>> filters;
+  filters.emplace_back(std::move(a));
+  filters.emplace_back(std::move(b));
+  return std::make_unique<MultiRange>(std::move(filters), nullAllowed);
+}
 
 } // namespace facebook::velox::common
 

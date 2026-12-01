@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/expression/DecimalExpressionKernels.h"
 #include "velox/experimental/cudf/expression/DecimalExpressionKernelsGpu.h"
 
@@ -75,7 +76,7 @@ std::unique_ptr<cudf::column> makeAllNullDecimalColumn(
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) {
   return cudf::make_fixed_width_column(
-      outputType, size, cudf::mask_state::ALL_NULL, stream, mr);
+      outputType, size, cudf::mask_state::ALL_NULL, stream, withTempMr(mr));
 }
 
 void checkDecimalDivideTypes(cudf::type_id inType, cudf::type_id outType) {
@@ -167,9 +168,14 @@ std::unique_ptr<cudf::column> decimalDivide(
 
   // Precompute the null stencil so the kernel never calls set_null.
   auto [nullMask, nullCount] =
-      cudf::bitmask_and(cudf::table_view({lhs, rhs}), stream, mr);
+      cudf::bitmask_and(cudf::table_view({lhs, rhs}), stream, withTempMr(mr));
   auto out = cudf::make_fixed_width_column(
-      outputType, lhs.size(), std::move(nullMask), nullCount, stream, mr);
+      outputType,
+      lhs.size(),
+      std::move(nullMask),
+      nullCount,
+      stream,
+      withTempMr(mr));
 
   const __int128_t rescaleFactor = DecimalUtil::kPowersOfTen[aRescale];
   checkDecimalBinaryOpStatus(
@@ -208,14 +214,14 @@ std::unique_ptr<cudf::column> decimalDivide(
   }
 
   // The scalar is valid here, so the column's mask is the whole stencil.
-  auto nullMask = cudf::copy_bitmask(lhs, stream, mr);
+  auto nullMask = cudf::copy_bitmask(lhs, stream, withTempMr(mr));
   auto out = cudf::make_fixed_width_column(
       outputType,
       lhs.size(),
       std::move(nullMask),
       lhs.null_count(),
       stream,
-      mr);
+      withTempMr(mr));
 
   auto rhsValue = detail::getDecimalScalarValue(rhs, stream);
 
@@ -259,14 +265,14 @@ std::unique_ptr<cudf::column> decimalDivide(
   }
 
   // The scalar is valid here, so the column's mask is the whole stencil.
-  auto nullMask = cudf::copy_bitmask(rhs, stream, mr);
+  auto nullMask = cudf::copy_bitmask(rhs, stream, withTempMr(mr));
   auto out = cudf::make_fixed_width_column(
       outputType,
       rhs.size(),
       std::move(nullMask),
       rhs.null_count(),
       stream,
-      mr);
+      withTempMr(mr));
 
   auto lhsValue = detail::getDecimalScalarValue(lhs, stream);
 

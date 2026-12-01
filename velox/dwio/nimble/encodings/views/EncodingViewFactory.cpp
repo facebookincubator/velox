@@ -18,24 +18,32 @@
 #include <algorithm>
 #include <array>
 
+#include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
+#include "velox/dwio/nimble/encodings/deprecated/BlockBitPackingEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/ALPEncodingView.h"
-#include "velox/dwio/nimble/encodings/views/BitRangeSplitEncodingView.h"
-#include "velox/dwio/nimble/encodings/views/BlockBitPackingEncodingView.h"
+#include "velox/dwio/nimble/encodings/views/ALPRDEncodingView.h"
+#include "velox/dwio/nimble/encodings/views/BlockBitPackingV2EncodingView.h"
 #include "velox/dwio/nimble/encodings/views/ConstantEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/DeltaBlockEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/DictionaryEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/EliasFanoEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/FOREncodingView.h"
 #include "velox/dwio/nimble/encodings/views/FixedBitWidthEncodingView.h"
+#include "velox/dwio/nimble/encodings/views/FsstEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/HuffmanEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/MainlyConstantEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/NullableEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/PFOREncodingView.h"
+#include "velox/dwio/nimble/encodings/views/PartitionedEliasFanoEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/RLEEncodingView.h"
+#include "velox/dwio/nimble/encodings/views/ReversedEncodingView.h"
+#include "velox/dwio/nimble/encodings/views/SentinelEncodingView.h"
+#include "velox/dwio/nimble/encodings/views/SequenceEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/SimdForBitpackEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/SparseBoolEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/SubIntSplitEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/TrivialEncodingView.h"
+#include "velox/dwio/nimble/encodings/views/VarintEncodingView.h"
 
 namespace facebook::nimble {
 namespace detail {
@@ -46,10 +54,20 @@ std::unique_ptr<TypedEncodingView<T>> createTypedEncodingView(
     velox::memory::MemoryPool* pool,
     const Encoding::Options& options) {
   using physicalType = typename TypeTraits<T>::physicalType;
+  auto body = data;
+  EncodingPrefix::consume(body, options.useVarintRowCount);
+  if constexpr (std::is_same_v<T, bool>) {
+    NIMBLE_CHECK_FILE_EQ(
+        EncodingPrefix::readDataType(data),
+        DataType::Bool,
+        "A bool encoding view requires a bool stream.");
+  }
   const auto encodingType = EncodingPrefix::encodingType(data);
   switch (encodingType) {
     case EncodingType::Nullable:
       return std::make_unique<NullableEncodingView<T>>(data, pool, options);
+    case EncodingType::Sentinel:
+      return std::make_unique<SentinelEncodingView<T>>(data, pool, options);
     case EncodingType::Constant:
       return std::make_unique<ConstantEncodingView<T>>(data, pool, options);
     case EncodingType::Trivial:
@@ -69,6 +87,13 @@ std::unique_ptr<TypedEncodingView<T>> createTypedEncodingView(
       NIMBLE_INCOMPATIBLE_ENCODING(
           "ALP encoding only supports float and double data types, got {}.",
           TypeTraits<T>::dataType);
+    case EncodingType::ALPRD:
+      if constexpr (isFloatingPointType<T>()) {
+        return std::make_unique<ALPRDEncodingView<T>>(data, pool, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "ALPRD encoding only supports float and double data types, got {}.",
+          TypeTraits<T>::dataType);
     case EncodingType::FixedBitWidth:
       if constexpr (isNumericType<physicalType>()) {
         return std::make_unique<FixedBitWidthEncodingView<T>>(
@@ -82,6 +107,15 @@ std::unique_ptr<TypedEncodingView<T>> createTypedEncodingView(
       }
       NIMBLE_INCOMPATIBLE_ENCODING(
           "Dictionary encoding cannot be used for boolean data.");
+    case EncodingType::SharedDictionary:
+      if constexpr (isSharedDictionaryType<T>()) {
+        return std::make_unique<SharedDictionaryEncodingView<T>>(
+            data, pool, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "SharedDictionary encoding only supports integral and string data, "
+          "got {}.",
+          TypeTraits<T>::dataType);
     case EncodingType::SparseBool:
       if constexpr (std::is_same_v<T, bool>) {
         return std::make_unique<SparseBoolEncodingView>(data, pool, options);
@@ -111,6 +145,28 @@ std::unique_ptr<TypedEncodingView<T>> createTypedEncodingView(
       NIMBLE_INCOMPATIBLE_ENCODING(
           "EliasFano encoding only supports integral data types, got {}.",
           TypeTraits<T>::dataType);
+    case EncodingType::PartitionedEliasFano:
+      if constexpr (isIntegralType<T>()) {
+        return std::make_unique<PartitionedEliasFanoEncodingView<T>>(
+            data, pool, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "PartitionedEliasFano encoding only supports integral data types, got {}.",
+          TypeTraits<T>::dataType);
+    case EncodingType::Sequence:
+      if constexpr (isIntegralType<T>()) {
+        return std::make_unique<SequenceEncodingView<T>>(data, pool, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "Sequence encoding only supports integral data types, got {}.",
+          TypeTraits<T>::dataType);
+    case EncodingType::Reversed:
+      if constexpr (isIntegralType<T>()) {
+        return std::make_unique<ReversedEncodingView<T>>(data, pool, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "Reversed encoding only supports integral data types, got {}.",
+          TypeTraits<T>::dataType);
     case EncodingType::Huffman:
       if constexpr (
           isIntegralType<physicalType>() &&
@@ -135,22 +191,20 @@ std::unique_ptr<TypedEncodingView<T>> createTypedEncodingView(
       NIMBLE_INCOMPATIBLE_ENCODING(
           "SimdForBitpack encoding only supports integral data types, got {}.",
           TypeTraits<T>::dataType);
-    case EncodingType::BitRangeSplit:
-      if constexpr (isIntegralType<T>() && (sizeof(T) == 4 || sizeof(T) == 8)) {
-        return std::make_unique<BitRangeSplitEncodingView<T>>(
-            data, pool, options);
-      }
-      NIMBLE_INCOMPATIBLE_ENCODING(
-          "BitRangeSplit encoding only supports 32- and 64-bit integer data "
-          "types, got {}.",
-          TypeTraits<T>::dataType);
     case EncodingType::BlockBitPacking:
       if constexpr (isNumericType<physicalType>()) {
-        return std::make_unique<BlockBitPackingEncodingView<T>>(
+        return std::make_unique<deprecated::BlockBitPackingEncodingView<T>>(
             data, pool, options);
       }
       NIMBLE_INCOMPATIBLE_ENCODING(
           "BlockBitPacking encoding should not be selected for non-numeric data types.");
+    case EncodingType::BlockBitPackingV2:
+      if constexpr (isNumericType<physicalType>()) {
+        return std::make_unique<BlockBitPackingV2EncodingView<T>>(
+            data, pool, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "BlockBitPackingV2 encoding should not be selected for non-numeric data types.");
     case EncodingType::SubIntSplit:
       if constexpr (
           isNumericType<physicalType>() &&
@@ -162,13 +216,47 @@ std::unique_ptr<TypedEncodingView<T>> createTypedEncodingView(
           "SubIntSplit encoding only supports 32- and 64-bit numeric data "
           "types, got {}.",
           TypeTraits<T>::dataType);
+    case EncodingType::Varint:
+      if constexpr (
+          isNumericType<physicalType>() &&
+          (sizeof(physicalType) == 4 || sizeof(physicalType) == 8)) {
+        return std::make_unique<VarintEncodingView<T>>(data, pool, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "Varint encoding only supports 32- and 64-bit numeric data types, "
+          "got {}.",
+          TypeTraits<T>::dataType);
+    case EncodingType::Fsst:
+      if constexpr (std::is_same_v<T, std::string_view>) {
+        return std::make_unique<FsstEncodingView>(data, pool, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "FSST encoding only supports string data, got {}.",
+          TypeTraits<T>::dataType);
     default:
       NIMBLE_UNSUPPORTED("{} does not support EncodingView.", encodingType);
   }
 }
 
+template <typename T>
+std::unique_ptr<TypedEncodingView<T>> rebindTypedEncodingView(
+    std::unique_ptr<TypedEncodingView<T>> view,
+    std::string_view data,
+    velox::memory::MemoryPool* pool,
+    const Encoding::Options& options) {
+  if (view != nullptr && view->rebind(data, options)) {
+    return view;
+  }
+  return createTypedEncodingView<T>(data, pool, options);
+}
+
 #define INSTANTIATE_CREATE_TYPED_ENCODING_VIEW(T)                         \
   template std::unique_ptr<TypedEncodingView<T>> createTypedEncodingView( \
+      std::string_view data,                                              \
+      velox::memory::MemoryPool* pool,                                    \
+      const Encoding::Options& options);                                  \
+  template std::unique_ptr<TypedEncodingView<T>> rebindTypedEncodingView( \
+      std::unique_ptr<TypedEncodingView<T>> view,                         \
       std::string_view data,                                              \
       velox::memory::MemoryPool* pool,                                    \
       const Encoding::Options& options)
@@ -192,26 +280,33 @@ INSTANTIATE_CREATE_TYPED_ENCODING_VIEW(std::string_view);
 
 bool supportsEncodingView(EncodingType encodingType) {
   // Keep in sync with the encoding dispatch in createTypedEncodingView().
-  // Nullable is intentionally excluded because its view requires the
-  // null-aware read API and cannot implement EncodingView::readAt.
   static constexpr std::array kViewableEncodings{
+      EncodingType::Nullable,
+      EncodingType::Sentinel,
       EncodingType::Constant,
       EncodingType::Trivial,
       EncodingType::MainlyConstant,
       EncodingType::ALP,
+      EncodingType::ALPRD,
       EncodingType::FixedBitWidth,
       EncodingType::Dictionary,
+      EncodingType::SharedDictionary,
       EncodingType::SparseBool,
       EncodingType::RLE,
       EncodingType::FOR,
       EncodingType::DeltaBlock,
       EncodingType::EliasFano,
+      EncodingType::PartitionedEliasFano,
+      EncodingType::Sequence,
+      EncodingType::Reversed,
       EncodingType::Huffman,
       EncodingType::PFOR,
       EncodingType::SimdForBitpack,
-      EncodingType::BitRangeSplit,
       EncodingType::BlockBitPacking,
-      EncodingType::SubIntSplit};
+      EncodingType::BlockBitPackingV2,
+      EncodingType::SubIntSplit,
+      EncodingType::Varint,
+      EncodingType::Fsst};
   return std::find(
              kViewableEncodings.begin(),
              kViewableEncodings.end(),
@@ -222,7 +317,9 @@ std::unique_ptr<EncodingView> createEncodingView(
     std::string_view data,
     velox::memory::MemoryPool* pool,
     const Encoding::Options& options) {
-  const auto dataType = EncodingPrefix::dataType(data);
+  auto body = data;
+  const auto prefix = EncodingPrefix::consume(body, options.useVarintRowCount);
+  const auto dataType = EncodingPrefix::dataType(prefix);
   switch (dataType) {
     case DataType::Int8:
       return detail::createTypedEncodingView<int8_t>(data, pool, options);
@@ -252,6 +349,17 @@ std::unique_ptr<EncodingView> createEncodingView(
     default:
       NIMBLE_UNSUPPORTED("{} does not support EncodingView.", dataType);
   }
+}
+
+std::unique_ptr<EncodingView> rebindEncodingView(
+    std::unique_ptr<EncodingView> view,
+    std::string_view data,
+    velox::memory::MemoryPool* pool,
+    const Encoding::Options& options) {
+  if (view != nullptr && view->rebind(data, options)) {
+    return view;
+  }
+  return createEncodingView(data, pool, options);
 }
 
 } // namespace facebook::nimble

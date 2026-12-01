@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -386,6 +387,10 @@ bool BigintValuesUsingBitmask::testingEquals(const Filter& other) const {
 }
 
 folly::dynamic BigintValuesUsingBloomFilter::serialize() const {
+  // A merged bloom filter exists only in a task's scan spec, which is built
+  // after the plan is deserialized. Nothing serializes it.
+  VELOX_CHECK_NULL(
+      exact_, "Serialization of a merged bloom filter is not supported");
   auto obj = Filter::serializeBase();
   folly::dynamic words = folly::dynamic::array;
   for (auto& block : blocks_) {
@@ -416,13 +421,30 @@ std::unique_ptr<Filter> BigintValuesUsingBloomFilter::create(
     }
   }
   return std::unique_ptr<BigintValuesUsingBloomFilter>(
-      new BigintValuesUsingBloomFilter(nullAllowed, std::move(blocks)));
+      new BigintValuesUsingBloomFilter(
+          nullAllowed, std::move(blocks), /*exact=*/nullptr));
+}
+
+std::unique_ptr<Filter> BigintValuesUsingBloomFilter::clone(
+    std::optional<bool> nullAllowed) const {
+  const bool newNullAllowed = nullAllowed.value_or(nullAllowed_);
+  return std::unique_ptr<BigintValuesUsingBloomFilter>(
+      new BigintValuesUsingBloomFilter(
+          newNullAllowed,
+          blocks_,
+          exact_ ? exact_->clone(newNullAllowed) : nullptr));
 }
 
 bool BigintValuesUsingBloomFilter::testingEquals(const Filter& other) const {
   auto* typedOther =
       Filter::testingBaseEquals<BigintValuesUsingBloomFilter>(other);
   if (!typedOther) {
+    return false;
+  }
+  if ((exact_ == nullptr) != (typedOther->exact_ == nullptr)) {
+    return false;
+  }
+  if (exact_ && !exact_->testingEquals(*typedOther->exact_)) {
     return false;
   }
   return blocks_.size() == typedOther->blocks_.size() &&
@@ -1846,7 +1868,8 @@ std::unique_ptr<Filter> BigintRange::mergeWith(const Filter* other) const {
       auto otherMultiRange = dynamic_cast<const BigintMultiRange*>(other);
       std::vector<std::unique_ptr<BigintRange>> newRanges;
       for (const auto& range : otherMultiRange->ranges()) {
-        auto merged = this->mergeWith(range.get());
+        // The multi-range ignores the null flags of its ranges.
+        auto merged = this->mergeWith(range->clone(false).get());
         if (merged->kind() == FilterKind::kBigintRange) {
           newRanges.push_back(toBigintRange(std::move(merged)));
         } else {
@@ -2154,6 +2177,35 @@ std::unique_ptr<Filter> HugeintValuesUsingHashTable::mergeWith(
   }
 }
 
+namespace {
+
+// Calls 'callback' for each value in the inclusive range [min, max]. Does
+// nothing if min > max.
+//
+// The obvious loop, 'for (v = min; v <= max; ++v)', is wrong when max is
+// INT64_MAX: 'v <= max' is always true, so after visiting INT64_MAX the loop
+// increments 'v' past it. Signed overflow is undefined behavior; in practice
+// 'v' wraps to INT64_MIN and the loop either runs forever or indexes out of
+// bounds.
+//
+// This comes up in real merges: 'x >= c' is a BigintRange with upper bound
+// INT64_MAX, and IN-lists may contain INT64_MAX itself.
+//
+// To avoid this, loop over the half-open range [min, max), where '++v' never
+// goes past max, then visit max separately.
+template <typename Callable>
+void safeForEachInt64(int64_t min, int64_t max, Callable&& callback) {
+  if (min > max) {
+    return;
+  }
+  for (auto value = min; value < max; ++value) {
+    callback(value);
+  }
+  callback(max);
+}
+
+} // namespace
+
 std::unique_ptr<Filter> BigintValuesUsingBitmask::mergeWith(
     const Filter* other) const {
   switch (other->kind()) {
@@ -2195,11 +2247,11 @@ std::unique_ptr<Filter> BigintValuesUsingBitmask::mergeWith(
       for (const auto& range : otherMultiRange->ranges()) {
         auto min = std::max(min_, range->lower());
         auto max = std::min(max_, range->upper());
-        for (auto i = min; i <= max; ++i) {
-          if (bitmask_[i - min_] && range->testInt64(i)) {
-            valuesToKeep.push_back(i);
+        safeForEachInt64(min, max, [&](int64_t value) {
+          if (bitmask_[value - min_] && range->testInt64(value)) {
+            valuesToKeep.push_back(value);
           }
-        }
+        });
       }
 
       bool bothNullAllowed = nullAllowed_ && other->testNull();
@@ -2222,11 +2274,11 @@ std::unique_ptr<Filter> BigintValuesUsingBitmask::mergeWith(
   bool bothNullAllowed = nullAllowed_ && other->testNull();
 
   std::vector<int64_t> valuesToKeep;
-  for (auto i = min; i <= max; ++i) {
-    if (bitmask_[i - min_] && other->testInt64(i)) {
-      valuesToKeep.push_back(i);
+  safeForEachInt64(min, max, [&](int64_t value) {
+    if (bitmask_[value - min_] && other->testInt64(value)) {
+      valuesToKeep.push_back(value);
     }
-  }
+  });
   return createBigintValues(valuesToKeep, bothNullAllowed);
 }
 
@@ -2336,7 +2388,8 @@ std::unique_ptr<Filter> BigintMultiRange::mergeWith(const Filter* other) const {
     case FilterKind::kBigintMultiRange: {
       std::vector<std::unique_ptr<BigintRange>> newRanges;
       for (const auto& range : ranges_) {
-        auto merged = range->mergeWith(other);
+        // This multi-range ignores the null flags of its ranges.
+        auto merged = range->clone(false)->mergeWith(other);
         if (merged->kind() == FilterKind::kBigintRange) {
           newRanges.push_back(toBigintRange(std::move(merged)));
         } else if (merged->kind() == FilterKind::kBigintMultiRange) {
@@ -2397,21 +2450,25 @@ std::unique_ptr<Filter> BigintValuesUsingBloomFilter::mergeWith(
       return clone(false);
     case FilterKind::kBigintRange: {
       auto* filter = other->as<BigintRange>();
+      const bool bothNullAllowed = nullAllowed_ && other->testNull();
+      if (filter->lower() > filter->upper()) {
+        return nullOrFalse(bothNullAllowed);
+      }
       // If the hash table or bitmask generated is not small enough to fit in
       // cache, we would rather not merging it.
       int64_t range;
       if (__builtin_sub_overflow(filter->upper(), filter->lower(), &range) ||
           range > 100'000) {
-        return other->clone();
+        return mergeWithExact(*other);
       }
       std::vector<int64_t> values;
       values.reserve(range + 1);
-      for (int64_t i = filter->lower(); i <= filter->upper(); ++i) {
-        if (testInt64(i)) {
-          values.push_back(i);
+      safeForEachInt64(filter->lower(), filter->upper(), [&](int64_t value) {
+        if (testInt64(value)) {
+          values.push_back(value);
         }
-      }
-      return createBigintValues(values, nullAllowed_ && other->testNull());
+      });
+      return createBigintValues(values, bothNullAllowed);
     }
     case FilterKind::kBigintValuesUsingHashTable: {
       auto* filter = other->as<BigintValuesUsingHashTable>();
@@ -2429,25 +2486,40 @@ std::unique_ptr<Filter> BigintValuesUsingBloomFilter::mergeWith(
       auto* filter = other->as<BigintValuesUsingBitmask>();
       std::vector<int64_t> values;
       values.reserve(filter->max() - filter->min() + 1);
-      for (int64_t i = filter->min(); i <= filter->max(); ++i) {
-        if (filter->testInt64(i) && testInt64(i)) {
-          values.push_back(i);
+      safeForEachInt64(filter->min(), filter->max(), [&](int64_t value) {
+        if (filter->testInt64(value) && testInt64(value)) {
+          values.push_back(value);
         }
-      }
+      });
       return createBigintValues(values, nullAllowed_ && other->testNull());
     }
     case FilterKind::kNegatedBigintRange:
     case FilterKind::kNegatedBigintValuesUsingHashTable:
     case FilterKind::kNegatedBigintValuesUsingBitmask:
     case FilterKind::kBigintMultiRange:
-    case FilterKind::kBigintValuesUsingBloomFilter:
-      // Bloom filter allows false positive so dropping it will not affect
-      // correctness.  We can do so if we think merging will not improve
-      // performance.
-      return other->clone();
+      return mergeWithExact(*other);
+    case FilterKind::kBigintValuesUsingBloomFilter: {
+      // Bloom filters allow false positives, so the other bloom filter can be
+      // dropped. Its exact filter must still apply.
+      const auto* otherBloom = other->as<BigintValuesUsingBloomFilter>();
+      if (otherBloom->exact_) {
+        return mergeWithExact(*otherBloom->exact_);
+      }
+      return clone(nullAllowed_ && other->testNull());
+    }
     default:
       VELOX_FAIL("Cannot merge {} with {}", kindName(), other->kindName());
   }
+}
+
+std::unique_ptr<Filter> BigintValuesUsingBloomFilter::mergeWithExact(
+    const Filter& other) const {
+  const bool bothNullAllowed = nullAllowed_ && other.testNull();
+  std::shared_ptr<const Filter> exact =
+      exact_ ? exact_->mergeWith(&other) : other.clone(bothNullAllowed);
+  return std::unique_ptr<BigintValuesUsingBloomFilter>(
+      new BigintValuesUsingBloomFilter(
+          bothNullAllowed, blocks_, std::move(exact)));
 }
 
 namespace {
@@ -2772,6 +2844,872 @@ std::unique_ptr<Filter> NegatedBytesValues::mergeWith(
     default:
       VELOX_UNREACHABLE();
   }
+}
+
+namespace {
+
+bool isBigintRange(const std::unique_ptr<Filter>& filter) {
+  return filter->is(FilterKind::kBigintRange);
+}
+
+bool isBigintMultiRange(const std::unique_ptr<Filter>& filter) {
+  return filter->is(FilterKind::kBigintMultiRange);
+}
+
+bool isNegatedBigintRange(const std::unique_ptr<Filter>& filter) {
+  return filter->is(FilterKind::kNegatedBigintRange);
+}
+
+bool isBytesValues(const std::unique_ptr<Filter>& filter) {
+  return filter->is(FilterKind::kBytesValues);
+}
+
+bool isBytesRange(const std::unique_ptr<Filter>& filter) {
+  return filter->is(FilterKind::kBytesRange);
+}
+
+bool isSingleValueBytesRange(const std::unique_ptr<Filter>& filter) {
+  if (!isBytesRange(filter)) {
+    return false;
+  }
+  return filter->as<BytesRange>()->isSingleValue();
+}
+
+template <typename T, typename U>
+std::unique_ptr<T> asUniquePtr(std::unique_ptr<U> ptr) {
+  return std::unique_ptr<T>(static_cast<T*>(ptr.release()));
+}
+
+std::unique_ptr<BigintRange> asBigintRange(std::unique_ptr<Filter>& ptr) {
+  return asUniquePtr<BigintRange>(std::move(ptr));
+}
+
+std::unique_ptr<Filter> bigintOrImpl(
+    std::vector<std::unique_ptr<Filter>> inputs,
+    bool nullAllowed) {
+  std::vector<std::unique_ptr<BigintRange>> ranges;
+  for (auto& input : inputs) {
+    if (input->is(FilterKind::kIsNull)) {
+      nullAllowed = true;
+    } else if (!input->is(FilterKind::kAlwaysFalse)) {
+      VELOX_CHECK(
+          isBigintRange(input),
+          "Expected BigintRange filter, got: {}",
+          input->toString());
+      ranges.emplace_back(asBigintRange(input));
+    }
+  }
+  if (ranges.empty()) {
+    if (nullAllowed) {
+      return std::make_unique<IsNull>();
+    }
+    return std::make_unique<AlwaysFalse>();
+  }
+  if (ranges.size() == 1) {
+    if (nullAllowed) {
+      return std::make_unique<BigintRange>(
+          ranges[0]->lower(), ranges[0]->upper(), true);
+    }
+    return std::move(ranges[0]);
+  }
+  return std::make_unique<BigintMultiRange>(std::move(ranges), nullAllowed);
+}
+
+bool isNullAllowed(const std::vector<std::unique_ptr<Filter>>& disjuncts) {
+  return std::any_of(
+      disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
+        return filter->nullAllowed();
+      });
+}
+
+// Combines overlapping ranges into one using OR semantic. Returns nullptr if
+// ranges do not overlap. Ignores nullAllowed flag.
+// @pre a.lower() <= b.lower()
+std::unique_ptr<BigintRange> tryMergeOverlappingRanges(
+    const BigintRange& a,
+    const BigintRange& b,
+    bool& alwaysTrue) {
+  static constexpr auto kMax = std::numeric_limits<int64_t>::max();
+  static constexpr auto kMin = std::numeric_limits<int64_t>::min();
+
+  if (a.upper() == kMax || a.upper() + 1 >= b.lower()) {
+    if (a.lower() == kMin && (a.upper() == kMax || b.upper() == kMax)) {
+      alwaysTrue = true;
+      return nullptr;
+    }
+
+    return std::make_unique<BigintRange>(
+        a.lower(), std::max(a.upper(), b.upper()), /*nullAllowed=*/false);
+  }
+  return nullptr;
+}
+
+// Returns a single range that represents "a OR b" or nullptr if no such range
+// exists.
+// @pre a.lower() <= b.lower()
+template <typename T>
+std::unique_ptr<FloatingPointRange<T>> tryMergeOverlappingRanges(
+    const FloatingPointRange<T>& a,
+    const FloatingPointRange<T>& b,
+    bool& alwaysTrue) {
+  if (!a.upperUnbounded() && !b.lowerUnbounded() &&
+      (a.upper() < b.lower() ||
+       (a.upper() == b.lower() && a.upperExclusive() && b.lowerExclusive()))) {
+    return nullptr;
+  }
+
+  const bool lowerUnbounded = a.lowerUnbounded() || b.lowerUnbounded();
+  const bool upperUnbounded = a.upperUnbounded() || b.upperUnbounded();
+
+  const T lower = lowerUnbounded ? std::numeric_limits<T>::lowest()
+                                 : std::min(a.lower(), b.lower());
+
+  bool lowerExclusive = lowerUnbounded;
+  if (!lowerUnbounded) {
+    if (a.lower() < b.lower()) {
+      lowerExclusive = a.lowerExclusive();
+    } else {
+      lowerExclusive = a.lowerExclusive() && b.lowerExclusive();
+    }
+  }
+
+  const T upper = upperUnbounded ? std::numeric_limits<T>::max()
+                                 : std::max(a.upper(), b.upper());
+
+  bool upperExclusive = upperUnbounded;
+  if (!upperUnbounded) {
+    if (a.upper() > b.upper()) {
+      upperExclusive = a.upperExclusive();
+    } else if (a.upper() < b.upper()) {
+      upperExclusive = b.upperExclusive();
+    } else {
+      upperExclusive = a.upperExclusive() && b.upperExclusive();
+    }
+  }
+
+  if (lowerUnbounded && upperUnbounded) {
+    alwaysTrue = true;
+    return nullptr;
+  }
+
+  return std::make_unique<FloatingPointRange<T>>(
+      lower,
+      lowerUnbounded,
+      lowerExclusive,
+      upper,
+      upperUnbounded,
+      upperExclusive,
+      /*nullAllowed=*/false);
+}
+
+template <typename T, typename TToMultiRange>
+std::unique_ptr<Filter> mergeOverlappingDisjuncts(
+    std::vector<std::unique_ptr<T>>& ranges,
+    bool nullAllowed,
+    const TToMultiRange& toMultiRange) {
+  std::vector<std::unique_ptr<T>> newRanges;
+  newRanges.emplace_back(asUniquePtr<T>(ranges.front()->clone(nullAllowed)));
+
+  for (auto i = 1; i < ranges.size(); i++) {
+    bool alwaysTrue = false;
+    if (auto merged = tryMergeOverlappingRanges(
+            *newRanges.back(), *ranges[i], alwaysTrue)) {
+      newRanges.back() = std::move(merged);
+    } else {
+      if (alwaysTrue) {
+        if (nullAllowed) {
+          return std::make_unique<AlwaysTrue>();
+        }
+        return Filter::isNotNull();
+      }
+      newRanges.emplace_back(std::move(ranges[i]));
+    }
+  }
+
+  if (newRanges.size() == 1) {
+    return newRanges.front()->clone(nullAllowed);
+  }
+
+  return toMultiRange(newRanges, nullAllowed);
+}
+
+std::unique_ptr<Filter> tryMergeBigintRanges(
+    std::vector<std::unique_ptr<Filter>>& disjuncts) {
+  // Check if all filters are single-value equalities: a = 5. Convert these to
+  // an IN list.
+  if (std::all_of(disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
+        return isBigintRange(filter) &&
+            filter->template as<BigintRange>()->isSingleValue();
+      })) {
+    std::vector<int64_t> values;
+    values.reserve(disjuncts.size());
+
+    for (auto& filter : disjuncts) {
+      values.emplace_back(filter->as<BigintRange>()->lower());
+    }
+
+    std::sort(values.begin(), values.end());
+    values.erase(std::unique(values.begin(), values.end()), values.end());
+    return createBigintValues(values, isNullAllowed(disjuncts));
+  }
+
+  if (!std::all_of(disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
+        return isBigintRange(filter) || isBigintMultiRange(filter) ||
+            isNegatedBigintRange(filter);
+      })) {
+    return nullptr;
+  }
+
+  const bool nullAllowed = isNullAllowed(disjuncts);
+
+  std::vector<std::unique_ptr<BigintRange>> ranges;
+  for (auto& filter : disjuncts) {
+    if (isBigintRange(filter)) {
+      ranges.emplace_back(asBigintRange(filter));
+    } else if (isBigintMultiRange(filter)) {
+      for (const auto& range : filter->as<BigintMultiRange>()->ranges()) {
+        ranges.emplace_back(std::make_unique<BigintRange>(*range));
+      }
+    } else {
+      const auto* negatedRange = filter->as<NegatedBigintRange>();
+      if (negatedRange->lower() > std::numeric_limits<int64_t>::min()) {
+        ranges.emplace_back(
+            std::make_unique<BigintRange>(
+                std::numeric_limits<int64_t>::min(),
+                negatedRange->lower() - 1,
+                false));
+      }
+      if (negatedRange->upper() < std::numeric_limits<int64_t>::max()) {
+        ranges.emplace_back(
+            std::make_unique<BigintRange>(
+                negatedRange->upper() + 1,
+                std::numeric_limits<int64_t>::max(),
+                false));
+      }
+    }
+  }
+
+  if (ranges.empty()) {
+    if (nullAllowed) {
+      return Filter::isNull();
+    }
+    return std::make_unique<AlwaysFalse>();
+  }
+
+  std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
+    return a->lower() < b->lower();
+  });
+
+  return mergeOverlappingDisjuncts(
+      ranges, nullAllowed, [](auto& newRanges, bool nullAllowed) {
+        return std::make_unique<BigintMultiRange>(
+            std::move(newRanges), nullAllowed);
+      });
+}
+
+template <typename T>
+std::unique_ptr<Filter> tryMergeFloatingPointRanges(
+    std::vector<std::unique_ptr<Filter>>& disjuncts) {
+  constexpr auto filterKind = std::is_same_v<T, double>
+      ? FilterKind::kDoubleRange
+      : FilterKind::kFloatRange;
+
+  if (!std::all_of(disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
+        return filter->is(filterKind);
+      })) {
+    return nullptr;
+  }
+
+  const bool nullAllowed = isNullAllowed(disjuncts);
+
+  std::vector<std::unique_ptr<FloatingPointRange<T>>> ranges;
+  ranges.reserve(disjuncts.size());
+  for (auto& filter : disjuncts) {
+    ranges.emplace_back(asUniquePtr<FloatingPointRange<T>>(std::move(filter)));
+  }
+
+  std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
+    if (a->lowerUnbounded() && b->lowerUnbounded()) {
+      return false;
+    }
+
+    if (a->lowerUnbounded()) {
+      return true;
+    }
+
+    if (b->lowerUnbounded()) {
+      return false;
+    }
+
+    return a->lower() < b->lower();
+  });
+
+  return mergeOverlappingDisjuncts(
+      ranges, nullAllowed, [](auto& newRanges, bool nullAllowed) {
+        std::vector<std::unique_ptr<Filter>> filters;
+        filters.reserve(newRanges.size());
+        for (auto& range : newRanges) {
+          filters.emplace_back(std::move(range));
+        }
+        return std::make_unique<MultiRange>(std::move(filters), nullAllowed);
+      });
+}
+
+std::unique_ptr<Filter> tryMergeBytesRanges(
+    std::vector<std::unique_ptr<Filter>>& disjuncts) {
+  if (!std::all_of(disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
+        return isBytesRange(filter);
+      })) {
+    return nullptr;
+  }
+
+  const bool nullAllowed = isNullAllowed(disjuncts);
+  std::sort(
+      disjuncts.begin(), disjuncts.end(), [](const auto& lhs, const auto& rhs) {
+        const auto* lhsRange = lhs->template as<BytesRange>();
+        const auto* rhsRange = rhs->template as<BytesRange>();
+        if (lhsRange->isLowerUnbounded() && rhsRange->isLowerUnbounded()) {
+          return false;
+        }
+        if (lhsRange->isLowerUnbounded()) {
+          return true;
+        }
+        if (rhsRange->isLowerUnbounded()) {
+          return false;
+        }
+        return lhsRange->lower() < rhsRange->lower();
+      });
+  return std::make_unique<MultiRange>(std::move(disjuncts), nullAllowed);
+}
+
+std::unique_ptr<Filter> tryMergeBytesValues(
+    std::vector<std::unique_ptr<Filter>>& disjuncts) {
+  if (!std::all_of(disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
+        return isBytesValues(filter) || isSingleValueBytesRange(filter);
+      })) {
+    return nullptr;
+  }
+
+  const bool nullAllowed = isNullAllowed(disjuncts);
+
+  std::vector<std::string> values;
+  for (auto& filter : disjuncts) {
+    if (isBytesValues(filter)) {
+      const auto* bytesValues = filter->as<BytesValues>();
+      for (const auto& value : bytesValues->values()) {
+        values.push_back(value);
+      }
+    } else {
+      const auto* bytesRange = filter->as<BytesRange>();
+      values.push_back(bytesRange->lower());
+    }
+  }
+
+  return std::make_unique<BytesValues>(values, nullAllowed);
+}
+
+} // namespace
+
+// static
+std::unique_ptr<Filter> Filter::bigintOr(
+    std::unique_ptr<Filter> a,
+    std::unique_ptr<Filter> b,
+    bool nullAllowed) {
+  std::vector<std::unique_ptr<Filter>> inputs;
+  inputs.emplace_back(std::move(a));
+  inputs.emplace_back(std::move(b));
+  return bigintOrImpl(std::move(inputs), nullAllowed);
+}
+
+// static
+std::unique_ptr<Filter> Filter::makeOr(
+    std::vector<std::unique_ptr<Filter>> disjuncts) {
+  VELOX_CHECK_GE(disjuncts.size(), 2);
+
+  if (std::any_of(disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
+        return filter->is(FilterKind::kAlwaysTrue);
+      })) {
+    return Filter::alwaysTrue();
+  }
+
+  disjuncts.erase(
+      std::remove_if(
+          disjuncts.begin(),
+          disjuncts.end(),
+          [](const auto& filter) {
+            return filter->is(FilterKind::kAlwaysFalse);
+          }),
+      disjuncts.end());
+  if (disjuncts.empty()) {
+    return std::make_unique<AlwaysFalse>();
+  }
+  if (disjuncts.size() == 1) {
+    return std::move(disjuncts.front());
+  }
+
+  const auto firstNotNull =
+      std::find_if(disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
+        return filter->is(FilterKind::kIsNotNull);
+      });
+  if (firstNotNull != disjuncts.end()) {
+    if (std::any_of(disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
+          return filter->testNull();
+        })) {
+      return Filter::alwaysTrue();
+    }
+    return Filter::isNotNull();
+  }
+
+  const auto firstNull = std::remove_if(
+      disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
+        return filter->is(FilterKind::kIsNull);
+      });
+  if (firstNull != disjuncts.end()) {
+    disjuncts.erase(firstNull, disjuncts.end());
+    if (disjuncts.empty()) {
+      return Filter::isNull();
+    }
+    if (disjuncts.size() == 1) {
+      return disjuncts.front()->clone(true);
+    }
+    disjuncts.front() = disjuncts.front()->clone(true);
+  }
+
+  if (auto merged = tryMergeBigintRanges(disjuncts)) {
+    return merged;
+  }
+
+  if (auto merged = tryMergeFloatingPointRanges<double>(disjuncts)) {
+    return merged;
+  }
+
+  if (auto merged = tryMergeFloatingPointRanges<float>(disjuncts)) {
+    return merged;
+  }
+
+  if (auto merged = tryMergeBytesValues(disjuncts)) {
+    return merged;
+  }
+
+  if (auto merged = tryMergeBytesRanges(disjuncts)) {
+    return merged;
+  }
+
+  return nullptr;
+}
+
+// static
+std::unique_ptr<AlwaysTrue> Filter::alwaysTrue() {
+  return std::make_unique<AlwaysTrue>();
+}
+
+// static
+std::unique_ptr<IsNull> Filter::isNull() {
+  return std::make_unique<IsNull>();
+}
+
+// static
+std::unique_ptr<IsNotNull> Filter::isNotNull() {
+  return std::make_unique<IsNotNull>();
+}
+
+// static
+std::unique_ptr<BoolValue> Filter::boolEqual(bool value, bool nullAllowed) {
+  return std::make_unique<BoolValue>(value, nullAllowed);
+}
+
+namespace {
+
+// Returns the filter for a comparison no value satisfies.
+std::unique_ptr<Filter> noValue(bool nullAllowed) {
+  if (nullAllowed) {
+    return std::make_unique<IsNull>();
+  }
+  return std::make_unique<AlwaysFalse>();
+}
+
+} // namespace
+
+// static
+std::unique_ptr<BigintRange> Filter::equal(int64_t value, bool nullAllowed) {
+  return std::make_unique<BigintRange>(value, value, nullAllowed);
+}
+
+// static
+std::unique_ptr<NegatedBigintRange> Filter::notEqual(
+    int64_t value,
+    bool nullAllowed) {
+  return std::make_unique<NegatedBigintRange>(value, value, nullAllowed);
+}
+
+// static
+std::unique_ptr<Filter> Filter::lessThan(int64_t max, bool nullAllowed) {
+  if (max == std::numeric_limits<int64_t>::min()) {
+    return noValue(nullAllowed);
+  }
+  return std::make_unique<BigintRange>(
+      std::numeric_limits<int64_t>::min(), max - 1, nullAllowed);
+}
+
+// static
+std::unique_ptr<BigintRange> Filter::lessThanOrEqual(
+    int64_t max,
+    bool nullAllowed) {
+  return std::make_unique<BigintRange>(
+      std::numeric_limits<int64_t>::min(), max, nullAllowed);
+}
+
+// static
+std::unique_ptr<Filter> Filter::greaterThan(int64_t min, bool nullAllowed) {
+  if (min == std::numeric_limits<int64_t>::max()) {
+    return noValue(nullAllowed);
+  }
+  return std::make_unique<BigintRange>(
+      min + 1, std::numeric_limits<int64_t>::max(), nullAllowed);
+}
+
+// static
+std::unique_ptr<BigintRange> Filter::greaterThanOrEqual(
+    int64_t min,
+    bool nullAllowed) {
+  return std::make_unique<BigintRange>(
+      min, std::numeric_limits<int64_t>::max(), nullAllowed);
+}
+
+// static
+std::unique_ptr<BigintRange>
+Filter::between(int64_t min, int64_t max, bool nullAllowed) {
+  return std::make_unique<BigintRange>(min, max, nullAllowed);
+}
+
+// static
+std::unique_ptr<NegatedBigintRange>
+Filter::notBetween(int64_t lower, int64_t upper, bool nullAllowed) {
+  return std::make_unique<NegatedBigintRange>(lower, upper, nullAllowed);
+}
+
+// static
+std::unique_ptr<Filter> Filter::in(
+    const std::vector<int64_t>& values,
+    bool nullAllowed) {
+  return createBigintValues(values, nullAllowed);
+}
+
+// static
+std::unique_ptr<Filter> Filter::in(
+    std::initializer_list<int64_t> values,
+    bool nullAllowed) {
+  return in(std::vector<int64_t>(values), nullAllowed);
+}
+
+// static
+std::unique_ptr<Filter> Filter::notIn(
+    const std::vector<int64_t>& values,
+    bool nullAllowed) {
+  return createNegatedBigintValues(values, nullAllowed);
+}
+
+// static
+std::unique_ptr<Filter> Filter::notIn(
+    std::initializer_list<int64_t> values,
+    bool nullAllowed) {
+  return notIn(std::vector<int64_t>(values), nullAllowed);
+}
+
+// static
+std::unique_ptr<HugeintRange> Filter::equalHugeint(
+    int128_t value,
+    bool nullAllowed) {
+  return std::make_unique<HugeintRange>(value, value, nullAllowed);
+}
+
+// static
+std::unique_ptr<Filter> Filter::lessThanHugeint(
+    int128_t max,
+    bool nullAllowed) {
+  if (max == std::numeric_limits<int128_t>::min()) {
+    return noValue(nullAllowed);
+  }
+  return std::make_unique<HugeintRange>(
+      std::numeric_limits<int128_t>::min(), max - 1, nullAllowed);
+}
+
+// static
+std::unique_ptr<HugeintRange> Filter::lessThanOrEqualHugeint(
+    int128_t max,
+    bool nullAllowed) {
+  return std::make_unique<HugeintRange>(
+      std::numeric_limits<int128_t>::min(), max, nullAllowed);
+}
+
+// static
+std::unique_ptr<Filter> Filter::greaterThanHugeint(
+    int128_t min,
+    bool nullAllowed) {
+  if (min == std::numeric_limits<int128_t>::max()) {
+    return noValue(nullAllowed);
+  }
+  return std::make_unique<HugeintRange>(
+      min + 1, std::numeric_limits<int128_t>::max(), nullAllowed);
+}
+
+// static
+std::unique_ptr<HugeintRange> Filter::greaterThanOrEqualHugeint(
+    int128_t min,
+    bool nullAllowed) {
+  return std::make_unique<HugeintRange>(
+      min, std::numeric_limits<int128_t>::max(), nullAllowed);
+}
+
+// static
+std::unique_ptr<HugeintRange>
+Filter::betweenHugeint(int128_t min, int128_t max, bool nullAllowed) {
+  return std::make_unique<HugeintRange>(min, max, nullAllowed);
+}
+
+namespace {
+
+template <typename T>
+std::unique_ptr<FloatingPointRange<T>>
+lessThanFloatingPoint(T max, bool inclusive, bool nullAllowed) {
+  return std::make_unique<FloatingPointRange<T>>(
+      std::numeric_limits<T>::lowest(),
+      true,
+      true,
+      max,
+      false,
+      !inclusive,
+      nullAllowed);
+}
+
+template <typename T>
+std::unique_ptr<FloatingPointRange<T>>
+greaterThanFloatingPoint(T min, bool inclusive, bool nullAllowed) {
+  return std::make_unique<FloatingPointRange<T>>(
+      min,
+      false,
+      !inclusive,
+      std::numeric_limits<T>::max(),
+      true,
+      true,
+      nullAllowed);
+}
+
+} // namespace
+
+// static
+std::unique_ptr<DoubleRange> Filter::lessThanDouble(
+    double max,
+    bool nullAllowed) {
+  return lessThanFloatingPoint(max, false, nullAllowed);
+}
+
+// static
+std::unique_ptr<DoubleRange> Filter::lessThanOrEqualDouble(
+    double max,
+    bool nullAllowed) {
+  return lessThanFloatingPoint(max, true, nullAllowed);
+}
+
+// static
+std::unique_ptr<DoubleRange> Filter::greaterThanDouble(
+    double min,
+    bool nullAllowed) {
+  return greaterThanFloatingPoint(min, false, nullAllowed);
+}
+
+// static
+std::unique_ptr<DoubleRange> Filter::greaterThanOrEqualDouble(
+    double min,
+    bool nullAllowed) {
+  return greaterThanFloatingPoint(min, true, nullAllowed);
+}
+
+// static
+std::unique_ptr<DoubleRange>
+Filter::betweenDouble(double min, double max, bool nullAllowed) {
+  return std::make_unique<DoubleRange>(
+      min, false, false, max, false, false, nullAllowed);
+}
+
+// static
+std::unique_ptr<FloatRange> Filter::lessThanFloat(float max, bool nullAllowed) {
+  return lessThanFloatingPoint(max, false, nullAllowed);
+}
+
+// static
+std::unique_ptr<FloatRange> Filter::lessThanOrEqualFloat(
+    float max,
+    bool nullAllowed) {
+  return lessThanFloatingPoint(max, true, nullAllowed);
+}
+
+// static
+std::unique_ptr<FloatRange> Filter::greaterThanFloat(
+    float min,
+    bool nullAllowed) {
+  return greaterThanFloatingPoint(min, false, nullAllowed);
+}
+
+// static
+std::unique_ptr<FloatRange> Filter::greaterThanOrEqualFloat(
+    float min,
+    bool nullAllowed) {
+  return greaterThanFloatingPoint(min, true, nullAllowed);
+}
+
+// static
+std::unique_ptr<FloatRange>
+Filter::betweenFloat(float min, float max, bool nullAllowed) {
+  return std::make_unique<FloatRange>(
+      min, false, false, max, false, false, nullAllowed);
+}
+
+// static
+std::unique_ptr<BytesValues> Filter::equal(
+    const std::string& value,
+    bool nullAllowed) {
+  return std::make_unique<BytesValues>(
+      std::vector<std::string>{value}, nullAllowed);
+}
+
+// static
+std::unique_ptr<BytesRange> Filter::lessThan(
+    std::string max,
+    bool nullAllowed) {
+  return std::make_unique<BytesRange>(
+      "", true, false, std::move(max), false, true, nullAllowed);
+}
+
+// static
+std::unique_ptr<BytesRange> Filter::lessThanOrEqual(
+    std::string max,
+    bool nullAllowed) {
+  return std::make_unique<BytesRange>(
+      "", true, false, std::move(max), false, false, nullAllowed);
+}
+
+// static
+std::unique_ptr<BytesRange> Filter::greaterThan(
+    std::string min,
+    bool nullAllowed) {
+  return std::make_unique<BytesRange>(
+      std::move(min), false, true, "", true, false, nullAllowed);
+}
+
+// static
+std::unique_ptr<BytesRange> Filter::greaterThanOrEqual(
+    std::string min,
+    bool nullAllowed) {
+  return std::make_unique<BytesRange>(
+      std::move(min), false, false, "", true, false, nullAllowed);
+}
+
+// static
+std::unique_ptr<BytesRange>
+Filter::between(std::string min, std::string max, bool nullAllowed) {
+  return std::make_unique<BytesRange>(
+      std::move(min), false, false, std::move(max), false, false, nullAllowed);
+}
+
+// static
+std::unique_ptr<BytesRange>
+Filter::betweenExclusive(std::string min, std::string max, bool nullAllowed) {
+  return std::make_unique<BytesRange>(
+      std::move(min), false, true, std::move(max), false, true, nullAllowed);
+}
+
+// static
+std::unique_ptr<NegatedBytesRange>
+Filter::notBetween(std::string min, std::string max, bool nullAllowed) {
+  return std::make_unique<NegatedBytesRange>(
+      std::move(min), false, false, std::move(max), false, false, nullAllowed);
+}
+
+// static
+std::unique_ptr<NegatedBytesRange> Filter::notBetweenExclusive(
+    std::string min,
+    std::string max,
+    bool nullAllowed) {
+  return std::make_unique<NegatedBytesRange>(
+      std::move(min), false, true, std::move(max), false, true, nullAllowed);
+}
+
+// static
+std::unique_ptr<BytesValues> Filter::in(
+    const std::vector<std::string>& values,
+    bool nullAllowed) {
+  return std::make_unique<BytesValues>(values, nullAllowed);
+}
+
+// static
+std::unique_ptr<BytesValues> Filter::in(
+    std::initializer_list<std::string> values,
+    bool nullAllowed) {
+  return in(std::vector<std::string>(values), nullAllowed);
+}
+
+// static
+std::unique_ptr<NegatedBytesValues> Filter::notIn(
+    const std::vector<std::string>& values,
+    bool nullAllowed) {
+  return std::make_unique<NegatedBytesValues>(values, nullAllowed);
+}
+
+// static
+std::unique_ptr<NegatedBytesValues> Filter::notIn(
+    std::initializer_list<std::string> values,
+    bool nullAllowed) {
+  return notIn(std::vector<std::string>(values), nullAllowed);
+}
+
+// static
+std::unique_ptr<TimestampRange> Filter::equal(
+    const Timestamp& value,
+    bool nullAllowed) {
+  return std::make_unique<TimestampRange>(value, value, nullAllowed);
+}
+
+// static
+std::unique_ptr<Filter> Filter::lessThan(Timestamp max, bool nullAllowed) {
+  if (max == std::numeric_limits<Timestamp>::min()) {
+    return noValue(nullAllowed);
+  }
+  --max;
+  return std::make_unique<TimestampRange>(
+      std::numeric_limits<Timestamp>::min(), max, nullAllowed);
+}
+
+// static
+std::unique_ptr<TimestampRange> Filter::lessThanOrEqual(
+    const Timestamp& max,
+    bool nullAllowed) {
+  return std::make_unique<TimestampRange>(
+      std::numeric_limits<Timestamp>::min(), max, nullAllowed);
+}
+
+// static
+std::unique_ptr<Filter> Filter::greaterThan(Timestamp min, bool nullAllowed) {
+  if (min == std::numeric_limits<Timestamp>::max()) {
+    return noValue(nullAllowed);
+  }
+  ++min;
+  return std::make_unique<TimestampRange>(
+      min, std::numeric_limits<Timestamp>::max(), nullAllowed);
+}
+
+// static
+std::unique_ptr<TimestampRange> Filter::greaterThanOrEqual(
+    const Timestamp& min,
+    bool nullAllowed) {
+  return std::make_unique<TimestampRange>(
+      min, std::numeric_limits<Timestamp>::max(), nullAllowed);
+}
+
+// static
+std::unique_ptr<TimestampRange>
+Filter::between(const Timestamp& min, const Timestamp& max, bool nullAllowed) {
+  return std::make_unique<TimestampRange>(min, max, nullAllowed);
 }
 
 } // namespace facebook::velox::common

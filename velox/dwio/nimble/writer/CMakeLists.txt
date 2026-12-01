@@ -12,11 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# ChunkedStreamWriter still lives next to its reader-side counterparts in
-# velox/dwio/nimble/velox, so it is picked up by path rather than moved here.
+# nimble_index uses these, and nimble_writer links nimble_index, so they are
+# separate libraries that nimble_index can link.
+add_library(nimble_buffer_growth_policy BufferGrowthPolicy.cpp BufferGrowthPolicy.h)
+target_link_libraries(nimble_buffer_growth_policy nimble_common)
+
+add_library(nimble_chunked_stream_writer ChunkedStreamWriter.cpp ChunkedStreamWriter.h)
+target_link_libraries(nimble_chunked_stream_writer nimble_common nimble_compression)
+
 add_library(
   nimble_writer
-  ${CMAKE_CURRENT_SOURCE_DIR}/../velox/ChunkedStreamWriter.cpp
+  BufferPolicy.cpp
   BufferPolicy.h
   EncodingLayoutTree.cpp
   EncodingSelectionPolicyFactory.cpp
@@ -25,6 +31,7 @@ add_library(
   StreamChunker.cpp
   Writer.cpp
   WriterDefaultMetadataOSS.cpp
+  WriterDefaultMetadata.h
   WriterMemoryReclaimer.cpp
   WriterOptions.h
   WriterFactory.h
@@ -38,6 +45,8 @@ add_library(
 )
 target_link_libraries(
   nimble_writer
+  nimble_buffer_growth_policy
+  nimble_chunked_stream_writer
   nimble_column_stats
   nimble_column_stats_utils
   nimble_common
@@ -58,3 +67,44 @@ target_link_libraries(
   velox_type
   Folly::folly
 )
+
+# Moved from velox/CMakeLists.txt when the nimble/velox/ folder was flattened.
+
+add_library(nimble_velox_stream_data StreamData.cpp StreamData.h)
+target_link_libraries(nimble_velox_stream_data nimble_velox_schema_builder nimble_common)
+
+add_library(nimble_velox_layout_planner LayoutPlanner.cpp LayoutPlanner.h)
+target_link_libraries(nimble_velox_layout_planner nimble_velox_schema_reader nimble_tablet_writer)
+
+add_library(
+  nimble_velox_field_writer
+  DeduplicationUtils.cpp
+  FieldWriter.cpp
+  VectorAdapters.h
+  SharedDictionaryWriter.h
+  RawSizeContext.h
+  FieldWriter.h
+  DeduplicationUtils.h
+)
+target_link_libraries(
+  nimble_velox_field_writer
+  nimble_buffer_growth_policy
+  nimble_velox_common
+  nimble_velox_nimble_config
+  nimble_column_stats
+  nimble_column_stats_utils
+  nimble_velox_schema
+  nimble_velox_stream_data
+  nimble_velox_schema_builder
+  velox_test_util
+  Folly::folly
+)
+
+add_library(
+  raw_size_utils
+  RawSizeUtils.cpp
+  DecodedVectorManager.cpp
+  DecodedVectorManager.h
+  RawSizeUtils.h
+)
+target_link_libraries(raw_size_utils nimble_common velox_vector velox_dwio_common)

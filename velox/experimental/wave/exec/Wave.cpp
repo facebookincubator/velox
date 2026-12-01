@@ -15,6 +15,7 @@
  */
 
 #include "velox/experimental/wave/exec/Wave.h"
+#include <folly/stop_watch.h>
 #include <iostream>
 #include "velox/experimental/wave/exec/Vectors.h"
 
@@ -45,11 +46,14 @@ namespace facebook::velox::wave {
 
 PrintTime::PrintTime(const char* title)
     : title_(title),
-      start_(FLAGS_wave_print_time ? getCurrentTimeMicro() : 0) {}
+      start_(
+          FLAGS_wave_print_time ? SteadyTime::now<std::chrono::microseconds>()
+                                : 0) {}
 
 PrintTime::~PrintTime() {
   if (FLAGS_wave_print_time) {
-    std::cout << title_ << "=" << getCurrentTimeMicro() - start_ << " "
+    std::cout << title_ << "="
+              << SteadyTime::now<std::chrono::microseconds>() - start_ << " "
               << comment_ << std::endl;
   }
 }
@@ -75,6 +79,9 @@ void WaveStats::add(const WaveStats& other) {
   waitTime += other.waitTime;
   transferWaitTime += other.transferWaitTime;
   stagingTime += other.stagingTime;
+  numReaderKernels += other.numReaderKernels;
+  numNewReaderKernels += other.numNewReaderKernels;
+  readerLaunchMicros += other.readerLaunchMicros;
 }
 
 void WaveStats::clear() {
@@ -124,13 +131,13 @@ AbstractOperand* pathToOperand(
   }
   common::Subfield field(std::move(path));
   const auto subfieldMap = threadSubfieldMap();
-  auto it = threadSubfieldMap()->find(field.toString());
+  auto it = subfieldMap->find(field.toString());
+  // The caller keeps using 'path', so it is moved back before returning.
+  path = std::move(field.path());
   if (it == subfieldMap->end()) {
     return nullptr;
   }
-  Value value(it->second.get());
-  auto valueIt = map.find(value);
-  path = std::move(field.path());
+  auto valueIt = map.find(Value(it->second.get()));
   if (valueIt == map.end()) {
     return nullptr;
   }
@@ -561,7 +568,7 @@ bool WaveStream::isArrived(
   if (sleepMicro == -1) {
     return false;
   }
-  auto start = getCurrentTimeMicro();
+  const folly::stop_watch<std::chrono::microseconds> watch;
   int64_t elapsed = 0;
   while (timeoutMicro == 0 || elapsed < timeoutMicro) {
     bool ready = true;
@@ -575,7 +582,7 @@ bool WaveStream::isArrived(
       return true;
     }
     std::this_thread::sleep_for(std::chrono::microseconds(sleepMicro));
-    elapsed = getCurrentTimeMicro() - start;
+    elapsed = watch.elapsed().count();
   }
   return false;
 }

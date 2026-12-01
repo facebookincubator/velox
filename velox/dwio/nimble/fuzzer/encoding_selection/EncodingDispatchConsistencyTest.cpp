@@ -14,15 +14,14 @@
  * limitations under the License.
  */
 
-// Deterministic counterpart to NimbleWriterFuzzer. Nimble has four
-// independent encoding read paths -- EncodingFactory, legacy::EncodingFactory,
-// and the DefaultEncodingTrait and legacy::LegacyEncodingTrait visitor tables
-// -- and an encoding can be writable while one of them cannot decode it.
+// Deterministic counterpart to NimbleWriterFuzzer. Nimble has two independent
+// encoding read paths -- EncodingFactory and the DefaultEncodingTrait visitor
+// table -- and an encoding can be writable while one of them cannot decode it.
 // Adding ALP and FSST to the writer's candidate set previously required
-// repairing two legacy tables by hand (D114295784).
+// repairing the dispatch tables by hand (D114295784).
 //
 // This test pins that invariant: for every (encoding, column type) pair the
-// writer accepts, all four read paths must decode the file. It covers the same
+// writer accepts, both read paths must decode the file. It covers the same
 // ground as the fuzzer but with fixed data and a fixed writer configuration, so
 // it runs in seconds, names the failing pair exactly, and cannot flake.
 
@@ -84,6 +83,12 @@ struct ColumnCase {
   // Whether the non-null values never decrease. DeltaBlockEncoding and
   // EliasFanoEncoding refuse anything else.
   bool isNonDecreasing{false};
+  // Whether the non-null values descend, with occasional repeats. Reversed
+  // can use its ordered nested encodings on this shape.
+  bool isNonIncreasing{false};
+  // Whether most values are strings that spell integers.
+  // MainlyIntegerEncoding's estimate declines anything else.
+  bool holdsIntegers{false};
 };
 
 // The outcome a (column, encoding) pair must produce. Derived from the
@@ -93,6 +98,10 @@ struct ColumnCase {
 // Selection is estimator-gated, so a precondition miss shows up as
 // kNotApplied: EncodingSizeEstimation declines the stream and the policy
 // substitutes Trivial. The encoder is never reached, so it never refuses.
+//
+// A miss can also surface after the encoder runs: MainlyConstant downgrades to
+// Constant instead of refusing. That is still kNotApplied, because the outcome
+// turns on which encoding the chunks carry, not on whether encode() threw.
 //
 // Only the preconditions the column cases can actually trip are modelled. The
 // rest hold by construction of the table, and a new case must preserve them or
@@ -112,14 +121,44 @@ WriteOutcome expectedOutcome(
   if (encodingType == EncodingType::Constant && !columnCase.isSingleValued) {
     return WriteOutcome::kNotApplied;
   }
+  // A single-valued column leaves MainlyConstant with an all-true isCommon
+  // bitmap and an empty otherValues stream, neither of which carries
+  // information, so encode() emits the strictly smaller Constant instead.
+  if (encodingType == EncodingType::MainlyConstant &&
+      columnCase.isSingleValued) {
+    return WriteOutcome::kNotApplied;
+  }
   if ((encodingType == EncodingType::DeltaBlock ||
        encodingType == EncodingType::EliasFano) &&
       !columnCase.isNonDecreasing) {
     return WriteOutcome::kNotApplied;
   }
-  // "Huffman encoding requires at least two symbols" -- a single-symbol
-  // alphabet has no code to assign, and estimateSize declines it for the same
-  // reason.
+  // Sequence needs an arithmetic progression. Among the cases only the
+  // single-valued columns form one, with step 0.
+  if (encodingType == EncodingType::Sequence && !columnCase.isSingleValued) {
+    return WriteOutcome::kNotApplied;
+  }
+  // PartitionedEliasFano declines a stream with fewer than two ascending runs,
+  // which plain EliasFano covers.
+  if (encodingType == EncodingType::PartitionedEliasFano &&
+      (columnCase.isNonDecreasing || columnCase.isNonIncreasing)) {
+    return WriteOutcome::kNotApplied;
+  }
+  if (encodingType == EncodingType::Reversed && !columnCase.isNonIncreasing) {
+    return WriteOutcome::kNotApplied;
+  }
+  if (encodingType == EncodingType::MainlyInteger &&
+      !columnCase.holdsIntegers) {
+    return WriteOutcome::kNotApplied;
+  }
+  // Short digit strings do not compress to fsstCompressionTargetRatio, so
+  // Fsst falls back to another encoding.
+  if (encodingType == EncodingType::Fsst &&
+      columnCase.dataType == DataType::String && columnCase.holdsIntegers) {
+    return WriteOutcome::kNotApplied;
+  }
+  // A single-symbol alphabet has no code to assign, so estimateSize declines
+  // it.
   if (encodingType == EncodingType::Huffman && columnCase.isSingleValued) {
     return WriteOutcome::kNotApplied;
   }
@@ -149,6 +188,16 @@ class EncodingDispatchConsistencyTest : public ::testing::Test {
         {"c0"}, {vectorMaker_->flatVector<T>(kNumRows, [](auto row) {
           return static_cast<T>(row % 97) / static_cast<T>(100);
         })});
+  }
+
+  template <typename T>
+  VectorPtr makeDescendingColumn(bool nullable) {
+    return vectorMaker_->rowVector(
+        {"c0"},
+        {vectorMaker_->flatVector<T>(
+            kNumRows,
+            [](auto row) { return static_cast<T>(63 - (row + row / 3) / 4); },
+            [nullable](auto row) { return nullable && row % 7 == 0; })});
   }
 
   std::vector<ColumnCase> makeColumnCases() {
@@ -188,6 +237,31 @@ class EncodingDispatchConsistencyTest : public ::testing::Test {
          .dataType = DataType::Int64,
          .isNonDecreasing = true});
     cases.push_back(
+        {.name = "descending_tinyint",
+         .batch = makeDescendingColumn<int8_t>(false),
+         .dataType = DataType::Int8,
+         .isNonIncreasing = true});
+    cases.push_back(
+        {.name = "descending_smallint",
+         .batch = makeDescendingColumn<int16_t>(false),
+         .dataType = DataType::Int16,
+         .isNonIncreasing = true});
+    cases.push_back(
+        {.name = "descending_integer",
+         .batch = makeDescendingColumn<int32_t>(false),
+         .dataType = DataType::Int32,
+         .isNonIncreasing = true});
+    cases.push_back(
+        {.name = "descending_bigint",
+         .batch = makeDescendingColumn<int64_t>(false),
+         .dataType = DataType::Int64,
+         .isNonIncreasing = true});
+    cases.push_back(
+        {.name = "nullable_descending_bigint",
+         .batch = makeDescendingColumn<int64_t>(true),
+         .dataType = DataType::Int64,
+         .isNonIncreasing = true});
+    cases.push_back(
         {.name = "real",
          .batch = makeDecimalLikeColumn<float>(),
          .dataType = DataType::Float});
@@ -205,6 +279,17 @@ class EncodingDispatchConsistencyTest : public ::testing::Test {
                    return velox::StringView(symbolRichValues()[row]);
                  })}),
          .dataType = DataType::String});
+    cases.push_back(
+        {.name = "integer_varchar",
+         .batch = vectorMaker_->rowVector(
+             {"c0"},
+             {vectorMaker_->flatVector<velox::StringView>(
+                 kNumRows,
+                 [this](auto row) {
+                   return velox::StringView(integerStringValues()[row]);
+                 })}),
+         .dataType = DataType::String,
+         .holdsIntegers = true});
     cases.push_back(
         {.name = "constant_bigint",
          .batch = vectorMaker_->rowVector(
@@ -270,11 +355,45 @@ class EncodingDispatchConsistencyTest : public ::testing::Test {
     return symbolRichValues_;
   }
 
+  // Strings that spell integers, with an occasional word among them.
+  const std::vector<std::string>& integerStringValues() {
+    if (integerStringValues_.empty()) {
+      integerStringValues_.reserve(kNumRows);
+      for (velox::vector_size_t row = 0; row < kNumRows; ++row) {
+        integerStringValues_.push_back(
+            row % 17 == 0 ? "word" : std::to_string(row * 131 - 9'000));
+      }
+    }
+    return integerStringValues_;
+  }
+
   std::shared_ptr<velox::memory::MemoryPool> rootPool_;
   std::shared_ptr<velox::memory::MemoryPool> leafPool_;
   std::unique_ptr<velox::test::VectorMaker> vectorMaker_;
   std::vector<std::string> symbolRichValues_;
+  // See integerStringValues().
+  std::vector<std::string> integerStringValues_;
 };
+
+TEST_F(EncodingDispatchConsistencyTest, shortStringVerification) {
+  const std::array<std::string, 6> values{
+      "", "0", "-7", "123456789012", "1234567890123", "word"};
+  const auto batch = vectorMaker_->rowVector(
+      {"c0"},
+      {vectorMaker_->flatVector<velox::StringView>(kNumRows, [&](auto row) {
+        return velox::StringView(values[row % values.size()]);
+      })});
+
+  NimbleWriterFuzzerOptions options;
+  options.seed = 1;
+  options.randomizeWriterConfig = false;
+  NimbleWriterFuzzer fuzzer(options, *rootPool_);
+  for (const auto encodingType :
+       {EncodingType::Trivial, EncodingType::MainlyInteger}) {
+    SCOPED_TRACE(toString(encodingType));
+    EXPECT_EQ(fuzzer.runFixed({batch}, encodingType), WriteOutcome::kApplied);
+  }
+}
 
 TEST_F(EncodingDispatchConsistencyTest, cappingJsonSelectsFsst) {
   std::vector<std::string> values;
@@ -341,7 +460,10 @@ TEST_F(
   fuzzer.run();
 
   EXPECT_EQ(fuzzer.numUnfilteredFilesWritten(), kNumUnfilteredRounds);
-  EXPECT_FALSE(fuzzer.coverage().contains(EncodingType::Huffman));
+  // Huffman is a fuzzer candidate now. It reaches the writer only through the
+  // forced rounds, which gate floating-point streams; the unfiltered rounds
+  // still omit it, for the reason in isIntegralOnlyEncoding.
+  EXPECT_TRUE(fuzzer.coverage().contains(EncodingType::Huffman));
   for (const auto encodingType : allCandidateEncodings()) {
     SCOPED_TRACE(toString(encodingType));
     const auto entry = fuzzer.coverage().find(encodingType);
@@ -356,6 +478,28 @@ TEST_F(
         (isIntegralOnlyEncoding(encodingType) ? 0 : kNumUnfilteredRounds) +
             stats.numForcedFilesWritten);
   }
+}
+
+TEST_F(EncodingDispatchConsistencyTest, generatedColumnsSelectReversed) {
+  NimbleWriterFuzzerOptions options;
+  options.seed = 1;
+  options.maxSchemaDepth = 1;
+  options.batchSize = 64;
+  options.numBatches = 3;
+  options.randomizeWriterConfig = false;
+  NimbleWriterFuzzer fuzzer(options, *rootPool_);
+  for (int iteration = 0; iteration < 32; ++iteration) {
+    fuzzer.run();
+    const auto entry = fuzzer.coverage().find(EncodingType::Reversed);
+    if (entry != fuzzer.coverage().end() &&
+        entry->second.numChunksApplied > 0) {
+      break;
+    }
+    fuzzer.reSeed();
+  }
+  const auto entry = fuzzer.coverage().find(EncodingType::Reversed);
+  ASSERT_NE(entry, fuzzer.coverage().end());
+  EXPECT_GT(entry->second.numChunksApplied, 0U);
 }
 
 TEST_F(

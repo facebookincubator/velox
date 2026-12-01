@@ -217,71 +217,54 @@ class JsonParseImpl {
         initializeErrors_, [this] { simdjsonErrorsToExceptions(errors_); });
 
     if (arg->isConstantEncoding()) {
-      auto value = arg->as<ConstantVector<StringView>>()->valueAt(0);
-      auto size = value.size();
-      auto buffer = AlignedBuffer::allocate<char>(size, context.pool());
-      BufferPtr stringViews =
-          AlignedBuffer::allocate<StringView>(1, context.pool());
-      auto rawStringViews = stringViews->asMutable<StringView>();
-      try {
-        bool needNormalize =
-            needNormalizeForJsonParse(value.data(), value.size());
-
-        if (needNormalize) {
-          size = normalizedSizeForJsonParse(value.data(), value.size());
-        }
-        paddedInput_.resize(size + simdjson::SIMDJSON_PADDING);
-        VELOX_CHECK_EQ(prepareInput(value, needNormalize), size);
-
-        if (auto error = parse(size, needNormalize)) {
-          clearState();
-          if (nullOnError) {
-            localResult = BaseVector::createNullConstant(
-                JSON(), rows.end(), context.pool());
-          } else {
-            context.setErrors(rows, errors_[error]);
-          }
-          return;
-        }
-        auto* output = buffer->asMutable<char>();
-        auto outputSize = concatViews(views_, output);
-        rawStringViews[0] = StringView(output, outputSize);
-      } catch (const VeloxException& e) {
-        clearState();
-
-        if (!e.isUserError()) {
-          throw;
-        }
-        if (nullOnError) {
-          localResult = BaseVector::createNullConstant(
-              JSON(), rows.end(), context.pool());
-        } else {
-          context.setErrors(rows, std::current_exception());
-        }
-        FB_LOG_EVERY_MS(WARNING, 1000)
-            << "Caught user error in json_parse: " << e.message();
-        return;
+      const auto value = arg->as<ConstantVector<StringView>>()->valueAt(0);
+      bool failed{false};
+      auto parsed = parseRows(
+          SelectivityVector(1),
+          [&](auto /*row*/) { return value; },
+          context,
+          nullOnError,
+          [&](auto /*row*/, const std::exception_ptr& error) {
+            context.setErrors(rows, error);
+            failed = true;
+          });
+      if (!failed) {
+        localResult = BaseVector::wrapInConstant(rows.end(), 0, parsed);
       }
-      auto constantBase = std::make_shared<FlatVector<StringView>>(
-          context.pool(),
-          JSON(),
-          nullptr,
-          1,
-          stringViews,
-          std::vector<BufferPtr>{buffer});
-
-      localResult = BaseVector::wrapInConstant(rows.end(), 0, constantBase);
+      return;
     }
+
     VectorPtr jsonInput = arg;
     if (!arg->isFlatEncoding()) {
       BaseVector::flattenVector(jsonInput);
     }
     auto flatInput = jsonInput->asFlatVector<StringView>();
+    VELOX_CHECK_LE(rows.end(), flatInput->size());
+
+    localResult = parseRows(
+        rows,
+        [&](auto row) { return flatInput->valueAt(row); },
+        context,
+        nullOnError,
+        [&](auto row, const std::exception_ptr& error) {
+          context.setVeloxExceptionError(row, error);
+        });
+  }
+
+ private:
+  // Parses 'valueAt(row)' for each of 'rows' into a flat JSON vector of size
+  // 'rows.end()'. A row that fails to parse is set to null if 'nullOnError' is
+  // true; otherwise, 'onError(row, error)' is called.
+  template <typename ValueAt, typename OnError>
+  VectorPtr parseRows(
+      const SelectivityVector& rows,
+      ValueAt valueAt,
+      exec::EvalCtx& context,
+      bool nullOnError,
+      OnError onError) const {
     BufferPtr stringViews = AlignedBuffer::allocate<StringView>(
         rows.end(), context.pool(), StringView());
     auto rawStringViews = stringViews->asMutable<StringView>();
-
-    VELOX_CHECK_LE(rows.end(), flatInput->size());
 
     size_t maxSize = 0;
     size_t totalOutputSize = 0;
@@ -290,7 +273,7 @@ class JsonParseImpl {
         rows.end(), context.pool(), bits::kNotNull);
     auto rawNullsOnErrors = nullsOnErrors->asMutable<uint64_t>();
     rows.applyToSelected([&](auto row) {
-      auto value = flatInput->valueAt(row);
+      auto value = valueAt(row);
       bool needNormalize =
           needNormalizeForJsonParse(value.data(), value.size());
       auto size = value.size();
@@ -302,7 +285,7 @@ class JsonParseImpl {
             throw;
           }
           if (!nullOnError) {
-            context.setVeloxExceptionError(row, std::current_exception());
+            onError(row, std::current_exception());
           }
           // We use this to skip error-ed out rows when generating output.
           bits::setNull(rawNullsOnErrors, row, true);
@@ -326,11 +309,11 @@ class JsonParseImpl {
       }
 
       try {
-        auto value = flatInput->valueAt(row);
+        auto value = valueAt(row);
         auto size = prepareInput(value, needNormalizes[row]);
         if (auto error = parse(size, needNormalizes[row])) {
           if (!nullOnError) {
-            context.setVeloxExceptionError(row, errors_[error]);
+            onError(row, errors_[error]);
           } else {
             bits::setNull(rawNullsOnErrors, row, true);
           }
@@ -349,7 +332,7 @@ class JsonParseImpl {
           throw;
         }
         if (!nullOnError) {
-          context.setVeloxExceptionError(row, std::current_exception());
+          onError(row, std::current_exception());
         } else {
           bits::setNull(rawNullsOnErrors, row, true);
         }
@@ -358,7 +341,7 @@ class JsonParseImpl {
       }
     });
 
-    localResult = std::make_shared<FlatVector<StringView>>(
+    return std::make_shared<FlatVector<StringView>>(
         context.pool(),
         JSON(),
         nullOnError ? nullsOnErrors : nullptr,
@@ -367,7 +350,6 @@ class JsonParseImpl {
         std::vector<BufferPtr>{buffer});
   }
 
- private:
   struct FastSortKey {
     static constexpr int kSize = 3;
     std::array<uint64_t, kSize> value;
@@ -686,7 +668,8 @@ class JsonFunctionTemplate : public exec::VectorFunction {
         auto pathValue =
             selector->as<ConstantVector<SelectorType>>()->valueAt(0);
         try {
-          nullResult = JsonFunction::process(jsonValue, pathValue, output) !=
+          nullResult = JsonFunction::process(
+                           jsonValue, pathValue, paddedJson_, output) !=
               simdjson::SUCCESS;
         } catch (const VeloxException& e) {
           if (!e.isUserError()) {
@@ -717,14 +700,16 @@ class JsonFunctionTemplate : public exec::VectorFunction {
     exec::VectorWriter<Json> resultWriter;
     resultWriter.init(*flatResult);
 
+    // Reused across rows so that its capacity is kept.
+    std::string output;
     context.applyToSelectedNoThrow(rows, [&](auto row) {
       VELOX_DCHECK(!decodedPath->isNullAt(row));
       resultWriter.setOffset(row);
-      std::string output;
       if (!decodedJson->isNullAt(row) &&
           JsonFunction::process(
               decodedJson->valueAt<StringView>(row),
               decodedPath->valueAt<SelectorType>(row),
+              paddedJson_,
               output) == simdjson::SUCCESS) {
         resultWriter.current() = output;
         resultWriter.commit(true);
@@ -736,15 +721,21 @@ class JsonFunctionTemplate : public exec::VectorFunction {
   }
 
   JsonParseImpl parser_;
+  // Reused across rows to hold a padded copy of the input JSON.
+  mutable std::string paddedJson_;
 };
 
 struct JsonArrayGetImpl {
-  static simdjson::error_code
-  process(const StringView& jsonArray, int64_t index, std::string& output) {
+  static simdjson::error_code process(
+      const StringView& jsonArray,
+      int64_t index,
+      std::string& paddedJson,
+      std::string& output) {
     simdjson::ondemand::document jsonDoc;
 
-    simdjson::padded_string paddedJson(jsonArray.data(), jsonArray.size());
-    if (auto errorCode = simdjsonParse(paddedJson).get(jsonDoc);
+    if (auto errorCode =
+            simdjsonParse(toPaddedStringView(jsonArray, paddedJson))
+                .get(jsonDoc);
         errorCode != simdjson::SUCCESS) {
       return errorCode;
     }
@@ -788,11 +779,21 @@ struct JsonExtractImpl {
   static simdjson::error_code process(
       const StringView& json,
       const StringView& jsonPath,
+      std::string& paddedJson,
       std::string& output) {
     static constexpr std::string_view kNullString{"null"};
     static constexpr std::string_view emptyArrayString{"[]"};
-    std::vector<std::string_view> results;
-    auto consumer = [&results](auto& v) {
+    // Results are written to 'output' directly, separated by commas. The
+    // enclosing brackets are added at the end if the path is not definite.
+    output.clear();
+    size_t numResults = 0;
+    auto addResult = [&output, &numResults](std::string_view result) {
+      if (numResults++ > 0) {
+        output.push_back(',');
+      }
+      output.append(result);
+    };
+    auto consumer = [&addResult](auto& v) {
       // We could just convert v to a string using to_json_string directly, but
       // in that case the JSON wouldn't be parsed (it would just return the
       // contents directly) and we might miss invalid JSON.
@@ -807,24 +808,24 @@ struct JsonExtractImpl {
         case simdjson::ondemand::json_type::object: {
           SIMDJSON_ASSIGN_OR_RAISE(
               auto jsonStr, simdjson::to_json_string(v.get_object()));
-          results.push_back(std::move(jsonStr));
+          addResult(jsonStr);
           break;
         }
         case simdjson::ondemand::json_type::array: {
           SIMDJSON_ASSIGN_OR_RAISE(
               auto jsonStr, simdjson::to_json_string(v.get_array()));
-          results.push_back(std::move(jsonStr));
+          addResult(jsonStr);
           break;
         }
         case simdjson::ondemand::json_type::string:
         case simdjson::ondemand::json_type::number:
         case simdjson::ondemand::json_type::boolean: {
           SIMDJSON_ASSIGN_OR_RAISE(auto jsonStr, simdjson::to_json_string(v));
-          results.push_back(std::move(jsonStr));
+          addResult(jsonStr);
           break;
         }
         case simdjson::ondemand::json_type::null:
-          results.push_back(kNullString);
+          addResult(kNullString);
           break;
       }
       return simdjson::SUCCESS;
@@ -834,17 +835,17 @@ struct JsonExtractImpl {
     auto& extractor =
         SIMDJsonExtractor::getInstance(std::string_view(jsonPath));
     bool isDefinitePath = true;
-    simdjson::padded_string paddedJson(json.data(), json.size());
 
     // Check for valid json
-    SIMDJSON_ASSIGN_OR_RAISE(auto doc, simdjsonParse(paddedJson));
+    SIMDJSON_ASSIGN_OR_RAISE(
+        auto doc, simdjsonParse(toPaddedStringView(json, paddedJson)));
     if (auto error = jsonParsingError(doc)) {
       return error;
     }
 
     SIMDJSON_TRY(extractor.extract(doc, consumer, isDefinitePath));
 
-    if (results.size() == 0) {
+    if (numResults == 0) {
       if (isDefinitePath) {
         // If the path didn't map to anything in the JSON object, return null.
         return simdjson::NO_SUCH_FIELD;
@@ -852,20 +853,10 @@ struct JsonExtractImpl {
       output = emptyArrayString;
       return simdjson::SUCCESS;
     }
-    std::stringstream ss;
     if (!isDefinitePath) {
-      ss << "[";
+      output.insert(output.begin(), '[');
+      output.push_back(']');
     }
-    for (int i = 0; i < results.size(); i++) {
-      if (i > 0) {
-        ss << ",";
-      }
-      ss << results[i];
-    }
-    if (!isDefinitePath) {
-      ss << "]";
-    }
-    output = ss.str();
     return simdjson::SUCCESS;
   }
 };

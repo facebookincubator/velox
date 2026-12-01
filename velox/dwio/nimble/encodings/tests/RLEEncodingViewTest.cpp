@@ -18,7 +18,11 @@
 
 #include <bit>
 #include <limits>
+#include <span>
+#include <string_view>
+#include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "velox/dwio/nimble/encodings/RLEEncoding.h"
@@ -26,15 +30,54 @@
 
 using namespace facebook;
 
-using EncodingViewTest = nimble::test::EncodingViewTest;
 using RLEEncodingViewTest = nimble::test::EncodingViewTest;
 
-TEST_F(EncodingViewTest, readsRleEncoding) {
+TEST_P(RLEEncodingViewTest, readsRleEncoding) {
   expectReads<nimble::RLEEncoding<int32_t>>(
       makeVector({1, 1, 1, 2, 2, 3, 3, 3, 3, 4}), {9, 0, 4, 5, 8, 2});
 }
 
-TEST_F(RLEEncodingViewTest, readsPhysicalNestedDeltaBlockValues) {
+TEST_P(RLEEncodingViewTest, readsNoRowsOfStrings) {
+  const nimble::Encoding::Options options{
+      .cacheEncodingView = cacheEncodingView()};
+  const auto encoded =
+      nimble::test::Encoder<nimble::RLEEncoding<std::string_view>>::encode(
+          *buffer_,
+          makeVector<std::string_view>({"a", "a", "b", "b", "b", "c"}),
+          nimble::CompressionType::Uncompressed,
+          options);
+  const auto view = nimble::createEncodingView(encoded, pool_.get(), options);
+  std::vector<velox::BufferPtr> buffers;
+  const auto addStringBuffer = [&](velox::BufferPtr buffer) {
+    buffers.emplace_back(std::move(buffer));
+  };
+  std::string_view output;
+
+  // A read of strings given addStringBuffer reads the value of each run of its
+  // rows, so a read of no rows reads no run and passes no buffer.
+  {
+    EXPECT_EQ(
+        view->read(
+            std::span<const nimble::RowRange>{},
+            /*setNull=*/[](uint32_t) {},
+            addStringBuffer,
+            &output),
+        0);
+    EXPECT_THAT(buffers, testing::IsEmpty());
+  }
+  {
+    EXPECT_EQ(
+        view->read(
+            std::span<const uint32_t>{},
+            /*setNull=*/[](uint32_t) {},
+            addStringBuffer,
+            &output),
+        0);
+    EXPECT_THAT(buffers, testing::IsEmpty());
+  }
+}
+
+TEST_P(RLEEncodingViewTest, readsPhysicalNestedDeltaBlockValues) {
   const std::vector<int32_t> values{
       0,
       0,
@@ -116,12 +159,12 @@ TEST_F(RLEEncodingViewTest, readsPhysicalNestedDeltaBlockValues) {
   }
 }
 
-TEST_F(RLEEncodingViewTest, preservesFloatingPointRunValues) {
+TEST_P(RLEEncodingViewTest, preservesFloatingPointRunValues) {
   expectReads<nimble::RLEEncoding<float>>(
       makeVector<float>({1.0F, 1.0F, -0.0F, -0.0F, 2.5F, 2.5F}), {5, 0, 2, 3});
 }
 
-TEST_F(RLEEncodingViewTest, concurrent) {
+TEST_P(RLEEncodingViewTest, concurrent) {
   const auto positions = randomizedPositions(/*seed=*/11);
 
   expectConcurrentReads<nimble::RLEEncoding<int32_t>>(
@@ -129,3 +172,5 @@ TEST_F(RLEEncodingViewTest, concurrent) {
   expectConcurrentReads<nimble::RLEEncoding<bool>>(
       randomRleBool(/*seed=*/13), positions);
 }
+
+INSTANTIATE_ENCODING_VIEW_TEST_SUITE(RLEEncodingViewTest);

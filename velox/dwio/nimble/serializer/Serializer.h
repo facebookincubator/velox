@@ -15,12 +15,13 @@
  */
 #pragma once
 
+#include "folly/ScopeGuard.h"
 #include "folly/container/F14Set.h"
 #include "velox/dwio/common/TypeWithId.h"
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/serializer/Options.h"
 #include "velox/dwio/nimble/serializer/StreamDataWriter.h"
-#include "velox/dwio/nimble/velox/FieldWriter.h"
+#include "velox/dwio/nimble/writer/FieldWriter.h"
 #include "velox/vector/BaseVector.h"
 
 namespace facebook::nimble {
@@ -43,7 +44,9 @@ class Serializer {
       const velox::VectorPtr& vector,
       const OrderedRanges& ranges) const;
 
-  // Takes any buffer-like object and serialize the vector into it.
+  /// Takes any buffer-like object and appends the serialized vector to it.
+  /// When serialization throws, leaves the buffer as it was and drops the rows
+  /// of the batch, so the next call writes only its own rows.
   template <typename T>
   void serialize(
       const velox::VectorPtr& vector,
@@ -55,6 +58,11 @@ class Serializer {
   }
 
  private:
+  // Checks the kBlob options and selects Trivial for every stream, so writes
+  // skip the search for a smaller encoding. The policy compresses the values
+  // of each stream with compressionOptions.
+  void initBlobOptions();
+
   // Build stream encoding layouts map from the encoding layout tree.
   // Also sets up event handler for dynamically discovered FlatMap keys.
   // Called when encodingLayoutTree is specified.
@@ -95,6 +103,12 @@ class Serializer {
   // In-map stream offsets for skipping constant FlatMap key-presence streams.
   // Mutable because FlatMap keys can be added during const serialize().
   mutable folly::F14FastSet<uint32_t> inMapStreamOffsets_;
+  // Hybrid metadata offsets whose all-false streams can be omitted. Registered
+  // during initialize() and only read during serialize().
+  folly::F14FastSet<uint32_t> hybridMetadataStreamOffsets_;
+  // Non-Default groups have fixed key catalogs, so all-true key-presence
+  // streams at these offsets can also be omitted.
+  folly::F14FastSet<uint32_t> hybridNonDefaultGroupKeyPresenceOffsets_;
 };
 
 template <typename T>
@@ -103,6 +117,14 @@ void Serializer::serialize(
     const OrderedRanges& ranges,
     T& buffer) const {
   validateSupportedInput(vector, ranges);
+
+  // Leaves the caller's buffer as it was when the batch fails. Also drops the
+  // rows of the failed batch, so that they cannot leak into the next one.
+  const auto originalBufferSize = buffer.size();
+  SCOPE_FAIL {
+    writer_->reset();
+    buffer.resize(originalBufferSize);
+  };
   writer_->write(vector, ranges);
 
   serde::StreamDataWriter<T> streamWriter{
@@ -123,19 +145,27 @@ void Serializer::serialize(
         continue;
       }
     }
-    if (!inMapStreamOffsets_.empty()) {
-      const auto streamOffset = streamData->descriptor().offset();
-      if (inMapStreamOffsets_.contains(streamOffset)) {
-        streamData->materialize();
-        if (isConstantBoolStream(streamData->data())) {
-          continue;
-        }
+    const auto streamOffset = streamData->descriptor().offset();
+    const bool isHybridMetadataStream =
+        hybridMetadataStreamOffsets_.contains(streamOffset);
+    if (inMapStreamOffsets_.contains(streamOffset) || isHybridMetadataStream) {
+      streamData->materialize();
+      const auto data = streamData->data();
+      const bool shouldOmit = isHybridMetadataStream
+          ? (isAllFalseBoolStream(data) ||
+             (hybridNonDefaultGroupKeyPresenceOffsets_.contains(streamOffset) &&
+              isAllTrueBoolStream(data)))
+          : isConstantBoolStream(data);
+      if (shouldOmit) {
+        continue;
       }
     }
     streamWriter.writeData(*streamData);
   }
   streamWriter.close();
 
+  // Replacing the string arena allocates, so it stays out of the scope guard,
+  // whose body must not throw.
   writer_->reset();
   context_.resetStringBuffer();
 }

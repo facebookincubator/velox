@@ -34,20 +34,44 @@ class FixedBitWidthEncodingView final : public TypedEncodingView<T> {
       const Encoding::Options& options)
       : TypedEncodingView<T>{data, pool, options} {
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::FixedBitWidth);
+    bind(data);
+  }
+
+ private:
+  bool rebindImpl(std::string_view data) final {
+    bind(data);
+    return true;
+  }
+
+  // Reads the baseline, the bit width and the packed values of 'data', the
+  // encoding that the view is created over or rebound to, which it
+  // decompresses when compressed.
+  void bind(std::string_view data) {
     const char* pos = data.data() + this->dataOffset_;
+    NIMBLE_CHECK_FILE_GE(
+        this->remainingBytes(pos),
+        2 + sizeof(physicalType),
+        "Truncated FixedBitWidth encoding.");
     const auto compressionType =
         static_cast<CompressionType>(encoding::readChar(pos));
     baseline_ = encoding::read<physicalType>(pos);
     bitWidth_ = static_cast<uint32_t>(encoding::readChar(pos));
-    // Match FixedBitWidthEncoding: the packed payload has no scalar data type.
+    NIMBLE_CHECK_FILE_LE(
+        bitWidth_,
+        8 * sizeof(physicalType),
+        "FixedBitWidth bit width exceeds its data type.");
+    // Compressed frames are self-describing, so bit-packed and typed-lane
+    // payloads both decompress correctly with DataType::Undefined.
     const auto payload = this->decompressPayload(
-        compressionType,
-        DataType::Undefined,
-        {pos, static_cast<size_t>(data.data() + data.size() - pos)});
+        compressionType, DataType::Undefined, {pos, this->remainingBytes(pos)});
+    NIMBLE_CHECK_FILE_GE(
+        payload.size(),
+        static_cast<size_t>(FixedBitArray::bufferSize(
+            this->rowCount_, static_cast<int>(bitWidth_))),
+        "FixedBitWidth payload is shorter than its rows.");
     fixedBitArray_ = FixedBitArray{payload, static_cast<int>(bitWidth_)};
   }
 
- private:
   T readTypedAt(uint32_t index) const final {
     NIMBLE_CHECK_LT(index, this->rowCount_);
     const auto value =
@@ -65,8 +89,8 @@ class FixedBitWidthEncodingView final : public TypedEncodingView<T> {
     fixedBitArray_.bulkGetWithBaseline(offset, length, output, baseline_);
   }
 
-  physicalType baseline_;
-  uint32_t bitWidth_;
+  physicalType baseline_{};
+  uint32_t bitWidth_{0};
   FixedBitArray fixedBitArray_{};
 };
 

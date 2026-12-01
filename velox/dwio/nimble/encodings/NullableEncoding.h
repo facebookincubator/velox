@@ -72,6 +72,7 @@ class NullableEncoding final
 
   void reset() final;
   void skip(uint32_t rowCount) final;
+  void readNulls(uint32_t rowCount, uint64_t* nulls, int begin) final;
   void materialize(uint32_t rowCount, void* buffer) final;
   uint32_t materializeNullable(
       uint32_t rowCount,
@@ -133,6 +134,11 @@ class NullableEncoding final
   const void* dictionaryEntries() const override {
     return nonNulls()->dictionaryEntries();
   }
+
+ protected:
+  bool rebindImpl(
+      std::string_view data,
+      const std::function<void*(uint32_t)>& stringBufferFactory) final;
 
  private:
   // Materializes consecutive rows while keeping the validity stream packed.
@@ -225,6 +231,23 @@ void NullableEncoding<T>::reset() {
 }
 
 template <typename T>
+bool NullableEncoding<T>::rebindImpl(
+    std::string_view data,
+    const std::function<void*(uint32_t)>& stringBufferFactory) {
+  const char* pos = data.data() + this->dataOffset();
+  const uint32_t nonNullsBytes = encoding::readUint32(pos);
+  nonNullValues_ = this->rebindChild(
+      {pos, nonNullsBytes}, stringBufferFactory, std::move(nonNullValues_));
+  pos += nonNullsBytes;
+  nulls_ = this->rebindChild(
+      {pos, static_cast<size_t>(data.data() + data.size() - pos)},
+      stringBufferFactory,
+      std::move(nulls_));
+  row_ = 0;
+  return true;
+}
+
+template <typename T>
 void NullableEncoding<T>::skip(uint32_t rowCount) {
   // Hrm this isn't ideal. We should return to this later -- a new
   // encoding func? Encoding::Accumulate to add up next N rows?
@@ -233,6 +256,17 @@ void NullableEncoding<T>::skip(uint32_t rowCount) {
   const uint32_t nonNullCount =
       std::accumulate(nullBuffer_.begin(), nullBuffer_.end(), 0U);
   nonNullValues_->skip(nonNullCount);
+}
+
+template <typename T>
+void NullableEncoding<T>::readNulls(
+    uint32_t rowCount,
+    uint64_t* nulls,
+    int begin) {
+  nulls_->materializeBoolsAsBits(rowCount, nulls, begin);
+  nonNullValues_->skip(
+      static_cast<uint32_t>(velox::bits::countBits(
+          nulls, begin, begin + static_cast<int>(rowCount))));
 }
 
 template <typename T>
@@ -497,8 +531,8 @@ std::string_view NullableEncoding<T>::encodeNullable(
 
   auto* pool = &buffer.getMemoryPool();
   ScopedEncodingBuffer scopedBuffer{pool, options.encodingBufferPool};
-  // Keep physical child selection and type tags, except when an explicit
-  // ALP/ALPRD child requires the parent's logical floating-point type.
+  // Preserve physical layouts unless the policy opts in to floating-point
+  // selection. Explicit ALP/ALPRD layouts also retain their logical type.
   const auto serializedValues =
       selection.template encodeNested<physicalType, T>(
           EncodingIdentifiers::Nullable::Data,
@@ -590,11 +624,10 @@ std::string_view NullableEncoding<T>::slice(
     uint32_t length,
     Buffer& buffer,
     const Encoding::Options& options) {
-  const auto sourceRowCount =
-      EncodingPrefix::readRowCount(encoded, options.useVarintRowCount);
-  NIMBLE_CHECK_LE(offset, sourceRowCount);
-  NIMBLE_CHECK_LE(length, sourceRowCount - offset);
-  NIMBLE_CHECK_GT(length, 0, "Cannot slice zero rows.");
+  EncodingPrefix::checkSliceRange(
+      EncodingPrefix::readRowCount(encoded, options.useVarintRowCount),
+      offset,
+      length);
 
   const char* pos = encoded.data() +
       EncodingPrefix::prefixSize(encoded, options.useVarintRowCount);

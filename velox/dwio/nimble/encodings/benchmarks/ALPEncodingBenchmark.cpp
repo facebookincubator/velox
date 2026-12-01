@@ -48,6 +48,7 @@
 #include "velox/dwio/common/Statistics.h"
 #include "velox/dwio/common/TypeWithId.h"
 #include "velox/dwio/nimble/common/Buffer.h"
+#include "velox/dwio/nimble/common/ChunkedStream.h"
 #include "velox/dwio/nimble/encodings/ALPEncoding.h"
 #include "velox/dwio/nimble/encodings/benchmarks/BenchmarkUtils.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
@@ -55,8 +56,7 @@
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/common/EncodingUtils.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
-#include "velox/dwio/nimble/velox/ChunkedStream.h"
-#include "velox/dwio/nimble/velox/selective/SelectiveNimbleReader.h"
+#include "velox/dwio/nimble/selective/SelectiveNimbleReader.h"
 #include "velox/dwio/nimble/writer/EncodingLayoutTree.h"
 #include "velox/dwio/nimble/writer/Writer.h"
 #include "velox/vector/FlatVector.h"
@@ -455,7 +455,8 @@ class AlpFileBenchmarkFixture {
     nimble::SelectiveNimbleReaderFactory factory;
     auto reader = factory.createReader(
         std::make_unique<common::BufferedInput>(
-            std::make_shared<velox::InMemoryReadFile>(file_), *pool_),
+            std::make_shared<velox::InMemoryReadFile>(file_),
+            facebook::velox::FileIoContext{.pool = pool_.get()}),
         options);
     common::RowReaderOptions rowOptions;
     rowOptions.setScanSpec(scanSpec);

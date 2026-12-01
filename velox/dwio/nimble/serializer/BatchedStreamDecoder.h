@@ -29,10 +29,10 @@
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
+#include "velox/dwio/nimble/common/SchemaTypes.h"
+#include "velox/dwio/nimble/reader/Decoder.h"
 #include "velox/dwio/nimble/serializer/Options.h"
 #include "velox/dwio/nimble/serializer/StreamData.h"
-#include "velox/dwio/nimble/velox/Decoder.h"
-#include "velox/dwio/nimble/velox/SchemaTypes.h"
 
 namespace facebook::nimble {
 
@@ -43,10 +43,14 @@ class BatchedStreamDecoder : public Decoder {
  public:
   /// Copies the required metadata from `type`; the decoder does not retain a
   /// reference to it.
+  /// With `rebindEncodings`, the decoder keeps its stream encodings across
+  /// segments and clear() and rebinds them to the next segment
+  /// (Encoding::rebind) instead of rebuilding them.
   BatchedStreamDecoder(
       const Type& type,
       bool isInMapStream,
       size_t bufferPoolCapacity,
+      bool rebindEncodings,
       velox::memory::MemoryPool* pool);
 
   uint32_t next(
@@ -176,22 +180,20 @@ class BatchedStreamDecoder : public Decoder {
   }
 
   // Returns the `StreamData` for the current segment, creating it lazily
-  // on first access. `stringBuffers` is where any string content decoded
-  // out of this segment will be pushed; caller retains ownership.
-  //
-  // On a cache hit (a prior `skip` already built the encoding using our
-  // scratch vector), transfer any buffers the skip path pushed into
-  // `skipStringBuffers_` into the caller's vector so the output takes
-  // shared ownership before the end-of-run `clear()` drops our scratch,
-  // then redirect the encoding's factory target for lazy string
-  // encodings whose future page allocations must land in the caller's
-  // vector, not ours.
-  serde::StreamData& ensureStreamData(
-      std::vector<velox::BufferPtr>& stringBuffers);
+  // on first access backed by `encodingStringBuffers_`.
+  serde::StreamData& ensureStreamData();
 
   // Advances to the next segment. ensureStreamData() will create StreamData for
   // the new segment before decoding it.
   void advanceSegment();
+
+  // Unbinds streamData_ from the current segment. Drops it, or with
+  // rebindEncodings_ keeps it for ensureStreamData() to rebind.
+  void releaseStreamData();
+
+  // Appends cached encoding buffer refs to the caller's vector to guarantee
+  // lifetime.
+  void attachEncodingBuffers(std::vector<velox::BufferPtr>& stringBuffers);
 
   // Fills the in-map output for rows `[rowOffset, gapEndRow)` where
   // `gapEndRow = min(rowOffset + rowCount, next stream segment's startRow)`.
@@ -237,33 +239,26 @@ class BatchedStreamDecoder : public Decoder {
       uint32_t offset,
       uint32_t count,
       const std::function<void*()>& getOutputNulls,
-      const velox::bits::Bitmap* scatterOutputBitmap,
-      std::vector<velox::BufferPtr>& stringBuffers);
+      const velox::bits::Bitmap* scatterOutputBitmap);
 
   // Skips up to `numRows` rows from the segment at `streamSegmentIndex_`.
   // Advances `streamSegmentIndex_` past the segment when its remaining
   // rows fit inside `numRows`; otherwise leaves the cursor mid-segment.
   // Returns the number of rows actually skipped (never more than
   // `numRows`, may be less if the segment has fewer remaining).
-  uint32_t skipSegment(
-      uint32_t numRows,
-      std::vector<velox::BufferPtr>& stringBuffers);
+  uint32_t skipSegment(uint32_t numRows);
 
   // Skips `numRows` rows for non-in-map columns (dense scalars, FlatMap
   // value / scattered columns). Walks `streamSegments_` from the current
   // cursor, consuming each segment fully until `numRows` are covered.
-  void skipEncoded(
-      uint32_t numRows,
-      std::vector<velox::BufferPtr>& stringBuffers);
+  void skipEncoded(uint32_t numRows);
 
   // Skips `numRows` rows for FlatMap in-map streams. Alternates between
   // presence-gap regions (advance `presentSegmentIndex_` via
   // `advanceInMapPresentSegmentIndex`) and encoded segments (advance via
   // `skipSegment`), mirroring the read-side control flow in
   // `inMapRead` but writing nothing.
-  void skipInMap(
-      uint32_t numRows,
-      std::vector<velox::BufferPtr>& stringBuffers);
+  void skipInMap(uint32_t numRows);
 
   // Advances `presentSegmentIndex_` past every presence segment fully
   // contained in `[..., targetRow]` (i.e. `segment.endRow <= targetRow`).
@@ -311,6 +306,8 @@ class BatchedStreamDecoder : public Decoder {
   // are reused instead of being allocated/freed through MemoryPool each time.
   // Null when buffer pooling is disabled via DeserializerOptions.
   const std::unique_ptr<velox::BufferPool> bufferPool_;
+  // Keeps streamData_ across segments and clear() to rebind it.
+  const bool rebindEncodings_;
   // Decompression buffer reused across StreamData lifetimes. Persists across
   // reset()/addBatch() cycles so the buffer capacity is reused instead of
   // freed and re-allocated on each segment transition.
@@ -327,6 +324,14 @@ class BatchedStreamDecoder : public Decoder {
   // Lazily-created StreamData wrapper reused across physical segments for this
   // stream decoder.
   std::optional<serde::StreamData> streamData_;
+  // Whether streamData_ is bound to the current segment and can be read. A
+  // kept but unbound streamData_ may hold string_views into dropped buffers,
+  // so it is only rebound, never read, until bound again.
+  bool streamDataBound_{false};
+  // Whether streamData_ can be rebound to the next segment. False when it was
+  // built from a legacy headerless segment, which cannot be rebound, or after
+  // a rebind threw.
+  bool streamDataRebindable_{false};
 
   // Row cursor in this decoder's row domain (matches
   // `StreamSegment::startRow` for in-map streams; encoded-row domain
@@ -335,13 +340,10 @@ class BatchedStreamDecoder : public Decoder {
   // 0 in `clear()`.
   uint32_t currentRow_{0};
 
-  // Backing storage for `ensureStreamData` when called from `skip*`.
-  // Some string encodings allocate their content buffers into this vector
-  // at construction time and keep `string_view`s into them; the vector
-  // must outlive the encoding that references it, so it lives with the
-  // decoder and is cleared inside `clear()` AFTER `streamData_` (and
-  // hence the encoding) is destroyed.
-  std::vector<velox::BufferPtr> skipStringBuffers_;
+  // Decoder-owned storage for the cached encoding's string buffers,
+  // keeping its string_views alive across next() calls. Read paths drain
+  // into the caller's stringBuffers at segment boundaries.
+  std::vector<velox::BufferPtr> encodingStringBuffers_;
 };
 
 } // namespace facebook::nimble

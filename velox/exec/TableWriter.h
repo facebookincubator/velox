@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <folly/stop_watch.h>
+
 #include "velox/core/PlanNode.h"
 #include "velox/core/TableWriteTraits.h"
 #include "velox/exec/ColumnStatsCollector.h"
@@ -67,7 +69,7 @@ class TableWriter : public Operator {
     // 'connectorPool_'.
     stats.memoryStats = MemoryStats::memStatsFromPool(connectorPool_);
 
-    if (FOLLY_LIKELY(dataSink_ != nullptr)) {
+    if (dataSink_ != nullptr) [[likely]] {
       const auto connectorStats = dataSink_->runtimeStats();
       for (const auto& [name, counter] : connectorStats) {
         stats.runtimeStats[name] = RuntimeMetric(counter.value, counter.unit);
@@ -76,19 +78,6 @@ class TableWriter : public Operator {
 
     return stats;
   }
-
-  /// The name of runtime stats specific to table writer.
-  /// The running wall time of a writer operator from creation to close.
-  static constexpr std::string_view kRunningWallNanos{"runningWallNanos"};
-  /// The number of files written by this writer operator.
-  static constexpr std::string_view kNumWrittenFiles{"numWrittenFiles"};
-  /// The file write IO walltime.
-  static constexpr std::string_view kWriteIOTime{"writeIOWallNanos"};
-  /// The walltime spend on file write data recoding.
-  static constexpr std::string_view kWriteRecodeTime{"writeRecodeWallNanos"};
-  /// The walltime spent on file write data compression.
-  static constexpr std::string_view kWriteCompressionTime{
-      "writeCompressionWallNanos"};
 
  private:
   // The memory reclaimer customized for connector which interface with the
@@ -168,10 +157,10 @@ class TableWriter : public Operator {
   memory::MemoryPool* const connectorPool_;
   const connector::ConnectorInsertTableHandlePtr insertTableHandle_;
   const connector::CommitStrategy commitStrategy_;
-  // Records the writer operator creation time in ns. This is used to record
-  // the running wall time of a writer operator. This can help to detect the
-  // slow scaled writer scheduling in Prestissimo.
-  const uint64_t createTimeNs_{0};
+  // Started at the writer operator creation. This is used to record the
+  // running wall time of a writer operator. This can help to detect the slow
+  // scaled writer scheduling in Prestissimo.
+  const folly::stop_watch<std::chrono::nanoseconds> creationWatch_;
 
   std::unique_ptr<ColumnStatsCollector> statsCollector_;
   std::shared_ptr<connector::Connector> connector_;
@@ -202,7 +191,7 @@ class TableWriter : public Operator {
 
   bool finished_{false};
   bool closed_{false};
-  vector_size_t numWrittenRows_{0};
+  int64_t numWrittenRows_{0};
 };
 
 // TODO: TableWriteTraits got moved to velox/core as it pertains to plan

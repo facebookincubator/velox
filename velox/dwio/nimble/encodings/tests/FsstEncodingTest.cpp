@@ -48,6 +48,8 @@ class FsstEncodingTest : public ::testing::Test {
     CompressionType compressionType;
     std::string_view symbolTable;
     std::string_view lengths;
+    // Absent in the layout without decoded lengths.
+    std::optional<std::string_view> decodedLengths;
     std::string_view blob;
   };
 
@@ -69,9 +71,11 @@ class FsstEncodingTest : public ::testing::Test {
           EncodingType::Trivial,
           {},
           CompressionType::Uncompressed}) {
-    // FSST has one nested child encoding for compressed string lengths.
+    // FSST has two nested child encodings: the compressed and the decoded
+    // string lengths. The decoded lengths use the default policy.
     std::vector<std::optional<const EncodingLayout>> children;
     children.emplace_back(std::move(lengthsLayout));
+    children.emplace_back(std::nullopt);
     EncodingLayout layout{
         EncodingType::Fsst, {}, compressionType, std::move(children)};
     return std::make_unique<ReplayedEncodingSelectionPolicy<std::string_view>>(
@@ -113,10 +117,17 @@ class FsstEncodingTest : public ::testing::Test {
         {.fsstCompressionTargetRatio = std::numeric_limits<double>::max()});
   }
 
+  // The compression type of a serialized byte, without the decoded lengths
+  // flag.
+  static CompressionType compressionTypeOf(char serialized) {
+    return static_cast<CompressionType>(
+        static_cast<uint8_t>(serialized) & ~FsstEncoding::kDecodedLengthsFlag);
+  }
+
   static CompressionType serializedCompressionType(std::string_view encoded) {
     const auto offset = EncodingPrefix::prefixSize(encoded, false);
     NIMBLE_CHECK_LT(offset, encoded.size());
-    return static_cast<CompressionType>(static_cast<uint8_t>(encoded[offset]));
+    return compressionTypeOf(encoded[offset]);
   }
 
   std::string encodeZeroTerminatedFsst(
@@ -172,12 +183,31 @@ class FsstEncodingTest : public ::testing::Test {
       totalCompressedSize += compressedLength;
     }
     const auto serializedLengths = encodeTrivialChild<uint32_t>(lengths);
+    fsst_decoder_t decoder{};
+    NIMBLE_CHECK_GT(nimble_fsst_import(&decoder, symbolTable.data()), 0);
+    std::vector<uint32_t> decodedLengths;
+    decodedLengths.reserve(valueCount);
+    std::vector<unsigned char> scratch;
+    for (uint32_t i = 0; i < valueCount; ++i) {
+      scratch.resize(compressedLengths[i] * 8 + 32);
+      decodedLengths.push_back(
+          static_cast<uint32_t>(nimble_fsst_decompress(
+              &decoder,
+              compressedLengths[i],
+              compressedPointers[i],
+              scratch.size(),
+              scratch.data())));
+    }
+    const auto serializedDecodedLengths =
+        encodeTrivialChild<uint32_t>(decodedLengths);
 
     const auto encodingSize =
         EncodingPrefix::serializedSize(valueCount, /*useVarint=*/false) +
         sizeof(uint8_t) + varint::varintSize(symbolTableSize) +
         symbolTableSize + varint::varintSize(serializedLengths.size()) +
-        serializedLengths.size() + totalCompressedSize;
+        serializedLengths.size() +
+        varint::varintSize(serializedDecodedLengths.size()) +
+        serializedDecodedLengths.size() + totalCompressedSize;
     std::string encoded(encodingSize, '\0');
     char* position = encoded.data();
     EncodingPrefix::serialize(
@@ -187,11 +217,15 @@ class FsstEncodingTest : public ::testing::Test {
         /*useVarint=*/false,
         position);
     encoding::writeChar(
-        static_cast<char>(CompressionType::Uncompressed), position);
+        static_cast<char>(
+            static_cast<uint8_t>(CompressionType::Uncompressed) |
+            FsstEncoding::kDecodedLengthsFlag),
+        position);
     encoding::writeVarintString(
         {reinterpret_cast<const char*>(symbolTable.data()), symbolTableSize},
         position);
     encoding::writeVarintString(serializedLengths, position);
+    encoding::writeVarintString(serializedDecodedLengths, position);
     for (uint32_t i = 0; i < valueCount; ++i) {
       encoding::writeBytes(
           {reinterpret_cast<const char*>(compressedPointers[i]),
@@ -207,8 +241,12 @@ class FsstEncodingTest : public ::testing::Test {
     auto remaining = encoded.substr(prefixSize);
     const char* cursor = remaining.data();
     NIMBLE_CHECK_NOT_NULL(cursor);
-    const auto compressionType =
-        static_cast<CompressionType>(encoding::readChar(cursor));
+    const auto compressionTypeAndFlag =
+        static_cast<uint8_t>(encoding::readChar(cursor));
+    const bool hasDecodedLengths =
+        (compressionTypeAndFlag & FsstEncoding::kDecodedLengthsFlag) != 0;
+    const auto compressionType = static_cast<CompressionType>(
+        compressionTypeAndFlag & ~FsstEncoding::kDecodedLengthsFlag);
     remaining.remove_prefix(cursor - remaining.data());
     cursor = remaining.data();
     const auto symbolTableSize = varint::readVarint32(&cursor);
@@ -220,11 +258,20 @@ class FsstEncodingTest : public ::testing::Test {
     remaining.remove_prefix(varint::varintSize(lengthsSize));
     const auto lengths = remaining.substr(0, lengthsSize);
     remaining.remove_prefix(lengthsSize);
+    std::optional<std::string_view> decodedLengths;
+    if (hasDecodedLengths) {
+      cursor = remaining.data();
+      const auto decodedLengthsSize = varint::readVarint32(&cursor);
+      remaining.remove_prefix(varint::varintSize(decodedLengthsSize));
+      decodedLengths = remaining.substr(0, decodedLengthsSize);
+      remaining.remove_prefix(decodedLengthsSize);
+    }
     return {
         .prefix = encoded.substr(0, prefixSize),
         .compressionType = compressionType,
         .symbolTable = symbolTable,
         .lengths = lengths,
+        .decodedLengths = decodedLengths,
         .blob = remaining,
     };
   }
@@ -234,18 +281,27 @@ class FsstEncodingTest : public ::testing::Test {
       std::string_view symbolTable,
       std::string_view lengths,
       std::string_view blob) {
+    return rebuildFsst(
+        sections, symbolTable, lengths, sections.decodedLengths, blob);
+  }
+
+  std::string rebuildFsst(
+      const FsstSections& sections,
+      std::string_view symbolTable,
+      std::string_view lengths,
+      std::optional<std::string_view> decodedLengths,
+      std::string_view blob) {
     std::string rebuilt{sections.prefix};
-    const auto appendSection = [&](std::string_view section) {
-      NIMBLE_CHECK_LE(section.size(), std::numeric_limits<uint32_t>::max());
-      char encodedSize[5];
-      char* cursor = encodedSize;
-      varint::writeVarint(static_cast<uint32_t>(section.size()), &cursor);
-      rebuilt.append(encodedSize, cursor);
-      rebuilt.append(section);
-    };
-    rebuilt.push_back(static_cast<char>(sections.compressionType));
-    appendSection(symbolTable);
-    appendSection(lengths);
+    rebuilt.push_back(
+        static_cast<char>(
+            static_cast<uint8_t>(sections.compressionType) |
+            (decodedLengths.has_value() ? FsstEncoding::kDecodedLengthsFlag
+                                        : 0)));
+    appendSection(rebuilt, symbolTable);
+    appendSection(rebuilt, lengths);
+    if (decodedLengths.has_value()) {
+      appendSection(rebuilt, *decodedLengths);
+    }
     rebuilt.append(blob);
     return rebuilt;
   }
@@ -380,6 +436,38 @@ class FsstEncodingTest : public ::testing::Test {
     });
   }
 
+  std::string_view encodeFsst(
+      const std::vector<std::string_view>& values,
+      Buffer& buffer,
+      CompressionOptions compressionOptions,
+      CompressionType compressionType) {
+    return EncodingFactory::encode<std::string_view>(
+        createSelectionPolicy(std::move(compressionOptions), compressionType),
+        values,
+        buffer,
+        {.fsstCompressionTargetRatio = std::numeric_limits<double>::max()});
+  }
+
+  static void appendSection(std::string& encoded, std::string_view section) {
+    char encodedSize[5];
+    char* cursor = encodedSize;
+    varint::writeVarint(static_cast<uint32_t>(section.size()), &cursor);
+    encoded.append(encodedSize, cursor);
+    encoded.append(section);
+  }
+
+  std::string rebuildFsstWithDecodedLengths(
+      std::string_view encoded,
+      std::string_view decodedLengths) {
+    const auto sections = splitFsst(encoded);
+    return rebuildFsst(
+        sections,
+        sections.symbolTable,
+        sections.lengths,
+        decodedLengths,
+        sections.blob);
+  }
+
   std::shared_ptr<velox::memory::MemoryPool> pool_;
   std::vector<velox::BufferPtr> stringBuffers_;
   ManualEncodingSelectionPolicyFactory manualPolicyFactory_;
@@ -431,6 +519,10 @@ class StringReadWithVisitor {
     return rowAt(rowIndex_);
   }
 
+  vector_size_t rowIndex() const {
+    return rowIndex_;
+  }
+
   void process(std::string_view value, bool& atEnd) {
     values_.push_back(value);
     addRowIndex(1);
@@ -466,6 +558,279 @@ class StringReadWithVisitor {
   vector_size_t rowIndex_{0};
   std::vector<std::string_view> values_;
 };
+
+template <typename Filter>
+class RangeReadWithVisitor : public StringReadWithVisitor {
+ public:
+  using FilterType = Filter;
+  using Extract = velox::dwio::common::DropValues;
+
+  RangeReadWithVisitor(std::vector<vector_size_t> rows, const Filter& filter)
+      : StringReadWithVisitor(std::move(rows)), filter_{filter} {}
+
+  const FilterType& filter() const {
+    return filter_;
+  }
+
+  void process(std::string_view value, bool& atEnd) {
+    if (filter_.testBytes(value.data(), static_cast<int32_t>(value.size()))) {
+      filterPassed(value);
+    }
+    addRowIndex(1);
+    atEnd = this->atEnd();
+  }
+
+  void filterPassed(std::string_view) {
+    passingRows_.push_back(currentRow());
+  }
+
+  void filterFailed() {}
+
+  bool allowNulls() const {
+    return filter_.testNull();
+  }
+
+  void processNull(bool& atEnd) {
+    if (filter_.testNull()) {
+      filterPassed({});
+    }
+    StringReadWithVisitor::processNull(atEnd);
+  }
+
+  const std::vector<vector_size_t>& passingRows() const {
+    return passingRows_;
+  }
+
+ private:
+  const FilterType& filter_;
+  std::vector<vector_size_t> passingRows_;
+};
+
+TEST_F(
+    FsstEncodingTest,
+    compressedRangesMatchDecodedBytesWithoutStringBuffers) {
+  std::vector<std::string> storage{
+      "",
+      "a",
+      "ab",
+      "abc",
+      "abcd",
+      "common/prefix/one",
+      "common/prefix/two",
+      "common/prefix/three",
+      "z",
+      std::string("a\0b", 3),
+      std::string("a\xff", 2),
+      std::string("\xff\0\xff", 3),
+      std::string(2'048, 'a')};
+  std::vector<std::string_view> values(storage.begin(), storage.end());
+  Buffer buffer{*pool_};
+  const std::string encoded{encodeFsst(values, buffer)};
+  for (const bool zeroTerminated : {false, true}) {
+    const auto zeroTerminatedEncoding =
+        zeroTerminated ? encodeZeroTerminatedFsst(values) : std::string{};
+    const std::string_view input =
+        zeroTerminated ? zeroTerminatedEncoding : encoded;
+    // Compare against the ordinary decoder, including zero-terminated tables.
+    // The upstream zero-terminated encoder may stop at embedded NUL bytes.
+    FsstEncoding oracle{*pool_, input, createStringBufferFactory()};
+    std::vector<std::string_view> decoded(values.size());
+    oracle.materialize(static_cast<uint32_t>(values.size()), decoded.data());
+    if (!zeroTerminated) {
+      EXPECT_EQ(decoded, values);
+    }
+    for (const auto& bound : storage) {
+      for (const bool lowerUnbounded : {false, true}) {
+        for (const bool upperUnbounded : {false, true}) {
+          if (lowerUnbounded && upperUnbounded) {
+            continue;
+          }
+          for (const bool exclusive : {false, true}) {
+            velox::common::BytesRange filter{
+                bound,
+                lowerUnbounded,
+                exclusive,
+                bound,
+                upperUnbounded,
+                exclusive,
+                false,
+            };
+            const auto check = [&](const auto& predicate) {
+              for (const bool sparse : {false, true}) {
+                std::vector<vector_size_t> rows;
+                std::vector<vector_size_t> expected;
+                for (vector_size_t row = 0; row < values.size(); ++row) {
+                  if (!sparse || row % 3 == 0) {
+                    rows.push_back(row);
+                    if (predicate.testBytes(
+                            decoded[row].data(),
+                            static_cast<int32_t>(decoded[row].size()))) {
+                      expected.push_back(row);
+                    }
+                  }
+                }
+                size_t allocations{0};
+                FsstEncoding encoding{
+                    *pool_, input, [&](uint32_t size) {
+                      ++allocations;
+                      return createStringBufferFactory()(size);
+                    }};
+                RangeReadWithVisitor visitor{rows, predicate};
+                ReadWithVisitorParams params{};
+                encoding.readWithVisitor(visitor, params);
+                EXPECT_EQ(visitor.passingRows(), expected);
+                EXPECT_EQ(allocations, 0);
+              }
+            };
+            check(filter);
+            check(
+                velox::common::NegatedBytesRange{
+                    bound,
+                    lowerUnbounded,
+                    exclusive,
+                    bound,
+                    upperUnbounded,
+                    exclusive,
+                    /*nullAllowed=*/false,
+                });
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(FsstEncodingTest, negatedEqualityUsesCompressedComparison) {
+  const std::string bound(2'048, 'a');
+  const std::vector<std::string_view> values{bound, "different", bound};
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+  velox::common::NegatedBytesRange filter{
+      bound,
+      /*lowerUnbounded=*/false,
+      /*lowerExclusive=*/false,
+      bound,
+      /*upperUnbounded=*/false,
+      /*upperExclusive=*/false,
+      /*nullAllowed=*/false,
+  };
+  size_t allocations{0};
+  FsstEncoding encoding{*pool_, encoded, [&](uint32_t size) {
+                          ++allocations;
+                          return createStringBufferFactory()(size);
+                        }};
+  RangeReadWithVisitor visitor{{0, 1, 2}, filter};
+  ReadWithVisitorParams params{};
+  encoding.readWithVisitor(visitor, params);
+  EXPECT_EQ(visitor.passingRows(), (std::vector<vector_size_t>{1}));
+  EXPECT_EQ(allocations, 0);
+}
+
+TEST_F(FsstEncodingTest, compressedRangesRejectMalformedRowsAndSparseGaps) {
+  const std::vector<std::string_view> values{
+      "zero/value", "one/value", "two/value"};
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+  velox::common::BytesRange filter{
+      "no/match",
+      /*lowerUnbounded=*/false,
+      /*lowerExclusive=*/false,
+      "no/match",
+      /*upperUnbounded=*/false,
+      /*upperExclusive=*/false,
+      /*nullAllowed=*/false};
+  for (const int malformedRow : {0, 1, 2}) {
+    const auto malformed =
+        buildIncompleteEscapeEncoding(splitFsst(encoded), malformedRow);
+    const auto check = [&](const auto& predicate) {
+      FsstEncoding encoding{*pool_, malformed, createStringBufferFactory()};
+      RangeReadWithVisitor visitor{{0, 2}, predicate};
+      ReadWithVisitorParams params{};
+      NIMBLE_ASSERT_THROW(
+          encoding.readWithVisitor(visitor, params),
+          "FSST compressed string ends with an incomplete escape code.");
+      EXPECT_TRUE(visitor.passingRows().empty());
+      EXPECT_TRUE(stringBuffers_.empty());
+    };
+    check(filter);
+    check(
+        velox::common::NegatedBytesRange{
+            "no/a",
+            /*lowerUnbounded=*/false,
+            /*lowerExclusive=*/false,
+            "no/z",
+            /*upperUnbounded=*/false,
+            /*upperExclusive=*/false,
+            /*nullAllowed=*/false,
+        });
+    check(
+        velox::common::NegatedBytesRange{
+            "no/match",
+            /*lowerUnbounded=*/false,
+            /*lowerExclusive=*/false,
+            "no/match",
+            /*upperUnbounded=*/false,
+            /*upperExclusive=*/false,
+            /*nullAllowed=*/false,
+        });
+  }
+}
+
+TEST_F(FsstEncodingTest, compressedRangesPreserveSparseNullsAndReset) {
+  const std::vector<std::string_view> values{
+      "prefix/a", "prefix/b", "other", "prefix/c"};
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+  for (const bool nullAllowed : {false, true}) {
+    const auto check = [&](const auto& predicate) {
+      FsstEncoding encoding{*pool_, encoded, createStringBufferFactory()};
+      for (int iteration = 0; iteration < 2; ++iteration) {
+        encoding.reset();
+        const std::vector<vector_size_t> rows{0, 1, 3, 4, 5};
+        RangeReadWithVisitor visitor{rows, predicate};
+        auto nulls =
+            velox::allocateNulls(6, pool_.get(), velox::bits::kNotNull);
+        velox::bits::setNull(nulls->asMutable<uint64_t>(), 1);
+        velox::bits::setNull(nulls->asMutable<uint64_t>(), 4);
+        visitor.reader().nullsInReadRange() = std::move(nulls);
+        ReadWithVisitorParams params{};
+        encoding.readWithVisitor(visitor, params);
+        const std::vector<std::string_view> logical{
+            values[0], {}, values[1], values[2], {}, values[3]};
+        std::vector<vector_size_t> expected;
+        for (auto row : rows) {
+          if (row == 1 || row == 4
+                  ? predicate.testNull()
+                  : predicate.testBytes(
+                        logical[row].data(),
+                        static_cast<int32_t>(logical[row].size()))) {
+            expected.push_back(row);
+          }
+        }
+        EXPECT_EQ(visitor.passingRows(), expected);
+        EXPECT_TRUE(stringBuffers_.empty());
+      }
+    };
+    check(
+        velox::common::BytesRange{
+            "prefix/",
+            /*lowerUnbounded=*/false,
+            /*lowerExclusive=*/false,
+            "prefix0",
+            /*upperUnbounded=*/false,
+            /*upperExclusive=*/true,
+            /*nullAllowed=*/nullAllowed});
+    check(
+        velox::common::NegatedBytesRange{
+            "prefix/",
+            /*lowerUnbounded=*/false,
+            /*lowerExclusive=*/false,
+            "prefix0",
+            /*upperUnbounded=*/false,
+            /*upperExclusive=*/true,
+            /*nullAllowed=*/nullAllowed});
+  }
+}
 
 TEST_F(FsstEncodingTest, roundTripStrings) {
   struct TestCase {
@@ -510,6 +875,123 @@ TEST_F(FsstEncodingTest, roundTripStrings) {
   for (const auto& testCase : testCases) {
     roundTrip(testCase.values, testCase.name, testCase.expectedEncodingType);
   }
+}
+
+std::vector<std::string> makePaths(uint32_t numPaths) {
+  std::vector<std::string> paths;
+  paths.reserve(numPaths);
+  for (uint32_t i = 0; i < numPaths; ++i) {
+    paths.push_back(
+        fmt::format(
+            "fbcode/velox/dwio/nimble/encodings/dir{}/Module{}Test.cpp",
+            i % 17,
+            i));
+  }
+  return paths;
+}
+
+std::vector<std::string_view> toViews(const std::vector<std::string>& strings) {
+  return std::vector<std::string_view>(strings.begin(), strings.end());
+}
+
+TEST_F(FsstEncodingTest, decodedLengthsRoundTrip) {
+  struct TestCase {
+    std::string name;
+    std::vector<std::string> storage;
+  };
+
+  std::vector<TestCase> testCases;
+  testCases.push_back(
+      {"basic", {"hello", "world", "hello world", "foo", "bar", "baz"}});
+  testCases.push_back({"empty rows", {"", "abc", "", "", "def", ""}});
+  testCases.push_back(
+      {"binary",
+       {std::string("ab\x00\xff\xfe\x01", 6),
+        std::string("\x00\xff\x00", 3),
+        "plain",
+        std::string("\xff\xff\xff\xff", 4)}});
+  testCases.push_back({"paths", makePaths(1'000)});
+  testCases.push_back(
+      {"long rows",
+       {std::string(70'000, 'a'),
+        "short",
+        std::string(130'000, 'b'),
+        "tiny",
+        std::string(70'000, 'c') + "x"}});
+
+  for (const auto& testCase : testCases) {
+    SCOPED_TRACE(testCase.name);
+    const auto values = toViews(testCase.storage);
+    Buffer buffer{*pool_};
+    const auto encoded = encodeFsst(values, buffer);
+    ASSERT_EQ(EncodingPrefix::encodingType(encoded), EncodingType::Fsst);
+
+    const auto decodedLengths =
+        decodeLengths(FsstEncoding::decodedLengthsEncoding(encoded, {}));
+    ASSERT_EQ(decodedLengths.size(), values.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+      EXPECT_EQ(decodedLengths[i], values[i].size()) << "row " << i;
+    }
+
+    const auto numRows = static_cast<uint32_t>(values.size());
+    for (const uint32_t step : {0U, 1U, 7U, 64U, 65U, 300U}) {
+      SCOPED_TRACE(fmt::format("step {}", step));
+      stringBuffers_.clear();
+      FsstEncoding encoding{*pool_, encoded, createStringBufferFactory()};
+      std::vector<std::string_view> decoded(values.size());
+      uint32_t row{0};
+      while (row < numRows) {
+        const auto count =
+            std::min<uint32_t>(step == 0 ? numRows : step, numRows - row);
+        encoding.materialize(count, decoded.data() + row);
+        row += count;
+      }
+      EXPECT_EQ(decoded, values);
+
+      encoding.reset();
+      std::vector<std::string_view> again(values.size());
+      encoding.materialize(numRows, again.data());
+      EXPECT_EQ(again, values);
+    }
+  }
+}
+
+TEST_F(FsstEncodingTest, encodesWithScratchBufferPool) {
+  const auto storage = makePaths(1'000);
+  const auto values = toViews(storage);
+  velox::BufferPool bufferPool{velox::BufferPool::kDefaultCapacity};
+  Encoding::Options options;
+  options.bufferPool = &bufferPool;
+  options.fsstCompressionTargetRatio = std::numeric_limits<double>::max();
+  const auto encode = [&](Buffer& buffer) {
+    return EncodingFactory::encode<std::string_view>(
+        createSelectionPolicy(), values, buffer, options);
+  };
+
+  Buffer firstBuffer{*pool_};
+  const auto first = encode(firstBuffer);
+  ASSERT_EQ(EncodingPrefix::encodingType(first), EncodingType::Fsst);
+
+  // The temporary length arrays went back to the pool. Overwrites them, to show
+  // that the encoding does not point into them and that the next encode does
+  // not read what it did not write.
+  ASSERT_GT(bufferPool.size(), 0);
+  std::vector<velox::BufferPtr> pooled;
+  while (auto buffer = bufferPool.get()) {
+    std::memset(buffer->asMutable<char>(), 0xAB, buffer->capacity());
+    pooled.push_back(std::move(buffer));
+  }
+  for (auto& buffer : pooled) {
+    bufferPool.release(std::move(buffer));
+  }
+
+  Buffer secondBuffer{*pool_};
+  EXPECT_EQ(encode(secondBuffer), first);
+
+  FsstEncoding encoding{*pool_, first, createStringBufferFactory()};
+  std::vector<std::string_view> decoded(values.size());
+  encoding.materialize(static_cast<uint32_t>(values.size()), decoded.data());
+  EXPECT_EQ(decoded, values);
 }
 
 TEST_F(FsstEncodingTest, compressesAndSlicesFsstBlobWithConfiguredPolicy) {
@@ -635,7 +1117,7 @@ TEST_F(FsstEncodingTest, writesCompressionTypeWhenCompressionIsRejected) {
   const char* header =
       encoded.data() + EncodingPrefix::prefixSize(encoded, false);
   EXPECT_EQ(
-      static_cast<CompressionType>(encoding::readChar(header)),
+      compressionTypeOf(encoding::readChar(header)),
       CompressionType::Uncompressed);
   EXPECT_GT(varint::readVarint32(&header), 0);
 
@@ -707,7 +1189,7 @@ TEST_F(FsstEncodingTest, capturesLengthsLayoutWithVarintHeaderSizes) {
   const char* pos =
       encoded.data() + EncodingPrefix::prefixSize(encoded, /*useVarint=*/false);
   EXPECT_EQ(
-      static_cast<CompressionType>(encoding::readChar(pos)),
+      compressionTypeOf(encoding::readChar(pos)),
       CompressionType::Uncompressed);
   const auto symbolTableSize = varint::readVarint32(&pos);
   ASSERT_GT(symbolTableSize, 0);
@@ -719,13 +1201,23 @@ TEST_F(FsstEncodingTest, capturesLengthsLayoutWithVarintHeaderSizes) {
   EXPECT_EQ(lengths.data(), pos);
   EXPECT_EQ(lengths.size(), lengthsSize);
 
+  pos += lengthsSize;
+  const auto decodedLengthsSize = varint::readVarint32(&pos);
+  ASSERT_GT(decodedLengthsSize, 0);
+
+  const auto decodedLengths = FsstEncoding::decodedLengthsEncoding(encoded, {});
+  EXPECT_EQ(decodedLengths.data(), pos);
+  EXPECT_EQ(decodedLengths.size(), decodedLengthsSize);
+
   const auto captured = EncodingLayoutCapture::capture(encoded, {});
   ASSERT_EQ(captured.encodingType(), EncodingType::Fsst);
-  ASSERT_EQ(captured.childrenCount(), 1);
+  ASSERT_EQ(captured.childrenCount(), 2);
   ASSERT_TRUE(captured.child(EncodingIdentifiers::Fsst::Lengths).has_value());
   EXPECT_EQ(
       captured.child(EncodingIdentifiers::Fsst::Lengths)->encodingType(),
       EncodingType::Trivial);
+  EXPECT_TRUE(
+      captured.child(EncodingIdentifiers::Fsst::DecodedLengths).has_value());
 }
 
 TEST_F(FsstEncodingTest, rejectsTruncatedHeadersBeforeExternalConsumers) {
@@ -747,7 +1239,7 @@ TEST_F(FsstEncodingTest, rejectsTruncatedHeadersBeforeExternalConsumers) {
   const auto headerOffset = EncodingPrefix::prefixSize(encoded, false);
   const char* cursor = encoded.data() + headerOffset;
   EXPECT_EQ(
-      static_cast<CompressionType>(encoding::readChar(cursor)),
+      compressionTypeOf(encoding::readChar(cursor)),
       CompressionType::Uncompressed);
   const auto symbolTableSize = varint::readVarint32(&cursor);
   const auto symbolTableOffset = static_cast<size_t>(cursor - encoded.data());
@@ -817,7 +1309,7 @@ TEST_F(FsstEncodingTest, rejectsOverlongHeaderVarints) {
   const auto headerOffset = EncodingPrefix::prefixSize(encoded, false);
   const char* cursor = encoded.data() + headerOffset;
   EXPECT_EQ(
-      static_cast<CompressionType>(encoding::readChar(cursor)),
+      compressionTypeOf(encoding::readChar(cursor)),
       CompressionType::Uncompressed);
   const auto symbolTableSizeOffset =
       static_cast<size_t>(cursor - encoded.data());
@@ -1049,6 +1541,45 @@ TEST_F(FsstEncodingTest, rejectsInvalidLengthsEncodingContract) {
       nullableEncoding, "FSST lengths encoding must not be nullable.");
 }
 
+TEST_F(FsstEncodingTest, rejectsMalformedDecodedLengthsSection) {
+  const auto storage = makePaths(20);
+  const auto values = toViews(storage);
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+  const auto sections = splitFsst(encoded);
+
+  const auto headerUpToLengths = [&] {
+    std::string malformed{sections.prefix};
+    malformed.push_back(
+        static_cast<char>(
+            static_cast<uint8_t>(sections.compressionType) |
+            FsstEncoding::kDecodedLengthsFlag));
+    appendSection(malformed, sections.symbolTable);
+    appendSection(malformed, sections.lengths);
+    return malformed;
+  };
+
+  {
+    SCOPED_TRACE("missing section");
+    expectMalformedHeaderFromAllApis(
+        headerUpToLengths(), "Truncated FSST header varint.");
+  }
+  {
+    SCOPED_TRACE("empty section");
+    expectMalformedHeaderFromAllApis(
+        rebuildFsstWithDecodedLengths(encoded, ""),
+        "FSST decoded lengths encoding size must be positive.");
+  }
+  {
+    SCOPED_TRACE("section past the end");
+    auto malformed = headerUpToLengths();
+    malformed.push_back(static_cast<char>(0xff));
+    malformed.push_back(static_cast<char>(0x7f));
+    expectMalformedHeaderFromAllApis(
+        malformed, "FSST decoded lengths encoding exceeds encoding bounds.");
+  }
+}
+
 TEST_F(FsstEncodingTest, rejectsCompressedDataLazily) {
   const std::vector<std::string_view> values{
       "common/fsst/blob/value/0000",
@@ -1100,6 +1631,128 @@ TEST_F(FsstEncodingTest, rejectsCompressedDataLazily) {
   }
 }
 
+TEST_F(FsstEncodingTest, rejectsCorruptDecodedLengths) {
+  const auto storage = makePaths(20);
+  const auto values = toViews(storage);
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+  const auto lengths = decodeLengths(*splitFsst(encoded).decodedLengths);
+
+  const auto expectCorruptRead = [&](std::string_view decodedLengths,
+                                     const char* message) {
+    const auto rebuilt = rebuildFsstWithDecodedLengths(encoded, decodedLengths);
+    stringBuffers_.clear();
+    FsstEncoding encoding{*pool_, rebuilt, createStringBufferFactory()};
+    std::vector<std::string_view> decoded(values.size());
+
+    // A read that fails fails again.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      encoding.reset();
+      NIMBLE_ASSERT_FILE_THROW(
+          encoding.materialize(
+              static_cast<uint32_t>(values.size()), decoded.data()),
+          message);
+    }
+  };
+
+  {
+    SCOPED_TRACE("longer than a code can decode to");
+    auto modified = lengths;
+    modified[3] *= 100;
+    expectCorruptRead(
+        encodeTrivialChild<uint32_t>(modified),
+        "FSST decoded length is too long for its compressed length.");
+  }
+  {
+    SCOPED_TRACE("empty row with codes");
+    auto modified = lengths;
+    modified[3] = 0;
+    expectCorruptRead(
+        encodeTrivialChild<uint32_t>(modified),
+        "FSST compressed length is too long for its decoded length.");
+  }
+  {
+    SCOPED_TRACE("sum differs from the decoded size");
+    auto modified = lengths;
+    modified[3] += 1;
+    expectCorruptRead(
+        encodeTrivialChild<uint32_t>(modified),
+        "FSST decoded size does not match the decoded lengths.");
+  }
+  {
+    SCOPED_TRACE("too few rows");
+    auto modified = lengths;
+    modified.pop_back();
+    expectCorruptRead(
+        encodeTrivialChild<uint32_t>(modified),
+        "FSST decoded lengths row count does not match the parent encoding.");
+  }
+  {
+    SCOPED_TRACE("nullable");
+    expectCorruptRead(
+        encodeNullableLengths(lengths),
+        "FSST decoded lengths encoding must not be nullable.");
+  }
+  {
+    SCOPED_TRACE("wrong type");
+    const std::vector<uint64_t> wide(lengths.begin(), lengths.end());
+    expectCorruptRead(
+        encodeTrivialChild<uint64_t>(wide),
+        "FSST decoded lengths encoding must contain Uint32 values.");
+  }
+  {
+    SCOPED_TRACE("strings");
+    std::vector<std::string> text;
+    text.reserve(lengths.size());
+    for (const auto length : lengths) {
+      text.push_back(std::to_string(length));
+    }
+    expectCorruptRead(
+        encodeTrivialChild<std::string_view>(
+            std::vector<std::string_view>(text.begin(), text.end())),
+        "FSST decoded lengths encoding must contain Uint32 values.");
+  }
+}
+
+TEST_F(FsstEncodingTest, rejectsMalformedDecodedLengthsInSlice) {
+  const auto storage = makePaths(20);
+  const auto values = toViews(storage);
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+  const auto lengths = decodeLengths(*splitFsst(encoded).decodedLengths);
+
+  const auto expectCorruptSlice = [&](std::string_view decodedLengths,
+                                      const char* message) {
+    const auto rebuilt = rebuildFsstWithDecodedLengths(encoded, decodedLengths);
+    Buffer sliceBuffer{*pool_};
+    NIMBLE_ASSERT_FILE_THROW(
+        FsstEncoding::slice(rebuilt, /*offset=*/2, /*length=*/10, sliceBuffer),
+        message);
+  };
+
+  {
+    SCOPED_TRACE("too few rows");
+    auto modified = lengths;
+    modified.pop_back();
+    expectCorruptSlice(
+        encodeTrivialChild<uint32_t>(modified),
+        "FSST decoded lengths row count does not match the parent encoding.");
+  }
+  {
+    SCOPED_TRACE("nullable");
+    expectCorruptSlice(
+        encodeNullableLengths(lengths),
+        "FSST decoded lengths encoding must not be nullable.");
+  }
+  {
+    SCOPED_TRACE("wrong type");
+    const std::vector<uint64_t> wide(lengths.begin(), lengths.end());
+    expectCorruptSlice(
+        encodeTrivialChild<uint64_t>(wide),
+        "FSST decoded lengths encoding must contain Uint32 values.");
+  }
+}
+
 TEST_F(FsstEncodingTest, rejectsOversizedLengthsInSlice) {
   const std::vector<std::string_view> values{
       "common/fsst/blob/value/0000",
@@ -1131,10 +1784,15 @@ TEST_F(FsstEncodingTest, allowsEscapedLiteralAtEnd) {
     SCOPED_TRACE(numTrailingEscapes);
     const std::vector<uint32_t> compressedLengths{numTrailingEscapes};
     const auto lengths = encodeTrivialChild<uint32_t>(compressedLengths);
+    const std::vector<uint32_t> decodedLengths{numTrailingEscapes / 2};
     const std::string escapedLiterals(
         numTrailingEscapes, static_cast<char>(FSST_ESC));
-    const auto escapedEncoding =
-        rebuildFsst(sections, sections.symbolTable, lengths, escapedLiterals);
+    const auto escapedEncoding = rebuildFsst(
+        sections,
+        sections.symbolTable,
+        lengths,
+        encodeTrivialChild<uint32_t>(decodedLengths),
+        escapedLiterals);
     auto decoder = EncodingFactory().create(
         *pool_, escapedEncoding, createStringBufferFactory());
     ASSERT_NE(decoder, nullptr);
@@ -1229,6 +1887,7 @@ TEST_F(FsstEncodingTest, zeroRowReadsRejectTrailingBlob) {
       .compressionType = CompressionType::Uncompressed,
       .symbolTable = sections.symbolTable,
       .lengths = emptyLengths,
+      .decodedLengths = emptyLengths,
       .blob = "x",
   };
   const auto malformed = rebuildFsst(
@@ -1334,6 +1993,49 @@ TEST_F(FsstEncodingTest, sliceRandomRanges) {
     for (uint32_t i = 0; i < length; ++i) {
       ASSERT_EQ(decoded[i], values[offset + i]) << "row " << i;
     }
+  }
+}
+
+TEST_F(FsstEncodingTest, decodedLengthsSlice) {
+  const auto storage = makePaths(256);
+  const auto values = toViews(storage);
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+
+  std::mt19937 rng{0x5eed};
+  const auto numRows = static_cast<uint32_t>(values.size());
+  for (uint32_t iteration = 0; iteration < 64; ++iteration) {
+    const auto offset =
+        std::uniform_int_distribution<uint32_t>{0, numRows - 1}(rng);
+    const auto length =
+        std::uniform_int_distribution<uint32_t>{1, numRows - offset}(rng);
+    SCOPED_TRACE(
+        testing::Message() << "iteration=" << iteration << ", offset=" << offset
+                           << ", length=" << length);
+
+    Buffer sliceBuffer{*pool_};
+    const auto sliced = EncodingFactory::slice(
+        encoded,
+        offset,
+        length,
+        sliceBuffer,
+        {.fsstCompressionTargetRatio = std::numeric_limits<double>::max()});
+
+    const auto decodedLengths =
+        decodeLengths(FsstEncoding::decodedLengthsEncoding(sliced, {}));
+    ASSERT_EQ(decodedLengths.size(), length);
+    for (uint32_t i = 0; i < length; ++i) {
+      ASSERT_EQ(decodedLengths[i], values[offset + i].size()) << "row " << i;
+    }
+
+    stringBuffers_.clear();
+    FsstEncoding encoding{*pool_, sliced, createStringBufferFactory()};
+    std::vector<std::string_view> decoded(length);
+    encoding.materialize(length, decoded.data());
+    EXPECT_EQ(
+        decoded,
+        std::vector<std::string_view>(
+            values.begin() + offset, values.begin() + offset + length));
   }
 }
 
@@ -1443,6 +2145,106 @@ TEST_F(FsstEncodingTest, fsstCompressionTargetRatioFallsBackToTrivial) {
   std::vector<std::string_view> decoded(values.size());
   strictTargetEncoding->materialize(values.size(), decoded.data());
   EXPECT_EQ(decoded, values);
+}
+
+TEST_F(FsstEncodingTest, compressionTargetUsesFinalSerializedSize) {
+  std::vector<std::string> storage;
+  storage.reserve(4'096);
+  for (uint32_t row = 0; row < 4'096; ++row) {
+    storage.push_back(
+        fmt::format(
+            "common/prefix/with/repeated/fsst/data/{:04}/common/suffix",
+            row % 32));
+  }
+  const std::vector<std::string_view> values(storage.begin(), storage.end());
+  const auto rawBytes = std::accumulate(
+      values.begin(), values.end(), size_t{0}, [](size_t sum, auto value) {
+        return sum + value.size();
+      });
+  const auto decodeAndCheck = [&](std::string_view encoded) {
+    auto decoder = EncodingFactory{}.create(
+        *pool_, encoded, createStringBufferFactory(), Encoding::Options{});
+    std::vector<std::string_view> decoded(values.size());
+    decoder->materialize(static_cast<uint32_t>(values.size()), decoded.data());
+    EXPECT_EQ(decoded, values);
+  };
+
+  CompressionOptions compressionOptions;
+  compressionOptions.compressionAcceptRatio = 1.0;
+  compressionOptions.zstdMinCompressionSize = 0;
+  compressionOptions.lz4MinCompressionSize = 0;
+  for (const auto type : {CompressionType::Zstd, CompressionType::Lz4}) {
+    SCOPED_TRACE(toString(type));
+    compressionOptions.compressionType = type;
+    Buffer fsstBuffer{*pool_};
+    const auto fsst = encodeFsst(values, fsstBuffer);
+    Buffer compressedBuffer{*pool_};
+    const auto compressed = EncodingFactory::encode<std::string_view>(
+        createSelectionPolicy(compressionOptions, type),
+        values,
+        compressedBuffer,
+        {.fsstCompressionTargetRatio = std::numeric_limits<double>::max()});
+    ASSERT_EQ(EncodingPrefix::encodingType(compressed), EncodingType::Fsst);
+    ASSERT_EQ(serializedCompressionType(compressed), type);
+    ASSERT_LT(compressed.size(), fsst.size());
+    const double finalRatio =
+        static_cast<double>(compressed.size()) / static_cast<double>(rawBytes);
+    const double midpointTargetRatio = (static_cast<double>(compressed.size()) +
+                                        static_cast<double>(fsst.size())) /
+        static_cast<double>(2 * rawBytes);
+    for (const auto ratio : {midpointTargetRatio, finalRatio}) {
+      Buffer buffer{*pool_};
+      const auto encoded = EncodingFactory::encode<std::string_view>(
+          createSelectionPolicy(compressionOptions, type),
+          values,
+          buffer,
+          {.fsstCompressionTargetRatio = ratio});
+      ASSERT_EQ(EncodingPrefix::encodingType(encoded), EncodingType::Fsst);
+      EXPECT_EQ(encoded, compressed);
+      decodeAndCheck(encoded);
+      Buffer sliceBuffer{*pool_};
+      const auto sliced = EncodingFactory::slice(encoded, 17, 83, sliceBuffer);
+      auto decoder = EncodingFactory{}.create(
+          *pool_, sliced, createStringBufferFactory(), Encoding::Options{});
+      std::vector<std::string_view> decoded(83);
+      decoder->materialize(
+          static_cast<uint32_t>(decoded.size()), decoded.data());
+      EXPECT_EQ(
+          decoded,
+          std::vector<std::string_view>(
+              values.begin() + 17, values.begin() + 100));
+    }
+
+    Buffer strictBuffer{*pool_};
+    const auto strict = EncodingFactory::encode<std::string_view>(
+        createSelectionPolicy(compressionOptions, type),
+        values,
+        strictBuffer,
+        {.fsstCompressionTargetRatio = finalRatio * 0.99});
+    EXPECT_EQ(EncodingPrefix::encodingType(strict), EncodingType::Trivial);
+    decodeAndCheck(strict);
+
+    auto rejectedCompression = compressionOptions;
+    rejectedCompression.compressionAcceptRatio = 0;
+    Buffer rejectedBuffer{*pool_};
+    const auto rejected = EncodingFactory::encode<std::string_view>(
+        createSelectionPolicy(rejectedCompression, type),
+        values,
+        rejectedBuffer,
+        {.fsstCompressionTargetRatio = midpointTargetRatio});
+    EXPECT_EQ(EncodingPrefix::encodingType(rejected), EncodingType::Trivial);
+    decodeAndCheck(rejected);
+
+    Buffer uncompressedBuffer{*pool_};
+    const auto uncompressed = EncodingFactory::encode<std::string_view>(
+        createSelectionPolicy(),
+        values,
+        uncompressedBuffer,
+        {.fsstCompressionTargetRatio = midpointTargetRatio});
+    EXPECT_EQ(
+        EncodingPrefix::encodingType(uncompressed), EncodingType::Trivial);
+    decodeAndCheck(uncompressed);
+  }
 }
 
 TEST_F(FsstEncodingTest, encodeWithReusableBuffers) {
@@ -1572,7 +2374,10 @@ TEST_F(FsstEncodingTest, pooledDictionaryAlphabet) {
   const EncodingLayout trivial{
       EncodingType::Trivial, {}, CompressionType::Uncompressed};
   const EncodingLayout fsst{
-      EncodingType::Fsst, {}, CompressionType::Uncompressed, {trivial}};
+      EncodingType::Fsst,
+      {},
+      CompressionType::Uncompressed,
+      {trivial, trivial}};
   const EncodingLayout dictionary{
       EncodingType::Dictionary,
       {},
@@ -1642,6 +2447,30 @@ TEST_F(FsstEncodingTest, skipAndMaterialize) {
   EXPECT_EQ(decoded[1], "delta");
 }
 
+TEST_F(FsstEncodingTest, decodedLengthsFollowSkips) {
+  const auto storage = makePaths(500);
+  const auto values = toViews(storage);
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+
+  stringBuffers_.clear();
+  FsstEncoding encoding{*pool_, encoded, createStringBufferFactory()};
+  encoding.skip(100);
+  std::vector<std::string_view> first(50);
+  encoding.materialize(50, first.data());
+  EXPECT_EQ(
+      first,
+      std::vector<std::string_view>(
+          values.begin() + 100, values.begin() + 150));
+
+  encoding.skip(200);
+  std::vector<std::string_view> second(150);
+  encoding.materialize(150, second.data());
+  EXPECT_EQ(
+      second,
+      std::vector<std::string_view>(values.begin() + 350, values.end()));
+}
+
 TEST_F(FsstEncodingTest, readWithVisitorReadsSelectedRows) {
   std::vector<std::string_view> values = {
       "zero/value",
@@ -1684,6 +2513,585 @@ TEST_F(FsstEncodingTest, readWithVisitorReadsSelectedRows) {
     encoding.readWithVisitor(visitor, params);
 
     EXPECT_EQ(visitor.values(), testCase.expected);
+  }
+}
+
+TEST_F(FsstEncodingTest, decodedLengthsReadWithVisitor) {
+  const auto storage = makePaths(300);
+  const auto values = toViews(storage);
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+
+  const auto selectEvery =
+      [](vector_size_t begin, vector_size_t end, vector_size_t step) {
+        std::vector<vector_size_t> rows;
+        for (auto row = begin; row < end; row += step) {
+          rows.push_back(row);
+        }
+        return rows;
+      };
+  const auto selectRows = [&](vector_size_t begin, vector_size_t end) {
+    return selectEvery(begin, end, /*step=*/1);
+  };
+  const auto valuesAt = [&](const std::vector<vector_size_t>& rows,
+                            size_t firstRow) {
+    std::vector<std::string_view> selected;
+    selected.reserve(rows.size());
+    for (const auto row : rows) {
+      selected.push_back(values[firstRow + row]);
+    }
+    return selected;
+  };
+
+  struct TestCase {
+    std::string name;
+    uint32_t rowsToSkip;
+    std::vector<vector_size_t> rows;
+  };
+  auto rowsWithGap = selectRows(0, 300);
+  rowsWithGap.erase(rowsWithGap.begin() + 150);
+  for (const auto& testCase : std::vector<TestCase>{
+           {"dense", 0, selectRows(0, 300)},
+           {"dense after skip", 10, selectRows(0, 290)},
+           {"dense single row", 0, selectRows(0, 1)},
+           {"gap in the middle", 0, rowsWithGap},
+           {"every third row", 0, selectEvery(0, 300, 3)},
+           {"late start", 0, selectRows(7, 300)},
+       }) {
+    SCOPED_TRACE(testCase.name);
+    stringBuffers_.clear();
+    FsstEncoding encoding{*pool_, encoded, createStringBufferFactory()};
+    if (testCase.rowsToSkip > 0) {
+      encoding.skip(testCase.rowsToSkip);
+    }
+    StringReadWithVisitor visitor{testCase.rows};
+    ReadWithVisitorParams params;
+    params.numScanned = 0;
+
+    encoding.readWithVisitor(visitor, params);
+
+    EXPECT_EQ(visitor.values(), valuesAt(testCase.rows, testCase.rowsToSkip));
+  }
+
+  // Successive reads on one encoding keep the decoded lengths in step with the
+  // blob, whether or not a read needed them.
+  stringBuffers_.clear();
+  FsstEncoding encoding{*pool_, encoded, createStringBufferFactory()};
+  const auto readRows = [&](const std::vector<vector_size_t>& rows,
+                            size_t firstRow) {
+    StringReadWithVisitor visitor{rows};
+    ReadWithVisitorParams params;
+    params.numScanned = 0;
+    encoding.readWithVisitor(visitor, params);
+    EXPECT_EQ(visitor.values(), valuesAt(rows, firstRow));
+  };
+  readRows(selectRows(0, 100), 0);
+  readRows(selectEvery(0, 96, 5), 100);
+  readRows(selectRows(0, 104), 196);
+}
+
+TEST_F(FsstEncodingTest, decodeCacheIsOptInAndBinarySafe) {
+  std::string binary{"common/prefix/"};
+  binary.push_back('\0');
+  binary.push_back(static_cast<char>(0xff));
+  binary.append("/suffix");
+  std::string escaped;
+  for (int byte = 0; byte < 256; ++byte) {
+    escaped.push_back(static_cast<char>(byte));
+  }
+  const std::vector<std::string_view> values{binary, escaped, binary, escaped};
+
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+
+  {
+    stringBuffers_.clear();
+    auto encoding = EncodingFactory().create(
+        *pool_, encoded, createStringBufferFactory(), Encoding::Options{});
+    std::vector<std::string_view> decoded(values.size());
+    encoding->materialize(
+        static_cast<uint32_t>(decoded.size()), decoded.data());
+
+    EXPECT_EQ(decoded, values);
+    EXPECT_NE(decoded[0].data(), decoded[2].data());
+    EXPECT_NE(decoded[1].data(), decoded[3].data());
+  }
+
+  {
+    stringBuffers_.clear();
+    Encoding::Options options;
+    options.enableFsstDecodeCache = true;
+    auto encoding = EncodingFactory().create(
+        *pool_, encoded, createStringBufferFactory(), options);
+    std::vector<std::string_view> decoded(values.size());
+    encoding->materialize(
+        static_cast<uint32_t>(decoded.size()), decoded.data());
+
+    EXPECT_EQ(decoded, values);
+    EXPECT_EQ(decoded[0].data(), decoded[2].data());
+    EXPECT_EQ(decoded[1].data(), decoded[3].data());
+  }
+}
+
+TEST_F(FsstEncodingTest, decodeCacheHandlesEscapedPayloadLengths) {
+  std::vector<std::string> storage;
+  storage.reserve(7);
+  for (size_t byteCount = 3; byteCount <= 9; ++byteCount) {
+    auto& value = storage.emplace_back(byteCount, static_cast<char>(byteCount));
+    value.at(0) = '\0';
+    value.at(byteCount - 1) = static_cast<char>(0xff);
+  }
+  std::vector<std::string_view> values;
+  for (const auto& value : storage) {
+    values.push_back(value);
+    values.push_back(value);
+  }
+
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+  const auto sections = splitFsst(encoded);
+  std::vector<uint32_t> lengths;
+  std::string blob;
+  for (const auto value : values) {
+    lengths.push_back(static_cast<uint32_t>(2 * value.size()));
+    for (const char byte : value) {
+      blob.push_back(static_cast<char>(FSST_ESC));
+      blob.push_back(byte);
+    }
+  }
+  const auto serializedLengths = encodeTrivialChild<uint32_t>(lengths);
+  const auto escapedEncoding =
+      rebuildFsst(sections, sections.symbolTable, serializedLengths, blob);
+
+  Encoding::Options options;
+  options.enableFsstDecodeCache = true;
+  options.fsstMaxDecodeCacheEntries = static_cast<uint32_t>(storage.size());
+  auto encoding = EncodingFactory().create(
+      *pool_, escapedEncoding, createStringBufferFactory(), options);
+  std::vector<std::string_view> decoded(values.size());
+  encoding->materialize(static_cast<uint32_t>(decoded.size()), decoded.data());
+
+  ASSERT_EQ(decoded, values);
+  for (size_t i = 0; i + 1 < decoded.size(); i += 2) {
+    EXPECT_EQ(decoded.at(i).data(), decoded.at(i + 1).data());
+  }
+}
+
+TEST_F(FsstEncodingTest, decodeCachePreservesZeroTerminatedValues) {
+  const std::vector<std::string_view> values{
+      "zero/terminated/common/prefix/alpha",
+      "zero/terminated/common/prefix/beta",
+      "zero/terminated/common/prefix/alpha",
+      "zero/terminated/common/prefix/beta"};
+  const auto encoded = encodeZeroTerminatedFsst(values);
+
+  Encoding::Options options;
+  options.enableFsstDecodeCache = true;
+  auto encoding = EncodingFactory().create(
+      *pool_, encoded, createStringBufferFactory(), options);
+  std::vector<std::string_view> decoded(values.size());
+  encoding->materialize(static_cast<uint32_t>(decoded.size()), decoded.data());
+
+  EXPECT_EQ(decoded, values);
+  EXPECT_EQ(decoded[0].data(), decoded[2].data());
+  EXPECT_EQ(decoded[1].data(), decoded[3].data());
+}
+
+TEST_F(FsstEncodingTest, readWithVisitorReusesSelectedPayloads) {
+  const std::vector<std::string_view> values{
+      "repeated/value",
+      "skipped/value/one",
+      "repeated/value",
+      "skipped/value/two",
+      "repeated/value"};
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+
+  Encoding::Options options;
+  options.enableFsstDecodeCache = true;
+  FsstEncoding encoding{*pool_, encoded, createStringBufferFactory(), options};
+  StringReadWithVisitor visitor{{0, 2, 4}};
+  ReadWithVisitorParams params;
+  params.numScanned = 0;
+
+  encoding.readWithVisitor(visitor, params);
+
+  const auto decoded = visitor.values();
+  ASSERT_EQ(
+      decoded,
+      (std::vector<std::string_view>{values[0], values[2], values[4]}));
+  EXPECT_EQ(decoded[0].data(), decoded[1].data());
+  EXPECT_EQ(decoded[0].data(), decoded[2].data());
+}
+
+TEST_F(FsstEncodingTest, decodeCacheIsResetForEachCall) {
+  const std::vector<std::string_view> values{
+      "first/value",
+      "second/value",
+      "first/value",
+      "second/value",
+      "first/value",
+      "second/value"};
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+
+  Encoding::Options options;
+  options.enableFsstDecodeCache = true;
+  auto encoding = EncodingFactory().create(
+      *pool_, encoded, createStringBufferFactory(), options);
+
+  std::vector<std::string_view> firstCall(3);
+  encoding->materialize(
+      static_cast<uint32_t>(firstCall.size()), firstCall.data());
+  ASSERT_EQ(
+      firstCall,
+      (std::vector<std::string_view>{values[0], values[1], values[2]}));
+  EXPECT_EQ(firstCall[0].data(), firstCall[2].data());
+  const auto* firstValueData = firstCall[0].data();
+
+  std::vector<std::string_view> secondCall(3);
+  encoding->materialize(
+      static_cast<uint32_t>(secondCall.size()), secondCall.data());
+  ASSERT_EQ(
+      secondCall,
+      (std::vector<std::string_view>{values[3], values[4], values[5]}));
+  EXPECT_EQ(secondCall[0].data(), secondCall[2].data());
+  EXPECT_NE(firstValueData, secondCall[1].data());
+
+  encoding->reset();
+  std::vector<std::string_view> afterReset(3);
+  encoding->materialize(
+      static_cast<uint32_t>(afterReset.size()), afterReset.data());
+  EXPECT_EQ(
+      afterReset,
+      (std::vector<std::string_view>{values[0], values[1], values[2]}));
+  EXPECT_EQ(afterReset[0].data(), afterReset[2].data());
+}
+
+TEST_F(FsstEncodingTest, decodeCacheReusesEntriesAtEntryLimit) {
+  const std::vector<std::string_view> values{
+      "first/value",
+      "second/value",
+      "first/value",
+      "third/value",
+      "first/value",
+      "third/value",
+      "second/value"};
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+
+  Encoding::Options options;
+  options.enableFsstDecodeCache = true;
+  options.fsstMaxDecodeCacheEntries = 2;
+  for (const bool useVisitor : {false, true}) {
+    SCOPED_TRACE(useVisitor ? "visitor" : "materialize");
+    stringBuffers_.clear();
+    FsstEncoding encoding{
+        *pool_, encoded, createStringBufferFactory(), options};
+    std::vector<std::string_view> decoded(values.size());
+    if (useVisitor) {
+      StringReadWithVisitor visitor{{0, 1, 2, 3, 4, 5, 6}};
+      ReadWithVisitorParams params;
+      params.numScanned = 0;
+      encoding.readWithVisitor(visitor, params);
+      decoded = visitor.values();
+    } else {
+      encoding.materialize(
+          static_cast<uint32_t>(decoded.size()), decoded.data());
+    }
+
+    ASSERT_EQ(decoded, values);
+    EXPECT_EQ(decoded.at(0).data(), decoded.at(2).data());
+    EXPECT_EQ(decoded.at(0).data(), decoded.at(4).data());
+    EXPECT_EQ(decoded.at(1).data(), decoded.at(6).data());
+    EXPECT_NE(decoded.at(3).data(), decoded.at(5).data());
+  }
+}
+
+TEST_F(FsstEncodingTest, decodeCacheReusesLargePayloads) {
+  constexpr size_t kLargeValueSize = 2 * 1'024 * 1'024;
+  const std::string firstLargeValue(kLargeValueSize, 'a');
+  const std::string secondLargeValue(kLargeValueSize, 'b');
+  const std::vector<std::string_view> values{
+      firstLargeValue,
+      firstLargeValue,
+      secondLargeValue,
+      "cached/value",
+      firstLargeValue,
+      secondLargeValue,
+      "cached/value"};
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+
+  Encoding::Options options;
+  options.enableFsstDecodeCache = true;
+  options.fsstMaxDecodeCacheEntries = 3;
+  for (const bool useVisitor : {false, true}) {
+    SCOPED_TRACE(useVisitor ? "visitor" : "materialize");
+    stringBuffers_.clear();
+    FsstEncoding encoding{
+        *pool_, encoded, createStringBufferFactory(), options};
+    std::vector<std::string_view> decoded(values.size());
+    if (useVisitor) {
+      StringReadWithVisitor visitor{{0, 1, 2, 3, 4, 5, 6}};
+      ReadWithVisitorParams params;
+      params.numScanned = 0;
+      encoding.readWithVisitor(visitor, params);
+      decoded = visitor.values();
+    } else {
+      encoding.materialize(
+          static_cast<uint32_t>(decoded.size()), decoded.data());
+    }
+
+    ASSERT_EQ(decoded, values);
+    EXPECT_EQ(decoded.at(0).data(), decoded.at(1).data());
+    EXPECT_EQ(decoded.at(0).data(), decoded.at(4).data());
+    EXPECT_EQ(decoded.at(2).data(), decoded.at(5).data());
+    EXPECT_EQ(decoded.at(3).data(), decoded.at(6).data());
+  }
+}
+
+TEST_F(FsstEncodingTest, zeroDecodeCacheEntriesUsesDecodedFallback) {
+  const std::vector<std::string_view> values{
+      "repeated/value", "repeated/value", "different/value", "repeated/value"};
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+  Encoding::Options options;
+  options.enableFsstDecodeCache = true;
+  options.fsstMaxDecodeCacheEntries = 0;
+  for (const bool useVisitor : {false, true}) {
+    SCOPED_TRACE(useVisitor ? "visitor" : "materialize");
+    stringBuffers_.clear();
+    FsstEncoding encoding{
+        *pool_, encoded, createStringBufferFactory(), options};
+    std::vector<std::string_view> decoded(values.size());
+    if (useVisitor) {
+      StringReadWithVisitor visitor{{0, 1, 2, 3}};
+      ReadWithVisitorParams params{};
+      encoding.readWithVisitor(visitor, params);
+      decoded = visitor.values();
+    } else {
+      encoding.materialize(
+          static_cast<uint32_t>(decoded.size()), decoded.data());
+    }
+    ASSERT_EQ(decoded, values);
+    EXPECT_NE(decoded[0].data(), decoded[1].data());
+    EXPECT_NE(decoded[0].data(), decoded[3].data());
+  }
+}
+
+TEST_F(FsstEncodingTest, decodeCacheHandlesOneEntryAndProbeBounds) {
+  {
+    const std::vector<std::string_view> values{
+        "single/entry/value",
+        "single/entry/value",
+        "different/value",
+        "single/entry/value"};
+    Buffer buffer{*pool_};
+    const auto encoded = encodeFsst(values, buffer);
+
+    Encoding::Options options;
+    options.enableFsstDecodeCache = true;
+    options.fsstMaxDecodeCacheEntries = 1;
+    auto encoding = EncodingFactory().create(
+        *pool_, encoded, createStringBufferFactory(), options);
+    std::vector<std::string_view> decoded(values.size());
+    encoding->materialize(
+        static_cast<uint32_t>(decoded.size()), decoded.data());
+
+    EXPECT_EQ(decoded, values);
+    EXPECT_EQ(decoded[0].data(), decoded[1].data());
+    EXPECT_EQ(decoded[0].data(), decoded[3].data());
+  }
+
+  {
+    std::vector<std::string> storage;
+    std::vector<std::string_view> values;
+    storage.reserve(130);
+    values.reserve(131);
+    for (uint32_t i = 0; i < 130; ++i) {
+      storage.push_back(fmt::format("distinct/probe/value/{:08d}", i));
+      values.push_back(storage.back());
+    }
+    values.push_back(storage.front());
+    Buffer buffer{*pool_};
+    const auto encoded = encodeFsst(values, buffer);
+
+    Encoding::Options options;
+    options.enableFsstDecodeCache = true;
+    auto encoding = EncodingFactory().create(
+        *pool_, encoded, createStringBufferFactory(), options);
+    std::vector<std::string_view> decoded(values.size());
+    encoding->materialize(
+        static_cast<uint32_t>(decoded.size()), decoded.data());
+
+    EXPECT_EQ(decoded, values);
+    EXPECT_NE(decoded.front().data(), decoded.back().data());
+  }
+}
+
+TEST_F(FsstEncodingTest, decodeCacheHandlesHashFilterCollisionAtEntryLimit) {
+  const std::string cachedValue{"a12345678"};
+  const std::string collisionValue{"b12345678"};
+  const std::vector<std::string_view> values{
+      cachedValue, cachedValue, collisionValue, cachedValue};
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+  ASSERT_EQ(EncodingPrefix::encodingType(encoded), EncodingType::Fsst);
+  const auto sections = splitFsst(encoded);
+
+  // Fully escaping the nine-byte values gives equal-length payloads with the
+  // same final eight encoded bytes, so they share the cache filter bit.
+  constexpr uint32_t kCompressedSize = 18;
+  const std::vector<uint32_t> lengths(values.size(), kCompressedSize);
+  const auto serializedLengths = encodeTrivialChild<uint32_t>(lengths);
+  std::string blob;
+  blob.reserve(kCompressedSize * values.size());
+  for (const auto value : values) {
+    ASSERT_EQ(value.size(), kCompressedSize / 2);
+    for (const char byte : value) {
+      blob.push_back(static_cast<char>(FSST_ESC));
+      blob.push_back(byte);
+    }
+  }
+  const auto escapedEncoding =
+      rebuildFsst(sections, sections.symbolTable, serializedLengths, blob);
+
+  Encoding::Options options;
+  options.enableFsstDecodeCache = true;
+  options.fsstMaxDecodeCacheEntries = 1;
+  for (const bool useVisitor : {false, true}) {
+    SCOPED_TRACE(useVisitor ? "visitor" : "materialize");
+    stringBuffers_.clear();
+    FsstEncoding encoding{
+        *pool_, escapedEncoding, createStringBufferFactory(), options};
+    std::vector<std::string_view> decoded(values.size());
+    if (useVisitor) {
+      StringReadWithVisitor visitor{{0, 1, 2, 3}};
+      ReadWithVisitorParams params;
+      params.numScanned = 0;
+      encoding.readWithVisitor(visitor, params);
+      decoded = visitor.values();
+    } else {
+      encoding.materialize(
+          static_cast<uint32_t>(decoded.size()), decoded.data());
+    }
+
+    ASSERT_EQ(decoded, values);
+    EXPECT_EQ(decoded.at(0).data(), decoded.at(1).data());
+    EXPECT_EQ(decoded.at(0).data(), decoded.at(3).data());
+  }
+}
+
+TEST_F(FsstEncodingTest, decodeCacheHandlesEmptyPayloadsAtEntryLimit) {
+  const std::vector<std::string_view> values{
+      "",
+      "cached/value",
+      "",
+      "cached/value",
+      "different/value",
+      "",
+      "cached/value"};
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+
+  Encoding::Options options;
+  options.enableFsstDecodeCache = true;
+  options.fsstMaxDecodeCacheEntries = 1;
+  auto encoding = EncodingFactory().create(
+      *pool_, encoded, createStringBufferFactory(), options);
+  std::vector<std::string_view> decoded(values.size());
+  encoding->materialize(static_cast<uint32_t>(decoded.size()), decoded.data());
+
+  ASSERT_EQ(decoded, values);
+  EXPECT_EQ(decoded[1].data(), decoded[3].data());
+  EXPECT_EQ(decoded[1].data(), decoded[6].data());
+}
+
+TEST_F(FsstEncodingTest, decodeCacheDoesNotCrossEncodingInstances) {
+  const std::vector<std::string_view> firstValues{
+      "first/table/value", "first/table/value"};
+  const std::vector<std::string_view> secondValues{
+      "second/table/value", "second/table/value"};
+  Buffer firstBuffer{*pool_};
+  Buffer secondBuffer{*pool_};
+  const auto firstEncoded = encodeFsst(firstValues, firstBuffer);
+  const auto secondEncoded = encodeFsst(secondValues, secondBuffer);
+
+  Encoding::Options options;
+  options.enableFsstDecodeCache = true;
+  auto firstEncoding = EncodingFactory().create(
+      *pool_, firstEncoded, createStringBufferFactory(), options);
+  auto secondEncoding = EncodingFactory().create(
+      *pool_, secondEncoded, createStringBufferFactory(), options);
+  std::vector<std::string_view> firstDecoded(firstValues.size());
+  std::vector<std::string_view> secondDecoded(secondValues.size());
+  firstEncoding->materialize(
+      static_cast<uint32_t>(firstDecoded.size()), firstDecoded.data());
+  secondEncoding->materialize(
+      static_cast<uint32_t>(secondDecoded.size()), secondDecoded.data());
+
+  EXPECT_EQ(firstDecoded, firstValues);
+  EXPECT_EQ(secondDecoded, secondValues);
+  EXPECT_EQ(firstDecoded[0].data(), firstDecoded[1].data());
+  EXPECT_EQ(secondDecoded[0].data(), secondDecoded[1].data());
+  EXPECT_NE(firstDecoded[0].data(), secondDecoded[0].data());
+}
+
+TEST_F(FsstEncodingTest, decodedLengthsWithBlobCompressionAndCache) {
+  std::vector<std::string> storage;
+  storage.reserve(4'096);
+  for (uint32_t i = 0; i < 4'096; ++i) {
+    storage.emplace_back(
+        fmt::format(
+            "common/prefix/with/repeated/fsst/data/{:04}/common/suffix",
+            i % 32));
+  }
+  const auto values = toViews(storage);
+
+  CompressionOptions compressionOptions;
+  compressionOptions.compressionAcceptRatio = 1.0;
+  compressionOptions.zstdMinCompressionSize = 0;
+  compressionOptions.lz4MinCompressionSize = 0;
+
+  for (const auto compressionType :
+       {CompressionType::Zstd, CompressionType::Lz4}) {
+    SCOPED_TRACE(toString(compressionType));
+    compressionOptions.compressionType = compressionType;
+    Buffer buffer{*pool_};
+    const auto encoded =
+        encodeFsst(values, buffer, compressionOptions, compressionType);
+    ASSERT_EQ(EncodingPrefix::encodingType(encoded), EncodingType::Fsst);
+    EXPECT_EQ(serializedCompressionType(encoded), compressionType);
+    EXPECT_EQ(
+        EncodingLayoutCapture::capture(encoded, {}).compressionType(),
+        compressionType);
+
+    for (const bool cacheEnabled : {false, true}) {
+      SCOPED_TRACE(cacheEnabled ? "cache enabled" : "cache disabled");
+      stringBuffers_.clear();
+      Encoding::Options options;
+      options.enableFsstDecodeCache = cacheEnabled;
+      FsstEncoding encoding{
+          *pool_, encoded, createStringBufferFactory(), options};
+      std::vector<std::string_view> decoded(values.size());
+      encoding.materialize(
+          static_cast<uint32_t>(values.size()), decoded.data());
+      EXPECT_EQ(decoded, values);
+    }
+
+    Buffer sliceBuffer{*pool_};
+    const auto sliced = EncodingFactory::slice(
+        encoded, /*offset=*/17, /*length=*/83, sliceBuffer);
+    EXPECT_EQ(serializedCompressionType(sliced), CompressionType::Uncompressed);
+    stringBuffers_.clear();
+    FsstEncoding slicedEncoding{*pool_, sliced, createStringBufferFactory()};
+    std::vector<std::string_view> slicedValues(83);
+    slicedEncoding.materialize(83, slicedValues.data());
+    EXPECT_EQ(
+        slicedValues,
+        std::vector<std::string_view>(
+            values.begin() + 17, values.begin() + 100));
   }
 }
 
@@ -1751,21 +3159,55 @@ TEST_F(FsstEncodingTest, readWithVisitorHandlesNullsInSparseRange) {
   Buffer buffer{*pool_};
   const auto encoded = encodeFsst(nonNullValues, buffer);
 
+  for (const bool cacheEnabled : {false, true}) {
+    SCOPED_TRACE(cacheEnabled ? "cache enabled" : "cache disabled");
+    stringBuffers_.clear();
+    Encoding::Options options;
+    options.enableFsstDecodeCache = cacheEnabled;
+    FsstEncoding encoding{
+        *pool_, encoded, createStringBufferFactory(), options};
+    StringReadWithVisitor visitor{{0, 4}};
+    auto nulls = velox::allocateNulls(5, pool_.get(), velox::bits::kNotNull);
+    auto* rawNulls = nulls->asMutable<uint64_t>();
+    velox::bits::setNull(rawNulls, 1);
+    velox::bits::setNull(rawNulls, 3);
+    visitor.reader().nullsInReadRange() = std::move(nulls);
+    ReadWithVisitorParams params;
+    params.numScanned = 0;
+
+    encoding.readWithVisitor(visitor, params);
+
+    EXPECT_EQ(
+        visitor.values(),
+        (std::vector<std::string_view>{nonNullValues[0], nonNullValues[2]}));
+    NIMBLE_ASSERT_THROW(
+        encoding.skip(1), "Skipping past end of FSST encoding.");
+  }
+}
+
+TEST_F(FsstEncodingTest, decodedLengthsReadWithVisitorSkipsNulls) {
+  const auto storage = makePaths(150);
+  const auto nonNullValues = toViews(storage);
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(nonNullValues, buffer);
+
+  stringBuffers_.clear();
   FsstEncoding encoding{*pool_, encoded, createStringBufferFactory()};
-  StringReadWithVisitor visitor{{0, 4}};
-  auto nulls = velox::allocateNulls(5, pool_.get(), velox::bits::kNotNull);
+  std::vector<vector_size_t> rows(200);
+  std::iota(rows.begin(), rows.end(), 0);
+  StringReadWithVisitor visitor{rows};
+  auto nulls = velox::allocateNulls(200, pool_.get(), velox::bits::kNotNull);
   auto* rawNulls = nulls->asMutable<uint64_t>();
-  velox::bits::setNull(rawNulls, 1);
-  velox::bits::setNull(rawNulls, 3);
+  for (vector_size_t row = 3; row < 200; row += 4) {
+    velox::bits::setNull(rawNulls, row);
+  }
   visitor.reader().nullsInReadRange() = std::move(nulls);
   ReadWithVisitorParams params;
   params.numScanned = 0;
 
   encoding.readWithVisitor(visitor, params);
 
-  EXPECT_EQ(
-      visitor.values(),
-      (std::vector<std::string_view>{nonNullValues[0], nonNullValues[2]}));
+  EXPECT_EQ(visitor.values(), nonNullValues);
 }
 
 TEST_F(FsstEncodingTest, resetAndRematerialize) {
@@ -1827,10 +3269,8 @@ TEST_F(FsstEncodingTest, resetReusesMultipleStringBufferPages) {
   std::vector<std::string_view> decoded(values.size());
   encoding->materialize(values.size(), decoded.data());
   ASSERT_EQ(values, decoded);
-  const auto stablePageCount = pages.size();
-  const auto stableAllocatedBytes = allocatedBytes;
-  ASSERT_GT(stablePageCount, 2);
-  ASSERT_GT(stableAllocatedBytes, 0);
+  ASSERT_GT(pages.size(), 2);
+  ASSERT_GT(allocatedBytes, 0);
 
   auto decodeAll = [&](bool fragmented) {
     encoding->reset();
@@ -1872,6 +3312,14 @@ TEST_F(FsstEncodingTest, resetReusesMultipleStringBufferPages) {
     }
     ASSERT_GT(outputIndex, 0);
   };
+
+  // Each read pattern packs rows into pages differently, so every pattern runs
+  // once before the page count is expected to stay stable.
+  decodeAll(false);
+  decodeAll(true);
+  decodeSkipTrace();
+  const auto stablePageCount = pages.size();
+  const auto stableAllocatedBytes = allocatedBytes;
 
   for (uint32_t round = 0; round < 100; ++round) {
     decodeAll(false);
@@ -1963,8 +3411,15 @@ TEST_F(FsstEncodingTest, exactPageFillWithZeroTerminatedSymbolTable) {
       static_cast<uint32_t>(kTailCodeCount),
   };
   const auto encodedLengths = encodeTrivialChild<uint32_t>(compressedLengths);
-  const auto encoded =
-      rebuildFsst(sections, sections.symbolTable, encodedLengths, blob);
+  const std::vector<uint32_t> decodedLengths{
+      static_cast<uint32_t>(storage[0].size()),
+      static_cast<uint32_t>(storage[1].size())};
+  const auto encoded = rebuildFsst(
+      sections,
+      sections.symbolTable,
+      encodedLengths,
+      encodeTrivialChild<uint32_t>(decodedLengths),
+      blob);
 
   stringBuffers_.clear();
   auto encoding = EncodingFactory().create(*pool_, encoded, [&](uint32_t size) {
@@ -2100,10 +3555,191 @@ TEST_F(FsstEncodingTest, captureNestedEncodingReturnsLengthsChildLayout) {
 
   std::vector<std::optional<const EncodingLayout>> children;
   FsstEncoding::captureNestedEncoding(encoded, children);
-  ASSERT_EQ(children.size(), 1);
+  ASSERT_EQ(children.size(), 2);
   ASSERT_TRUE(children[0].has_value());
   EXPECT_EQ(children[0]->encodingType(), EncodingType::Trivial);
   EXPECT_EQ(children[0]->compressionType(), CompressionType::Uncompressed);
+  ASSERT_TRUE(children[1].has_value());
+  EXPECT_EQ(children[1]->compressionType(), CompressionType::Uncompressed);
+}
+
+TEST_F(FsstEncodingTest, replaysDecodedLengthsLayout) {
+  const auto storage = makePaths(500);
+  const auto values = toViews(storage);
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+
+  const auto layout = EncodingLayoutCapture::capture(encoded, {});
+  EXPECT_EQ(layout.encodingType(), EncodingType::Fsst);
+  EXPECT_EQ(layout.compressionType(), CompressionType::Uncompressed);
+  ASSERT_EQ(layout.childrenCount(), 2);
+  EXPECT_TRUE(layout.child(0).has_value());
+  EXPECT_TRUE(layout.child(1).has_value());
+
+  const auto encodeWithLayout = [&](EncodingLayout replayedLayout,
+                                    Buffer& replayBuffer) {
+    return EncodingFactory::encode<std::string_view>(
+        std::make_unique<ReplayedEncodingSelectionPolicy<std::string_view>>(
+            std::move(replayedLayout),
+            CompressionOptions{},
+            encodingSelectionPolicyCreator_),
+        values,
+        replayBuffer,
+        {.fsstCompressionTargetRatio = std::numeric_limits<double>::max()});
+  };
+
+  Buffer replayBuffer{*pool_};
+  const auto replayed = encodeWithLayout(layout, replayBuffer);
+  ASSERT_EQ(EncodingPrefix::encodingType(replayed), EncodingType::Fsst);
+  stringBuffers_.clear();
+  FsstEncoding encoding{*pool_, replayed, createStringBufferFactory()};
+  std::vector<std::string_view> decoded(values.size());
+  encoding.materialize(static_cast<uint32_t>(values.size()), decoded.data());
+  EXPECT_EQ(decoded, values);
+
+  // A layout needs a slot for each nested encoding.
+  std::vector<std::optional<const EncodingLayout>> lengthsOnly;
+  lengthsOnly.emplace_back(*layout.child(0));
+  Buffer rejectedBuffer{*pool_};
+  NIMBLE_ASSERT_THROW(
+      encodeWithLayout(
+          EncodingLayout{
+              EncodingType::Fsst,
+              {},
+              CompressionType::Uncompressed,
+              std::move(lengthsOnly)},
+          rejectedBuffer),
+      "Sub-encoding identifier out of range.");
+}
+
+TEST_F(FsstEncodingTest, readsLayoutsWithAndWithoutDecodedLengths) {
+  const auto storage = makePaths(300);
+  const auto values = toViews(storage);
+  const auto numRows = static_cast<uint32_t>(values.size());
+
+  Buffer buffer{*pool_};
+  const auto current = encodeFsst(values, buffer);
+  const auto currentSections = splitFsst(current);
+  ASSERT_TRUE(currentSections.decodedLengths.has_value());
+  const auto older = rebuildFsst(
+      currentSections,
+      currentSections.symbolTable,
+      currentSections.lengths,
+      std::nullopt,
+      currentSections.blob);
+
+  for (const bool hasDecodedLengths : {false, true}) {
+    SCOPED_TRACE(hasDecodedLengths ? "with decoded lengths" : "without");
+    const std::string_view encoded =
+        hasDecodedLengths ? std::string_view{current} : std::string_view{older};
+    const auto prefixSize = EncodingPrefix::prefixSize(encoded, false);
+    EXPECT_EQ(
+        (static_cast<uint8_t>(encoded[prefixSize]) &
+         FsstEncoding::kDecodedLengthsFlag) != 0,
+        hasDecodedLengths);
+    EXPECT_EQ(
+        FsstEncoding::decodedLengthsEncoding(encoded, {}).empty(),
+        !hasDecodedLengths);
+    const auto captured = EncodingLayoutCapture::capture(encoded, {});
+    ASSERT_EQ(captured.childrenCount(), 2);
+    EXPECT_TRUE(captured.child(EncodingIdentifiers::Fsst::Lengths).has_value());
+    EXPECT_EQ(
+        captured.child(EncodingIdentifiers::Fsst::DecodedLengths).has_value(),
+        hasDecodedLengths);
+    EXPECT_EQ(
+        serializedCompressionType(encoded), CompressionType::Uncompressed);
+
+    // Reads decode the same strings with and without the lengths: in batches,
+    // with every row selected, and with a gap in the selection.
+    stringBuffers_.clear();
+    FsstEncoding encoding{*pool_, encoded, createStringBufferFactory()};
+    std::vector<std::string_view> decoded(numRows);
+    encoding.materialize(100, decoded.data());
+    encoding.materialize(numRows - 100, decoded.data() + 100);
+    EXPECT_EQ(decoded, values);
+
+    for (const auto skipRow : {-1, 150}) {
+      encoding.reset();
+      std::vector<vector_size_t> rows(numRows);
+      std::iota(rows.begin(), rows.end(), 0);
+      auto expected = values;
+      if (skipRow >= 0) {
+        rows.erase(rows.begin() + skipRow);
+        expected.erase(expected.begin() + skipRow);
+      }
+      StringReadWithVisitor visitor{rows};
+      ReadWithVisitorParams params;
+      params.numScanned = 0;
+      encoding.readWithVisitor(visitor, params);
+      EXPECT_EQ(visitor.values(), expected) << "skipRow " << skipRow;
+    }
+
+    // A slice keeps the layout of its source.
+    Buffer sliceBuffer{*pool_};
+    const auto sliced = EncodingFactory::slice(
+        encoded,
+        /*offset=*/17,
+        /*length=*/83,
+        sliceBuffer,
+        {.fsstCompressionTargetRatio = std::numeric_limits<double>::max()});
+    EXPECT_EQ(splitFsst(sliced).decodedLengths.has_value(), hasDecodedLengths);
+    stringBuffers_.clear();
+    FsstEncoding slicedEncoding{*pool_, sliced, createStringBufferFactory()};
+    std::vector<std::string_view> slicedValues(83);
+    slicedEncoding.materialize(83, slicedValues.data());
+    EXPECT_EQ(
+        slicedValues,
+        std::vector<std::string_view>(
+            values.begin() + 17, values.begin() + 100));
+  }
+}
+
+TEST_F(FsstEncodingTest, rejectsUnknownCompressionTypeBesideTheFlag) {
+  const auto storage = makePaths(20);
+  const auto values = toViews(storage);
+  Buffer buffer{*pool_};
+  const auto current = encodeFsst(values, buffer);
+  const auto currentSections = splitFsst(current);
+  const auto older = rebuildFsst(
+      currentSections,
+      currentSections.symbolTable,
+      currentSections.lengths,
+      std::nullopt,
+      currentSections.blob);
+  for (const bool hasDecodedLengths : {false, true}) {
+    auto encoded = hasDecodedLengths ? std::string{current} : older;
+    const auto prefixSize = EncodingPrefix::prefixSize(encoded, false);
+    encoded[prefixSize] = static_cast<char>(
+        0x7f | (hasDecodedLengths ? FsstEncoding::kDecodedLengthsFlag : 0));
+    expectMalformedHeaderFromAllApis(
+        encoded, "Unsupported FSST compression type");
+  }
+}
+
+TEST_F(FsstEncodingTest, replaysLayoutCapturedWithoutDecodedLengths) {
+  const auto storage = makePaths(300);
+  const auto values = toViews(storage);
+  Buffer buffer{*pool_};
+  const auto current = encodeFsst(values, buffer);
+  const auto sections = splitFsst(current);
+  const auto older = rebuildFsst(
+      sections,
+      sections.symbolTable,
+      sections.lengths,
+      std::nullopt,
+      sections.blob);
+
+  Buffer replayBuffer{*pool_};
+  const auto replayed = EncodingFactory::encode<std::string_view>(
+      std::make_unique<ReplayedEncodingSelectionPolicy<std::string_view>>(
+          EncodingLayoutCapture::capture(older, {}),
+          CompressionOptions{},
+          encodingSelectionPolicyCreator_),
+      values,
+      replayBuffer,
+      {.fsstCompressionTargetRatio = std::numeric_limits<double>::max()});
+  ASSERT_EQ(EncodingPrefix::encodingType(replayed), EncodingType::Fsst);
+  EXPECT_TRUE(splitFsst(replayed).decodedLengths.has_value());
 }
 
 } // namespace

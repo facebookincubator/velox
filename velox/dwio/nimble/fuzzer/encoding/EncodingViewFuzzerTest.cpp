@@ -18,26 +18,34 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
+#include <functional>
 #include <random>
 #include <type_traits>
 
 #include "folly/Random.h"
 #include "velox/dwio/nimble/encodings/ALPEncoding.h"
-#include "velox/dwio/nimble/encodings/BlockBitPackingEncoding.h"
+#include "velox/dwio/nimble/encodings/ALPRDEncoding.h"
+#include "velox/dwio/nimble/encodings/BlockBitPackingV2Encoding.h"
 #include "velox/dwio/nimble/encodings/ConstantEncoding.h"
 #include "velox/dwio/nimble/encodings/DeltaBlockEncoding.h"
 #include "velox/dwio/nimble/encodings/DictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/FixedBitWidthEncoding.h"
+#include "velox/dwio/nimble/encodings/FsstEncoding.h"
 #include "velox/dwio/nimble/encodings/HuffmanEncoding.h"
 #include "velox/dwio/nimble/encodings/PFOREncoding.h"
 #include "velox/dwio/nimble/encodings/RLEEncoding.h"
+#include "velox/dwio/nimble/encodings/ReversedEncoding.h"
 #include "velox/dwio/nimble/encodings/SimdForBitpackEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
+#include "velox/dwio/nimble/encodings/deprecated/BlockBitPackingEncoding.h"
+#include "velox/dwio/nimble/encodings/views/DecodedStringBuffers.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
 #include "velox/dwio/nimble/fuzzer/encoding/EncodingFuzzer.h"
+#include "velox/dwio/nimble/fuzzer/encoding/FsstDecodedLengthsFuzzer.h"
 
 DEFINE_uint32(
     view_fuzzer_iterations,
@@ -131,7 +139,12 @@ std::vector<Vector<typename EncodingClass::cppDataType>> makeDatasets(
     uint32_t rowCount,
     Buffer* buffer) {
   using T = typename EncodingClass::cppDataType;
-  if constexpr (
+  if constexpr (Encoder<EncodingClass>::encodingType() == EncodingType::Fsst) {
+    std::vector<Vector<T>> datasets;
+    datasets.push_back(makeFsstData(pool, rng, rowCount, buffer, true));
+    datasets.push_back(makeFsstData(pool, rng, rowCount, buffer, false));
+    return datasets;
+  } else if constexpr (
       Encoder<EncodingClass>::encodingType() == EncodingType::Constant) {
     return makeConstantViewDatasets<T>(pool, rng, rowCount, buffer);
   } else if constexpr (
@@ -174,11 +187,19 @@ std::vector<uint32_t> makeProbeRows(std::mt19937& rng, uint32_t rowCount) {
   return rows;
 }
 
+// Draws an iteration's options and compressor from the fuzzer's generator, so
+// the draws repeat with the seed.
+using IterationSettings = std::function<
+    void(std::mt19937& rng, Encoding::Options&, CompressionType&)>;
+
 template <typename EncodingClass>
 void runEncodingViewFuzzer(
     uint32_t iterations,
     uint32_t maxRows,
-    uint32_t seed) {
+    uint32_t seed,
+    Encoding::Options options,
+    CompressionType compressionType,
+    const IterationSettings& iterationSettings = nullptr) {
   using T = typename EncodingClass::cppDataType;
   auto pool = velox::memory::deprecatedAddDefaultLeafMemoryPool();
   auto dataBuffer = std::make_unique<Buffer>(*pool);
@@ -193,6 +214,10 @@ void runEncodingViewFuzzer(
   std::mt19937 rng(seed);
 
   for (uint32_t iter = 0; iter < iterations; ++iter) {
+    dataBuffer->reset();
+    if (iterationSettings) {
+      iterationSettings(rng, options, compressionType);
+    }
     const auto rowCount = 1 + folly::Random::rand32(rng) % maxRows;
     auto datasets =
         makeDatasets<EncodingClass>(*pool, rng, rowCount, dataBuffer.get());
@@ -204,14 +229,18 @@ void runEncodingViewFuzzer(
 
       for (const auto useVarint : {false, true}) {
         SCOPED_TRACE(
-            ::testing::Message() << "iter=" << iter << " useVarint="
-                                 << useVarint << " rowCount=" << data.size());
-        const Encoding::Options options{.useVarintRowCount = useVarint};
+            ::testing::Message()
+            << "iter=" << iter << " useVarint=" << useVarint << " rowCount="
+            << data.size() << " compression=" << toString(compressionType)
+            << " typedLanes=" << options.fixedBitWidthTypedLanes
+            << " typedLanesMinValues="
+            << options.fixedBitWidthTypedLanesMinValues);
+        options.useVarintRowCount = useVarint;
         Buffer encodeBuffer(*pool);
         std::string_view serialized;
         try {
           serialized = Encoder<EncodingClass>::encode(
-              encodeBuffer, data, CompressionType::Uncompressed, options);
+              encodeBuffer, data, compressionType, options);
         } catch (const NimbleUserError& e) {
           if (e.errorCode() == error_code::IncompatibleEncoding) {
             continue;
@@ -232,7 +261,7 @@ void runEncodingViewFuzzer(
             *pool, serialized, stringBufferFactory, options);
         ASSERT_NE(encoding, nullptr);
 
-        const auto probeRows = makeProbeRows(rng, data.size());
+        const auto probeRows = makeProbeRows(rng, encoding->rowCount());
         T expected;
         T actual;
         for (const auto row : probeRows) {
@@ -265,6 +294,308 @@ void runEncodingViewFuzzer(
 
 } // namespace
 
+TEST(FsstViewFuzzerTest, correctness) {
+  for (const auto cacheEnabled : {false, true}) {
+    for (const auto compression :
+         {CompressionType::Uncompressed, CompressionType::Zstd}) {
+      SCOPED_TRACE(
+          ::testing::Message() << "cache=" << cacheEnabled << " compression="
+                               << static_cast<int>(compression));
+      Encoding::Options options{};
+      options.fsstCompressionTargetRatio = std::numeric_limits<double>::max();
+      options.enableFsstDecodeCache = cacheEnabled;
+      options.cacheEncodingView = cacheEnabled;
+      runEncodingViewFuzzer<FsstEncoding>(
+          FLAGS_view_fuzzer_iterations,
+          FLAGS_view_fuzzer_max_rows,
+          FLAGS_view_fuzzer_seed,
+          options,
+          compression);
+    }
+  }
+}
+
+namespace {
+
+// Fills 'value' with 'size' bytes: pseudo-random letters, which FSST barely
+// compresses, or a short pattern repeated, which it compresses by up to eight.
+void fillFsstValue(std::mt19937& rng, size_t size, std::string& value) {
+  value.resize(size);
+  if (rng() % 2 == 0) {
+    for (auto& byte : value) {
+      byte = static_cast<char>('a' + rng() % 26);
+    }
+    return;
+  }
+  std::string pattern(1 + rng() % 8, ' ');
+  for (auto& byte : pattern) {
+    byte = static_cast<char>('a' + rng() % 26);
+  }
+  for (size_t i = 0; i < size; ++i) {
+    value[i] = pattern[i % pattern.size()];
+  }
+}
+
+// Draws the sizes of the strings of an iteration. Most iterations hold short
+// strings. The others hold some of about 64 KB, where a decode of many strings
+// is cut, and now and then one over the largest of the shared buffers.
+std::vector<size_t> drawFsstStringSizes(std::mt19937& rng, uint32_t maxRows) {
+  std::vector<size_t> sizes;
+  const auto profile = rng() % 8;
+  if (profile < 4) {
+    sizes.resize(1 + rng() % std::min<uint32_t>(maxRows, 3'000));
+    for (auto& size : sizes) {
+      size = rng() % 200;
+    }
+    return sizes;
+  }
+  if (profile < 6) {
+    sizes.resize(1 + rng() % std::min<uint32_t>(maxRows, 1'500));
+    for (auto& size : sizes) {
+      size = rng() % 3'000;
+    }
+    return sizes;
+  }
+  sizes.resize(1 + rng() % std::min<uint32_t>(maxRows, 200));
+  constexpr std::array<size_t, 5> kNearTheCut{
+      65'535, 65'536, 65'537, 32'768, 32'769};
+  for (auto& size : sizes) {
+    const auto kind = rng() % 10;
+    if (kind == 0) {
+      size = kNearTheCut[rng() % kNearTheCut.size()];
+    } else if (kind < 3) {
+      size = 20'000 + rng() % 50'000;
+    } else {
+      size = rng() % 200;
+    }
+  }
+  if (profile == 7 && rng() % 8 == 0) {
+    sizes[rng() % sizes.size()] =
+        DecodedStringBuffers::kMaxBufferBytes + rng() % 5'000;
+  }
+  return sizes;
+}
+
+// Returns whether every non-empty string of 'values' lies in one of 'buffers'.
+bool liesInOneOf(
+    std::span<const std::string_view> values,
+    std::span<const velox::BufferPtr> buffers) {
+  return std::all_of(values.begin(), values.end(), [&](std::string_view value) {
+    return value.empty() ||
+        std::any_of(
+               buffers.begin(),
+               buffers.end(),
+               [&](const velox::BufferPtr& buffer) {
+                 const auto* begin = buffer->as<char>();
+                 return value.data() >= begin &&
+                     value.data() + value.size() <= begin + buffer->size();
+               });
+  });
+}
+
+} // namespace
+
+// Reads random ranges of FSST views into the buffers that the views of a stream
+// share, as a stream reader does, and checks every string of every read, and
+// again after all the reads of the view.
+TEST(FsstViewFuzzerTest, rangeReadsIntoSharedBuffers) {
+  auto pool = velox::memory::deprecatedAddDefaultLeafMemoryPool();
+  auto seed = FLAGS_view_fuzzer_seed;
+  if (seed == 0) {
+    seed = folly::Random::rand32();
+  }
+
+  // Each iteration reads more bytes than one of the other tests does.
+  const auto iterations =
+      std::max<uint32_t>(1, FLAGS_view_fuzzer_iterations / 4);
+  LOG(INFO) << "FSST range read fuzzer seed: " << seed
+            << " iterations: " << iterations
+            << " maxRows: " << FLAGS_view_fuzzer_max_rows;
+  std::mt19937 rng(seed);
+  Encoding::Options encodeOptions{};
+  encodeOptions.fsstCompressionTargetRatio = std::numeric_limits<double>::max();
+
+  struct RangeRead {
+    std::vector<RowRange> ranges;
+    std::vector<std::string_view> output;
+    size_t firstBuffer{0};
+    size_t endBuffer{0};
+    bool passesBuffers{false};
+  };
+
+  for (uint32_t iteration = 0; iteration < iterations; ++iteration) {
+    const auto sizes = drawFsstStringSizes(rng, FLAGS_view_fuzzer_max_rows);
+    if (std::all_of(sizes.begin(), sizes.end(), [](size_t size) {
+          return size == 0;
+        })) {
+      // The encoder stores strings that hold no bytes as Trivial.
+      continue;
+    }
+    std::vector<std::string> storage(sizes.size());
+    Vector<std::string_view> data{pool.get()};
+    data.reserve(sizes.size());
+    for (size_t row = 0; row < sizes.size(); ++row) {
+      fillFsstValue(rng, sizes[row], storage[row]);
+      data.push_back(storage[row]);
+    }
+    Buffer encodeBuffer{*pool};
+    std::string_view encoded;
+    try {
+      encoded = Encoder<FsstEncoding>::encode(
+          encodeBuffer, data, CompressionType::Uncompressed, encodeOptions);
+    } catch (const NimbleUserError& e) {
+      if (e.errorCode() == error_code::IncompatibleEncoding) {
+        continue;
+      }
+      throw;
+    }
+
+    SCOPED_TRACE(
+        ::testing::Message() << "seed=" << seed << " iteration=" << iteration
+                             << " rows=" << sizes.size());
+    DecodedStringBuffers sharedBuffers{pool.get()};
+    Encoding::Options viewOptions{.cacheEncodingView = rng() % 2 == 0};
+    if (rng() % 4 != 0) {
+      viewOptions.decodedStringBuffers = &sharedBuffers;
+    }
+    const auto view = createEncodingView(encoded, pool.get(), viewOptions);
+    ASSERT_NE(view, nullptr);
+
+    std::vector<velox::BufferPtr> buffers;
+    std::vector<RangeRead> reads;
+    const uint32_t numRows = view->rowCount();
+    const auto numReads = 1 + rng() % 6;
+    for (uint32_t i = 0; i < numReads; ++i) {
+      // Ordered, disjoint ranges: every other pair of the sorted cuts.
+      std::vector<uint32_t> cuts(2 * (1 + rng() % 4));
+      for (auto& cut : cuts) {
+        cut = rng() % (numRows + 1);
+      }
+      std::sort(cuts.begin(), cuts.end());
+      RangeRead read;
+      uint32_t numReadRows{0};
+      for (size_t cut = 0; cut < cuts.size(); cut += 2) {
+        if (cuts[cut] < cuts[cut + 1]) {
+          read.ranges.emplace_back(cuts[cut], cuts[cut + 1]);
+          numReadRows += cuts[cut + 1] - cuts[cut];
+        }
+      }
+      if (read.ranges.empty()) {
+        continue;
+      }
+      read.output.resize(numReadRows);
+      read.passesBuffers = rng() % 4 != 0;
+      std::function<void(velox::BufferPtr)> addStringBuffer;
+      if (read.passesBuffers) {
+        addStringBuffer = [&buffers](velox::BufferPtr buffer) {
+          buffers.push_back(std::move(buffer));
+        };
+      }
+      read.firstBuffer = buffers.size();
+      EXPECT_EQ(
+          view->read(
+              read.ranges,
+              [](uint32_t) {},
+              addStringBuffer,
+              read.output.data()),
+          numReadRows);
+      read.endBuffer = buffers.size();
+      reads.push_back(std::move(read));
+    }
+
+    const auto expectRead = [&](const RangeRead& read, std::string_view when) {
+      uint32_t position{0};
+      for (const auto& range : read.ranges) {
+        for (auto row = range.startRow; row < range.endRow; ++row, ++position) {
+          if (read.output[position] != data[row]) {
+            ADD_FAILURE() << when << ": row " << row << " reads "
+                          << read.output[position].size() << " bytes, expected "
+                          << data[row].size();
+            return;
+          }
+        }
+      }
+      if (read.passesBuffers) {
+        EXPECT_TRUE(liesInOneOf(
+            read.output,
+            std::span<const velox::BufferPtr>{buffers}.subspan(
+                read.firstBuffer, read.endBuffer - read.firstBuffer)))
+            << when << ": the strings do not lie in the passed buffers";
+      }
+    };
+    for (const auto& read : reads) {
+      expectRead(read, "after all the reads");
+    }
+    if (::testing::Test::HasFailure()) {
+      break;
+    }
+  }
+}
+
+namespace {
+
+// Reads every row of a cached view twice, since a read that fails must fail
+// again. Returns nullopt when the view rejects the encoding.
+std::optional<std::vector<std::string>> readViewTwice(
+    velox::memory::MemoryPool& pool,
+    std::string_view encoded,
+    uint32_t numRows,
+    const Encoding::Options& options) {
+  std::unique_ptr<EncodingView> view;
+  try {
+    view = createEncodingView(encoded, &pool, options);
+  } catch (const NimbleException&) {
+    return std::nullopt;
+  }
+  std::optional<std::vector<std::string>> results[2];
+  for (auto& result : results) {
+    std::vector<std::string_view> output(numRows);
+    try {
+      view->read(0, view->rowCount(), output.data());
+    } catch (const NimbleException&) {
+      continue;
+    }
+    result.emplace(output.begin(), output.end());
+  }
+  EXPECT_EQ(results[0], results[1]);
+  return results[0];
+}
+
+} // namespace
+
+// Only a view that caches decoded chunks reads the decoded lengths.
+TEST(FsstViewFuzzerTest, corruptedDecodedLengths) {
+  auto pool = velox::memory::deprecatedAddDefaultLeafMemoryPool();
+  Encoding::Options options{};
+  options.fsstCompressionTargetRatio = std::numeric_limits<double>::max();
+  options.cacheEncodingView = true;
+  fuzzFsstDecodedLengths(
+      *pool,
+      FLAGS_view_fuzzer_seed,
+      FLAGS_view_fuzzer_iterations,
+      FLAGS_view_fuzzer_max_rows,
+      options,
+      [&](std::string_view encoded, uint32_t numRows) {
+        return readViewTwice(*pool, encoded, numRows, options);
+      });
+}
+
+TEST(FsstViewFuzzerTest, corruptedCompressedLengths) {
+  auto pool = velox::memory::deprecatedAddDefaultLeafMemoryPool();
+  Encoding::Options options{};
+  options.fsstCompressionTargetRatio = std::numeric_limits<double>::max();
+  options.cacheEncodingView = true;
+  fuzzFsstCompressedLengths(
+      *pool,
+      FLAGS_view_fuzzer_seed,
+      FLAGS_view_fuzzer_iterations,
+      FLAGS_view_fuzzer_max_rows,
+      options,
+      [&](std::string_view encoded, uint32_t numRows) {
+        return readViewTwice(*pool, encoded, numRows, options);
+      });
+}
+
 using TrivialViewTypes = ::testing::Types<
     TrivialEncoding<bool>,
     TrivialEncoding<int8_t>,
@@ -287,7 +618,9 @@ TYPED_TEST(TrivialEncodingViewFuzzerTest, readAtMatchesMaterialize) {
   runEncodingViewFuzzer<TypeParam>(
       FLAGS_view_fuzzer_iterations,
       FLAGS_view_fuzzer_max_rows,
-      FLAGS_view_fuzzer_seed);
+      FLAGS_view_fuzzer_seed,
+      Encoding::Options{},
+      CompressionType::Uncompressed);
 }
 
 using ConstantViewTypes = ::testing::Types<
@@ -312,7 +645,9 @@ TYPED_TEST(ConstantEncodingViewFuzzerTest, readAtMatchesMaterialize) {
   runEncodingViewFuzzer<TypeParam>(
       FLAGS_view_fuzzer_iterations,
       FLAGS_view_fuzzer_max_rows,
-      FLAGS_view_fuzzer_seed);
+      FLAGS_view_fuzzer_seed,
+      Encoding::Options{},
+      CompressionType::Uncompressed);
 }
 
 using RleViewTypes = ::testing::Types<
@@ -337,7 +672,9 @@ TYPED_TEST(RleEncodingViewFuzzerTest, readAtMatchesMaterialize) {
   runEncodingViewFuzzer<TypeParam>(
       FLAGS_view_fuzzer_iterations,
       FLAGS_view_fuzzer_max_rows,
-      FLAGS_view_fuzzer_seed);
+      FLAGS_view_fuzzer_seed,
+      Encoding::Options{},
+      CompressionType::Uncompressed);
 }
 
 using DictionaryViewTypes = ::testing::Types<
@@ -361,7 +698,9 @@ TYPED_TEST(DictionaryEncodingViewFuzzerTest, readAtMatchesMaterialize) {
   runEncodingViewFuzzer<TypeParam>(
       FLAGS_view_fuzzer_iterations,
       FLAGS_view_fuzzer_max_rows,
-      FLAGS_view_fuzzer_seed);
+      FLAGS_view_fuzzer_seed,
+      Encoding::Options{},
+      CompressionType::Uncompressed);
 }
 
 using FixedBitWidthViewTypes = ::testing::Types<
@@ -380,11 +719,29 @@ template <typename E>
 class FixedBitWidthEncodingViewFuzzerTest : public ::testing::Test {};
 TYPED_TEST_SUITE(FixedBitWidthEncodingViewFuzzerTest, FixedBitWidthViewTypes);
 
+// Each iteration draws the compressor (none, Zstd or OpenZL) and typed lanes
+// with a floor of 0 to 512 values. OpenZL reads the payload's data type, so
+// with lanes on, integer chunks of 16 or more bits are read as typed lanes.
 TYPED_TEST(FixedBitWidthEncodingViewFuzzerTest, readAtMatchesMaterialize) {
   runEncodingViewFuzzer<TypeParam>(
       FLAGS_view_fuzzer_iterations,
       FLAGS_view_fuzzer_max_rows,
-      FLAGS_view_fuzzer_seed);
+      FLAGS_view_fuzzer_seed,
+      Encoding::Options{},
+      CompressionType::Uncompressed,
+      [](std::mt19937& rng,
+         Encoding::Options& options,
+         CompressionType& compressionType) {
+        constexpr std::array kCompressionTypes{
+            CompressionType::Uncompressed,
+            CompressionType::Zstd,
+            CompressionType::OpenZL};
+        compressionType = kCompressionTypes
+            [folly::Random::rand32(rng) % kCompressionTypes.size()];
+        options.fixedBitWidthTypedLanes = folly::Random::oneIn(2, rng);
+        options.fixedBitWidthTypedLanesMinValues =
+            folly::Random::rand32(513, rng);
+      });
 }
 
 using PforViewTypes = ::testing::Types<
@@ -405,7 +762,9 @@ TYPED_TEST(PforEncodingViewFuzzerTest, readAtMatchesMaterialize) {
   runEncodingViewFuzzer<TypeParam>(
       FLAGS_view_fuzzer_iterations,
       FLAGS_view_fuzzer_max_rows,
-      FLAGS_view_fuzzer_seed);
+      FLAGS_view_fuzzer_seed,
+      Encoding::Options{},
+      CompressionType::Uncompressed);
 }
 
 using DeltaBlockViewTypes = ::testing::Types<
@@ -426,7 +785,36 @@ TYPED_TEST(DeltaBlockEncodingViewFuzzerTest, readAtMatchesMaterialize) {
   runEncodingViewFuzzer<TypeParam>(
       FLAGS_view_fuzzer_iterations,
       FLAGS_view_fuzzer_max_rows,
-      FLAGS_view_fuzzer_seed);
+      FLAGS_view_fuzzer_seed,
+      Encoding::Options{},
+      CompressionType::Uncompressed);
+}
+
+using ReversedViewTypes = ::testing::Types<
+    ReversedEncoding<int8_t>,
+    ReversedEncoding<uint8_t>,
+    ReversedEncoding<int16_t>,
+    ReversedEncoding<uint16_t>,
+    ReversedEncoding<int32_t>,
+    ReversedEncoding<uint32_t>,
+    ReversedEncoding<int64_t>,
+    ReversedEncoding<uint64_t>>;
+
+template <typename E>
+class ReversedEncodingViewFuzzerTest : public ::testing::Test {};
+TYPED_TEST_SUITE(ReversedEncodingViewFuzzerTest, ReversedViewTypes);
+
+TYPED_TEST(ReversedEncodingViewFuzzerTest, readAtMatchesMaterialize) {
+  // The view passes cacheEncodingView to the view of its nested stream.
+  for (const auto cacheEnabled : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "cache=" << cacheEnabled);
+    runEncodingViewFuzzer<TypeParam>(
+        FLAGS_view_fuzzer_iterations,
+        FLAGS_view_fuzzer_max_rows,
+        FLAGS_view_fuzzer_seed,
+        Encoding::Options{.cacheEncodingView = cacheEnabled},
+        CompressionType::Uncompressed);
+  }
 }
 
 using HuffmanViewTypes = ::testing::Types<
@@ -447,7 +835,9 @@ TYPED_TEST(HuffmanEncodingViewFuzzerTest, readAtMatchesMaterialize) {
   runEncodingViewFuzzer<TypeParam>(
       FLAGS_view_fuzzer_iterations,
       FLAGS_view_fuzzer_max_rows,
-      FLAGS_view_fuzzer_seed);
+      FLAGS_view_fuzzer_seed,
+      Encoding::Options{},
+      CompressionType::Uncompressed);
 }
 
 using SimdForBitpackViewTypes = ::testing::Types<
@@ -464,20 +854,22 @@ TYPED_TEST(SimdForBitpackEncodingViewFuzzerTest, readAtMatchesMaterialize) {
   runEncodingViewFuzzer<TypeParam>(
       FLAGS_view_fuzzer_iterations,
       FLAGS_view_fuzzer_max_rows,
-      FLAGS_view_fuzzer_seed);
+      FLAGS_view_fuzzer_seed,
+      Encoding::Options{},
+      CompressionType::Uncompressed);
 }
 
 using BlockBitPackingViewTypes = ::testing::Types<
-    BlockBitPackingEncoding<int8_t>,
-    BlockBitPackingEncoding<uint8_t>,
-    BlockBitPackingEncoding<int16_t>,
-    BlockBitPackingEncoding<uint16_t>,
-    BlockBitPackingEncoding<int32_t>,
-    BlockBitPackingEncoding<uint32_t>,
-    BlockBitPackingEncoding<int64_t>,
-    BlockBitPackingEncoding<uint64_t>,
-    BlockBitPackingEncoding<float>,
-    BlockBitPackingEncoding<double>>;
+    deprecated::BlockBitPackingEncoding<int8_t>,
+    deprecated::BlockBitPackingEncoding<uint8_t>,
+    deprecated::BlockBitPackingEncoding<int16_t>,
+    deprecated::BlockBitPackingEncoding<uint16_t>,
+    deprecated::BlockBitPackingEncoding<int32_t>,
+    deprecated::BlockBitPackingEncoding<uint32_t>,
+    deprecated::BlockBitPackingEncoding<int64_t>,
+    deprecated::BlockBitPackingEncoding<uint64_t>,
+    deprecated::BlockBitPackingEncoding<float>,
+    deprecated::BlockBitPackingEncoding<double>>;
 
 template <typename E>
 class BlockBitPackingEncodingViewFuzzerTest : public ::testing::Test {};
@@ -489,7 +881,36 @@ TYPED_TEST(BlockBitPackingEncodingViewFuzzerTest, readAtMatchesMaterialize) {
   runEncodingViewFuzzer<TypeParam>(
       FLAGS_view_fuzzer_iterations,
       FLAGS_view_fuzzer_max_rows,
-      FLAGS_view_fuzzer_seed);
+      FLAGS_view_fuzzer_seed,
+      Encoding::Options{},
+      CompressionType::Uncompressed);
+}
+
+using BlockBitPackingV2ViewTypes = ::testing::Types<
+    BlockBitPackingV2Encoding<int8_t>,
+    BlockBitPackingV2Encoding<uint8_t>,
+    BlockBitPackingV2Encoding<int16_t>,
+    BlockBitPackingV2Encoding<uint16_t>,
+    BlockBitPackingV2Encoding<int32_t>,
+    BlockBitPackingV2Encoding<uint32_t>,
+    BlockBitPackingV2Encoding<int64_t>,
+    BlockBitPackingV2Encoding<uint64_t>,
+    BlockBitPackingV2Encoding<float>,
+    BlockBitPackingV2Encoding<double>>;
+
+template <typename E>
+class BlockBitPackingV2EncodingViewFuzzerTest : public ::testing::Test {};
+TYPED_TEST_SUITE(
+    BlockBitPackingV2EncodingViewFuzzerTest,
+    BlockBitPackingV2ViewTypes);
+
+TYPED_TEST(BlockBitPackingV2EncodingViewFuzzerTest, readAtMatchesMaterialize) {
+  runEncodingViewFuzzer<TypeParam>(
+      FLAGS_view_fuzzer_iterations,
+      FLAGS_view_fuzzer_max_rows,
+      FLAGS_view_fuzzer_seed,
+      Encoding::Options{},
+      CompressionType::Uncompressed);
 }
 
 using AlpViewTypes = ::testing::Types<ALPEncoding<float>, ALPEncoding<double>>;
@@ -502,5 +923,23 @@ TYPED_TEST(AlpEncodingViewFuzzerTest, readAtMatchesMaterialize) {
   runEncodingViewFuzzer<TypeParam>(
       FLAGS_view_fuzzer_iterations,
       FLAGS_view_fuzzer_max_rows,
-      FLAGS_view_fuzzer_seed);
+      FLAGS_view_fuzzer_seed,
+      Encoding::Options{},
+      CompressionType::Uncompressed);
+}
+
+using AlprdViewTypes =
+    ::testing::Types<ALPRDEncoding<float>, ALPRDEncoding<double>>;
+
+template <typename E>
+class AlprdEncodingViewFuzzerTest : public ::testing::Test {};
+TYPED_TEST_SUITE(AlprdEncodingViewFuzzerTest, AlprdViewTypes);
+
+TYPED_TEST(AlprdEncodingViewFuzzerTest, readAtMatchesMaterialize) {
+  runEncodingViewFuzzer<TypeParam>(
+      FLAGS_view_fuzzer_iterations,
+      FLAGS_view_fuzzer_max_rows,
+      FLAGS_view_fuzzer_seed,
+      Encoding::Options{},
+      CompressionType::Uncompressed);
 }

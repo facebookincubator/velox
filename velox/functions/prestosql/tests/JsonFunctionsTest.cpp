@@ -75,10 +75,19 @@ class JsonFunctionsTest : public functions::test::FunctionBaseTest {
   }
 
   void testJsonParse(std::string json, std::string expectedJson) {
-    auto data = makeRowVector({makeFlatVector<std::string>({json})});
-    auto result = evaluate("json_parse(c0)", data);
-    auto expected = makeFlatVector<std::string>({expectedJson}, JSON());
-    velox::test::assertEqualVectors(expected, result);
+    {
+      auto data = makeRowVector({makeFlatVector<std::string>({json})});
+      auto result = evaluate("json_parse(c0)", data);
+      auto expected = makeFlatVector<std::string>({expectedJson}, JSON());
+      velox::test::assertEqualVectors(expected, result);
+    }
+    {
+      auto data = makeRowVector({makeConstant(Variant(json), 2)});
+      auto result = evaluate("json_parse(c0)", data);
+      auto expected =
+          makeFlatVector<std::string>({expectedJson, expectedJson}, JSON());
+      velox::test::assertEqualVectors(expected, result);
+    }
   }
 
   std::pair<VectorPtr, VectorPtr> makeVectors(std::optional<std::string> json) {
@@ -282,6 +291,19 @@ TEST_F(JsonFunctionsTest, jsonParse) {
   EXPECT_EQ(jsonParse("\"abc\u4FE1\""), "\"abc\u4FE1\"");
   auto utf32cp = folly::codePointToUtf8(U'😀');
   testJsonParse(fmt::format("\"{}\"", utf32cp), R"("\uD83D\uDE00")");
+  // Normalization makes this input 3x longer. The growth must exceed the
+  // padding AlignedBuffer adds past the requested size, or ASAN can't see an
+  // overflow.
+  {
+    std::string emojis;
+    std::string escapedEmojis;
+    for (auto i = 0; i < 100; ++i) {
+      emojis += utf32cp;
+      escapedEmojis += R"(\uD83D\uDE00)";
+    }
+    testJsonParse(
+        fmt::format("\"{}\"", emojis), fmt::format("\"{}\"", escapedEmojis));
+  }
   EXPECT_EQ(jsonParse(R"([1, 2, 3])"), "[1,2,3]");
   EXPECT_EQ(jsonParse(R"({"k1": "v1" })"), R"({"k1":"v1"})");
   EXPECT_EQ(jsonParse(R"(["k1", "v1"])"), R"(["k1","v1"])");
@@ -1101,6 +1123,47 @@ TEST_F(JsonFunctionsTest, jsonSize) {
   }
 }
 
+TEST_F(JsonFunctionsTest, longRowBeforeShorterRows) {
+  // A function reuses one buffer across the rows of a batch. The second row is
+  // a truncated copy of the first and must not see the bytes the first left.
+  auto data = makeRowVector({makeFlatVector<std::string>(
+      {"[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]",
+       "[1, 2, 3",
+       "[2]",
+       "7"},
+      JSON())});
+  const auto check = [&](const std::string& expression,
+                         const VectorPtr& expected) {
+    SCOPED_TRACE(expression);
+    velox::test::assertEqualVectors(expected, evaluate(expression, data));
+  };
+
+  check(
+      "try(is_json_scalar(c0))",
+      makeNullableFlatVector<bool>({false, std::nullopt, false, true}));
+  check(
+      "json_array_length(c0)",
+      makeNullableFlatVector<int64_t>({20, std::nullopt, 1, std::nullopt}));
+  check(
+      "json_array_contains(c0, 2)",
+      makeNullableFlatVector<bool>({true, std::nullopt, true, std::nullopt}));
+  check(
+      "json_size(c0, '$')",
+      makeNullableFlatVector<int64_t>({20, std::nullopt, 1, 0}));
+  check(
+      "json_extract_scalar(c0, '$[0]')",
+      makeNullableFlatVector<std::string>(
+          {"1", std::nullopt, "2", std::nullopt}));
+  check(
+      "json_extract(c0, '$[0]')",
+      makeNullableFlatVector<std::string>(
+          {"1", std::nullopt, "2", std::nullopt}, JSON()));
+  check(
+      "json_array_get(c0, 0)",
+      makeNullableFlatVector<std::string>(
+          {"1", std::nullopt, "2", std::nullopt}, JSON()));
+}
+
 TEST_F(JsonFunctionsTest, invalidPath) {
   VELOX_ASSERT_THROW(jsonSize(R"([0,1,2])", ""), "Invalid JSON path");
   VELOX_ASSERT_THROW(jsonSize(R"([0,1,2])", "$[]"), "Invalid JSON path");
@@ -1257,6 +1320,40 @@ TEST_F(JsonFunctionsTest, jsonExtract) {
 
   // Invalid JSON
   EXPECT_EQ(std::nullopt, jsonExtract("{\"a\": {}", "$.a.[*]"));
+}
+
+TEST_F(JsonFunctionsTest, jsonExtractMultipleRows) {
+  // The output buffer is reused across the rows of a batch. Each row must start
+  // from an empty output, including after a row that failed with a partial
+  // output.
+  auto data = makeRowVector(
+      {makeFlatVector<std::string>(
+           {R"({"a": [1, 2, 3]})",
+            R"({"a": [4]})",
+            R"({"a": [5, 6]})",
+            R"([6849,26,"a",{4422863654280672950:43},26,"a"])",
+            R"({"a": [7]})",
+            R"({"b": 1})",
+            R"({"a": [8, 9]})"},
+           JSON()),
+       makeFlatVector<std::string>(
+           {"$.a[*]", "$.a[*]", "$.a[0]", "$.*", "$.a[*]", "$.a[*]", "$.a"})});
+  velox::test::assertEqualVectors(
+      makeNullableFlatVector<std::string>(
+          {"[1,2,3]", "[4]", "5", std::nullopt, "[7]", std::nullopt, "[8, 9]"},
+          JSON()),
+      evaluate("json_extract(c0, c1)", data));
+  velox::test::assertEqualVectors(
+      makeNullableFlatVector<std::string>(
+          {"[1,2,3]",
+           "[4]",
+           "[5,6]",
+           std::nullopt,
+           "[7]",
+           std::nullopt,
+           "[8,9]"},
+          JSON()),
+      evaluate("json_extract(c0, '$.a[*]')", data));
 }
 
 TEST_F(JsonFunctionsTest, jsonExtractVarcharInput) {

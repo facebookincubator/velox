@@ -33,6 +33,10 @@ struct OperatorType {
   static constexpr std::string_view kExchange = "Exchange";
   static constexpr std::string_view kExpand = "Expand";
   static constexpr std::string_view kFilterProject = "FilterProject";
+  static constexpr std::string_view kFixedPointStateHashJoin =
+      "FixedPointStateHashJoin";
+  static constexpr std::string_view kFixedPointStateSource =
+      "FixedPointStateSource";
   static constexpr std::string_view kGroupId = "GroupId";
   static constexpr std::string_view kHashBuild = "HashBuild";
   static constexpr std::string_view kHashProbe = "HashProbe";
@@ -54,6 +58,7 @@ struct OperatorType {
   static constexpr std::string_view kParallelProject = "ParallelProject";
   static constexpr std::string_view kPartialAggregation = "PartialAggregation";
   static constexpr std::string_view kPartitionedOutput = "PartitionedOutput";
+  static constexpr std::string_view kPythonCall = "PythonCall";
   static constexpr std::string_view kRowNumber = "RowNumber";
   static constexpr std::string_view kSpatialJoinBuild = "SpatialJoinBuild";
   static constexpr std::string_view kSpatialJoinProbe = "SpatialJoinProbe";
@@ -66,6 +71,10 @@ struct OperatorType {
   static constexpr std::string_view kTopNRowNumber = "TopNRowNumber";
   static constexpr std::string_view kUnnest = "Unnest";
   static constexpr std::string_view kValues = "Values";
+  static constexpr std::string_view kVectorSearchJoinBuild =
+      "VectorSearchJoinBuild";
+  static constexpr std::string_view kVectorSearchJoinProbe =
+      "VectorSearchJoinProbe";
   static constexpr std::string_view kWindow = "Window";
 };
 

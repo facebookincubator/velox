@@ -15,20 +15,21 @@ add_executable(
   velox_hive_connector_test
   FileColumnHandleTest.cpp
   FileConfigTest.cpp
+  FileDataSourceTest.cpp
   HiveIndexSourceUtilsTest.cpp
+  HiveBucketPruningTest.cpp
   FileConnectorSplitTest.cpp
-  FileConnectorUtilTest.cpp
   FileHandleTest.cpp
   HiveConfigTest.cpp
   HiveDataSinkTest.cpp
   HiveConnectorTest.cpp
-  HiveConnectorUtilTest.cpp
   HiveConnectorSerDeTest.cpp
   HivePartitionFunctionTest.cpp
   HivePartitionNameTest.cpp
   HiveSplitTest.cpp
   PartitionIdGeneratorTest.cpp
   PartitionValueTest.cpp
+  SortingWriterTest.cpp
   TableHandleTest.cpp
 )
 add_test(velox_hive_connector_test velox_hive_connector_test)

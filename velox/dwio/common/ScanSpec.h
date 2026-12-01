@@ -31,7 +31,8 @@
 namespace facebook::velox {
 namespace dwio::common {
 class ColumnStatistics;
-}
+class Reader;
+} // namespace dwio::common
 namespace common {
 
 /// Describes the filtering and value extraction for a
@@ -55,6 +56,7 @@ class ScanSpec {
     kRegular, // Read from file or constant
     kRowIndex, // Row number in the file starting from 0
     kComposite, // A struct with all children not read from file
+    kReadRange, // ROW<offset, length> of the current read's file rows
   };
 
   /// Convert ColumnType to its string name representation.
@@ -78,6 +80,15 @@ class ScanSpec {
   /// pushed down filter, e.g. top k cutoff.
   void setFilter(std::shared_ptr<Filter> filter) {
     filter_ = std::move(filter);
+  }
+
+  /// Enables or disables the filters of 'this' and its descendants in the
+  /// readers. While disabled, filter() and numMetadataFilters() report none
+  /// and applyFilter() still evaluates them. Call resetCachedValues() on the
+  /// root afterwards. setDeltaUpdate() drives the same state, so a column
+  /// has either a delta update or a caller of this method, never both.
+  void setFilterEnabled(bool enabled) {
+    enableFilterInSubTree(enabled);
   }
 
   void setMaxArrayElementsCount(vector_size_t count) {
@@ -280,6 +291,11 @@ class ScanSpec {
   /// method also ignores filterDisabled_.
   bool hasFilterApplicableToConstant() const;
 
+  /// Returns true if 'this' or a descendant has a filter, including one
+  /// disabled with setFilterEnabled(). Like hasFilter(), filters on array
+  /// elements and map entries do not count.
+  bool hasFilterIgnoringDisabled() const;
+
   /// Assume this field is read as null constant vector (usually due to missing
   /// field), check if any filter in the struct subtree would make the whole
   /// vector to be filtered out.  Return false when the whole vector should be
@@ -360,9 +376,11 @@ class ScanSpec {
     return deltaUpdate_;
   }
 
+  /// Installs 'update' and moves the filters of 'this' and its descendants out
+  /// of the readers; see setFilterEnabled(). Passing nullptr re-enables them.
   void setDeltaUpdate(dwio::common::DeltaColumnUpdater* update) {
     deltaUpdate_ = update;
-    enableFilterInSubTree(update == nullptr);
+    setFilterEnabled(update == nullptr);
   }
 
   void resetDeltaUpdates() {
@@ -528,6 +546,8 @@ class ScanSpec {
   // returned as flat.
   bool makeFlat_{false};
   std::shared_ptr<const common::Filter> filter_;
+  // Hides 'filter_' and 'metadataFilters_' from the readers; owned by
+  // setFilterEnabled() and setDeltaUpdate().
   bool filterDisabled_ = false;
   dwio::common::DeltaColumnUpdater* deltaUpdate_ = nullptr;
 
@@ -613,13 +633,26 @@ void ScanSpec::visit(const Type& type, F&& f) {
   }
 }
 
-/// Returns false if no value from a range defined by stats can pass the
-/// filter. True, otherwise.
+/// Returns false if no value in the range described by 'stats' can pass
+/// 'filter'. True, otherwise.
+///
+/// @param totalRows Number of rows 'stats' covers, such as a file, stride,
+/// row group or chunk. Compared with the number of non-null values in 'stats'
+/// to tell whether the column has nulls.
+/// @param type Type of the column. Selects the kind of statistics to read
+/// min and max from. Decimal columns always return true: their min and max
+/// may be stored in several physical types that the statistics can't load.
 bool testFilter(
     const common::Filter* filter,
     dwio::common::ColumnStatistics* stats,
     uint64_t totalRows,
     const TypePtr& type);
+
+/// Returns false if the file statistics in 'reader' show that no row of the
+/// file can pass the filters in 'scanSpec'. Tests only the top-level columns
+/// the file carries. Skips columns with a constant value: their values do not
+/// come from the file.
+bool testFilters(const ScanSpec& scanSpec, const dwio::common::Reader& reader);
 
 } // namespace common
 } // namespace facebook::velox

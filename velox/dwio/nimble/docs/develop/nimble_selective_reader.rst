@@ -108,7 +108,7 @@ rowReader- > next()
 SelectiveNimbleReader()
 """""""""""""""""""""""
 
-ReaderBase::create() → read footer, cluster index, footer column stats
+ReaderBase::create() → read footer, cluster index, footer column stats (on first use with ``nimbleLazyFileStats``)
 
 createRowReader()
 """""""""""""""""
@@ -470,6 +470,10 @@ DictionaryVector
 Decodes values, applies filter via visitor. Loads chunks transparently.
 
 while rows remaining
+
+⊚ decoder\_.skipToNextRowChunk() (sparse rows, stream index)
+
+next kept row past this chunk? yes → decoder\_.skipWithIndex() to its chunk
 
 ⊚ decoder\_.remainingValues\_ == 0?
 

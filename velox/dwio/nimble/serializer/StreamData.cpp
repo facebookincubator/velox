@@ -54,11 +54,46 @@ StreamData::StreamData(
 
 void StreamData::reset(
     std::string_view data,
-    bool streamEncodingUsesVarintRowCount) {
+    const Encoding::Options& options,
+    bool rebindEncoding) {
   readRows_ = 0;
+  // Encodings parse row counts in the format they were built with, and
+  // nested SharedDictionary encodings keep the alphabet they were built
+  // with.
+  const bool sameEncodingOptions =
+      useVarintRowCount_ == options.useVarintRowCount &&
+      sharedDictionaryAlphabet_ == options.sharedDictionaryAlphabet;
+  if (rebindEncoding && !legacyHeaderless_ && !data.empty() &&
+      sameEncodingOptions && this->rebindEncoding(data)) {
+    pos_ = data.data();
+    end_ = data.data() + data.size();
+    return;
+  }
   encoding_.reset();
-  useVarintRowCount_ = streamEncodingUsesVarintRowCount;
+  useVarintRowCount_ = options.useVarintRowCount;
+  sharedDictionaryAlphabet_ = options.sharedDictionaryAlphabet;
   init(data);
+}
+
+void StreamData::releaseSharedDictionaryAlphabet() {
+  if (sharedDictionaryAlphabet_ == nullptr) {
+    return;
+  }
+  sharedDictionaryAlphabet_.reset();
+  encoding_.reset();
+  readRows_ = 0;
+}
+
+bool StreamData::rebindEncoding(std::string_view data) {
+  if (encoding_ == nullptr) {
+    return false;
+  }
+  const auto stringBufferFactory = [this](uint32_t size) {
+    auto& buffer = stringBuffers_->emplace_back(
+        velox::AlignedBuffer::allocate<char>(size, pool_));
+    return buffer->asMutable<void>();
+  };
+  return encoding_->rebind(data, stringBufferFactory);
 }
 
 void StreamData::skip(uint32_t count) {
@@ -70,6 +105,19 @@ void StreamData::skip(uint32_t count) {
   NIMBLE_CHECK_LE(
       count, remainingRows(), "StreamData::skip past end of segment");
   encoding_->skip(count);
+  readRows_ += count;
+}
+
+void StreamData::decodeBoolsAsBits(uint32_t count, uint64_t* bits) {
+  if (count == 0) {
+    return;
+  }
+  NIMBLE_CHECK_NOT_NULL(encoding_);
+  NIMBLE_CHECK_LE(
+      count,
+      remainingRows(),
+      "StreamData::decodeBoolsAsBits past end of segment");
+  encoding_->materializeBoolsAsBits(count, bits, /*begin=*/0);
   readRows_ += count;
 }
 
@@ -216,7 +264,9 @@ void StreamData::prepareForDecoding(std::string_view data) {
   // For string types, provide a stringBufferFactory that allocates separate
   // buffers using velox::AlignedBuffer for memory tracking.
   Encoding::Options options{
-      .useVarintRowCount = useVarintRowCount_, .bufferPool = bufferPool_};
+      .useVarintRowCount = useVarintRowCount_,
+      .bufferPool = bufferPool_,
+      .sharedDictionaryAlphabet = sharedDictionaryAlphabet_};
   encoding_ = EncodingFactory().create(
       *pool_,
       data,

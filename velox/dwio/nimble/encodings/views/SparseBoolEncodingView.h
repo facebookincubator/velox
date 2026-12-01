@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include <utility>
 
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
@@ -30,19 +31,38 @@ class SparseBoolEncodingView final : public TypedEncodingView<bool> {
       const Encoding::Options& options)
       : TypedEncodingView<bool>{data, pool, options} {
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::SparseBool);
+    bind(data);
+  }
+
+  /// Counts by a binary search of the sparse indices, without reading rows.
+  uint32_t count(uint32_t end, bool value) const final {
+    this->checkReadRange(end, 0);
+    const auto numSparseRows = lowerBoundSparseIndex(end);
+    return value == sparseValue_ ? numSparseRows : end - numSparseRows;
+  }
+
+ private:
+  bool rebindImpl(std::string_view data) final {
+    bind(data);
+    return true;
+  }
+
+  // Reads the sparse value of 'data', the encoding that the view is created
+  // over or rebound to, and binds its sparse indices to a view.
+  void bind(std::string_view data) {
     const char* pos = data.data() + this->dataOffset_;
     sparseValue_ = static_cast<bool>(encoding::readChar(pos));
-    indices_ = detail::createTypedEncodingView<uint32_t>(
+    indices_ = detail::rebindTypedEncodingView<uint32_t>(
+        std::move(indices_),
         {pos, static_cast<size_t>(data.data() + data.size() - pos)},
-        pool,
-        options);
+        this->pool_,
+        this->options_);
     NIMBLE_CHECK_NOT_NULL(indices_);
     NIMBLE_CHECK_GT(indices_->rowCount(), 0);
     NIMBLE_CHECK_EQ(
         indices_->readAt(indices_->rowCount() - 1), this->rowCount_);
   }
 
- private:
   inline uint32_t lowerBoundSparseIndex(uint32_t index) const {
     uint32_t begin{0};
     uint32_t end{indices_->rowCount()};

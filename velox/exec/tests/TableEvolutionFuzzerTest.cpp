@@ -21,9 +21,13 @@
 #include "velox/dwio/common/FileSink.h"
 #include "velox/dwio/dwrf/RegisterDwrfReader.h"
 #include "velox/dwio/dwrf/RegisterDwrfWriter.h"
+#include "velox/exec/tests/utils/QueryAssertions.h"
+#include "velox/exec/tests/utils/TaskMonitor.h"
 #include "velox/functions/prestosql/aggregates/RegisterAggregateFunctions.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
+#include "velox/vector/tests/utils/VectorMaker.h"
 
+#include <folly/Executor.h>
 #include <folly/init/Init.h>
 #include <gflags/gflags.h>
 #include <gmock/gmock.h>
@@ -74,40 +78,49 @@ TableEvolutionFuzzer::Config makeDwrfConfig(
   return config;
 }
 
+class TableEvolutionFuzzerTest : public testing::Test {
+ protected:
+  // A task frees vectors allocated from 'pool_' when it is destroyed, so
+  // 'pool_' must outlive every task. TearDown() runs before the fixture's
+  // members are destroyed.
+  void TearDown() override {
+    TaskMonitor::waitForAllTasksDeleted();
+  }
+
+  const std::shared_ptr<memory::MemoryPool> pool_{
+      memory::memoryManager()->addLeafPool("TableEvolutionFuzzer")};
+};
+
 // Constructs the fuzzer with various evolutionCount values to pin the relaxed
 // constructor assert (VELOX_CHECK_GT(evolutionCount, 0)). evolutionCount == 1
 // is the no-evolution mode (single setup, no schema evolution) and must
 // construct cleanly; evolutionCount == 0 must throw.
-TEST(TableEvolutionFuzzerTest, constructorEvolutionCountBoundary) {
-  auto pool = memory::memoryManager()->addLeafPool("TableEvolutionFuzzer");
-
+TEST_F(TableEvolutionFuzzerTest, constructorEvolutionCountBoundary) {
   EXPECT_NO_THROW(
-      { TableEvolutionFuzzer fuzzer(makeDwrfConfig(pool.get(), 1)); });
+      { TableEvolutionFuzzer fuzzer(makeDwrfConfig(pool_.get(), 1)); });
   EXPECT_NO_THROW(
-      { TableEvolutionFuzzer fuzzer(makeDwrfConfig(pool.get(), 2)); });
+      { TableEvolutionFuzzer fuzzer(makeDwrfConfig(pool_.get(), 2)); });
 
   EXPECT_THROW(
-      { TableEvolutionFuzzer fuzzer(makeDwrfConfig(pool.get(), 0)); },
+      { TableEvolutionFuzzer fuzzer(makeDwrfConfig(pool_.get(), 0)); },
       VeloxException);
 }
 
 // The constructor validates the batch-shaping gflags: a non-positive
 // batches_per_file or batch_target_bytes must throw.
-TEST(TableEvolutionFuzzerTest, constructorRejectsNonPositiveBatchFlags) {
-  auto pool = memory::memoryManager()->addLeafPool("TableEvolutionFuzzer");
-
+TEST_F(TableEvolutionFuzzerTest, constructorRejectsNonPositiveBatchFlags) {
   {
     gflags::FlagSaver flagSaver;
     FLAGS_batches_per_file = 0;
     EXPECT_THROW(
-        { TableEvolutionFuzzer fuzzer(makeDwrfConfig(pool.get(), 1)); },
+        { TableEvolutionFuzzer fuzzer(makeDwrfConfig(pool_.get(), 1)); },
         VeloxException);
   }
   {
     gflags::FlagSaver flagSaver;
     FLAGS_batch_target_bytes = 0;
     EXPECT_THROW(
-        { TableEvolutionFuzzer fuzzer(makeDwrfConfig(pool.get(), 1)); },
+        { TableEvolutionFuzzer fuzzer(makeDwrfConfig(pool_.get(), 1)); },
         VeloxException);
   }
 }
@@ -117,11 +130,10 @@ TEST(TableEvolutionFuzzerTest, constructorRejectsNonPositiveBatchFlags) {
 // path together with filter-no-project (dropped filter-only columns) and the
 // shared flatmap-as-struct read schema end to end; the fuzzer's internal
 // pushdown-vs-FilterNode oracle is the assertion (run() throws on divergence).
-TEST(TableEvolutionFuzzerTest, noEvolutionBoundedRun) {
+TEST_F(TableEvolutionFuzzerTest, noEvolutionBoundedRun) {
   gflags::FlagSaver flagSaver;
   FLAGS_aggregation_pushdown_frequency = 1;
-  auto pool = memory::memoryManager()->addLeafPool("TableEvolutionFuzzer");
-  auto config = makeDwrfConfig(pool.get(), 1);
+  auto config = makeDwrfConfig(pool_.get(), 1);
   int64_t numObservedQueries = 0;
   config.queryCoverageObserver =
       [&](const TableEvolutionFuzzer::QueryCoverage& query) {
@@ -178,7 +190,7 @@ TEST(TableEvolutionFuzzerTest, noEvolutionBoundedRun) {
   EXPECT_EQ(coverage.queryShapes.aggregations.numReferencePlanActivated, 0);
 }
 
-TEST(TableEvolutionFuzzerTest, coverageFrameworkAndConfig) {
+TEST_F(TableEvolutionFuzzerTest, coverageFrameworkAndConfig) {
   TableEvolutionFuzzer::QueryCoverage query{
       .pushdownFiles = {},
       .referenceFiles = {},
@@ -187,15 +199,13 @@ TEST(TableEvolutionFuzzerTest, coverageFrameworkAndConfig) {
               .numQueries = 1,
               .numSplits = 2,
               .skippedSplits = 1,
-              .numStringDictionaryEncodingPreserved = 3,
-              .numStringDictionaryEncodingAbandoned = 1,
+              .customRuntimeStats = {{"statA", 3}, {"statB", 1}},
           },
       .reference =
           TableEvolutionFuzzer::ScanPlanCoverage{
               .numQueries = 1,
               .numSplits = 2,
-              .numStringDictionaryEncodingPreserved = 5,
-              .numStringDictionaryEncodingAbandoned = 1,
+              .customRuntimeStats = {{"statA", 5}, {"statB", 1}},
           },
       .hasSubfieldFilters = false,
       .hasRemainingFilter = false,
@@ -205,6 +215,7 @@ TEST(TableEvolutionFuzzerTest, coverageFrameworkAndConfig) {
       .subfieldFilterTypes = {},
       .remainingFilterTypes = {},
       .filterKinds = {},
+      .subfieldFilterShapes = {},
       .nullAcceptingSubfieldFilterTypes = {},
       .groupingKeyTypes = {},
       .aggregateTypes = {},
@@ -277,13 +288,17 @@ TEST(TableEvolutionFuzzerTest, coverageFrameworkAndConfig) {
   EXPECT_EQ(coverage.configs.schemaEvolutionByPosition.at("rowField"), 1);
   EXPECT_EQ(coverage.pushdown.numQueries, 1);
   EXPECT_EQ(coverage.reference.numQueries, 1);
-  EXPECT_EQ(coverage.pushdown.numStringDictionaryEncodingPreserved, 3);
-  EXPECT_EQ(coverage.pushdown.numStringDictionaryEncodingAbandoned, 1);
-  EXPECT_EQ(coverage.reference.numStringDictionaryEncodingPreserved, 5);
-  EXPECT_EQ(coverage.reference.numStringDictionaryEncodingAbandoned, 1);
+  EXPECT_THAT(
+      coverage.pushdown.customRuntimeStats,
+      testing::UnorderedElementsAre(
+          testing::Pair("statA", 3), testing::Pair("statB", 1)));
+  EXPECT_THAT(
+      coverage.reference.customRuntimeStats,
+      testing::UnorderedElementsAre(
+          testing::Pair("statA", 5), testing::Pair("statB", 1)));
 }
 
-TEST(TableEvolutionFuzzerTest, configurationCountedOncePerSetup) {
+TEST_F(TableEvolutionFuzzerTest, configurationCountedOncePerSetup) {
   TableEvolutionFuzzer::QueryCoverage firstShape{
       .pushdownFiles = {},
       .referenceFiles = {},
@@ -297,6 +312,7 @@ TEST(TableEvolutionFuzzerTest, configurationCountedOncePerSetup) {
       .subfieldFilterTypes = {},
       .remainingFilterTypes = {},
       .filterKinds = {},
+      .subfieldFilterShapes = {},
       .nullAcceptingSubfieldFilterTypes = {},
       .groupingKeyTypes = {},
       .aggregateTypes = {},
@@ -344,7 +360,7 @@ TEST(TableEvolutionFuzzerTest, configurationCountedOncePerSetup) {
   EXPECT_EQ(coverage.configs.bucketSelectedByBucketCount.at(8), 1);
 }
 
-TEST(TableEvolutionFuzzerTest, queryShapeCoverageDimensions) {
+TEST_F(TableEvolutionFuzzerTest, queryShapeCoverageDimensions) {
   TableEvolutionFuzzer::QueryCoverage query;
   query.pushdown.numQueries = 1;
   query.pushdown.skippedSplits = 1;
@@ -510,9 +526,150 @@ TEST(TableEvolutionFuzzerTest, queryShapeCoverageDimensions) {
   EXPECT_EQ(coverage.failuresByPhase.at("verification"), 1);
 }
 
-TEST(TableEvolutionFuzzerTest, ignoresCoverageObserverFailure) {
-  auto pool = memory::memoryManager()->addLeafPool("TableEvolutionFuzzer");
-  auto config = makeDwrfConfig(pool.get(), 1);
+TEST_F(TableEvolutionFuzzerTest, statsPruningCoverage) {
+  const auto makeQuery =
+      [](std::vector<TableEvolutionFuzzer::SubfieldFilterShape> shapes) {
+        TableEvolutionFuzzer::QueryCoverage query;
+        query.pushdown.numQueries = 1;
+        query.reference.numQueries = 1;
+        query.hasSubfieldFilters = true;
+        query.subfieldFilterShapes = std::move(shapes);
+        query.executionSucceeded = true;
+        query.verificationPassed = true;
+        return query;
+      };
+  const TableEvolutionFuzzer::SubfieldFilterShape nanPassingRange{
+      .type = "DOUBLE", .kind = "DoubleRange", .passesNaN = true};
+  TableEvolutionFuzzer::CoverageAccumulator coverage;
+
+  // Counts a query whose one filter is a subfield filter under that filter.
+  auto fileAndChunkSkips = makeQuery({nanPassingRange});
+  fileAndChunkSkips.pushdown.skippedSplits = 2;
+  fileAndChunkSkips.pushdown.skippedStrides = 3;
+  fileAndChunkSkips.pushdown.chunkSkippedRows = 10;
+  coverage.add(fileAndChunkSkips);
+  auto chunkSkips = makeQuery({{.type = "DOUBLE", .kind = "DoubleRange"}});
+  chunkSkips.pushdown.chunkSkippedRows = 5;
+  coverage.add(chunkSkips);
+
+  // Leaves out a query whose skips another of its filters may have made, and a
+  // query that failed.
+  auto twoFilters = makeQuery(
+      {{.type = "BIGINT", .kind = "BigintRange"},
+       {.type = "VARCHAR", .kind = "BytesRange"}});
+  twoFilters.pushdown.skippedSplits = 1;
+  coverage.add(twoFilters);
+  auto withRemainingFilter =
+      makeQuery({{.type = "REAL", .kind = "FloatRange"}});
+  withRemainingFilter.hasRemainingFilter = true;
+  coverage.add(withRemainingFilter);
+  auto failed = makeQuery({nanPassingRange});
+  failed.executionSucceeded = false;
+  failed.failurePhase = "scanExecution";
+  coverage.add(failed);
+
+  const auto& filters = coverage.queryShapes.filters;
+  ASSERT_EQ(filters.statsPruningByTypeAndKind.size(), 1);
+  const auto& doubleRange =
+      filters.statsPruningByTypeAndKind.at("DOUBLE").at("DoubleRange");
+  EXPECT_EQ(doubleRange.numQueries, 2);
+  EXPECT_EQ(doubleRange.numWithSkippedFiles, 1);
+  EXPECT_EQ(doubleRange.numWithSkippedStrides, 1);
+  EXPECT_EQ(doubleRange.numWithSkippedChunks, 2);
+  ASSERT_EQ(filters.statsPruningOfNaNPassingFilters.size(), 1);
+  const auto& nanPassing =
+      filters.statsPruningOfNaNPassingFilters.at("DoubleRange");
+  EXPECT_EQ(nanPassing.numQueries, 1);
+  EXPECT_EQ(nanPassing.numWithSkippedFiles, 1);
+  EXPECT_EQ(nanPassing.numWithSkippedStrides, 1);
+  EXPECT_EQ(nanPassing.numWithSkippedChunks, 1);
+}
+
+TEST_F(TableEvolutionFuzzerTest, coverageGaps) {
+  auto config = makeDwrfConfig(pool_.get(), /*evolutionCount=*/3);
+  config.dataSpec.includeNaN = true;
+  config.fileFormatCoverageGaps = [] {
+    return std::vector<std::string>{"format gap"};
+  };
+
+  // A run that wrote tables without flat maps, filtered DOUBLE columns but not
+  // TIMESTAMP ones, and whose DoubleRange filters never skipped data.
+  TableEvolutionFuzzer::CoverageAccumulator coverage;
+  coverage.numTablesWritten = 2;
+  coverage.numQueriesCompleted = 20;
+  coverage.configs.numBucketed = 1;
+  coverage.configs.numTypeTransitions = 3;
+  coverage.queryShapes.projectedByType = {{"DOUBLE", 20}, {"TIMESTAMP", 5}};
+  auto& filters = coverage.queryShapes.filters;
+  filters.numExecuted = 19;
+  filters.numFilterOnly = 1;
+  filters.numQueriesWithSplitPruning = 1;
+  filters.byType["DOUBLE"].numExecuted = 19;
+  filters.statsPruningByTypeAndKind["DOUBLE"]["DoubleRange"] = {
+      .numQueries = 10};
+  // Too few queries to call the missing skips a gap.
+  filters.statsPruningByTypeAndKind["DOUBLE"]["IsNull"] = {.numQueries = 9};
+  filters.statsPruningOfNaNPassingFilters["DoubleRange"] = {.numQueries = 10};
+
+  EXPECT_THAT(
+      TableEvolutionFuzzer::coverageGaps(coverage, config),
+      testing::ElementsAre(
+          "flat maps: no table had a map column written as a flat map in every file",
+          "filters: no query filtered a column of type TIMESTAMP",
+          "statistics never skipped data for: DOUBLE DoubleRange (10 queries)",
+          "NaN: statistics never skipped data for a filter that NaN passes",
+          "format gap"));
+
+  // Leaves out the gaps of generated tables when the run only read input
+  // files.
+  coverage.numTablesWritten = 0;
+  EXPECT_THAT(
+      TableEvolutionFuzzer::coverageGaps(coverage, config),
+      testing::ElementsAre(
+          "filters: no query filtered a column of type TIMESTAMP",
+          "statistics never skipped data for: DOUBLE DoubleRange (10 queries)",
+          "NaN: statistics never skipped data for a filter that NaN passes",
+          "format gap"));
+}
+
+TEST_F(TableEvolutionFuzzerTest, coverageTable) {
+  EXPECT_EQ(
+      formatCoverageTable(
+          {"type", "queries", "%"},
+          {{"DOUBLE", "220", "40%"}, {"REAL", "7", "-"}},
+          /*numLabelColumns=*/1,
+          "  "),
+      "  type    queries    %\n"
+      "  DOUBLE      220  40%\n"
+      "  REAL          7    -");
+
+  // Trims the padding of a left-aligned last column.
+  EXPECT_EQ(
+      formatCoverageTable(
+          {"type", "kind"},
+          {{"ROW", "IsNull"}, {"MAP", "-"}},
+          /*numLabelColumns=*/2,
+          ""),
+      "type  kind\n"
+      "ROW   IsNull\n"
+      "MAP   -");
+
+  VELOX_ASSERT_THROW(
+      formatCoverageTable({"type", "queries"}, {{"ROW"}}, 1, ""),
+      "Coverage table row must have one cell per column");
+}
+
+TEST_F(TableEvolutionFuzzerTest, coveragePercent) {
+  EXPECT_EQ(formatCoveragePercent(87, 220), "40%");
+  EXPECT_EQ(formatCoveragePercent(0, 220), "0%");
+  EXPECT_EQ(formatCoveragePercent(220, 220), "100%");
+  EXPECT_EQ(formatCoveragePercent(1, 1'000), "<1%");
+  EXPECT_EQ(formatCoveragePercent(999, 1'000), ">99%");
+  EXPECT_EQ(formatCoveragePercent(0, 0), "-");
+}
+
+TEST_F(TableEvolutionFuzzerTest, ignoresCoverageObserverFailure) {
+  auto config = makeDwrfConfig(pool_.get(), 1);
   config.queryCoverageObserver = [](const auto&) {
     throw std::runtime_error("observer failure");
   };
@@ -522,9 +679,8 @@ TEST(TableEvolutionFuzzerTest, ignoresCoverageObserverFailure) {
   EXPECT_NO_THROW(fuzzer.run());
 }
 
-TEST(TableEvolutionFuzzerTest, propagatesGeneratedFilesValidatorFailure) {
-  auto pool = memory::memoryManager()->addLeafPool("TableEvolutionFuzzer");
-  auto config = makeDwrfConfig(pool.get(), 1);
+TEST_F(TableEvolutionFuzzerTest, propagatesGeneratedFilesValidatorFailure) {
+  auto config = makeDwrfConfig(pool_.get(), 1);
   bool queryObserved = false;
   config.generatedFilesValidator = [](const auto& files) {
     EXPECT_FALSE(files.empty());
@@ -542,12 +698,57 @@ TEST(TableEvolutionFuzzerTest, propagatesGeneratedFilesValidatorFailure) {
   EXPECT_FALSE(queryObserved);
 }
 
-TEST(TableEvolutionFuzzerTest, skipsCoverageDuringWriteOomInjection) {
+// Runs each function as soon as it is added and then keeps it, so whatever the
+// function captured stays alive until the executor is destroyed.
+class RetainingExecutor : public folly::Executor {
+ public:
+  void add(folly::Func function) override {
+    function();
+    retained_.push_back(std::move(function));
+  }
+
+ private:
+  std::vector<folly::Func> retained_;
+};
+
+std::shared_ptr<TaskCursor> makeProjectionCursor(
+    memory::MemoryPool* pool,
+    const std::string& projection) {
+  velox::test::VectorMaker vectorMaker(pool);
+  CursorParameters params;
+  params.serialExecution = true;
+  params.planNode = PlanBuilder(pool)
+                        .values({vectorMaker.rowVector(
+                            {vectorMaker.flatVector<int64_t>({1, 2, 3})})})
+                        .project({projection})
+                        .planNode();
+  return TaskCursor::create(params);
+}
+
+// Callers destroy their tasks and then the pools those tasks' plans reference.
+// That order holds only if the executor has released every cursor by the time
+// runTaskCursors returns or throws.
+TEST_F(TableEvolutionFuzzerTest, runTaskCursorsReleasesCursors) {
+  RetainingExecutor executor;
+  {
+    const auto cursor = makeProjectionCursor(pool_.get(), "c0");
+    TableEvolutionFuzzer::runTaskCursors({cursor}, executor);
+    EXPECT_EQ(cursor.use_count(), 1);
+  }
+  {
+    const auto cursor = makeProjectionCursor(pool_.get(), "c0 / 0");
+    VELOX_ASSERT_THROW(
+        TableEvolutionFuzzer::runTaskCursors({cursor}, executor),
+        "division by zero");
+    EXPECT_EQ(cursor.use_count(), 1);
+  }
+}
+
+TEST_F(TableEvolutionFuzzerTest, skipsCoverageDuringWriteOomInjection) {
   gflags::FlagSaver flagSaver;
   FLAGS_enable_oom_injection_write_path = true;
 
-  auto pool = memory::memoryManager()->addLeafPool("TableEvolutionFuzzer");
-  auto config = makeDwrfConfig(pool.get(), 1);
+  auto config = makeDwrfConfig(pool_.get(), 1);
   bool observerCalled = false;
   config.queryCoverageObserver =
       [&](const TableEvolutionFuzzer::QueryCoverage&) {
@@ -570,7 +771,7 @@ TEST(TableEvolutionFuzzerTest, skipsCoverageDuringWriteOomInjection) {
 // Unquoted, a name that is a SQL keyword fails to parse, and one that does not
 // lex as a bare identifier loses the offending prefix and silently binds to a
 // different column.
-TEST(TableEvolutionFuzzerTest, aggregationConfigQuotesIdentifiers) {
+TEST_F(TableEvolutionFuzzerTest, aggregationConfigQuotesIdentifiers) {
   EXPECT_EQ(TableEvolutionFuzzer::quoteIdentifier("table"), "\"table\"");
   EXPECT_EQ(
       TableEvolutionFuzzer::quoteIdentifier("1_ensemble_prediction"),
@@ -605,9 +806,38 @@ TEST(TableEvolutionFuzzerTest, aggregationConfigQuotesIdentifiers) {
   EXPECT_TRUE(sawAggregate);
 }
 
+// The reference plan projects aggregate inputs through these expressions, and
+// the parser reads them back, so every column name has to be quoted. Unquoted,
+// "table" fails to parse and "1_ensemble_prediction" binds as the literal 1
+// aliased to "_ensemble_prediction".
+TEST_F(
+    TableEvolutionFuzzerTest,
+    aggregationBlockingProjectExpressionsQuoteIdentifiers) {
+  const auto schema = ROW(
+      {{"table", BIGINT()},
+       {"window", BIGINT()},
+       {"1_ensemble_prediction", BIGINT()}});
+  AggregationConfig aggregationConfig;
+  aggregationConfig.aggregates = {"max(\"window\")"};
+
+  const auto expressions =
+      TableEvolutionFuzzer::aggregationBlockingProjectExpressions(
+          schema, aggregationConfig);
+
+  EXPECT_THAT(
+      expressions,
+      testing::ElementsAre(
+          "\"table\"",
+          "if(\"window\" is null, cast(null as BIGINT), \"window\") as \"window\"",
+          "\"1_ensemble_prediction\""));
+  const auto plan =
+      PlanBuilder().tableScan(schema).project(expressions).planNode();
+  EXPECT_EQ(*plan->outputType(), *schema);
+}
+
 // A column is "used by aggregation" if it is a grouping key or appears in an
 // aggregate expression.
-TEST(TableEvolutionFuzzerTest, isColumnUsedByAggregation) {
+TEST_F(TableEvolutionFuzzerTest, isColumnUsedByAggregation) {
   AggregationConfig aggConfig;
   aggConfig.groupingKeys = {"g0", "g1"};
   aggConfig.aggregates = {"sum(a0)", "max(a1)"};
@@ -622,7 +852,7 @@ TEST(TableEvolutionFuzzerTest, isColumnUsedByAggregation) {
 
 // projectedColumnNames returns the schema's columns in order, minus the dropped
 // set; names not present in the schema are ignored.
-TEST(TableEvolutionFuzzerTest, projectedColumnNames) {
+TEST_F(TableEvolutionFuzzerTest, projectedColumnNames) {
   auto schema = ROW({{"c0", INTEGER()}, {"c1", BIGINT()}, {"c2", VARCHAR()}});
 
   EXPECT_EQ(
@@ -640,7 +870,7 @@ TEST(TableEvolutionFuzzerTest, projectedColumnNames) {
 // column is eligible to be dropped filter-only; everything else is always
 // projected. Across many seeds the eligible column is sometimes dropped and the
 // ineligible ones never are.
-TEST(TableEvolutionFuzzerTest, selectFilterOnlyColumns) {
+TEST_F(TableEvolutionFuzzerTest, selectFilterOnlyColumns) {
   auto schema = ROW({
       {"c_scalar", INTEGER()}, // eligible
       {"c_map", MAP(VARCHAR(), INTEGER())}, // map -> excluded
@@ -690,9 +920,8 @@ TEST(TableEvolutionFuzzerTest, selectFilterOnlyColumns) {
 // multi-batch write + liftToType + merge path across evolving schemas, which
 // the single-schema noEvolutionBoundedRun does not. The pushdown-vs-FilterNode
 // oracle inside run() is the assertion.
-TEST(TableEvolutionFuzzerTest, multiBatchEvolutionBoundedRun) {
-  auto pool = memory::memoryManager()->addLeafPool("TableEvolutionFuzzer");
-  TableEvolutionFuzzer fuzzer(makeDwrfConfig(pool.get(), 3));
+TEST_F(TableEvolutionFuzzerTest, multiBatchEvolutionBoundedRun) {
+  TableEvolutionFuzzer fuzzer(makeDwrfConfig(pool_.get(), 3));
   fuzzer.setSeed(20260629);
   constexpr int kIterations = 4;
   for (int i = 0; i < kIterations; ++i) {
@@ -707,7 +936,7 @@ TEST(TableEvolutionFuzzerTest, multiBatchEvolutionBoundedRun) {
 // saturate at the max row count, very wide rows floor at the min, and in the
 // unclamped band the row count is kTargetBatchBytes / bytesPerRow and is
 // monotonically non-increasing in bytesPerRow.
-TEST(TableEvolutionFuzzerTest, adaptiveVectorSizeClampsToByteTarget) {
+TEST_F(TableEvolutionFuzzerTest, adaptiveVectorSizeClampsToByteTarget) {
   using Fuzzer = TableEvolutionFuzzer;
 
   // Narrow rows -> many rows, capped at the max. A sub-byte estimate is treated
@@ -745,7 +974,7 @@ TEST(TableEvolutionFuzzerTest, adaptiveVectorSizeClampsToByteTarget) {
 // scales the per-batch row count: in the unclamped band the count is
 // targetBatchBytes / bytesPerRow, so doubling the target doubles the rows. The
 // one-arg form defaults to kTargetBatchBytes.
-TEST(TableEvolutionFuzzerTest, adaptiveVectorSizeScalesWithByteTarget) {
+TEST_F(TableEvolutionFuzzerTest, adaptiveVectorSizeScalesWithByteTarget) {
   using Fuzzer = TableEvolutionFuzzer;
   constexpr double kBytesPerRow = 512.0;
 
@@ -766,9 +995,8 @@ TEST(TableEvolutionFuzzerTest, adaptiveVectorSizeScalesWithByteTarget) {
   EXPECT_EQ(doubled, 2 * base);
 }
 
-TEST(TableEvolutionFuzzerTest, extraReadSessionPropertiesApplied) {
-  auto pool = memory::memoryManager()->addLeafPool("TableEvolutionFuzzer");
-  auto config = makeDwrfConfig(pool.get(), 1);
+TEST_F(TableEvolutionFuzzerTest, extraReadSessionPropertiesApplied) {
+  auto config = makeDwrfConfig(pool_.get(), 1);
   int calls = 0;
   config.extraReadSessionProperties =
       [&](FuzzerGenerator&) -> std::pair<
@@ -789,10 +1017,9 @@ TEST(TableEvolutionFuzzerTest, extraReadSessionPropertiesApplied) {
   EXPECT_GE(calls, kIterations);
 }
 
-TEST(TableEvolutionFuzzerTest, run) {
-  auto pool = memory::memoryManager()->addLeafPool("TableEvolutionFuzzer");
+TEST_F(TableEvolutionFuzzerTest, run) {
   exec::test::TableEvolutionFuzzer::Config config;
-  config.pool = pool.get();
+  config.pool = pool_.get();
   config.columnCount = FLAGS_column_count;
   config.evolutionCount = FLAGS_evolution_count;
   config.formats = TableEvolutionFuzzer::parseFileFormats("dwrf");

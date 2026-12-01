@@ -19,11 +19,13 @@
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/system/HardwareConcurrency.h>
 
+#include "velox/common/testutil/PageBeforeGuard.h"
 #include "velox/vector/FlatVector.h"
 #include "velox/vector/tests/utils/VectorMaker.h"
 
 #include <gtest/gtest.h>
 #include <optional>
+#include <span>
 #include <unordered_set>
 #include "velox/type/CppToType.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
@@ -50,6 +52,14 @@ void assertEqualVectors(
 
 /// Verify that 'vector' is copyable, by copying all rows.
 void assertCopyableVector(const VectorPtr& vector);
+
+/// Returns 'input' with its base map converted to a FlatMapVector, keeping any
+/// dictionary or constant wrapping. Other encodings are returned as is.
+VectorPtr withFlatMapBase(const VectorPtr& input);
+
+/// Returns 'input' with its base map converted to a MapVector, keeping any
+/// dictionary or constant wrapping. Other encodings are returned as is.
+VectorPtr withMapBase(const VectorPtr& input);
 
 class VectorTestBase {
  protected:
@@ -114,6 +124,15 @@ class VectorTestBase {
       setNulls(rowVector, isNullAt);
     }
     return rowVector;
+  }
+
+  /// Makes a RowVector from (name, child) pairs.
+  RowVectorPtr makeNamedRowVector(
+      const std::vector<std::pair<std::string, VectorPtr>>& children);
+
+  /// Makes a RowVector with a single column.
+  RowVectorPtr makeNamedRowVector(std::string name, VectorPtr child) {
+    return makeRowVector({std::move(name)}, {std::move(child)});
   }
 
   RowVectorPtr makeRowVector(
@@ -205,9 +224,11 @@ class VectorTestBase {
 
   /// Returns a flat vector containing values from zero through 'size - 1'.
   template <typename T>
-  FlatVectorPtr<EvalType<T>> makeFlatIdentityVector(vector_size_t size) {
+  FlatVectorPtr<EvalType<T>> makeFlatIdentityVector(
+      vector_size_t size,
+      const TypePtr& type = CppToType<T>::create()) {
     return makeFlatVector<T>(
-        size, [](auto row) { return static_cast<T>(row); });
+        size, [](auto row) { return static_cast<T>(row); }, nullptr, type);
   }
 
   template <typename T>
@@ -742,6 +763,18 @@ class VectorTestBase {
       std::function<vector_size_t(vector_size_t)> indexAt) const;
 
   BufferPtr makeIndices(const std::vector<vector_size_t>& indices) const;
+
+  /// Returns a BufferView over 'bytes', which must outlive it.
+  static BufferPtr makeBufferView(std::span<const std::byte> bytes);
+
+  /// Copies 'values' to the end of 'page' and returns a BufferView over the
+  /// copy, so that a read past the last value faults.
+  template <typename T>
+  static BufferPtr copyToEndOfPage(
+      const common::testutil::PageBeforeGuard& page,
+      const std::vector<T>& values) {
+    return makeBufferView(std::as_bytes(page.copyToEnd(values)));
+  }
 
   BufferPtr makeOddIndices(vector_size_t size);
 

@@ -18,7 +18,7 @@
 #include "velox/experimental/cudf/exec/CudfAggregation.h"
 #include "velox/experimental/cudf/exec/CudfGroupby.h"
 #include "velox/experimental/cudf/exec/CudfReduce.h"
-#include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
+#include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
 #include "velox/core/Expressions.h"
 #include "velox/exec/Aggregate.h"
@@ -97,19 +97,22 @@ std::string getOriginalName(const std::string& kind) {
   return kind;
 }
 
-bool aggregationSupportsMask(const std::string& aggregateName) {
+bool aggregationSupportsMask(
+    const std::string& aggregateName,
+    const StepAwareAggregationRegistry& registry) {
   // Mask eligibility is declared at registration (see
-  // maskSupportedAggregations() populated in
-  // registerCommonAggregationFunctions), so no aggregate names are hardcoded
-  // here. getOriginalName strips the _partial/_merge companion suffixes to the
-  // registered name before lookup.
-  const auto& supported = maskSupportedAggregations();
+  // maskSupportedAggregations(), populated per registry by the registration
+  // functions in AggregationRegistry.cpp), so no aggregate names are
+  // hardcoded here. getOriginalName strips the _partial/_merge companion
+  // suffixes to the registered name before lookup.
+  const auto& supported = maskSupportedAggregations(registry);
   return supported.count(getOriginalName(aggregateName)) > 0;
 }
 
 bool maskSupportedByCudf(
     const core::AggregationNode::Aggregate& aggregate,
-    core::AggregationNode::Step step) {
+    core::AggregationNode::Step step,
+    const StepAwareAggregationRegistry& registry) {
   if (!aggregate.mask) {
     return true;
   }
@@ -126,7 +129,18 @@ bool maskSupportedByCudf(
   }
   // Aggregates that ignore the mask must fall back to CPU rather than silently
   // produce an unmasked result.
-  return aggregationSupportsMask(aggregate.call->name());
+  return aggregationSupportsMask(aggregate.call->name(), registry);
+}
+
+bool sortingKeysSupportedByCudf(
+    const core::AggregationNode::Aggregate& aggregate) {
+  if (aggregate.sortingKeys.empty()) {
+    return true;
+  }
+  // A function the CPU registry does not know counts as order sensitive.
+  const auto* entry =
+      exec::getAggregateFunctionEntry(getOriginalName(aggregate.call->name()));
+  return entry != nullptr && !entry->metadata.orderSensitive;
 }
 
 namespace {
@@ -284,9 +298,8 @@ AggregationInputChannels buildAggregationInputChannels(
       aggInputs.push_back(fallbackChannel);
     }
 
-    if (aggregate.distinct) {
-      VELOX_NYI("De-dup before aggregation is not yet supported");
-    }
+    VELOX_NYI_CHECK(
+        !aggregate.distinct, "De-dup before aggregation is not yet supported");
 
     result.channels.push_back(aggInputs[0]);
   }
@@ -353,7 +366,7 @@ void setupGroupingKeyChannelProjections(
   //
   // NOTE: grouping key output order is specified as 'groupingKeys' in
   // 'aggregationNode_'.
-  std::vector<exec::IdentityProjection> groupingKeyProjections;
+  std::vector<IdentityProjection> groupingKeyProjections;
   groupingKeyProjections.reserve(groupingKeys.size());
   for (auto i = 0; i < groupingKeys.size(); ++i) {
     groupingKeyProjections.emplace_back(
@@ -422,19 +435,18 @@ bool canAggregationBeEvaluatedByRegistry(
     return false;
   }
 
-  // Validate against step-specific signatures from registry.
-  return matchTypedCallAgainstSignatures(call, stepIt->second);
+  // Validate against step-specific signatures from registry. A type variable
+  // in a signature binds any type, so the result must still be one cuDF holds.
+  return matchTypedCallAgainstSignatures(call, stepIt->second) &&
+      isTypeSupportedByCudf(call.type());
 }
 
 bool canBeEvaluatedByCudf(
     const core::AggregationNode& aggregationNode,
     core::QueryCtx* queryCtx,
     memory::MemoryPool* pool) {
-  const core::PlanNode* sourceNode = aggregationNode.sources().empty()
-      ? nullptr
-      : aggregationNode.sources()[0].get();
-
-  if (sourceNode && sourceNode->outputType()->size() == 0 &&
+  if (!aggregationNode.sources().empty() &&
+      aggregationNode.sources()[0]->outputType()->size() == 0 &&
       !isSupportedZeroColumnAggregation(aggregationNode)) {
     return false;
   }
@@ -443,53 +455,14 @@ bool canBeEvaluatedByCudf(
   bool isDistinct = !isGlobal && aggregationNode.aggregates().empty();
 
   if (isDistinct) {
-    return canGroupingKeysBeEvaluatedByCudf(
-        aggregationNode.groupingKeys(), sourceNode, queryCtx, pool);
+    // Grouping keys are columns of the source, so there is no expression to
+    // check.
+    return true;
   } else if (isGlobal) {
     return canReduceBeEvaluatedByCudf(aggregationNode, queryCtx, pool);
   } else {
     return canGroupbyBeEvaluatedByCudf(aggregationNode, queryCtx, pool);
   }
-}
-
-core::TypedExprPtr expandFieldReference(
-    const core::TypedExprPtr& expr,
-    const core::PlanNode* sourceNode) {
-  // If this is a field reference and we have a source projection, expand it
-  if (expr->kind() == core::ExprKind::kFieldAccess && sourceNode) {
-    auto projectNode = dynamic_cast<const core::ProjectNode*>(sourceNode);
-    if (projectNode) {
-      auto fieldExpr =
-          std::dynamic_pointer_cast<const core::FieldAccessTypedExpr>(expr);
-      if (fieldExpr) {
-        // Find the corresponding projection expression
-        const auto& projections = projectNode->projections();
-        const auto& names = projectNode->names();
-        for (size_t i = 0; i < names.size(); ++i) {
-          if (names[i] == fieldExpr->name()) {
-            return projections[i];
-          }
-        }
-      }
-    }
-  }
-  return expr;
-}
-
-bool canGroupingKeysBeEvaluatedByCudf(
-    const std::vector<core::FieldAccessTypedExprPtr>& groupingKeys,
-    const core::PlanNode* sourceNode,
-    core::QueryCtx* queryCtx,
-    memory::MemoryPool* pool) {
-  // Check grouping key expressions (with expansion)
-  for (const auto& groupingKey : groupingKeys) {
-    auto expandedKey = expandFieldReference(groupingKey, sourceNode);
-    if (!canExprRunOnGpu(expandedKey, queryCtx, pool)) {
-      return false;
-    }
-  }
-
-  return true;
 }
 
 } // namespace facebook::velox::cudf_velox

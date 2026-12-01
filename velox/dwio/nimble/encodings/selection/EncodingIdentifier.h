@@ -48,8 +48,22 @@ struct EncodingIdentifiers {
     static constexpr NestedEncodingIdentifier Indices = 0;
   };
 
+  struct Reversed {
+    /// The values with the order-reversing mask applied.
+    static constexpr NestedEncodingIdentifier Values = 0;
+  };
+
   struct SharedDictionary {
     static constexpr NestedEncodingIdentifier Indices = 0;
+  };
+
+  struct MainlyInteger {
+    /// True for the rows stored as integers.
+    static constexpr NestedEncodingIdentifier IsInteger = 0;
+    /// The int64 forms of the integer rows.
+    static constexpr NestedEncodingIdentifier Integers = 1;
+    /// The other rows, the exceptions, as strings.
+    static constexpr NestedEncodingIdentifier Exceptions = 2;
   };
 
   struct Trivial {
@@ -119,14 +133,31 @@ struct EncodingIdentifiers {
     static constexpr NestedEncodingIdentifier Offsets = 2;
   };
 
+  struct BlockBitPackingV2 {
+    // Nested per-block metadata sub-streams for BlockBitPackingV2: the
+    // per-block baselines, the per-block bit widths, and the ascending
+    // per-block data offsets.
+    static constexpr NestedEncodingIdentifier Baselines = 0;
+    static constexpr NestedEncodingIdentifier BitWidths = 1;
+    static constexpr NestedEncodingIdentifier Offsets = 2;
+  };
+
   struct For {
     static constexpr NestedEncodingIdentifier BitWidths = 0;
     static constexpr NestedEncodingIdentifier References = 1;
     static constexpr NestedEncodingIdentifier BitOffsets = 2;
   };
 
+  struct PartitionedEliasFano {
+    // Nested sub-streams for PartitionedEliasFano: the first row and the first
+    // value of each partition.
+    static constexpr NestedEncodingIdentifier PartitionOffsets = 0;
+    static constexpr NestedEncodingIdentifier PartitionBases = 1;
+  };
+
   struct Fsst {
     static constexpr NestedEncodingIdentifier Lengths = 0;
+    static constexpr NestedEncodingIdentifier DecodedLengths = 1;
   };
 };
 

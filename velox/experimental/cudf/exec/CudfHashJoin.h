@@ -36,6 +36,7 @@
 #include <cuda/stream>
 
 #include <memory>
+#include <vector>
 
 namespace facebook::velox::cudf_velox {
 
@@ -171,6 +172,24 @@ class CudfHashJoinProbe : public CudfOperatorBase {
  private:
   void waitForBuildReady(cuda::stream_ref stream);
 
+  /// Registers a stream that is about to read hashObject_, rightMatchedFlags_,
+  /// scalars_, tree_, or filterEvaluator_. Must be called before submitting
+  /// those reads so that creating the stream's completion event cannot fail
+  /// once work is in flight.
+  void registerReadStream(cuda::stream_ref stream);
+
+  /// Records the stream's completion event after this operator's last read on
+  /// it has been submitted. Re-recording on a reused stream is sufficient
+  /// because stream ordering makes the latest recording cover earlier batches.
+  void recordReadCompletion(cuda::stream_ref stream) noexcept;
+
+  /// Host-waits for every registered stream's reads, then clears the tracker
+  /// so later isFinished()/doClose() calls do not wait again.
+  void waitForReadCompletion();
+
+  struct ReadStream;
+  ReadStream* findReadStream(cuda::stream_ref stream);
+
   std::shared_ptr<const core::HashJoinNode> joinNode_;
   /** @brief Hash tables and join objects received from build operator */
   std::optional<hash_type> hashObject_;
@@ -253,12 +272,50 @@ class CudfHashJoinProbe : public CudfOperatorBase {
   /// host-synchronized all-false init state with no pending GPU work.
   std::optional<cuda::stream_ref> lastProbeStream_;
 
+  struct ReadStream {
+    cuda::stream_ref stream;
+    std::unique_ptr<CudaEvent> completion;
+    /// Registered but not yet recorded. Only stays true if recording failed,
+    /// in which case cleanup falls back to synchronizing the whole stream.
+    bool pending{false};
+  };
+
+  /// One reusable completion event per stream this probe instance has read
+  /// shared or operator-owned state on. Streams are tracked independently so
+  /// probe batches on different pool streams can overlap; they only converge
+  /// in waitForReadCompletion(). Bounded by the global stream pool size, so a
+  /// linear search is sufficient.
+  std::vector<ReadStream> readStreams_;
+
   static constexpr auto oobPolicy = cudf::out_of_bounds_policy::NULLIFY;
 
   struct JoinOutput {
     std::unique_ptr<cudf::table> table;
     vector_size_t numRows;
   };
+
+  /**
+   * @brief Appends the probe-side columns that the AST filter reads but cannot
+   * compute itself.
+   * @param probeView Probe-side table view
+   * @param precomputed Receives the appended columns; must outlive the result
+   * @param stream CUDA stream for operations
+   * @return probeView with the precomputed columns appended, or probeView
+   * itself when the join has no AST filter or the filter needs none
+   */
+  cudf::table_view extendProbeTable(
+      cudf::table_view probeView,
+      std::vector<ColumnOrView>& precomputed,
+      cuda::stream_ref stream) const;
+
+  /**
+   * @brief Returns build batch batchIndex with its cached precomputed filter
+   * columns appended, or buildView when the join has no AST filter or the
+   * filter needs none.
+   */
+  cudf::table_view extendedBuildTable(
+      size_t batchIndex,
+      cudf::table_view buildView) const;
 
   /**
    * @brief Performs inner join between probe table and all build tables.

@@ -18,12 +18,15 @@
 #include <algorithm>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "velox/common/base/SimdUtil.h"
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/FixedBitArray.h"
 #include "velox/dwio/nimble/common/Vector.h"
+#include "velox/dwio/nimble/encodings/ALPEncoding.h"
+#include "velox/dwio/nimble/encodings/ALPRDEncoding.h"
 #include "velox/dwio/nimble/encodings/DictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/FixedBitWidthEncoding.h"
 #include "velox/dwio/nimble/encodings/SliceEncoding.h"
@@ -35,7 +38,6 @@
 #include "velox/dwio/nimble/encodings/common/EncodingType.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingIdentifier.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelection.h"
-#include "velox/dwio/nimble/encodings/selection/NestedAlpSizeEstimation.h"
 
 // Holds data in RLE format. Consecutive equal values are collapsed into runs:
 //
@@ -233,11 +235,10 @@ class RLEEncodingBase
       uint32_t length,
       Buffer& buffer,
       const Encoding::Options& options = {}) {
-    const auto sourceRowCount =
-        EncodingPrefix::readRowCount(encoded, options.useVarintRowCount);
-    NIMBLE_CHECK_LE(offset, sourceRowCount);
-    NIMBLE_CHECK_LE(length, sourceRowCount - offset);
-    NIMBLE_CHECK_GT(length, 0, "Cannot slice zero rows.");
+    EncodingPrefix::checkSliceRange(
+        EncodingPrefix::readRowCount(encoded, options.useVarintRowCount),
+        offset,
+        length);
 
     const auto sourcePrefixSize =
         EncodingPrefix::prefixSize(encoded, options.useVarintRowCount);
@@ -338,6 +339,13 @@ class RLEEncodingBase
   physicalType currentValue_;
   detail::BufferedEncoding<uint32_t, 32> materializedRunLengths_;
 
+ protected:
+  // Rebinds the run lengths to `data`, the next payload's encoded data, for the
+  // derived rebindImpl().
+  void rebindRunLengths(
+      std::string_view data,
+      const std::function<void*(uint32_t)>& stringBufferFactory);
+
  private:
   struct RLESliceRuns {
     // Run-length child encoding for the returned RLE slice. This view points
@@ -437,6 +445,26 @@ class RLEEncodingBase
     return result;
   }
 };
+
+template <typename T, typename RLEEncoding>
+void RLEEncodingBase<T, RLEEncoding>::rebindRunLengths(
+    std::string_view data,
+    const std::function<void*(uint32_t)>& stringBufferFactory) {
+  const auto runLengthsOffset = this->dataOffset() + sizeof(uint32_t);
+  NIMBLE_CHECK_FILE_GE(
+      data.size(), runLengthsOffset, "Truncated run length encoding");
+  const char* pos = data.data() + this->dataOffset();
+  const uint32_t runLengthsBytes = encoding::readUint32(pos);
+  NIMBLE_CHECK_FILE_LE(
+      runLengthsBytes,
+      data.size() - runLengthsOffset,
+      "Truncated run length encoding");
+  materializedRunLengths_ =
+      detail::BufferedEncoding<uint32_t, 32>{this->rebindChild(
+          {pos, runLengthsBytes},
+          stringBufferFactory,
+          materializedRunLengths_.releaseEncoding())};
+}
 
 } // namespace internal
 
@@ -612,29 +640,59 @@ class RLEEncoding final : public internal::RLEEncodingBase<T, RLEEncoding<T>> {
         rawIndices);
   }
 
+  /// Value sums before and inside a row range.
+  struct RangeSums {
+    /// Sum of the values before the range offset.
+    uint64_t sumBeforeRange{0};
+
+    /// Sum of the values inside the range.
+    uint64_t sumInRange{0};
+  };
+
+  /// Returns the value sums before and inside non-empty rows [offset, offset +
+  /// length) of a uint32_t RLE stream, such as the lengths of an array or map.
+  /// Walks the runs, so the cost grows with the runs before the range end, not
+  /// with its rows. Defined for uint32_t only.
+  static RangeSums sumRange(
+      std::string_view encoded,
+      uint32_t offset,
+      uint32_t length,
+      const Encoding::Options& options,
+      velox::memory::MemoryPool* pool);
+
+  /// Estimates RLE bytes, including configured ALP/ALPRD run-value candidates
+  /// for floating-point logical types.
   static uint64_t estimateSize(
       uint64_t rowCount,
       const Statistics<physicalType>& statistics,
-      const Encoding::Options& options = {}) {
+      const Encoding::Options& options = {},
+      std::span<const std::pair<EncodingType, float>>
+          runValueEncodingReadFactors = {}) {
     // Estimate the two nested streams produced by RLE:
     //
     //   run lengths: one length per consecutive run, estimated as
     //     FixedBitWidth<uint32_t> over [minRepeat, maxRepeat].
     //   run values: one value per consecutive run. Numeric values are
-    //     estimated as FixedBitWidth over the original value range. String
-    //     values are estimated as Dictionary over the run values.
+    //     estimated as FixedBitWidth over the original value range, plus
+    //     configured ALP/ALPRD for floating-point logical types. String values
+    //     are estimated as Dictionary over the run values.
     const uint64_t runCount = statistics.consecutiveRepeatCount();
     // Run lengths are encoded as a FixedBitWidth child.
     const uint64_t runLengthsEncodingSize =
         FixedBitWidthEncoding<uint32_t>::estimateSize(
             runCount, statistics.minRepeat(), statistics.maxRepeat(), options);
 
-    const uint64_t runValuesEncodingSize =
-        estimateRunValuesSize(runCount, statistics, options);
+    const uint64_t runValuesEncodingSize = estimateRunValuesSize(
+        runCount, statistics, options, runValueEncodingReadFactors);
     const uint64_t outerEncodingSize =
         EncodingPrefix::kFixedPrefixSize + sizeof(uint32_t);
     return outerEncodingSize + runValuesEncodingSize + runLengthsEncodingSize;
   }
+
+ protected:
+  bool rebindImpl(
+      std::string_view data,
+      const std::function<void*(uint32_t)>& stringBufferFactory) final;
 
  private:
   friend class internal::RLEEncodingBase<T, RLEEncoding<T>>;
@@ -652,21 +710,30 @@ class RLEEncoding final : public internal::RLEEncodingBase<T, RLEEncoding<T>> {
   static uint64_t estimateRunValuesSize(
       uint64_t runCount,
       const Statistics<physicalType>& statistics,
-      const Encoding::Options& options) {
+      const Encoding::Options& options,
+      std::span<const std::pair<EncodingType, float>>
+          runValueEncodingReadFactors) {
     if constexpr (isStringType<physicalType>()) {
       return DictionaryEncoding<std::string_view>::estimateSize(
           runCount, statistics, options);
     } else {
-      uint64_t bestSize = FixedBitWidthEncoding<physicalType>::estimateSize(
+      auto bestSize = FixedBitWidthEncoding<physicalType>::estimateSize(
           runCount, statistics, options);
       if constexpr (isFloatingPointType<T>()) {
-        if (options.allowNestedAlpSelection) {
+        for (const auto& candidate : runValueEncodingReadFactors) {
+          const auto encodingType = candidate.first;
+          if (encodingType != EncodingType::ALP &&
+              encodingType != EncodingType::ALPRD) {
+            continue;
+          }
           const auto& runValues = statistics.runValues();
-          if (const auto alpEncodingSize = detail::nestedAlpSize<T>(
-                  std::span<const physicalType>{
-                      runValues.data(), runValues.size()},
-                  options)) {
-            bestSize = std::min(bestSize, *alpEncodingSize);
+          const std::span<const physicalType> values{
+              runValues.data(), runValues.size()};
+          const auto estimate = encodingType == EncodingType::ALP
+              ? ALPEncoding<T>::estimateSize(values, options)
+              : ALPRDEncoding<T>::estimateSize(values, options);
+          if (estimate.has_value()) {
+            bestSize = std::min(bestSize, estimate.value());
           }
         }
       }
@@ -829,6 +896,11 @@ class RLEEncoding<bool> final
     return outerEncodingSize + initialValueSize + runLengthsEncodingSize;
   }
 
+ protected:
+  bool rebindImpl(
+      std::string_view data,
+      const std::function<void*(uint32_t)>& stringBufferFactory) final;
+
  private:
   friend class internal::RLEEncodingBase<bool, RLEEncoding<bool>>;
 
@@ -877,6 +949,37 @@ RLEEncoding<T>::RLEEncoding(
     ensureValues();
   }
   this->reset();
+}
+
+template <typename T>
+bool RLEEncoding<T>::rebindImpl(
+    std::string_view data,
+    const std::function<void*(uint32_t)>& stringBufferFactory) {
+  this->rebindRunLengths(data, stringBufferFactory);
+  std::unique_ptr<Encoding> valuesEncoding;
+  if (dictValues_ != nullptr) {
+    valuesEncoding = dictValues_->releaseEncoding();
+  } else if (values_ != nullptr) {
+    valuesEncoding = values_->releaseEncoding();
+  } else {
+    valuesEncoding = std::move(valuesEncoding_);
+  }
+  values_.reset();
+  dictValues_.reset();
+  alphabet_ = nullptr;
+  pendingSkips_ = 0;
+  currentIndex_ = 0;
+  const char* valuesStart = this->getValuesStart();
+  valuesEncoding_ = this->rebindChild(
+      {valuesStart,
+       static_cast<size_t>(data.data() + data.size() - valuesStart)},
+      stringBufferFactory,
+      std::move(valuesEncoding));
+  if (!isStringType<physicalType>() || !valuesEncoding_->dictionaryEnabled()) {
+    ensureValues();
+  }
+  this->reset();
+  return true;
 }
 
 // Advances to the next run value in flat (non-dict) mode by setting
@@ -1030,7 +1133,7 @@ void RLEEncoding<T>::bulkScan(
         vector_size_t numRows;
         if constexpr (kScatterValues) {
           auto end = selectedRowIndex + numInRun;
-          if (FOLLY_UNLIKELY(end == numSelected)) {
+          if (end == numSelected) [[unlikely]] {
             numRows = visitor.numRows() - visitor.rowIndex();
           } else {
             numRows = scatterRows[end] - visitor.rowIndex();
@@ -1053,7 +1156,7 @@ void RLEEncoding<T>::bulkScan(
       currentRow += consumed;
       selectedRowIndex += numInRun;
     }
-    if (FOLLY_UNLIKELY(selectedRowIndex == numSelected)) {
+    if (selectedRowIndex == numSelected) [[unlikely]] {
       break;
     }
     currentRow += this->copiesRemaining_;

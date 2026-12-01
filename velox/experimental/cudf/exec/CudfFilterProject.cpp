@@ -20,6 +20,7 @@
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Validation.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
+#include "velox/experimental/cudf/expression/AstUtils.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
 
@@ -28,6 +29,8 @@
 #include "velox/expression/ExprOptimizer.h"
 
 #include <cudf/aggregation.hpp>
+#include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/unary.hpp>
@@ -57,7 +60,7 @@ bool checkAddIdentityProjection(
     const core::TypedExprPtr& projection,
     const RowTypePtr& inputType,
     column_index_t outputChannel,
-    std::vector<exec::IdentityProjection>& identityProjections) {
+    std::vector<IdentityProjection>& identityProjections) {
   if (auto field = core::TypedExprs::asFieldAccess(projection)) {
     const auto& inputs = field->inputs();
     if (inputs.empty() ||
@@ -137,6 +140,12 @@ CudfFilterProject::CudfFilterProject(
   }
 }
 
+bool isConstantProjectionOverZeroColumns(
+    const RowTypePtr& inputType,
+    const core::TypedExprPtr& projection) {
+  return inputType->size() == 0 && projection->isConstantKind();
+}
+
 void CudfFilterProject::initialize() {
   Operator::initialize();
 
@@ -151,6 +160,25 @@ void CudfFilterProject::initialize() {
 
     for (column_index_t i = 0; i < project_->projections().size(); i++) {
       auto& projection = project_->projections()[i];
+      if (isConstantProjectionOverZeroColumns(inputType, projection)) {
+        // There is no input column to size an expression result from, so the
+        // constant is kept as a scalar and filled to the row count of each
+        // batch in project(). The scalar is cast once to the type the pipeline
+        // carries, e.g. INT64 for an INTERVAL DAY TO SECOND duration.
+        auto scalar =
+            makeScalarFromConstantExpr(projection, operatorCtx_->pool());
+        const auto type = veloxToCudfDataType(projection->type());
+        if (scalar->type() != type) {
+          auto stream = getDefaultStreamForCurrentThread();
+          auto column =
+              cudf::make_column_from_scalar(*scalar, 1, stream, tempMrs());
+          column = cudf::cast(column->view(), type, stream, tempMrs());
+          scalar = cudf::get_element(column->view(), 0, stream, tempMrs());
+          stream.sync();
+        }
+        constantProjections_.emplace_back(i, std::move(scalar));
+        continue;
+      }
       bool identityProjection = checkAddIdentityProjection(
           projection, inputType, i, identityProjections_);
       if (!identityProjection) {
@@ -190,7 +218,10 @@ void CudfFilterProject::initialize() {
   const auto optimizeAndCompile =
       [inputType, queryCtx, pool](const core::TypedExprPtr& expr) {
         return createCudfExpression(
-            expression::optimize(expr, queryCtx, pool), inputType, pool);
+            expression::optimize(expr, queryCtx, pool),
+            inputType,
+            pool,
+            queryCtx->queryConfig());
       };
   if (hasFilter_) {
     // First expr is Filter, rest are Project.
@@ -237,7 +268,7 @@ RowVectorPtr CudfFilterProject::doGetOutput() {
   if (!inputTableColumns.empty()) {
     outputSize = inputTableColumns.front()->size();
   }
-  auto outputColumns = project(inputTableColumns, stream);
+  auto outputColumns = project(inputTableColumns, outputSize, stream);
 
   auto outputTable = std::make_unique<cudf::table>(std::move(outputColumns));
   auto const numColumns = outputTable->num_columns();
@@ -278,7 +309,7 @@ void CudfFilterProject::filter(
         *cudf::make_all_aggregation<cudf::reduce_aggregation>(),
         cudf::data_type(cudf::type_id::BOOL8),
         stream,
-        get_temp_mr());
+        tempMrs());
     using ScalarType = cudf::scalar_type_t<bool>;
     auto result = static_cast<ScalarType*>(isAllTrue.get());
     // If filter is not all true, apply the filter
@@ -288,13 +319,14 @@ void CudfFilterProject::filter(
     auto filterTable =
         std::make_unique<cudf::table>(std::move(inputTableColumns));
     auto filteredTable = cudf::apply_retention_mask(
-        *filterTable, filterColumnView, stream, get_output_mr());
+        *filterTable, filterColumnView, stream, withTempMr(get_output_mr()));
     inputTableColumns = filteredTable->release();
   }
 }
 
 std::vector<std::unique_ptr<cudf::column>> CudfFilterProject::project(
     std::vector<std::unique_ptr<cudf::column>>& inputTableColumns,
+    cudf::size_type numRows,
     cuda::stream_ref stream) {
   std::vector<cudf::column_view> inputViews;
   inputViews.reserve(inputTableColumns.size());
@@ -309,6 +341,11 @@ std::vector<std::unique_ptr<cudf::column>> CudfFilterProject::project(
 
   // Rearrange columns to match outputType_
   std::vector<std::unique_ptr<cudf::column>> outputColumns(outputType_->size());
+  // Constant projections of a zero-column input.
+  for (const auto& [outputChannel, scalar] : constantProjections_) {
+    outputColumns[outputChannel] = cudf::make_column_from_scalar(
+        *scalar, numRows, stream, withTempMr(get_output_mr()));
+  }
   // computed resultProjections
   for (int i = 0; i < resultProjections_.size(); i++) {
     auto& columnOrView = columns[i];
@@ -320,7 +357,8 @@ std::vector<std::unique_ptr<cudf::column>> CudfFilterProject::project(
       // Materialize the column_view into an owned column
       auto view = std::get<cudf::column_view>(columnOrView);
       outputColumns[resultProjections_[i].outputChannel] =
-          std::make_unique<cudf::column>(view, stream, get_output_mr());
+          std::make_unique<cudf::column>(
+              view, stream, withTempMr(get_output_mr()));
     }
   }
 
@@ -341,7 +379,9 @@ std::vector<std::unique_ptr<cudf::column>> CudfFilterProject::project(
     } else {
       // Otherwise, copy the column and decrement the count
       outputColumns[identity.outputChannel] = std::make_unique<cudf::column>(
-          *inputTableColumns[identity.inputChannel], stream, get_output_mr());
+          *inputTableColumns[identity.inputChannel],
+          stream,
+          withTempMr(get_output_mr()));
     }
     VELOX_CHECK_GT(inputChannelCount[identity.inputChannel], 0);
     inputChannelCount[identity.inputChannel]--;

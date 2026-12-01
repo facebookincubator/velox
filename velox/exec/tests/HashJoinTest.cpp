@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include <functional>
+
 #include <re2/re2.h>
 
 #include <fmt/format.h>
@@ -26,6 +28,7 @@
 #include "velox/exec/HashBuild.h"
 #include "velox/exec/HashJoinBridge.h"
 #include "velox/exec/HashProbe.h"
+#include "velox/exec/HashProbeStatNames.h"
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/OperatorUtils.h"
 #include "velox/exec/PlanNodeStats.h"
@@ -36,7 +39,9 @@
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/exec/tests/utils/VectorTestUtil.h"
 #include "velox/type/tests/utils/CustomTypesForTesting.h"
+#include "velox/vector/FlatMapVector.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
+#include "velox/vector/tests/utils/VectorAssertions.h"
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec::test;
@@ -132,6 +137,307 @@ TEST_P(MultiThreadedHashJoinTest, testJoinWithSpillenabledCancellation) {
       .referenceQuery(
           "SELECT t_k0, t_data, u_k0, u_data FROM t, u WHERE t.t_k0 = u.u_k0")
       .run();
+}
+
+TEST_P(MultiThreadedHashJoinTest, spillEnabledJoinWithPartialLimit) {
+  if (parallelBuildSideRowsEnabled_) {
+    GTEST_SKIP();
+  }
+
+  auto probeVector = makeNamedRowVector(
+      "t_key", makeFlatVector<int64_t>(1'000, [](auto row) { return row; }));
+  auto buildVector = makeNamedRowVector(
+      "u_key", makeFlatVector<int64_t>(999, [](auto row) { return row; }));
+
+  PlanBuilder builder;
+  auto plan = builder.newPlan()
+                  .values(probeVector)
+                  .localPartition({"t_key"})
+                  .hashJoin(
+                      "t_key = u_key",
+                      builder.newPlan().values(buildVector).planNode(),
+                      {"t_key", "match"},
+                      core::JoinType::kLeftSemiProject,
+                      true)
+                  .filter("not(match)")
+                  .project({"t_key"})
+                  .limit(0, 1, true)
+                  .planNode();
+
+  for (const auto injectSpill : {false, true}) {
+    SCOPED_TRACE(fmt::format("injectSpill: {}", injectSpill));
+    TestScopedSpillInjection scopedSpillInjection(injectSpill ? 100 : 0);
+    auto spillDirectory = TempDirectoryPath::create();
+    auto task = AssertQueryBuilder(plan)
+                    .maxDrivers(numDrivers_)
+                    .spillDirectory(spillDirectory->getPath())
+                    .config(core::QueryConfig::kSpillEnabled, "true")
+                    .config(core::QueryConfig::kJoinSpillEnabled, "true")
+                    .config(core::QueryConfig::kMaxSpillLevel, 2)
+                    .config(core::QueryConfig::kSpillWriteBufferSize, 0)
+                    .assertResults(makeNamedRowVector(
+                        "t_key", makeFlatVector<int64_t>({999})));
+    if (injectSpill) {
+      ASSERT_GT(taskSpilledStats(*task).first.spilledPartitions, 0);
+    }
+  }
+}
+
+TEST_P(MultiThreadedHashJoinTest, partialLimitClosesLastProber) {
+  if (numDrivers_ == 1) {
+    GTEST_SKIP();
+  }
+
+  auto probeVector = makeNamedRowVector("t_key", makeFlatVector<int64_t>({-1}));
+  auto buildVector = makeNamedRowVector(
+      "u_key", makeFlatVector<int64_t>(1'000, [](auto row) { return row; }));
+
+  PlanBuilder builder;
+  auto plan = builder.newPlan()
+                  .values(probeVector)
+                  .localPartition({"t_key"})
+                  .hashJoin(
+                      "t_key = u_key",
+                      builder.newPlan().values(buildVector).planNode(),
+                      {"u_key"},
+                      core::JoinType::kRight)
+                  .limit(0, 1, true)
+                  .planNode();
+
+  const std::vector<bool> injectSpills = parallelBuildSideRowsEnabled_
+      ? std::vector<bool>{false}
+      : std::vector<bool>{false, true};
+  for (const auto injectSpill : injectSpills) {
+    SCOPED_TRACE(fmt::format("injectSpill: {}", injectSpill));
+    TestScopedSpillInjection scopedSpillInjection(injectSpill ? 100 : 0);
+    AssertQueryBuilder queryBuilder(plan);
+    queryBuilder.maxDrivers(numDrivers_);
+    auto spillDirectory = TempDirectoryPath::create();
+    if (parallelBuildSideRowsEnabled_) {
+      queryBuilder.config(
+          core::QueryConfig::kParallelOutputJoinBuildRowsEnabled, "true");
+    } else {
+      queryBuilder.spillDirectory(spillDirectory->getPath())
+          .config(core::QueryConfig::kSpillEnabled, "true")
+          .config(core::QueryConfig::kJoinSpillEnabled, "true")
+          .config(core::QueryConfig::kMaxSpillLevel, 2)
+          .config(core::QueryConfig::kSpillWriteBufferSize, 0);
+    }
+
+    std::shared_ptr<Task> task;
+    auto result = queryBuilder.copyResults(pool_.get(), task);
+    ASSERT_EQ(result->size(), 1);
+    auto* buildKeys = result->childAt(0)->as<SimpleVector<int64_t>>();
+    ASSERT_FALSE(buildKeys->isNullAt(0));
+    EXPECT_GE(buildKeys->valueAt(0), 0);
+    EXPECT_LT(buildKeys->valueAt(0), 1'000);
+    if (injectSpill) {
+      ASSERT_GT(taskSpilledStats(*task).first.spilledPartitions, 0);
+    }
+  }
+}
+
+TEST_P(MultiThreadedHashJoinTest, partialLimitClosesProbeBeforeBarrier) {
+  if (numDrivers_ == 1) {
+    GTEST_SKIP();
+  }
+
+  constexpr vector_size_t kBatchSize = 10;
+  constexpr vector_size_t kNumBatches = 100;
+  constexpr vector_size_t kNumBuildRows = kBatchSize * kNumBatches;
+  auto buildVector = makeNamedRowVector(
+      "u_key",
+      makeFlatVector<int64_t>(kNumBuildRows, [](auto row) { return row; }));
+
+  struct TestParam {
+    core::JoinType joinType;
+    bool allProbeRowsMatch;
+    bool injectSpill;
+
+    std::string debugString() const {
+      return fmt::format(
+          "joinType: {}, allProbeRowsMatch: {}, injectSpill: {}",
+          core::JoinTypeName::toName(joinType),
+          allProbeRowsMatch,
+          injectSpill);
+    }
+  };
+
+  std::vector<TestParam> testParams{
+      {core::JoinType::kRight, false, false},
+      {core::JoinType::kRight, true, false},
+      {core::JoinType::kFull, false, false},
+      {core::JoinType::kFull, true, false},
+  };
+  if (!parallelBuildSideRowsEnabled_) {
+    testParams.insert(
+        testParams.end(),
+        {
+            {core::JoinType::kRight, false, true},
+            {core::JoinType::kRight, true, true},
+            {core::JoinType::kFull, false, true},
+            {core::JoinType::kFull, true, true},
+        });
+  }
+
+  for (const auto& testParam : testParams) {
+    SCOPED_TRACE(testParam.debugString());
+    std::vector<RowVectorPtr> probeVectors;
+    probeVectors.reserve(kNumBatches);
+    for (vector_size_t batch = 0; batch < kNumBatches; ++batch) {
+      probeVectors.emplace_back(makeRowVector(
+          {"partition_key", "t_key"},
+          {makeConstant<int64_t>(0, kBatchSize),
+           makeFlatVector<int64_t>(kBatchSize, [&](auto row) {
+             const auto key = batch * kBatchSize + row;
+             return testParam.allProbeRowsMatch || key < kBatchSize
+                 ? key
+                 : key + kNumBuildRows;
+           })}));
+    }
+
+    PlanBuilder builder;
+    auto plan = builder.newPlan()
+                    .values(probeVectors)
+                    // Send all probe input to one driver so that this driver
+                    // closes early while its peers wait at the barrier.
+                    .localPartition({"partition_key"})
+                    .hashJoin(
+                        "t_key = u_key",
+                        builder.newPlan().values(buildVector).planNode(),
+                        {"t_key", "u_key"},
+                        testParam.joinType)
+                    .limit(0, 5, true)
+                    .planNode();
+
+    createDuckDbTable("t", probeVectors);
+    createDuckDbTable("u", {buildVector});
+    const auto fullResults = duckDbQueryRunner_.execute(
+        fmt::format(
+            "SELECT t.t_key, u.u_key FROM t {} JOIN u "
+            "ON t.t_key = u.u_key",
+            testParam.joinType == core::JoinType::kRight ? "RIGHT"
+                                                         : "FULL OUTER"),
+        plan->outputType());
+
+    TestScopedSpillInjection scopedSpillInjection(
+        testParam.injectSpill ? 100 : 0);
+    AssertQueryBuilder queryBuilder(plan);
+    queryBuilder.maxDrivers(numDrivers_);
+    auto spillDirectory = TempDirectoryPath::create();
+    if (parallelBuildSideRowsEnabled_) {
+      queryBuilder.config(
+          core::QueryConfig::kParallelOutputJoinBuildRowsEnabled, "true");
+    } else {
+      queryBuilder.spillDirectory(spillDirectory->getPath())
+          .config(core::QueryConfig::kSpillEnabled, "true")
+          .config(core::QueryConfig::kJoinSpillEnabled, "true")
+          .config(core::QueryConfig::kMaxSpillLevel, 2)
+          .config(core::QueryConfig::kSpillWriteBufferSize, 0);
+    }
+
+    std::shared_ptr<Task> task;
+    auto result = queryBuilder.copyResults(pool_.get(), task);
+    ASSERT_GT(result->size(), 0);
+    ASSERT_LE(result->size(), 5 * numDrivers_);
+
+    auto remainingExpected = fullResults;
+    const auto actualRows =
+        velox::test::VectorAssertions::toVariantRows(result);
+    for (vector_size_t row = 0; row < actualRows.size(); ++row) {
+      const auto expectedIt = remainingExpected.find(actualRows[row]);
+      ASSERT_NE(expectedIt, remainingExpected.end())
+          << "Unexpected result row: " << result->toString(row);
+      remainingExpected.erase(expectedIt);
+    }
+
+    if (testParam.injectSpill) {
+      ASSERT_GT(taskSpilledStats(*task).first.spilledPartitions, 0);
+    }
+  }
+}
+
+TEST_P(MultiThreadedHashJoinTest, partialLimitClosesProbeBetweenSpillRounds) {
+  if (numDrivers_ == 1 || parallelBuildSideRowsEnabled_) {
+    GTEST_SKIP();
+  }
+
+  auto probeVector = makeNamedRowVector(
+      "t_key", makeFlatVector<int64_t>(500, [](auto row) { return row * 2; }));
+  auto buildVector = makeNamedRowVector(
+      "u_key", makeFlatVector<int64_t>(1'000, [](auto row) { return row; }));
+  createDuckDbTable("t", {probeVector});
+  createDuckDbTable("u", {buildVector});
+
+  for (const auto joinType :
+       {core::JoinType::kRightAnti,
+        core::JoinType::kRightSemiFilter,
+        core::JoinType::kRightSemiProject}) {
+    SCOPED_TRACE(
+        fmt::format("joinType: {}", core::JoinTypeName::toName(joinType)));
+
+    std::vector<std::string> outputLayout{"u_key"};
+    std::string referenceSql;
+    if (joinType == core::JoinType::kRightAnti) {
+      referenceSql =
+          "SELECT u.u_key FROM u WHERE NOT EXISTS "
+          "(SELECT 1 FROM t WHERE t.t_key = u.u_key)";
+    } else if (joinType == core::JoinType::kRightSemiFilter) {
+      referenceSql =
+          "SELECT u.u_key FROM u WHERE EXISTS "
+          "(SELECT 1 FROM t WHERE t.t_key = u.u_key)";
+    } else {
+      outputLayout.emplace_back("match");
+      referenceSql =
+          "SELECT u.u_key, EXISTS "
+          "(SELECT 1 FROM t WHERE t.t_key = u.u_key) FROM u";
+    }
+
+    PlanBuilder builder;
+    auto plan = builder.newPlan()
+                    .values(probeVector)
+                    .localPartition({"t_key"})
+                    .hashJoin(
+                        "t_key = u_key",
+                        builder.newPlan().values(buildVector).planNode(),
+                        outputLayout,
+                        joinType)
+                    .limit(0, 5, true)
+                    .planNode();
+    const auto fullResults =
+        duckDbQueryRunner_.execute(referenceSql, plan->outputType());
+
+    TestScopedSpillInjection scopedSpillInjection(100);
+    auto spillDirectory = TempDirectoryPath::create();
+    std::shared_ptr<Task> task;
+    auto result = AssertQueryBuilder(plan)
+                      .maxDrivers(numDrivers_)
+                      .spillDirectory(spillDirectory->getPath())
+                      .config(core::QueryConfig::kSpillEnabled, "true")
+                      .config(core::QueryConfig::kJoinSpillEnabled, "true")
+                      .config(core::QueryConfig::kMaxSpillLevel, 2)
+                      .config(core::QueryConfig::kSpillWriteBufferSize, 0)
+                      .copyResults(pool_.get(), task);
+    ASSERT_GT(result->size(), 0);
+    ASSERT_LE(result->size(), 5 * numDrivers_);
+
+    auto remainingExpected = fullResults;
+    const auto actualRows =
+        velox::test::VectorAssertions::toVariantRows(result);
+    for (vector_size_t row = 0; row < actualRows.size(); ++row) {
+      const auto expectedIt = remainingExpected.find(actualRows[row]);
+      ASSERT_NE(expectedIt, remainingExpected.end())
+          << "Unexpected result row: " << result->toString(row);
+      remainingExpected.erase(expectedIt);
+    }
+
+    const auto spillStats = taskSpilledStats(*task);
+    ASSERT_GT(spillStats.first.spilledPartitions, 0);
+    ASSERT_GT(spillStats.second.spilledRows, 0);
+    if (joinType != core::JoinType::kRightAnti) {
+      EXPECT_GT(result->size(), 5);
+    }
+  }
 }
 
 TEST_P(MultiThreadedHashJoinTest, emptyBuild) {
@@ -511,20 +817,17 @@ TEST_P(MultiThreadedHashJoinTest, nullAsValueAntiJoin) {
       {makeNullableFlatVector<int32_t>({1, 2}),
        makeNullableFlatVector<int32_t>({std::nullopt, 4})});
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({probeVector})
-          .hashJoin(
-              {"c0", "c1"},
-              {"u0", "u1"},
-              PlanBuilder(planNodeIdGenerator).values({buildVector}).planNode(),
-              "",
-              {"c0", "c1"},
-              core::JoinType::kAnti,
-              /*nullAware=*/false,
-              /*nullAsValue=*/true)
-          .planNode();
+  PlanBuilder builder;
+  auto plan = builder.newPlan()
+                  .values(probeVector)
+                  .hashJoin(
+                      "c0 = u0 AND c1 = u1",
+                      builder.newPlan().values(buildVector).planNode(),
+                      {"c0", "c1"},
+                      core::JoinType::kAnti,
+                      /*nullAware=*/false,
+                      /*nullAsValue=*/true)
+                  .planNode();
   AssertQueryBuilder(plan).assertResults(makeRowVector(
       {"c0", "c1"},
       {makeNullableFlatVector<int32_t>({2}),
@@ -544,20 +847,17 @@ TEST_P(MultiThreadedHashJoinTest, nullAsValueSemiJoin) {
       {makeNullableFlatVector<int32_t>({1, 2}),
        makeNullableFlatVector<int32_t>({std::nullopt, 4})});
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({probeVector})
-          .hashJoin(
-              {"c0", "c1"},
-              {"u0", "u1"},
-              PlanBuilder(planNodeIdGenerator).values({buildVector}).planNode(),
-              "",
-              {"c0", "c1"},
-              core::JoinType::kLeftSemiFilter,
-              /*nullAware=*/false,
-              /*nullAsValue=*/true)
-          .planNode();
+  PlanBuilder builder;
+  auto plan = builder.newPlan()
+                  .values(probeVector)
+                  .hashJoin(
+                      "c0 = u0 AND c1 = u1",
+                      builder.newPlan().values(buildVector).planNode(),
+                      {"c0", "c1"},
+                      core::JoinType::kLeftSemiFilter,
+                      /*nullAware=*/false,
+                      /*nullAsValue=*/true)
+                  .planNode();
   AssertQueryBuilder(plan).assertResults(makeRowVector(
       {"c0", "c1"},
       {makeNullableFlatVector<int32_t>({1}),
@@ -1210,29 +1510,25 @@ TEST_P(MultiThreadedHashJoinTest, semiFilterOverLazyVectors) {
         });
   });
 
-  std::shared_ptr<TempFilePath> probeFile = TempFilePath::create();
-  writeToFile(probeFile->getPath(), probeVectors);
+  auto probeFile = writeToFile(probeVectors);
 
-  std::shared_ptr<TempFilePath> buildFile = TempFilePath::create();
-  writeToFile(buildFile->getPath(), buildVectors);
+  auto buildFile = writeToFile(buildVectors);
 
   createDuckDbTable("t", probeVectors);
   createDuckDbTable("u", buildVectors);
 
   core::PlanNodeId probeScanId;
   core::PlanNodeId buildScanId;
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan = PlanBuilder(planNodeIdGenerator)
-                  .tableScan(asRowType(probeVectors[0]->type()))
+  PlanBuilder builder;
+  auto plan = builder.newPlan()
+                  .tableScan(probeVectors[0]->rowType())
                   .capturePlanNodeId(probeScanId)
                   .hashJoin(
-                      {"t0"},
-                      {"u0"},
-                      PlanBuilder(planNodeIdGenerator)
-                          .tableScan(asRowType(buildVectors[0]->type()))
+                      "t0 = u0",
+                      builder.newPlan()
+                          .tableScan(buildVectors[0]->rowType())
                           .capturePlanNodeId(buildScanId)
                           .planNode(),
-                      "",
                       {"t0", "t1"},
                       core::JoinType::kLeftSemiFilter)
                   .planNode();
@@ -1257,21 +1553,22 @@ TEST_P(MultiThreadedHashJoinTest, semiFilterOverLazyVectors) {
       .run();
 
   // With extra filter.
-  planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  plan = PlanBuilder(planNodeIdGenerator)
-             .tableScan(asRowType(probeVectors[0]->type()))
+  plan = builder.newPlan()
+             .tableScan(probeVectors[0]->rowType())
              .capturePlanNodeId(probeScanId)
              .hashJoin(
-                 {"t0"},
-                 {"u0"},
-                 PlanBuilder(planNodeIdGenerator)
-                     .tableScan(asRowType(buildVectors[0]->type()))
+                 "t0 = u0 AND (t1 + u1) % 3 = 0",
+                 builder.newPlan()
+                     .tableScan(buildVectors[0]->rowType())
                      .capturePlanNodeId(buildScanId)
                      .planNode(),
-                 "(t1 + u1) % 3 = 0",
                  {"t0", "t1"},
                  core::JoinType::kLeftSemiFilter)
              .planNode();
+  splitPaths = {
+      {probeScanId, {probeFile->getPath()}},
+      {buildScanId, {buildFile->getPath()}},
+  };
 
   HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
       .planNode(plan)
@@ -1370,23 +1667,82 @@ TEST_P(MultiThreadedHashJoinTest, nullAwareAntiJoin) {
   }
 }
 
+TEST_P(HashJoinTest, spillFlatMapsOnProbeSide) {
+  std::vector<RowVectorPtr> maps;
+  std::vector<RowVectorPtr> flatMaps;
+  for (auto i = 0; i < 4; ++i) {
+    auto keys = makeFlatVector<int64_t>(
+        1'000, [i](auto row) { return (row + i) % 97; });
+    auto map = makeMapVector<int32_t, int64_t>(
+        1'000,
+        [](auto row) { return row % 5; },
+        [](auto index) { return index % 5; },
+        [i](auto index) { return index * 10 + i; },
+        nullEvery(7));
+    maps.push_back(makeRowVector({keys, map}));
+    flatMaps.push_back(
+        makeRowVector({keys, FlatMapVector::fromMapVector(*map)}));
+  }
+  auto build = makeRowVector(
+      {"u0"}, {makeFlatVector<int64_t>(97, [](auto row) { return row; })});
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+
+  const auto runWithSpill = [&](const std::vector<RowVectorPtr>& input,
+                                std::shared_ptr<Task>& task) {
+    const auto spillDirectory = TempDirectoryPath::create();
+    TestScopedSpillInjection scopedSpillInjection(100);
+    return AssertQueryBuilder(PlanBuilder(planNodeIdGenerator)
+                                  .values(input)
+                                  .hashJoin(
+                                      {"c0"},
+                                      {"u0"},
+                                      PlanBuilder(planNodeIdGenerator)
+                                          .values({build})
+                                          .planNode(),
+                                      "",
+                                      {"c0", "c1", "u0"})
+                                  .planNode())
+        .spillDirectory(spillDirectory->getPath())
+        .config(core::QueryConfig::kSpillEnabled, true)
+        .config(core::QueryConfig::kJoinSpillEnabled, true)
+        .maxDrivers(1)
+        .results(task);
+  };
+
+  std::shared_ptr<Task> mapTask;
+  const auto expected = runWithSpill(maps, mapTask);
+  std::shared_ptr<Task> flatMapTask;
+  const auto flatMapResults = runWithSpill(flatMaps, flatMapTask);
+  ASSERT_GT(taskSpilledStats(*flatMapTask).second.spilledBytes, 0);
+
+  std::vector<RowVectorPtr> results;
+  for (const auto& batch : flatMapResults) {
+    ASSERT_EQ(
+        batch->childAt(1)->wrappedVector()->encoding(),
+        VectorEncoding::Simple::FLAT_MAP);
+    auto result =
+        BaseVector::create<RowVector>(batch->type(), batch->size(), pool());
+    result->copy(batch.get(), 0, 0, batch->size());
+    results.push_back(std::move(result));
+  }
+  assertEqualResults(expected, results);
+}
+
 TEST_P(HashJoinTest, nullAwareRightAntiJoinIsRejected) {
   // Right anti join supports only the regular (NOT EXISTS) semantic. Requesting
   // the null-aware flag is rejected at plan construction.
-  auto probeVector = makeRowVector(
-      {"t0"}, {makeFlatVector<int32_t>(10, [](auto row) { return row; })});
-  auto buildVector = makeRowVector(
-      {"u0"}, {makeFlatVector<int32_t>(10, [](auto row) { return row; })});
+  auto probeVector = makeNamedRowVector(
+      "t0", makeFlatVector<int32_t>(10, [](auto row) { return row; }));
+  auto buildVector = makeNamedRowVector(
+      "u0", makeFlatVector<int32_t>(10, [](auto row) { return row; }));
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  PlanBuilder builder;
   VELOX_ASSERT_THROW(
-      PlanBuilder(planNodeIdGenerator)
-          .values({probeVector})
+      builder.newPlan()
+          .values(probeVector)
           .hashJoin(
-              {"t0"},
-              {"u0"},
-              PlanBuilder(planNodeIdGenerator).values({buildVector}).planNode(),
-              /*filter=*/"",
+              "t0 = u0",
+              builder.newPlan().values(buildVector).planNode(),
               {"u0"},
               core::JoinType::kRightAnti,
               /*nullAware=*/true)
@@ -1619,7 +1975,7 @@ TEST_P(MultiThreadedHashJoinTest, nullAwareAntiJoinWithFilterOnNullableColumn) {
           {"t0", "t1"},
           {
               makeFlatVector<int32_t>(200, [](auto row) { return row % 11; }),
-              makeFlatVector<int32_t>(200, folly::identity, nullEvery(97)),
+              makeFlatVector<int32_t>(200, std::identity{}, nullEvery(97)),
           });
     });
     auto buildVectors = makeBatches(3, [&](int32_t /*unused*/) {
@@ -1627,7 +1983,7 @@ TEST_P(MultiThreadedHashJoinTest, nullAwareAntiJoinWithFilterOnNullableColumn) {
           {"u0", "u1"},
           {
               makeFlatVector<int32_t>(234, [](auto row) { return row % 5; }),
-              makeFlatVector<int32_t>(234, folly::identity, nullEvery(91)),
+              makeFlatVector<int32_t>(234, std::identity{}, nullEvery(91)),
           });
     });
     HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
@@ -1669,7 +2025,7 @@ TEST_P(MultiThreadedHashJoinTest, nullAwareAntiJoinWithFilterOnNullableColumn) {
           {
               makeFlatVector<int32_t>(
                   200, [](auto row) { return row % 11; }, nullEvery(23)),
-              makeFlatVector<int32_t>(200, folly::identity, nullEvery(29)),
+              makeFlatVector<int32_t>(200, std::identity{}, nullEvery(29)),
           });
     });
     auto buildVectors = makeBatches(3, [&](int32_t /*unused*/) {
@@ -1678,7 +2034,7 @@ TEST_P(MultiThreadedHashJoinTest, nullAwareAntiJoinWithFilterOnNullableColumn) {
           {
               makeFlatVector<int32_t>(
                   234, [](auto row) { return row % 5; }, nullEvery(31)),
-              makeFlatVector<int32_t>(234, folly::identity, nullEvery(37)),
+              makeFlatVector<int32_t>(234, std::identity{}, nullEvery(37)),
           });
     });
     HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
@@ -1947,12 +2303,12 @@ TEST_P(HashJoinTest, bloomFilterLocalProbe) {
 
   constexpr auto numRows = 10'000 + VectorHasher::kMaxDistinct;
   auto probe =
-      makeRowVector({"t_k0"}, {makeFlatVector<int64_t>(numRows, [](auto row) {
-                      return row * 1'000 + 1;
-                    })});
-  auto build = makeRowVector(
-      {"u_k0"},
-      {makeFlatVector<int64_t>(numRows, [](auto row) { return row * 1'000; })});
+      makeNamedRowVector("t_k0", makeFlatVector<int64_t>(numRows, [](auto row) {
+                           return row * 1'000 + 1;
+                         }));
+  auto build = makeNamedRowVector(
+      "u_k0",
+      makeFlatVector<int64_t>(numRows, [](auto row) { return row * 1'000; }));
 
   for (const auto& testCase : testCases) {
     SCOPED_TRACE(testCase.name);
@@ -1961,10 +2317,10 @@ TEST_P(HashJoinTest, bloomFilterLocalProbe) {
     HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
         .numDrivers(1)
         .injectSpill(true)
-        .probeType(asRowType(probe->type()))
+        .probeType(probe->rowType())
         .probeKeys({"t_k0"})
         .probeVectors({probe})
-        .buildType(asRowType(build->type()))
+        .buildType(build->rowType())
         .buildKeys({"u_k0"})
         .buildVectors({build})
         .joinType(testCase.joinType)
@@ -1977,11 +2333,15 @@ TEST_P(HashJoinTest, bloomFilterLocalProbe) {
         .verifier([&](const std::shared_ptr<Task>& task, bool hasSpill) {
           const auto testedRows =
               getOperatorRuntimeStats(
-                  task, 1, std::string(HashProbe::kBloomFilterTestedRows))
+                  task,
+                  1,
+                  std::string(HashProbeStatNames::kBloomFilterTestedRows))
                   .sum;
           const auto acceptedRows =
               getOperatorRuntimeStats(
-                  task, 1, std::string(HashProbe::kBloomFilterAcceptedRows))
+                  task,
+                  1,
+                  std::string(HashProbeStatNames::kBloomFilterAcceptedRows))
                   .sum;
           if (hasSpill) {
             verifiedSpillRun = true;
@@ -2037,10 +2397,10 @@ TEST_P(HashJoinTest, bloomFilterLocalProbeInt32Keys) {
   HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
       .numDrivers(1)
       .injectSpill(false)
-      .probeType(asRowType(probe->type()))
+      .probeType(probe->rowType())
       .probeKeys({"t_k0", "t_k1"})
       .probeVectors({probe})
-      .buildType(asRowType(build->type()))
+      .buildType(build->rowType())
       .buildKeys({"u_k0", "u_k1"})
       .buildVectors({build})
       .joinType(core::JoinType::kLeft)
@@ -2056,11 +2416,15 @@ TEST_P(HashJoinTest, bloomFilterLocalProbeInt32Keys) {
         ASSERT_FALSE(hasSpill);
         const auto testedRows =
             getOperatorRuntimeStats(
-                task, 1, std::string(HashProbe::kBloomFilterTestedRows))
+                task,
+                1,
+                std::string(HashProbeStatNames::kBloomFilterTestedRows))
                 .sum;
         const auto acceptedRows =
             getOperatorRuntimeStats(
-                task, 1, std::string(HashProbe::kBloomFilterAcceptedRows))
+                task,
+                1,
+                std::string(HashProbeStatNames::kBloomFilterAcceptedRows))
                 .sum;
         EXPECT_EQ(testedRows, numRows);
         EXPECT_GE(acceptedRows, numRows * 50 / 100);
@@ -2101,27 +2465,27 @@ TEST_P(HashJoinTest, bypassBloomFilterLocalProbe) {
 
   constexpr int32_t kSampleRows = 100;
   constexpr auto numRows = 10'000 + VectorHasher::kMaxDistinct;
-  auto sampleProbe = makeRowVector(
-      {"t_k0"}, {makeFlatVector<int64_t>(kSampleRows, [](auto row) {
+  auto sampleProbe = makeNamedRowVector(
+      "t_k0", makeFlatVector<int64_t>(kSampleRows, [](auto row) {
         return row * 1'000;
-      })});
-  auto remainingProbe = makeRowVector(
-      {"t_k0"}, {makeFlatVector<int64_t>(numRows - kSampleRows, [](auto row) {
+      }));
+  auto remainingProbe = makeNamedRowVector(
+      "t_k0", makeFlatVector<int64_t>(numRows - kSampleRows, [](auto row) {
         return (row + kSampleRows) * 1'000;
-      })});
-  auto build = makeRowVector(
-      {"u_k0"},
-      {makeFlatVector<int64_t>(numRows, [](auto row) { return row * 1'000; })});
+      }));
+  auto build = makeNamedRowVector(
+      "u_k0",
+      makeFlatVector<int64_t>(numRows, [](auto row) { return row * 1'000; }));
 
   for (const auto& testCase : testCases) {
     SCOPED_TRACE(testCase.name);
     HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
         .numDrivers(1)
         .injectSpill(false)
-        .probeType(asRowType(sampleProbe->type()))
+        .probeType(sampleProbe->rowType())
         .probeKeys({"t_k0"})
         .probeVectors({sampleProbe, remainingProbe})
-        .buildType(asRowType(build->type()))
+        .buildType(build->rowType())
         .buildKeys({"u_k0"})
         .buildVectors({build})
         .joinType(testCase.joinType)
@@ -2137,15 +2501,21 @@ TEST_P(HashJoinTest, bypassBloomFilterLocalProbe) {
           ASSERT_FALSE(hasSpill);
           const auto testedRows =
               getOperatorRuntimeStats(
-                  task, 1, std::string(HashProbe::kBloomFilterTestedRows))
+                  task,
+                  1,
+                  std::string(HashProbeStatNames::kBloomFilterTestedRows))
                   .sum;
           const auto acceptedRows =
               getOperatorRuntimeStats(
-                  task, 1, std::string(HashProbe::kBloomFilterAcceptedRows))
+                  task,
+                  1,
+                  std::string(HashProbeStatNames::kBloomFilterAcceptedRows))
                   .sum;
           const auto bypassed =
               getOperatorRuntimeStats(
-                  task, 1, std::string(HashProbe::kBloomFilterBypassed))
+                  task,
+                  1,
+                  std::string(HashProbeStatNames::kBloomFilterBypassed))
                   .sum;
           EXPECT_EQ(100, testedRows);
           EXPECT_EQ(100, acceptedRows);
@@ -2157,20 +2527,20 @@ TEST_P(HashJoinTest, bypassBloomFilterLocalProbe) {
 
 TEST_P(HashJoinTest, bypassBloomFilterLocalProbeWithoutSampling) {
   constexpr auto numRows = 10'000 + VectorHasher::kMaxDistinct;
-  auto probe = makeRowVector(
-      {"t_k0"},
-      {makeFlatVector<int64_t>(numRows, [](auto row) { return row * 1'000; })});
-  auto build = makeRowVector(
-      {"u_k0"},
-      {makeFlatVector<int64_t>(numRows, [](auto row) { return row * 1'000; })});
+  auto probe = makeNamedRowVector(
+      "t_k0",
+      makeFlatVector<int64_t>(numRows, [](auto row) { return row * 1'000; }));
+  auto build = makeNamedRowVector(
+      "u_k0",
+      makeFlatVector<int64_t>(numRows, [](auto row) { return row * 1'000; }));
 
   HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
       .numDrivers(1)
       .injectSpill(false)
-      .probeType(asRowType(probe->type()))
+      .probeType(probe->rowType())
       .probeKeys({"t_k0"})
       .probeVectors({probe})
-      .buildType(asRowType(build->type()))
+      .buildType(build->rowType())
       .buildKeys({"u_k0"})
       .buildVectors({build})
       .joinType(core::JoinType::kLeft)
@@ -2185,11 +2555,15 @@ TEST_P(HashJoinTest, bypassBloomFilterLocalProbeWithoutSampling) {
         ASSERT_FALSE(hasSpill);
         const auto testedRows =
             getOperatorRuntimeStats(
-                task, 1, std::string(HashProbe::kBloomFilterTestedRows))
+                task,
+                1,
+                std::string(HashProbeStatNames::kBloomFilterTestedRows))
                 .sum;
         const auto acceptedRows =
             getOperatorRuntimeStats(
-                task, 1, std::string(HashProbe::kBloomFilterAcceptedRows))
+                task,
+                1,
+                std::string(HashProbeStatNames::kBloomFilterAcceptedRows))
                 .sum;
         EXPECT_EQ(0, testedRows);
         EXPECT_EQ(0, acceptedRows);

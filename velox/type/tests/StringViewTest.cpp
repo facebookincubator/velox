@@ -14,14 +14,14 @@
  * limitations under the License.
  */
 
+#include <folly/lang/Hint.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <optional>
 #include <sstream>
+#include <tuple>
 
-#include "velox/common/base/SimdUtil.h"
 #include "velox/common/base/tests/GTestUtils.h"
-#include "velox/common/memory/RawVector.h"
-#include "velox/common/time/Timer.h"
 #include "velox/type/Type.h"
 
 namespace facebook::velox {
@@ -51,6 +51,20 @@ TEST(StringView, basic) {
   }
 }
 
+TEST(StringView, emptyZeroesInlinePart) {
+  // Construct an empty string over a full inline string, so that bytes the
+  // constructor leaves unset are nonzero. Keep the compiler from dropping the
+  // full string as a dead store.
+  const std::string dirty(StringView::kInlineSize, '\xff');
+  StringView view(dirty);
+  folly::compiler_must_not_elide(view);
+  new (&view) StringView("", 0);
+
+  // The default constructor zeroes all the bytes.
+  const StringView empty;
+  EXPECT_EQ(std::memcmp(&view, &empty, sizeof(StringView)), 0);
+}
+
 TEST(StringView, comparison) {
   // Differ in prefix.
   EXPECT_LT(StringView(" ab"), StringView("ab"));
@@ -60,6 +74,84 @@ TEST(StringView, comparison) {
   EXPECT_LT(
       StringView("In hoc signo"),
       StringView("in hoc signo vinces, Constantinus"));
+}
+
+int32_t sign(int32_t value) {
+  return (value > 0) - (value < 0);
+}
+
+void testCompare(std::string_view left, std::string_view right) {
+  SCOPED_TRACE(testing::Message() << left << " vs " << right);
+  EXPECT_EQ(
+      sign(StringView(left).compare(StringView(right))),
+      sign(left.compare(right)));
+}
+
+TEST(StringView, compare) {
+  const std::vector<std::pair<std::string, std::string>> pairs = {
+      {"", "a"},
+      {"a", "b"},
+      {"abc", "abd"},
+      {"\xff", "a"},
+      {"ab", "abc"},
+      {"abc", "abcd"},
+      {"abcd", "abcde"},
+      {"ab", std::string("ab\0", 3)},
+      {"abcdef", "abcdeg"},
+      {"abcdef", "abcdefg"},
+      {"abcdefghijkl", "abcdefghijkm"},
+      {"abcdefghijkl", "abcdefghijklm"},
+      {"abcdefghijkz", "abcdefghijklm"},
+      {"abcdXfghijklmnop", "abcdYfghijklmnop"},
+      {"abcdefghijklmnop", "abcdefghijklmnoq"},
+      {"abcdefghijklmnop", "abcdefghijklmnopq"},
+  };
+  for (const auto& [left, right] : pairs) {
+    testCompare(left, right);
+    testCompare(right, left);
+    testCompare(left, left);
+  }
+}
+
+void testComparePrefix(
+    std::string_view left,
+    std::string_view right,
+    std::optional<int32_t> expected) {
+  SCOPED_TRACE(testing::Message() << left << " vs " << right);
+  std::optional<int32_t> actual;
+  if (const auto result = StringView(left).comparePrefix(StringView(right))) {
+    actual = sign(*result);
+  }
+  EXPECT_EQ(actual, expected);
+}
+
+TEST(StringView, comparePrefix) {
+  const std::vector<
+      std::tuple<std::string, std::string, std::optional<int32_t>>>
+      cases = {
+          {"", "", 0},
+          {"", "a", -1},
+          {"a", "b", -1},
+          {"abc", "abd", -1},
+          {"\xff", "a", 1},
+          {"ab", "abc", -1},
+          {"ab", std::string("ab\0", 3), -1},
+          {"abcd", "abcd", 0},
+          {"abcd", "abcde", -1},
+          {"abcX", "abcdefghijklmnop", -1},
+          {"abcde", "abcde", std::nullopt},
+          {"abcdef", "abcdeg", std::nullopt},
+          {"abcdefghijkl", "abcdefghijklm", std::nullopt},
+          {"abcdXfghijklmnop", "abcdYfghijklmnop", std::nullopt},
+      };
+  for (const auto& [left, right, expected] : cases) {
+    testComparePrefix(left, right, expected);
+    testComparePrefix(
+        right,
+        left,
+        expected.has_value() ? std::optional<int32_t>(-*expected)
+                             : std::nullopt);
+  }
 }
 
 TEST(StringView, container) {
@@ -164,27 +256,6 @@ TEST(StringView, negativeSizes) {
   EXPECT_NO_THROW(StringView(nullptr, 0));
 }
 
-int32_t linearSearchSimple(
-    StringView key,
-    const StringView* strings,
-    const int32_t* indices,
-    int32_t numStrings) {
-  if (indices) {
-    for (auto i = 0; i < numStrings; ++i) {
-      if (strings[indices[i]] == key) {
-        return i;
-      }
-    }
-  } else {
-    for (auto i = 0; i < numStrings; ++i) {
-      if (strings[i] == key) {
-        return i;
-      }
-    }
-  }
-  return -1;
-}
-
 TEST(StringView, makeInline) {
   const std::string_view shortString = "hola";
 
@@ -204,111 +275,6 @@ TEST(StringView, makeInline) {
           std::string_view("slightly longer non-inlinable string")),
       "StringView::makeInline() requires an input string that fits inline");
 #endif
-}
-
-TEST(StringView, linearSearch) {
-  constexpr int32_t kSize = 1003;
-  std::vector<raw_vector<char>> data(kSize);
-  std::vector<StringView> stringViews(kSize);
-  // Distinct values with sizes from 0 to 50.
-  for (auto i = 0; i < 1000; ++i) {
-    std::string string = fmt::format("{}-", i);
-    int32_t numRepeats = 1 + i % 10;
-    auto item = string;
-    for (auto repeat = 0; repeat < numRepeats; ++repeat) {
-      string += item;
-    }
-    string.resize(std::min<int32_t>((i >= 50 ? 2 : 0) + string.size(), i % 50));
-    data[i].resize(string.size());
-    if (!string.empty()) {
-      memcpy(data[i].data(), string.data(), string.size());
-    }
-    stringViews[i] = StringView(data[i].data(), data[i].size());
-  }
-  raw_vector<int32_t> indices(kSize);
-  for (auto i = 0; i < kSize; ++i) {
-    indices[i] = 999 - i;
-  }
-
-  uint64_t simdUsec = 0;
-  uint64_t loopUsec = 0;
-  uint64_t simdIndicesUsec = 0;
-  uint64_t loopIndicesUsec = 0;
-  for (auto counter = 0; counter < 10; ++counter) {
-    {
-      MicrosecondTimer t(&simdUsec);
-      EXPECT_EQ(
-          -1,
-          StringView::linearSearch(
-              stringViews[11], stringViews.data(), nullptr, 10));
-      for (auto i = 0; i < kSize; ++i) {
-        auto testIndex = (i * 1) % kSize;
-        auto index = StringView::linearSearch(
-            stringViews[testIndex],
-            stringViews.data(),
-            nullptr,
-            stringViews.size());
-        EXPECT_TRUE(stringViews[testIndex] == stringViews[index]);
-      }
-    }
-    {
-      MicrosecondTimer t(&loopUsec);
-      EXPECT_EQ(
-          -1,
-          linearSearchSimple(stringViews[11], stringViews.data(), nullptr, 10));
-      for (auto i = 0; i < kSize; ++i) {
-        auto testIndex = (i * 1) % kSize;
-        auto index = linearSearchSimple(
-            stringViews[testIndex],
-            stringViews.data(),
-            nullptr,
-            stringViews.size());
-        EXPECT_TRUE(stringViews[testIndex] == stringViews[index]);
-      }
-    }
-
-    {
-      MicrosecondTimer t(&simdIndicesUsec);
-      EXPECT_EQ(
-          -1,
-          StringView::linearSearch(
-              stringViews[indices[11]],
-              stringViews.data(),
-              indices.data(),
-              10));
-      for (auto i = 0; i < kSize; ++i) {
-        auto testIndex = (i * 1) % kSize;
-        auto index = StringView::linearSearch(
-            stringViews[testIndex],
-            stringViews.data(),
-            indices.data(),
-            stringViews.size());
-        EXPECT_TRUE(stringViews[testIndex] == stringViews[indices[index]]);
-      }
-    }
-    {
-      MicrosecondTimer t(&loopIndicesUsec);
-      EXPECT_EQ(
-          -1,
-          linearSearchSimple(
-              stringViews[indices[11]],
-              stringViews.data(),
-              indices.data(),
-              10));
-      for (auto i = 0; i < kSize; ++i) {
-        auto testIndex = (i * 1) % kSize;
-        auto index = linearSearchSimple(
-            stringViews[testIndex],
-            stringViews.data(),
-            indices.data(),
-            stringViews.size());
-        EXPECT_TRUE(stringViews[testIndex] == stringViews[indices[index]]);
-      }
-    }
-  }
-  LOG(INFO) << "StringView search: SIMD: " << simdUsec << " / "
-            << simdIndicesUsec << " scalar: " << loopUsec << " / "
-            << loopIndicesUsec;
 }
 
 } // namespace

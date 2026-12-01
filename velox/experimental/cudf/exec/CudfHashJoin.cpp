@@ -77,7 +77,7 @@ vector_size_t filteredOutputNumRows(
       *cudf::make_sum_aggregation<cudf::reduce_aggregation>(),
       cudf::data_type{cudf::type_id::INT32},
       stream,
-      tempMr);
+      cudf::memory_resources{tempMr, tempMr});
   return static_cast<vector_size_t>(
       static_cast<cudf::numeric_scalar<int32_t>*>(trueCountScalar.get())
           ->value(stream));
@@ -97,16 +97,16 @@ std::unique_ptr<cudf::column> getMaskedIndices(
     rmm::device_async_resource_ref mr) {
   auto seq = cudf::sequence(
       mask.size(),
-      cudf::numeric_scalar<cudf::size_type>(0, true, stream, mr),
-      cudf::numeric_scalar<cudf::size_type>(1, true, stream, mr),
+      cudf::numeric_scalar<cudf::size_type>(0, true, stream, withTempMr(mr)),
+      cudf::numeric_scalar<cudf::size_type>(1, true, stream, withTempMr(mr)),
       stream,
-      mr);
+      withTempMr(mr));
 
   auto indicesTable = maskType == MaskType::kMatched
       ? cudf::apply_retention_mask(
-            cudf::table_view{{seq->view()}}, mask, stream, mr)
+            cudf::table_view{{seq->view()}}, mask, stream, withTempMr(mr))
       : cudf::apply_deletion_mask(
-            cudf::table_view{{seq->view()}}, mask, stream, mr);
+            cudf::table_view{{seq->view()}}, mask, stream, withTempMr(mr));
 
   return std::move(indicesTable->release().front());
 }
@@ -120,15 +120,16 @@ class ProbeMatchTracker {
       cudf::size_type numProbeRows,
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) {
-    auto falseScalar = cudf::numeric_scalar<bool>(false, true, stream, mr);
-    matchCol_ =
-        cudf::make_column_from_scalar(falseScalar, numProbeRows, stream, mr);
+    auto falseScalar =
+        cudf::numeric_scalar<bool>(false, true, stream, withTempMr(mr));
+    matchCol_ = cudf::make_column_from_scalar(
+        falseScalar, numProbeRows, stream, withTempMr(mr));
     probeRowIndices_ = cudf::sequence(
         numProbeRows,
-        cudf::numeric_scalar<cudf::size_type>(0, true, stream, mr),
-        cudf::numeric_scalar<cudf::size_type>(1, true, stream, mr),
+        cudf::numeric_scalar<cudf::size_type>(0, true, stream, withTempMr(mr)),
+        cudf::numeric_scalar<cudf::size_type>(1, true, stream, withTempMr(mr)),
         stream,
-        mr);
+        withTempMr(mr));
   }
 
   // Mark probe rows present in matchedLeftIndices as matched.
@@ -137,14 +138,14 @@ class ProbeMatchTracker {
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) {
     auto matchedInBatch = cudf::contains(
-        matchedLeftIndices, probeRowIndices_->view(), stream, mr);
+        matchedLeftIndices, probeRowIndices_->view(), stream, withTempMr(mr));
     auto updatedMatch = cudf::binary_operation(
         matchCol_->view(),
         matchedInBatch->view(),
         cudf::binary_operator::BITWISE_OR,
         cudf::data_type{cudf::type_id::BOOL8},
         stream,
-        mr);
+        withTempMr(mr));
     stream.sync();
     matchCol_ = std::move(updatedMatch);
   }
@@ -171,8 +172,53 @@ class ProbeMatchTracker {
 
 } // namespace
 
+CudfHashJoinProbe::ReadStream* CudfHashJoinProbe::findReadStream(
+    cuda::stream_ref stream) {
+  auto it = std::find_if(
+      readStreams_.begin(), readStreams_.end(), [&](const ReadStream& rs) {
+        return rs.stream.get() == stream.get();
+      });
+  return it == readStreams_.end() ? nullptr : &*it;
+}
+
+void CudfHashJoinProbe::registerReadStream(cuda::stream_ref stream) {
+  auto* readStream = findReadStream(stream);
+  if (readStream == nullptr) {
+    readStream = &readStreams_.emplace_back(
+        ReadStream{
+            stream, std::make_unique<CudaEvent>(cudaEventDisableTiming)});
+  }
+  readStream->pending = true;
+}
+
+void CudfHashJoinProbe::recordReadCompletion(cuda::stream_ref stream) noexcept {
+  auto* readStream = findReadStream(stream);
+  if (readStream == nullptr) {
+    return;
+  }
+  try {
+    readStream->completion->recordFrom(stream);
+    readStream->pending = false;
+  } catch (const std::exception& e) {
+    LOG(WARNING) << "Failed to record hash join probe read completion; "
+                 << "cleanup will synchronize the stream instead: " << e.what();
+  }
+}
+
+void CudfHashJoinProbe::waitForReadCompletion() {
+  for (auto& readStream : readStreams_) {
+    if (readStream.pending) {
+      readStream.stream.sync();
+    } else {
+      readStream.completion->synchronize();
+    }
+  }
+  readStreams_.clear();
+}
+
 void CudfHashJoinProbe::doClose() {
   Operator::close();
+  waitForReadCompletion();
   filterEvaluator_.reset();
   scalars_.clear();
   tree_ = {};
@@ -254,7 +300,7 @@ CudfHashJoinBuild::CudfHashJoinBuild(
 
 void CudfHashJoinBuild::recordInputStats(const CudfVector& input) {
   auto [_, nullCount] =
-      cudf::bitmask_and(input.getTableView(), input.stream(), get_temp_mr());
+      cudf::bitmask_and(input.getTableView(), input.stream(), tempMrs());
   {
     auto lockedStats = stats_.wlock();
     lockedStats->numNullKeys += nullCount;
@@ -447,11 +493,13 @@ void CudfHashJoinProbe::initialize() {
   }
 
   auto* const pool = operatorCtx_->pool();
+  auto* const queryCtx = operatorCtx_->execCtx()->queryCtx();
+  const auto& config = queryCtx->queryConfig();
 
   // Optimize once so the filter evaluator and the two-table AST tree see the
   // same constant-folded form.
-  const auto optimizedFilter = expression::optimize(
-      joinNode_->filter(), operatorCtx_->execCtx()->queryCtx(), pool);
+  const auto optimizedFilter =
+      expression::optimize(joinNode_->filter(), queryCtx, pool);
 
   // Disable AST-based filtering (and force precomputation) if the filter
   // expression contains a type the AST/JIT evaluator can't handle, using the
@@ -475,7 +523,8 @@ void CudfHashJoinProbe::initialize() {
   filterEvaluator_ = createCudfExpression(
       optimizedFilter,
       facebook::velox::type::concatRowTypes(filterRowTypes),
-      pool);
+      pool,
+      config);
 
   // Check if the filter expression spans both join sides (e.g., switch
   // expressions referencing columns from both probe and build). If so, we
@@ -505,7 +554,8 @@ void CudfHashJoinProbe::initialize() {
           probeType_,
           rightPrecomputeInstructions_,
           leftPrecomputeInstructions_,
-          pool);
+          pool,
+          config);
     } else {
       createAstTree(
           optimizedFilter,
@@ -515,7 +565,8 @@ void CudfHashJoinProbe::initialize() {
           buildType_,
           leftPrecomputeInstructions_,
           rightPrecomputeInstructions_,
-          pool);
+          pool,
+          config);
     }
   }
 }
@@ -536,7 +587,7 @@ void CudfHashJoinProbe::doAddInput(RowVectorPtr input) {
   VELOX_CHECK_NOT_NULL(cudfInput);
   // Count nulls in join key columns
   auto [_, null_count] = cudf::bitmask_and(
-      cudfInput->getTableView(), cudfInput->stream(), get_temp_mr());
+      cudfInput->getTableView(), cudfInput->stream(), tempMrs());
   {
     // Update statistics for null keys in join operator.
     auto lockedStats = stats_.wlock();
@@ -564,7 +615,7 @@ void CudfHashJoinProbe::doNoMoreInput() {
   std::vector<ContinuePromise> promises;
   std::vector<std::shared_ptr<exec::Operator>> peerOperators;
   // Only last driver collects all answers
-  if (!operatorCtx_->allPeersFinished(&future_, promises, peerOperators)) {
+  if (!operatorCtx_->allPeersArrived(&future_, promises, peerOperators)) {
     return;
   }
 
@@ -582,7 +633,7 @@ void CudfHashJoinProbe::doNoMoreInput() {
     if (hashObject_.has_value()) {
       auto stream = cudfGlobalStreamPool().get_stream();
 
-      // The allPeersFinished barrier above synchronizes CPU threads, but not
+      // The allPeersArrived barrier above synchronizes CPU threads, but not
       // GPU streams. A driver's CPU thread may return from getOutput() while
       // its GPU work (updating rightMatchedFlags_) is still in flight.
       // join_streams establishes GPU-side ordering so that all probe stream
@@ -620,7 +671,7 @@ void CudfHashJoinProbe::doNoMoreInput() {
               cudf::binary_operator::BITWISE_OR,
               cudf::data_type{cudf::type_id::BOOL8},
               stream,
-              get_temp_mr());
+              tempMrs());
           // binary_operation is async on `stream`; the old column destructs via
           // cudaFreeAsync on its allocation stream (not `stream`), so the free
           // can race the kernel. Drain `stream` before the move-assign.
@@ -678,13 +729,13 @@ CudfHashJoinProbe::JoinOutput CudfHashJoinProbe::unfilteredOutput(
       leftIndicesCol,
       oobPolicy,
       stream,
-      cudf::memory_resources{get_output_mr(), get_temp_mr()});
+      withTempMr(get_output_mr()));
   auto rightResult = cudf::gather(
       rightInput,
       rightIndicesCol,
       oobPolicy,
       stream,
-      cudf::memory_resources{get_output_mr(), get_temp_mr()});
+      withTempMr(get_output_mr()));
 
   if (CudfConfig::getInstance().debugEnabled) {
     VLOG(1) << "Left result number of columns: " << leftResult->num_columns();
@@ -718,13 +769,13 @@ CudfHashJoinProbe::JoinOutput CudfHashJoinProbe::filteredOutput(
       leftIndicesCol,
       oobPolicy,
       stream,
-      cudf::memory_resources{get_output_mr(), get_temp_mr()});
+      withTempMr(get_output_mr()));
   auto rightResult = cudf::gather(
       rightTableView,
       rightIndicesCol,
       oobPolicy,
       stream,
-      cudf::memory_resources{get_output_mr(), get_temp_mr()});
+      withTempMr(get_output_mr()));
   auto leftColsSize = leftResult->num_columns();
   auto rightColsSize = rightResult->num_columns();
 
@@ -789,7 +840,7 @@ CudfHashJoinProbe::JoinOutput CudfHashJoinProbe::filteredOutputIndices(
           joinKind,
           std::nullopt,
           stream,
-          get_temp_mr());
+          tempMrs());
 
   auto filteredLeftIndicesSpan =
       cudf::device_span<cudf::size_type const>{*filteredLeftJoinIndices};
@@ -806,6 +857,33 @@ CudfHashJoinProbe::JoinOutput CudfHashJoinProbe::filteredOutputIndices(
       stream);
 }
 
+cudf::table_view CudfHashJoinProbe::extendProbeTable(
+    cudf::table_view probeView,
+    std::vector<ColumnOrView>& precomputed,
+    cuda::stream_ref stream) const {
+  if (!joinNode_->filter() || !useAstFilter_ ||
+      leftPrecomputeInstructions_.empty()) {
+    return probeView;
+  }
+  precomputed = precomputeSubexpressions(
+      tableViewToColumnViews(probeView),
+      leftPrecomputeInstructions_,
+      scalars_,
+      probeType_,
+      stream);
+  return makeExtendedTableView(probeView, precomputed);
+}
+
+cudf::table_view CudfHashJoinProbe::extendedBuildTable(
+    size_t batchIndex,
+    cudf::table_view buildView) const {
+  if (!joinNode_->filter() || !useAstFilter_ ||
+      rightPrecomputeInstructions_.empty()) {
+    return buildView;
+  }
+  return cachedExtendedRightViews_[batchIndex];
+}
+
 std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::innerJoin(
     cudf::table_view leftTableView,
     cuda::stream_ref stream) {
@@ -816,37 +894,19 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::innerJoin(
 
   // Precompute left (probe) table columns if needed (once, outside loop)
   std::vector<ColumnOrView> leftPrecomputed;
-  cudf::table_view extendedLeftView = leftTableView;
-  if (joinNode_->filter() && useAstFilter_ &&
-      !leftPrecomputeInstructions_.empty()) {
-    auto leftColumnViews = tableViewToColumnViews(leftTableView);
-    leftPrecomputed = precomputeSubexpressions(
-        leftColumnViews,
-        leftPrecomputeInstructions_,
-        scalars_,
-        probeType_,
-        stream);
-    extendedLeftView = makeExtendedTableView(leftTableView, leftPrecomputed);
-  }
+  auto extendedLeftView =
+      extendProbeTable(leftTableView, leftPrecomputed, stream);
 
   for (auto i = 0; i < rightTables.size(); i++) {
     auto rightTableView = rightTables[i]->view();
     auto& hb = hbs[i];
 
-    // Use cached precomputed columns for right (build) table
-    cudf::table_view extendedRightView =
-        (joinNode_->filter() && useAstFilter_ &&
-         !rightPrecomputeInstructions_.empty())
-        ? cachedExtendedRightViews_[i]
-        : rightTableView;
+    auto extendedRightView = extendedBuildTable(i, rightTableView);
 
     // left = probe, right = build
     VELOX_CHECK_NOT_NULL(hb);
     auto [leftJoinIndices, rightJoinIndices] = hb->inner_join(
-        leftTableView.select(leftKeyIndices_),
-        std::nullopt,
-        stream,
-        get_temp_mr());
+        leftTableView.select(leftKeyIndices_), std::nullopt, stream, tempMrs());
 
     auto leftIndicesSpan =
         cudf::device_span<cudf::size_type const>{*leftJoinIndices};
@@ -875,7 +935,10 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::innerJoin(
               auto filterTable =
                   std::make_unique<cudf::table>(std::move(joinedCols));
               auto filteredTable = cudf::apply_retention_mask(
-                  *filterTable, filterColumn, stream, get_output_mr());
+                  *filterTable,
+                  filterColumn,
+                  stream,
+                  withTempMr(get_output_mr()));
               return filteredTable->release();
             };
         cudfOutputs.push_back(filteredOutput(
@@ -913,17 +976,8 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::leftJoin(
 
   // Precompute left (probe) table columns if needed (once, outside loop)
   std::vector<ColumnOrView> leftPrecomputed;
-  cudf::table_view extendedLeftView = leftTableView;
-  if (joinNode_->filter() && !leftPrecomputeInstructions_.empty()) {
-    auto leftColumnViews = tableViewToColumnViews(leftTableView);
-    leftPrecomputed = precomputeSubexpressions(
-        leftColumnViews,
-        leftPrecomputeInstructions_,
-        scalars_,
-        probeType_,
-        stream);
-    extendedLeftView = makeExtendedTableView(leftTableView, leftPrecomputed);
-  }
+  auto extendedLeftView =
+      extendProbeTable(leftTableView, leftPrecomputed, stream);
 
   // Processes a build batch of join indices: applies the filter (if any),
   // updates probeTracker from post-filter left indices, and appends the result
@@ -933,9 +987,8 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::leftJoin(
                           cudf::table_view rightTableView,
                           size_t buildBatchIdx) {
     if (joinNode_->filter()) {
-      cudf::table_view extendedRightView = !rightPrecomputeInstructions_.empty()
-          ? cachedExtendedRightViews_[buildBatchIdx]
-          : rightTableView;
+      auto extendedRightView =
+          extendedBuildTable(buildBatchIdx, rightTableView);
 
       if (useAstFilter_) {
         // Inline filter_join_indices so we can access post-filter left indices
@@ -950,7 +1003,7 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::leftJoin(
                 cudf::join_kind::INNER_JOIN,
                 std::nullopt,
                 stream,
-                get_temp_mr());
+                tempMrs());
 
         if (filteredLeftJoinIndices->size() > 0) {
           auto filteredLeftSpan = cudf::device_span<cudf::size_type const>{
@@ -972,31 +1025,30 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::leftJoin(
       } else {
         auto leftIndicesSpanCopy =
             cudf::device_span<cudf::size_type const>(leftIndicesCol);
-        auto filterFunc =
-            [&probeTracker, leftIndicesSpanCopy, stream](
-                std::vector<std::unique_ptr<cudf::column>>&& joinedCols,
-                cudf::column_view filterColumn) {
-              auto filterTable =
-                  std::make_unique<cudf::table>(std::move(joinedCols));
-              auto filteredTable = cudf::apply_retention_mask(
-                  *filterTable, filterColumn, stream, get_output_mr());
-              joinedCols = filteredTable->release();
+        auto filterFunc = [&probeTracker, leftIndicesSpanCopy, stream](
+                              std::vector<std::unique_ptr<cudf::column>>&&
+                                  joinedCols,
+                              cudf::column_view filterColumn) {
+          auto filterTable =
+              std::make_unique<cudf::table>(std::move(joinedCols));
+          auto filteredTable = cudf::apply_retention_mask(
+              *filterTable, filterColumn, stream, withTempMr(get_output_mr()));
+          joinedCols = filteredTable->release();
 
-              // Filter left join indices with the same mask to track which
-              // probe rows passed the filter.
-              auto leftIdxCol = cudf::column_view{leftIndicesSpanCopy};
-              auto filteredIdxTable = cudf::apply_retention_mask(
-                  cudf::table_view{std::vector<cudf::column_view>{leftIdxCol}},
-                  filterColumn,
-                  stream,
-                  get_temp_mr());
-              auto filteredLeftIdxCol =
-                  std::move(filteredIdxTable->release()[0]);
-              probeTracker.update(
-                  filteredLeftIdxCol->view(), stream, get_temp_mr());
+          // Filter left join indices with the same mask to track which
+          // probe rows passed the filter.
+          auto leftIdxCol = cudf::column_view{leftIndicesSpanCopy};
+          auto filteredIdxTable = cudf::apply_retention_mask(
+              cudf::table_view{std::vector<cudf::column_view>{leftIdxCol}},
+              filterColumn,
+              stream,
+              tempMrs());
+          auto filteredLeftIdxCol = std::move(filteredIdxTable->release()[0]);
+          probeTracker.update(
+              filteredLeftIdxCol->view(), stream, get_temp_mr());
 
-              return std::move(joinedCols);
-            };
+          return std::move(joinedCols);
+        };
         cudfOutputs.push_back(filteredOutput(
             leftTableView,
             leftIndicesCol,
@@ -1024,10 +1076,7 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::leftJoin(
     // emitted separately after the loop.
     VELOX_CHECK_NOT_NULL(hb);
     auto [leftJoinIndices, rightJoinIndices] = hb->inner_join(
-        leftTableView.select(leftKeyIndices_),
-        std::nullopt,
-        stream,
-        get_temp_mr());
+        leftTableView.select(leftKeyIndices_), std::nullopt, stream, tempMrs());
 
     if (leftJoinIndices->size() == 0) {
       continue;
@@ -1051,9 +1100,9 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::leftJoin(
   if (unmatchedIndices->size() > 0) {
     auto unmatchedLeftCol = unmatchedIndices->view();
     auto sentinelScalar = cudf::numeric_scalar<cudf::size_type>(
-        cudf::JoinNoMatch, true, stream, get_temp_mr());
+        cudf::JoinNoMatch, true, stream, tempMrs());
     auto unmatchedRightIndices = cudf::make_column_from_scalar(
-        sentinelScalar, unmatchedIndices->size(), stream, get_temp_mr());
+        sentinelScalar, unmatchedIndices->size(), stream, tempMrs());
     auto unmatchedRightCol = unmatchedRightIndices->view();
 
     // Emit unmatched rows directly via unfilteredOutput for two reasons:
@@ -1091,10 +1140,7 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::rightJoin(
 
     VELOX_CHECK_NOT_NULL(hb);
     auto [leftJoinIndices, rightJoinIndices] = hb->inner_join(
-        leftTableView.select(leftKeyIndices_),
-        std::nullopt,
-        stream,
-        get_temp_mr());
+        leftTableView.select(leftKeyIndices_), std::nullopt, stream, tempMrs());
     if (!joinNode_->filter()) {
       // Mark matched build rows by checking which row indices appear in
       // rightJoinIndices. Use contains to avoid scatter with duplicate indices.
@@ -1105,14 +1151,14 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::rightJoin(
       auto n = rightTableView.num_rows();
       auto rowIndices = cudf::sequence(
           n,
-          cudf::numeric_scalar<cudf::size_type>(0, true, stream, get_temp_mr()),
-          cudf::numeric_scalar<cudf::size_type>(1, true, stream, get_temp_mr()),
+          cudf::numeric_scalar<cudf::size_type>(0, true, stream, tempMrs()),
+          cudf::numeric_scalar<cudf::size_type>(1, true, stream, tempMrs()),
           stream,
-          get_temp_mr());
+          tempMrs());
 
       // Check which build row indices are present in the join result
-      auto matchedInBatch = cudf::contains(
-          rightIdxCol, rowIndices->view(), stream, get_temp_mr());
+      auto matchedInBatch =
+          cudf::contains(rightIdxCol, rowIndices->view(), stream, tempMrs());
 
       // OR with existing flags to accumulate matches across batches
       auto updatedFlags = cudf::binary_operation(
@@ -1121,7 +1167,7 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::rightJoin(
           cudf::binary_operator::BITWISE_OR,
           cudf::data_type{cudf::type_id::BOOL8},
           stream,
-          get_temp_mr());
+          tempMrs());
       // binary_operation is async on `stream`; the old column destructs via
       // cudaFreeAsync on its allocation stream (not `stream`), so the free
       // can race the kernel. Drain `stream` before the move-assign.
@@ -1140,60 +1186,57 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::rightJoin(
     if (joinNode_->filter()) {
       auto& rightMatchedFlags = rightMatchedFlags_[i];
       auto numBuildRows = rightTableView.num_rows();
-      auto filterFunc =
-          [&rightMatchedFlags, rightIndicesSpan, numBuildRows, stream](
-              std::vector<std::unique_ptr<cudf::column>>&& joinedCols,
-              cudf::column_view filterColumn) {
-            // apply the filter
-            auto filterTable =
-                std::make_unique<cudf::table>(std::move(joinedCols));
-            auto filteredTable = cudf::apply_retention_mask(
-                *filterTable, filterColumn, stream, get_output_mr());
-            joinedCols = filteredTable->release();
+      auto filterFunc = [&rightMatchedFlags,
+                         rightIndicesSpan,
+                         numBuildRows,
+                         stream](
+                            std::vector<std::unique_ptr<cudf::column>>&&
+                                joinedCols,
+                            cudf::column_view filterColumn) {
+        // apply the filter
+        auto filterTable = std::make_unique<cudf::table>(std::move(joinedCols));
+        auto filteredTable = cudf::apply_retention_mask(
+            *filterTable, filterColumn, stream, withTempMr(get_output_mr()));
+        joinedCols = filteredTable->release();
 
-            // For streaming right join, after applying filter, we record
-            // matched right indices filter rightJoinIndices with the same mask
-            // to update matched flags
-            auto rightIdxCol = cudf::column_view{rightIndicesSpan};
-            auto filteredIdxTable = cudf::apply_retention_mask(
-                cudf::table_view{std::vector<cudf::column_view>{rightIdxCol}},
-                filterColumn,
-                stream,
-                get_temp_mr());
-            auto filteredCols = filteredIdxTable->release();
-            auto filteredRightIdxCol = std::move(filteredCols[0]);
+        // For streaming right join, after applying filter, we record
+        // matched right indices filter rightJoinIndices with the same mask
+        // to update matched flags
+        auto rightIdxCol = cudf::column_view{rightIndicesSpan};
+        auto filteredIdxTable = cudf::apply_retention_mask(
+            cudf::table_view{std::vector<cudf::column_view>{rightIdxCol}},
+            filterColumn,
+            stream,
+            tempMrs());
+        auto filteredCols = filteredIdxTable->release();
+        auto filteredRightIdxCol = std::move(filteredCols[0]);
 
-            // Use contains to check which build row indices passed the filter
-            auto rowIndices = cudf::sequence(
-                numBuildRows,
-                cudf::numeric_scalar<cudf::size_type>(
-                    0, true, stream, get_temp_mr()),
-                cudf::numeric_scalar<cudf::size_type>(
-                    1, true, stream, get_temp_mr()),
-                stream,
-                get_temp_mr());
+        // Use contains to check which build row indices passed the filter
+        auto rowIndices = cudf::sequence(
+            numBuildRows,
+            cudf::numeric_scalar<cudf::size_type>(0, true, stream, tempMrs()),
+            cudf::numeric_scalar<cudf::size_type>(1, true, stream, tempMrs()),
+            stream,
+            tempMrs());
 
-            auto matchedInBatch = cudf::contains(
-                filteredRightIdxCol->view(),
-                rowIndices->view(),
-                stream,
-                get_temp_mr());
+        auto matchedInBatch = cudf::contains(
+            filteredRightIdxCol->view(), rowIndices->view(), stream, tempMrs());
 
-            // OR with existing flags to accumulate matches across batches
-            auto updatedFlags = cudf::binary_operation(
-                rightMatchedFlags->view(),
-                matchedInBatch->view(),
-                cudf::binary_operator::BITWISE_OR,
-                cudf::data_type{cudf::type_id::BOOL8},
-                stream,
-                get_temp_mr());
-            // binary_operation is async on `stream`; the old column destructs
-            // via cudaFreeAsync on its allocation stream (not `stream`), so the
-            // free can race the kernel. Drain `stream` before the move-assign.
-            stream.sync();
-            rightMatchedFlags = std::move(updatedFlags);
-            return std::move(joinedCols);
-          };
+        // OR with existing flags to accumulate matches across batches
+        auto updatedFlags = cudf::binary_operation(
+            rightMatchedFlags->view(),
+            matchedInBatch->view(),
+            cudf::binary_operator::BITWISE_OR,
+            cudf::data_type{cudf::type_id::BOOL8},
+            stream,
+            tempMrs());
+        // binary_operation is async on `stream`; the old column destructs
+        // via cudaFreeAsync on its allocation stream (not `stream`), so the
+        // free can race the kernel. Drain `stream` before the move-assign.
+        stream.sync();
+        rightMatchedFlags = std::move(updatedFlags);
+        return std::move(joinedCols);
+      };
       cudfOutputs.push_back(filteredOutput(
           leftTableView,
           leftIndicesCol,
@@ -1223,13 +1266,18 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::fullJoin(
   auto numProbeRows = leftTableView.num_rows();
 
   // For now, AST support is necessary to filter join output
-  if (joinNode_->filter() && !useAstFilter_) {
-    VELOX_NYI("Full join requires AST support for filtering");
-  }
+  VELOX_NYI_CHECK(
+      !joinNode_->filter() || useAstFilter_,
+      "Full join requires AST support for filtering");
 
   // Track which probe rows matched in any build batch so that unmatched probe
   // rows can be emitted with NULL build columns after the loop.
   ProbeMatchTracker probeTracker(numProbeRows, stream, get_temp_mr());
+
+  // Precompute left (probe) table columns if needed (once, outside loop)
+  std::vector<ColumnOrView> leftPrecomputed;
+  auto extendedLeftView =
+      extendProbeTable(leftTableView, leftPrecomputed, stream);
 
   // Helper to accumulate build-side (right) match flags for a build batch.
   auto updateRightMatchedFlags = [&](size_t batchIdx,
@@ -1237,19 +1285,19 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::fullJoin(
                                      cudf::size_type numBuildRows) {
     auto buildRowIndices = cudf::sequence(
         numBuildRows,
-        cudf::numeric_scalar<cudf::size_type>(0, true, stream, get_temp_mr()),
-        cudf::numeric_scalar<cudf::size_type>(1, true, stream, get_temp_mr()),
+        cudf::numeric_scalar<cudf::size_type>(0, true, stream, tempMrs()),
+        cudf::numeric_scalar<cudf::size_type>(1, true, stream, tempMrs()),
         stream,
-        get_temp_mr());
+        tempMrs());
     auto matchedInBatch = cudf::contains(
-        matchedRightIndices, buildRowIndices->view(), stream, get_temp_mr());
+        matchedRightIndices, buildRowIndices->view(), stream, tempMrs());
     auto updatedFlags = cudf::binary_operation(
         rightMatchedFlags_[batchIdx]->view(),
         matchedInBatch->view(),
         cudf::binary_operator::BITWISE_OR,
         cudf::data_type{cudf::type_id::BOOL8},
         stream,
-        get_temp_mr());
+        tempMrs());
     stream.sync();
     rightMatchedFlags_[batchIdx] = std::move(updatedFlags);
   };
@@ -1263,10 +1311,7 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::fullJoin(
     // doGetOutput via rightMatchedFlags_.
     VELOX_CHECK_NOT_NULL(hb);
     auto [leftJoinIndices, rightJoinIndices] = hb->inner_join(
-        leftTableView.select(leftKeyIndices_),
-        std::nullopt,
-        stream,
-        get_temp_mr());
+        leftTableView.select(leftKeyIndices_), std::nullopt, stream, tempMrs());
 
     if (leftJoinIndices->size() == 0) {
       continue;
@@ -1281,17 +1326,18 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::fullJoin(
 
     if (joinNode_->filter()) {
       // Apply filter and keep only pairs where the predicate passes.
+      auto extendedRightView = extendedBuildTable(i, rightTableView);
       auto [filteredLeftJoinIndices, filteredRightJoinIndices] =
           cudf::filter_join_indices(
-              leftTableView,
-              rightTableView,
+              extendedLeftView,
+              extendedRightView,
               leftIndicesCol,
               rightIndicesCol,
               tree_.back(),
               cudf::join_kind::INNER_JOIN,
               std::nullopt,
               stream,
-              get_temp_mr());
+              tempMrs());
 
       if (filteredLeftJoinIndices->size() > 0) {
         auto filteredLeftSpan =
@@ -1332,9 +1378,9 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::fullJoin(
   if (unmatchedIndices->size() > 0) {
     auto unmatchedLeftCol = unmatchedIndices->view();
     auto sentinelScalar = cudf::numeric_scalar<cudf::size_type>(
-        cudf::JoinNoMatch, true, stream, get_temp_mr());
+        cudf::JoinNoMatch, true, stream, tempMrs());
     auto unmatchedRightIndices = cudf::make_column_from_scalar(
-        sentinelScalar, unmatchedIndices->size(), stream, get_temp_mr());
+        sentinelScalar, unmatchedIndices->size(), stream, tempMrs());
     auto unmatchedRightCol = unmatchedRightIndices->view();
 
     // Use unfilteredOutput directly — see the matching comment in leftJoin()
@@ -1363,20 +1409,26 @@ CudfHashJoinProbe::leftSemiFilterJoin(
   // probe row is emitted at most once (semi-join semantics).
   ProbeMatchTracker probeTracker(numProbeRows, stream, get_temp_mr());
 
+  // Precompute left (probe) table columns if needed (once, outside loop)
+  std::vector<ColumnOrView> leftPrecomputed;
+  auto extendedLeftView =
+      extendProbeTable(leftTableView, leftPrecomputed, stream);
+
   for (auto i = 0; i < rightTables.size(); i++) {
     auto rightTableView = rightTables[i]->view();
     std::unique_ptr<rmm::device_uvector<cudf::size_type>> leftJoinIndices;
 
     if (joinNode_->filter()) {
+      auto extendedRightView = extendedBuildTable(i, rightTableView);
       leftJoinIndices = cudf::mixed_left_semi_join(
           leftTableView.select(leftKeyIndices_),
           rightTableView.select(rightKeyIndices_),
-          leftTableView,
-          rightTableView,
+          extendedLeftView,
+          extendedRightView,
           tree_.back(),
           cudf::null_equality::UNEQUAL,
           stream,
-          get_temp_mr());
+          tempMrs());
     } else {
       cudf::filtered_join filter_join(
           rightTableView.select(rightKeyIndices_),
@@ -1384,7 +1436,7 @@ CudfHashJoinProbe::leftSemiFilterJoin(
           stream,
           get_temp_mr());
       leftJoinIndices = filter_join.semi_join(
-          leftTableView.select(leftKeyIndices_), stream, get_temp_mr());
+          leftTableView.select(leftKeyIndices_), stream, tempMrs());
     }
 
     if (leftJoinIndices->size() > 0) {
@@ -1401,9 +1453,9 @@ CudfHashJoinProbe::leftSemiFilterJoin(
   if (matchedIndices->size() > 0) {
     auto matchedLeftCol = matchedIndices->view();
     auto sentinelScalar = cudf::numeric_scalar<cudf::size_type>(
-        cudf::JoinNoMatch, true, stream, get_temp_mr());
+        cudf::JoinNoMatch, true, stream, tempMrs());
     auto matchedRightIndices = cudf::make_column_from_scalar(
-        sentinelScalar, matchedIndices->size(), stream, get_temp_mr());
+        sentinelScalar, matchedIndices->size(), stream, tempMrs());
 
     cudfOutputs.push_back(unfilteredOutput(
         leftTableView,
@@ -1426,23 +1478,25 @@ std::unique_ptr<cudf::column> createProbeKeyNullMask(
   auto numRows = keyView.num_rows();
 
   if (keyView.num_columns() == 0 || numRows == 0) {
-    auto falseScalar = cudf::numeric_scalar<bool>(false, true, stream, mr);
-    return cudf::make_column_from_scalar(falseScalar, numRows, stream, mr);
+    auto falseScalar =
+        cudf::numeric_scalar<bool>(false, true, stream, withTempMr(mr));
+    return cudf::make_column_from_scalar(
+        falseScalar, numRows, stream, withTempMr(mr));
   }
 
   // Start with first column's null mask
-  auto result = cudf::is_null(keyView.column(0), stream, mr);
+  auto result = cudf::is_null(keyView.column(0), stream, withTempMr(mr));
 
   // OR with other columns' null masks
   for (cudf::size_type i = 1; i < keyView.num_columns(); i++) {
-    auto colIsNull = cudf::is_null(keyView.column(i), stream, mr);
+    auto colIsNull = cudf::is_null(keyView.column(i), stream, withTempMr(mr));
     result = cudf::binary_operation(
         result->view(),
         colIsNull->view(),
         cudf::binary_operator::BITWISE_OR,
         cudf::data_type{cudf::type_id::BOOL8},
         stream,
-        mr);
+        withTempMr(mr));
   }
   return result;
 }
@@ -1456,11 +1510,12 @@ std::unique_ptr<cudf::column> applyNullMask(
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) {
   // Create a null scalar (valid=false means NULL)
-  auto nullScalar = cudf::numeric_scalar<bool>(false, false, stream, mr);
+  auto nullScalar =
+      cudf::numeric_scalar<bool>(false, false, stream, withTempMr(mr));
 
   // copy_if_else: where nullMask is true, use nullScalar (NULL); else use col
   // value
-  return cudf::copy_if_else(nullScalar, col, nullMask, stream, mr);
+  return cudf::copy_if_else(nullScalar, col, nullMask, stream, withTempMr(mr));
 }
 
 /// Create cross-product of two index columns.
@@ -1485,12 +1540,12 @@ createCrossProductIndices(
   }
 
   // Repeat each left element numRight times: [a,a,b,b,c,c]
-  auto leftRepeated =
-      cudf::repeat(cudf::table_view{{leftIndices}}, numRight, stream, mr);
+  auto leftRepeated = cudf::repeat(
+      cudf::table_view{{leftIndices}}, numRight, stream, withTempMr(mr));
 
   // Tile the right indices numLeft times: [x,y,x,y,x,y]
-  auto rightTiled =
-      cudf::tile(cudf::table_view{{rightIndices}}, numLeft, stream, mr);
+  auto rightTiled = cudf::tile(
+      cudf::table_view{{rightIndices}}, numLeft, stream, withTempMr(mr));
 
   return {
       std::move(leftRepeated->release()[0]),
@@ -1523,9 +1578,9 @@ CudfHashJoinProbe::leftSemiProjectJoin(
   std::vector<JoinOutput> cudfOutputs;
 
   // For now, AST support is necessary to filter join output
-  if (joinNode_->filter() && !useAstFilter_) {
-    VELOX_NYI("Left semi project join requires AST support for filtering");
-  }
+  VELOX_NYI_CHECK(
+      !joinNode_->filter() || useAstFilter_,
+      "Left semi project join requires AST support for filtering");
 
   auto& rightTables = hashObject_.value().first;
   auto& hbs = hashObject_.value().second;
@@ -1542,49 +1597,33 @@ CudfHashJoinProbe::leftSemiProjectJoin(
   // Used with cudf::contains to create the match column
   auto probeRowIndices = cudf::sequence(
       numProbeRows,
-      cudf::numeric_scalar<cudf::size_type>(0, true, stream, get_temp_mr()),
-      cudf::numeric_scalar<cudf::size_type>(1, true, stream, get_temp_mr()),
+      cudf::numeric_scalar<cudf::size_type>(0, true, stream, tempMrs()),
+      cudf::numeric_scalar<cudf::size_type>(1, true, stream, tempMrs()),
       stream,
-      get_temp_mr());
+      tempMrs());
 
   // Initialize match column to all false
-  auto falseScalar =
-      cudf::numeric_scalar<bool>(false, true, stream, get_output_mr());
+  auto falseScalar = cudf::numeric_scalar<bool>(
+      false, true, stream, withTempMr(get_output_mr()));
   auto matchCol = cudf::make_column_from_scalar(
-      falseScalar, numProbeRows, stream, get_output_mr());
+      falseScalar, numProbeRows, stream, withTempMr(get_output_mr()));
 
   // Precompute left (probe) table columns if needed for filter
   std::vector<ColumnOrView> leftPrecomputed;
-  cudf::table_view extendedLeftView = leftTableView;
-  if (joinNode_->filter() && !leftPrecomputeInstructions_.empty()) {
-    auto leftColumnViews = tableViewToColumnViews(leftTableView);
-    leftPrecomputed = precomputeSubexpressions(
-        leftColumnViews,
-        leftPrecomputeInstructions_,
-        scalars_,
-        probeType_,
-        stream);
-    extendedLeftView = makeExtendedTableView(leftTableView, leftPrecomputed);
-  }
+  auto extendedLeftView =
+      extendProbeTable(leftTableView, leftPrecomputed, stream);
 
   for (auto i = 0; i < rightTables.size(); i++) {
     auto rightTableView = rightTables[i]->view();
     auto& hb = hbs[i];
 
-    // Use cached precomputed columns for right (build) table
-    cudf::table_view extendedRightView =
-        (joinNode_->filter() && !rightPrecomputeInstructions_.empty())
-        ? cachedExtendedRightViews_[i]
-        : rightTableView;
+    auto extendedRightView = extendedBuildTable(i, rightTableView);
 
     // Step 1: Inner join to get (probe_idx, build_idx) pairs where keys match.
     // Unlike left_join, inner_join only returns valid pairs (no JoinNoMatch).
     VELOX_CHECK_NOT_NULL(hb);
     auto [leftJoinIndices, rightJoinIndices] = hb->inner_join(
-        leftTableView.select(leftKeyIndices_),
-        std::nullopt,
-        stream,
-        get_temp_mr());
+        leftTableView.select(leftKeyIndices_), std::nullopt, stream, tempMrs());
 
     if (leftJoinIndices->size() == 0) {
       continue; // No matches from this build table
@@ -1612,7 +1651,7 @@ CudfHashJoinProbe::leftSemiProjectJoin(
           cudf::join_kind::INNER_JOIN,
           std::nullopt,
           stream,
-          get_temp_mr());
+          tempMrs());
 
       filteredLeftIndices = std::move(filteredLeft);
       if (filteredLeftIndices->size() == 0) {
@@ -1632,7 +1671,7 @@ CudfHashJoinProbe::leftSemiProjectJoin(
     // rows, it appears multiple times in matchedProbeIndices, but contains()
     // returns true if it appears at least once.
     auto matchedInBatch = cudf::contains(
-        matchedProbeIndices, probeRowIndices->view(), stream, get_temp_mr());
+        matchedProbeIndices, probeRowIndices->view(), stream, tempMrs());
 
     // Step 4: Accumulate matches across build table batches using OR.
     // A probe row's final match value is true if it matched in ANY batch.
@@ -1642,7 +1681,7 @@ CudfHashJoinProbe::leftSemiProjectJoin(
         cudf::binary_operator::BITWISE_OR,
         cudf::data_type{cudf::type_id::BOOL8},
         stream,
-        get_output_mr());
+        withTempMr(get_output_mr()));
     stream.sync();
     matchCol = std::move(updatedMatch);
   }
@@ -1710,7 +1749,7 @@ CudfHashJoinProbe::leftSemiProjectJoin(
               cudf::join_kind::INNER_JOIN,
               std::nullopt,
               stream,
-              get_temp_mr());
+              tempMrs());
 
           if (filteredLeft->size() == 0) {
             return;
@@ -1720,7 +1759,7 @@ CudfHashJoinProbe::leftSemiProjectJoin(
               cudf::device_span<cudf::size_type const>{*filteredLeft};
           auto filteredLeftCol = cudf::column_view{filteredLeftSpan};
           auto indeterminate = cudf::contains(
-              filteredLeftCol, probeRowIndices->view(), stream, get_temp_mr());
+              filteredLeftCol, probeRowIndices->view(), stream, tempMrs());
 
           indeterminateCol = cudf::binary_operation(
               indeterminateCol->view(),
@@ -1728,7 +1767,7 @@ CudfHashJoinProbe::leftSemiProjectJoin(
               cudf::binary_operator::BITWISE_OR,
               cudf::data_type{cudf::type_id::BOOL8},
               stream,
-              get_temp_mr());
+              tempMrs());
         };
 
     bool buildSideEmpty = true;
@@ -1750,9 +1789,9 @@ CudfHashJoinProbe::leftSemiProjectJoin(
 
       // Initialize indeterminate column to all false
       auto falseScalar =
-          cudf::numeric_scalar<bool>(false, true, stream, get_temp_mr());
+          cudf::numeric_scalar<bool>(false, true, stream, tempMrs());
       auto indeterminateCol = cudf::make_column_from_scalar(
-          falseScalar, numProbeRows, stream, get_temp_mr());
+          falseScalar, numProbeRows, stream, tempMrs());
 
       // Process each build batch for indeterminate cases
       for (size_t i = 0; i < rightTables.size(); i++) {
@@ -1765,11 +1804,7 @@ CudfHashJoinProbe::leftSemiProjectJoin(
           continue;
         }
 
-        // Get extended views for filter evaluation
-        cudf::table_view extendedRightView =
-            (!rightPrecomputeInstructions_.empty())
-            ? cachedExtendedRightViews_[i]
-            : rightTableView;
+        auto extendedRightView = extendedBuildTable(i, rightTableView);
 
         // Type B: Null probe keys × all build rows
         if (probeHasNulls) {
@@ -1780,12 +1815,10 @@ CudfHashJoinProbe::leftSemiProjectJoin(
               get_temp_mr());
           auto allBuildIndices = cudf::sequence(
               numBuildRows,
-              cudf::numeric_scalar<cudf::size_type>(
-                  0, true, stream, get_temp_mr()),
-              cudf::numeric_scalar<cudf::size_type>(
-                  1, true, stream, get_temp_mr()),
+              cudf::numeric_scalar<cudf::size_type>(0, true, stream, tempMrs()),
+              cudf::numeric_scalar<cudf::size_type>(1, true, stream, tempMrs()),
               stream,
-              get_temp_mr());
+              tempMrs());
 
           accumulateIndeterminate(
               nullProbeIndices->view(),
@@ -1800,19 +1833,16 @@ CudfHashJoinProbe::leftSemiProjectJoin(
               probeKeyNullMask->view(),
               cudf::unary_operator::NOT,
               stream,
-              get_temp_mr());
+              tempMrs());
           auto noMatch = cudf::unary_operation(
-              matchCol->view(),
-              cudf::unary_operator::NOT,
-              stream,
-              get_temp_mr());
+              matchCol->view(), cudf::unary_operator::NOT, stream, tempMrs());
           auto typeAMask = cudf::binary_operation(
               notProbeNull->view(),
               noMatch->view(),
               cudf::binary_operator::BITWISE_AND,
               cudf::data_type{cudf::type_id::BOOL8},
               stream,
-              get_temp_mr());
+              tempMrs());
 
           auto typeAProbeIndices = getMaskedIndices(
               typeAMask->view(), MaskType::kMatched, stream, get_temp_mr());
@@ -1837,14 +1867,14 @@ CudfHashJoinProbe::leftSemiProjectJoin(
       // - Where matchCol is FALSE and indeterminateCol is TRUE → set NULL
       // - Where matchCol is FALSE and indeterminateCol is FALSE → keep FALSE
       auto notMatch = cudf::unary_operation(
-          matchCol->view(), cudf::unary_operator::NOT, stream, get_temp_mr());
+          matchCol->view(), cudf::unary_operator::NOT, stream, tempMrs());
       auto shouldBeNull = cudf::binary_operation(
           notMatch->view(),
           indeterminateCol->view(),
           cudf::binary_operator::BITWISE_AND,
           cudf::data_type{cudf::type_id::BOOL8},
           stream,
-          get_temp_mr());
+          tempMrs());
 
       matchCol = applyNullMask(
           matchCol->view(), shouldBeNull->view(), stream, get_output_mr());
@@ -1873,17 +1903,14 @@ CudfHashJoinProbe::leftSemiProjectJoin(
         if (buildSideHasNullKeys_) {
           // NULL where: probe key is NULL OR no match
           auto noMatchMask = cudf::unary_operation(
-              matchCol->view(),
-              cudf::unary_operator::NOT,
-              stream,
-              get_temp_mr());
+              matchCol->view(), cudf::unary_operator::NOT, stream, tempMrs());
           nullMask = cudf::binary_operation(
               probeKeyNullMask->view(),
               noMatchMask->view(),
               cudf::binary_operator::BITWISE_OR,
               cudf::data_type{cudf::type_id::BOOL8},
               stream,
-              get_temp_mr());
+              tempMrs());
         } else {
           // NULL only where probe key is NULL
           nullMask = std::move(probeKeyNullMask);
@@ -1905,7 +1932,7 @@ CudfHashJoinProbe::leftSemiProjectJoin(
   for (size_t i = 0; i < probeProjections.size(); i++) {
     outputCols[probeProjections[i].outputChannel] =
         std::make_unique<cudf::column>(
-            leftInput.column(i), stream, get_output_mr());
+            leftInput.column(i), stream, withTempMr(get_output_mr()));
   }
 
   // Add match column as the last column
@@ -1938,15 +1965,19 @@ CudfHashJoinProbe::rightSemiFilterJoin(
 
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> rightJoinIndices;
   if (joinNode_->filter()) {
+    std::vector<ColumnOrView> probePrecomputed;
+    auto extendedProbeView =
+        extendProbeTable(leftTableView, probePrecomputed, stream);
+    auto extendedBuildView = extendedBuildTable(0, rightTableView);
     rightJoinIndices = cudf::mixed_left_semi_join(
         rightTableView.select(rightKeyIndices_),
         leftTableView.select(leftKeyIndices_),
-        rightTableView,
-        leftTableView,
+        extendedBuildView,
+        extendedProbeView,
         tree_.back(),
         cudf::null_equality::UNEQUAL,
         stream,
-        get_temp_mr());
+        tempMrs());
   } else {
     cudf::filtered_join filter_join(
         leftTableView.select(leftKeyIndices_),
@@ -1954,7 +1985,7 @@ CudfHashJoinProbe::rightSemiFilterJoin(
         stream,
         get_temp_mr());
     rightJoinIndices = filter_join.semi_join(
-        rightTableView.select(rightKeyIndices_), stream, get_temp_mr());
+        rightTableView.select(rightKeyIndices_), stream, tempMrs());
   }
 
   auto rightIndicesSpan =
@@ -2000,22 +2031,26 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::antiJoin(
         leftTableHasNulls) {
       // drop nulls on probe table - creates a new table
       modifiedLeftTable = cudf::drop_nulls(
-          leftTableViewParam, leftKeyIndices_, stream, get_temp_mr());
+          leftTableViewParam, leftKeyIndices_, stream, tempMrs());
       leftTableView = modifiedLeftTable->view();
     }
   }
 
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> leftJoinIndices;
   if (joinNode_->filter()) {
+    std::vector<ColumnOrView> leftPrecomputed;
+    auto extendedLeftView =
+        extendProbeTable(leftTableView, leftPrecomputed, stream);
+    auto extendedRightView = extendedBuildTable(0, rightTableView);
     leftJoinIndices = cudf::mixed_left_anti_join(
         leftTableView.select(leftKeyIndices_),
         rightTableView.select(rightKeyIndices_),
-        leftTableView,
-        rightTableView,
+        extendedLeftView,
+        extendedRightView,
         tree_.back(),
         cudf::null_equality::UNEQUAL,
         stream,
-        get_temp_mr());
+        tempMrs());
   } else {
     auto const rightTableHasNulls =
         cudf::has_nulls(rightTableView.select(rightKeyIndices_));
@@ -2030,7 +2065,7 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::antiJoin(
           stream,
           get_temp_mr());
       leftJoinIndices = filter_join.anti_join(
-          leftTableView.select(leftKeyIndices_), stream, get_temp_mr());
+          leftTableView.select(leftKeyIndices_), stream, tempMrs());
     }
   }
 
@@ -2058,6 +2093,10 @@ RowVectorPtr CudfHashJoinProbe::doGetOutput() {
         !finished_ && isLastDriver_) {
       auto& rightTables = hashObject_.value().first;
       auto stream = cudfGlobalStreamPool().get_stream();
+      registerReadStream(stream);
+      SCOPE_EXIT {
+        recordReadCompletion(stream);
+      };
       std::vector<std::unique_ptr<cudf::table>> toConcat;
       vector_size_t unmatchedRows = 0;
       for (size_t i = 0; i < rightTables.size(); ++i) {
@@ -2069,7 +2108,7 @@ RowVectorPtr CudfHashJoinProbe::doGetOutput() {
         auto& flags = rightMatchedFlags_[i];
         // Build a boolean mask: unmatched = NOT(flags)
         auto boolMask = cudf::unary_operation(
-            flags->view(), cudf::unary_operator::NOT, stream, get_temp_mr());
+            flags->view(), cudf::unary_operator::NOT, stream, tempMrs());
 
         // Count unmatched rows by summing the boolean mask
         auto unmatchedCountScalar = cudf::reduce(
@@ -2077,7 +2116,7 @@ RowVectorPtr CudfHashJoinProbe::doGetOutput() {
             *cudf::make_sum_aggregation<cudf::reduce_aggregation>(),
             cudf::data_type{cudf::type_id::INT32},
             stream,
-            get_temp_mr());
+            tempMrs());
         auto m = static_cast<cudf::numeric_scalar<int32_t>*>(
                      unmatchedCountScalar.get())
                      ->value(stream);
@@ -2096,7 +2135,10 @@ RowVectorPtr CudfHashJoinProbe::doGetOutput() {
           auto rightInput =
               rightTable->view().select(outputLayout_.buildColumnIndices());
           auto unmatchedRight = cudf::apply_retention_mask(
-              rightInput, boolMask->view(), stream, get_output_mr());
+              rightInput,
+              boolMask->view(),
+              stream,
+              withTempMr(get_output_mr()));
           auto rightCols = unmatchedRight->release();
           outputLayout_.scatterGatheredBuildColumns(outCols, rightCols);
         }
@@ -2125,6 +2167,10 @@ RowVectorPtr CudfHashJoinProbe::doGetOutput() {
   auto cudfInput = std::dynamic_pointer_cast<CudfVector>(input_);
   VELOX_CHECK_NOT_NULL(cudfInput);
   auto stream = cudfInput->stream();
+  registerReadStream(stream);
+  SCOPE_EXIT {
+    recordReadCompletion(stream);
+  };
   waitForBuildReady(stream);
   // Use getTableView() to avoid expensive materialization for packed_table.
   // cudfInput is staying alive until the table view is no longer needed.
@@ -2267,9 +2313,9 @@ exec::BlockingReason CudfHashJoinProbe::isBlocked(ContinueFuture* future) {
     for (auto& rt : rightTablesInit) {
       auto n = rt->num_rows();
       auto false_scalar =
-          cudf::numeric_scalar<bool>(false, true, initStream, get_temp_mr());
-      auto flags_col = cudf::make_column_from_scalar(
-          false_scalar, n, initStream, get_temp_mr());
+          cudf::numeric_scalar<bool>(false, true, initStream, tempMrs());
+      auto flags_col =
+          cudf::make_column_from_scalar(false_scalar, n, initStream, tempMrs());
       rightMatchedFlags_.push_back(std::move(flags_col));
     }
     initStream.sync();
@@ -2347,8 +2393,11 @@ exec::BlockingReason CudfHashJoinProbe::isBlocked(ContinueFuture* future) {
 bool CudfHashJoinProbe::isFinished() {
   auto const isFinished = finished_ || (noMoreInput_ && input_ == nullptr);
 
-  // Release hashObject_ if finished
+  // hashObject_ is shared with the bridge and other probe instances, so this
+  // reset() may not be the last reference; each instance still waits for its
+  // own reads before dropping its reference.
   if (isFinished) {
+    waitForReadCompletion();
     hashObject_.reset();
     buildReadyEvent_.reset();
     buildStream_.reset();

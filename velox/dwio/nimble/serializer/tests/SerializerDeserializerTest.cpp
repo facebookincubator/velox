@@ -22,22 +22,26 @@
 #include <atomic>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <string_view>
 #include <thread>
 
+#include "folly/container/F14Map.h"
 #include "folly/container/F14Set.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/dwio/common/BufferedInput.h"
+#include "velox/dwio/nimble/common/SchemaSerialization.h"
+#include "velox/dwio/nimble/common/SchemaUtils.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
+#include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
 #include "velox/dwio/nimble/serializer/Deserializer.h"
+#include "velox/dwio/nimble/serializer/Projector.h"
 #include "velox/dwio/nimble/serializer/SerializationHeader.h"
 #include "velox/dwio/nimble/serializer/Serializer.h"
 #include "velox/dwio/nimble/serializer/StreamDataParser.h"
 #include "velox/dwio/nimble/serializer/StreamDataWriter.h"
 #include "velox/dwio/nimble/tablet/TabletReader.h"
 #include "velox/dwio/nimble/tablet/tests/TabletTestUtils.h"
-#include "velox/dwio/nimble/velox/SchemaSerialization.h"
-#include "velox/dwio/nimble/velox/SchemaUtils.h"
 #include "velox/dwio/nimble/writer/EncodingLayoutTree.h"
 #include "velox/dwio/nimble/writer/Writer.h"
 
@@ -47,6 +51,7 @@
 #include "velox/vector/SelectivityVector.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 #include "velox/vector/tests/utils/VectorMaker.h"
+#include "velox/vector/tests/utils/VectorTestBase.h"
 
 using namespace facebook;
 using namespace facebook::nimble;
@@ -57,13 +62,21 @@ using facebook::nimble::test::makeTestTabletOptions;
 // exercise the compressionOptions path in ReplayedEncodingSelectionPolicy.
 struct TestParams {
   SerializationVersion version{SerializationVersion::kSerialization};
-  // Compression options used with encodingLayoutTree.
-  // nullopt (default) means no compression.
+  // Compression options used with encodingLayoutTree, and by kBlob
+  // for each stream in writeAndVerify().
+  // nullopt (default) disables per-stream compression.
   std::optional<CompressionOptions> compressionOptions{};
+  // Codec for the whole kBlob body in writeAndVerify(). Other
+  // versions ignore it.
+  CompressionOptions blobCompressionOptions{
+      .compressionType = CompressionType::Lz4};
   // Encoding type for stream sizes in compact trailer.
   EncodingType streamSizesEncodingType{EncodingType::Trivial};
   // Max cached buffers per per-stream BufferPool. 0 disables pooling.
   size_t bufferPoolCapacity{velox::BufferPool::kDefaultCapacity};
+  // Sets DeserializerOptions::rebindEncodings, so each segment rebinds the
+  // encodings of the previous one instead of rebuilding them.
+  bool rebindEncodings{false};
 };
 
 class SerializationTest : public ::testing::TestWithParam<TestParams> {
@@ -90,6 +103,10 @@ class SerializationTest : public ::testing::TestWithParam<TestParams> {
     return GetParam().compressionOptions;
   }
 
+  const CompressionOptions& blobCompressionOptions() const {
+    return GetParam().blobCompressionOptions;
+  }
+
   size_t bufferPoolCapacity() const {
     return GetParam().bufferPoolCapacity;
   }
@@ -97,6 +114,7 @@ class SerializationTest : public ::testing::TestWithParam<TestParams> {
   DeserializerOptions deserializerOptions() const {
     return DeserializerOptions{
         .bufferPoolCapacity = bufferPoolCapacity(),
+        .rebindEncodings = GetParam().rebindEncodings,
     };
   }
 
@@ -290,6 +308,8 @@ class SerializationTest : public ::testing::TestWithParam<TestParams> {
     SerializerOptions options{
         .version = version(),
         .flatMapColumns = flatMapColumns,
+        .compressionOptions = compressionOptions(),
+        .blobCompressionOptions = blobCompressionOptions(),
         .streamIndicesEncodingType = streamSizesEncodingType(),
         .streamSizesEncodingType = streamSizesEncodingType(),
     };
@@ -344,6 +364,107 @@ class SerializationTest : public ::testing::TestWithParam<TestParams> {
   }
 };
 
+// Runs a test once per Serializer writer version.
+class SerializationVersionTest : public SerializationTest {};
+
+// One rebinding deserializer reads batches whose streams change encoding from
+// call to call: constant, few distinct values, all distinct, all null and
+// empty. Every format variant runs it.
+TEST_P(SerializationTest, encodingChangesAcrossCalls) {
+  auto type = velox::ROW({
+      {"id", velox::BIGINT()},
+      {"score", velox::DOUBLE()},
+      {"tag", velox::VARCHAR()},
+      {"flag", velox::BOOLEAN()},
+      {"ids", velox::ARRAY(velox::INTEGER())},
+      {"weights", velox::MAP(velox::INTEGER(), velox::REAL())},
+  });
+  velox::test::VectorMaker maker{pool_.get()};
+  SerializerOptions options{
+      .version = version(),
+      .compressionOptions = compressionOptions(),
+      .blobCompressionOptions = blobCompressionOptions(),
+      .streamIndicesEncodingType = streamSizesEncodingType(),
+      .streamSizesEncodingType = streamSizesEncodingType(),
+  };
+  Serializer serializer{options, type, pool_.get()};
+
+  const auto makeBatch = [&](velox::vector_size_t size, int shape) {
+    const auto value = [shape](velox::vector_size_t row) -> int64_t {
+      switch (shape) {
+        case 0:
+          return 7;
+        case 1:
+          return row % 3;
+        default:
+          return row * 1'000'003LL - 50'000;
+      }
+    };
+    const auto isNull = [shape](velox::vector_size_t row) {
+      return shape == 3 || (shape == 2 && row % 5 == 1);
+    };
+    std::vector<std::optional<std::string>> tags(size);
+    for (velox::vector_size_t row = 0; row < size; ++row) {
+      if (!isNull(row)) {
+        tags[row] = fmt::format("t{}", value(row));
+      }
+    }
+    return maker.rowVector(
+        {"id", "score", "tag", "flag", "ids", "weights"},
+        {
+            maker.flatVector<int64_t>(size, value, isNull),
+            maker.flatVector<double>(
+                size, [&](auto row) { return value(row) * 0.5; }, isNull),
+            maker.flatVectorNullable<std::string>(tags),
+            maker.flatVector<bool>(
+                size, [&](auto row) { return value(row) % 2 == 0; }, isNull),
+            maker.arrayVector<int32_t>(
+                size,
+                [&](auto row) { return shape == 0 ? 2 : row % 4; },
+                [&](auto index) { return value(index); },
+                isNull),
+            maker.mapVector<int32_t, float>(
+                size,
+                [&](auto row) { return shape == 1 ? 1 : row % 3; },
+                [](auto index) { return index; },
+                [&](auto index) { return value(index) * 0.25f; },
+                isNull),
+        });
+  };
+
+  auto deserializeOptions = deserializerOptions();
+  deserializeOptions.rebindEncodings = true;
+  Deserializer deserializer{
+      SchemaReader::getSchema(serializer.schemaBuilder().schemaNodes()),
+      pool_.get(),
+      deserializeOptions};
+  velox::VectorPtr output;
+  const std::vector<std::pair<velox::vector_size_t, int>> batches{
+      {100, 0},
+      {100, 1},
+      {300, 2},
+      {50, 3},
+      {100, 0},
+      {1, 2},
+      {200, 1},
+      {300, 2},
+      {100, 0}};
+  for (size_t i = 0; i < batches.size(); ++i) {
+    SCOPED_TRACE(fmt::format("batch {}", i));
+    const auto input = makeBatch(batches[i].first, batches[i].second);
+    const auto serialized =
+        serializer.serialize(input, OrderedRanges::of(0, input->size()));
+    deserializer.deserialize(serialized, output);
+    ASSERT_EQ(output->size(), input->size());
+    for (velox::vector_size_t row = 0; row < input->size(); ++row) {
+      ASSERT_TRUE(vectorEquals(input, output, row))
+          << "Content mismatch at row " << row
+          << "\nExpected: " << input->toString(row)
+          << "\nActual: " << output->toString(row);
+    }
+  }
+}
+
 TEST_P(SerializationTest, fuzzSimple) {
   auto type = velox::ROW({
       {"bool_val", velox::BOOLEAN()},
@@ -355,7 +476,7 @@ TEST_P(SerializationTest, fuzzSimple) {
       {"double_val", velox::DOUBLE()},
       {"string_val", velox::VARCHAR()},
       {"binary_val", velox::VARBINARY()},
-      // {"ts_val", velox::TIMESTAMP()},
+      {"ts_val", velox::TIMESTAMP()},
   });
   auto seed = folly::Random::rand32();
   LOG(INFO) << "seed: " << seed;
@@ -411,6 +532,7 @@ TEST_P(SerializationTest, fuzzNullableStreams) {
       velox::DOUBLE(),
       velox::VARCHAR(),
       velox::VARBINARY(),
+      velox::TIMESTAMP(),
   };
 
   folly::detail::DefaultGenerator rng{seed};
@@ -951,6 +1073,13 @@ void collectStreamOffsets(
       collectStreamOffsets(*arr.elements(), offsets);
       break;
     }
+    case nimble::Kind::SlidingWindowArray: {
+      const auto& arr = type.asSlidingWindowArray();
+      offsets.insert(arr.offsetsDescriptor().offset());
+      offsets.insert(arr.lengthsDescriptor().offset());
+      collectStreamOffsets(*arr.elements(), offsets);
+      break;
+    }
     case nimble::Kind::Map: {
       const auto& map = type.asMap();
       offsets.insert(map.lengthsDescriptor().offset());
@@ -972,7 +1101,7 @@ void collectStreamOffsets(
       offsets.insert(hybridMap.nullsDescriptor().offset());
       for (size_t i = 0; i < hybridMap.groupCount(); ++i) {
         const auto& group = hybridMap.groupAt(i);
-        offsets.insert(group.keyDescriptor.offset());
+        offsets.insert(group.keyPresenceDescriptor.offset());
         offsets.insert(group.inMapDescriptor.offset());
         collectStreamOffsets(*group.valueType, offsets);
       }
@@ -1007,6 +1136,10 @@ std::string formatName(const ::testing::TestParamInfo<TestParams>& info) {
     case SerializationVersion::kLegacySerialization:
       name = "LegacySerializationFormat";
       break;
+    case SerializationVersion::kBlob:
+      name = "BlobFormat_" +
+          toString(info.param.blobCompressionOptions.compressionType) + "Blob";
+      break;
   }
   // Add compression suffix for encoding modes.
   if (info.param.compressionOptions.has_value()) {
@@ -1020,6 +1153,9 @@ std::string formatName(const ::testing::TestParamInfo<TestParams>& info) {
   } else if (
       info.param.bufferPoolCapacity != velox::BufferPool::kDefaultCapacity) {
     name += "_BufferPool" + std::to_string(info.param.bufferPoolCapacity);
+  }
+  if (info.param.rebindEncodings) {
+    name += "_Rebind";
   }
   return name;
 }
@@ -1290,6 +1426,677 @@ TEST_P(SerializationTest, flatMapEncodingFuzz) {
   }
 }
 
+namespace {
+
+// Which of a batch's keys the Hybrid FlatMap grouping configures.
+enum class HybridFlatMapGroupingKind {
+  // Only the Default group, which receives every key.
+  kDefaultOnly,
+  // Some keys are configured and the rest land in Default.
+  kPartlyConfigured,
+  // Every key is configured, so Default stays empty.
+  kFullyConfigured,
+};
+
+// The keys of one fuzzed map column and the map shapes it holds.
+struct HybridFlatMapColumnKeys {
+  // Keys in the order the Hybrid FlatMap writer first sees them: rows in order,
+  // then each row's entries by offset.
+  std::vector<std::string> orderedKeys;
+  // Number of rows holding each key.
+  folly::F14FastMap<std::string, size_t> numRowsByKey;
+  // Whether some row holds a null map.
+  bool hasNullMap{false};
+  // Whether some row holds a non-null map with no entries.
+  bool hasEmptyMap{false};
+  // Whether some map entry holds a null value.
+  bool hasNullValue{false};
+};
+
+// Returns the canonical Hybrid FlatMap key of entry 'index' of 'keys', the
+// string the writer stores in the schema.
+std::string canonicalHybridFlatMapKey(
+    const velox::DecodedVector& keys,
+    velox::vector_size_t index) {
+  const auto keyKind = keys.base()->typeKind();
+  if (keyKind == velox::TypeKind::TINYINT) {
+    return std::to_string(keys.valueAt<int8_t>(index));
+  }
+  if (keyKind == velox::TypeKind::SMALLINT) {
+    return std::to_string(keys.valueAt<int16_t>(index));
+  }
+  if (keyKind == velox::TypeKind::INTEGER) {
+    return std::to_string(keys.valueAt<int32_t>(index));
+  }
+  if (keyKind == velox::TypeKind::BIGINT) {
+    return std::to_string(keys.valueAt<int64_t>(index));
+  }
+  NIMBLE_CHECK_EQ(
+      keyKind, velox::TypeKind::VARCHAR, "Unexpected Hybrid FlatMap key type.");
+  return std::string{keys.valueAt<velox::StringView>(index)};
+}
+
+// Collects the keys and map shapes of one fuzzed map column.
+HybridFlatMapColumnKeys hybridFlatMapColumnKeys(
+    const velox::VectorPtr& mapColumn) {
+  const velox::DecodedVector maps{*mapColumn};
+  const auto* base = maps.base()->as<velox::MapVector>();
+  NIMBLE_CHECK_NOT_NULL(base, "Hybrid FlatMap input must be a MapVector.");
+  const velox::DecodedVector keys{*base->mapKeys()};
+  HybridFlatMapColumnKeys result;
+  for (velox::vector_size_t row = 0; row < mapColumn->size(); ++row) {
+    if (maps.isNullAt(row)) {
+      result.hasNullMap = true;
+      continue;
+    }
+    const auto index = maps.index(row);
+    const auto begin = base->offsetAt(index);
+    const auto end = begin + base->sizeAt(index);
+    result.hasEmptyMap |= begin == end;
+    for (auto entry = begin; entry < end; ++entry) {
+      result.hasNullValue |= base->mapValues()->isNullAt(entry);
+      auto key = canonicalHybridFlatMapKey(keys, entry);
+      if (result.numRowsByKey[key]++ == 0) {
+        result.orderedKeys.push_back(std::move(key));
+      }
+    }
+  }
+  return result;
+}
+
+// Returns 'numKeys' distinct canonical keys that no row holds. Candidates are
+// negative integers or 7-character strings, which this test's VectorFuzzer
+// never produces: it draws integers from [0, max] (boost's default
+// uniform_int_distribution range) and 8-character strings. The membership
+// check guards against any overlap regardless. The negative keys also put "-"
+// into the string sort of configured keys.
+std::vector<std::string> keysWithoutData(
+    velox::TypeKind keyKind,
+    const HybridFlatMapColumnKeys& columnKeys,
+    size_t numKeys) {
+  std::vector<std::string> keys;
+  for (int64_t candidate = -1; keys.size() < numKeys; --candidate) {
+    auto key = keyKind == velox::TypeKind::VARCHAR
+        ? fmt::format("nodata{}", -candidate)
+        : std::to_string(candidate);
+    if (!columnKeys.numRowsByKey.contains(key)) {
+      keys.push_back(std::move(key));
+    }
+  }
+  return keys;
+}
+
+// The Hybrid FlatMap key kind of a map column whose keys are `keyType`.
+ScalarKind keyKindOf(const velox::Type& keyType) {
+  const auto kind = keyType.kind();
+  if (kind == velox::TypeKind::TINYINT) {
+    return ScalarKind::Int8;
+  }
+  if (kind == velox::TypeKind::SMALLINT) {
+    return ScalarKind::Int16;
+  }
+  if (kind == velox::TypeKind::INTEGER) {
+    return ScalarKind::Int32;
+  }
+  if (kind == velox::TypeKind::BIGINT) {
+    return ScalarKind::Int64;
+  }
+  if (kind == velox::TypeKind::VARCHAR) {
+    return ScalarKind::String;
+  }
+  NIMBLE_UNREACHABLE("No Hybrid FlatMap key kind for {}", keyType.toString());
+}
+
+// A grouping for one Hybrid FlatMap column and the schema it must produce.
+struct HybridFlatMapGroupingCase {
+  // The groups of the grouping passed to the Serializer.
+  std::vector<HybridFlatMap::Group> groups;
+  // Keys the writer must append to the Default group, in first-seen order.
+  std::vector<std::string> expectedDefaultKeys;
+};
+
+// Configures the keys 'kind' selects in 1-2 groups, preceded by a group holding
+// only keysWithoutData[0], which must keep its place in the schema although no
+// row writes to it. With 'mixKeysWithoutData', the first of those groups also
+// holds keysWithoutData[1], so its key-presence bitmap mixes present and absent
+// keys, as a configured catalog larger than one batch does. Group IDs ascend
+// with random gaps; Default comes last.
+HybridFlatMapGroupingCase makeHybridFlatMapGrouping(
+    HybridFlatMapGroupingKind kind,
+    const std::vector<std::string>& observedKeys,
+    std::vector<std::string> keysWithoutData,
+    bool mixKeysWithoutData,
+    std::mt19937& rng) {
+  HybridFlatMapGroupingCase result;
+  if (kind == HybridFlatMapGroupingKind::kDefaultOnly) {
+    result.expectedDefaultKeys = observedKeys;
+    result.groups.push_back(
+        {.groupId = HybridFlatMap::kDefaultGroupId, .groupKeys = {}});
+    return result;
+  }
+
+  std::vector<std::string> configuredKeys;
+  for (const auto& key : observedKeys) {
+    const bool configure =
+        kind == HybridFlatMapGroupingKind::kFullyConfigured ||
+        folly::Random::oneIn(2, rng);
+    (configure ? configuredKeys : result.expectedDefaultKeys).push_back(key);
+  }
+
+  // Configured keys need not arrive sorted; the writer sorts them.
+  std::shuffle(configuredKeys.begin(), configuredKeys.end(), rng);
+  const auto numGroups = std::min<size_t>(
+      configuredKeys.size(), 1 + folly::Random::rand32(2, rng));
+
+  uint32_t groupId{folly::Random::rand32(3, rng)};
+  result.groups.push_back(
+      {.groupId = groupId, .groupKeys = {std::move(keysWithoutData[0])}});
+  for (size_t group = 0; group < numGroups; ++group) {
+    groupId += 1 + folly::Random::rand32(3, rng);
+    result.groups.push_back({.groupId = groupId, .groupKeys = {}});
+  }
+  for (size_t i = 0; i < configuredKeys.size(); ++i) {
+    result.groups[1 + i % numGroups].groupKeys.push_back(
+        std::move(configuredKeys[i]));
+  }
+  if (mixKeysWithoutData) {
+    result.groups[numGroups > 0 ? 1 : 0].groupKeys.push_back(
+        std::move(keysWithoutData[1]));
+  }
+  result.groups.push_back(
+      {.groupId = HybridFlatMap::kDefaultGroupId, .groupKeys = {}});
+  return result;
+}
+
+// Checks that the written schema's groups match the grouping: group IDs in
+// order, explicit groups' keys sorted (by value for integer keys) and Default
+// keys in first-seen order.
+void verifyHybridFlatMapGroups(
+    const HybridFlatMapType& actual,
+    const HybridFlatMapGroupingCase& expected) {
+  ASSERT_EQ(actual.groupCount(), expected.groups.size());
+  for (size_t i = 0; i < actual.groupCount(); ++i) {
+    const auto& expectedGroup = expected.groups[i];
+    auto expectedKeys = expectedGroup.groupKeys;
+    if (HybridFlatMap::isDefaultGroup(expectedGroup.groupId)) {
+      expectedKeys = expected.expectedDefaultKeys;
+    } else {
+      // Explicit groups store their keys as a writer configuration sorts
+      // them: integer keys by value, so "9" precedes "10".
+      expectedKeys =
+          HybridFlatMap{
+              actual.keyScalarKind(),
+              {{.groupId = expectedGroup.groupId,
+                .groupKeys = std::move(expectedKeys)},
+               {.groupId = HybridFlatMap::kDefaultGroupId, .groupKeys = {}}},
+              HybridFlatMap::KeyPresenceMode::kBitmap}
+              .groups()[0]
+              .groupKeys;
+    }
+    EXPECT_EQ(actual.groupAt(i).groupId, expectedGroup.groupId);
+    EXPECT_EQ(actual.groupAt(i).groupKeys, expectedKeys);
+  }
+}
+
+// Shapes the fuzzed batches must include for the test to cover Hybrid FlatMap.
+struct HybridFlatMapCoverage {
+  // A Default-only grouping whose Default group holds keys.
+  bool defaultOnlyWithKeys{false};
+  // Configured groups hold every present key, so Default stays empty.
+  bool emptyDefault{false};
+  // Present keys in configured groups and in Default.
+  bool configuredAndDefaultKeys{false};
+  // At least two configured groups with present keys.
+  bool multipleConfiguredGroups{false};
+  // A configured group none of whose keys any row holds.
+  bool configuredGroupWithoutPresentKeys{false};
+  // A configured group holding keys some rows hold and keys no row holds, so
+  // its key-presence bitmap has true and false bits.
+  bool configuredGroupWithPresentAndAbsentKeys{false};
+  // A configured key held by several rows.
+  bool configuredKeyInSeveralRows{false};
+  // A null map.
+  bool nullMap{false};
+  // A non-null map with no entries.
+  bool emptyMap{false};
+  // A null map value.
+  bool nullValue{false};
+  // skipConstantHybridFlatMapMetadataStreams on, with a configured group whose
+  // keys are all present, so its all-true key-presence stream is omitted.
+  bool skippedAllPresentKeyPresence{false};
+};
+
+// Records which shapes one column of one batch, with its grouping, covers.
+void recordHybridFlatMapCoverage(
+    const HybridFlatMapColumnKeys& columnKeys,
+    const HybridFlatMapGroupingCase& groupingCase,
+    bool skipConstantMetadataStreams,
+    HybridFlatMapCoverage& coverage) {
+  size_t numConfiguredGroups{0};
+  size_t numPresentConfiguredGroups{0};
+  for (const auto& group : groupingCase.groups) {
+    if (HybridFlatMap::isDefaultGroup(group.groupId)) {
+      continue;
+    }
+    ++numConfiguredGroups;
+    size_t numPresentKeys{0};
+    for (const auto& key : group.groupKeys) {
+      const auto keyEntry = columnKeys.numRowsByKey.find(key);
+      if (keyEntry != columnKeys.numRowsByKey.end()) {
+        ++numPresentKeys;
+        coverage.configuredKeyInSeveralRows |= keyEntry->second > 1;
+      }
+    }
+    const bool allPresent = numPresentKeys == group.groupKeys.size();
+    numPresentConfiguredGroups += numPresentKeys > 0;
+    coverage.configuredGroupWithoutPresentKeys |= numPresentKeys == 0;
+    coverage.configuredGroupWithPresentAndAbsentKeys |=
+        numPresentKeys > 0 && !allPresent;
+    coverage.skippedAllPresentKeyPresence |=
+        skipConstantMetadataStreams && allPresent;
+  }
+  const bool hasDefaultKeys = !groupingCase.expectedDefaultKeys.empty();
+  coverage.defaultOnlyWithKeys |= numConfiguredGroups == 0 && hasDefaultKeys;
+  coverage.emptyDefault |= numPresentConfiguredGroups > 0 && !hasDefaultKeys;
+  coverage.configuredAndDefaultKeys |=
+      numPresentConfiguredGroups > 0 && hasDefaultKeys;
+  coverage.multipleConfiguredGroups |= numPresentConfiguredGroups > 1;
+  coverage.nullMap |= columnKeys.hasNullMap;
+  coverage.emptyMap |= columnKeys.hasEmptyMap;
+  coverage.nullValue |= columnKeys.hasNullValue;
+}
+
+} // namespace
+
+TEST_P(SerializationTest, hybridFlatMapEncodingFuzz) {
+  // Test Hybrid FlatMap encoding with fuzzer-generated data. As in production,
+  // every batch uses a fresh Serializer and is read back with its own schema.
+  // Each batch draws its grouping from its own keys, cycling through
+  // Default-only, partly configured and fully configured (empty Default)
+  // groupings, with skipConstantHybridFlatMapMetadataStreams off and on, and
+  // with and without configured keys that no row holds next to present ones.
+  // The test fails if the fuzzed data misses any shape in
+  // HybridFlatMapCoverage.
+
+  auto seed = folly::Random::rand32();
+  LOG(INFO) << "hybridFlatMapEncodingFuzz seed: " << seed;
+  SCOPED_TRACE(fmt::format("seed {}", seed));
+  std::mt19937 rng{seed};
+
+  // Schema 1: Scalar value types, one column per key type. TINYINT keys repeat
+  // across rows, so configured keys appear in several rows.
+  auto scalarType = velox::ROW({
+      {"id", velox::BIGINT()},
+      {"tinyint_features", velox::MAP(velox::TINYINT(), velox::REAL())},
+      {"smallint_features", velox::MAP(velox::SMALLINT(), velox::REAL())},
+      {"int_features", velox::MAP(velox::INTEGER(), velox::REAL())},
+      {"bigint_features", velox::MAP(velox::BIGINT(), velox::DOUBLE())},
+      {"string_features", velox::MAP(velox::VARCHAR(), velox::DOUBLE())},
+  });
+
+  // Schema 2: Map value types (Map<K, Map<K2, V>>).
+  auto nestedType = velox::ROW({
+      {"id", velox::BIGINT()},
+      {"nested_features",
+       velox::MAP(
+           velox::INTEGER(), velox::MAP(velox::INTEGER(), velox::REAL()))},
+  });
+
+  // Schema 3: Mix of scalar and map value types.
+  auto mixedType = velox::ROW({
+      {"id", velox::BIGINT()},
+      {"scalar_features", velox::MAP(velox::INTEGER(), velox::DOUBLE())},
+      {"nested_features",
+       velox::MAP(
+           velox::VARCHAR(), velox::MAP(velox::INTEGER(), velox::REAL()))},
+  });
+
+  // Schema 4: Map of Array (Map<K, Array<V>>).
+  auto mapOfArrayType = velox::ROW({
+      {"id", velox::BIGINT()},
+      {"array_features",
+       velox::MAP(velox::INTEGER(), velox::ARRAY(velox::BIGINT()))},
+  });
+
+  // Schema 5: Map of Array of Array (Map<K, Array<Array<V>>>).
+  auto mapOfNestedArrayType = velox::ROW({
+      {"id", velox::BIGINT()},
+      {"nested_array_features",
+       velox::MAP(
+           velox::INTEGER(), velox::ARRAY(velox::ARRAY(velox::BIGINT())))},
+  });
+
+  struct TestCase {
+    // Label for failure messages.
+    std::string name;
+    // Row type of the fuzzed batches.
+    velox::TypePtr type;
+    // Top-level MAP columns written as Hybrid FlatMap.
+    std::vector<std::string> hybridFlatMapColumns;
+  };
+
+  std::vector<TestCase> testCases = {
+      {"scalar",
+       scalarType,
+       {"tinyint_features",
+        "smallint_features",
+        "int_features",
+        "bigint_features",
+        "string_features"}},
+      {"nested", nestedType, {"nested_features"}},
+      {"mixed", mixedType, {"scalar_features", "nested_features"}},
+      {"mapOfArray", mapOfArrayType, {"array_features"}},
+      {"mapOfNestedArray", mapOfNestedArrayType, {"nested_array_features"}},
+  };
+
+  HybridFlatMapCoverage coverage;
+  for (const auto& testCase : testCases) {
+    SCOPED_TRACE(testCase.name);
+    const auto rowType = velox::asRowType(testCase.type);
+
+    size_t batchSize{50};
+    velox::VectorFuzzer fuzzer(
+        {
+            .vectorSize = batchSize,
+            // Null maps and null values.
+            .nullRatio = 0.1,
+            // Use fixed non-zero string length to avoid empty string keys.
+            .stringLength = 8,
+            .stringVariableLength = false,
+            .containerLength = 5,
+            .containerVariableLength = true,
+            // Remove duplicate keys from maps.
+            .normalizeMapKeys = true,
+        },
+        pool_.get(),
+        seed);
+
+    // Every 12 iterations cover each grouping kind with the skip option off
+    // and on, with and without keys that no row holds in data groups.
+    constexpr int kNumGroupingKinds{3};
+    constexpr int kIterations{20};
+    for (int i = 0; i < kIterations; ++i) {
+      SCOPED_TRACE(fmt::format("iteration {}", i));
+      auto input = fuzzer.fuzzInputRow(rowType);
+
+      const auto kind =
+          static_cast<HybridFlatMapGroupingKind>(i % kNumGroupingKinds);
+      const bool skipConstantMetadataStreams = (i / kNumGroupingKinds) % 2 == 1;
+      const bool mixKeysWithoutData = (i / (2 * kNumGroupingKinds)) % 2 == 1;
+      SerializerOptions options{
+          .version = version(),
+          .skipConstantHybridFlatMapMetadataStreams =
+              skipConstantMetadataStreams,
+          .streamIndicesEncodingType = streamSizesEncodingType(),
+          .streamSizesEncodingType = streamSizesEncodingType(),
+      };
+      folly::F14FastMap<std::string, HybridFlatMapGroupingCase> groupings;
+      for (const auto& column : testCase.hybridFlatMapColumns) {
+        const auto& mapColumn = input->childAt(column);
+        const auto columnKeys = hybridFlatMapColumnKeys(mapColumn);
+        auto grouping = makeHybridFlatMapGrouping(
+            kind,
+            columnKeys.orderedKeys,
+            keysWithoutData(
+                mapColumn->type()->asMap().keyType()->kind(),
+                columnKeys,
+                /*numKeys=*/2),
+            mixKeysWithoutData,
+            rng);
+        recordHybridFlatMapCoverage(
+            columnKeys, grouping, skipConstantMetadataStreams, coverage);
+        options.hybridFlatMapColumns.emplace(
+            column,
+            HybridFlatMap{
+                keyKindOf(*mapColumn->type()->asMap().keyType()),
+                grouping.groups,
+                HybridFlatMap::KeyPresenceMode::kBitmap,
+            });
+        groupings.emplace(column, std::move(grouping));
+      }
+
+      // A fresh Serializer per batch, like the production writer.
+      Serializer serializer{options, testCase.type, pool_.get()};
+      const std::string serialized{
+          serializer.serialize(input, OrderedRanges::of(0, input->size()))};
+      const auto schema = SchemaReader::getSchema(
+          serializer.schemaBuilder().schemaNodes(), pool_.get());
+      for (const auto& [column, grouping] : groupings) {
+        SCOPED_TRACE(column);
+        verifyHybridFlatMapGroups(
+            schema->asRow()
+                .childAt(rowType->getChildIdx(column))
+                ->asHybridFlatMap(),
+            grouping);
+      }
+
+      Deserializer deserializer{schema, pool_.get(), deserializerOptions()};
+      velox::VectorPtr output;
+      deserializer.deserialize(serialized, output);
+
+      ASSERT_EQ(output->size(), input->size());
+      for (velox::vector_size_t j = 0; j < input->size(); ++j) {
+        ASSERT_TRUE(vectorEquals(output, input, j))
+            << "Content mismatch at index " << j
+            << "\nReference: " << input->toString(j)
+            << "\nResult: " << output->toString(j);
+      }
+    }
+
+    // KeyList Default keeps the schema to the configured groups, so batches
+    // written with one grouping share their schema bytes and one Projector
+    // built from the first batch's schema projects them all. The grouping
+    // configures the first batch's keys, so keys first seen later land in
+    // Default; the projection selects a configured key and such Default keys.
+    constexpr int kKeyListBatches{5};
+    std::vector<velox::RowVectorPtr> keyListInputs;
+    keyListInputs.reserve(kKeyListBatches);
+    for (int i = 0; i < kKeyListBatches; ++i) {
+      keyListInputs.push_back(fuzzer.fuzzInputRow(rowType));
+    }
+
+    // Builds 'column[key]' from path elements, because fuzzed VARCHAR keys may
+    // hold characters the subfield parser treats as syntax.
+    const auto hybridFlatMapSubfield = [](const std::string& column,
+                                          velox::TypeKind keyKind,
+                                          const std::string& key) {
+      std::vector<std::unique_ptr<velox::common::Subfield::PathElement>> path;
+      path.push_back(
+          std::make_unique<velox::common::Subfield::NestedField>(column));
+      if (keyKind == velox::TypeKind::VARCHAR) {
+        path.push_back(
+            std::make_unique<velox::common::Subfield::StringSubscript>(key));
+      } else {
+        path.push_back(
+            std::make_unique<velox::common::Subfield::LongSubscript>(
+                std::stol(key)));
+      }
+      return velox::common::Subfield(std::move(path));
+    };
+    folly::F14FastMap<std::string, HybridFlatMap> keyListColumns;
+    folly::F14FastMap<std::string, std::set<std::string>> selectedKeys;
+    // Keeps the projection non-empty when no column has a key to select.
+    std::vector<Deserializer::Subfield> subfields;
+    subfields.emplace_back("id");
+    for (const auto& column : testCase.hybridFlatMapColumns) {
+      const auto& mapColumn = keyListInputs.front()->childAt(column);
+      const auto keyKind = mapColumn->type()->asMap().keyType()->kind();
+      const auto columnKeys = hybridFlatMapColumnKeys(mapColumn);
+      // Configures the first batch's keys in one group; a column whose first
+      // batch holds no keys has only Default. Builds every group at once, so
+      // that every batch's Serializer shares them.
+      std::vector<HybridFlatMap::Group> groups;
+      if (!columnKeys.orderedKeys.empty()) {
+        groups.push_back({.groupId = 0, .groupKeys = columnKeys.orderedKeys});
+      }
+      groups.push_back(
+          {.groupId = HybridFlatMap::kDefaultGroupId, .groupKeys = {}});
+      HybridFlatMap grouping{
+          keyKindOf(*mapColumn->type()->asMap().keyType()),
+          std::move(groups),
+          HybridFlatMap::KeyPresenceMode::kKeyList,
+      };
+      keyListColumns.emplace(column, std::move(grouping));
+
+      std::set<std::string> keys;
+      if (!columnKeys.orderedKeys.empty()) {
+        keys.insert(columnKeys.orderedKeys.front());
+      }
+      for (int i = 1; i < kKeyListBatches; ++i) {
+        const auto batchKeys =
+            hybridFlatMapColumnKeys(keyListInputs[i]->childAt(column));
+        const auto defaultKey = std::find_if(
+            batchKeys.orderedKeys.begin(),
+            batchKeys.orderedKeys.end(),
+            [&](const auto& key) {
+              return !columnKeys.numRowsByKey.contains(key);
+            });
+        if (defaultKey != batchKeys.orderedKeys.end()) {
+          keys.insert(*defaultKey);
+        }
+      }
+      for (const auto& key : keys) {
+        subfields.push_back(hybridFlatMapSubfield(column, keyKind, key));
+      }
+      if (!keys.empty()) {
+        selectedKeys.emplace(column, std::move(keys));
+      }
+    }
+
+    std::vector<std::string> keyListSerialized;
+    std::vector<std::string> keyListSchemas;
+    for (int i = 0; i < kKeyListBatches; ++i) {
+      const auto& input = keyListInputs[i];
+      Serializer serializer{
+          SerializerOptions{
+              .version = version(),
+              .hybridFlatMapColumns = keyListColumns,
+              .skipConstantHybridFlatMapMetadataStreams = i % 2 == 1,
+              .streamIndicesEncodingType = streamSizesEncodingType(),
+              .streamSizesEncodingType = streamSizesEncodingType(),
+          },
+          testCase.type,
+          pool_.get()};
+      keyListSerialized.emplace_back(
+          serializer.serialize(input, OrderedRanges::of(0, input->size())));
+      const auto& rootBuilder = serializer.schemaBuilder().root()->asRow();
+      for (const auto& [column, grouping] : keyListColumns) {
+        const auto& hybridMap = rootBuilder.findChild(column).asHybridFlatMap();
+
+        // Each Serializer reads grouped keys from the shared groups instead
+        // of copying them. A column whose first batch holds no keys has only
+        // Default, whose keys the writer owns.
+        if (hybridMap.groupCount() > 1) {
+          EXPECT_EQ(
+              &hybridMap.groupAt(0).groupKeys, &grouping.groups()[0].groupKeys);
+        }
+      }
+      SchemaSerializer schemaSerializer;
+      keyListSchemas.emplace_back(
+          schemaSerializer.serialize(serializer.schemaBuilder()));
+    }
+
+    // Checks that each map of 'actual' holds exactly the entries of the same
+    // map of 'expected' whose keys are in 'keys', with the same null maps.
+    const auto verifySelectedKeys = [](const velox::VectorPtr& expected,
+                                       const velox::VectorPtr& actual,
+                                       const std::set<std::string>& keys) {
+      ASSERT_EQ(actual->size(), expected->size());
+      const velox::DecodedVector expectedMaps{*expected};
+      const velox::DecodedVector actualMaps{*actual};
+      const auto* expectedBase = expectedMaps.base()->as<velox::MapVector>();
+      const auto* actualBase = actualMaps.base()->as<velox::MapVector>();
+      ASSERT_NE(actualBase, nullptr);
+      const velox::DecodedVector expectedKeys{*expectedBase->mapKeys()};
+      const velox::DecodedVector actualKeys{*actualBase->mapKeys()};
+      for (velox::vector_size_t row = 0; row < expected->size(); ++row) {
+        SCOPED_TRACE(fmt::format("row {}", row));
+        ASSERT_EQ(actualMaps.isNullAt(row), expectedMaps.isNullAt(row));
+        if (expectedMaps.isNullAt(row)) {
+          continue;
+        }
+        folly::F14FastMap<std::string, velox::vector_size_t> expectedEntries;
+        const auto expectedIndex = expectedMaps.index(row);
+        const auto expectedBegin = expectedBase->offsetAt(expectedIndex);
+        const auto expectedEnd =
+            expectedBegin + expectedBase->sizeAt(expectedIndex);
+        for (auto entry = expectedBegin; entry < expectedEnd; ++entry) {
+          auto key = canonicalHybridFlatMapKey(expectedKeys, entry);
+          if (keys.contains(key)) {
+            expectedEntries.emplace(std::move(key), entry);
+          }
+        }
+        const auto actualIndex = actualMaps.index(row);
+        const auto actualBegin = actualBase->offsetAt(actualIndex);
+        const auto actualEnd = actualBegin + actualBase->sizeAt(actualIndex);
+        for (auto entry = actualBegin; entry < actualEnd; ++entry) {
+          const auto key = canonicalHybridFlatMapKey(actualKeys, entry);
+          const auto expectedEntry = expectedEntries.find(key);
+          ASSERT_TRUE(expectedEntry != expectedEntries.end())
+              << "Unexpected key " << key;
+          EXPECT_TRUE(actualBase->mapValues()->equalValueAt(
+              expectedBase->mapValues().get(), entry, expectedEntry->second))
+              << "Value mismatch for key " << key;
+          expectedEntries.erase(expectedEntry);
+        }
+        EXPECT_TRUE(expectedEntries.empty());
+      }
+    };
+
+    // Built once from the first batch's schema bytes and reused for every
+    // batch.
+    const auto keyListSchema =
+        SchemaDeserializer::deserialize(keyListSchemas.front(), pool_.get());
+    const serde::Projector projector{keyListSchema, subfields, pool_.get(), {}};
+    const Deserializer keyListDeserializer{
+        keyListSchema, pool_.get(), deserializerOptions()};
+    const Deserializer selectedDeserializer{
+        projector.projectedSchema(),
+        subfields,
+        pool_.get(),
+        deserializerOptions()};
+    for (int i = 0; i < kKeyListBatches; ++i) {
+      SCOPED_TRACE(fmt::format("KeyList batch {}", i));
+      // Reusing the Projector is valid only for identical schema bytes.
+      ASSERT_EQ(keyListSchemas[i], keyListSchemas.front());
+      const auto& input = keyListInputs[i];
+      velox::VectorPtr output;
+      keyListDeserializer.deserialize(keyListSerialized[i], output);
+      ASSERT_EQ(output->size(), input->size());
+      for (velox::vector_size_t j = 0; j < input->size(); ++j) {
+        ASSERT_TRUE(vectorEquals(output, input, j))
+            << "Content mismatch at index " << j
+            << "\nReference: " << input->toString(j)
+            << "\nResult: " << output->toString(j);
+      }
+
+      const auto projected =
+          projector.project(keyListSerialized[i]).to<std::string>();
+      velox::VectorPtr selected;
+      selectedDeserializer.deserialize(projected, selected);
+      const auto* selectedRow = selected->as<velox::RowVector>();
+      ASSERT_NE(selectedRow, nullptr);
+      for (const auto& [column, keys] : selectedKeys) {
+        SCOPED_TRACE(column);
+        verifySelectedKeys(
+            input->childAt(column), selectedRow->childAt(column), keys);
+      }
+    }
+  }
+
+  EXPECT_TRUE(coverage.defaultOnlyWithKeys);
+  EXPECT_TRUE(coverage.emptyDefault);
+  EXPECT_TRUE(coverage.configuredAndDefaultKeys);
+  EXPECT_TRUE(coverage.multipleConfiguredGroups);
+  EXPECT_TRUE(coverage.configuredGroupWithoutPresentKeys);
+  EXPECT_TRUE(coverage.configuredGroupWithPresentAndAbsentKeys);
+  EXPECT_TRUE(coverage.configuredKeyInSeveralRows);
+  EXPECT_TRUE(coverage.nullMap);
+  EXPECT_TRUE(coverage.emptyMap);
+  EXPECT_TRUE(coverage.nullValue);
+  EXPECT_TRUE(coverage.skippedAllPresentKeyPresence);
+}
+
 TEST_P(SerializationTest, fuzzComplex) {
   auto type = velox::ROW({
       {"array", velox::ARRAY(velox::REAL())},
@@ -1338,6 +2145,137 @@ TEST_P(SerializationTest, fuzzComplex) {
         vectorEquals,
         {},
         batches);
+  }
+}
+
+TEST_P(SerializationTest, timestampRoundTrip) {
+  // A timestamp travels as a microseconds stream, which carries the nulls, and
+  // a sub-microsecond nanoseconds stream with one value per non-null row.
+  const auto type = velox::ROW({
+      {"ts", velox::TIMESTAMP()},
+      {"row", velox::ROW({{"ts", velox::TIMESTAMP()}})},
+      {"array", velox::ARRAY(velox::TIMESTAMP())},
+      {"map", velox::MAP(velox::INTEGER(), velox::TIMESTAMP())},
+      {"features", velox::MAP(velox::INTEGER(), velox::TIMESTAMP())},
+  });
+  const std::vector<velox::Timestamp> timestamps{
+      velox::Timestamp(0, 0),
+      velox::Timestamp(-1, 999'999'999),
+      velox::Timestamp(-86'400, 1),
+      velox::Timestamp(1'700'000'000, 123'456'789),
+      velox::Timestamp(2'000'000'000, 999),
+  };
+  const auto timestampAt = [&](velox::vector_size_t index) {
+    return timestamps[index % timestamps.size()];
+  };
+  velox::test::VectorMaker maker{pool_.get()};
+  const auto makeBatch =
+      [&](velox::vector_size_t numRows,
+          const std::function<bool(velox::vector_size_t)>& isNullAt) {
+        return maker.rowVector(
+            {"ts", "row", "array", "map", "features"},
+            {
+                maker.flatVector<velox::Timestamp>(
+                    numRows, timestampAt, isNullAt),
+                maker.rowVector(
+                    {"ts"},
+                    {maker.flatVector<velox::Timestamp>(
+                        numRows, timestampAt, isNullAt)}),
+                maker.arrayVector<velox::Timestamp>(
+                    numRows,
+                    [](auto row) { return row % 3; },
+                    timestampAt,
+                    /*isNullAt=*/nullptr,
+                    isNullAt),
+                maker.mapVector<int32_t, velox::Timestamp>(
+                    numRows,
+                    [](auto row) { return row % 3; },
+                    [](auto index) { return static_cast<int32_t>(index); },
+                    timestampAt,
+                    /*isNullAt=*/nullptr,
+                    isNullAt),
+                maker.mapVector<int32_t, velox::Timestamp>(
+                    numRows,
+                    [](auto /*row*/) { return 2; },
+                    [](auto index) { return static_cast<int32_t>(index % 2); },
+                    timestampAt,
+                    /*isNullAt=*/nullptr,
+                    isNullAt),
+            });
+      };
+  // An all-null batch writes no nanoseconds at all.
+  const std::vector<velox::VectorPtr> inputs{
+      makeBatch(13, [](auto row) { return row % 4 == 1; }),
+      makeBatch(7, [](auto /*row*/) { return true; }),
+      makeBatch(11, [](auto /*row*/) { return false; }),
+  };
+
+  SerializerOptions options{
+      .version = version(),
+      .flatMapColumns = {{"features", {}}},
+      .streamIndicesEncodingType = streamSizesEncodingType(),
+      .streamSizesEncodingType = streamSizesEncodingType(),
+  };
+  Serializer serializer{options, type, pool_.get()};
+  std::vector<std::string> serialized;
+  serialized.reserve(inputs.size());
+  for (const auto& input : inputs) {
+    serialized.emplace_back(
+        serializer.serialize(input, OrderedRanges::of(0, input->size())));
+  }
+  Deserializer deserializer{
+      SchemaReader::getSchema(serializer.schemaBuilder().schemaNodes()),
+      pool_.get(),
+      deserializerOptions()};
+  const auto verify = [](const velox::VectorPtr& expected,
+                         const velox::VectorPtr& actual) {
+    ASSERT_EQ(actual->size(), expected->size());
+    for (velox::vector_size_t row = 0; row < expected->size(); ++row) {
+      ASSERT_TRUE(expected->equalValueAt(actual.get(), row, row))
+          << "Mismatch at row " << row
+          << "\nExpected: " << expected->toString(row)
+          << "\nActual: " << actual->toString(row);
+    }
+  };
+
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    SCOPED_TRACE(fmt::format("batch {}", i));
+    velox::VectorPtr output;
+    deserializer.deserialize(serialized[i], output);
+    verify(inputs[i], output);
+  }
+
+  // Decoding the batches in one call reads each stream from several segments.
+  auto expected = velox::BaseVector::create(type, 0, pool_.get());
+  for (const auto& input : inputs) {
+    const auto offset = expected->size();
+    expected->resize(offset + input->size());
+    expected->copy(input.get(), offset, 0, input->size());
+  }
+  const std::vector<std::string_view> batches{
+      serialized.begin(), serialized.end()};
+  velox::VectorPtr output;
+  deserializer.deserialize(batches, output);
+  verify(expected, output);
+
+  // Column projection decodes the timestamp streams of selected columns only.
+  for (const std::string column : {"ts", "map"}) {
+    SCOPED_TRACE(fmt::format("projection {}", column));
+    std::vector<Deserializer::Subfield> subfields;
+    subfields.emplace_back(column);
+    Deserializer projectingDeserializer{
+        SchemaReader::getSchema(serializer.schemaBuilder().schemaNodes()),
+        subfields,
+        pool_.get(),
+        deserializerOptions()};
+    velox::VectorPtr projected;
+    projectingDeserializer.deserialize(batches, projected);
+    auto* projectedRow = projected->as<velox::RowVector>();
+    ASSERT_NE(projectedRow, nullptr);
+    ASSERT_EQ(projectedRow->childrenSize(), 1);
+    verify(
+        expected->as<velox::RowVector>()->childAt(column),
+        projectedRow->childAt(0));
   }
 }
 
@@ -2240,7 +3178,7 @@ TEST_P(SerializationTest, nullableStreamsRoundTrip) {
   }
 }
 
-TEST_F(SerializationTest, rowNullStreamOmissionRoundTrips) {
+TEST_P(SerializationVersionTest, rowNullStreamOmissionRoundTrips) {
   constexpr velox::vector_size_t kRows = 8;
   auto nestedType = velox::ROW({{"value", velox::INTEGER()}});
   auto type = velox::ROW({{"nested", nestedType}});
@@ -2274,7 +3212,7 @@ TEST_F(SerializationTest, rowNullStreamOmissionRoundTrips) {
 
   auto serializeAndVerify = [&](bool allNull, bool expectNestedNullStream) {
     SerializerOptions options{
-        .version = SerializationVersion::kSerialization,
+        .version = version(),
         .streamIndicesEncodingType = EncodingType::Trivial,
         .streamSizesEncodingType = EncodingType::Trivial,
     };
@@ -2322,7 +3260,7 @@ TEST_F(SerializationTest, rowNullStreamOmissionRoundTrips) {
   serializeAndVerify(/*allNull=*/true, /*expectNestedNullStream=*/true);
 }
 
-TEST_F(SerializationTest, nestedEncodingBufferCacheSizeConfigured) {
+TEST_P(SerializationVersionTest, nestedEncodingBufferCacheSizeConfigured) {
   constexpr velox::vector_size_t kRows = 16;
   auto type = velox::ROW({{"value", velox::BIGINT()}});
 
@@ -2370,7 +3308,7 @@ TEST_F(SerializationTest, nestedEncodingBufferCacheSizeConfigured) {
     SCOPED_TRACE(testCase.name);
 
     SerializerOptions options{
-        .version = SerializationVersion::kSerialization,
+        .version = version(),
     };
     if (testCase.setMaxCachedNestedEncodingBuffers) {
       options.maxCachedNestedEncodingBuffers =
@@ -2398,7 +3336,7 @@ TEST_F(SerializationTest, nestedEncodingBufferCacheSizeConfigured) {
   }
 }
 
-TEST_F(SerializationTest, encodedSerializerRoundTripsTopLevelRowNulls) {
+TEST_P(SerializationVersionTest, encodedSerializerRoundTripsTopLevelRowNulls) {
   constexpr velox::vector_size_t kRows = 6;
   auto type = velox::ROW({
       {"id", velox::INTEGER()},
@@ -2426,7 +3364,7 @@ TEST_F(SerializationTest, encodedSerializerRoundTripsTopLevelRowNulls) {
   };
 
   SerializerOptions options{
-      .version = SerializationVersion::kSerialization,
+      .version = version(),
       .streamIndicesEncodingType = EncodingType::Trivial,
       .streamSizesEncodingType = EncodingType::Trivial,
   };
@@ -2460,7 +3398,7 @@ TEST_F(SerializationTest, encodedSerializerRoundTripsTopLevelRowNulls) {
   }
 }
 
-TEST_F(SerializationTest, regularDataNullsDoNotRequireNullBarrier) {
+TEST_P(SerializationVersionTest, regularDataNullsDoNotRequireNullBarrier) {
   constexpr velox::vector_size_t kRows = 3;
   auto type = velox::ROW({
       {"scalar", velox::INTEGER()},
@@ -2534,7 +3472,7 @@ TEST_F(SerializationTest, regularDataNullsDoNotRequireNullBarrier) {
       std::vector<velox::VectorPtr>{scalar, items, attrs});
 
   SerializerOptions options{
-      .version = SerializationVersion::kSerialization,
+      .version = version(),
       .streamIndicesEncodingType = EncodingType::Trivial,
       .streamSizesEncodingType = EncodingType::Trivial,
   };
@@ -2559,7 +3497,7 @@ TEST_F(SerializationTest, regularDataNullsDoNotRequireNullBarrier) {
   }
 }
 
-TEST_F(SerializationTest, serializerRejectsFixedStreamRowCountEncoding) {
+TEST_P(SerializationVersionTest, serializerRejectsFixedStreamRowCountEncoding) {
   constexpr velox::vector_size_t kRows{4};
   auto type = velox::ROW({{"value", velox::INTEGER()}});
 
@@ -2571,7 +3509,7 @@ TEST_F(SerializationTest, serializerRejectsFixedStreamRowCountEncoding) {
       pool_.get(), type, nullptr, kRows, std::vector<velox::VectorPtr>{values});
 
   SerializerOptions options{
-      .version = SerializationVersion::kSerialization,
+      .version = version(),
       .streamIndicesEncodingType = EncodingType::Trivial,
       .encodingOptions = Encoding::Options{.useVarintRowCount = false},
       .streamSizesEncodingType = EncodingType::Trivial,
@@ -2582,7 +3520,9 @@ TEST_F(SerializationTest, serializerRejectsFixedStreamRowCountEncoding) {
       "Non-tablet writers must use varint stream row counts");
 }
 
-TEST_F(SerializationTest, deserializesInputWithoutStreamVarintRowCountFlag) {
+TEST_P(
+    SerializationVersionTest,
+    deserializesInputWithoutStreamVarintRowCountFlag) {
   constexpr velox::vector_size_t kRows{4};
   auto type = velox::ROW({{"value", velox::INTEGER()}});
 
@@ -2594,7 +3534,7 @@ TEST_F(SerializationTest, deserializesInputWithoutStreamVarintRowCountFlag) {
       pool_.get(), type, nullptr, kRows, std::vector<velox::VectorPtr>{values});
 
   SerializerOptions options{
-      .version = SerializationVersion::kSerialization,
+      .version = version(),
       .streamIndicesEncodingType = EncodingType::Trivial,
       .streamSizesEncodingType = EncodingType::Trivial,
   };
@@ -2620,7 +3560,7 @@ TEST_F(SerializationTest, deserializesInputWithoutStreamVarintRowCountFlag) {
   }
 }
 
-TEST_F(SerializationTest, deserializerReadsPhysicalRootNullStream) {
+TEST_P(SerializationVersionTest, deserializerReadsPhysicalRootNullStream) {
   constexpr size_t kRows = 3;
   auto type = velox::ROW({{"value", velox::INTEGER()}});
   auto schema = convertToNimbleType(*type);
@@ -2631,7 +3571,7 @@ TEST_F(SerializationTest, deserializerReadsPhysicalRootNullStream) {
   const std::array<int32_t, kRows> allValues = {11, 22, 33};
   const std::array<int32_t, 2> nonNullValues = {11, 33};
   const SerializerOptions options{
-      .version = SerializationVersion::kSerialization,
+      .version = version(),
       .streamIndicesEncodingType = EncodingType::Trivial,
       .streamSizesEncodingType = EncodingType::Trivial,
   };
@@ -2668,8 +3608,8 @@ TEST_F(SerializationTest, deserializerReadsPhysicalRootNullStream) {
     std::sort(streams.begin(), streams.end());
 
     std::string serialized;
-    const auto flagsOffset = serde::writeSerializationHeader(
-        serialized, SerializationVersion::kSerialization, kRows);
+    const auto flagsOffset =
+        serde::writeSerializationHeader(serialized, version(), kRows);
     const bool requiredBarrier = !std::all_of(
         rootNonNulls.begin(), rootNonNulls.end(), [](bool nonNull) {
           return nonNull;
@@ -2727,14 +3667,14 @@ TEST_F(SerializationTest, deserializerReadsPhysicalRootNullStream) {
   EXPECT_EQ(nullableValues->valueAt(2), nonNullValues[1]);
 }
 
-TEST_F(
-    SerializationTest,
+TEST_P(
+    SerializationVersionTest,
     encodedSerializerNullableContentNullBitmapAcrossBatches) {
   constexpr velox::vector_size_t kRows = 4;
   auto type = velox::ROW({{"value", velox::INTEGER()}});
 
   SerializerOptions options{
-      .version = SerializationVersion::kSerialization,
+      .version = version(),
       .streamIndicesEncodingType = EncodingType::Trivial,
       .streamSizesEncodingType = EncodingType::Trivial,
   };
@@ -2805,7 +3745,7 @@ TEST_F(
   }
 }
 
-TEST_F(SerializationTest, encodedSerializerNestedRowNullsAcrossBatches) {
+TEST_P(SerializationVersionTest, encodedSerializerNestedRowNullsAcrossBatches) {
   constexpr velox::vector_size_t kRows = 5;
   auto nestedType = velox::ROW({{"score", velox::BIGINT()}});
   auto type = velox::ROW({
@@ -2814,7 +3754,7 @@ TEST_F(SerializationTest, encodedSerializerNestedRowNullsAcrossBatches) {
   });
 
   SerializerOptions options{
-      .version = SerializationVersion::kSerialization,
+      .version = version(),
       .streamIndicesEncodingType = EncodingType::Trivial,
       .streamSizesEncodingType = EncodingType::Trivial,
   };
@@ -2910,8 +3850,8 @@ TEST_F(SerializationTest, encodedSerializerNestedRowNullsAcrossBatches) {
   }
 }
 
-TEST_F(
-    SerializationTest,
+TEST_P(
+    SerializationVersionTest,
     encodedSerializerNestedRowNullsUnderArrayAcrossBatches) {
   constexpr velox::vector_size_t kRows = 2;
   auto nestedType = velox::ROW({{"score", velox::BIGINT()}});
@@ -2920,7 +3860,7 @@ TEST_F(
   });
 
   SerializerOptions options{
-      .version = SerializationVersion::kSerialization,
+      .version = version(),
       .streamIndicesEncodingType = EncodingType::Trivial,
       .streamSizesEncodingType = EncodingType::Trivial,
   };
@@ -3197,10 +4137,12 @@ TEST_P(SerializationTest, unsupportedWriterVersionsRejected) {
   const std::vector<TestCase> testCases{
       TestCase{
           .version = SerializationVersion::kProjection,
-          .expectedMessage = "Serializer writes must use kSerialization"},
+          .expectedMessage =
+              "Serializer writes must use kSerialization or kBlob"},
       TestCase{
           .version = SerializationVersion::kTablet,
-          .expectedMessage = "Serializer writes must use kSerialization"},
+          .expectedMessage =
+              "Serializer writes must use kSerialization or kBlob"},
   };
   for (const auto& testCase : testCases) {
     SCOPED_TRACE(fmt::format("version={}", toString(testCase.version)));
@@ -3245,17 +4187,25 @@ TEST_F(SerializationTest, legacyHeaderlessBlobs) {
                           std::string_view hex,
                           const velox::VectorPtr& expected) {
     const auto blob = folly::unhexlify(hex);
-    Deserializer deserializer{
-        convertToNimbleType(*type),
-        pool_.get(),
-        DeserializerOptions{.legacyHeaderless = true}};
-    velox::VectorPtr output;
-    deserializer.deserialize(blob, output);
-    ASSERT_EQ(output->size(), expected->size());
-    for (velox::vector_size_t i = 0; i < expected->size(); ++i) {
-      EXPECT_TRUE(vectorEquals(expected, output, i))
-          << "Expected: " << expected->toString(i)
-          << "\nActual: " << output->toString(i);
+    // A rebinding deserializer keeps its legacy streams across calls and must
+    // rebuild them for the next call.
+    for (const bool rebindEncodings : {false, true}) {
+      SCOPED_TRACE(fmt::format("rebindEncodings={}", rebindEncodings));
+      Deserializer deserializer{
+          convertToNimbleType(*type),
+          pool_.get(),
+          DeserializerOptions{
+              .legacyHeaderless = true, .rebindEncodings = rebindEncodings}};
+      for (int call = 0; call < 2; ++call) {
+        velox::VectorPtr output;
+        deserializer.deserialize(blob, output);
+        ASSERT_EQ(output->size(), expected->size());
+        for (velox::vector_size_t i = 0; i < expected->size(); ++i) {
+          EXPECT_TRUE(vectorEquals(expected, output, i))
+              << "Expected: " << expected->toString(i)
+              << "\nActual: " << output->toString(i);
+        }
+      }
     }
   };
 
@@ -3430,6 +4380,10 @@ TEST_F(SerializationTest, legacyHeaderlessMalformedBlobs) {
 
 // Test encoding layout tree for non-FlatMap types.
 TEST_P(SerializationTest, encodingLayoutTree) {
+  if (version() == SerializationVersion::kBlob) {
+    GTEST_SKIP() << "kBlob rejects encodingLayoutTree.";
+  }
+
   // ROW type with scalar, string, and nested Map(Array(Array(Int))) children.
   auto type = velox::ROW({
       {"int_val", velox::INTEGER()},
@@ -3680,6 +4634,10 @@ TEST_P(SerializationTest, encodingLayoutTree) {
 // EncodingLayoutTree and verifies data integrity through the full
 // Serializer → Deserializer path.
 TEST_P(SerializationTest, pforColumnarRoundTrip) {
+  if (version() == SerializationVersion::kBlob) {
+    GTEST_SKIP() << "kBlob rejects encodingLayoutTree.";
+  }
+
   auto type = velox::ROW({
       {"int_val", velox::INTEGER()},
       {"long_val", velox::BIGINT()},
@@ -3759,6 +4717,10 @@ TEST_P(SerializationTest, pforColumnarRoundTrip) {
 // integrity through the full Serializer → Deserializer path, exercising the
 // nested per-block metadata sub-streams (baselines, bit widths, data offsets).
 TEST_P(SerializationTest, blockBitPackingColumnarRoundTrip) {
+  if (version() == SerializationVersion::kBlob) {
+    GTEST_SKIP() << "kBlob rejects encodingLayoutTree.";
+  }
+
   auto type = velox::ROW({
       {"int_val", velox::INTEGER()},
       {"long_val", velox::BIGINT()},
@@ -3837,6 +4799,10 @@ TEST_P(SerializationTest, blockBitPackingColumnarRoundTrip) {
 // SimdForBitpack via EncodingLayoutTree on integer columns and verifies data
 // integrity through the full Serializer → Deserializer path.
 TEST_P(SerializationTest, simdForBitpackColumnarRoundTrip) {
+  if (version() == SerializationVersion::kBlob) {
+    GTEST_SKIP() << "kBlob rejects encodingLayoutTree.";
+  }
+
   auto type = velox::ROW({
       {"int_val", velox::INTEGER()},
       {"long_val", velox::BIGINT()},
@@ -3909,6 +4875,10 @@ TEST_P(SerializationTest, simdForBitpackColumnarRoundTrip) {
 // Test encoding layout tree for FlatMap with dynamic key discovery and nested
 // types.
 TEST_P(SerializationTest, encodingLayoutTreeFlatMap) {
+  if (version() == SerializationVersion::kBlob) {
+    GTEST_SKIP() << "kBlob rejects encodingLayoutTree.";
+  }
+
   // Use nested types to test:
   // - features: MAP(INTEGER, ARRAY(DOUBLE)) - FlatMap with nested array values
   // - tags: MAP(VARCHAR, DOUBLE) - FlatMap with string keys and scalar values
@@ -4221,6 +5191,10 @@ TEST_P(SerializationTest, encodingLayoutTreeFlatMap) {
 
 // Test that wrong encoding layout tree kind throws an error.
 TEST_P(SerializationTest, encodingLayoutTreeWrongKind) {
+  if (version() == SerializationVersion::kBlob) {
+    GTEST_SKIP() << "kBlob rejects encodingLayoutTree.";
+  }
+
   // Test: Pass Row layout for a Scalar column.
   auto type = velox::ROW({{"int_val", velox::INTEGER()}});
 
@@ -4252,6 +5226,10 @@ TEST_P(SerializationTest, encodingLayoutTreeWrongKind) {
 
 // Test that FlatMap vs Map mismatch throws an error.
 TEST_P(SerializationTest, encodingLayoutTreeFlatMapForMap) {
+  if (version() == SerializationVersion::kBlob) {
+    GTEST_SKIP() << "kBlob rejects encodingLayoutTree.";
+  }
+
   // Test: Pass FlatMap layout for a Map column.
   auto type =
       velox::ROW({{"map_val", velox::MAP(velox::INTEGER(), velox::DOUBLE())}});
@@ -4284,6 +5262,10 @@ TEST_P(SerializationTest, encodingLayoutTreeFlatMapForMap) {
 
 // Test that Map vs FlatMap mismatch throws an error.
 TEST_P(SerializationTest, encodingLayoutTreeMapForFlatMap) {
+  if (version() == SerializationVersion::kBlob) {
+    GTEST_SKIP() << "kBlob rejects encodingLayoutTree.";
+  }
+
   // Test: Pass Map layout for a FlatMap column.
   const auto type =
       velox::ROW({{"map_val", velox::MAP(velox::INTEGER(), velox::DOUBLE())}});
@@ -4890,6 +5872,57 @@ TEST_F(SerializationTest, tabletDeserialization) {
     ASSERT_TRUE(input->equalValueAt(deserialized.get(), i, i))
         << "Mismatch at row " << i << "\nExpected: " << input->toString(i)
         << "\nActual: " << deserialized->toString(i);
+  }
+}
+
+TEST_F(SerializationTest, tabletTimestampDeserialization) {
+  // File streams keep a timestamp's sub-microsecond nanoseconds apart from its
+  // microseconds, as kTablet slices of an index projection carry them.
+  const auto rowType = velox::ROW({
+      {"id", velox::INTEGER()},
+      {"ts", velox::TIMESTAMP()},
+      {"nested", velox::ROW({{"ts", velox::TIMESTAMP()}})},
+      {"list", velox::ARRAY(velox::TIMESTAMP())},
+  });
+  constexpr velox::vector_size_t kRows{100};
+  const auto timestampAt = [](velox::vector_size_t index) {
+    return velox::Timestamp(
+        static_cast<int64_t>(index) * 86'400 - 4'000'000,
+        static_cast<uint64_t>(index) * 1'000'001 % 1'000'000'000);
+  };
+  velox::test::VectorMaker maker{pool_.get()};
+  auto input = maker.rowVector(
+      {"id", "ts", "nested", "list"},
+      {
+          maker.flatVector<int32_t>(kRows, [](auto row) { return row; }),
+          maker.flatVector<velox::Timestamp>(
+              kRows, timestampAt, [](auto row) { return row % 3 == 0; }),
+          maker.rowVector(
+              {"ts"},
+              {maker.flatVector<velox::Timestamp>(
+                  kRows, timestampAt, [](auto row) { return row % 5 == 2; })}),
+          maker.arrayVector<velox::Timestamp>(
+              kRows,
+              [](auto row) { return row % 4; },
+              timestampAt,
+              [](auto row) { return row % 7 == 3; },
+              [](auto index) { return index % 6 == 1; }),
+      });
+
+  auto tablet = serializeTablet(rowType, {input}, /*enableChunking=*/true);
+  ASSERT_EQ(tablet.serialized.size(), 1);
+
+  nimble::Deserializer deserializer{
+      tablet.schema, pool_.get(), DeserializerOptions{}};
+  velox::VectorPtr output;
+  deserializer.deserialize(std::string_view(tablet.serialized[0]), output);
+
+  ASSERT_NE(output, nullptr);
+  ASSERT_EQ(output->size(), kRows);
+  for (velox::vector_size_t i = 0; i < kRows; ++i) {
+    ASSERT_TRUE(input->equalValueAt(output.get(), i, i))
+        << "Mismatch at row " << i << "\nExpected: " << input->toString(i)
+        << "\nActual: " << output->toString(i);
   }
 }
 
@@ -6315,6 +7348,9 @@ TEST_F(SerializationTest, fuzzMixedVersionSerialization) {
       {.version = SerializationVersion::kSerialization,
        .streamIndicesEncodingType = EncodingType::Delta,
        .streamSizesEncodingType = EncodingType::Delta},
+      {.version = SerializationVersion::kBlob},
+      {.version = SerializationVersion::kBlob,
+       .blobCompressionOptions = {.compressionType = CompressionType::Zstd}},
   };
 
   const int iterations = 10;
@@ -7350,21 +8386,378 @@ TEST_F(SerializationTest, legacySerializationProductionBlobRoundtrip) {
   }
 }
 
-TEST_F(SerializationTest, serializerHonorsRequestedEncodedVersion) {
+namespace {
+
+// Builds rows that compress well: a sequence that starts at 'firstId',
+// repeated strings longer than StringView inlines, nulls, and a nested row.
+// When 'innerNullEvery' is positive, every 'innerNullEvery'-th nested row is
+// null, which makes the batch need a barrier.
+velox::RowVectorPtr makeBlobRows(
+    velox::test::VectorMaker& maker,
+    velox::vector_size_t numRows,
+    int64_t firstId,
+    int32_t innerNullEvery) {
+  auto inner = maker.rowVector(
+      {"value"},
+      {maker.flatVector<double>(numRows, [](auto row) { return row * 0.25; })});
+  if (innerNullEvery > 0) {
+    for (velox::vector_size_t row = 0; row < numRows; row += innerNullEvery) {
+      inner->setNull(row, true);
+    }
+  }
+  return maker.rowVector(
+      {"id", "label", "nullable", "inner"},
+      {
+          maker.flatVector<int64_t>(
+              numRows, [firstId](auto row) { return firstId + row; }),
+          maker.flatVector<velox::StringView>(
+              numRows,
+              [](auto row) {
+                return velox::StringView(
+                    row % 3 == 0 ? "a label longer than inline storage"
+                                 : "another label longer than inline storage");
+              }),
+          maker.flatVector<int32_t>(
+              numRows,
+              [](auto row) { return row; },
+              velox::test::VectorMaker::nullEvery(4)),
+          inner,
+      });
+}
+
+// Returns the serialization header of 'serialized'.
+serde::SerializationHeader readHeader(std::string_view serialized) {
+  const char* pos = serialized.data();
+  return serde::readSerializationHeader(
+      pos, serialized.data() + serialized.size());
+}
+
+// Expects 'serialized', which 'serializer' wrote, to read back as 'expected'.
+void expectRoundTrip(
+    const Serializer& serializer,
+    std::string_view serialized,
+    const velox::VectorPtr& expected,
+    velox::memory::MemoryPool* pool) {
+  const Deserializer deserializer{
+      SchemaReader::getSchema(serializer.schemaBuilder().schemaNodes()), pool};
+  velox::VectorPtr output;
+  deserializer.deserialize(serialized, output);
+  velox::test::assertEqualVectors(expected, output);
+}
+
+// Returns an Lz4 payload that decompresses to 'body'. The payload is the u32
+// body size, then an Lz4 block that holds one run of literal bytes. The
+// block's first byte stores the run length in its high 4 bits. 'body' must be
+// shorter than 15 bytes, because a length of 15 means that length bytes
+// follow.
+std::string makeLz4Payload(std::string_view body) {
+  NIMBLE_CHECK_LT(
+      body.size(), size_t{15}, "Body must be shorter than 15 bytes");
+  std::string payload(sizeof(uint32_t), '\0');
+  char* pos = payload.data();
+  encoding::writeUint32(static_cast<uint32_t>(body.size()), pos);
+  payload += static_cast<char>(body.size() << 4);
+  payload += body;
+  return payload;
+}
+
+} // namespace
+
+TEST_F(SerializationTest, blobRoundTripsEachBlobCodec) {
+  velox::test::VectorMaker maker{pool_.get()};
+  const auto input = makeBlobRows(
+      maker, /*numRows=*/1'000, /*firstId=*/0, /*innerNullEvery=*/0);
+  for (const auto compressionType :
+       {CompressionType::Lz4,
+        CompressionType::Zstd,
+#ifndef DISABLE_META_INTERNAL_COMPRESSOR
+        CompressionType::MetaInternal,
+#endif
+        CompressionType::OpenZL,
+        CompressionType::Uncompressed}) {
+    SCOPED_TRACE(fmt::format("compressionType={}", compressionType));
+    Serializer serializer{
+        SerializerOptions{
+            .version = SerializationVersion::kBlob,
+            .blobCompressionOptions = {.compressionType = compressionType},
+        },
+        input->type(),
+        pool_.get()};
+    const std::string serialized{
+        serializer.serialize(input, OrderedRanges::of(0, input->size()))};
+    EXPECT_EQ(readHeader(serialized).blobCompression, compressionType);
+    expectRoundTrip(serializer, serialized, input, pool_.get());
+  }
+}
+
+TEST_F(SerializationTest, blobRoundTripsEmptyBatch) {
+  velox::test::VectorMaker maker{pool_.get()};
+  const auto input =
+      makeBlobRows(maker, /*numRows=*/0, /*firstId=*/0, /*innerNullEvery=*/0);
+  Serializer serializer{
+      SerializerOptions{.version = SerializationVersion::kBlob},
+      input->type(),
+      pool_.get()};
+  const std::string serialized{
+      serializer.serialize(input, OrderedRanges::of(0, input->size()))};
+  EXPECT_EQ(readHeader(serialized).rowCount, 0);
+  expectRoundTrip(serializer, serialized, input, pool_.get());
+}
+
+TEST_F(SerializationTest, blobKeepsBodyUncompressedWhenCompressionDoesNotPay) {
+  velox::test::VectorMaker maker{pool_.get()};
+
+  // Random bytes leave Lz4 nothing to compress.
+  {
+    constexpr velox::vector_size_t kNumRows{64};
+    constexpr uint32_t kSeed{42};
+    std::mt19937 rng{kSeed};
+    std::vector<std::string> randomValues(kNumRows);
+    for (auto& value : randomValues) {
+      value.resize(1'024);
+      for (auto& byte : value) {
+        byte = static_cast<char>(rng());
+      }
+    }
+    const auto input = maker.rowVector(
+        {"payload"},
+        {maker.flatVector<velox::StringView>(kNumRows, [&](auto row) {
+          return velox::StringView(randomValues[row]);
+        })});
+    Serializer serializer{
+        SerializerOptions{.version = SerializationVersion::kBlob},
+        input->type(),
+        pool_.get()};
+    const std::string serialized{
+        serializer.serialize(input, OrderedRanges::of(0, input->size()))};
+    EXPECT_EQ(
+        readHeader(serialized).blobCompression, CompressionType::Uncompressed);
+    expectRoundTrip(serializer, serialized, input, pool_.get());
+  }
+
+  // An accept ratio of 0 rejects every compressed size.
+  {
+    const auto input = makeBlobRows(
+        maker, /*numRows=*/1'000, /*firstId=*/0, /*innerNullEvery=*/0);
+    Serializer serializer{
+        SerializerOptions{
+            .version = SerializationVersion::kBlob,
+            .blobCompressionOptions =
+                {.compressionAcceptRatio = 0.0F,
+                 .compressionType = CompressionType::Lz4},
+        },
+        input->type(),
+        pool_.get()};
+    const std::string serialized{
+        serializer.serialize(input, OrderedRanges::of(0, input->size()))};
+    EXPECT_EQ(
+        readHeader(serialized).blobCompression, CompressionType::Uncompressed);
+    expectRoundTrip(serializer, serialized, input, pool_.get());
+  }
+
+  // A body below the codec's minimum size is not compressed.
+  {
+    const auto input = makeBlobRows(
+        maker, /*numRows=*/1'000, /*firstId=*/0, /*innerNullEvery=*/0);
+    Serializer serializer{
+        SerializerOptions{
+            .version = SerializationVersion::kBlob,
+            .blobCompressionOptions =
+                {.compressionType = CompressionType::Lz4,
+                 .lz4MinCompressionSize = uint64_t{1} << 30},
+        },
+        input->type(),
+        pool_.get()};
+    const std::string serialized{
+        serializer.serialize(input, OrderedRanges::of(0, input->size()))};
+    EXPECT_EQ(
+        readHeader(serialized).blobCompression, CompressionType::Uncompressed);
+    expectRoundTrip(serializer, serialized, input, pool_.get());
+  }
+}
+
+TEST_F(SerializationTest, blobDecodesBatchesAroundBarrier) {
+  velox::test::VectorMaker maker{pool_.get()};
+  constexpr size_t kNumBatches{4};
+  constexpr size_t kBarrierBatchIndex{2};
+  constexpr velox::vector_size_t kRowsPerBatch{100};
+  constexpr velox::vector_size_t kFirstSelectedRow{10};
+  constexpr velox::vector_size_t kNumSelectedRows{20};
+
+  // The batch with null nested rows needs a barrier, so the deserializer
+  // decodes it on its own, between a run of the two batches before it and a
+  // run of the batch after it.
+  std::vector<velox::RowVectorPtr> inputs;
+  inputs.reserve(kNumBatches);
+  for (size_t batchIndex = 0; batchIndex < kNumBatches; ++batchIndex) {
+    inputs.push_back(makeBlobRows(
+        maker,
+        kRowsPerBatch,
+        /*firstId=*/static_cast<int64_t>(batchIndex) * 1'000,
+        /*innerNullEvery=*/batchIndex == kBarrierBatchIndex ? 5 : 0));
+  }
+  const auto expected =
+      velox::BaseVector::create(inputs.front()->type(), 0, pool_.get());
+  const auto expectedSelected =
+      velox::BaseVector::create(inputs.front()->type(), 0, pool_.get());
+  for (const auto& input : inputs) {
+    expected->append(input.get());
+    expectedSelected->append(
+        input->slice(kFirstSelectedRow, kNumSelectedRows).get());
+  }
+
+  Serializer serializer{
+      SerializerOptions{.version = SerializationVersion::kBlob},
+      inputs.front()->type(),
+      pool_.get()};
+  const Deserializer deserializer{
+      SchemaReader::getSchema(serializer.schemaBuilder().schemaNodes()),
+      pool_.get()};
+  velox::VectorPtr output;
+  velox::VectorPtr selected;
+  {
+    std::vector<std::string> serialized;
+    for (size_t batchIndex = 0; batchIndex < kNumBatches; ++batchIndex) {
+      const auto& input = inputs[batchIndex];
+      serialized.emplace_back(
+          serializer.serialize(input, OrderedRanges::of(0, input->size())));
+      const auto header = readHeader(serialized.back());
+      EXPECT_EQ(header.blobCompression, CompressionType::Lz4);
+      EXPECT_EQ(header.flags.requiredBarrier, batchIndex == kBarrierBatchIndex);
+    }
+
+    const std::vector<std::string_view> batches{
+        serialized.begin(), serialized.end()};
+    deserializer.deserialize(batches, output);
+    const nimble::RowRange selectedRows{
+        kFirstSelectedRow, kFirstSelectedRow + kNumSelectedRows};
+    deserializer.deserialize(
+        batches,
+        std::vector<nimble::RowRange>(batches.size(), selectedRows),
+        selected);
+  }
+
+  // The blobs and their decompressed bodies are gone, so the outputs must own
+  // their bytes.
+  velox::test::assertEqualVectors(expected, output);
+  velox::test::assertEqualVectors(expectedSelected, selected);
+}
+
+TEST_F(SerializationTest, blobDecodesMixedVersionBatches) {
+  velox::test::VectorMaker maker{pool_.get()};
+  constexpr velox::vector_size_t kRowsPerBatch{100};
+  const std::vector<velox::RowVectorPtr> inputs{
+      makeBlobRows(maker, kRowsPerBatch, /*firstId=*/0, /*innerNullEvery=*/0),
+      makeBlobRows(
+          maker, kRowsPerBatch, /*firstId=*/1'000, /*innerNullEvery=*/0),
+      makeBlobRows(
+          maker, kRowsPerBatch, /*firstId=*/2'000, /*innerNullEvery=*/0),
+  };
+  const auto expected =
+      velox::BaseVector::create(inputs.front()->type(), 0, pool_.get());
+  for (const auto& input : inputs) {
+    expected->append(input.get());
+  }
+
+  // One Deserializer reads all three batches in one decode run, so it must
+  // take the codec of each batch from that batch's header.
+  const std::vector<SerializerOptions> batchOptions{
+      {.version = SerializationVersion::kBlob},
+      {.version = SerializationVersion::kSerialization},
+      {.version = SerializationVersion::kBlob,
+       .blobCompressionOptions =
+           {.compressionType = CompressionType::Uncompressed}},
+  };
+  const std::vector<CompressionType> expectedCodecs{
+      CompressionType::Lz4,
+      CompressionType::Uncompressed,
+      CompressionType::Uncompressed,
+  };
+  std::vector<std::string> serialized;
+  std::shared_ptr<const Type> schema;
+  for (size_t batchIndex = 0; batchIndex < inputs.size(); ++batchIndex) {
+    const auto& input = inputs[batchIndex];
+    Serializer serializer{batchOptions[batchIndex], input->type(), pool_.get()};
+    serialized.emplace_back(
+        serializer.serialize(input, OrderedRanges::of(0, input->size())));
+    EXPECT_EQ(
+        readHeader(serialized.back()).blobCompression,
+        expectedCodecs[batchIndex]);
+
+    // The batches share a type, so every Serializer writes the same schema.
+    schema = SchemaReader::getSchema(serializer.schemaBuilder().schemaNodes());
+  }
+
+  const Deserializer deserializer{schema, pool_.get()};
+  const std::vector<std::string_view> batches{
+      serialized.begin(), serialized.end()};
+  velox::VectorPtr output;
+  deserializer.deserialize(batches, output);
+  velox::test::assertEqualVectors(expected, output);
+}
+
+TEST_F(SerializationTest, blobRejectsCorruptPayload) {
+  velox::test::VectorMaker maker{pool_.get()};
+  const auto input = makeBlobRows(
+      maker, /*numRows=*/1'000, /*firstId=*/0, /*innerNullEvery=*/0);
+  Serializer serializer{
+      SerializerOptions{.version = SerializationVersion::kBlob},
+      input->type(),
+      pool_.get()};
+  const std::string serialized{
+      serializer.serialize(input, OrderedRanges::of(0, input->size()))};
+
+  // Keeps the header, which declares an Lz4 payload, and replaces the payload.
+  const char* payload = serialized.data();
+  const auto header = serde::readSerializationHeader(
+      payload, serialized.data() + serialized.size());
+  ASSERT_EQ(header.blobCompression, CompressionType::Lz4);
+  const std::string headerBytes{serialized.data(), payload};
+  const Deserializer deserializer{
+      SchemaReader::getSchema(serializer.schemaBuilder().schemaNodes()),
+      pool_.get()};
+  velox::VectorPtr output;
+
+  // The payload is one byte shorter than the codec's u32 body size.
+  {
+    const auto corrupt = headerBytes + std::string(sizeof(uint32_t) - 1, '\0');
+    NIMBLE_ASSERT_FILE_THROW(
+        deserializer.deserialize(corrupt, output), "Truncated kBlob payload");
+  }
+
+  // The body is too short to end with the u32 trailer size.
+  {
+    const auto corrupt = headerBytes + makeLz4Payload("ab");
+    NIMBLE_ASSERT_FILE_THROW(
+        deserializer.deserialize(corrupt, output),
+        "kBlob body is too small for its trailer size");
+  }
+
+  // The body holds only a trailer size, which claims more bytes than it has.
+  {
+    std::string body(sizeof(uint32_t), '\0');
+    char* pos = body.data();
+    encoding::writeUint32(1'000, pos);
+    const auto corrupt = headerBytes + makeLz4Payload(body);
+    NIMBLE_ASSERT_FILE_THROW(
+        deserializer.deserialize(corrupt, output),
+        "kBlob trailer is larger than its body");
+  }
+}
+
+TEST_P(SerializationVersionTest, serializerHonorsRequestedEncodedVersion) {
   auto type = velox::ROW({{"x", velox::INTEGER()}});
   auto col = velox::BaseVector::create(velox::INTEGER(), 1, pool_.get());
   col->asFlatVector<int32_t>()->set(0, 42);
   auto row = std::make_shared<velox::RowVector>(
       pool_.get(), type, nullptr, 1, std::vector<velox::VectorPtr>{col});
 
-  SerializerOptions options{.version = SerializationVersion::kSerialization};
+  SerializerOptions options{.version = version()};
   Serializer serializer{options, type, pool_.get()};
   std::string blob;
   serializer.serialize(row, OrderedRanges::of(0, 1), blob);
   ASSERT_FALSE(blob.empty());
-  EXPECT_EQ(
-      static_cast<uint8_t>(blob[0]),
-      static_cast<uint8_t>(SerializationVersion::kSerialization));
+  EXPECT_EQ(static_cast<uint8_t>(blob[0]), static_cast<uint8_t>(version()));
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -7415,5 +8808,30 @@ INSTANTIATE_TEST_SUITE_P(
         TestParams{
             .version = SerializationVersion::kSerialization,
             .streamSizesEncodingType = EncodingType::Varint,
-            .bufferPoolCapacity = 0}),
+            .bufferPoolCapacity = 0},
+        // Encodings rebound across segments and calls.
+        TestParams{
+            .version = SerializationVersion::kSerialization,
+            .rebindEncodings = true},
+        // kBlob with the default Lz4 blob codec.
+        TestParams{.version = SerializationVersion::kBlob},
+        // kBlob with compressed streams and an uncompressed blob
+        // (for the tests that call writeAndVerify()).
+        TestParams{
+            .version = SerializationVersion::kBlob,
+            .compressionOptions =
+                CompressionOptions{
+                    .compressionAcceptRatio = 1.0f,
+                    .compressionType = CompressionType::Zstd,
+                    .zstdMinCompressionSize = 0},
+            .blobCompressionOptions =
+                {.compressionType = CompressionType::Uncompressed}}),
+    formatName);
+
+INSTANTIATE_TEST_SUITE_P(
+    WriterVersions,
+    SerializationVersionTest,
+    ::testing::Values(
+        TestParams{.version = SerializationVersion::kSerialization},
+        TestParams{.version = SerializationVersion::kBlob}),
     formatName);

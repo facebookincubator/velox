@@ -91,14 +91,13 @@ set(
   SpillStatsTest.cpp
   MarkSortedTest.cpp
   PartitionedOutputTest.cpp
-  # group3 (~584s): SpillerTest 584 + 9 lightweight
+  # group3 (~584s): SpillerTest 584 + 8 lightweight
   SpillerTest.cpp
   PlanNodeToSummaryStringTest.cpp
   CountingJoinTest.cpp
   CustomJoinTest.cpp
   TaskListenerTest.cpp
   SplitTest.cpp
-  SqlTest.cpp
   WindowFunctionRegistryTest.cpp
   StreamingEnforceDistinctTest.cpp
   HashBitRangeTest.cpp
@@ -129,6 +128,7 @@ set(
   # group6 (~467s): TableScanTest 189 + AggregationTest 105
   # + OrderBy 71 + HashTable 60 + RowNumber 42
   TableScanTest.cpp
+  DynamicFilterPushdownTest.cpp
   AggregationTest.cpp
   OrderByTest.cpp
   HashTableCacheTest.cpp
@@ -153,6 +153,9 @@ set(
   AsyncConnectorTest.cpp
   VectorWindowPartitionTest.cpp
   FileExchangeTest.cpp
+  CursorTest.cpp
+  SplitLifecycleTest.cpp
+  PortsTest.cpp
 )
 
 set(
@@ -174,6 +177,7 @@ set(
   velox_hive_connector
   velox_memory
   velox_serialization
+  velox_simple_aggregate
   velox_test_util
   velox_type
   velox_type_test_lib
@@ -214,6 +218,21 @@ if(VELOX_ENABLE_GEO)
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
   )
   target_link_libraries(velox_exec_SpatialJoinTest ${VELOX_EXEC_TEST_DEPS})
+endif()
+
+if(VELOX_ENABLE_FAISS)
+  add_executable(
+    velox_exec_VectorSearchJoinTest
+    VectorSearchJoinTest.cpp
+    VectorSearchTest.cpp
+    Main.cpp
+  )
+  add_test(
+    NAME velox_exec_VectorSearchJoinTest
+    COMMAND velox_exec_VectorSearchJoinTest
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+  target_link_libraries(velox_exec_VectorSearchJoinTest ${VELOX_EXEC_TEST_DEPS} velox_vector_index)
 endif()
 
 add_executable(
@@ -366,6 +385,7 @@ add_library(
   velox_simple_aggregate
   SimpleAverageAggregate.cpp
   SimpleArrayAggAggregate.cpp
+  SimpleConstantForwardingAggregate.cpp
   SimpleVariadicArrayAggAggregate.cpp
   SimpleVariadicSumAggregate.cpp
 )
@@ -464,7 +484,21 @@ add_test(
   COMMAND velox_adaptive_prefetch_test
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
 )
-target_link_libraries(velox_adaptive_prefetch_test GTest::gtest GTest::gtest_main)
+target_link_libraries(velox_adaptive_prefetch_test Folly::folly GTest::gtest GTest::gtest_main)
+
+add_executable(velox_exchange_transport_registry_test ExchangeTransportRegistryTest.cpp)
+add_test(
+  NAME velox_exchange_transport_registry_test
+  COMMAND velox_exchange_transport_registry_test
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+)
+target_link_libraries(
+  velox_exchange_transport_registry_test
+  velox_exec
+  GTest::gtest
+  GTest::gtest_main
+  GTest::gmock
+)
 
 add_executable(velox_output_transport_registry_test OutputTransportRegistryTest.cpp)
 add_test(
@@ -503,7 +537,7 @@ target_link_libraries(
   GTest::gtest_main
 )
 
-add_executable(velox_fixed_point_test FixedPointTest.cpp)
+add_executable(velox_fixed_point_test FixedPointTest.cpp FixedPointVerdictsTest.cpp Main.cpp)
 add_test(
   NAME velox_fixed_point_test
   COMMAND velox_fixed_point_test
@@ -514,8 +548,8 @@ target_link_libraries(
   velox_exec
   velox_exec_test_lib
   velox_core
+  GTest::gmock
   GTest::gtest
-  GTest::gtest_main
 )
 
 velox_add_library(velox_aggregate_registry_util INTERFACE HEADERS AggregateRegistryTestUtil.h)

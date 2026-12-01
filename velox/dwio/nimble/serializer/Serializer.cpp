@@ -68,9 +68,15 @@ Serializer::Serializer(
   options_.encodingOptions.encodingBufferPool = nestedEncodingBufferPool_.get();
 
   NIMBLE_CHECK(
-      options_.version == SerializationVersion::kSerialization,
-      "Serializer writes must use kSerialization. Got: {}",
+      options_.version == SerializationVersion::kSerialization ||
+          options_.version == SerializationVersion::kBlob,
+      "Serializer writes must use kSerialization or kBlob. Got: {}",
       options_.version);
+
+  if (options_.version == SerializationVersion::kBlob) {
+    initBlobOptions();
+  }
+
   const std::shared_ptr<const velox::dwio::common::TypeWithId> typeWithId =
       velox::dwio::common::TypeWithId::create(type);
 
@@ -83,27 +89,11 @@ Serializer::Serializer(
     }
   }
 
-  if (!options_.hybridFlatMapColumns.empty()) {
-    context_.reserveHybridFlatMapNodes(options_.hybridFlatMapColumns.size());
-    for (const auto& [columnName, hybridMap] : options_.hybridFlatMapColumns) {
-      NIMBLE_USER_CHECK(
-          !options_.flatMapColumns.contains(columnName),
-          "Column '{}' cannot use both FlatMap and hybrid FlatMap options.",
-          columnName);
-      const auto childIndex =
-          type->as<velox::TypeKind::ROW>().getChildIdxIfExists(columnName);
-      NIMBLE_USER_CHECK(
-          childIndex.has_value(),
-          "Hybrid FlatMap column '{}' does not exist.",
-          columnName);
-      const auto& child = typeWithId->childAt(*childIndex);
-      NIMBLE_USER_CHECK_EQ(
-          child->type()->kind(),
-          velox::TypeKind::MAP,
-          "Hybrid FlatMap column '{}' must be a MAP.",
-          columnName);
-      context_.addHybridFlatMapNode(child->id(), hybridMap);
-    }
+  context_.addHybridFlatMapColumns(*typeWithId, options_.hybridFlatMapColumns);
+  if (!options_.hybridFlatMapColumns.empty() &&
+      options_.hybridFlatMapGroupKeysLayout.has_value()) {
+    context_.setHybridFlatMapGroupKeysLayout(
+        *options_.hybridFlatMapGroupKeysLayout);
   }
 
   typeWithId_ = typeWithId;
@@ -138,9 +128,57 @@ Serializer::Serializer(
   // The Serializer never reads column statistics, so skipping
   // initStatsCollectors() avoids unnecessary per-row stats overhead
   // in all field writers (their null statisticsCollector_ guards handle this).
+  // Hybrid descriptors are allocated during field-writer construction, so
+  // create the writer before registering their offsets below.
   writer_ = FieldWriter::create(context_, typeWithId);
 
+  if (options_.skipConstantHybridFlatMapMetadataStreams &&
+      !options_.hybridFlatMapColumns.empty()) {
+    const auto& rootBuilder = context_.schemaBuilder().root()->asRow();
+    for (const auto& [columnName, _] : options_.hybridFlatMapColumns) {
+      const auto& hybridMap =
+          rootBuilder.findChild(columnName).asHybridFlatMap();
+      for (size_t i = 0; i < hybridMap.groupCount(); ++i) {
+        const auto& group = hybridMap.groupAt(i);
+        hybridMetadataStreamOffsets_.insert(group.inMapDescriptor.offset());
+        // A Default group that lists its keys writes typed keys, not bits. An
+        // empty list has no payload, so StreamDataWriter omits it regardless.
+        if (hybridMap.useKeyPresentList(group.groupId)) {
+          continue;
+        }
+        const auto keyPresenceOffset = group.keyPresenceDescriptor.offset();
+        hybridMetadataStreamOffsets_.insert(keyPresenceOffset);
+        // Non-Default groups have fixed key catalogs, so an all-true
+        // key-presence stream can be inferred from the schema. The Default
+        // catalog can grow across batches, so keep its stream explicit.
+        if (!HybridFlatMap::isDefaultGroup(group.groupId)) {
+          hybridNonDefaultGroupKeyPresenceOffsets_.insert(keyPresenceOffset);
+        }
+      }
+    }
+  }
+
   buildStreamEncodingLayouts();
+}
+
+void Serializer::initBlobOptions() {
+  NIMBLE_USER_CHECK(
+      !options_.encodingLayoutTree.has_value(),
+      "kBlob does not support encodingLayoutTree.");
+  NIMBLE_USER_CHECK(
+      isSupportedBlobCompression(
+          options_.blobCompressionOptions.compressionType),
+      "kBlob blob compression must be Lz4, Zstd, MetaInternal, OpenZL or Uncompressed. Got: {}",
+      options_.blobCompressionOptions.compressionType);
+  const std::vector<std::pair<EncodingType, float>> trivialReadFactors{
+      {EncodingType::Trivial, 1.0F}};
+  auto trivialPolicyFactory =
+      std::make_shared<const ManualEncodingSelectionPolicyFactory>(
+          trivialReadFactors, options_.compressionOptions);
+  options_.encodingSelectionPolicyCreator =
+      [trivialPolicyFactory](DataType dataType) {
+        return trivialPolicyFactory->createPolicy(dataType);
+      };
 }
 
 std::string_view Serializer::serialize(

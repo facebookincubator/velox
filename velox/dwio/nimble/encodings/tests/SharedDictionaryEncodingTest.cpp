@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -45,9 +46,11 @@
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
+#include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSizeEstimation.h"
 #include "velox/dwio/nimble/encodings/tests/SharedDictionaryEncodingTestUtils.h"
-#include "velox/dwio/nimble/velox/SharedDictionaryWriter.h"
+#include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
+#include "velox/dwio/nimble/writer/SharedDictionaryWriter.h"
 
 namespace facebook::nimble {
 namespace {
@@ -825,12 +828,18 @@ TEST_F(SharedDictionaryEncodingTest, alphabetEstimateUsesSelectionEstimate) {
       reinterpret_cast<const PhysicalType*>(values.data()), values.size()};
   const auto statistics = Statistics<PhysicalType>::create(physicalValues);
   const Encoding::Options options;
+  ManualEncodingSelectionPolicy<int32_t> policy{
+      {{EncodingType::FixedBitWidth, 1.0f}}, std::nullopt, std::nullopt};
 
   const auto estimate = SharedDictionaryAlphabet::estimateSize<int32_t>(
       values, std::array{EncodingType::FixedBitWidth}, options);
   const auto expectedEstimate =
       detail::EncodingSizeEstimation<int32_t>::estimateSize(
-          EncodingType::FixedBitWidth, physicalValues, statistics, options);
+          policy,
+          EncodingType::FixedBitWidth,
+          physicalValues,
+          statistics,
+          options);
 
   ASSERT_TRUE(expectedEstimate.has_value());
   EXPECT_EQ(estimate, expectedEstimate.value());
@@ -845,15 +854,85 @@ TEST_F(
       reinterpret_cast<const PhysicalType*>(values.data()), values.size()};
   const auto statistics = Statistics<PhysicalType>::create(physicalValues);
   const Encoding::Options options;
+  ManualEncodingSelectionPolicy<int32_t> policy{
+      {{EncodingType::Trivial, 1.0f}}, std::nullopt, std::nullopt};
 
   const auto estimate = SharedDictionaryAlphabet::estimateSize<int32_t>(
       values, std::array{EncodingType::ALP}, options);
   const auto expectedEstimate =
       detail::EncodingSizeEstimation<int32_t>::estimateSize(
-          EncodingType::Trivial, physicalValues, statistics, options);
+          policy, EncodingType::Trivial, physicalValues, statistics, options);
 
   ASSERT_TRUE(expectedEstimate.has_value());
   EXPECT_EQ(estimate, expectedEstimate.value());
+}
+
+TEST_F(
+    SharedDictionaryEncodingTest,
+    alphabetCandidatesDoNotRestrictNestedStreams) {
+  // Forcing Trivial for a string alphabet restricts the alphabet itself. Its
+  // lengths stream, nearly all 8, still picks a compact encoding instead of
+  // being left with no candidates and falling back to Trivial.
+  std::vector<std::string> strings;
+  strings.reserve(1'000);
+  for (int i = 0; i < 999; ++i) {
+    strings.push_back(fmt::format("s{:07}", i));
+  }
+  strings.emplace_back("s12345678");
+  const std::vector<std::string_view> values{strings.begin(), strings.end()};
+
+  const auto encoded = SharedDictionaryAlphabet::encode<std::string_view>(
+      values, std::array{EncodingType::Trivial}, *buffer_);
+
+  const auto layout = EncodingLayoutCapture::capture(encoded, {});
+  ASSERT_EQ(layout.encodingType(), EncodingType::Trivial);
+  const auto& lengths = layout.child(EncodingIdentifiers::Trivial::Lengths);
+  ASSERT_TRUE(lengths.has_value());
+  EXPECT_NE(lengths->encodingType(), EncodingType::Trivial);
+}
+
+TEST_F(SharedDictionaryEncodingTest, alphabetDefaultSkipsRepetitionEncodings) {
+  // Long runs would make RLE or MainlyConstant the smallest encoding if they
+  // were candidates. A real alphabet holds no repeats; repeats here expose
+  // which encodings the default alphabet policy considers.
+  std::vector<int32_t> values(2'000, 7);
+  std::fill(values.begin() + 1'000, values.end(), 8);
+
+  const auto encoded = SharedDictionaryAlphabet::encode<int32_t>(
+      values, std::span<const EncodingType>{}, *buffer_);
+
+  EXPECT_THAT(
+      EncodingLayoutCapture::capture(encoded, {}).encodingType(),
+      ::testing::Not(
+          ::testing::AnyOf(
+              EncodingType::Dictionary,
+              EncodingType::MainlyConstant,
+              EncodingType::RLE)));
+}
+
+TEST_F(
+    SharedDictionaryEncodingTest,
+    alphabetDefaultKeepsRepetitionEncodingsForStringLengths) {
+  // Distinct strings can still share a length, so the lengths stream nested
+  // under a Trivial string alphabet keeps every default candidate.
+  std::vector<std::string> strings;
+  strings.reserve(1'000);
+  for (int i = 0; i < 999; ++i) {
+    strings.push_back(fmt::format("s{:07}", i));
+  }
+  strings.emplace_back("s12345678");
+  const std::vector<std::string_view> values{strings.begin(), strings.end()};
+
+  const auto encoded = SharedDictionaryAlphabet::encode<std::string_view>(
+      values, std::span<const EncodingType>{}, *buffer_);
+
+  const auto layout = EncodingLayoutCapture::capture(encoded, {});
+  ASSERT_EQ(layout.encodingType(), EncodingType::Trivial);
+  const auto& lengths = layout.child(EncodingIdentifiers::Trivial::Lengths);
+  ASSERT_TRUE(lengths.has_value());
+  EXPECT_THAT(
+      lengths->encodingType(),
+      ::testing::AnyOf(EncodingType::MainlyConstant, EncodingType::RLE));
 }
 
 TEST_F(SharedDictionaryEncodingTest, alphabetRoundTripsWithAndWithoutView) {
@@ -1023,6 +1102,290 @@ TEST_F(SharedDictionaryEncodingTest, encodingRejectsInvalidAlphabet) {
         createEncoding(encoded, options),
         "Shared dictionary alphabet has unexpected type.");
   }
+}
+
+TEST_F(SharedDictionaryEncodingTest, viewReadsRowsThroughAlphabet) {
+  const std::vector<uint32_t> indices{2, 0, 3, 1, 2, 2, 0};
+  const std::string encoded{test::encodeSharedDictionary(*buffer_, indices)};
+  const std::vector<int32_t> alphabetValues{10, 20, 30, 40};
+  Encoding::Options options;
+  options.sharedDictionaryAlphabet =
+      test::createSharedDictionaryAlphabet<int32_t>(
+          alphabetValues, std::span<const EncodingType>{}, pool_.get());
+
+  for (const auto cacheEncodingView : {false, true}) {
+    SCOPED_TRACE(fmt::format("cacheEncodingView={}", cacheEncodingView));
+    options.cacheEncodingView = cacheEncodingView;
+    const auto view =
+        detail::createTypedEncodingView<int32_t>(encoded, pool_.get(), options);
+    EXPECT_EQ(view->encodingType(), EncodingType::SharedDictionary);
+    EXPECT_EQ(view->dataType(), DataType::Int32);
+    ASSERT_EQ(view->rowCount(), indices.size());
+    EXPECT_EQ(view->readAt(2), 40);
+
+    std::vector<int32_t> rows(indices.size());
+    view->read(
+        /*offset=*/0, static_cast<uint32_t>(indices.size()), rows.data());
+    EXPECT_THAT(rows, testing::ElementsAre(30, 10, 40, 20, 30, 30, 10));
+
+    const std::vector<uint32_t> selectedRows{6, 1, 1, 3};
+    std::vector<int32_t> selected(selectedRows.size());
+    view->readAt(selectedRows, selected.data());
+    EXPECT_THAT(selected, testing::ElementsAre(10, 10, 10, 20));
+
+    const std::array<RowRange, 2> ranges{{{1, 3}, {5, 7}}};
+    std::vector<int32_t> rangeRows(4);
+    EXPECT_EQ(
+        view->read(
+            ranges,
+            /*setNull=*/{},
+            /*addStringBuffer=*/nullptr,
+            rangeRows.data()),
+        4);
+    EXPECT_THAT(rangeRows, testing::ElementsAre(10, 40, 30, 10));
+  }
+}
+
+TEST_F(SharedDictionaryEncodingTest, viewReadsStringRows) {
+  const std::vector<uint32_t> indices{3, 1, 1, 0, 2};
+  const std::string encoded{SharedDictionaryEncoding<std::string_view>::encode(
+      indices, createNestedPolicy, *buffer_)};
+  const std::vector<std::string_view> alphabetValues{
+      "apple", "banana", "", "cherry"};
+  Encoding::Options options;
+  options.sharedDictionaryAlphabet =
+      test::createSharedDictionaryAlphabet<std::string_view>(
+          alphabetValues, std::array{EncodingType::Trivial}, pool_.get());
+
+  for (const auto cacheEncodingView : {false, true}) {
+    SCOPED_TRACE(fmt::format("cacheEncodingView={}", cacheEncodingView));
+    options.cacheEncodingView = cacheEncodingView;
+    const auto view = detail::createTypedEncodingView<std::string_view>(
+        encoded, pool_.get(), options);
+    EXPECT_EQ(view->readAt(0), "cherry");
+
+    std::vector<std::string_view> rows(indices.size());
+    view->read(
+        /*offset=*/0, static_cast<uint32_t>(indices.size()), rows.data());
+    EXPECT_THAT(
+        rows, testing::ElementsAre("cherry", "banana", "banana", "apple", ""));
+
+    const std::vector<uint32_t> selectedRows{4, 0};
+    std::vector<std::string_view> selected(selectedRows.size());
+    view->readAt(selectedRows, selected.data());
+    EXPECT_THAT(selected, testing::ElementsAre("", "cherry"));
+  }
+}
+
+// Returns whether every non-empty string of 'values' lies in one of 'buffers'.
+bool liesIn(
+    std::span<const std::string_view> values,
+    std::span<const velox::BufferPtr> buffers) {
+  return std::all_of(values.begin(), values.end(), [&](std::string_view value) {
+    return value.empty() ||
+        std::any_of(
+               buffers.begin(),
+               buffers.end(),
+               [&](const velox::BufferPtr& buffer) {
+                 const auto* begin = buffer->as<char>();
+                 return value.data() >= begin &&
+                     value.data() + value.size() <= begin + buffer->size();
+               });
+  });
+}
+
+TEST_F(SharedDictionaryEncodingTest, viewPassesBuffersOfAlphabetStrings) {
+  struct TestParam {
+    std::string testName;
+    EncodingType alphabetEncodingType;
+
+    std::string debugString() const {
+      return fmt::format("{}, {}", testName, alphabetEncodingType);
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"view over the encoded alphabet", EncodingType::Trivial},
+      {"view decoding the alphabet", EncodingType::Fsst},
+      {"entries decoded up front", EncodingType::Prefix},
+  };
+
+  // Prefix encoding expects sorted entries.
+  const std::vector<std::string_view> alphabetValues{
+      "",
+      "apple pie with cream",
+      "apple sauce with cinnamon",
+      "banana bread with walnuts",
+  };
+  const std::vector<uint32_t> indices{3, 1, 1, 0, 2};
+  const std::string encoded{SharedDictionaryEncoding<std::string_view>::encode(
+      indices, createNestedPolicy, *buffer_)};
+  const std::vector<std::string_view> expectedRows{
+      "banana bread with walnuts",
+      "apple pie with cream",
+      "apple pie with cream",
+      "",
+      "apple sauce with cinnamon",
+  };
+  const std::vector<uint32_t> selectedRows{4, 0, 3};
+  const std::vector<std::string_view> expectedSelected{
+      "apple sauce with cinnamon", "banana bread with walnuts", ""};
+
+  // Encodes the alphabet with 'encodingType'. The policy of
+  // SharedDictionaryAlphabet::encode() does not select Prefix, so a Prefix
+  // alphabet replays its layout instead.
+  const auto encodeAlphabet = [&](EncodingType encodingType, Buffer& buffer) {
+    if (encodingType == EncodingType::Prefix) {
+      return EncodingFactory::encode<std::string_view>(
+          std::make_unique<ReplayedEncodingSelectionPolicy<std::string_view>>(
+              EncodingLayout{encodingType, {}, CompressionType::Uncompressed},
+              CompressionOptions{},
+              createNestedPolicy),
+          alphabetValues,
+          buffer);
+    }
+
+    // Keeps FSST, which does not shrink these few strings.
+    return SharedDictionaryAlphabet::encode<std::string_view>(
+        alphabetValues,
+        std::array{encodingType},
+        buffer,
+        {.fsstCompressionTargetRatio = 10.0});
+  };
+
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    Buffer alphabetBuffer{*pool_};
+    auto alphabetOwner = std::make_shared<const std::string>(
+        encodeAlphabet(testData.alphabetEncodingType, alphabetBuffer));
+    const std::string_view encodedAlphabet{*alphabetOwner};
+    auto alphabet = SharedDictionaryAlphabet::create(
+        encodedAlphabet, std::move(alphabetOwner), pool_.get());
+    ASSERT_EQ(alphabet->encodingType(), testData.alphabetEncodingType);
+    Encoding::Options options;
+    options.sharedDictionaryAlphabet = alphabet;
+    auto view = detail::createTypedEncodingView<std::string_view>(
+        encoded, pool_.get(), options);
+
+    const std::array<RowRange, 1> ranges{{{0, 5}}};
+    std::vector<std::string_view> rows(expectedRows.size());
+    std::vector<velox::BufferPtr> rangeBuffers;
+    EXPECT_EQ(
+        view->read(
+            ranges,
+            /*setNull=*/{},
+            [&](velox::BufferPtr buffer) {
+              rangeBuffers.push_back(std::move(buffer));
+            },
+            rows.data()),
+        5);
+    std::vector<std::string_view> selected(selectedRows.size());
+    std::vector<velox::BufferPtr> indexBuffers;
+    EXPECT_EQ(
+        view->read(
+            std::span<const uint32_t>{selectedRows},
+            /*setNull=*/{},
+            [&](velox::BufferPtr buffer) {
+              indexBuffers.push_back(std::move(buffer));
+            },
+            selected.data()),
+        3);
+    EXPECT_THAT(rows, testing::ElementsAreArray(expectedRows));
+    EXPECT_THAT(selected, testing::ElementsAreArray(expectedSelected));
+    EXPECT_TRUE(liesIn(rows, rangeBuffers));
+    EXPECT_TRUE(liesIn(selected, indexBuffers));
+
+    // The reads pass buffers that the alphabet keeps, such as its decoded
+    // chunk, so both pass the same buffers instead of a copy each.
+    EXPECT_FALSE(rangeBuffers.empty());
+    EXPECT_EQ(indexBuffers, rangeBuffers);
+    if (testData.alphabetEncodingType == EncodingType::Trivial) {
+      // The strings of a Trivial alphabet point into the encoded alphabet.
+      ASSERT_EQ(rangeBuffers.size(), 1);
+      EXPECT_EQ(rangeBuffers[0]->as<char>(), encodedAlphabet.data());
+      EXPECT_EQ(rangeBuffers[0]->size(), encodedAlphabet.size());
+    }
+
+    // The passed buffers keep the strings alive without the view and the
+    // alphabet.
+    view.reset();
+    options.sharedDictionaryAlphabet.reset();
+    alphabet.reset();
+    EXPECT_THAT(rows, testing::ElementsAreArray(expectedRows));
+    EXPECT_THAT(selected, testing::ElementsAreArray(expectedSelected));
+  }
+}
+
+TEST_F(SharedDictionaryEncodingTest, viewReadsNullableRows) {
+  // Rows 1 and 3 are null, and the shared dictionary encodes the other rows.
+  const std::string values{test::encodeSharedDictionary(*buffer_, {2, 0, 1})};
+  const std::array<bool, 5> nonNulls{true, false, true, false, true};
+  const ManualEncodingSelectionPolicyFactory nullsPolicyFactory{
+      {{EncodingType::Trivial, 1.0}}, std::nullopt};
+  const std::string nulls{EncodingFactory::encode<bool>(
+      typedPolicy<bool>(nullsPolicyFactory.createPolicy(DataType::Bool)),
+      nonNulls,
+      *buffer_)};
+  const std::string encoded{NullableEncoding<int32_t>::encodeNullable(
+      static_cast<uint32_t>(nonNulls.size()), values, nulls, *buffer_)};
+  const std::vector<int32_t> alphabetValues{10, 20, 30, 40};
+  Encoding::Options options;
+  options.sharedDictionaryAlphabet =
+      test::createSharedDictionaryAlphabet<int32_t>(
+          alphabetValues, std::span<const EncodingType>{}, pool_.get());
+
+  const auto view = createEncodingView(encoded, pool_.get(), options);
+  std::vector<int32_t> rows(nonNulls.size());
+  std::vector<uint32_t> nullRows;
+  const std::array<RowRange, 1> ranges{{{0, 5}}};
+  EXPECT_EQ(
+      view->read(
+          ranges,
+          [&](uint32_t row) { nullRows.push_back(row); },
+          /*addStringBuffer=*/nullptr,
+          rows.data()),
+      3);
+  EXPECT_THAT(nullRows, testing::ElementsAre(1, 3));
+  // The values of null rows are undefined.
+  EXPECT_THAT(rows, testing::ElementsAre(30, testing::_, 10, testing::_, 20));
+}
+
+TEST_F(SharedDictionaryEncodingTest, viewRejectsInvalidAlphabet) {
+  const std::string encoded{test::encodeSharedDictionary(*buffer_, {0})};
+
+  {
+    SCOPED_TRACE("missing alphabet");
+    NIMBLE_ASSERT_USER_THROW(
+        createEncodingView(encoded, pool_.get(), Encoding::Options{}),
+        "Shared dictionary encoding requires an alphabet.");
+  }
+
+  {
+    SCOPED_TRACE("alphabet type mismatch");
+    const std::vector<int64_t> alphabetValues{10, 20};
+    Encoding::Options options;
+    options.sharedDictionaryAlphabet =
+        test::createSharedDictionaryAlphabet<int64_t>(
+            alphabetValues, std::span<const EncodingType>{}, pool_.get());
+    NIMBLE_ASSERT_USER_THROW(
+        createEncodingView(encoded, pool_.get(), options),
+        "Shared dictionary alphabet has unexpected type.");
+  }
+}
+
+TEST_F(SharedDictionaryEncodingTest, viewRejectsFloatingPointData) {
+  // Shared dictionaries hold integral and string values only, so no writer
+  // produces a floating-point stream. Relabel an integer stream to get one.
+  std::string encoded{test::encodeSharedDictionary(*buffer_, {0})};
+  encoded[1] = static_cast<char>(DataType::Float);
+  const std::vector<int32_t> alphabetValues{10};
+  Encoding::Options options;
+  options.sharedDictionaryAlphabet =
+      test::createSharedDictionaryAlphabet<int32_t>(
+          alphabetValues, std::span<const EncodingType>{}, pool_.get());
+
+  NIMBLE_ASSERT_USER_THROW(
+      createEncodingView(encoded, pool_.get(), options),
+      "SharedDictionary encoding only supports integral and string data");
 }
 
 TEST_F(SharedDictionaryEncodingTest, sliceConvertsToLocalDictionary) {

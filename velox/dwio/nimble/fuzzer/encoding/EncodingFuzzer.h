@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <iterator>
@@ -42,6 +43,55 @@ namespace facebook::nimble::test {
 // ============================================================================
 // Data generators
 // ============================================================================
+
+inline Vector<std::string_view> makeFsstData(
+    velox::memory::MemoryPool& pool,
+    std::mt19937& rng,
+    uint32_t rowCount,
+    Buffer* buffer,
+    bool repeated) {
+  std::vector<std::string> alphabet{
+      "",
+      "a",
+      "common/prefix/alpha",
+      "common/prefix/alphabet",
+      std::string("a\0b", 3),
+      std::string("\xff\0\xff", 3),
+      std::string(2'048, 'a'),
+  };
+  for (uint32_t i = 0; i < 16; ++i) {
+    std::string value = "common/prefix/";
+    const auto length = 1 + rng() % 64;
+    for (uint32_t j = 0; j < length; ++j) {
+      value.push_back(static_cast<char>(rng() % 256));
+    }
+    alphabet.push_back(std::move(value));
+  }
+  Vector<std::string_view> data(&pool);
+  data.reserve(rowCount);
+  for (uint32_t i = 0; i < rowCount; ++i) {
+    auto value = alphabet[i < alphabet.size() ? i : rng() % alphabet.size()];
+    if (!repeated) {
+      value.append("/" + std::to_string(i));
+    }
+    data.push_back(buffer->writeString(value));
+  }
+
+  // Now and then a few long strings, since a decode of many strings is cut by
+  // size, and strings above the string page size are decoded another way.
+  if (rng() % 8 == 0) {
+    constexpr std::array<size_t, 3> kLongLengths{
+        70 * 1'024, 130 * 1'024, 300 * 1'024};
+    const auto numLongStrings = 1 + rng() % 3;
+    for (uint32_t i = 0; i < numLongStrings; ++i) {
+      data[rng() % rowCount] = buffer->writeString(
+          std::string(
+              kLongLengths[rng() % kLongLengths.size()],
+              static_cast<char>('a' + rng() % 26)));
+    }
+  }
+  return data;
+}
 
 template <typename T, typename RNG>
 Vector<T> makeMonotonicData(
@@ -634,8 +684,17 @@ class EncodingFuzzer {
         throw;
       }
 
-      auto encoding = std::make_unique<EncodingClass>(
-          *pool_, encoded, stringBufferFactory, options_);
+      // encode() may legitimately emit a different, cheaper encoding for some
+      // inputs (e.g. MainlyConstant falls back to Constant when every row is
+      // the common value), so construct EncodingClass only when that is what
+      // was actually written. Experimental encodings are not all registered
+      // with EncodingFactory, so the direct construction stays the default.
+      auto encoding = EncodingPrefix::encodingType(encoded) ==
+              Encoder<EncodingClass>::encodingType()
+          ? std::unique_ptr<Encoding>(std::make_unique<EncodingClass>(
+                *pool_, encoded, stringBufferFactory, options_))
+          : EncodingFactory{}.create(
+                *pool_, encoded, stringBufferFactory, options_);
       EXPECT_EQ(encoding->rowCount(), data.size());
 
       encoding->reset();
@@ -665,6 +724,14 @@ class EncodingFuzzer {
   std::vector<Vector<T>> generateDatasets(std::mt19937& rng) {
     std::vector<Vector<T>> datasets;
     uint32_t rowCount = 1 + folly::Random::rand32(rng) % maxRows_;
+
+    if constexpr (
+        Encoder<EncodingClass>::encodingType() == EncodingType::Fsst) {
+      datasets.push_back(
+          makeFsstData(*pool_, rng, rowCount, buffer_.get(), true));
+      datasets.push_back(
+          makeFsstData(*pool_, rng, rowCount, buffer_.get(), false));
+    }
 
     if constexpr (
         Encoder<EncodingClass>::encodingType() == EncodingType::DeltaBlock) {
@@ -792,8 +859,17 @@ class EncodingFuzzer {
       throw;
     }
 
-    auto encoding = std::make_unique<EncodingClass>(
-        *pool_, encoded, stringBufferFactory, options_);
+    // encode() may legitimately emit a different, cheaper encoding for some
+    // inputs (e.g. MainlyConstant falls back to Constant when every row is the
+    // common value), so construct EncodingClass only when that is what was
+    // actually written. Experimental encodings are not all registered with
+    // EncodingFactory, so the direct construction stays the default.
+    auto encoding = EncodingPrefix::encodingType(encoded) ==
+            Encoder<EncodingClass>::encodingType()
+        ? std::unique_ptr<Encoding>(std::make_unique<EncodingClass>(
+              *pool_, encoded, stringBufferFactory, options_))
+        : EncodingFactory{}.create(
+              *pool_, encoded, stringBufferFactory, options_);
 
     EXPECT_EQ(encoding->dataType(), TypeTraits<T>::dataType);
     EXPECT_EQ(encoding->rowCount(), data.size());

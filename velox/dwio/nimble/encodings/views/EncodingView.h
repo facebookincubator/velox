@@ -16,23 +16,29 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <span>
 #include <string_view>
+#include <type_traits>
+#include <vector>
 
+#include "velox/buffer/Buffer.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
+#include "velox/dwio/nimble/common/RowRange.h"
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/compression/Compression.h"
 #include "velox/dwio/nimble/encodings/common/Encoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
+#include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
 #include "velox/dwio/nimble/encodings/common/EncodingType.h"
-#include "velox/dwio/nimble/velox/RowRange.h"
 
 namespace facebook::nimble {
 
@@ -58,17 +64,45 @@ class EncodingView {
 
   /// Reads selected physical values densely and reports null output positions.
   /// Non-nullable views ignore `setNull` and return `indices.size()`.
+  /// `addStringBuffer` is as for the read of ranges below.
   virtual uint32_t read(
       std::span<const uint32_t> indices,
       const std::function<void(uint32_t)>& setNull,
+      const std::function<void(velox::BufferPtr)>& addStringBuffer,
       void* output) const;
 
   /// Reads ordered, disjoint source ranges densely and reports null output
   /// positions. Non-nullable views ignore `setNull`.
+  ///
+  /// A caller passes a non-null `addStringBuffer` to a read of strings only if
+  /// it holds every buffer that the read passes to it for as long as it keeps
+  /// the values. The read must then pass to `addStringBuffer` buffers, each
+  /// non-null and non-empty, that hold every non-empty value it returns, and
+  /// may pass none only when every value is empty. A passed buffer can also
+  /// hold bytes that are not values of the read, such as values that later
+  /// reads decode into it while the caller holds it, so the caller reads the
+  /// values, never the whole buffer. The view may decode the values into
+  /// buffers that it does not keep. The default reads pass the values to
+  /// addStrings(), which copies them into one buffer that it passes.
+  /// A view whose values lie in a buffer that it can pass, such as its input,
+  /// overrides addStrings() to pass it, and a view that returns the values of
+  /// another view passes `addStringBuffer` to the read of that view.
   virtual uint32_t read(
       std::span<const RowRange> ranges,
       const std::function<void(uint32_t)>& setNull,
+      const std::function<void(velox::BufferPtr)>& addStringBuffer,
       void* output) const = 0;
+
+  /// Rebinds the view to `data`, another serialized encoding read with
+  /// `options`, as if the view were created over it, and reuses the objects
+  /// and buffers that it can. A nested view that does not rebind is created
+  /// anew. Returns false, leaving the view bound to its encoding, when `data`
+  /// holds another encoding or data type, or when the view does not support
+  /// rebinding. On success, `data` and what `options` point to must outlive
+  /// the reads, as for a new view. The view must not be read during the call,
+  /// and a call that throws leaves it unusable. `data` must start with a
+  /// complete encoding prefix, which only debug builds check.
+  bool rebind(std::string_view data, const Encoding::Options& options);
 
   /// Returns the number of rows in the encoded stream.
   uint32_t rowCount() const {
@@ -102,6 +136,15 @@ class EncodingView {
     NIMBLE_CHECK_NOT_NULL(pool_);
   }
 
+  // Reads the encoding-specific part of 'data' for rebind(), which has checked
+  // the prefix of 'data' and pointed data_, options_, rowCount_ and
+  // dataOffset_ to it, and replaces everything the view derived from its
+  // previous encoding. Returns false, before it reads 'data', when the view
+  // does not support rebinding.
+  virtual bool rebindImpl(std::string_view /*data*/) {
+    return false;
+  }
+
   template <typename V>
   Vector<V> getVectorBuffer() const {
     if (auto* bufferPool = options_.bufferPool) {
@@ -123,6 +166,19 @@ class EncodingView {
     NIMBLE_CHECK_LE(length, rowCount_ - offset);
   }
 
+  // Checks that every index is a row of the view and returns the largest.
+  // 'indices' must not be empty. Reduces the values instead of tracking a
+  // position as std::max_element does, so the loop vectorizes.
+  uint32_t checkReadIndices(std::span<const uint32_t> indices) const {
+    NIMBLE_DCHECK(!indices.empty(), "Read indices must not be empty");
+    uint32_t maxIndex{0};
+    for (const auto index : indices) {
+      maxIndex = std::max(maxIndex, index);
+    }
+    NIMBLE_CHECK_LT(maxIndex, rowCount_, "Read index out of range");
+    return maxIndex;
+  }
+
   uint32_t checkReadRanges(std::span<const RowRange> ranges) const {
     uint32_t numRows{0};
     for (size_t i{0}; i < ranges.size(); ++i) {
@@ -140,12 +196,60 @@ class EncodingView {
     return numRows;
   }
 
-  // Returns uncompressed bytes while retaining decompressed storage for the
-  // lifetime of the view. May be called at most once per view.
+  // Passes to 'addStringBuffer', which is not null, buffers that hold the
+  // non-empty strings in 'values', the values that a default read of strings
+  // returns. Copies them as copyStrings() does. A view whose strings lie in a
+  // buffer that it can pass overrides it to pass that buffer.
+  virtual void addStrings(
+      const std::function<void(velox::BufferPtr)>& addStringBuffer,
+      std::span<std::string_view> values) const {
+    copyStrings(addStringBuffer, values);
+  }
+
+  // Passes Encoding::Options::inputStringBuffer to 'addStringBuffer' for the
+  // strings in 'values', which point into the input of the view, or copies
+  // them as copyStrings() does when the view has no input string buffer. Does
+  // nothing when 'addStringBuffer' is null.
+  void addInputStrings(
+      const std::function<void(velox::BufferPtr)>& addStringBuffer,
+      std::span<std::string_view> values) const;
+
+  // Copies the non-empty strings in 'values' into one new buffer, points them
+  // to it and passes it to 'addStringBuffer'. A string that points to the same
+  // bytes as the non-empty string before it, such as a repeated value, shares
+  // its copy. Does nothing when 'addStringBuffer' is null or every string is
+  // empty.
+  void copyStrings(
+      const std::function<void(velox::BufferPtr)>& addStringBuffer,
+      std::span<std::string_view> values) const;
+
+  // Returns uncompressed bytes while retaining decompressed storage for as
+  // long as the view stays bound to its encoding. May be called at most once
+  // per encoding that the view is created over or rebound to.
   std::string_view decompressPayload(
       CompressionType compressionType,
       DataType dataType,
       std::string_view payload);
+
+  // Bytes of the encoding from 'pos' to its end. 'pos' must lie inside it.
+  size_t remainingBytes(const char* pos) const {
+    return static_cast<size_t>(data_.data() + data_.size() - pos);
+  }
+
+  // Reads a uint32 size and the bytes it covers from 'pos', advancing 'pos'
+  // past them. 'description' names the bytes in errors.
+  std::string_view readSizedBytes(
+      const char*& pos,
+      std::string_view description) const {
+    NIMBLE_CHECK_FILE_GE(
+        remainingBytes(pos), sizeof(uint32_t), "Truncated {}.", description);
+    const auto size = encoding::readUint32(pos);
+    NIMBLE_CHECK_FILE_LE(
+        size, remainingBytes(pos), "Truncated {}.", description);
+    const std::string_view bytes{pos, size};
+    pos += size;
+    return bytes;
+  }
 
   std::string_view data_;
   velox::memory::MemoryPool* pool_;
@@ -154,7 +258,8 @@ class EncodingView {
   DataType dataType_;
   uint32_t rowCount_;
   uint32_t dataOffset_;
-  // Keeps a codec-expanded payload alive for the lifetime of the view.
+  // Keeps a codec-expanded payload alive while the view is bound to its
+  // encoding.
   velox::BufferPtr decompressedPayload_;
 };
 
@@ -191,6 +296,7 @@ class TypedEncodingView : public EncodingView {
   uint32_t read(
       std::span<const RowRange> ranges,
       const std::function<void(uint32_t)>& /*setNull*/,
+      const std::function<void(velox::BufferPtr)>& addStringBuffer,
       void* output) const override {
     const auto numRows = this->checkReadRanges(ranges);
     auto* typedOutput = static_cast<physicalType*>(output);
@@ -199,10 +305,103 @@ class TypedEncodingView : public EncodingView {
       readPhysical(range.startRow, range.numRows(), typedOutput + outputOffset);
       outputOffset += range.numRows();
     }
+    if constexpr (std::is_same_v<physicalType, std::string_view>) {
+      if (addStringBuffer != nullptr) {
+        this->addStrings(addStringBuffer, {typedOutput, numRows});
+      }
+    }
     return numRows;
   }
 
+  /// Returns the number of rows before 'end' whose value equals 'value', such
+  /// as the null rows of a null-flag stream. Reads the rows in blocks. Some
+  /// types of view, such as SparseBool, can answer without reading them and
+  /// override it.
+  virtual uint32_t count(uint32_t end, physicalType value) const {
+    this->checkReadRange(end, 0);
+    // readPhysical() fills each block before it is counted.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+    std::array<physicalType, kBlockRows> block;
+    uint32_t numMatches{0};
+    for (uint32_t offset{0}; offset < end; offset += kBlockRows) {
+      const auto length = std::min(kBlockRows, end - offset);
+      readPhysical(offset, length, block.data());
+      numMatches += static_cast<uint32_t>(
+          std::count(block.begin(), block.begin() + length, value));
+    }
+    return numMatches;
+  }
+
+  /// Returns the first row in [begin, end) whose value is at least 'value', or
+  /// 'end'. Stores the value of a returned row before 'end' in 'found', so a
+  /// caller that compares it needs no second read.
+  ///
+  /// The values in [begin, end) must be non-decreasing. In debug builds the
+  /// default binary search checks the first and last rows of the range against
+  /// the result in O(1), which catches common disorder without a scan. An
+  /// EliasFano stream ascends as a whole, and a PartitionedEliasFano view
+  /// checks in O(1) that the range stays within one ascending partition.
+  uint32_t lowerBound(uint32_t begin, uint32_t end, T value, T& found) const {
+    NIMBLE_CHECK_LE(begin, end, "Invalid lowerBound range.");
+    NIMBLE_CHECK_LE(end, rowCount_, "Invalid lowerBound range.");
+    if (begin == end) {
+      return end;
+    }
+    return typedLowerBound(begin, end, value, found);
+  }
+
+  /// Returns the sum of the values in the rows [begin, end) of an integral
+  /// view, such as the row lengths of a string stream, whose sum is the byte
+  /// offset of a row. Reads the rows in blocks, so the cost follows the range
+  /// and nothing is allocated for it.
+  uint64_t sum(uint32_t begin, uint32_t end) const {
+    static_assert(
+        std::is_integral_v<physicalType> && !std::is_same_v<physicalType, bool>,
+        "sum() requires an integral view");
+    NIMBLE_CHECK_LE(begin, end);
+    this->checkReadRange(begin, end - begin);
+    // readPhysical() fills each block before it is summed.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+    std::array<physicalType, kBlockRows> block;
+    uint64_t sum{0};
+    for (uint32_t offset{begin}; offset < end; offset += kBlockRows) {
+      const auto length = std::min(kBlockRows, end - offset);
+      readPhysical(offset, length, block.data());
+      sum +=
+          std::accumulate(block.begin(), block.begin() + length, uint64_t{0});
+    }
+    return sum;
+  }
+
+  /// Writes to 'sums[i]' the sum of the values before row 'indices[i]'. Reads
+  /// the rows once up to the largest index, instead of once per index, so the
+  /// cost does not multiply with the number of indices.
+  void sum(std::span<const uint32_t> indices, uint64_t* sums) const {
+    ScopedVector<uint32_t> order{
+        indices.size(), this->pool_, this->options_.bufferPool};
+    std::iota(order.data(), order.data() + order.size(), 0);
+    std::sort(
+        order.data(),
+        order.data() + order.size(),
+        [&](uint32_t lhs, uint32_t rhs) {
+          return indices[lhs] < indices[rhs];
+        });
+    uint64_t sum{0};
+    uint32_t row{0};
+    for (size_t i{0}; i < order.size(); ++i) {
+      const auto position = order[i];
+      const auto target = indices[position];
+      sum += this->sum(row, target);
+      row = target;
+      sums[position] = sum;
+    }
+  }
+
  protected:
+  // Rows that count() and sum() read at once, which fill 4 KiB of stack.
+  static constexpr uint32_t kBlockRows{
+      std::max<uint32_t>(1, 4'096 / sizeof(physicalType))};
+
   TypedEncodingView(
       std::string_view data,
       velox::memory::MemoryPool* pool,
@@ -267,6 +466,42 @@ class TypedEncodingView : public EncodingView {
   }
 
   virtual T readTypedAt(uint32_t index) const = 0;
+
+  // Implements lowerBound() for a non-empty range by binary search. Views that
+  // index their values, such as EliasFano, override it.
+  virtual uint32_t
+  typedLowerBound(uint32_t begin, uint32_t end, T value, T& found) const {
+    NIMBLE_DEBUG_ONLY const auto rangeBegin = begin;
+    NIMBLE_DEBUG_ONLY const auto rangeEnd = end;
+    while (begin < end) {
+      const auto middle = begin + (end - begin) / 2;
+      const auto middleValue = readTypedAt(middle);
+      if (middleValue < value) {
+        begin = middle + 1;
+      } else {
+        // The last value read at or above 'value' is the one at the result.
+        found = middleValue;
+        end = middle;
+      }
+    }
+#ifndef NDEBUG
+    // The rows next to the result are compared by the search itself, so check
+    // the ends of the range, which a sorted range orders the same way.
+    if (begin > rangeBegin) {
+      NIMBLE_DCHECK_LT(
+          readTypedAt(rangeBegin),
+          value,
+          "lowerBound range must be non-decreasing.");
+    }
+    if (begin < rangeEnd) {
+      NIMBLE_DCHECK_GE(
+          readTypedAt(rangeEnd - 1),
+          value,
+          "lowerBound range must be non-decreasing.");
+    }
+#endif
+    return begin;
+  }
 
   static physicalType castToPhysicalType(T value) {
     if constexpr (isFloatingPointType<T>()) {

@@ -31,12 +31,21 @@ std::unique_ptr<TypedEncodingView<T>> createTypedEncodingView(
     velox::memory::MemoryPool* pool,
     const Encoding::Options& options);
 
+// Returns 'view' rebound to 'data' with 'options' (EncodingView::rebind()), or
+// a new view of 'data' when 'view' is null or does not rebind.
+template <typename T>
+std::unique_ptr<TypedEncodingView<T>> rebindTypedEncodingView(
+    std::unique_ptr<TypedEncodingView<T>> view,
+    std::string_view data,
+    velox::memory::MemoryPool* pool,
+    const Encoding::Options& options);
+
 } // namespace detail
 
 /// Returns whether createEncodingView() can wrap a stream of this encoding,
 /// which is what lets a caller read one row without decoding the whole stream.
-/// Data type restrictions still apply on top of this; createEncodingView()
-/// throws when an encoding has no view for the stream's type.
+/// Data type, compression, and nested-encoding restrictions still apply;
+/// createEncodingView() throws when the complete stream is not viewable.
 bool supportsEncodingView(EncodingType encodingType);
 
 /// Creates a random-access view over a supported uncompressed encoding stream.
@@ -44,5 +53,14 @@ std::unique_ptr<EncodingView> createEncodingView(
     std::string_view data,
     velox::memory::MemoryPool* pool,
     const Encoding::Options& options = {});
+
+/// Returns `view` rebound to `data` with `options` (EncodingView::rebind()),
+/// or, when `view` is null or does not rebind, a new view of `data` as
+/// createEncodingView() creates it.
+std::unique_ptr<EncodingView> rebindEncodingView(
+    std::unique_ptr<EncodingView> view,
+    std::string_view data,
+    velox::memory::MemoryPool* pool,
+    const Encoding::Options& options);
 
 } // namespace facebook::nimble

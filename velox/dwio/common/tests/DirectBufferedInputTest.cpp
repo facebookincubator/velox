@@ -114,7 +114,8 @@ TEST_F(DirectBufferedInputTest, reset) {
         dataIoStats_,
         nullptr,
         executor_.get(),
-        readerOptions);
+        readerOptions,
+        FileIoContext{.pool = &readerOptions.memoryPool()});
 
     // First round: enqueue and load streams.
     auto stream1 = input.enqueue(common::Region{0, regionSize}, nullptr);
@@ -241,7 +242,8 @@ TEST_F(DirectBufferedInputTest, readAfterReset) {
         dataIoStats_,
         nullptr,
         executor_.get(),
-        readerOptions);
+        readerOptions,
+        FileIoContext{.pool = &readerOptions.memoryPool()});
 
     // Enqueue and load streams.
     auto stream1 = input.enqueue(common::Region{0, regionSize}, nullptr);
@@ -320,7 +322,8 @@ TEST_F(DirectBufferedInputTest, duplicateRegionsShareCoalescedRead) {
         dataIoStats_,
         nullptr,
         nullptr,
-        readerOptions);
+        readerOptions,
+        FileIoContext{.pool = &readerOptions.memoryPool()});
 
     auto stream1 = input.enqueue(common::Region{123, regionSize}, nullptr);
     auto stream2 = input.enqueue(common::Region{123, regionSize}, nullptr);
@@ -341,6 +344,15 @@ TEST_F(DirectBufferedInputTest, duplicateRegionsShareCoalescedRead) {
     ASSERT_TRUE(next1.has_value());
     EXPECT_EQ(next1.value(), content.substr(123, regionSize));
     EXPECT_EQ(readFile->numReads(), 1);
+
+    if (!tinyRegion) {
+      auto* load = dynamic_cast<DirectCoalescedLoad*>(
+          input.testingCoalescedLoads()[0].get());
+      ASSERT_NE(load, nullptr);
+      ASSERT_EQ(load->requests().size(), 2);
+      EXPECT_EQ(load->requests()[0].buffer.sharedData, nullptr);
+      EXPECT_GT(load->requests()[1].buffer.ownedData.numPages(), 0);
+    }
 
     auto next2 = getNext(*stream2);
     ASSERT_TRUE(next2.has_value());
@@ -370,8 +382,6 @@ TEST_F(DirectBufferedInputTest, duplicateRegionsShareAllocationRead) {
   readerOptions.setDataIoStats(dataIoStats_);
   readerOptions.setMetadataIoStats(metadataIoStats_);
   readerOptions.setLoadQuantum(1 << 20);
-  readerOptions.setDirectBufferedInputSharedAllocation(true);
-
   auto& ids = fileIds();
   StringIdLease fileId(ids, "sharedAllocDup");
   StringIdLease groupId(ids, "sharedAllocDupGroup");
@@ -385,7 +395,8 @@ TEST_F(DirectBufferedInputTest, duplicateRegionsShareAllocationRead) {
       dataIoStats_,
       nullptr,
       executor_.get(),
-      readerOptions);
+      readerOptions,
+      FileIoContext{.pool = &readerOptions.memoryPool()});
 
   // Adjacent distinct regions, then a duplicate of region 0.
   std::vector<std::unique_ptr<SeekableInputStream>> streams;
@@ -426,6 +437,52 @@ TEST_F(DirectBufferedInputTest, duplicateRegionsShareAllocationRead) {
   EXPECT_EQ(readFile->numReads(), kNumRegions);
 }
 
+TEST_F(DirectBufferedInputTest, largeDuplicateForcesSharedAllocation) {
+  constexpr int32_t kRegionSize = 1 << 20;
+  std::string content(kRegionSize, 'x');
+  auto readFile = std::make_shared<tests::utils::CountingReadFile>(content);
+
+  io::ReaderOptions readerOptions(pool_.get());
+  readerOptions.setDataIoStats(dataIoStats_);
+  readerOptions.setMetadataIoStats(metadataIoStats_);
+  readerOptions.setLoadQuantum(kRegionSize);
+  auto& ids = fileIds();
+  StringIdLease fileId(ids, "largeDuplicate");
+  StringIdLease groupId(ids, "largeDuplicateGroup");
+
+  DirectBufferedInput input(
+      readFile,
+      MetricsLog::voidLog(),
+      std::move(fileId),
+      tracker_,
+      std::move(groupId),
+      dataIoStats_,
+      nullptr,
+      executor_.get(),
+      readerOptions,
+      FileIoContext{.pool = &readerOptions.memoryPool()});
+
+  auto source = input.enqueue(common::Region{0, kRegionSize}, nullptr);
+  auto duplicate = input.enqueue(common::Region{0, kRegionSize}, nullptr);
+  ASSERT_NE(source, nullptr);
+  ASSERT_NE(duplicate, nullptr);
+
+  input.load(LogType::TEST);
+  ASSERT_EQ(input.testingCoalescedLoads().size(), 1);
+
+  EXPECT_EQ(getNext(*source), content);
+
+  auto* load = dynamic_cast<DirectCoalescedLoad*>(
+      input.testingCoalescedLoads()[0].get());
+  ASSERT_NE(load, nullptr);
+  ASSERT_EQ(load->requests().size(), 2);
+  EXPECT_NE(load->requests()[0].buffer.sharedData, nullptr);
+  EXPECT_TRUE(load->requests()[1].buffer.empty());
+
+  EXPECT_EQ(getNext(*duplicate), content);
+  EXPECT_EQ(readFile->numReads(), 1);
+}
+
 // A shared-allocation stream whose region exceeds loadQuantum reads the first
 // quantum from the shared allocation and the rest into its own buffer,
 // reproducing the region intact.
@@ -450,8 +507,6 @@ TEST_F(DirectBufferedInputTest, sharedAllocationStreamCrossesQuantum) {
   readerOptions.setDataIoStats(dataIoStats_);
   readerOptions.setMetadataIoStats(metadataIoStats_);
   readerOptions.setLoadQuantum(kLoadQuantum);
-  readerOptions.setDirectBufferedInputSharedAllocation(true);
-
   auto& ids = fileIds();
   StringIdLease fileId(ids, "sharedAllocQuantum");
   StringIdLease groupId(ids, "sharedAllocQuantumGroup");
@@ -464,7 +519,8 @@ TEST_F(DirectBufferedInputTest, sharedAllocationStreamCrossesQuantum) {
       dataIoStats_,
       nullptr,
       executor_.get(),
-      readerOptions);
+      readerOptions,
+      FileIoContext{.pool = &readerOptions.memoryPool()});
 
   std::vector<std::unique_ptr<SeekableInputStream>> streams;
   streams.reserve(kNumSmall);
@@ -507,8 +563,6 @@ TEST_F(DirectBufferedInputTest, sharedAllocationLoadServesTinyAndDuplicates) {
   readerOptions.setDataIoStats(dataIoStats_);
   readerOptions.setMetadataIoStats(metadataIoStats_);
   readerOptions.setLoadQuantum(1 << 20);
-  readerOptions.setDirectBufferedInputSharedAllocation(true);
-
   auto& ids = fileIds();
   StringIdLease fileId(ids, "sharedAllocTiny");
   StringIdLease groupId(ids, "sharedAllocTinyGroup");
@@ -521,7 +575,8 @@ TEST_F(DirectBufferedInputTest, sharedAllocationLoadServesTinyAndDuplicates) {
       dataIoStats_,
       nullptr,
       executor_.get(),
-      readerOptions);
+      readerOptions,
+      FileIoContext{.pool = &readerOptions.memoryPool()});
 
   std::vector<std::unique_ptr<SeekableInputStream>> streams;
   streams.reserve(kNumSmall);
@@ -559,70 +614,6 @@ TEST_F(DirectBufferedInputTest, sharedAllocationLoadServesTinyAndDuplicates) {
   EXPECT_EQ(readFile->numReads(), kNumSmall + 1);
 }
 
-// With the shared allocation off (the default), a load whose padding would
-// otherwise clear the floor still serves every request from its own allocation
-// and returns identical bytes. Same 32-region load that
-// useSharedAllocationThreshold shows is shared-backed once enabled.
-TEST_F(DirectBufferedInputTest, sharedAllocationDisabled) {
-  constexpr int32_t kContentSize = 4 << 20; // 4MB
-  std::string content;
-  content.resize(kContentSize);
-  for (int32_t i = 0; i < kContentSize; ++i) {
-    content[i] = static_cast<char>(i % 251);
-  }
-  constexpr int32_t kRegionSize = 4'097;
-  constexpr int32_t kNumRegions = 32; // clears the floor when enabled
-
-  auto readFile = std::make_shared<tests::utils::CountingReadFile>(content);
-  io::ReaderOptions readerOptions(pool_.get());
-  readerOptions.setDataIoStats(dataIoStats_);
-  readerOptions.setMetadataIoStats(metadataIoStats_);
-  readerOptions.setLoadQuantum(1 << 20);
-  // Already the default; set explicitly so the test states its intent.
-  readerOptions.setDirectBufferedInputSharedAllocation(false);
-  auto& ids = fileIds();
-  StringIdLease fileId(ids, "sharedAllocOff");
-  StringIdLease groupId(ids, "sharedAllocOffGroup");
-  DirectBufferedInput input(
-      readFile,
-      MetricsLog::voidLog(),
-      std::move(fileId),
-      tracker_,
-      std::move(groupId),
-      dataIoStats_,
-      nullptr,
-      executor_.get(),
-      readerOptions);
-  std::vector<std::unique_ptr<SeekableInputStream>> streams;
-  streams.reserve(kNumRegions);
-  for (int32_t k = 0; k < kNumRegions; ++k) {
-    streams.push_back(input.enqueue(
-        common::Region{static_cast<uint64_t>(k) * kRegionSize, kRegionSize},
-        nullptr));
-  }
-  input.load(LogType::TEST);
-
-  // Buffers are allocated on first access, so read every stream before
-  // inspecting the load. Bytes must be unchanged by the layout.
-  for (int32_t k = 0; k < kNumRegions; ++k) {
-    auto bytes = getNext(*streams[k]);
-    ASSERT_TRUE(bytes.has_value()) << "stream " << k;
-    EXPECT_EQ(
-        bytes.value(),
-        content.substr(
-            static_cast<size_t>(k) * kRegionSize,
-            static_cast<size_t>(kRegionSize)));
-  }
-
-  auto* load = dynamic_cast<DirectCoalescedLoad*>(
-      input.testingCoalescedLoads()[0].get());
-  ASSERT_NE(load, nullptr);
-  // No request is served from the shared allocation.
-  for (const auto& request : load->requests()) {
-    EXPECT_EQ(request.buffer.sharedData, nullptr);
-  }
-}
-
 // 'useSharedAllocation' engages only when per-request page padding would waste
 // more than the shared-allocation floor (kMinPages * kPageSize = 64KB). A 4097B
 // region rounds to two pages, wasting ~4095B; ~16 such regions reach the floor.
@@ -641,7 +632,6 @@ TEST_F(DirectBufferedInputTest, useSharedAllocationThreshold) {
     readerOptions.setDataIoStats(dataIoStats_);
     readerOptions.setMetadataIoStats(metadataIoStats_);
     readerOptions.setLoadQuantum(1 << 20);
-    readerOptions.setDirectBufferedInputSharedAllocation(true);
     auto& ids = fileIds();
     StringIdLease fileId(ids, fmt::format("sharedAllocFloor{}", numRegions));
     StringIdLease groupId(
@@ -655,7 +645,8 @@ TEST_F(DirectBufferedInputTest, useSharedAllocationThreshold) {
         dataIoStats_,
         nullptr,
         executor_.get(),
-        readerOptions);
+        readerOptions,
+        FileIoContext{.pool = &readerOptions.memoryPool()});
     std::vector<std::unique_ptr<SeekableInputStream>> streams;
     streams.reserve(numRegions);
     for (int32_t k = 0; k < numRegions; ++k) {
@@ -695,7 +686,6 @@ TEST_F(DirectBufferedInputTest, sharedAllocationReducesAllocations) {
   readerOptions.setDataIoStats(dataIoStats_);
   readerOptions.setMetadataIoStats(metadataIoStats_);
   readerOptions.setLoadQuantum(1 << 20);
-  readerOptions.setDirectBufferedInputSharedAllocation(true);
   auto& ids = fileIds();
   StringIdLease fileId(ids, "sharedAllocs");
   StringIdLease groupId(ids, "sharedAllocsGroup");
@@ -708,7 +698,8 @@ TEST_F(DirectBufferedInputTest, sharedAllocationReducesAllocations) {
       dataIoStats_,
       nullptr,
       executor_.get(),
-      readerOptions);
+      readerOptions,
+      FileIoContext{.pool = &readerOptions.memoryPool()});
 
   std::vector<std::unique_ptr<SeekableInputStream>> streams;
   streams.reserve(kNumRegions);
@@ -764,7 +755,8 @@ DEBUG_ONLY_TEST_F(DirectBufferedInputTest, resetInputWithBeforeLoading) {
         dataIoStats_,
         nullptr,
         executor_.get(),
-        readerOptions);
+        readerOptions,
+        FileIoContext{.pool = &readerOptions.memoryPool()});
 
     // Block the coalesced load to verify references are held.
     folly::Baton<> loadStarted;
@@ -871,7 +863,8 @@ DEBUG_ONLY_TEST_F(DirectBufferedInputTest, resetInputWithAfterLoading) {
         dataIoStats_,
         nullptr,
         executor_.get(),
-        readerOptions);
+        readerOptions,
+        FileIoContext{.pool = &readerOptions.memoryPool()});
 
     // Block the coalesced load to verify references are held.
     folly::Baton<> loadStarted;
@@ -962,7 +955,8 @@ TEST_F(DirectBufferedInputTest, preloadCalledTwice) {
       dataIoStats_,
       nullptr,
       executor_.get(),
-      readerOptions);
+      readerOptions,
+      FileIoContext{.pool = &readerOptions.memoryPool()});
 
   input.preload();
   ASSERT_TRUE(input.preloaded());
@@ -989,7 +983,8 @@ TEST_F(DirectBufferedInputTest, isBufferedWithPreload) {
       dataIoStats_,
       nullptr,
       executor_.get(),
-      readerOptions);
+      readerOptions,
+      FileIoContext{.pool = &readerOptions.memoryPool()});
 
   // Before preload, isBuffered should return false.
   EXPECT_FALSE(input.isBuffered(0, 100));
@@ -1022,7 +1017,8 @@ TEST_F(DirectBufferedInputTest, enqueueSkipsRequestsWhenPreloaded) {
       dataIoStats_,
       nullptr,
       executor_.get(),
-      readerOptions);
+      readerOptions,
+      FileIoContext{.pool = &readerOptions.memoryPool()});
 
   ASSERT_EQ(readFile->numReads(), 0);
 
@@ -1068,7 +1064,8 @@ TEST_F(DirectBufferedInputTest, preloadAfterEnqueue) {
       dataIoStats_,
       nullptr,
       executor_.get(),
-      readerOptions);
+      readerOptions,
+      FileIoContext{.pool = &readerOptions.memoryPool()});
 
   input.enqueue({0, 100}, nullptr);
   VELOX_ASSERT_THROW(
@@ -1095,7 +1092,8 @@ TEST_F(DirectBufferedInputTest, preloadedDataWithoutPreload) {
       dataIoStats_,
       nullptr,
       executor_.get(),
-      readerOptions);
+      readerOptions,
+      FileIoContext{.pool = &readerOptions.memoryPool()});
 
   VELOX_ASSERT_THROW(
       input.preloadedData(0, 100), "preloadedData() called without preload");
@@ -1121,7 +1119,8 @@ TEST_F(DirectBufferedInputTest, preloadedDataOffsetOutOfRange) {
       dataIoStats_,
       nullptr,
       executor_.get(),
-      readerOptions);
+      readerOptions,
+      FileIoContext{.pool = &readerOptions.memoryPool()});
 
   input.preload();
   VELOX_ASSERT_THROW(
@@ -1173,7 +1172,8 @@ TEST_F(DirectBufferedInputTest, preload) {
         dataIoStats_,
         nullptr,
         executor_.get(),
-        readerOptions);
+        readerOptions,
+        FileIoContext{.pool = &readerOptions.memoryPool()});
 
     ASSERT_EQ(readFile->numReads(), 0);
     EXPECT_FALSE(input.preloaded());
@@ -1293,7 +1293,8 @@ TEST_F(DirectBufferedInputTest, preloadedData) {
         dataIoStats_,
         nullptr,
         executor_.get(),
-        readerOptions);
+        readerOptions,
+        FileIoContext{.pool = &readerOptions.memoryPool()});
 
     ASSERT_EQ(readFile->numReads(), 0);
     input.preload();
@@ -1348,7 +1349,8 @@ TEST_F(DirectBufferedInputTest, hasCache) {
       dataIoStats_,
       nullptr,
       executor_.get(),
-      readerOptions);
+      readerOptions,
+      FileIoContext{.pool = &readerOptions.memoryPool()});
 
   ASSERT_FALSE(input.hasCache());
   VELOX_ASSERT_THROW(
@@ -1356,6 +1358,28 @@ TEST_F(DirectBufferedInputTest, hasCache) {
       "cacheRegion requires a backing cache");
   VELOX_ASSERT_THROW(
       input.findCachedRegion(0), "findCachedRegion requires a backing cache");
+}
+
+TEST_F(DirectBufferedInputTest, fileIoContextWithIoStats) {
+  io::ReaderOptions readerOptions(pool_.get());
+  auto& ids = fileIds();
+  auto ioStats = std::make_shared<IoStats>();
+  FileIoContext fileIoContext;
+  fileIoContext.ioStats = ioStats.get();
+
+  VELOX_ASSERT_THROW(
+      DirectBufferedInput(
+          std::make_shared<InMemoryReadFile>(std::string("test")),
+          MetricsLog::voidLog(),
+          StringIdLease(ids, "testFile"),
+          tracker_,
+          StringIdLease(ids, "testGroup"),
+          dataIoStats_,
+          ioStats,
+          executor_.get(),
+          readerOptions,
+          std::move(fileIoContext)),
+      "FileIoContext ioStats must be null: the input takes ioStats as a parameter");
 }
 
 TEST_F(DirectBufferedInputTest, readGapTracking) {
@@ -1408,8 +1432,11 @@ TEST_F(DirectBufferedInputTest, readGapTracking) {
         std::move(groupId),
         ioStats,
         nullptr,
-        executor_.get(),
-        readerOptions);
+        // Gaps are recorded synchronously in load(). Without an executor, no
+        // prefetch outlives 'input'.
+        nullptr,
+        readerOptions,
+        FileIoContext{.pool = &readerOptions.memoryPool()});
 
     for (const auto& region : testCase.regions) {
       input.enqueue(region, nullptr);

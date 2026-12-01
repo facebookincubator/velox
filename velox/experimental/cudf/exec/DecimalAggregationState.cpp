@@ -23,6 +23,7 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/strings/utilities.hpp>
 
@@ -30,17 +31,45 @@
 
 namespace facebook::velox::cudf_velox {
 
+DecimalSumStateColumns reduceDecimal64SumCount(
+    const cudf::column_view& input,
+    numeric::scale_type outputScale,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) {
+  DecimalSumStateColumns result;
+  auto const sumMaskState = input.size() == input.null_count()
+      ? cudf::mask_state::ALL_NULL
+      : cudf::mask_state::UNALLOCATED;
+  result.sum = cudf::make_fixed_width_column(
+      cudf::data_type{cudf::type_id::DECIMAL128, outputScale},
+      1,
+      sumMaskState,
+      stream,
+      withTempMr(mr));
+  result.count = cudf::make_fixed_width_column(
+      cudf::data_type{cudf::type_id::INT64},
+      1,
+      cudf::mask_state::UNALLOCATED,
+      stream,
+      withTempMr(mr));
+  detail::reduceDecimal64SumCount(
+      input,
+      result.sum->mutable_view(),
+      result.count->mutable_view(),
+      stream,
+      get_temp_mr());
+  return result;
+}
+
 DecimalSumStateColumns deserializeDecimalSumState(
     const cudf::column_view& stateCol,
     int32_t scale,
-    cuda::stream_ref stream) {
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) {
   VELOX_CHECK(
       stateCol.type().id() == cudf::type_id::STRING,
       "Decimal sum state requires STRING/VARBINARY column (type is {})",
       cudf::type_to_name(stateCol.type()));
-  // The decoded sum/count columns are consumed by the next groupby/reduce and
-  // never leave the operator and should use the temporary memory resource.
-  auto const mr = get_temp_mr();
   auto numRows = stateCol.size();
   if (numRows == 0) {
     DecimalSumStateColumns empty;
@@ -49,13 +78,13 @@ DecimalSumStateColumns deserializeDecimalSumState(
         0,
         cudf::mask_state::UNALLOCATED,
         stream,
-        mr);
+        withTempMr(mr));
     empty.count = cudf::make_fixed_width_column(
         cudf::data_type{cudf::type_id::INT64},
         0,
         cudf::mask_state::UNALLOCATED,
         stream,
-        mr);
+        withTempMr(mr));
     return empty;
   }
 
@@ -68,20 +97,22 @@ DecimalSumStateColumns deserializeDecimalSumState(
         numRows,
         cudf::mask_state::ALL_NULL,
         stream,
-        mr);
+        withTempMr(mr));
     allNull.count = cudf::make_fixed_width_column(
         cudf::data_type{cudf::type_id::INT64},
         numRows,
         cudf::mask_state::ALL_NULL,
         stream,
-        mr);
+        withTempMr(mr));
     return allNull;
   }
 
   cudf::strings_column_view strings(stateCol);
 
   auto const nullCount = stateCol.nullable() ? stateCol.null_count() : 0;
-  auto const payloadSize = strings.chars_size(stream);
+  auto const [payloadBegin, payloadEnd] =
+      cudf::strings::detail::get_first_and_last_offset(strings, stream);
+  auto const payloadSize = payloadEnd - payloadBegin;
   // A null row's payload width is path dependent. serializeDecimalSumState
   // writes kDecimalSumStateSize bytes for every row including nulls, while a
   // velox/Arrow round trip compacts null rows to 0 bytes. Both encodings can
@@ -104,47 +135,33 @@ DecimalSumStateColumns deserializeDecimalSumState(
       fullPayloadSize,
       payloadSize);
 
-  auto offsetsView = strings.offsets();
-  auto charsPtr = reinterpret_cast<const uint8_t*>(strings.chars_begin(stream));
-
   auto sumCol = cudf::make_fixed_width_column(
       cudf::data_type{cudf::type_id::DECIMAL128, -scale},
       numRows,
       cudf::mask_state::UNALLOCATED,
       stream,
-      mr);
+      withTempMr(mr));
   auto countCol = cudf::make_fixed_width_column(
       cudf::data_type{cudf::type_id::INT64},
       numRows,
       cudf::mask_state::UNALLOCATED,
       stream,
-      mr);
+      withTempMr(mr));
 
   auto sumView = sumCol->mutable_view();
   auto countView = countCol->mutable_view();
 
-  // numRows is guaranteed positive here
-  auto const offsetsType = offsetsView.type().id();
   VELOX_CHECK(
-      offsetsType == cudf::type_id::INT32 ||
-          offsetsType == cudf::type_id::INT64,
-      "Decimal sum state requires INT32 or INT64 offsets (offset type is {})",
-      cudf::type_to_name(offsetsView.type()));
-  detail::unpackDecimalSumState(
-      offsetsType,
-      offsetsView,
-      charsPtr,
-      sumView,
-      countView,
-      numRows,
-      stateCol.null_mask(),
-      stream);
+      detail::unpackDecimalSumState(stateCol, sumView, countView, stream),
+      "Decimal sum state requires every non-null row to be {} bytes and {}-byte aligned",
+      detail::kDecimalSumStateSize,
+      alignof(int64_t));
 
   if (stateCol.nullable()) {
-    auto nullMask = cudf::copy_bitmask(stateCol, stream, mr);
+    auto nullMask = cudf::copy_bitmask(stateCol, stream, withTempMr(mr));
     auto nullCount = stateCol.null_count();
     sumCol->set_null_mask(std::move(nullMask), nullCount);
-    auto countMask = cudf::copy_bitmask(stateCol, stream, mr);
+    auto countMask = cudf::copy_bitmask(stateCol, stream, withTempMr(mr));
     countCol->set_null_mask(std::move(countMask), nullCount);
   }
 
@@ -201,7 +218,7 @@ std::unique_ptr<cudf::column> serializeDecimalSumState(
       numRows + 1,
       cudf::mask_state::UNALLOCATED,
       stream,
-      mr);
+      withTempMr(mr));
   auto offsetsView = offsetsCol->mutable_view();
 
   rmm::device_buffer charsBuf(
@@ -260,7 +277,11 @@ std::unique_ptr<cudf::column> computeDecimalAverage(
 
   auto numRows = sumCol.size();
   auto out = cudf::make_fixed_width_column(
-      sumCol.type(), numRows, cudf::mask_state::UNALLOCATED, stream, mr);
+      sumCol.type(),
+      numRows,
+      cudf::mask_state::UNALLOCATED,
+      stream,
+      withTempMr(mr));
 
   if (numRows > 0) {
     auto const rowCount = static_cast<int32_t>(numRows);

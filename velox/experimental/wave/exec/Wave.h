@@ -76,14 +76,16 @@ struct WaveTime {
   uint64_t clocks{0};
 
   static uint64_t getMicro() {
-    return FLAGS_wave_timing ? getCurrentTimeMicro() : 0;
+    return FLAGS_wave_timing ? SteadyTime::now<std::chrono::microseconds>() : 0;
   }
 
   static WaveTime now() {
     if (!FLAGS_wave_timing) {
       return {0, 0};
     }
-    return {getCurrentTimeMicro(), folly::hardware_timestamp()};
+    return {
+        SteadyTime::now<std::chrono::microseconds>(),
+        folly::hardware_timestamp()};
   }
 
   WaveTime operator-(const WaveTime right) const {
@@ -155,6 +157,17 @@ struct WaveStats {
 
   /// Optionally measured host to device transfer latency.
   WaveTime transferWaitTime;
+
+  /// Number of table scan decode kernel launches.
+  int64_t numReaderKernels{0};
+
+  /// Number of decode kernel launches that needed a kernel not generated
+  /// before in the process.
+  int64_t numNewReaderKernels{0};
+
+  /// Host time in launching decode kernels, including waiting for their
+  /// run-time compilation.
+  int64_t readerLaunchMicros{0};
 
   void clear();
   void add(const WaveStats& other);
