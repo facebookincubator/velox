@@ -154,6 +154,18 @@ class CudfAggregationSelectionTest : public ::testing::Test,
         .build();
   }
 
+  // Returns whether cuDF can run 'node', as CudfAggregationNode asks for its
+  // own fields.
+  bool canBeEvaluated(const core::AggregationNode& node) {
+    return canBeEvaluatedByCudf(
+        node.step(),
+        node.groupingKeys(),
+        node.aggregates(),
+        node.sources()[0].get(),
+        queryCtx_.get(),
+        pool_.get());
+  }
+
   std::shared_ptr<memory::MemoryPool> pool_;
   std::shared_ptr<core::QueryCtx> queryCtx_;
   std::unique_ptr<core::ExecCtx> execCtx_;
@@ -165,8 +177,7 @@ TEST_F(CudfAggregationSelectionTest, supportedAggregationFunctions) {
   auto aggregationNode = createAggregationNode(
       {"c0"}, {"sum(c1)", "count(c2)", "min(c3)", "max(c4)", "avg(c5)"});
 
-  ASSERT_TRUE(
-      canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
+  ASSERT_TRUE(canBeEvaluated(*aggregationNode));
 }
 
 // Test stddev_samp is supported
@@ -174,8 +185,7 @@ TEST_F(CudfAggregationSelectionTest, stddevSampSupported) {
   auto aggregationNode =
       createAggregationNode({"c0"}, {"stddev_samp(c1)", "stddev_samp(c5)"});
 
-  ASSERT_TRUE(
-      canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
+  ASSERT_TRUE(canBeEvaluated(*aggregationNode));
 }
 
 // array_agg is supported for any element type cuDF can hold in a list.
@@ -183,8 +193,7 @@ TEST_F(CudfAggregationSelectionTest, arrayAggSupported) {
   auto aggregationNode =
       createAggregationNode({"c0"}, {"array_agg(c1)", "array_agg(c6)"});
 
-  ASSERT_TRUE(
-      canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
+  ASSERT_TRUE(canBeEvaluated(*aggregationNode));
 }
 
 // Test unsupported aggregation functions
@@ -192,8 +201,7 @@ TEST_F(CudfAggregationSelectionTest, unsupportedAggregationFunctions) {
   auto aggregationNode =
       createAggregationNode({"c0"}, {"stddev(c1)", "variance(c2)"});
 
-  ASSERT_FALSE(
-      canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
+  ASSERT_FALSE(canBeEvaluated(*aggregationNode));
 }
 
 // Test mixed supported and unsupported functions - should reject if any
@@ -202,16 +210,14 @@ TEST_F(CudfAggregationSelectionTest, mixedSupportedUnsupportedFunctions) {
   auto aggregationNode =
       createAggregationNode({"c0"}, {"sum(c1)", "variance(c2)"});
 
-  ASSERT_FALSE(
-      canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
+  ASSERT_FALSE(canBeEvaluated(*aggregationNode));
 }
 
 // Test supported grouping key expressions (simple field references)
 TEST_F(CudfAggregationSelectionTest, supportedGroupingKeyExpressions) {
   auto aggregationNode = createAggregationNode({"c0", "c1"}, {"sum(c2)"});
 
-  ASSERT_TRUE(
-      canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
+  ASSERT_TRUE(canBeEvaluated(*aggregationNode));
 }
 
 // Test unsupported aggregation functions (using variance as example)
@@ -219,8 +225,7 @@ TEST_F(CudfAggregationSelectionTest, unsupportedGroupingKeyExpressions) {
   auto aggregationNode =
       createAggregationNode({"c0"}, {"sum(c1)", "variance(c2)"});
 
-  ASSERT_FALSE(
-      canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
+  ASSERT_FALSE(canBeEvaluated(*aggregationNode));
 }
 
 // Test supported aggregation input expressions
@@ -228,16 +233,14 @@ TEST_F(CudfAggregationSelectionTest, supportedAggregationInputExpressions) {
   auto aggregationNode =
       createAggregationNode({"c0"}, {"sum(c1 + c2)", "max(length(c6))"});
 
-  ASSERT_TRUE(
-      canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
+  ASSERT_TRUE(canBeEvaluated(*aggregationNode));
 }
 
 // Test unsupported aggregation input expressions
 TEST_F(CudfAggregationSelectionTest, unsupportedAggregationInputExpressions) {
   auto aggregationNode = createAggregationNode({"c0"}, {"variance(c1)"});
 
-  ASSERT_FALSE(
-      canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
+  ASSERT_FALSE(canBeEvaluated(*aggregationNode));
 }
 
 // Test global aggregation (no group by)
@@ -245,24 +248,21 @@ TEST_F(CudfAggregationSelectionTest, globalAggregationSupported) {
   auto aggregationNode =
       createAggregationNode({}, {"sum(c1)", "count(c2)", "max(c3)"});
 
-  ASSERT_TRUE(
-      canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
+  ASSERT_TRUE(canBeEvaluated(*aggregationNode));
 }
 
 // Test global aggregation with unsupported functions
 TEST_F(CudfAggregationSelectionTest, globalAggregationUnsupported) {
   auto aggregationNode = createAggregationNode({}, {"stddev(c1)"});
 
-  ASSERT_FALSE(
-      canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
+  ASSERT_FALSE(canBeEvaluated(*aggregationNode));
 }
 
 // array_agg has no reduce implementation, so its global form stays on the CPU.
 TEST_F(CudfAggregationSelectionTest, globalArrayAggUnsupported) {
   auto aggregationNode = createAggregationNode({}, {"array_agg(c1)"});
 
-  ASSERT_FALSE(
-      canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
+  ASSERT_FALSE(canBeEvaluated(*aggregationNode));
 }
 
 // array_agg over a constant stays on the CPU, like every aggregate but count
@@ -270,8 +270,7 @@ TEST_F(CudfAggregationSelectionTest, globalArrayAggUnsupported) {
 TEST_F(CudfAggregationSelectionTest, arrayAggConstantArgumentUnsupported) {
   auto aggregationNode = createAggregationNode({"c0"}, {"array_agg(1)"});
 
-  ASSERT_FALSE(
-      canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
+  ASSERT_FALSE(canBeEvaluated(*aggregationNode));
 }
 
 // array_agg over an element type cuDF cannot hold, a MAP or a type with a
@@ -293,8 +292,7 @@ TEST_F(CudfAggregationSelectionTest, arrayAggUnsupportedElementTypes) {
                     .planNode();
     auto aggregationNode =
         std::dynamic_pointer_cast<const core::AggregationNode>(plan);
-    ASSERT_FALSE(
-        canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
+    ASSERT_FALSE(canBeEvaluated(*aggregationNode));
   }
 }
 
@@ -322,8 +320,7 @@ TEST_F(CudfAggregationSelectionTest, complexGroupbyClauseExpressions) {
   auto aggregationNode =
       std::dynamic_pointer_cast<const core::AggregationNode>(plan);
 
-  ASSERT_FALSE(
-      canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
+  ASSERT_FALSE(canBeEvaluated(*aggregationNode));
 }
 
 // Test nested aggregation: allowed -> not allowed
@@ -356,8 +353,7 @@ TEST_F(CudfAggregationSelectionTest, nestedAggregationAllowedToNotAllowed) {
   auto outerAggregationNode =
       std::dynamic_pointer_cast<const core::AggregationNode>(outerPlan);
 
-  ASSERT_FALSE(canBeEvaluatedByCudf(
-      *outerAggregationNode, queryCtx_.get(), pool_.get()));
+  ASSERT_FALSE(canBeEvaluated(*outerAggregationNode));
 }
 
 // Test nested aggregation: allowed -> allowed
@@ -390,8 +386,7 @@ TEST_F(CudfAggregationSelectionTest, nestedAggregationAllowedToAllowed) {
   auto outerAggregationNode =
       std::dynamic_pointer_cast<const core::AggregationNode>(outerPlan);
 
-  ASSERT_TRUE(canBeEvaluatedByCudf(
-      *outerAggregationNode, queryCtx_.get(), pool_.get()));
+  ASSERT_TRUE(canBeEvaluated(*outerAggregationNode));
 }
 
 // Test nested aggregation: not allowed -> allowed
@@ -425,8 +420,7 @@ TEST_F(CudfAggregationSelectionTest, nestedAggregationNotAllowedToAllowed) {
       std::dynamic_pointer_cast<const core::AggregationNode>(outerPlan);
 
   // Only validates the current (outer) aggregation node
-  ASSERT_TRUE(canBeEvaluatedByCudf(
-      *outerAggregationNode, queryCtx_.get(), pool_.get()));
+  ASSERT_TRUE(canBeEvaluated(*outerAggregationNode));
 }
 
 // Test nested aggregation: not allowed -> not allowed
@@ -459,8 +453,7 @@ TEST_F(CudfAggregationSelectionTest, nestedAggregationNotAllowedToNotAllowed) {
   auto outerAggregationNode =
       std::dynamic_pointer_cast<const core::AggregationNode>(outerPlan);
 
-  ASSERT_FALSE(canBeEvaluatedByCudf(
-      *outerAggregationNode, queryCtx_.get(), pool_.get()));
+  ASSERT_FALSE(canBeEvaluated(*outerAggregationNode));
 }
 
 // Test unsupported aggregation function signatures
@@ -761,8 +754,7 @@ TEST_F(CudfAggregationSelectionTest, distinctAggregationsRejected) {
   auto aggregationNode =
       std::dynamic_pointer_cast<const core::AggregationNode>(plan);
 
-  ASSERT_FALSE(
-      canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
+  ASSERT_FALSE(canBeEvaluated(*aggregationNode));
 }
 
 // An aggregate with ORDER BY stays on the CPU when its result depends on the
@@ -774,21 +766,18 @@ TEST_F(CudfAggregationSelectionTest, orderByAggregations) {
        {"array_agg(c1 ORDER BY c2)", "stddev_samp(c1 ORDER BY c2)"}) {
     SCOPED_TRACE(sorted);
     auto aggregationNode = createAggregationNode({"c0"}, {sorted});
-    ASSERT_FALSE(
-        canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
+    ASSERT_FALSE(canBeEvaluated(*aggregationNode));
   }
   auto unordered = createAggregationNode({"c0"}, {"min(c1 ORDER BY c2)"});
-  ASSERT_TRUE(canBeEvaluatedByCudf(*unordered, queryCtx_.get(), pool_.get()));
+  ASSERT_TRUE(canBeEvaluated(*unordered));
 
   auto globalSorted =
       createAggregationNode({}, {"approx_distinct(c1 ORDER BY c2)"});
-  ASSERT_FALSE(
-      canBeEvaluatedByCudf(*globalSorted, queryCtx_.get(), pool_.get()));
+  ASSERT_FALSE(canBeEvaluated(*globalSorted));
   auto globalPlain = createAggregationNode({}, {"approx_distinct(c1)"});
-  ASSERT_TRUE(canBeEvaluatedByCudf(*globalPlain, queryCtx_.get(), pool_.get()));
+  ASSERT_TRUE(canBeEvaluated(*globalPlain));
   auto globalUnordered = createAggregationNode({}, {"sum(c1 ORDER BY c2)"});
-  ASSERT_TRUE(
-      canBeEvaluatedByCudf(*globalUnordered, queryCtx_.get(), pool_.get()));
+  ASSERT_TRUE(canBeEvaluated(*globalUnordered));
 }
 
 // Which aggregates accept a FILTER mask on each path. stddev has an
@@ -817,16 +806,11 @@ TEST_F(CudfAggregationSelectionTest, maskedAggregatesByPath) {
   for (const auto& testCase : cases) {
     SCOPED_TRACE(testCase.aggregate);
     EXPECT_EQ(
-        canBeEvaluatedByCudf(
-            *createMaskedAggregationNode(testCase.aggregate, {"c0"}),
-            queryCtx_.get(),
-            pool_.get()),
+        canBeEvaluated(
+            *createMaskedAggregationNode(testCase.aggregate, {"c0"})),
         testCase.groupby);
     EXPECT_EQ(
-        canBeEvaluatedByCudf(
-            *createMaskedAggregationNode(testCase.aggregate, {}),
-            queryCtx_.get(),
-            pool_.get()),
+        canBeEvaluated(*createMaskedAggregationNode(testCase.aggregate, {})),
         testCase.reduce);
   }
 }
@@ -842,14 +826,9 @@ TEST_F(CudfAggregationSelectionTest, maskSupportNotInheritedAcrossPaths) {
           .returnType("double")
           .argumentType("bigint")
           .build());
-  ASSERT_TRUE(canBeEvaluatedByCudf(
-      *createAggregationNode({}, {"stddev_samp(c1)"}),
-      queryCtx_.get(),
-      pool_.get()));
-  EXPECT_FALSE(canBeEvaluatedByCudf(
-      *createMaskedAggregationNode("stddev_samp(c1)", {}),
-      queryCtx_.get(),
-      pool_.get()));
+  ASSERT_TRUE(canBeEvaluated(*createAggregationNode({}, {"stddev_samp(c1)"})));
+  EXPECT_FALSE(
+      canBeEvaluated(*createMaskedAggregationNode("stddev_samp(c1)", {})));
 
   appendGroupbyAggregationFunctionForStep(
       "approx_distinct",
@@ -858,14 +837,10 @@ TEST_F(CudfAggregationSelectionTest, maskSupportNotInheritedAcrossPaths) {
           .returnType("bigint")
           .argumentType("bigint")
           .build());
-  ASSERT_TRUE(canBeEvaluatedByCudf(
-      *createAggregationNode({"c0"}, {"approx_distinct(c1)"}),
-      queryCtx_.get(),
-      pool_.get()));
-  EXPECT_FALSE(canBeEvaluatedByCudf(
-      *createMaskedAggregationNode("approx_distinct(c1)", {"c0"}),
-      queryCtx_.get(),
-      pool_.get()));
+  ASSERT_TRUE(
+      canBeEvaluated(*createAggregationNode({"c0"}, {"approx_distinct(c1)"})));
+  EXPECT_FALSE(canBeEvaluated(
+      *createMaskedAggregationNode("approx_distinct(c1)", {"c0"})));
 }
 
 // A non-boolean mask falls back to CPU.
@@ -887,7 +862,7 @@ TEST_F(CudfAggregationSelectionTest, maskedNonBooleanRejected) {
   aggs[0].mask = std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "c1");
   auto masked =
       core::AggregationNode::Builder(*node).aggregates(std::move(aggs)).build();
-  ASSERT_FALSE(canBeEvaluatedByCudf(*masked, queryCtx_.get(), pool_.get()));
+  ASSERT_FALSE(canBeEvaluated(*masked));
 }
 
 } // namespace

@@ -134,6 +134,18 @@ bool isTypeSupportedByCudf(const TypePtr& type) {
   return tryVeloxToCudfDataType(type).has_value();
 }
 
+bool containsCustomComparison(const TypePtr& type) {
+  if (type->providesCustomComparison()) {
+    return true;
+  }
+  for (uint32_t i = 0; i < type->size(); ++i) {
+    if (containsCustomComparison(type->childAt(i))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 namespace with_arrow {
 
 std::unique_ptr<cudf::table> toCudfTable(
