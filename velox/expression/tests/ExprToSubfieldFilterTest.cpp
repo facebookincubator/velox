@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 #include "velox/expression/Expr.h"
 #include "velox/expression/ExprConstants.h"
+#include "velox/functions/prestosql/SubfieldFilterParser.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/parse/ExpressionsParser.h"
 #include "velox/parse/TypeResolver.h"
@@ -75,6 +76,10 @@ class ExprToSubfieldFilterTest : public testing::Test {
     return &evaluator_;
   }
 
+  memory::MemoryPool* pool() {
+    return pool_.get();
+  }
+
   core::TypedExprPtr extractFilters(
       const core::TypedExprPtr& expr,
       common::SubfieldFilters& filters,
@@ -83,13 +88,18 @@ class ExprToSubfieldFilterTest : public testing::Test {
         expr, evaluator(), filters, sampleRate);
   }
 
-  std::pair<common::Subfield, std::unique_ptr<common::Filter>>
-  leafCallToSubfieldFilter(
-      const core::CallTypedExprPtr& call,
-      bool negated = false) {
-    if (auto result =
-            ExprToSubfieldFilterParser::getInstance()->leafCallToSubfieldFilter(
-                *call, evaluator(), negated)) {
+  std::pair<common::Subfield, std::unique_ptr<common::Filter>> toSubfieldFilter(
+      const core::TypedExprPtr& expr,
+      bool negated) {
+    return toSubfieldFilter(
+        *ExprToSubfieldFilterParser::getInstance(), expr, negated);
+  }
+
+  std::pair<common::Subfield, std::unique_ptr<common::Filter>> toSubfieldFilter(
+      const ExprToSubfieldFilterParser& parser,
+      const core::TypedExprPtr& expr,
+      bool negated) {
+    if (auto result = parser.toSubfieldFilter(*expr, evaluator(), negated)) {
       return std::move(result.value());
     }
 
@@ -105,7 +115,7 @@ class ExprToSubfieldFilterTest : public testing::Test {
 
 TEST_F(ExprToSubfieldFilterTest, eq) {
   auto call = parseCallExpr("a = 42", ROW("a", BIGINT()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -115,7 +125,7 @@ TEST_F(ExprToSubfieldFilterTest, eq) {
 
 TEST_F(ExprToSubfieldFilterTest, eqExpr) {
   auto call = parseCallExpr("a = 21 * 2", ROW("a", BIGINT()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -130,7 +140,7 @@ TEST_F(ExprToSubfieldFilterTest, wideningCast) {
                     bool negated = false) {
     SCOPED_TRACE(expression);
     auto call = parseCallExpr(expression, type);
-    auto [subfield, filter] = leafCallToSubfieldFilter(call, negated);
+    auto [subfield, filter] = toSubfieldFilter(call, negated);
     ASSERT_TRUE(filter) << call->toString();
     validateSubfield(subfield, {"a"});
     VELOX_ASSERT_FILTER(expected, filter);
@@ -177,8 +187,8 @@ TEST_F(ExprToSubfieldFilterTest, wideningCastOutOfRange) {
   auto verify = [&](const std::string& expression,
                     std::unique_ptr<common::Filter> expected) {
     SCOPED_TRACE(expression);
-    auto [subfield, filter] = leafCallToSubfieldFilter(
-        parseCallExpr(expression, ROW("a", INTEGER())));
+    auto [subfield, filter] = toSubfieldFilter(
+        parseCallExpr(expression, ROW("a", INTEGER())), /*negated=*/false);
     ASSERT_TRUE(filter);
     validateSubfield(subfield, {"a"});
     VELOX_ASSERT_FILTER(expected, filter);
@@ -210,14 +220,14 @@ TEST_F(ExprToSubfieldFilterTest, unsupportedCast) {
        }) {
     SCOPED_TRACE(expression);
     auto [subfield, filter] =
-        leafCallToSubfieldFilter(parseCallExpr(expression, type));
+        toSubfieldFilter(parseCallExpr(expression, type), /*negated=*/false);
     EXPECT_FALSE(filter);
   }
 }
 
 TEST_F(ExprToSubfieldFilterTest, eqSubfield) {
   auto call = parseCallExpr("a.b = 42", ROW("a", ROW("b", BIGINT())));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a", "b"});
@@ -227,7 +237,7 @@ TEST_F(ExprToSubfieldFilterTest, eqSubfield) {
 
 TEST_F(ExprToSubfieldFilterTest, neq) {
   auto call = parseCallExpr("a <> 42", ROW("a", BIGINT()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -238,7 +248,7 @@ TEST_F(ExprToSubfieldFilterTest, neq) {
 TEST_F(ExprToSubfieldFilterTest, neqBoundary) {
   {
     auto call = parseCallExpr("a <> 9223372036854775807", ROW("a", BIGINT()));
-    auto [subfield, filter] = leafCallToSubfieldFilter(call);
+    auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
     ASSERT_TRUE(filter);
     validateSubfield(subfield, {"a"});
@@ -250,7 +260,7 @@ TEST_F(ExprToSubfieldFilterTest, neqBoundary) {
   {
     auto call =
         parseCallExpr("a <> -9223372036854775807 - 1", ROW("a", BIGINT()));
-    auto [subfield, filter] = leafCallToSubfieldFilter(call);
+    auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
     ASSERT_TRUE(filter);
     validateSubfield(subfield, {"a"});
@@ -263,7 +273,7 @@ TEST_F(ExprToSubfieldFilterTest, neqBoundary) {
 
 TEST_F(ExprToSubfieldFilterTest, lte) {
   auto call = parseCallExpr("a <= 42", ROW("a", BIGINT()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -273,7 +283,7 @@ TEST_F(ExprToSubfieldFilterTest, lte) {
 
 TEST_F(ExprToSubfieldFilterTest, lt) {
   auto call = parseCallExpr("a < 42", ROW("a", BIGINT()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -283,7 +293,7 @@ TEST_F(ExprToSubfieldFilterTest, lt) {
 
 TEST_F(ExprToSubfieldFilterTest, gte) {
   auto call = parseCallExpr("a >= 42", ROW("a", BIGINT()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -293,7 +303,7 @@ TEST_F(ExprToSubfieldFilterTest, gte) {
 
 TEST_F(ExprToSubfieldFilterTest, gt) {
   auto call = parseCallExpr("a > 42", ROW("a", BIGINT()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -301,9 +311,92 @@ TEST_F(ExprToSubfieldFilterTest, gt) {
   VELOX_ASSERT_FILTER(common::Filter::greaterThan(42), filter);
 }
 
+TEST_F(ExprToSubfieldFilterTest, prefixedFunctionNames) {
+  const auto rowType = ROW({{"a", BIGINT()}, {"b", BOOLEAN()}});
+
+  functions::prestosql::SubfieldFilterParser parser("presto.default.");
+  auto convertWithPrefix = [&](auto& call) {
+    return toSubfieldFilter(parser, call, /*negated=*/false);
+  };
+
+  {
+    auto call = std::make_shared<core::CallTypedExpr>(
+        BOOLEAN(),
+        "presto.default.eq",
+        std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "a"),
+        std::make_shared<core::ConstantTypedExpr>(
+            BIGINT(), Variant(int64_t{42})));
+    auto [subfield, filter] = convertWithPrefix(call);
+
+    ASSERT_TRUE(filter);
+    validateSubfield(subfield, {"a"});
+
+    VELOX_ASSERT_FILTER(common::Filter::equal(42), filter);
+  }
+
+  {
+    auto call = std::make_shared<core::CallTypedExpr>(
+        BOOLEAN(),
+        "presto.default.not",
+        std::make_shared<core::FieldAccessTypedExpr>(BOOLEAN(), "b"));
+    ASSERT_TRUE(parser.isNegation(*call));
+  }
+
+  {
+    auto call = std::make_shared<core::CallTypedExpr>(
+        BOOLEAN(),
+        "presto.default.lt",
+        std::make_shared<core::CallTypedExpr>(DOUBLE(), "presto.default.rand"),
+        std::make_shared<core::ConstantTypedExpr>(DOUBLE(), Variant(0.1)));
+    ASSERT_EQ(parser.sampleRate(*call), 0.1);
+  }
+
+  // Names without the prefix, which the registered parser recognizes, are not
+  // recognized, except 'in' and 'is_null', which Presto registers without the
+  // prefix.
+  {
+    auto call = parseCallExpr("a = 42", rowType);
+    ASSERT_TRUE(toSubfieldFilter(call, /*negated=*/false).second);
+    ASSERT_FALSE(convertWithPrefix(call).second);
+  }
+
+  const auto& registered = *ExprToSubfieldFilterParser::getInstance();
+  {
+    auto call = parseCallExpr("not b", rowType);
+    ASSERT_TRUE(registered.isNegation(*call));
+    ASSERT_FALSE(parser.isNegation(*call));
+  }
+
+  {
+    auto call = parseCallExpr("rand() < 0.1", rowType);
+    ASSERT_EQ(registered.sampleRate(*call), 0.1);
+    ASSERT_EQ(parser.sampleRate(*call), std::nullopt);
+  }
+
+  {
+    auto call = parseCallExpr("a is null", rowType);
+    auto [subfield, filter] = convertWithPrefix(call);
+
+    ASSERT_TRUE(filter);
+    validateSubfield(subfield, {"a"});
+
+    VELOX_ASSERT_FILTER(common::Filter::isNull(), filter);
+  }
+
+  {
+    auto call = parseCallExpr("a in (1, 2)", rowType);
+    auto [subfield, filter] = convertWithPrefix(call);
+
+    ASSERT_TRUE(filter);
+    validateSubfield(subfield, {"a"});
+
+    VELOX_ASSERT_FILTER(common::Filter::in({1, 2}), filter);
+  }
+}
+
 TEST_F(ExprToSubfieldFilterTest, between) {
   auto call = parseCallExpr("a between 40 and 42", ROW("a", BIGINT()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -317,20 +410,22 @@ TEST_F(ExprToSubfieldFilterTest, between) {
 TEST_F(ExprToSubfieldFilterTest, in) {
   for (bool inListAsArray : {true, false}) {
     SCOPED_TRACE(inListAsArray ? "array" : "varargs");
-    auto toSubfieldFilter = [&](const auto& sql, const auto& type) {
-      return leafCallToSubfieldFilter(
-          parseCallExpr(sql, ROW("a", type), inListAsArray));
+    auto sqlToSubfieldFilter = [&](const auto& sql, const auto& type) {
+      return toSubfieldFilter(
+          parseCallExpr(sql, ROW("a", type), inListAsArray),
+          /*negated=*/false);
     };
 
     {
-      auto [subfield, filter] = toSubfieldFilter("a in (40, 42)", BIGINT());
+      auto [subfield, filter] = sqlToSubfieldFilter("a in (40, 42)", BIGINT());
       ASSERT_TRUE(filter);
       validateSubfield(subfield, {"a"});
       VELOX_ASSERT_FILTER(common::Filter::in({40, 42}), filter);
     }
 
     {
-      auto [subfield, filter] = toSubfieldFilter("a in ('x', 'y')", VARCHAR());
+      auto [subfield, filter] =
+          sqlToSubfieldFilter("a in ('x', 'y')", VARCHAR());
       ASSERT_TRUE(filter);
       validateSubfield(subfield, {"a"});
       VELOX_ASSERT_FILTER(common::Filter::in({"x", "y"}), filter);
@@ -339,7 +434,7 @@ TEST_F(ExprToSubfieldFilterTest, in) {
     // A NULL element is dropped from the IN list.
     {
       auto [subfield, filter] =
-          toSubfieldFilter("a in (40, 42, null::bigint)", BIGINT());
+          sqlToSubfieldFilter("a in (40, 42, null::bigint)", BIGINT());
       ASSERT_TRUE(filter);
       validateSubfield(subfield, {"a"});
       VELOX_ASSERT_FILTER(common::Filter::in({40, 42}), filter);
@@ -350,20 +445,21 @@ TEST_F(ExprToSubfieldFilterTest, in) {
 TEST_F(ExprToSubfieldFilterTest, notIn) {
   for (bool inListAsArray : {true, false}) {
     SCOPED_TRACE(inListAsArray ? "array" : "varargs");
-    auto toSubfieldFilter = [&](const auto& sql, const auto& type) {
-      return leafCallToSubfieldFilter(
+    auto sqlToSubfieldFilter = [&](const auto& sql, const auto& type) {
+      return toSubfieldFilter(
           parseCallExpr(sql, ROW("a", type), inListAsArray), /*negated=*/true);
     };
 
     {
-      auto [subfield, filter] = toSubfieldFilter("a in (40, 42)", BIGINT());
+      auto [subfield, filter] = sqlToSubfieldFilter("a in (40, 42)", BIGINT());
       ASSERT_TRUE(filter);
       validateSubfield(subfield, {"a"});
       VELOX_ASSERT_FILTER(common::Filter::notIn({40, 42}), filter);
     }
 
     {
-      auto [subfield, filter] = toSubfieldFilter("a in ('x', 'y')", VARCHAR());
+      auto [subfield, filter] =
+          sqlToSubfieldFilter("a in ('x', 'y')", VARCHAR());
       ASSERT_TRUE(filter);
       validateSubfield(subfield, {"a"});
       VELOX_ASSERT_FILTER(common::Filter::notIn({"x", "y"}), filter);
@@ -372,7 +468,7 @@ TEST_F(ExprToSubfieldFilterTest, notIn) {
     // A NULL in the list makes NOT IN never pass.
     {
       auto [subfield, filter] =
-          toSubfieldFilter("a in (40, 42, null::bigint)", BIGINT());
+          sqlToSubfieldFilter("a in (40, 42, null::bigint)", BIGINT());
       ASSERT_TRUE(filter);
       validateSubfield(subfield, {"a"});
       VELOX_ASSERT_FILTER(std::make_unique<common::AlwaysFalse>(), filter);
@@ -388,21 +484,21 @@ TEST_F(ExprToSubfieldFilterTest, inAllNull) {
     SCOPED_TRACE(inListAsArray ? "array" : "varargs");
 
     for (bool negated : {false, true}) {
-      auto toSubfieldFilter = [&](const auto& sql, const auto& type) {
-        return leafCallToSubfieldFilter(
+      auto sqlToSubfieldFilter = [&](const auto& sql, const auto& type) {
+        return toSubfieldFilter(
             parseCallExpr(sql, ROW("a", type), inListAsArray), negated);
       };
 
       {
         auto [subfield, filter] =
-            toSubfieldFilter("a in (null::bigint, null::bigint)", BIGINT());
+            sqlToSubfieldFilter("a in (null::bigint, null::bigint)", BIGINT());
         ASSERT_TRUE(filter);
         validateSubfield(subfield, {"a"});
         VELOX_ASSERT_FILTER(std::make_unique<common::AlwaysFalse>(), filter);
       }
       {
-        auto [subfield, filter] =
-            toSubfieldFilter("a in (null::varchar, null::varchar)", VARCHAR());
+        auto [subfield, filter] = sqlToSubfieldFilter(
+            "a in (null::varchar, null::varchar)", VARCHAR());
         ASSERT_TRUE(filter);
         validateSubfield(subfield, {"a"});
         VELOX_ASSERT_FILTER(std::make_unique<common::AlwaysFalse>(), filter);
@@ -413,7 +509,7 @@ TEST_F(ExprToSubfieldFilterTest, inAllNull) {
 
 TEST_F(ExprToSubfieldFilterTest, isNull) {
   auto call = parseCallExpr("a is null", ROW("a", BIGINT()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -423,21 +519,21 @@ TEST_F(ExprToSubfieldFilterTest, isNull) {
 
 TEST_F(ExprToSubfieldFilterTest, like) {
   auto call = parseCallExpr("a like 'foo%'", ROW("a", VARCHAR()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_FALSE(filter);
 }
 
 TEST_F(ExprToSubfieldFilterTest, nonConstant) {
   auto call = parseCallExpr("a = b + 1", ROW({"a", "b"}, BIGINT()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_FALSE(filter);
 }
 
 TEST_F(ExprToSubfieldFilterTest, userError) {
   auto call = parseCallExpr("a = 1 / 0", ROW("a", BIGINT()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_FALSE(filter);
 }
@@ -454,14 +550,14 @@ TEST_F(ExprToSubfieldFilterTest, dereferenceWithEmptyField) {
                   ROW("c0", ROW({DOUBLE(), REAL(), BIGINT()}))),
               "c0"),
           1));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_FALSE(filter);
 }
 
 TEST_F(ExprToSubfieldFilterTest, eqNull) {
   auto call = parseCallExpr("a = cast(null as bigint)", ROW("a", BIGINT()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -472,7 +568,7 @@ TEST_F(ExprToSubfieldFilterTest, eqNull) {
 
 TEST_F(ExprToSubfieldFilterTest, eqNullVarchar) {
   auto call = parseCallExpr("a = cast(null as varchar)", ROW("a", VARCHAR()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -484,7 +580,7 @@ TEST_F(ExprToSubfieldFilterTest, eqNullVarchar) {
 TEST_F(ExprToSubfieldFilterTest, eqNullTimestamp) {
   auto call =
       parseCallExpr("a = cast(null as timestamp)", ROW("a", TIMESTAMP()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -495,7 +591,7 @@ TEST_F(ExprToSubfieldFilterTest, eqNullTimestamp) {
 
 TEST_F(ExprToSubfieldFilterTest, neqNull) {
   auto call = parseCallExpr("a <> cast(null as bigint)", ROW("a", BIGINT()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -506,7 +602,7 @@ TEST_F(ExprToSubfieldFilterTest, neqNull) {
 
 TEST_F(ExprToSubfieldFilterTest, ltNull) {
   auto call = parseCallExpr("a < cast(null as bigint)", ROW("a", BIGINT()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -517,7 +613,7 @@ TEST_F(ExprToSubfieldFilterTest, ltNull) {
 
 TEST_F(ExprToSubfieldFilterTest, ltNullDouble) {
   auto call = parseCallExpr("a < cast(null as double)", ROW("a", DOUBLE()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -528,7 +624,7 @@ TEST_F(ExprToSubfieldFilterTest, ltNullDouble) {
 
 TEST_F(ExprToSubfieldFilterTest, ltNullVarchar) {
   auto call = parseCallExpr("a < cast(null as varchar)", ROW("a", VARCHAR()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -539,7 +635,7 @@ TEST_F(ExprToSubfieldFilterTest, ltNullVarchar) {
 
 TEST_F(ExprToSubfieldFilterTest, lteNull) {
   auto call = parseCallExpr("a <= cast(null as bigint)", ROW("a", BIGINT()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -550,7 +646,7 @@ TEST_F(ExprToSubfieldFilterTest, lteNull) {
 
 TEST_F(ExprToSubfieldFilterTest, lteNullReal) {
   auto call = parseCallExpr("a <= cast(null as real)", ROW("a", REAL()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -561,7 +657,7 @@ TEST_F(ExprToSubfieldFilterTest, lteNullReal) {
 
 TEST_F(ExprToSubfieldFilterTest, gtNull) {
   auto call = parseCallExpr("a > cast(null as bigint)", ROW("a", BIGINT()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -572,7 +668,7 @@ TEST_F(ExprToSubfieldFilterTest, gtNull) {
 
 TEST_F(ExprToSubfieldFilterTest, gtNullInteger) {
   auto call = parseCallExpr("a > cast(null as integer)", ROW("a", INTEGER()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -583,7 +679,7 @@ TEST_F(ExprToSubfieldFilterTest, gtNullInteger) {
 
 TEST_F(ExprToSubfieldFilterTest, gteNull) {
   auto call = parseCallExpr("a >= cast(null as bigint)", ROW("a", BIGINT()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -595,7 +691,7 @@ TEST_F(ExprToSubfieldFilterTest, gteNull) {
 TEST_F(ExprToSubfieldFilterTest, gteNullSmallint) {
   auto call =
       parseCallExpr("a >= cast(null as smallint)", ROW("a", SMALLINT()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -606,7 +702,7 @@ TEST_F(ExprToSubfieldFilterTest, gteNullSmallint) {
 
 TEST_F(ExprToSubfieldFilterTest, gteNullTinyint) {
   auto call = parseCallExpr("a >= cast(null as tinyint)", ROW("a", TINYINT()));
-  auto [subfield, filter] = leafCallToSubfieldFilter(call);
+  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
 
   ASSERT_TRUE(filter);
   validateSubfield(subfield, {"a"});
@@ -756,6 +852,43 @@ TEST_F(ExprToSubfieldFilterTest, extractFiltersSampleRate) {
   ASSERT_TRUE(remaining);
   ASSERT_EQ(*remaining, *expr);
   ASSERT_EQ(sampleRate, 1);
+  ASSERT_TRUE(filters.empty());
+
+  // NaN is greater than any other value, so rand() < NaN keeps all rows.
+  expr = std::make_shared<core::CallTypedExpr>(
+      BOOLEAN(),
+      "lt",
+      std::make_shared<core::CallTypedExpr>(DOUBLE(), "rand"),
+      std::make_shared<core::ConstantTypedExpr>(
+          DOUBLE(), Variant(std::numeric_limits<double>::quiet_NaN())));
+  filters.clear();
+  sampleRate = 1;
+  remaining = extractFilters(expr, filters, sampleRate);
+  ASSERT_FALSE(remaining);
+  ASSERT_EQ(sampleRate, 1);
+  ASSERT_TRUE(filters.empty());
+
+  // rand() < NULL keeps no rows.
+  expr = parseExpr("rand() < cast(null as double)", rowType);
+  filters.clear();
+  sampleRate = 1;
+  remaining = extractFilters(expr, filters, sampleRate);
+  ASSERT_FALSE(remaining);
+  ASSERT_EQ(sampleRate, 0);
+  ASSERT_TRUE(filters.empty());
+
+  // A rate held as a vector, as constant folding produces.
+  expr = std::make_shared<core::CallTypedExpr>(
+      BOOLEAN(),
+      "lt",
+      std::make_shared<core::CallTypedExpr>(DOUBLE(), "rand"),
+      std::make_shared<core::ConstantTypedExpr>(
+          BaseVector::createConstant(DOUBLE(), Variant(0.5), 1, pool())));
+  filters.clear();
+  sampleRate = 1;
+  remaining = extractFilters(expr, filters, sampleRate);
+  ASSERT_FALSE(remaining);
+  ASSERT_EQ(sampleRate, 0.5);
   ASSERT_TRUE(filters.empty());
 }
 

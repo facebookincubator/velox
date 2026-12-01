@@ -143,6 +143,36 @@ TEST_F(PythonCallTest, basic) {
   EXPECT_GT(stats.customSum(PythonCallStatNames::kWorkerPeakMemoryBytes), 0);
 }
 
+TEST_F(PythonCallTest, strings) {
+  // Strings longer than 12 bytes live in a separate buffer, both ways. A
+  // dictionary over such strings goes to the worker copied flat.
+  const auto strings =
+      makeFlatVector<std::string>({"ab", "longer than twelve bytes"});
+  const auto input = makeRowVector({
+      strings,
+      makeFlatVector<std::string>(
+          {"x", "longer than twelve bytes"}, VARBINARY()),
+      makeArrayVector<std::string>(
+          {{"ab"}, {"cd", "longer than twelve bytes"}}),
+      wrapInDictionary(makeIndices({1, 0}), strings),
+  });
+  const auto plan =
+      startPlan()
+          .values({input})
+          .pythonCall(
+              registry(),
+              {"str(c0) AS s", "len(c1) AS n", "str(c2) AS a", "str(c3) AS d"},
+              {"s", "n", "a", "d"})
+          .planNode();
+  makeQuery(plan).assertResults(makeRowVector({
+      makeFlatVector<std::string>({"ab", "longer than twelve bytes"}),
+      makeFlatVector<int64_t>({1, 24}),
+      makeFlatVector<std::string>(
+          {"['ab']", "['cd', 'longer than twelve bytes']"}),
+      makeFlatVector<std::string>({"longer than twelve bytes", "ab"}),
+  }));
+}
+
 TEST_F(PythonCallTest, emptyInput) {
   const auto plan =
       startPlan()

@@ -2895,9 +2895,9 @@ TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadLatestWins) {
 
 // Rows of a key can tie on sequence number, for example when two writers of a
 // bucket start from the same sequence number. The order of the files in the
-// split then decides, so deduplicate returns the row of the later file and
-// first-row the row of the earlier one. Sequence numbers that differ decide
-// whatever the file order.
+// split then decides between two INSERT rows, so deduplicate returns the row
+// of the later file and first-row the row of the earlier one. Sequence numbers
+// that differ decide whatever the file order.
 TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadSequenceNumberTie) {
   const auto rowType = ROW({"id", "value"}, BIGINT());
   const auto first = makeRowVector(
@@ -2950,6 +2950,54 @@ TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadSequenceNumberTie) {
               /*rawConvertible=*/false))
           .assertResults({makeRowVector(
               {makeFlatVector<int64_t>(testData.expectedValues)})});
+    }
+  }
+}
+
+// Rows of a key that tie on sequence number put a DELETE or UPDATE_BEFORE row
+// before an INSERT or UPDATE_AFTER row, as Paimon Java after 1.4.1 does, so
+// deduplicate returns the INSERT or UPDATE_AFTER row in either file order.
+TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadSequenceNumberTieRowKind) {
+  const auto rowType = ROW({"id", "value"}, BIGINT());
+  // Key 1 ties between an INSERT and a DELETE row, and key 2 between an
+  // UPDATE_AFTER and an UPDATE_BEFORE row.
+  const auto adds = makeRowVector(
+      {"id", "value"},
+      {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({10, 20})});
+  const auto retracts = makeRowVector(
+      {"id", "value"},
+      {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({11, 21})});
+  const auto expected = makeRowVector({makeFlatVector<int64_t>({10, 20})});
+  for (auto format : fileFormats()) {
+    const auto files = makeFilePaths(2);
+    const auto addFile = writePrimaryKeyFile(
+        files[0]->getPath(),
+        adds,
+        {7, 8},
+        format,
+        {PaimonRowKind::kInsert, PaimonRowKind::kUpdateAfter});
+    const auto retractFile = writePrimaryKeyFile(
+        files[1]->getPath(),
+        retracts,
+        {7, 8},
+        format,
+        {PaimonRowKind::kDelete, PaimonRowKind::kUpdateBefore});
+    for (const bool retractFileFirst : {false, true}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "retractFileFirst {}, format {}",
+              retractFileFirst,
+              dwio::common::FileFormatName::toName(format)));
+      const auto dataFiles = retractFileFirst
+          ? std::vector<PaimonDataFile>{retractFile, addFile}
+          : std::vector<PaimonDataFile>{addFile, retractFile};
+      exec::test::AssertQueryBuilder(
+          makePrimaryKeyScanPlan(ROW("value", BIGINT()), rowType))
+          .split(makePaimonSplit(
+              dataFiles,
+              PaimonTableType::kPrimaryKey,
+              /*rawConvertible=*/false))
+          .assertResults({expected});
     }
   }
 }
@@ -3305,6 +3353,110 @@ TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadLookup) {
               /*rawConvertible=*/false))
           .assertResults({makeRowVector(
               {makeFlatVector<int64_t>(testData.expectedValues)})});
+    }
+  }
+}
+
+// The merge orders -0.0 before 0.0 in REAL and DOUBLE keys and sequence fields,
+// as Paimon Java after 1.4.1 does with Float.compare and Double.compare, while
+// Velox compares them as equal. Each file holds one zero, so no file encoding
+// can merge them.
+TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadSignedZeros) {
+  const auto makeFloatingPointVector =
+      [&](const TypePtr& type, const std::vector<double>& values) -> VectorPtr {
+    if (type->kind() == TypeKind::REAL) {
+      return makeFlatVector<float>(
+          static_cast<vector_size_t>(values.size()),
+          [&](auto row) { return static_cast<float>(values[row]); });
+    }
+    return makeFlatVector<double>(values);
+  };
+  struct TestParam {
+    std::string sortOrder;
+    // 'ts' of the older and the newer row of the key.
+    double olderTs;
+    double newerTs;
+
+    std::string debugString() const {
+      return fmt::format(
+          "sort order {}, older ts {}, newer ts {}",
+          sortOrder,
+          olderTs,
+          newerTs);
+    }
+  };
+  // The older row comes last in the sort order, so the merge picks it, while
+  // the sequence numbers alone would pick the newer row.
+  const std::vector<TestParam> testSettings{
+      {"ascending", 0.0, -0.0},
+      {"descending", -0.0, 0.0},
+  };
+  const auto outputType = ROW("value", BIGINT());
+  const std::vector<TypePtr> types{REAL(), DOUBLE()};
+  for (const auto& type : types) {
+    for (auto format : fileFormats()) {
+      SCOPED_TRACE(
+          fmt::format(
+              "{}, format {}",
+              type->toString(),
+              dwio::common::FileFormatName::toName(format)));
+      // Keys -0.0 and 0.0 each keep their row, while the newer row of key 1.0
+      // replaces the older one.
+      {
+        const auto rowType = ROW({{"id", type}, {"value", BIGINT()}});
+        const auto older = makeRowVector(
+            {"id", "value"},
+            {makeFloatingPointVector(type, {-0.0, 1.0}),
+             makeFlatVector<int64_t>({10, 11})});
+        const auto newer = makeRowVector(
+            {"id", "value"},
+            {makeFloatingPointVector(type, {0.0, 1.0}),
+             makeFlatVector<int64_t>({20, 21})});
+        const auto files = makeFilePaths(2);
+        exec::test::AssertQueryBuilder(
+            makePrimaryKeyScanPlan(outputType, rowType))
+            .split(makePaimonSplit(
+                {writePrimaryKeyFile(
+                     files[0]->getPath(), older, {1, 2}, format),
+                 writePrimaryKeyFile(
+                     files[1]->getPath(), newer, {3, 4}, format)},
+                PaimonTableType::kPrimaryKey,
+                /*rawConvertible=*/false))
+            .assertResults(
+                {makeRowVector({makeFlatVector<int64_t>({10, 20, 21})})});
+      }
+
+      {
+        const auto rowType =
+            ROW({{"id", BIGINT()}, {"ts", type}, {"value", BIGINT()}});
+        for (const auto& testData : testSettings) {
+          SCOPED_TRACE(testData.debugString());
+          const auto older = makeRowVector(
+              {"id", "ts", "value"},
+              {makeFlatVector<int64_t>({1}),
+               makeFloatingPointVector(type, {testData.olderTs}),
+               makeFlatVector<int64_t>({10})});
+          const auto newer = makeRowVector(
+              {"id", "ts", "value"},
+              {makeFlatVector<int64_t>({1}),
+               makeFloatingPointVector(type, {testData.newerTs}),
+               makeFlatVector<int64_t>({11})});
+          const auto files = makeFilePaths(2);
+          exec::test::AssertQueryBuilder(
+              makePrimaryKeyScanPlan(
+                  outputType,
+                  rowType,
+                  {{"sequence.field", "ts"},
+                   {"sequence.field.sort-order", testData.sortOrder}}))
+              .split(makePaimonSplit(
+                  {writePrimaryKeyFile(files[0]->getPath(), older, {1}, format),
+                   writePrimaryKeyFile(
+                       files[1]->getPath(), newer, {2}, format)},
+                  PaimonTableType::kPrimaryKey,
+                  /*rawConvertible=*/false))
+              .assertResults({makeRowVector({makeFlatVector<int64_t>({10})})});
+        }
+      }
     }
   }
 }

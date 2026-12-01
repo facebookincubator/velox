@@ -29,8 +29,9 @@ namespace facebook::velox::connector::paimon {
 /// columns of the table, which are the primary keys that are not partition
 /// columns, the sequence fields, _SEQUENCE_NUMBER and _VALUE_KIND, and then
 /// value columns. The merge columns before _VALUE_KIND order the rows of a
-/// split, since Paimon Java orders the rows of a key by sequence fields and
-/// then by sequence number.
+/// split by their values, since Paimon Java orders the rows of a key by
+/// sequence fields and then by sequence number. _VALUE_KIND orders rows that
+/// tie on all of them.
 struct PaimonMergeLayout {
   /// Builds the layout of the merge columns of 'tableHandle' followed by
   /// 'valueColumns', which must not repeat a merge column.
@@ -84,7 +85,8 @@ class PaimonMergeStream final : public MergeStream {
     return !atEnd_;
   }
 
-  /// Orders rows by the merge columns, and rows that tie by file index.
+  /// Orders rows by the merge columns, with -0.0 before 0.0. Rows that tie
+  /// put a DELETE or UPDATE_BEFORE row first, and then follow the file index.
   int32_t compare(const MergeStream& other) const override;
 
   /// Moves to the next row that is not deleted.
@@ -122,7 +124,7 @@ class PaimonMergeStream final : public MergeStream {
 
   /// Returns true if the current row has the same primary key as row 'row' of
   /// 'batch', a batch of a stream of the same split. Compares the leading
-  /// PaimonMergeLayout::numKeys columns.
+  /// PaimonMergeLayout::numKeys columns. -0.0 and 0.0 are different keys.
   bool hasSameKey(const RowVector& batch, vector_size_t row) const;
 
   /// Kind of the current row.

@@ -16,8 +16,10 @@
 
 #include "velox/expression/ExprToSubfieldFilter.h"
 
+#include <cmath>
 #include <span>
 
+#include "velox/common/EnumDefine.h"
 #include "velox/expression/Expr.h"
 #include "velox/expression/ExprConstants.h"
 
@@ -53,36 +55,33 @@ T singleValue(const VectorPtr& vector) {
   return simpleVector->valueAt(0);
 }
 
-// True if 'kind' is an IN-list element type for which a subfield filter is
-// built (string BytesValues or widened-int BigintValues).
-bool isSupportedInElementKind(TypeKind kind) {
-  return kind == TypeKind::VARCHAR || kind == TypeKind::TINYINT ||
-      kind == TypeKind::SMALLINT || kind == TypeKind::INTEGER ||
-      kind == TypeKind::BIGINT;
-}
-
 enum class ComparisonKind { kEq, kNeq, kLt, kLte, kGt, kGte };
 
-std::optional<ComparisonKind> comparisonKind(std::string_view name) {
-  if (name == "eq") {
-    return ComparisonKind::kEq;
+using FunctionKind = DefaultSubfieldFilterParser::FunctionKind;
+
+std::optional<ComparisonKind> comparisonKind(FunctionKind functionKind) {
+  switch (functionKind) {
+    case FunctionKind::kEqual:
+      return ComparisonKind::kEq;
+    case FunctionKind::kNotEqual:
+      return ComparisonKind::kNeq;
+    case FunctionKind::kLessThan:
+      return ComparisonKind::kLt;
+    case FunctionKind::kLessThanOrEqual:
+      return ComparisonKind::kLte;
+    case FunctionKind::kGreaterThan:
+      return ComparisonKind::kGt;
+    case FunctionKind::kGreaterThanOrEqual:
+      return ComparisonKind::kGte;
+    case FunctionKind::kBetween:
+    case FunctionKind::kIn:
+    case FunctionKind::kIsNull:
+    case FunctionKind::kIsNotNull:
+    case FunctionKind::kNot:
+    case FunctionKind::kRand:
+      return std::nullopt;
   }
-  if (name == "neq") {
-    return ComparisonKind::kNeq;
-  }
-  if (name == "lt") {
-    return ComparisonKind::kLt;
-  }
-  if (name == "lte") {
-    return ComparisonKind::kLte;
-  }
-  if (name == "gt") {
-    return ComparisonKind::kGt;
-  }
-  if (name == "gte") {
-    return ComparisonKind::kGte;
-  }
-  return std::nullopt;
+  VELOX_UNREACHABLE();
 }
 
 ComparisonKind negateComparison(ComparisonKind comparison) {
@@ -120,7 +119,9 @@ ComparisonKind flipComparison(ComparisonKind comparison) {
   VELOX_UNREACHABLE();
 }
 
-bool isPrimitiveIntegralType(const Type* type) {
+// Excludes types with an integral kind that are not integers, such as DATE and
+// DECIMAL.
+bool isIntegralType(const Type* type) {
   static const Type* const kTinyint = TINYINT().get();
   static const Type* const kSmallint = SMALLINT().get();
   static const Type* const kInteger = INTEGER().get();
@@ -218,7 +219,7 @@ std::optional<IntegralWideningCast> unwrapIntegralWideningCast(
     return std::nullopt;
   }
   const auto* targetType = expr->type().get();
-  if (targetType == nullptr || !isPrimitiveIntegralType(targetType)) {
+  if (targetType == nullptr || !isIntegralType(targetType)) {
     return std::nullopt;
   }
   const core::ITypedExpr* sourceExpr = expr;
@@ -230,8 +231,8 @@ std::optional<IntegralWideningCast> unwrapIntegralWideningCast(
     const auto* castSourceType = cast->inputs()[0]->type().get();
     const auto* castTargetType = cast->type().get();
     if (cast->isTryCast() || castSourceType == nullptr ||
-        castTargetType == nullptr || !isPrimitiveIntegralType(castSourceType) ||
-        !isPrimitiveIntegralType(castTargetType) ||
+        castTargetType == nullptr || !isIntegralType(castSourceType) ||
+        !isIntegralType(castTargetType) ||
         castSourceType->cppSizeInBytes() >= castTargetType->cppSizeInBytes()) {
       return std::nullopt;
     }
@@ -374,23 +375,115 @@ std::unique_ptr<common::Filter> toVarcharIn(
 
 } // namespace
 
-std::shared_ptr<ExprToSubfieldFilterParser>
-    ExprToSubfieldFilterParser::parser_ =
-        std::make_shared<PrestoExprToSubfieldFilterParser>();
+std::shared_ptr<ExprToSubfieldFilterParser> ExprToSubfieldFilterParser::parser_;
+
+namespace {
+const auto& functionKindNames() {
+  static const folly::
+      F14FastMap<DefaultSubfieldFilterParser::FunctionKind, std::string_view>
+          kNames = {
+              {FunctionKind::kEqual, "EQUAL"},
+              {FunctionKind::kNotEqual, "NOT_EQUAL"},
+              {FunctionKind::kLessThan, "LESS_THAN"},
+              {FunctionKind::kLessThanOrEqual, "LESS_THAN_OR_EQUAL"},
+              {FunctionKind::kGreaterThan, "GREATER_THAN"},
+              {FunctionKind::kGreaterThanOrEqual, "GREATER_THAN_OR_EQUAL"},
+              {FunctionKind::kBetween, "BETWEEN"},
+              {FunctionKind::kIn, "IN"},
+              {FunctionKind::kIsNull, "IS_NULL"},
+              {FunctionKind::kIsNotNull, "IS_NOT_NULL"},
+              {FunctionKind::kNot, "NOT"},
+              {FunctionKind::kRand, "RAND"},
+          };
+  return kNames;
+}
+} // namespace
+
+VELOX_DEFINE_EMBEDDED_ENUM_NAME(
+    DefaultSubfieldFilterParser,
+    FunctionKind,
+    functionKindNames)
+
+std::optional<DefaultSubfieldFilterParser::FunctionKind>
+DefaultSubfieldFilterParser::functionKind(
+    const core::CallTypedExpr& call) const {
+  if (auto it = functions_.find(call.name()); it != functions_.end()) {
+    return it->second;
+  }
+  return std::nullopt;
+}
+
+bool DefaultSubfieldFilterParser::is(
+    const core::ITypedExpr& expr,
+    FunctionKind kind) const {
+  return expr.isCallKind() &&
+      functionKind(*expr.asUnchecked<core::CallTypedExpr>()) == kind;
+}
+
+bool DefaultSubfieldFilterParser::isNegation(
+    const core::CallTypedExpr& call) const {
+  return is(call, FunctionKind::kNot);
+}
+
+namespace {
+
+// Returns the fraction of rows 'rand() < rate' keeps. A null comparison keeps
+// no rows. NaN is greater than any other value.
+double fractionKept(const core::ConstantTypedExpr& rate) {
+  if (rate.isNull()) {
+    return 0.0;
+  }
+  const auto value = rate.hasValueVector()
+      ? rate.valueVector()->asChecked<SimpleVector<double>>()->valueAt(0)
+      : rate.value().value<double>();
+  return std::isnan(value) ? 1.0 : std::clamp(value, 0.0, 1.0);
+}
+
+} // namespace
+
+std::optional<double> DefaultSubfieldFilterParser::sampleRate(
+    const core::CallTypedExpr& call) const {
+  if (!is(call, FunctionKind::kLessThan)) {
+    return std::nullopt;
+  }
+  VELOX_CHECK_EQ(call.inputs().size(), 2);
+  const auto& rand = call.inputs()[0];
+  const auto& rate = call.inputs()[1];
+  const bool isUnseededRand =
+      is(*rand, FunctionKind::kRand) && rand->inputs().empty();
+  if (isUnseededRand && rate->isConstantKind()) {
+    return fractionKept(*rate->asUnchecked<core::ConstantTypedExpr>());
+  }
+  return std::nullopt;
+}
+
+namespace {
+
+// Returns 'subfield' and 'filter', or std::nullopt if 'filter' is null.
+std::optional<std::pair<common::Subfield, std::unique_ptr<common::Filter>>>
+tryMakePair(common::Subfield subfield, std::unique_ptr<common::Filter> filter) {
+  if (filter == nullptr) {
+    return std::nullopt;
+  }
+  return std::make_pair(std::move(subfield), std::move(filter));
+}
+
+} // namespace
 
 std::optional<std::pair<common::Subfield, std::unique_ptr<common::Filter>>>
-ExprToSubfieldFilterParser::leafToSubfieldFilter(
+DefaultSubfieldFilterParser::toSubfieldFilter(
     const core::ITypedExpr& expr,
     core::ExpressionEvaluator* evaluator,
-    bool negated) {
-  common::Subfield subfield;
-  if (expr.type()->isBoolean() && toSubfield(&expr, subfield)) {
-    return std::make_pair(
-        std::move(subfield), common::Filter::boolEqual(!negated));
+    bool negated) const {
+  if (expr.type()->isBoolean()) {
+    if (auto subfield = toSubfield(expr)) {
+      return tryMakePair(
+          std::move(*subfield), common::Filter::boolEqual(!negated));
+    }
   }
 
   if (expr.isCallKind()) {
-    return leafCallToSubfieldFilter(
+    return callToSubfieldFilter(
         *expr.asUnchecked<core::CallTypedExpr>(), evaluator, negated);
   }
   return std::nullopt;
@@ -405,52 +498,8 @@ core::CallTypedExprPtr replaceInputs(
       call->type(), std::move(inputs), call->name());
 }
 
-bool isNotExpr(
-    const core::TypedExprPtr& expr,
-    const core::CallTypedExpr* call,
-    core::ExpressionEvaluator* evaluator) {
-  if (!call->name().ends_with("not")) {
-    return false;
-  }
-  auto exprs = evaluator->compile(expr);
-  VELOX_CHECK_EQ(exprs->size(), 1);
-  auto& compiled = exprs->expr(0);
-  return compiled->vectorFunction() &&
-      compiled->vectorFunction()->getCanonicalName() ==
-      FunctionCanonicalName::kNot;
-}
-
-double getPrestoSampleRate(
-    const core::TypedExprPtr& expr,
-    const core::CallTypedExpr* call,
-    core::ExpressionEvaluator* evaluator) {
-  if (!call->name().ends_with("lt")) {
-    return -1;
-  }
-  VELOX_CHECK_EQ(call->inputs().size(), 2);
-  auto exprs = evaluator->compile(expr);
-  VELOX_CHECK_EQ(exprs->size(), 1);
-  auto& lt = exprs->expr(0);
-  if (!(lt->vectorFunction() &&
-        lt->vectorFunction()->getCanonicalName() ==
-            FunctionCanonicalName::kLt)) {
-    return -1;
-  }
-  auto& rand = lt->inputs()[0];
-  if (!(rand->inputs().empty() && rand->vectorFunction() &&
-        rand->vectorFunction()->getCanonicalName() ==
-            FunctionCanonicalName::kRand)) {
-    return -1;
-  }
-  auto* rate = call->inputs()[1]->asUnchecked<core::ConstantTypedExpr>();
-  if (!(rate && rate->type()->isDouble())) {
-    return -1;
-  }
-  return std::max(0.0, std::min(1.0, rate->value().value<double>()));
-}
-
 core::TypedExprPtr extractFilters(
-    ExprToSubfieldFilterParser& parser,
+    const ExprToSubfieldFilterParser& parser,
     const core::TypedExprPtr& expr,
     core::ExpressionEvaluator* evaluator,
     bool negated,
@@ -459,7 +508,7 @@ core::TypedExprPtr extractFilters(
   common::Filter* oldFilter = nullptr;
   try {
     if (auto subfieldAndFilter =
-            parser.leafToSubfieldFilter(*expr, evaluator, negated)) {
+            parser.toSubfieldFilter(*expr, evaluator, negated)) {
       auto& [subfield, filter] = subfieldAndFilter.value();
       if (auto it = filters.find(subfield); it != filters.end()) {
         oldFilter = it->second.get();
@@ -481,7 +530,7 @@ core::TypedExprPtr extractFilters(
   }
   const auto* call = expr->asUnchecked<core::CallTypedExpr>();
 
-  if (isNotExpr(expr, call, evaluator)) {
+  if (parser.isNegation(*call)) {
     auto inner = extractFilters(
         parser, call->inputs()[0], evaluator, !negated, filters, sampleRate);
     return inner ? replaceInputs(call, {inner}) : nullptr;
@@ -554,9 +603,8 @@ core::TypedExprPtr extractFilters(
   }
 
   if (!negated) {
-    double rate = getPrestoSampleRate(expr, call, evaluator);
-    if (rate != -1) {
-      sampleRate *= rate;
+    if (auto rate = parser.sampleRate(*call)) {
+      sampleRate *= *rate;
       return nullptr;
     }
   }
@@ -577,12 +625,10 @@ core::TypedExprPtr ExprToSubfieldFilterParser::extractFilters(
       *getInstance(), expr, evaluator, /*negated=*/false, filters, sampleRate);
 }
 
-// static
-bool ExprToSubfieldFilterParser::toSubfield(
-    const core::ITypedExpr* field,
-    common::Subfield& subfield) {
+std::optional<common::Subfield> DefaultSubfieldFilterParser::toSubfield(
+    const core::ITypedExpr& field) const {
   std::vector<std::unique_ptr<common::Subfield::PathElement>> path;
-  for (auto* current = field;;) {
+  for (const auto* current = &field;;) {
     if (current->isFieldAccessKind()) {
       path.push_back(
           std::make_unique<common::Subfield::NestedField>(
@@ -593,11 +639,11 @@ bool ExprToSubfieldFilterParser::toSubfield(
       // When the field name is empty string, it typically means that the
       // field name was not set in the parent type.
       if (name.empty()) {
-        return false;
+        return std::nullopt;
       }
       path.push_back(std::make_unique<common::Subfield::NestedField>(name));
     } else if (!current->isInputKind()) {
-      return false;
+      return std::nullopt;
     } else {
       break;
     }
@@ -606,20 +652,201 @@ bool ExprToSubfieldFilterParser::toSubfield(
       break;
     }
     if (current->inputs().size() != 1) {
-      return false;
+      return std::nullopt;
     }
     current = current->inputs()[0].get();
     if (current == nullptr) {
-      return false;
+      return std::nullopt;
     }
   }
   std::reverse(path.begin(), path.end());
-  subfield = common::Subfield(std::move(path));
-  return true;
+  return common::Subfield(std::move(path));
 }
 
-// static
-std::unique_ptr<common::Filter> ExprToSubfieldFilterParser::makeNotEqualFilter(
+namespace {
+
+// Creates an equal subfield filter against the given constant.
+std::unique_ptr<common::Filter> makeEqualFilter(
+    const core::TypedExprPtr& valueExpr,
+    core::ExpressionEvaluator* evaluator) {
+  auto value = toConstant(valueExpr, evaluator);
+  if (!value) {
+    return nullptr;
+  }
+  if (value->isNullAt(0)) {
+    return std::make_unique<common::AlwaysFalse>();
+  }
+  switch (value->typeKind()) {
+    case TypeKind::BOOLEAN:
+      return common::Filter::boolEqual(singleValue<bool>(value));
+    case TypeKind::TINYINT:
+      return common::Filter::equal(singleValue<int8_t>(value));
+    case TypeKind::SMALLINT:
+      return common::Filter::equal(singleValue<int16_t>(value));
+    case TypeKind::INTEGER:
+      return common::Filter::equal(singleValue<int32_t>(value));
+    case TypeKind::BIGINT:
+      return common::Filter::equal(singleValue<int64_t>(value));
+    case TypeKind::HUGEINT:
+      return common::Filter::equalHugeint(singleValue<int128_t>(value));
+    case TypeKind::VARCHAR:
+      return common::Filter::equal(std::string(singleValue<StringView>(value)));
+    case TypeKind::TIMESTAMP:
+      return common::Filter::equal(singleValue<Timestamp>(value));
+    default:
+      return nullptr;
+  }
+}
+
+// Creates a greater-than subfield filter against the given constant.
+std::unique_ptr<common::Filter> makeGreaterThanFilter(
+    const core::TypedExprPtr& lowerExpr,
+    core::ExpressionEvaluator* evaluator) {
+  auto lower = toConstant(lowerExpr, evaluator);
+  if (!lower) {
+    return nullptr;
+  }
+  if (lower->isNullAt(0)) {
+    return std::make_unique<common::AlwaysFalse>();
+  }
+  switch (lower->typeKind()) {
+    case TypeKind::TINYINT:
+      return common::Filter::greaterThan(singleValue<int8_t>(lower));
+    case TypeKind::SMALLINT:
+      return common::Filter::greaterThan(singleValue<int16_t>(lower));
+    case TypeKind::INTEGER:
+      return common::Filter::greaterThan(singleValue<int32_t>(lower));
+    case TypeKind::BIGINT:
+      return common::Filter::greaterThan(singleValue<int64_t>(lower));
+    case TypeKind::HUGEINT:
+      return common::Filter::greaterThanHugeint(singleValue<int128_t>(lower));
+    case TypeKind::DOUBLE:
+      return common::Filter::greaterThanDouble(singleValue<double>(lower));
+    case TypeKind::REAL:
+      return common::Filter::greaterThanFloat(singleValue<float>(lower));
+    case TypeKind::VARCHAR:
+      return common::Filter::greaterThan(
+          std::string(singleValue<StringView>(lower)));
+    case TypeKind::TIMESTAMP:
+      return common::Filter::greaterThan(singleValue<Timestamp>(lower));
+    default:
+      return nullptr;
+  }
+}
+
+// Creates a less-than subfield filter against the given constant.
+std::unique_ptr<common::Filter> makeLessThanFilter(
+    const core::TypedExprPtr& upperExpr,
+    core::ExpressionEvaluator* evaluator) {
+  auto upper = toConstant(upperExpr, evaluator);
+  if (!upper) {
+    return nullptr;
+  }
+  if (upper->isNullAt(0)) {
+    return std::make_unique<common::AlwaysFalse>();
+  }
+  switch (upper->typeKind()) {
+    case TypeKind::TINYINT:
+      return common::Filter::lessThan(singleValue<int8_t>(upper));
+    case TypeKind::SMALLINT:
+      return common::Filter::lessThan(singleValue<int16_t>(upper));
+    case TypeKind::INTEGER:
+      return common::Filter::lessThan(singleValue<int32_t>(upper));
+    case TypeKind::BIGINT:
+      return common::Filter::lessThan(singleValue<int64_t>(upper));
+    case TypeKind::HUGEINT:
+      return common::Filter::lessThanHugeint(singleValue<int128_t>(upper));
+    case TypeKind::DOUBLE:
+      return common::Filter::lessThanDouble(singleValue<double>(upper));
+    case TypeKind::REAL:
+      return common::Filter::lessThanFloat(singleValue<float>(upper));
+    case TypeKind::VARCHAR:
+      return common::Filter::lessThan(
+          std::string(singleValue<StringView>(upper)));
+    case TypeKind::TIMESTAMP:
+      return common::Filter::lessThan(singleValue<Timestamp>(upper));
+    default:
+      return nullptr;
+  }
+}
+
+// Creates a less-than-or-equal subfield filter against the given constant.
+std::unique_ptr<common::Filter> makeLessThanOrEqualFilter(
+    const core::TypedExprPtr& upperExpr,
+    core::ExpressionEvaluator* evaluator) {
+  auto upper = toConstant(upperExpr, evaluator);
+  if (!upper) {
+    return nullptr;
+  }
+  if (upper->isNullAt(0)) {
+    return std::make_unique<common::AlwaysFalse>();
+  }
+  switch (upper->typeKind()) {
+    case TypeKind::TINYINT:
+      return common::Filter::lessThanOrEqual(singleValue<int8_t>(upper));
+    case TypeKind::SMALLINT:
+      return common::Filter::lessThanOrEqual(singleValue<int16_t>(upper));
+    case TypeKind::INTEGER:
+      return common::Filter::lessThanOrEqual(singleValue<int32_t>(upper));
+    case TypeKind::BIGINT:
+      return common::Filter::lessThanOrEqual(singleValue<int64_t>(upper));
+    case TypeKind::HUGEINT:
+      return common::Filter::lessThanOrEqualHugeint(
+          singleValue<int128_t>(upper));
+    case TypeKind::DOUBLE:
+      return common::Filter::lessThanOrEqualDouble(singleValue<double>(upper));
+    case TypeKind::REAL:
+      return common::Filter::lessThanOrEqualFloat(singleValue<float>(upper));
+    case TypeKind::VARCHAR:
+      return common::Filter::lessThanOrEqual(
+          std::string(singleValue<StringView>(upper)));
+    case TypeKind::TIMESTAMP:
+      return common::Filter::lessThanOrEqual(singleValue<Timestamp>(upper));
+    default:
+      return nullptr;
+  }
+}
+
+// Creates a greater-than-or-equal subfield filter against the given constant.
+std::unique_ptr<common::Filter> makeGreaterThanOrEqualFilter(
+    const core::TypedExprPtr& lowerExpr,
+    core::ExpressionEvaluator* evaluator) {
+  auto lower = toConstant(lowerExpr, evaluator);
+  if (!lower) {
+    return nullptr;
+  }
+  if (lower->isNullAt(0)) {
+    return std::make_unique<common::AlwaysFalse>();
+  }
+  switch (lower->typeKind()) {
+    case TypeKind::TINYINT:
+      return common::Filter::greaterThanOrEqual(singleValue<int8_t>(lower));
+    case TypeKind::SMALLINT:
+      return common::Filter::greaterThanOrEqual(singleValue<int16_t>(lower));
+    case TypeKind::INTEGER:
+      return common::Filter::greaterThanOrEqual(singleValue<int32_t>(lower));
+    case TypeKind::BIGINT:
+      return common::Filter::greaterThanOrEqual(singleValue<int64_t>(lower));
+    case TypeKind::HUGEINT:
+      return common::Filter::greaterThanOrEqualHugeint(
+          singleValue<int128_t>(lower));
+    case TypeKind::DOUBLE:
+      return common::Filter::greaterThanOrEqualDouble(
+          singleValue<double>(lower));
+    case TypeKind::REAL:
+      return common::Filter::greaterThanOrEqualFloat(singleValue<float>(lower));
+    case TypeKind::VARCHAR:
+      return common::Filter::greaterThanOrEqual(
+          std::string(singleValue<StringView>(lower)));
+    case TypeKind::TIMESTAMP:
+      return common::Filter::greaterThanOrEqual(singleValue<Timestamp>(lower));
+    default:
+      return nullptr;
+  }
+}
+
+// Creates a non-equal subfield filter against the given constant.
+std::unique_ptr<common::Filter> makeNotEqualFilter(
     const core::TypedExprPtr& valueExpr,
     core::ExpressionEvaluator* evaluator) {
   auto value = toConstant(valueExpr, evaluator);
@@ -674,191 +901,8 @@ std::unique_ptr<common::Filter> ExprToSubfieldFilterParser::makeNotEqualFilter(
   return std::make_unique<common::MultiRange>(std::move(filters), false);
 }
 
-// static
-std::unique_ptr<common::Filter> ExprToSubfieldFilterParser::makeEqualFilter(
-    const core::TypedExprPtr& valueExpr,
-    core::ExpressionEvaluator* evaluator) {
-  auto value = toConstant(valueExpr, evaluator);
-  if (!value) {
-    return nullptr;
-  }
-  if (value->isNullAt(0)) {
-    return std::make_unique<common::AlwaysFalse>();
-  }
-  switch (value->typeKind()) {
-    case TypeKind::BOOLEAN:
-      return common::Filter::boolEqual(singleValue<bool>(value));
-    case TypeKind::TINYINT:
-      return common::Filter::equal(singleValue<int8_t>(value));
-    case TypeKind::SMALLINT:
-      return common::Filter::equal(singleValue<int16_t>(value));
-    case TypeKind::INTEGER:
-      return common::Filter::equal(singleValue<int32_t>(value));
-    case TypeKind::BIGINT:
-      return common::Filter::equal(singleValue<int64_t>(value));
-    case TypeKind::HUGEINT:
-      return common::Filter::equalHugeint(singleValue<int128_t>(value));
-    case TypeKind::VARCHAR:
-      return common::Filter::equal(std::string(singleValue<StringView>(value)));
-    case TypeKind::TIMESTAMP:
-      return common::Filter::equal(singleValue<Timestamp>(value));
-    default:
-      return nullptr;
-  }
-}
-
-// static
-std::unique_ptr<common::Filter>
-ExprToSubfieldFilterParser::makeGreaterThanFilter(
-    const core::TypedExprPtr& lowerExpr,
-    core::ExpressionEvaluator* evaluator) {
-  auto lower = toConstant(lowerExpr, evaluator);
-  if (!lower) {
-    return nullptr;
-  }
-  if (lower->isNullAt(0)) {
-    return std::make_unique<common::AlwaysFalse>();
-  }
-  switch (lower->typeKind()) {
-    case TypeKind::TINYINT:
-      return common::Filter::greaterThan(singleValue<int8_t>(lower));
-    case TypeKind::SMALLINT:
-      return common::Filter::greaterThan(singleValue<int16_t>(lower));
-    case TypeKind::INTEGER:
-      return common::Filter::greaterThan(singleValue<int32_t>(lower));
-    case TypeKind::BIGINT:
-      return common::Filter::greaterThan(singleValue<int64_t>(lower));
-    case TypeKind::HUGEINT:
-      return common::Filter::greaterThanHugeint(singleValue<int128_t>(lower));
-    case TypeKind::DOUBLE:
-      return common::Filter::greaterThanDouble(singleValue<double>(lower));
-    case TypeKind::REAL:
-      return common::Filter::greaterThanFloat(singleValue<float>(lower));
-    case TypeKind::VARCHAR:
-      return common::Filter::greaterThan(
-          std::string(singleValue<StringView>(lower)));
-    case TypeKind::TIMESTAMP:
-      return common::Filter::greaterThan(singleValue<Timestamp>(lower));
-    default:
-      return nullptr;
-  }
-}
-
-// static
-std::unique_ptr<common::Filter> ExprToSubfieldFilterParser::makeLessThanFilter(
-    const core::TypedExprPtr& upperExpr,
-    core::ExpressionEvaluator* evaluator) {
-  auto upper = toConstant(upperExpr, evaluator);
-  if (!upper) {
-    return nullptr;
-  }
-  if (upper->isNullAt(0)) {
-    return std::make_unique<common::AlwaysFalse>();
-  }
-  switch (upper->typeKind()) {
-    case TypeKind::TINYINT:
-      return common::Filter::lessThan(singleValue<int8_t>(upper));
-    case TypeKind::SMALLINT:
-      return common::Filter::lessThan(singleValue<int16_t>(upper));
-    case TypeKind::INTEGER:
-      return common::Filter::lessThan(singleValue<int32_t>(upper));
-    case TypeKind::BIGINT:
-      return common::Filter::lessThan(singleValue<int64_t>(upper));
-    case TypeKind::HUGEINT:
-      return common::Filter::lessThanHugeint(singleValue<int128_t>(upper));
-    case TypeKind::DOUBLE:
-      return common::Filter::lessThanDouble(singleValue<double>(upper));
-    case TypeKind::REAL:
-      return common::Filter::lessThanFloat(singleValue<float>(upper));
-    case TypeKind::VARCHAR:
-      return common::Filter::lessThan(
-          std::string(singleValue<StringView>(upper)));
-    case TypeKind::TIMESTAMP:
-      return common::Filter::lessThan(singleValue<Timestamp>(upper));
-    default:
-      return nullptr;
-  }
-}
-
-// static
-std::unique_ptr<common::Filter>
-ExprToSubfieldFilterParser::makeLessThanOrEqualFilter(
-    const core::TypedExprPtr& upperExpr,
-    core::ExpressionEvaluator* evaluator) {
-  auto upper = toConstant(upperExpr, evaluator);
-  if (!upper) {
-    return nullptr;
-  }
-  if (upper->isNullAt(0)) {
-    return std::make_unique<common::AlwaysFalse>();
-  }
-  switch (upper->typeKind()) {
-    case TypeKind::TINYINT:
-      return common::Filter::lessThanOrEqual(singleValue<int8_t>(upper));
-    case TypeKind::SMALLINT:
-      return common::Filter::lessThanOrEqual(singleValue<int16_t>(upper));
-    case TypeKind::INTEGER:
-      return common::Filter::lessThanOrEqual(singleValue<int32_t>(upper));
-    case TypeKind::BIGINT:
-      return common::Filter::lessThanOrEqual(singleValue<int64_t>(upper));
-    case TypeKind::HUGEINT:
-      return common::Filter::lessThanOrEqualHugeint(
-          singleValue<int128_t>(upper));
-    case TypeKind::DOUBLE:
-      return common::Filter::lessThanOrEqualDouble(singleValue<double>(upper));
-    case TypeKind::REAL:
-      return common::Filter::lessThanOrEqualFloat(singleValue<float>(upper));
-    case TypeKind::VARCHAR:
-      return common::Filter::lessThanOrEqual(
-          std::string(singleValue<StringView>(upper)));
-    case TypeKind::TIMESTAMP:
-      return common::Filter::lessThanOrEqual(singleValue<Timestamp>(upper));
-    default:
-      return nullptr;
-  }
-}
-
-// static
-std::unique_ptr<common::Filter>
-ExprToSubfieldFilterParser::makeGreaterThanOrEqualFilter(
-    const core::TypedExprPtr& lowerExpr,
-    core::ExpressionEvaluator* evaluator) {
-  auto lower = toConstant(lowerExpr, evaluator);
-  if (!lower) {
-    return nullptr;
-  }
-  if (lower->isNullAt(0)) {
-    return std::make_unique<common::AlwaysFalse>();
-  }
-  switch (lower->typeKind()) {
-    case TypeKind::TINYINT:
-      return common::Filter::greaterThanOrEqual(singleValue<int8_t>(lower));
-    case TypeKind::SMALLINT:
-      return common::Filter::greaterThanOrEqual(singleValue<int16_t>(lower));
-    case TypeKind::INTEGER:
-      return common::Filter::greaterThanOrEqual(singleValue<int32_t>(lower));
-    case TypeKind::BIGINT:
-      return common::Filter::greaterThanOrEqual(singleValue<int64_t>(lower));
-    case TypeKind::HUGEINT:
-      return common::Filter::greaterThanOrEqualHugeint(
-          singleValue<int128_t>(lower));
-    case TypeKind::DOUBLE:
-      return common::Filter::greaterThanOrEqualDouble(
-          singleValue<double>(lower));
-    case TypeKind::REAL:
-      return common::Filter::greaterThanOrEqualFloat(singleValue<float>(lower));
-    case TypeKind::VARCHAR:
-      return common::Filter::greaterThanOrEqual(
-          std::string(singleValue<StringView>(lower)));
-    case TypeKind::TIMESTAMP:
-      return common::Filter::greaterThanOrEqual(singleValue<Timestamp>(lower));
-    default:
-      return nullptr;
-  }
-}
-
-// static
-std::unique_ptr<common::Filter> ExprToSubfieldFilterParser::makeInFilter(
+// Creates an in subfield filter against the given vector.
+std::unique_ptr<common::Filter> makeInFilter(
     const core::TypedExprPtr& expr,
     core::ExpressionEvaluator* evaluator,
     bool negated) {
@@ -891,8 +935,10 @@ std::unique_ptr<common::Filter> ExprToSubfieldFilterParser::makeInFilter(
   }
 }
 
-// static
-std::unique_ptr<common::Filter> ExprToSubfieldFilterParser::makeVarargsInFilter(
+// Creates an in subfield filter from 'valueExprs', each a constant of the
+// column type. Returns nullptr if an element is not constant-foldable. The
+// caller guarantees the element type has a subfield IN filter.
+std::unique_ptr<common::Filter> makeVarargsInFilter(
     std::span<const core::TypedExprPtr> valueExprs,
     core::ExpressionEvaluator* evaluator,
     bool negated) {
@@ -925,8 +971,9 @@ std::unique_ptr<common::Filter> ExprToSubfieldFilterParser::makeVarargsInFilter(
   }
 }
 
-// static
-std::unique_ptr<common::Filter> ExprToSubfieldFilterParser::makeBetweenFilter(
+// Creates a between subfield filter against the given lower and upper
+// bounds.
+std::unique_ptr<common::Filter> makeBetweenFilter(
     const core::TypedExprPtr& lowerExpr,
     const core::TypedExprPtr& upperExpr,
     core::ExpressionEvaluator* evaluator,
@@ -983,135 +1030,138 @@ std::unique_ptr<common::Filter> ExprToSubfieldFilterParser::makeBetweenFilter(
   }
 }
 
-namespace {
-std::optional<std::pair<common::Subfield, std::unique_ptr<common::Filter>>>
-combine(common::Subfield& subfield, std::unique_ptr<common::Filter>& filter) {
-  if (filter != nullptr) {
-    return std::make_pair(std::move(subfield), std::move(filter));
-  }
-
-  return std::nullopt;
+// True if 'kind' is an IN-list element type for which a subfield filter is
+// built (string BytesValues or widened-int BigintValues).
+bool isSupportedInElementKind(TypeKind kind) {
+  return kind == TypeKind::VARCHAR || kind == TypeKind::TINYINT ||
+      kind == TypeKind::SMALLINT || kind == TypeKind::INTEGER ||
+      kind == TypeKind::BIGINT;
 }
+
+// Creates the filter for 'in' with the arguments after the column, or for NOT
+// 'in' if 'negated' is true. Arguments of the column's kind are the varargs
+// form 'in(col, a, b, c, ...)'; otherwise it is 'in(col, <ARRAY(colType)
+// constant>)'.
+std::unique_ptr<common::Filter> makeInListFilter(
+    std::span<const core::TypedExprPtr> values,
+    TypeKind elementKind,
+    core::ExpressionEvaluator* evaluator,
+    bool negated) {
+  const auto& listType = values[0]->type();
+  if (listType->kind() == elementKind) {
+    return makeVarargsInFilter(values, evaluator, negated);
+  }
+  if (listType->isUnknown()) {
+    return std::make_unique<common::AlwaysFalse>();
+  }
+  VELOX_CHECK(listType->isArray());
+  if (listType->childAt(0)->isUnknown()) {
+    return std::make_unique<common::AlwaysFalse>();
+  }
+  return makeInFilter(values[0], evaluator, negated);
+}
+
+// Creates the filter for 'field <comparison> valueExpr'.
+std::unique_ptr<common::Filter> makeComparisonFilter(
+    ComparisonKind comparison,
+    const core::TypedExprPtr& valueExpr,
+    core::ExpressionEvaluator* evaluator) {
+  switch (comparison) {
+    case ComparisonKind::kEq:
+      return makeEqualFilter(valueExpr, evaluator);
+    case ComparisonKind::kNeq:
+      return makeNotEqualFilter(valueExpr, evaluator);
+    case ComparisonKind::kLt:
+      return makeLessThanFilter(valueExpr, evaluator);
+    case ComparisonKind::kLte:
+      return makeLessThanOrEqualFilter(valueExpr, evaluator);
+    case ComparisonKind::kGt:
+      return makeGreaterThanFilter(valueExpr, evaluator);
+    case ComparisonKind::kGte:
+      return makeGreaterThanOrEqualFilter(valueExpr, evaluator);
+  }
+  VELOX_UNREACHABLE();
+}
+
 } // namespace
 
 std::optional<std::pair<common::Subfield, std::unique_ptr<common::Filter>>>
-PrestoExprToSubfieldFilterParser::leafCallToSubfieldFilter(
+DefaultSubfieldFilterParser::callToSubfieldFilter(
     const core::CallTypedExpr& call,
     core::ExpressionEvaluator* evaluator,
-    bool negated) {
+    bool negated) const {
   if (call.inputs().empty()) {
+    return std::nullopt;
+  }
+  const auto callKind = functionKind(call);
+  if (!callKind.has_value()) {
     return std::nullopt;
   }
 
   const auto* leftSide = call.inputs()[0].get();
   VELOX_CHECK_NOT_NULL(leftSide);
 
-  common::Subfield subfield;
-  if (auto kind = comparisonKind(call.name())) {
+  if (auto kind = comparisonKind(*callKind)) {
+    VELOX_CHECK_EQ(call.inputs().size(), 2);
     if (negated) {
       *kind = negateComparison(*kind);
     }
 
-    auto makeComparisonFilter = [&](ComparisonKind comparison,
-                                    const core::TypedExprPtr& valueExpr) {
-      switch (comparison) {
-        case ComparisonKind::kEq:
-          return makeEqualFilter(valueExpr, evaluator);
-        case ComparisonKind::kNeq:
-          return makeNotEqualFilter(valueExpr, evaluator);
-        case ComparisonKind::kLt:
-          return makeLessThanFilter(valueExpr, evaluator);
-        case ComparisonKind::kLte:
-          return makeLessThanOrEqualFilter(valueExpr, evaluator);
-        case ComparisonKind::kGt:
-          return makeGreaterThanFilter(valueExpr, evaluator);
-        case ComparisonKind::kGte:
-          return makeGreaterThanOrEqualFilter(valueExpr, evaluator);
-      }
-      VELOX_UNREACHABLE();
+    const auto& left = call.inputs()[0];
+    const auto& right = call.inputs()[1];
+    const auto sides = {
+        std::tuple{left, right, *kind},
+        std::tuple{right, left, flipComparison(*kind)},
     };
-
-    auto extractThroughIntegralWideningCast =
-        [&](const core::ITypedExpr* fieldExpr,
-            const core::TypedExprPtr& valueExpr,
-            ComparisonKind comparison)
-        -> std::optional<
-            std::pair<common::Subfield, std::unique_ptr<common::Filter>>> {
-      auto cast = unwrapIntegralWideningCast(fieldExpr);
+    for (const auto& [field, value, comparison] : sides) {
+      auto cast = unwrapIntegralWideningCast(field.get());
       if (!cast.has_value()) {
-        return std::nullopt;
+        continue;
       }
-
-      if (cast->sourceExpr == nullptr) {
-        return std::nullopt;
+      auto subfield = toSubfield(*cast->sourceExpr);
+      if (!subfield.has_value()) {
+        continue;
       }
-      common::Subfield castSubfield;
-      if (!toSubfield(cast->sourceExpr, castSubfield)) {
-        return std::nullopt;
+      if (auto filter = makeIntegralWideningCastFilter(
+              *cast, value, comparison, evaluator)) {
+        return std::make_pair(std::move(*subfield), std::move(filter));
       }
-      auto filter = makeIntegralWideningCastFilter(
-          *cast, valueExpr, comparison, evaluator);
-      if (filter == nullptr) {
-        return std::nullopt;
-      }
-      return std::make_pair(std::move(castSubfield), std::move(filter));
-    };
-
-    if (auto result = extractThroughIntegralWideningCast(
-            leftSide, call.inputs()[1], *kind)) {
-      return result;
     }
-    const auto* rightSide = call.inputs()[1].get();
-    VELOX_CHECK_NOT_NULL(rightSide);
-    if (auto result = extractThroughIntegralWideningCast(
-            rightSide, call.inputs()[0], flipComparison(*kind))) {
-      return result;
+    if (auto subfield = toSubfield(*left)) {
+      return tryMakePair(
+          std::move(*subfield), makeComparisonFilter(*kind, right, evaluator));
     }
-    if (toSubfield(leftSide, subfield)) {
-      auto filter = makeComparisonFilter(*kind, call.inputs()[1]);
-      return combine(subfield, filter);
+  } else if (callKind == FunctionKind::kBetween) {
+    VELOX_CHECK_EQ(call.inputs().size(), 3);
+    if (auto subfield = toSubfield(*leftSide)) {
+      return tryMakePair(
+          std::move(*subfield),
+          makeBetweenFilter(
+              call.inputs()[1], call.inputs()[2], evaluator, negated));
     }
-  } else if (call.name() == "between") {
-    if (toSubfield(leftSide, subfield)) {
-      auto filter = makeBetweenFilter(
-          call.inputs()[1], call.inputs()[2], evaluator, negated);
-      return combine(subfield, filter);
-    }
-  } else if (call.name() == "in") {
+  } else if (callKind == FunctionKind::kIn) {
     const auto elementKind = leftSide->type()->kind();
-    if (isSupportedInElementKind(elementKind) &&
-        toSubfield(leftSide, subfield)) {
-      const auto& listType = call.inputs()[1]->type();
-
-      // Two encodings. The element kind is a supported scalar, so a second
-      // argument of that same kind is the varargs form `in(col, a, b, c, ...)`;
-      // otherwise it is the `in(col, <ARRAY(colType) constant>)` form.
-      std::unique_ptr<common::Filter> filter;
-      if (listType->kind() == elementKind) {
-        filter = makeVarargsInFilter(
-            std::span<const core::TypedExprPtr>(call.inputs()).subspan(1),
-            evaluator,
-            negated);
-      } else if (listType->isUnknown()) {
-        filter = std::make_unique<common::AlwaysFalse>();
-      } else {
-        VELOX_CHECK(listType->isArray());
-        if (listType->childAt(0)->isUnknown()) {
-          filter = std::make_unique<common::AlwaysFalse>();
-        } else {
-          filter = makeInFilter(call.inputs()[1], evaluator, negated);
-        }
-      }
-      if (filter) {
-        return combine(subfield, filter);
-      }
+    VELOX_CHECK_GE(call.inputs().size(), 2);
+    if (!isSupportedInElementKind(elementKind)) {
+      return std::nullopt;
     }
-  } else if (call.name() == "is_null") {
-    if (toSubfield(leftSide, subfield)) {
-      if (negated) {
-        return std::make_pair(std::move(subfield), common::Filter::isNotNull());
+    if (auto subfield = toSubfield(*leftSide)) {
+      return tryMakePair(
+          std::move(*subfield),
+          makeInListFilter(
+              std::span<const core::TypedExprPtr>(call.inputs()).subspan(1),
+              elementKind,
+              evaluator,
+              negated));
+    }
+  } else if (
+      callKind == FunctionKind::kIsNull ||
+      callKind == FunctionKind::kIsNotNull) {
+    if (auto subfield = toSubfield(*leftSide)) {
+      if (negated == (callKind == FunctionKind::kIsNull)) {
+        return tryMakePair(std::move(*subfield), common::Filter::isNotNull());
       }
-      return std::make_pair(std::move(subfield), common::Filter::isNull());
+      return tryMakePair(std::move(*subfield), common::Filter::isNull());
     }
   }
   return std::nullopt;

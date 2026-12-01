@@ -1903,10 +1903,6 @@ TEST_P(FsstEncodingViewTest, rejectsMalformedDecodedLengths) {
 TEST_P(
     FsstEncodingViewTest,
     readThatFailsInALaterDecodeGroupLeavesSharedBuffersUsable) {
-  if (!cacheEncodingView()) {
-    GTEST_SKIP() << "A view without caching does not read decoded lengths.";
-  }
-
   // 1,024 strings of 1,000 bytes decode in groups of 65 strings. The decoded
   // length of row 900, in the fourteenth group, is longer than any string of
   // its compressed length decodes to.
@@ -1931,22 +1927,37 @@ TEST_P(
   const auto malformed = rebuildFsst(
       replaced, sections.symbolTable, sections.lengths, sections.blob);
   DecodedStringBuffers decodedStringBuffers{pool_.get()};
-  Encoding::Options options{.cacheEncodingView = true};
+  Encoding::Options options{.cacheEncodingView = cacheEncodingView()};
   options.decodedStringBuffers = &decodedStringBuffers;
   const auto view = createEncodingView(malformed, pool_.get(), options);
 
-  // The read decodes the groups before row 900, and fails at the group of the
-  // row with the room of the group before it still open.
   std::vector<std::string_view> output(values.size());
-  std::vector<velox::BufferPtr> failedBuffers;
-  NIMBLE_ASSERT_FILE_THROW(
-      view->read(
-          std::array<RowRange, 1>{RowRange{0, view->rowCount()}},
-          [](uint32_t) {},
-          appendTo(failedBuffers),
-          output.data()),
-      "FSST decoded length is too long for its compressed length.");
-  EXPECT_FALSE(failedBuffers.empty());
+  if (cacheEncodingView()) {
+    // The read decodes the groups before row 900, and fails at the group of
+    // the row with the room of the group before it still open.
+    std::vector<velox::BufferPtr> failedBuffers;
+    NIMBLE_ASSERT_FILE_THROW(
+        view->read(
+            std::array<RowRange, 1>{RowRange{0, view->rowCount()}},
+            [](uint32_t) {},
+            appendTo(failedBuffers),
+            output.data()),
+        "FSST decoded length is too long for its compressed length.");
+    EXPECT_FALSE(failedBuffers.empty());
+  } else {
+    // A view without caching does not read decoded lengths, so the malformed
+    // length of row 900 does not fail its read of every row.
+    std::vector<velox::BufferPtr> buffers;
+    EXPECT_EQ(
+        view->read(
+            std::array<RowRange, 1>{RowRange{0, view->rowCount()}},
+            [](uint32_t) {},
+            appendTo(buffers),
+            output.data()),
+        output.size());
+    EXPECT_TRUE(std::equal(output.begin(), output.end(), values.begin()));
+    EXPECT_TRUE(liesIn(output, buffers));
+  }
 
   // A read of the rows before row 900 still decodes into the shared buffers.
   std::vector<std::string_view> head(kMalformedRow);
