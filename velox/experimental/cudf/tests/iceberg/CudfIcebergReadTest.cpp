@@ -579,21 +579,9 @@ TEST_F(CudfIcebergReadTest, dataSourceFollowsQueryCudfEnabled) {
           rowType);
   const auto assignments = makeAssignments(rowType, {});
 
-  auto makeQueryCtx =
-      [&](const facebook::velox::config::ConfigBase* sessionProperties) {
-        return facebook::velox::connector::ConnectorQueryCtx::Builder()
-            .operatorPool(pool_.get())
-            .connectorPool(pool_.get())
-            .sessionProperties(sessionProperties)
-            .queryId("query.CudfIcebergReadTest")
-            .taskId("task.CudfIcebergReadTest")
-            .planNodeId("0")
-            .build();
-      };
-
   // Nothing set: the worker-level default, which this fixture leaves enabled.
   const facebook::velox::config::ConfigBase defaultProperties{{}};
-  const auto defaultQueryCtx = makeQueryCtx(&defaultProperties);
+  const auto defaultQueryCtx = makeConnectorQueryCtx(&defaultProperties);
   const auto gpuDataSource = icebergConnector->createDataSource(
       rowType, tableHandle, assignments, defaultQueryCtx.get());
   EXPECT_NE(
@@ -605,7 +593,7 @@ TEST_F(CudfIcebergReadTest, dataSourceFollowsQueryCudfEnabled) {
   const facebook::velox::config::ConfigBase disabledProperties{
       {{std::string(facebook::velox::cudf_velox::CudfConfig::kCudfEnabled),
         "false"}}};
-  const auto disabledQueryCtx = makeQueryCtx(&disabledProperties);
+  const auto disabledQueryCtx = makeConnectorQueryCtx(&disabledProperties);
   const auto cpuDataSource = icebergConnector->createDataSource(
       rowType, tableHandle, assignments, disabledQueryCtx.get());
   EXPECT_EQ(

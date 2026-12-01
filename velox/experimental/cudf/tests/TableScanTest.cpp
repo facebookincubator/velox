@@ -616,39 +616,24 @@ TEST_F(TableScanTest, dataSourceFollowsQueryCudfEnabled) {
       facebook::velox::exec::test::HiveConnectorTestBase::allRegularColumns(
           rowType_);
 
-  auto makeQueryCtx =
-      [&](const facebook::velox::config::ConfigBase* sessionProperties) {
-        return facebook::velox::connector::ConnectorQueryCtx::Builder()
-            .operatorPool(pool_.get())
-            .connectorPool(pool_.get())
-            .sessionProperties(sessionProperties)
-            .queryId("query.TableScanTest")
-            .taskId("task.TableScanTest")
-            .planNodeId("0")
-            .build();
-      };
-
   // Nothing set: the worker-level default, which this fixture leaves enabled.
-  const facebook::velox::config::ConfigBase defaultProperties{{}};
-  const auto defaultQueryCtx = makeQueryCtx(&defaultProperties);
+  const config::ConfigBase defaultProperties{{}};
+  const auto defaultQueryCtx = makeConnectorQueryCtx(&defaultProperties);
   const auto gpuDataSource = hiveConnector->createDataSource(
       rowType_, tableHandle, assignments, defaultQueryCtx.get());
   EXPECT_NE(
-      dynamic_cast<
-          facebook::velox::cudf_velox::connector::hive::CudfHiveDataSource*>(
+      dynamic_cast<cudf_velox::connector::hive::CudfHiveDataSource*>(
           gpuDataSource.get()),
       nullptr);
 
   // The query opted out, so the CPU data source reads the same table.
-  const facebook::velox::config::ConfigBase disabledProperties{
-      {{std::string(facebook::velox::cudf_velox::CudfConfig::kCudfEnabled),
-        "false"}}};
-  const auto disabledQueryCtx = makeQueryCtx(&disabledProperties);
+  const config::ConfigBase disabledProperties{
+      {{std::string(CudfConfig::kCudfEnabled), "false"}}};
+  const auto disabledQueryCtx = makeConnectorQueryCtx(&disabledProperties);
   const auto cpuDataSource = hiveConnector->createDataSource(
       rowType_, tableHandle, assignments, disabledQueryCtx.get());
   EXPECT_EQ(
-      dynamic_cast<
-          facebook::velox::cudf_velox::connector::hive::CudfHiveDataSource*>(
+      dynamic_cast<cudf_velox::connector::hive::CudfHiveDataSource*>(
           cpuDataSource.get()),
       nullptr);
   EXPECT_NE(
