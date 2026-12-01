@@ -520,9 +520,23 @@ Note: This function is not directly callable in Spark SQL, but is used internall
 
 <dl class="spark function">
 <dt class="sig sig-object spark" id="pmod">
-<span class="sig-name descname"><span class="pre">pmod</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">n</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">m</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">[same</span> <span class="pre">as</span> <span class="pre">n]</span></span></span><a class="headerlink" href="#pmod" title="Link to this definition">¶</a></dt>
-<dd><p>Returns the positive remainder of n divided by m.
-Supported types are: TINYINT, SMALLINT, INTEGER, BIGINT, REAL and DOUBLE.</p>
+<span class="sig-name descname"><span class="pre">pmod</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">n</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">m)</span> <span class="pre">-&gt;</span> <span class="pre">[same</span> <span class="pre">as</span> <span class="pre">n]</span> <span class="pre">(ANSI</span> <span class="pre">compliant</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#pmod" title="Link to this definition">¶</a></dt>
+<dd><p>Returns the modulo after adjusting a negative remainder by the divisor.
+Non-NaN results are nonnegative when the divisor is positive; negative
+divisors can produce negative results.
+Supported types are: TINYINT, SMALLINT, INTEGER, BIGINT, REAL and DOUBLE.
+Both operands must have the same type.</p>
+<p>Null operands return null. With <code class="docutils literal notranslate"><span class="pre">spark.ansi_enabled=false</span></code>, zero divisors
+return null; with <code class="docutils literal notranslate"><span class="pre">spark.ansi_enabled=true</span></code>, they raise a division-by-zero
+error.</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">SELECT</span> <span class="n">pmod</span><span class="p">(</span><span class="o">-</span><span class="mi">7</span><span class="p">,</span> <span class="mi">3</span><span class="p">);</span> <span class="o">--</span> <span class="mi">2</span>
+<span class="n">SELECT</span> <span class="n">pmod</span><span class="p">(</span><span class="o">-</span><span class="mi">7</span><span class="p">,</span> <span class="o">-</span><span class="mi">3</span><span class="p">);</span> <span class="o">--</span> <span class="o">-</span><span class="mi">1</span>
+<span class="n">SELECT</span> <span class="n">pmod</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">CAST</span><span class="p">(</span><span class="o">-</span><span class="mi">2147483648</span> <span class="n">AS</span> <span class="n">INT</span><span class="p">));</span> <span class="o">--</span> <span class="mi">2147483647</span>
+<span class="n">SELECT</span> <span class="n">pmod</span><span class="p">(</span><span class="o">-</span><span class="mf">6.0</span><span class="n">D</span><span class="p">,</span> <span class="mf">3.0</span><span class="n">D</span><span class="p">);</span> <span class="o">--</span> <span class="o">-</span><span class="mf">0.0</span>
+<span class="n">SELECT</span> <span class="n">pmod</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">0</span><span class="p">);</span> <span class="o">--</span> <span class="n">NULL</span> <span class="k">with</span> <span class="n">ANSI</span> <span class="n">mode</span> <span class="n">disabled</span>
+<span class="n">SELECT</span> <span class="n">pmod</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">0</span><span class="p">);</span> <span class="o">--</span> <span class="n">Division</span> <span class="n">by</span> <span class="n">zero</span> <span class="n">error</span> <span class="k">with</span> <span class="n">ANSI</span> <span class="n">mode</span> <span class="n">enabled</span>
+</pre></div>
+</div>
 </dd></dl>
 
 <dl class="spark function">
