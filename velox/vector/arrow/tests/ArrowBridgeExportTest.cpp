@@ -181,19 +181,21 @@ class ArrowBridgeExportTest : public testing::Test, public VectorTestBase {
       const T& input,
       size_t vectorSize = 1000,
       const TypePtr& type = CppToType<T>::create()) {
-    VectorPtr vector =
-        BaseVector::createConstant(type, variant(input), vectorSize, pool());
-    testConstantVector<true /*isScalar*/, T>(vector, input);
+    testConstantVector<true /*isScalar*/, T>(
+        BaseVector::createConstant(type, variant(input), vectorSize, pool()),
+        input);
   }
 
-  // Test arrow conversion based on a constant vector already constructed.
+  // Test arrow conversion based on a constant vector already constructed. The
+  // array must hold the memory it reads, so a vector passed by its only
+  // reference is released before the array is read.
   template <bool isScalar, typename T, typename TInput>
-  void testConstantVector(
-      const VectorPtr& constantVector,
-      const TInput& input) {
+  void testConstantVector(VectorPtr constantVector, const TInput& input) {
     ArrowArray arrowArray;
     velox::exportToArrow(constantVector, arrowArray, pool(), options_);
-    validateConstant<isScalar, T>(input, constantVector->size(), arrowArray);
+    const auto size = constantVector->size();
+    constantVector.reset();
+    validateConstant<isScalar, T>(input, size, arrowArray);
 
     arrowArray.release(&arrowArray);
     EXPECT_EQ(nullptr, arrowArray.release);
