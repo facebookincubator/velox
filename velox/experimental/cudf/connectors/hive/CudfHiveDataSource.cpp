@@ -806,21 +806,26 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
           {.timestampTypes = &timestampTypes, .timestampType = timestampType});
       cudfSplitReader_->setNativeTimestampFilter(subfieldFilterAst_, readType);
     }
-    pushdownFilterTree_ = cudf::ast::tree{};
-    pushdownFilterScalars_.clear();
-    const auto decimalTypes = parquetDecimalTypes(
-        fileMetadatas.front().schema,
-        readerFilterType,
-        fileColumnNamesReadAsLowerCase);
-    const auto& filter = createAstFromSubfieldFilters(
-        subfieldFilters_,
-        pushdownFilterTree_,
-        pushdownFilterScalars_,
-        readerFilterType,
-        {.decimalTypes = &decimalTypes,
-         .timestampTypes = &timestampTypes,
-         .timestampType = timestampType});
-    cudfSplitReader_->setPushdownFilter(&filter);
+    // Without a decimal filter, the pushdown AST would match the one above.
+    if (!hasDecimalSubfieldFilter_) {
+      cudfSplitReader_->setPushdownFilter(subfieldFilterAst_);
+    } else {
+      pushdownFilterTree_ = cudf::ast::tree{};
+      pushdownFilterScalars_.clear();
+      const auto decimalTypes = parquetDecimalTypes(
+          fileMetadatas.front().schema,
+          readerFilterType,
+          fileColumnNamesReadAsLowerCase);
+      const auto& filter = createAstFromSubfieldFilters(
+          subfieldFilters_,
+          pushdownFilterTree_,
+          pushdownFilterScalars_,
+          readerFilterType,
+          {.decimalTypes = &decimalTypes,
+           .timestampTypes = &timestampTypes,
+           .timestampType = timestampType});
+      cudfSplitReader_->setPushdownFilter(&filter);
+    }
   }
   cudfSplitReader_->prepareSplit(runtimeStats_);
 
