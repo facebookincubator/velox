@@ -931,8 +931,8 @@ TEST_F(SsdFileTest, shortRead) {
   cache_->clear();
   ASSERT_EQ(cache_->refreshStats().numEntries, 0);
 
-  // The SSD cache file is cut 1 KiB into the entry. The SSD cache still lists
-  // the entry as 4 KiB.
+  // The SSD cache file is truncated so that only the first 1 KiB of the 4 KiB
+  // entry remains. The SSD cache still records the entry as 4 KiB.
   const auto ssdFilePath = fmt::format("{}/ssdtest", tempDirectory_->getPath());
   ASSERT_EQ(::truncate(ssdFilePath.c_str(), ssdOffset + 1024), 0);
 
