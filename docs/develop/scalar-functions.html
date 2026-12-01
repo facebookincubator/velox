@@ -533,6 +533,17 @@ argument and return types during registration.</p>
 </tr>
 </tbody>
 </table>
+<p>To name the fields of a ROW, register it with <code class="docutils literal notranslate"><span class="pre">Field&lt;&quot;name&quot;,</span> <span class="pre">T&gt;</span></code>. For
+example, bing_tile_coordinates returns a row with fields x and y:</p>
+<div class="highlight-c++ notranslate"><div class="highlight"><pre><span></span><span class="n">registerFunction</span><span class="o">&lt;</span>
+<span class="w">    </span><span class="n">BingTileCoordinatesFunction</span><span class="p">,</span>
+<span class="w">    </span><span class="n">Row</span><span class="o">&lt;</span><span class="n">Field</span><span class="o">&lt;</span><span class="s">"x"</span><span class="p">,</span><span class="w"> </span><span class="kt">int32_t</span><span class="o">&gt;</span><span class="p">,</span><span class="w"> </span><span class="n">Field</span><span class="o">&lt;</span><span class="s">"y"</span><span class="p">,</span><span class="w"> </span><span class="kt">int32_t</span><span class="o">&gt;&gt;</span><span class="p">,</span>
+<span class="w">    </span><span class="n">BingTile</span><span class="o">&gt;</span><span class="p">({</span><span class="s">"bing_tile_coordinates"</span><span class="p">});</span>
+</pre></div>
+</div>
+<p>The function’s <code class="docutils literal notranslate"><span class="pre">call</span></code> writes <code class="docutils literal notranslate"><span class="pre">out_type&lt;Row&lt;int32_t,</span> <span class="pre">int32_t&gt;&gt;</span></code>. A ROW
+nested in another type, such as <code class="docutils literal notranslate"><span class="pre">Array&lt;Row&lt;...&gt;&gt;</span></code>, needs its field names in
+<code class="docutils literal notranslate"><span class="pre">call</span></code> too: declare the type once with <code class="docutils literal notranslate"><span class="pre">Field</span></code> and use it in both places.</p>
 <p>For example, to register array_min function for string inputs:</p>
 <div class="highlight-c++ notranslate"><div class="highlight"><pre><span></span><span class="n">registerFunction</span><span class="o">&lt;</span><span class="n">ArrayMinFunction</span><span class="p">,</span><span class="w"> </span><span class="n">Varchar</span><span class="p">,</span><span class="w"> </span><span class="n">Array</span><span class="o">&lt;</span><span class="n">Varchar</span><span class="o">&gt;&gt;</span><span class="p">({</span><span class="s">"array_min"</span><span class="p">});</span>
 </pre></div>
