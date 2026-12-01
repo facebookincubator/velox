@@ -882,23 +882,6 @@ void CudfSplitReader::createCudfReader() {
   serializeIoRequests_ =
       cudfHiveConfig_->serializeIoRequestsSession(sessionProperties);
 
-  // The pinned cuDF stats caster cannot decode INT96 bounds. Treat both
-  // modern and deprecated bounds as unknown, preserving null counts and
-  // pruning on other columns. Only the in-memory footer is changed.
-  for (auto& metadata : fileMetaDatas_) {
-    for (auto& rowGroup : metadata.row_groups) {
-      for (auto& column : rowGroup.columns) {
-        if (column.meta_data.type == cudf::io::parquet::Type::INT96) {
-          auto& stats = column.meta_data.statistics;
-          stats.min.reset();
-          stats.max.reset();
-          stats.min_value.reset();
-          stats.max_value.reset();
-        }
-      }
-    }
-  }
-
   // Create a hybrid scan reader over all sources of the split
   splitReader_ = std::make_unique<CudfParquetReader>(
       std::move(fileMetaDatas_), readerOptions_);
