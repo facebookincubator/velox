@@ -14,9 +14,12 @@
  * limitations under the License.
  */
 
+#include <folly/io/IOBuf.h>
 #include <gtest/gtest.h>
+#include <string>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/memory/Memory.h"
 #include "velox/vector/VectorStream.h"
 
 namespace facebook::velox::test {
@@ -106,5 +109,112 @@ TEST(VectorStreamTest, namedSerdeRegistration) {
 
   deregisterNamedVectorSerde(otherKind);
   EXPECT_FALSE(isRegisteredNamedVectorSerde(otherKind));
+}
+
+TEST(VectorStreamTest, serdeFactoryRegistration) {
+  constexpr std::string_view kSerdeName{"CustomSerde"};
+  deregisterVectorSerdeFactory(kSerdeName);
+
+  EXPECT_FALSE(isRegisteredVectorSerdeFactory(kSerdeName));
+  VELOX_ASSERT_THROW(
+      createVectorSerde(kSerdeName),
+      "Vector serde factory is not registered: CustomSerde");
+  VELOX_ASSERT_THROW(
+      registerVectorSerdeFactory(kSerdeName, nullptr),
+      "Vector serde factory must not be null: CustomSerde");
+
+  registerVectorSerdeFactory(
+      kSerdeName, [] { return std::make_unique<MockVectorSerde>(); });
+  EXPECT_TRUE(isRegisteredVectorSerdeFactory(kSerdeName));
+
+  auto firstSerde = createVectorSerde(kSerdeName);
+  auto secondSerde = createVectorSerde(kSerdeName);
+  ASSERT_NE(firstSerde, nullptr);
+  ASSERT_NE(secondSerde, nullptr);
+  EXPECT_NE(firstSerde.get(), secondSerde.get());
+  EXPECT_EQ(firstSerde->kind(), "Presto");
+
+  VELOX_ASSERT_THROW(
+      registerVectorSerdeFactory(
+          kSerdeName, [] { return std::make_unique<MockVectorSerde>(); }),
+      "Vector serde factory is already registered: CustomSerde");
+
+  deregisterVectorSerdeFactory(kSerdeName);
+  EXPECT_FALSE(isRegisteredVectorSerdeFactory(kSerdeName));
+  VELOX_ASSERT_THROW(
+      createVectorSerde(kSerdeName),
+      "Vector serde factory is not registered: CustomSerde");
+}
+
+TEST(VectorStreamTest, ioBufDeserialize) {
+  memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
+  auto pool = memory::memoryManager()->addLeafPool();
+  auto rowType = ROW("c0", BIGINT());
+
+  auto ioBuf = folly::IOBuf::copyBuffer("hello ");
+  ioBuf->prependChain(folly::IOBuf::copyBuffer("world"));
+
+  // Default IOBuf overload adapts chained IOBufs into a ByteInputStream.
+  {
+    class StreamRecordingSerde : public MockVectorSerde {
+     public:
+      void deserialize(
+          ByteInputStream* source,
+          velox::memory::MemoryPool* outputPool,
+          RowTypePtr type,
+          RowVectorPtr* result,
+          const Options* /*options*/) override {
+        recordedBytes.resize(source->remainingSize());
+        source->readBytes(
+            reinterpret_cast<uint8_t*>(recordedBytes.data()),
+            static_cast<int32_t>(recordedBytes.size()));
+        *result = BaseVector::create<RowVector>(type, 0, outputPool);
+      }
+
+      std::string recordedBytes;
+    };
+
+    StreamRecordingSerde serde;
+    auto output = IOBufToRowVector(*ioBuf, rowType, *pool, &serde);
+    ASSERT_NE(output, nullptr);
+    EXPECT_EQ(output->size(), 0);
+    EXPECT_EQ(serde.recordedBytes, "hello world");
+  }
+
+  // Subclasses overriding deserialize(const folly::IOBuf&, ...) receive the
+  // IOBuf directly without invoking the ByteInputStream overload.
+  {
+    class DirectIOBufSerde : public MockVectorSerde {
+     public:
+      void deserialize(
+          ByteInputStream* /*source*/,
+          velox::memory::MemoryPool* /*outputPool*/,
+          RowTypePtr /*type*/,
+          RowVectorPtr* /*result*/,
+          const Options* /*options*/) override {
+        VELOX_FAIL("ByteInputStream overload must not be called.");
+      }
+
+      void deserialize(
+          const folly::IOBuf& source,
+          velox::memory::MemoryPool* outputPool,
+          RowTypePtr type,
+          RowVectorPtr* result,
+          const Options* /*options*/) override {
+        sawChainedInput = source.isChained();
+        totalBytes = source.computeChainDataLength();
+        *result = BaseVector::create<RowVector>(type, 0, outputPool);
+      }
+
+      bool sawChainedInput{false};
+      size_t totalBytes{0};
+    };
+
+    DirectIOBufSerde serde;
+    auto output = IOBufToRowVector(*ioBuf, rowType, *pool, &serde);
+    ASSERT_NE(output, nullptr);
+    EXPECT_TRUE(serde.sawChainedInput);
+    EXPECT_EQ(serde.totalBytes, 11);
+  }
 }
 } // namespace facebook::velox::test
