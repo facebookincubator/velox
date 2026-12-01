@@ -66,8 +66,8 @@ bool hasDecimalSubfieldFilter(
     const common::SubfieldFilters& subfieldFilters,
     const RowTypePtr& inputRowSchema);
 
-/// Returns whether a subfield filter bounds a TIMESTAMP field, so that its
-/// AST depends on the type the field is read as.
+/// Returns whether a subfield filter compares a TIMESTAMP field to a value,
+/// whose AST then depends on the unit the field is read at.
 bool hasTimestampSubfieldFilter(
     const common::SubfieldFilters& subfieldFilters,
     const RowTypePtr& inputRowSchema);

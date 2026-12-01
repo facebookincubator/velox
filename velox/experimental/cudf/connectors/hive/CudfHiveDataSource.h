@@ -174,8 +174,9 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   // Whether any subfield filter targets a decimal column. If so, addSplit()
   // rebuilds the pushdown AST against each split's Parquet decimal types.
   bool hasDecimalSubfieldFilter_{false};
-  // Whether any subfield filter bounds a timestamp column. If so, addSplit()
-  // rebuilds both ASTs against the types each split's timestamps are read as.
+  // Whether any subfield filter compares a timestamp column to a value. If so,
+  // addSplit() rebuilds the subfield and pushdown ASTs for each split, since
+  // each file's timestamps can be read at a different unit.
   bool hasTimestampSubfieldFilter_{false};
 
  private:
