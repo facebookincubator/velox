@@ -19,6 +19,7 @@
 #include <mutex>
 
 #include <folly/hash/Checksum.h>
+#include <folly/hash/Hash.h>
 #include <folly/io/IOBuf.h>
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/future/VeloxPromise.h"
@@ -37,6 +38,74 @@ FileExchangeSource::FileExchangeSource(
   filePath_ = std::move(outputFile.path);
   expectedFileSize_ = outputFile.size;
   expectedChecksum_ = outputFile.checksum;
+  readEnd_ = expectedFileSize_;
+  if (outputFile.chunkRange.has_value()) {
+    const auto [first, end] = outputFile.chunkRange.value();
+    fileBytesRead_ = outputFile.chunks[first].offset;
+    readEnd_ = outputFile.chunkEnd(end - 1);
+    pageIndex_ = outputFile.chunks[first].firstPage;
+    currentChunk_ = first;
+    chunkRangeEnd_ = end;
+    chunks_ = std::move(outputFile.chunks);
+  }
+  subset_ = std::move(outputFile.subset);
+  if (subset_.has_value() &&
+      subset_->way == file_exchange::ExchangeRowSubset::Way::kHash2 &&
+      subset_->numParts > 1) {
+    keyFilter_ = std::make_shared<KeyHashPartFilter>(
+        std::vector<column_index_t>(
+            subset_->keyChannels.begin(), subset_->keyChannels.end()),
+        subset_->seed,
+        subset_->numParts,
+        subset_->part);
+  }
+}
+
+std::shared_ptr<const ExchangeRowFilter> FileExchangeSource::rowFilter(
+    uint64_t pageIndex) const {
+  if (!subset_.has_value()) {
+    return nullptr;
+  }
+  using Way = file_exchange::ExchangeRowSubset::Way;
+  const auto& subset = subset_.value();
+  const auto pageHash = subset.pageHash(pageIndex);
+  const auto rowPageHash = folly::hash::hash_combine(pageHash, 1);
+  std::shared_ptr<const ExchangeRowFilter> rowLevel;
+  if (subset.numRowParts > 1 &&
+      (subset.way != Way::kRow || subset.numParts == 1)) {
+    rowLevel = std::make_shared<RowPartFilter>(
+        rowPageHash, subset.numRowParts, subset.rowPart);
+  }
+  switch (subset.way) {
+    case Way::kAll:
+      return rowLevel;
+    case Way::kRow:
+      if (subset.numParts == 1) {
+        return rowLevel;
+      }
+      if (subset.numRowParts > 1) {
+        return std::make_shared<RowOfRowPartFilter>(
+            pageHash,
+            subset.numParts,
+            subset.part,
+            rowPageHash,
+            subset.numRowParts,
+            subset.rowPart);
+      }
+      return std::make_shared<RowPartFilter>(
+          pageHash, subset.numParts, subset.part);
+    case Way::kHash2:
+      if (keyFilter_ == nullptr) {
+        return rowLevel;
+      }
+      if (rowLevel == nullptr) {
+        return keyFilter_;
+      }
+      return std::make_shared<ConjunctRowFilter>(
+          std::vector<std::shared_ptr<const ExchangeRowFilter>>{
+              keyFilter_, rowLevel});
+  }
+  VELOX_UNREACHABLE();
 }
 
 bool FileExchangeSource::shouldRequestLocked() {
@@ -61,11 +130,11 @@ void FileExchangeSource::openFile() {
 }
 
 std::unique_ptr<SerializedPageBase> FileExchangeSource::readPage() {
-  if (fileBytesRead_ == expectedFileSize_) {
+  if (fileBytesRead_ == readEnd_) {
     return nullptr;
   }
   VELOX_CHECK_GE(
-      expectedFileSize_ - fileBytesRead_,
+      readEnd_ - fileBytesRead_,
       sizeof(file_exchange::PageSize),
       "Incomplete page-size header in file: {}",
       filePath_);
@@ -87,7 +156,7 @@ std::unique_ptr<SerializedPageBase> FileExchangeSource::readPage() {
   const auto pageSize = file_exchange::decodePageSize(encodedPageSize);
   VELOX_CHECK_LE(
       pageSize,
-      expectedFileSize_ - fileBytesRead_,
+      readEnd_ - fileBytesRead_,
       "Incomplete page payload in file: {}",
       filePath_);
   auto buffer = folly::IOBuf::create(pageSize);
@@ -102,10 +171,47 @@ std::unique_ptr<SerializedPageBase> FileExchangeSource::readPage() {
       folly::crc32c(buffer->writableData(), pageSize, fileChecksum_);
   fileBytesRead_ += pageSize;
   buffer->append(pageSize);
-  return std::make_unique<PrestoSerializedPage>(std::move(buffer));
+  endChunk();
+  auto page = std::make_unique<PrestoSerializedPage>(std::move(buffer));
+  page->setRowFilter(rowFilter(pageIndex_++));
+  return page;
+}
+
+void FileExchangeSource::endChunk() {
+  if (chunks_.empty()) {
+    return;
+  }
+  const auto chunkEnd = currentChunk_ + 1 < chunks_.size()
+      ? chunks_[currentChunk_ + 1].offset
+      : expectedFileSize_;
+  VELOX_CHECK_LE(
+      fileBytesRead_,
+      chunkEnd,
+      "A page crosses the end of chunk {} in file: {}",
+      currentChunk_,
+      filePath_);
+  if (fileBytesRead_ < chunkEnd) {
+    return;
+  }
+  VELOX_CHECK_EQ(
+      fileChecksum_,
+      chunks_[currentChunk_].checksum,
+      "File exchange checksum mismatch for chunk {} of {}",
+      currentChunk_,
+      filePath_);
+  fileChecksum_ = ~0U;
+  ++currentChunk_;
 }
 
 void FileExchangeSource::verifyChecksum() const {
+  if (!chunks_.empty()) {
+    VELOX_CHECK_EQ(
+        currentChunk_,
+        chunkRangeEnd_,
+        "File exchange chunk range of {} not read to its end",
+        filePath_);
+    return;
+  }
   VELOX_CHECK_EQ(
       fileChecksum_,
       expectedChecksum_,

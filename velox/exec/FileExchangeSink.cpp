@@ -45,12 +45,25 @@ std::string manifestPath(
 
 void FileExchangeSink::PartitionWriter::append(
     const void* data,
-    size_t numBytes) {
+    size_t numBytes,
+    uint64_t chunkBytes) {
   VELOX_CHECK_NOT_NULL(file);
+  if (chunkBytes > 0 &&
+      (chunks.empty() || size - chunks.back().offset >= chunkBytes)) {
+    if (!chunks.empty()) {
+      chunks.back().checksum = chunkChecksum;
+    }
+    chunks.push_back({.offset = size, .firstPage = numPages, .checksum = 0});
+    chunkChecksum = ~0U;
+  }
   file->append(std::string_view{reinterpret_cast<const char*>(data), numBytes});
   size += numBytes;
-  checksum =
-      folly::crc32c(reinterpret_cast<const uint8_t*>(data), numBytes, checksum);
+  ++numPages;
+  const auto* bytes = reinterpret_cast<const uint8_t*>(data);
+  checksum = folly::crc32c(bytes, numBytes, checksum);
+  if (chunkBytes > 0) {
+    chunkChecksum = folly::crc32c(bytes, numBytes, chunkChecksum);
+  }
 }
 
 FileExchangeSink::FileExchangeSink(
@@ -58,12 +71,14 @@ FileExchangeSink::FileExchangeSink(
     std::string exchangeId,
     std::string sinkId,
     int32_t numPartitions,
-    bool writeManifest)
+    bool writeManifest,
+    uint64_t chunkBytes)
     : rootDir_(std::move(rootDir)),
       exchangeId_(std::move(exchangeId)),
       sinkId_(std::move(sinkId)),
       numPartitions_(numPartitions),
       writeManifest_(writeManifest),
+      chunkBytes_(chunkBytes),
       fileSystem_(filesystems::getFileSystem(rootDir_, nullptr)),
       writers_(numPartitions) {
   for (int32_t partition = 0; partition < numPartitions_; ++partition) {
@@ -97,10 +112,14 @@ std::optional<file_exchange::ExchangeOutputFile> FileExchangeSink::closeWriter(
   }
   partitionWriter.file->close();
   VELOX_CHECK_EQ(partitionWriter.file->size(), partitionWriter.size);
+  if (!partitionWriter.chunks.empty()) {
+    partitionWriter.chunks.back().checksum = partitionWriter.chunkChecksum;
+  }
   return file_exchange::ExchangeOutputFile{
       .path = partitionFile(partition),
       .size = partitionWriter.size,
       .checksum = partitionWriter.checksum,
+      .chunks = std::move(partitionWriter.chunks),
   };
 }
 
@@ -130,7 +149,7 @@ void FileExchangeSink::append(
 
   std::lock_guard<std::mutex> lock(mutex_);
   VELOX_CHECK(!closed_);
-  partitionWriter(partition).append(framed.data(), framed.size());
+  partitionWriter(partition).append(framed.data(), framed.size(), chunkBytes_);
   totalBytesWritten_ += pageSize;
   ++totalPages_;
 }
@@ -174,11 +193,15 @@ std::string FileExchangeSink::unitOfWorkOptions(
     const std::string& exchangeId,
     int32_t numPartitions,
     int32_t gen,
-    int64_t uow) {
-  return folly::toJson(
+    int64_t uow,
+    uint64_t chunkBytes) {
+  folly::dynamic options =
       folly::dynamic::object("rootDir", rootDir)("exchangeId", exchangeId)(
-          "numPartitions", numPartitions)(
-          "sinkId", unitOfWorkSinkId(gen, uow)));
+          "numPartitions", numPartitions)("sinkId", unitOfWorkSinkId(gen, uow));
+  if (chunkBytes > 0) {
+    options["chunkBytes"] = static_cast<int64_t>(chunkBytes);
+  }
+  return folly::toJson(options);
 }
 
 folly::F14FastMap<int32_t, std::string> FileExchangeSink::readManifest(
@@ -222,12 +245,14 @@ std::shared_ptr<ExchangeSink> FileExchangeSink::create(
     memory::MemoryPool* /*pool*/) {
   auto parsed = folly::parseJson(config);
   const auto* sinkId = parsed.get_ptr("sinkId");
+  const auto* chunkBytes = parsed.get_ptr("chunkBytes");
   return std::make_shared<FileExchangeSink>(
       parsed["rootDir"].asString(),
       parsed["exchangeId"].asString(),
       sinkId != nullptr ? sinkId->asString() : std::string{taskId},
       parsed["numPartitions"].asInt(),
-      /*writeManifest=*/sinkId != nullptr);
+      /*writeManifest=*/sinkId != nullptr,
+      chunkBytes != nullptr ? chunkBytes->asInt() : 0);
 }
 
 } // namespace facebook::velox::exec

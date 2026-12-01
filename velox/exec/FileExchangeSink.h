@@ -43,8 +43,8 @@ namespace facebook::velox::exec {
 class FileExchangeSink final : public ExchangeSink {
  public:
   /// Creates a sink from serialized transport options: {rootDir, exchangeId,
-  /// numPartitions}, and 'sinkId' for a unit of work. Without 'sinkId' the
-  /// sink is named by 'taskId' and writes no manifest.
+  /// numPartitions}, optionally chunkBytes, and 'sinkId' for a unit of work.
+  /// Without 'sinkId' the sink is named by 'taskId' and writes no manifest.
   static std::shared_ptr<ExchangeSink> create(
       const std::string& config,
       const std::string& taskId,
@@ -52,13 +52,16 @@ class FileExchangeSink final : public ExchangeSink {
 
   /// Creates paged output files lazily for non-empty destination partitions.
   /// 'sinkId' names the files; a sink with 'writeManifest' writes the
-  /// manifest of its committed locations in finish().
+  /// manifest of its committed locations in finish(). With 'chunkBytes', a
+  /// file's location lists its chunks, a chunk starting at the first page
+  /// after each 'chunkBytes' bytes, so that a reader can read part of it.
   FileExchangeSink(
       std::string rootDir,
       std::string exchangeId,
       std::string sinkId,
       int32_t numPartitions,
-      bool writeManifest = false);
+      bool writeManifest = false,
+      uint64_t chunkBytes = 0);
 
   /// The sink id of unit of work 'uow' of gen 'gen'.
   static std::string unitOfWorkSinkId(int32_t gen, int64_t uow);
@@ -69,7 +72,8 @@ class FileExchangeSink final : public ExchangeSink {
       const std::string& exchangeId,
       int32_t numPartitions,
       int32_t gen,
-      int64_t uow);
+      int64_t uow,
+      uint64_t chunkBytes = 0);
 
   /// Returns the committed locations, by partition, that the sink 'sinkId'
   /// of 'exchangeId' wrote in its manifest. Throws if the manifest does not
@@ -97,12 +101,18 @@ class FileExchangeSink final : public ExchangeSink {
 
  private:
   struct PartitionWriter {
-    // Writes bytes while maintaining the committed size and checksum.
-    void append(const void* data, size_t numBytes);
+    // Writes one framed page while maintaining the committed size, checksum
+    // and chunks.
+    void append(const void* data, size_t numBytes, uint64_t chunkBytes);
 
     std::unique_ptr<WriteFile> file;
     uint64_t size{0};
     uint32_t checksum{~0U};
+    uint64_t numPages{0};
+    // With a chunk size: the chunks so far, the last one's checksum still
+    // growing in 'chunkChecksum'.
+    std::vector<file_exchange::ExchangeChunk> chunks;
+    uint32_t chunkChecksum{~0U};
   };
 
   // Writes the manifest of 'output'.
@@ -131,6 +141,8 @@ class FileExchangeSink final : public ExchangeSink {
   const int32_t numPartitions_;
   // Writes the manifest of committed locations in finish().
   const bool writeManifest_;
+  // Bytes per chunk of a partition file, 0 for no chunks.
+  const uint64_t chunkBytes_;
   // Filesystem selected from the root directory URI.
   const std::shared_ptr<filesystems::FileSystem> fileSystem_;
 

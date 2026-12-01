@@ -19,6 +19,8 @@
 
 namespace facebook::velox::exec {
 
+class ExchangeRowFilter;
+
 /// Interface for serialized pages.
 class SerializedPageBase {
  public:
@@ -36,6 +38,20 @@ class SerializedPageBase {
 
   /// Returns a clone of the IOBuf.
   virtual std::unique_ptr<folly::IOBuf> getIOBuf() const = 0;
+
+  /// Sets the filter that selects the rows of this page to read. Set by the
+  /// exchange source that receives the page.
+  void setRowFilter(std::shared_ptr<const ExchangeRowFilter> rowFilter) {
+    rowFilter_ = std::move(rowFilter);
+  }
+
+  /// Returns the filter of the rows to read, or null to read every row.
+  const std::shared_ptr<const ExchangeRowFilter>& rowFilter() const {
+    return rowFilter_;
+  }
+
+ private:
+  std::shared_ptr<const ExchangeRowFilter> rowFilter_;
 };
 
 /// Corresponds to Presto SerializedPage, i.e. a container for serialized

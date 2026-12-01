@@ -22,6 +22,7 @@
 #include <string>
 #include "velox/common/file/File.h"
 #include "velox/common/file/FileSystems.h"
+#include "velox/exec/ExchangeRowFilter.h"
 #include "velox/exec/ExchangeSource.h"
 #include "velox/exec/FileExchangeFormat.h"
 
@@ -31,7 +32,8 @@ namespace facebook::velox::exec {
 ///
 /// Used by the existing Velox Exchange operator to read durable exchange
 /// data in fault-tolerant mode. The serialized location identifies one
-/// successful task attempt's paged partition file.
+/// successful task attempt's paged partition file, and optionally a range of
+/// its chunks and a subset of its rows (file_exchange::ExchangeOutputFile).
 class FileExchangeSource : public ExchangeSource {
  public:
   /// Creates a source for one task/partition paged file.
@@ -84,8 +86,16 @@ class FileExchangeSource : public ExchangeSource {
   // Verifies the complete file before publishing successful end of stream.
   void enqueueEnd();
 
-  // Verifies the completed file against its committed checksum.
+  // Verifies the completed file or chunk range against its committed
+  // checksums.
   void verifyChecksum() const;
+
+  // Checks the checksum of the chunk that ends at 'fileBytesRead_', if one
+  // does, and starts the next.
+  void endChunk();
+
+  // The filter of the rows of page 'pageIndex' to read, or null for all.
+  std::shared_ptr<const ExchangeRowFilter> rowFilter(uint64_t pageIndex) const;
 
   // Exact path of the task/partition paged file.
   std::string filePath_;
@@ -93,6 +103,19 @@ class FileExchangeSource : public ExchangeSource {
   uint64_t expectedFileSize_{0};
   // Committed CRC32C of all physical file bytes.
   uint32_t expectedChecksum_{0};
+  // The offset to read up to: the file size, or the end of the chunk range.
+  uint64_t readEnd_{0};
+  // With a chunk range: the file's chunks, the one being read and the end of
+  // the range. 'fileChecksum_' is then the checksum of the current chunk.
+  std::vector<file_exchange::ExchangeChunk> chunks_;
+  size_t currentChunk_{0};
+  size_t chunkRangeEnd_{0};
+  // The index in the file of the next page.
+  uint64_t pageIndex_{0};
+  // The rows to read, if not all.
+  std::optional<file_exchange::ExchangeRowSubset> subset_;
+  // The key hash filter of 'subset_', the same for every page.
+  std::shared_ptr<const ExchangeRowFilter> keyFilter_;
   // Number of physical file bytes consumed so far.
   uint64_t fileBytesRead_{0};
   // Incremental CRC32C of physical file bytes consumed so far.

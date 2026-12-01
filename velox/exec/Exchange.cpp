@@ -15,6 +15,7 @@
  */
 #include "velox/exec/Exchange.h"
 #include "velox/common/serialization/Serializable.h"
+#include "velox/exec/ExchangeRowFilter.h"
 #include "velox/exec/OperatorUtils.h"
 #include "velox/exec/Task.h"
 #include "velox/serializers/CompactRowSerializer.h"
@@ -223,6 +224,7 @@ RowVectorPtr Exchange::getOutputFromColumnarPages(VectorSerde* serde) {
   // batch size.
   uint64_t rawInputBytes = 0;
   vector_size_t resultOffset{0};
+  std::vector<FilteredRange> filteredRanges;
 
   // Should be either starting fresh or continuing from a previous partial page
   VELOX_CHECK(
@@ -239,6 +241,7 @@ RowVectorPtr Exchange::getOutputFromColumnarPages(VectorSerde* serde) {
       // counted only once in 'rawInputBytes' across multiple calls.
       rawInputBytes += page->size();
       inputStream_ = page->prepareStreamForDeserialize();
+      pageRowsRead_ = 0;
     }
 
     // Inner loop: deserialize vectors from current page until batch is full
@@ -252,7 +255,13 @@ RowVectorPtr Exchange::getOutputFromColumnarPages(VectorSerde* serde) {
           resultOffset,
           serdeOptions_.get());
 
-      resultOffset = result_->size();
+      const vector_size_t newOffset = result_->size();
+      if (page->rowFilter() != nullptr) {
+        filteredRanges.push_back(
+            {resultOffset, newOffset, pageRowsRead_, page->rowFilter()});
+      }
+      pageRowsRead_ += newOffset - resultOffset;
+      resultOffset = newOffset;
     }
 
     if (inputStream_->atEnd()) {
@@ -283,7 +292,33 @@ RowVectorPtr Exchange::getOutputFromColumnarPages(VectorSerde* serde) {
   }
 
   recordInputStats(rawInputBytes);
-  return result_;
+  return applyRowFilters(filteredRanges);
+}
+
+RowVectorPtr Exchange::applyRowFilters(
+    const std::vector<FilteredRange>& ranges) {
+  if (ranges.empty()) {
+    return result_;
+  }
+  SelectivityVector rows(result_->size());
+  for (const auto& range : ranges) {
+    range.filter->apply(
+        *result_, range.begin, range.end, range.firstRowInPage, rows);
+  }
+  const auto numSelected = rows.countSelected();
+  if (numSelected == result_->size()) {
+    return result_;
+  }
+  if (numSelected == 0) {
+    return nullptr;
+  }
+  BufferPtr indices = allocateIndices(numSelected, pool());
+  auto* rawIndices = indices->asMutable<vector_size_t>();
+  vector_size_t numIndices{0};
+  rows.applyToSelected([&](auto row) {
+    rawIndices[numIndices++] = static_cast<vector_size_t>(row);
+  });
+  return wrap(numSelected, std::move(indices), result_);
 }
 
 RowVectorPtr Exchange::getOutputFromRowPages(VectorSerde* serde) {
@@ -295,11 +330,24 @@ RowVectorPtr Exchange::getOutputFromRowPages(VectorSerde* serde) {
   }
 
   if (inputStream_ == nullptr) {
-    std::unique_ptr<folly::IOBuf> mergedBufs = mergePages(currentPages_);
+    // A page with a row filter is read by itself, so that rows can be
+    // numbered within it.
+    singleRowPage_ = std::any_of(
+        currentPages_.begin(), currentPages_.end(), [](const auto& page) {
+          return page->rowFilter() != nullptr;
+        });
+    rowPageFilter_ = nullptr;
+    if (singleRowPage_) {
+      rowPageFilter_ = currentPages_.front()->rowFilter();
+    }
+    std::unique_ptr<folly::IOBuf> mergedBufs = singleRowPage_
+        ? currentPages_.front()->getIOBuf()
+        : mergePages(currentPages_);
     rawInputBytes += mergedBufs->computeChainDataLength();
     mergedRowPage_ =
         std::make_unique<PrestoSerializedPage>(std::move(mergedBufs));
     inputStream_ = mergedRowPage_->prepareStreamForDeserialize();
+    pageRowsRead_ = 0;
   }
 
   const auto numRows = targetNumRows();
@@ -321,17 +369,27 @@ RowVectorPtr Exchange::getOutputFromRowPages(VectorSerde* serde) {
       result_->estimateFlatSize() / numOutputRows,
       estimatedRowSize_.value_or(1L));
 
+  std::vector<FilteredRange> filteredRanges;
+  if (rowPageFilter_ != nullptr) {
+    filteredRanges.push_back({0, numOutputRows, pageRowsRead_, rowPageFilter_});
+  }
+  pageRowsRead_ += numOutputRows;
+
   if (inputStream_->atEnd() && rowIterator_ == nullptr) {
     // only clear the input stream if we have reached the end of the row
     // iterator because row iterator may depend on input stream if serialized
     // rows are not compressed.
     inputStream_ = nullptr;
     mergedRowPage_ = nullptr;
-    currentPages_.clear();
+    if (singleRowPage_) {
+      currentPages_.erase(currentPages_.begin());
+    } else {
+      currentPages_.clear();
+    }
   }
 
   recordInputStats(rawInputBytes);
-  return result_;
+  return applyRowFilters(filteredRanges);
 }
 
 void Exchange::recordInputStats(uint64_t rawInputBytes) {
