@@ -47,56 +47,56 @@ class HiveBucketPruningTest : public ::testing::Test,
 
 TEST_F(HiveBucketPruningTest, integers) {
   EXPECT_THAT(
-      buckets(*exec::equal(42), INTEGER(), 8),
+      buckets(*common::Filter::equal(42), INTEGER(), 8),
       testing::Optional(testing::UnorderedElementsAre(2)));
   EXPECT_THAT(
-      buckets(*exec::in({1, 6, 9}), BIGINT(), 4),
+      buckets(*common::Filter::in({1, 6, 9}), BIGINT(), 4),
       testing::Optional(testing::UnorderedElementsAre(1, 2)));
   EXPECT_THAT(
-      buckets(*exec::between(5, 7), SMALLINT(), 4),
+      buckets(*common::Filter::between(5, 7), SMALLINT(), 4),
       testing::Optional(testing::UnorderedElementsAre(1, 2, 3)));
 
   // A value list stored in a hash table: 1'000'000 is in bucket 0.
   EXPECT_THAT(
-      buckets(*exec::in({1, 1'000'000}), BIGINT(), 8),
+      buckets(*common::Filter::in({1, 1'000'000}), BIGINT(), 8),
       testing::Optional(testing::UnorderedElementsAre(0, 1)));
 
   // -1 hashes to 0xFFFFFFFF as an INTEGER, so its bucket is
   // 0x7FFFFFFF % 8 = 7. As a BIGINT, its high and low 32 bits cancel out.
   EXPECT_THAT(
-      buckets(*exec::equal(-1), INTEGER(), 8),
+      buckets(*common::Filter::equal(-1), INTEGER(), 8),
       testing::Optional(testing::UnorderedElementsAre(7)));
   EXPECT_THAT(
-      buckets(*exec::equal(-1), BIGINT(), 8),
+      buckets(*common::Filter::equal(-1), BIGINT(), 8),
       testing::Optional(testing::UnorderedElementsAre(0)));
 
   // A TINYINT column holds only 120 to 127 of the range.
   EXPECT_THAT(
-      buckets(*exec::greaterThanOrEqual(120), TINYINT(), 16),
+      buckets(*common::Filter::greaterThanOrEqual(120), TINYINT(), 16),
       testing::Optional(
           testing::UnorderedElementsAre(8, 9, 10, 11, 12, 13, 14, 15)));
 
   // A TINYINT column can't hold 1'000.
   EXPECT_THAT(
-      buckets(*exec::in({3, 1'000}), TINYINT(), 8),
+      buckets(*common::Filter::in({3, 1'000}), TINYINT(), 8),
       testing::Optional(testing::UnorderedElementsAre(3)));
 }
 
 TEST_F(HiveBucketPruningTest, strings) {
   EXPECT_THAT(
-      buckets(*exec::in({"a", "b"}), VARCHAR(), 4),
+      buckets(*common::Filter::in({"a", "b"}), VARCHAR(), 4),
       testing::Optional(testing::UnorderedElementsAre(1, 2)));
   EXPECT_THAT(
-      buckets(*exec::between("a", "a"), VARCHAR(), 4),
+      buckets(*common::Filter::between("a", "a"), VARCHAR(), 4),
       testing::Optional(testing::UnorderedElementsAre(1)));
 }
 
 TEST_F(HiveBucketPruningTest, booleans) {
   EXPECT_THAT(
-      buckets(*exec::boolEqual(true), BOOLEAN(), 4),
+      buckets(*common::Filter::boolEqual(true), BOOLEAN(), 4),
       testing::Optional(testing::UnorderedElementsAre(1)));
   EXPECT_THAT(
-      buckets(*exec::boolEqual(false), BOOLEAN(), 4),
+      buckets(*common::Filter::boolEqual(false), BOOLEAN(), 4),
       testing::Optional(testing::UnorderedElementsAre(0)));
 }
 
@@ -120,19 +120,25 @@ TEST_F(HiveBucketPruningTest, matchesWriter) {
   };
 
   const std::vector<int64_t> small{-100, -1, 0, 1, 7, 100};
-  check(*exec::in(small), makeFlatVector<int8_t>({-100, -1, 0, 1, 7, 100}));
-  check(*exec::in(small), makeFlatVector<int16_t>({-100, -1, 0, 1, 7, 100}));
-  check(*exec::in(small), makeFlatVector<int32_t>({-100, -1, 0, 1, 7, 100}));
+  check(
+      *common::Filter::in(small),
+      makeFlatVector<int8_t>({-100, -1, 0, 1, 7, 100}));
+  check(
+      *common::Filter::in(small),
+      makeFlatVector<int16_t>({-100, -1, 0, 1, 7, 100}));
+  check(
+      *common::Filter::in(small),
+      makeFlatVector<int32_t>({-100, -1, 0, 1, 7, 100}));
 
   const std::vector<int64_t> large{
       -5'000'000'000, -1, 0, 1, 5'000'000'000, 123'456'789'012};
-  check(*exec::in(large), makeFlatVector<int64_t>(large));
+  check(*common::Filter::in(large), makeFlatVector<int64_t>(large));
 
   const std::vector<std::string> strings{"", "a", "abc", "x y"};
-  check(*exec::in(strings), makeFlatVector<std::string>(strings));
+  check(*common::Filter::in(strings), makeFlatVector<std::string>(strings));
 
-  check(*exec::boolEqual(true), makeFlatVector<bool>({true}));
-  check(*exec::boolEqual(false), makeFlatVector<bool>({false}));
+  check(*common::Filter::boolEqual(true), makeFlatVector<bool>({true}));
+  check(*common::Filter::boolEqual(false), makeFlatVector<bool>({false}));
 }
 
 TEST_F(HiveBucketPruningTest, multipleColumns) {
@@ -140,8 +146,8 @@ TEST_F(HiveBucketPruningTest, multipleColumns) {
   // 31 * 1 + 97 = 128, (1, 'b') to 129, (2, 'a') to 159 and (2, 'b') to 160.
   // 128 and 160 share bucket 0.
   {
-    auto first = exec::in({1, 2});
-    auto second = exec::in({"a", "b"});
+    auto first = common::Filter::in({1, 2});
+    auto second = common::Filter::in({"a", "b"});
     EXPECT_THAT(
         HiveBucketPruning::buckets(
             {first.get(), second.get()}, {BIGINT(), VARCHAR()}, 16),
@@ -151,9 +157,9 @@ TEST_F(HiveBucketPruningTest, multipleColumns) {
   // Three columns: (1, 'a', c) hashes to 31 * 128 + c = 3968 + c, and
   // (2, 'a', c) to 31 * 159 + c = 4929 + c.
   {
-    auto first = exec::in({1, 2});
-    auto second = exec::equal("a");
-    auto third = exec::in({0, 5});
+    auto first = common::Filter::in({1, 2});
+    auto second = common::Filter::equal("a");
+    auto third = common::Filter::in({0, 5});
     EXPECT_THAT(
         HiveBucketPruning::buckets(
             {first.get(), second.get(), third.get()},
@@ -165,8 +171,8 @@ TEST_F(HiveBucketPruningTest, multipleColumns) {
   // The bucket depends on the order of the columns: (2, 'a') hashes to
   // 31 * 2 + 97 = 159, and ('a', 2) to 31 * 97 + 2 = 3009.
   {
-    auto number = exec::equal(2);
-    auto string = exec::equal("a");
+    auto number = common::Filter::equal(2);
+    auto string = common::Filter::equal("a");
     EXPECT_THAT(
         HiveBucketPruning::buckets(
             {number.get(), string.get()}, {BIGINT(), VARCHAR()}, 16),
@@ -191,14 +197,14 @@ TEST_F(HiveBucketPruningTest, noRows) {
 
   // A filter that allows no value of the column's type.
   EXPECT_THAT(
-      buckets(*exec::greaterThanOrEqual(200), TINYINT(), 4),
+      buckets(*common::Filter::greaterThanOrEqual(200), TINYINT(), 4),
       testing::Optional(testing::IsEmpty()));
 }
 
 TEST_F(HiveBucketPruningTest, notNarrowed) {
   // A bucket column without a filter.
   {
-    auto filter = exec::equal(1);
+    auto filter = common::Filter::equal(1);
     EXPECT_EQ(
         HiveBucketPruning::buckets(
             {filter.get(), nullptr}, {BIGINT(), BIGINT()}, 4),
@@ -208,25 +214,27 @@ TEST_F(HiveBucketPruningTest, notNarrowed) {
   // A filter that passes NULL: the bucket of NULL may not be among the buckets
   // of the filter's values.
   EXPECT_EQ(
-      buckets(*exec::equal(1, /*nullAllowed=*/true), BIGINT(), 4),
+      buckets(*common::Filter::equal(1, /*nullAllowed=*/true), BIGINT(), 4),
       std::nullopt);
 
   // A range and a value list over the limit.
   EXPECT_EQ(
       buckets(
-          *exec::between(0, HiveBucketPruning::kMaxCombinations), BIGINT(), 4),
+          *common::Filter::between(0, HiveBucketPruning::kMaxCombinations),
+          BIGINT(),
+          4),
       std::nullopt);
   {
     std::vector<int64_t> values;
     for (auto i = 0; i <= HiveBucketPruning::kMaxCombinations; ++i) {
       values.push_back(i * 2);
     }
-    EXPECT_EQ(buckets(*exec::in(values), BIGINT(), 4), std::nullopt);
+    EXPECT_EQ(buckets(*common::Filter::in(values), BIGINT(), 4), std::nullopt);
   }
 
   // Combinations over the limit, though each column's values are within it.
   {
-    auto filter = exec::between(1, 200);
+    auto filter = common::Filter::between(1, 200);
     EXPECT_EQ(
         HiveBucketPruning::buckets(
             {filter.get(), filter.get()}, {BIGINT(), BIGINT()}, 4),
@@ -234,16 +242,21 @@ TEST_F(HiveBucketPruningTest, notNarrowed) {
   }
 
   // Filters whose values can't be listed.
-  EXPECT_EQ(buckets(*exec::greaterThanOrEqual(0), BIGINT(), 4), std::nullopt);
-  EXPECT_EQ(buckets(*exec::between("a", "b"), VARCHAR(), 4), std::nullopt);
-  EXPECT_EQ(buckets(*exec::betweenDouble(1.0, 1.0), DOUBLE(), 4), std::nullopt);
+  EXPECT_EQ(
+      buckets(*common::Filter::greaterThanOrEqual(0), BIGINT(), 4),
+      std::nullopt);
+  EXPECT_EQ(
+      buckets(*common::Filter::between("a", "b"), VARCHAR(), 4), std::nullopt);
+  EXPECT_EQ(
+      buckets(*common::Filter::betweenDouble(1.0, 1.0), DOUBLE(), 4),
+      std::nullopt);
 }
 
 TEST_F(HiveBucketPruningTest, allowedBuckets) {
   const auto makeProperty = [](HiveBucketProperty::Kind kind) {
     return HiveBucketProperty(kind, 4, {"c0"}, {BIGINT()}, /*sortedBy=*/{});
   };
-  const auto filter = exec::in({1, 6, 9});
+  const auto filter = common::Filter::in({1, 6, 9});
 
   // A flag per bucket, set for the buckets that buckets() returns: 1 and 2.
   EXPECT_THAT(

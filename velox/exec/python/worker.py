@@ -1086,14 +1086,25 @@ def _result_batch(functions: list[Function], outcomes: list[Outcome]) -> pa.Reco
 # Serving.
 
 
+def _peak_memory_bytes(usage: resource.struct_rusage) -> int:
+    """Returns the worker process's peak resident memory."""
+    if sys.platform == "darwin":
+        return usage.ru_maxrss
+    # On Linux, ru_maxrss keeps the peak of the image exec replaced: the
+    # parent's, as the worker is started by vfork. VmHWM starts at exec.
+    with open("/proc/self/status") as status:
+        for line in status:
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) * 1024
+    return usage.ru_maxrss * 1024
+
+
 def _process_stats() -> dict[str, float | int]:
     """Returns the worker process's CPU time and peak resident memory."""
     usage = resource.getrusage(resource.RUSAGE_SELF)
-    # ru_maxrss is in kilobytes on Linux and in bytes on macOS.
-    scale = 1 if sys.platform == "darwin" else 1024
     return {
         "cpuSeconds": usage.ru_utime + usage.ru_stime,
-        "peakMemoryBytes": usage.ru_maxrss * scale,
+        "peakMemoryBytes": _peak_memory_bytes(usage),
     }
 
 

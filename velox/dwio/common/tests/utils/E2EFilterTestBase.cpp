@@ -972,7 +972,7 @@ void E2EFilterTestBase::testMetadataFilter() {
   testMetadataFilterImpl(
       batches,
       common::Subfield("a"),
-      exec::greaterThanOrEqual(1),
+      Filter::greaterThanOrEqual(1),
       &evaluator,
       "a >= 9 or not (a < 4 and b.c >= 2)",
       [](int64_t a, int64_t c) {
@@ -1132,7 +1132,7 @@ void E2EFilterTestBase::testSubfieldsPruning() {
     requiredB.push_back(i);
   }
   auto specB = spec->addFieldRecursively("b", *MAP(BIGINT(), BIGINT()), 1);
-  specB->setFilter(exec::isNotNull());
+  specB->setFilter(Filter::isNotNull());
   specB->childByName(common::ScanSpec::kMapKeysFieldName)
       ->setFilter(common::createBigintValues(requiredB, false));
   spec->addFieldRecursively("c", *ARRAY(BIGINT()), 2)

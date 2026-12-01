@@ -18,6 +18,7 @@
 #include "velox/connectors/paimon/aggregate/BitmapAggregators.h"
 #include "velox/connectors/paimon/aggregate/CollectionAggregators.h"
 #include "velox/connectors/paimon/aggregate/PickAggregators.h"
+#include "velox/connectors/paimon/aggregate/SketchAggregators.h"
 #include "velox/connectors/paimon/aggregate/ValueAggregators.h"
 
 namespace facebook::velox::connector::paimon {
@@ -78,16 +79,7 @@ std::unique_ptr<PaimonFieldAggregator> createAggregator(
           aggregate::createBitmapAggregator(function, column, type)) {
     return aggregator;
   }
-  for (const auto* name :
-       {PaimonAggregateFunction::kHllSketch,
-        PaimonAggregateFunction::kThetaSketch}) {
-    if (function == name) {
-      VELOX_NYI(
-          "Paimon merge-on-read does not support the aggregate function: {}",
-          function);
-    }
-  }
-  VELOX_USER_FAIL("Unknown Paimon aggregate function: {}", function);
+  return aggregate::createSketchAggregator(function, column, type);
 }
 
 } // namespace
