@@ -573,7 +573,7 @@ const cudf::ast::expression& compareTimestampTicks(
           T{typename T::duration{static_cast<typename T::rep>(ticks)}},
           true,
           stream,
-          mr));
+          withTempMr(mr)));
   stream.sync();
   auto const& literal = tree.push(
       cudf::ast::literal{

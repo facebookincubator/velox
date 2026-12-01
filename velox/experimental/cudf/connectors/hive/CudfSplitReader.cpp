@@ -161,7 +161,7 @@ std::unique_ptr<cudf::column> castTimestampColumns(
   if (cudf::is_timestamp(column->type()) &&
       column->type().id() != cudf::type_id::TIMESTAMP_DAYS) {
     if (column->type() != target) {
-      return cudf::cast(column->view(), target, stream, mr);
+      return cudf::cast(column->view(), target, stream, withTempMr(mr));
     }
   } else if (column->num_children() > 0) {
     return rebuildWithTransformedChildren(

@@ -275,7 +275,7 @@ void CudfEqualityDeleteFileReader::applyDeletes(
           key.type().id() != cudf::type_id::TIMESTAMP_DAYS &&
           key.type() != *timestampType) {
         timestampKeys.push_back(
-            cudf::cast(key, *timestampType, stream, get_temp_mr()));
+            cudf::cast(key, *timestampType, stream, tempMrs()));
         key = timestampKeys.back()->view();
       }
     }

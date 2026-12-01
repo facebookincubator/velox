@@ -1922,14 +1922,13 @@ TEST_F(TableScanTest, timestampStatsFilterIoPruning) {
   }
   writeToFile(file->getPath(), groups);
   for (const bool impossible : {false, true}) {
-    auto filters =
-        common::test::SubfieldFiltersBuilder()
-            .add(
-                "ts",
-                impossible ? facebook::velox::exec::equal(Timestamp(3, 1))
-                           : facebook::velox::exec::between(
-                                 Timestamp(3, 0), Timestamp(4, 0)))
-            .build();
+    auto filters = common::test::SubfieldFiltersBuilder()
+                       .add(
+                           "ts",
+                           impossible ? common::Filter::equal(Timestamp(3, 1))
+                                      : common::Filter::between(
+                                            Timestamp(3, 0), Timestamp(4, 0)))
+                       .build();
     const auto metrics = readParquetWithStatsFilter(
         file->getPath(), rowType, filters, true, config.timestampUnit);
     EXPECT_EQ(metrics.inputRowGroups, 3);
@@ -2436,8 +2435,9 @@ TEST_F(TableScanTest, mixedDecimalTimestampFilter) {
           .assertResults(expected);
   const auto planStats = toPlanStats(task->taskStats());
   const auto& stats = planStats.at(plan->id()).customStats;
-  ASSERT_TRUE(stats.contains(std::string(TableScan::kPreloadedSplits)));
-  EXPECT_GT(stats.at(std::string(TableScan::kPreloadedSplits)).sum, 0);
+  ASSERT_TRUE(
+      stats.contains(std::string(TableScanStatNames::kPreloadedSplits)));
+  EXPECT_GT(stats.at(std::string(TableScanStatNames::kPreloadedSplits)).sum, 0);
 }
 
 TEST_F(TableScanTest, remainingFilterEligibility) {

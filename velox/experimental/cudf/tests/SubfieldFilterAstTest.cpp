@@ -23,7 +23,6 @@
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
-#include "velox/expression/ExprToSubfieldFilter.h"
 #include "velox/type/Filter.h"
 #include "velox/type/Subfield.h"
 #include "velox/type/tests/SubfieldFiltersBuilder.h"
@@ -1760,8 +1759,8 @@ TEST_F(SubfieldFilterAstTest, timestampNotEqualSpecialization) {
         // Reverse the ranges and nest them with IsNull: only the outer null
         // policy is authoritative, regardless of children or their order.
         std::vector<std::unique_ptr<common::Filter>> ranges;
-        ranges.push_back(exec::greaterThan(excluded, !nullAllowed));
-        ranges.push_back(exec::lessThan(excluded, !nullAllowed));
+        ranges.push_back(common::Filter::greaterThan(excluded, !nullAllowed));
+        ranges.push_back(common::Filter::lessThan(excluded, !nullAllowed));
         std::vector<std::unique_ptr<common::Filter>> outer;
         outer.push_back(
             std::make_unique<common::MultiRange>(
@@ -1781,8 +1780,8 @@ TEST_F(SubfieldFilterAstTest, timestampNotEqualSpecialization) {
       for (const auto endpoint : {Timestamp::min(), Timestamp::max()}) {
         std::vector<std::unique_ptr<common::Filter>> ranges;
         ranges.push_back(
-            endpoint == Timestamp::min() ? exec::greaterThan(endpoint)
-                                         : exec::lessThan(endpoint));
+            endpoint == Timestamp::min() ? common::Filter::greaterThan(endpoint)
+                                         : common::Filter::lessThan(endpoint));
         common::MultiRange filter(std::move(ranges), nullAllowed);
         check(filter, Op::EQUAL, 0);
       }
@@ -1790,10 +1789,10 @@ TEST_F(SubfieldFilterAstTest, timestampNotEqualSpecialization) {
       for (const bool finiteEndpoint : {false, true}) {
         std::vector<std::unique_ptr<common::Filter>> ranges;
         ranges.push_back(
-            finiteEndpoint
-                ? exec::between(Timestamp(-2, 0), Timestamp(-1, 999'999'999))
-                : exec::lessThan(Timestamp(-1, 0)));
-        ranges.push_back(exec::greaterThan(Timestamp(0, 0)));
+            finiteEndpoint ? common::Filter::between(
+                                 Timestamp(-2, 0), Timestamp(-1, 999'999'999))
+                           : common::Filter::lessThan(Timestamp(-1, 0)));
+        ranges.push_back(common::Filter::greaterThan(Timestamp(0, 0)));
         common::MultiRange filter(std::move(ranges), nullAllowed);
         check(filter, Op::NULL_LOGICAL_OR, std::nullopt);
       }
@@ -1839,24 +1838,28 @@ TEST_F(SubfieldFilterAstTest, timestampRange) {
              ticksFromBound(2)})});
 
     std::vector<std::unique_ptr<common::Filter>> filters;
-    filters.push_back(exec::greaterThan(bound));
-    filters.push_back(exec::greaterThanOrEqual(bound));
-    filters.push_back(exec::lessThan(bound, /*nullAllowed=*/true));
-    filters.push_back(exec::lessThanOrEqual(bound));
-    filters.push_back(exec::between(ticksFromBound(-1), ticksFromBound(1)));
-    filters.push_back(exec::equal(bound));
+    filters.push_back(common::Filter::greaterThan(bound));
+    filters.push_back(common::Filter::greaterThanOrEqual(bound));
+    filters.push_back(common::Filter::lessThan(bound, /*nullAllowed=*/true));
+    filters.push_back(common::Filter::lessThanOrEqual(bound));
+    filters.push_back(
+        common::Filter::between(ticksFromBound(-1), ticksFromBound(1)));
+    filters.push_back(common::Filter::equal(bound));
     // Between ticks for coarser units; representable for nanoseconds.
-    filters.push_back(exec::equal(Timestamp(bound.getSeconds(), 1)));
-    filters.push_back(exec::greaterThan(Timestamp(bound.getSeconds(), 1)));
-    filters.push_back(exec::lessThan(Timestamp(bound.getSeconds(), 1)));
+    filters.push_back(common::Filter::equal(Timestamp(bound.getSeconds(), 1)));
+    filters.push_back(
+        common::Filter::greaterThan(Timestamp(bound.getSeconds(), 1)));
+    filters.push_back(
+        common::Filter::lessThan(Timestamp(bound.getSeconds(), 1)));
     // Bounds beyond the range of some units.
-    filters.push_back(exec::between(minSeconds, maxSeconds));
-    filters.push_back(exec::greaterThan(maxSeconds, /*nullAllowed=*/true));
-    filters.push_back(exec::lessThanOrEqual(minSeconds));
-    filters.push_back(exec::between(minSeconds, bound));
+    filters.push_back(common::Filter::between(minSeconds, maxSeconds));
+    filters.push_back(
+        common::Filter::greaterThan(maxSeconds, /*nullAllowed=*/true));
+    filters.push_back(common::Filter::lessThanOrEqual(minSeconds));
+    filters.push_back(common::Filter::between(minSeconds, bound));
     std::vector<std::unique_ptr<common::Filter>> notEqual;
-    notEqual.push_back(exec::lessThan(bound));
-    notEqual.push_back(exec::greaterThan(bound));
+    notEqual.push_back(common::Filter::lessThan(bound));
+    notEqual.push_back(common::Filter::greaterThan(bound));
     filters.push_back(
         std::make_unique<common::MultiRange>(std::move(notEqual), true));
 
@@ -1878,7 +1881,7 @@ TEST_F(SubfieldFilterAstTest, timestampRange) {
   std::vector<std::unique_ptr<cudf::scalar>> scalars;
   EXPECT_THROW(
       createAstFromSubfieldFilter(
-          subfield, *exec::equal(bound), tree, scalars, rowType),
+          subfield, *common::Filter::equal(bound), tree, scalars, rowType),
       VeloxException);
 }
 
