@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "velox/expression/FunctionSignature.h"
 #include "velox/type/Type.h"
 
 namespace facebook::velox::wave {
@@ -43,7 +44,7 @@ struct FunctionKey {
       return false;
     }
     for (auto i = 0; i < types.size(); ++i) {
-      if (!types[i]->kindEquals(types[i])) {
+      if (!types[i]->kindEquals(other.types[i])) {
         return false;
       }
     }
@@ -79,13 +80,65 @@ struct FunctionMetadata {
 
   /// True if needs the WaveShared* for context.
   bool maySetShared{false};
+
+  /// True if the function may return null. The function then takes a
+  /// reference to the result as last argument and returns false for null.
+  bool mayReturnNull{false};
+
+  /// Cost per row in abstract units comparable to FLAGS_ld_cost and
+  /// FLAGS_st_cost, excluding per element cost.
+  int32_t cost{1};
+
+  /// Cost per element (byte for strings) of variable length arguments.
+  int32_t costPerElement{0};
+
+  /// True if allocates variable length results. Takes a VarlenContext as
+  /// first argument.
+  bool allocates{false};
+
+  /// True if gives up on inputs with more than VarlenContext::maxElements
+  /// elements. Takes a VarlenContext as first argument. Requires
+  /// 'parallelText'.
+  bool mayGiveUp{false};
+
+  /// Expected units allocated per row (bytes for strings, elements for
+  /// arrays).
+  int32_t unitsPerRow{0};
+
+  /// Number of nested levels the function allocates. 2 for a result whose
+  /// elements and elements of elements are new, e.g. combinations(). The
+  /// function then allocates from VarlenAllocator::next as well.
+  int32_t allocationLevels{1};
+
+  /// Text of the parallel variant for rows that the thread variant gives up
+  /// on. Same placeholders as the function text. Defines
+  /// 'template <typename Group> void <name>_group(Group& group,
+  /// VarlenContext& context, $R$& result, <args>)' that is called by all
+  /// threads of 'group' for one row and sets 'result' on group.rank() == 0.
+  std::string parallelText;
 };
+
+/// Message code of integer overflow in arithmetic and sums.
+constexpr int32_t kIntegerOverflowMessage = 12;
 
 struct FunctionEntry {
   FunctionMetadata metadata;
   std::string includeLine;
   // Text containing placeholders for argument/return types.
   std::string text;
+};
+
+/// A registration for all argument types that bind to 'signature'.
+struct GenericFunctionEntry {
+  exec::FunctionSignaturePtr signature;
+  FunctionEntry entry;
+};
+
+/// The registration for a FunctionKey and the types bound to the type
+/// variables of its signature, if generic.
+struct FunctionMatch {
+  const FunctionEntry* entry{nullptr};
+  std::vector<std::pair<std::string, TypePtr>> variables;
 };
 
 /// Contains registration for Velox functions on GPU. The key is the name and
@@ -96,6 +149,9 @@ class WaveRegistry {
  public:
   FunctionMetadata metadata(const FunctionKey& key) const;
 
+  /// Returns the metadata of 'key' or nullptr if not registered.
+  const FunctionMetadata* tryMetadata(const FunctionKey& key) const;
+
   // Produces the text to include to the kernel. The return type is resolved at
   // this time, so it does not have to be inferred again and is passed as
   // 'returnType'.
@@ -103,19 +159,50 @@ class WaveRegistry {
       const FunctionKey& key,
       const TypePtr returnType) const;
 
+  /// Returns the parallel variant of 'key' with types substituted. Empty if
+  /// none.
+  std::string makeParallelDefinition(
+      const FunctionKey& key,
+      const TypePtr& returnType) const;
+
+  /// Registers 'text' for 'key'.
   void registerFunction(
       const FunctionKey& key,
       FunctionMetadata& metadata,
       const std::string& includeLine,
       const std::string& text);
 
+  /// Registers 'text' for the argument types that bind to 'signature', e.g.
+  /// concat(array(T), array(T)) -> array(T). Registrations by exact key take
+  /// precedence, then generic ones in registration order. In 'text' and the
+  /// parallel text, $<variable>$ is replaced by the device type bound to a
+  /// type variable, e.g. $T$.
+  void registerGeneric(
+      const std::string& name,
+      exec::FunctionSignaturePtr signature,
+      const FunctionMetadata& metadata,
+      const std::string& includeLine,
+      const std::string& text);
+
   bool registerMessage(int32_t key, std::string message);
+
+  /// Returns the keys of the registrations by exact argument types.
+  std::vector<FunctionKey> exactKeys() const;
+
+  /// Returns the names and signatures of the registrations with type
+  /// variables.
+  std::vector<std::pair<std::string, exec::FunctionSignaturePtr>>
+  genericSignatures() const;
 
   std::string message(int32_t key);
 
  private:
+  // Returns the exact or generic registration for 'key'. 'entry' is nullptr
+  // if none.
+  FunctionMatch find(const FunctionKey& key) const;
+
   folly::F14FastMap<FunctionKey, FunctionEntry> data_;
-  folly::F14FastMap<int32_t, std::string> messages_;
+  folly::F14FastMap<std::string, std::vector<GenericFunctionEntry>> generic_;
 };
 
 } // namespace facebook::velox::wave

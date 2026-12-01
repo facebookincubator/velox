@@ -48,6 +48,13 @@ DEFINE_int32(
 
 DEFINE_bool(cuda_ptx, false, "Compile to ptx instead of cubin");
 
+DEFINE_bool(
+    cuda_fmad,
+    false,
+    "Let NVRTC contract a multiply and an add into one fused multiply-add. "
+    "Off by default, so that floating point results are the same as on CPU, "
+    "which rounds after each operation.");
+
 #ifndef VELOX_OSS_BUILD
 #include "velox/facebook/NvrtcUtil.h"
 #endif
@@ -292,6 +299,9 @@ void ensureInit() {
       "} \n";
 
   waveNvrtcFlags.push_back("-std=c++17");
+  if (!FLAGS_cuda_fmad) {
+    waveNvrtcFlags.push_back("--fmad=false");
+  }
   if (FLAGS_cuda_O) {
     char str[10];
     sprintf(str, "-O%d", FLAGS_cuda_O);

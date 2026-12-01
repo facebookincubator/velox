@@ -138,6 +138,64 @@ class WaveVector {
     return nulls_;
   }
 
+  /// Keeps 'buffer' alive with 'this'. Used for the bytes of non-inline
+  /// strings copied from host.
+  void addStringBuffer(WaveBufferPtr buffer) {
+    stringBuffers_.push_back(std::move(buffer));
+  }
+
+  /// Allocates the per row child overrides of an ARRAY or MAP vector that is
+  /// written by expressions. See Operand::childOverride.
+  void ensureOverrides();
+
+  /// Makes the field vectors of a ROW vector that is written by expressions,
+  /// with the size of 'this'. Fields that are arrays or maps get child
+  /// overrides, fields that are structs get their fields.
+  void ensureFields();
+
+  /// Prepares the allocators of a variable length result for a launch. If
+  /// 'isRetry' is false, resets the allocation and outcome and makes sure
+  /// each level has an installment for at least 'unitsPerRow' units per row.
+  /// If 'isRetry' is true, keeps the state of the previous launch. Level 0
+  /// allocates the bytes or elements of the rows, level 1 those of the
+  /// elements of the rows and so on, 'numLevels' levels. A result that only
+  /// references its inputs below the top level has one level, e.g. concat of
+  /// arrays of arrays. A function that gives up but allocates nothing has one
+  /// level for the give up state.
+  void prepareVarlen(int64_t unitsPerRow, bool isRetry, int32_t numLevels);
+
+  /// Adds an installment of at least 'units' units to 'level' and makes it
+  /// the level's allocation target. Called on host between launches.
+  void addInstallment(int32_t level, int64_t units);
+
+  /// Adds an installment to each level that rows did not fit in during the
+  /// last launch, large enough for these rows. Returns true if any.
+  bool growVarlen();
+
+  /// True if rows gave up or did not fit at any level in the last launch.
+  bool varlenNeedsRetry() const;
+
+  /// Installments added to variable length results in the process. For
+  /// tests.
+  static int64_t numVarlenInstallments();
+
+  /// Clears the outcome counters of the allocators before a retry.
+  void clearVarlenOutcome();
+
+  /// Adds the units allocated in the current installments since the last
+  /// call to numVarlenUnitsAllocated(). Attempts that did not fit and space
+  /// left unused because another level did not fit are not counted. Called
+  /// on host between launches.
+  void countVarlenUnits();
+
+  /// Units allocated by all variable length results in the process. For
+  /// tests.
+  static int64_t numVarlenUnitsAllocated();
+
+  /// The allocator of 'level' of a variable length result, nullptr if none.
+  /// Level 0 has the row states and is the one in Operand::varlen.
+  VarlenAllocator* varlen(int32_t level = 0) const;
+
   /// Returns a Velox vector giving a view on device side data. The device
   /// buffers stay live while referenced by Velox. If there is a selection,
   /// numBlocks is the number of kBlockSize blocks the vector was allocated for,
@@ -164,6 +222,14 @@ class WaveVector {
       memory::MemoryPool* pool,
       int32_t size,
       const std::vector<bool>* selected = nullptr);
+
+  // Returns a Velox vector of the first 'size' rows copied from device by
+  // reading the Operand of 'this'. Handles child overrides and string
+  // results in several buffers.
+  VectorPtr copyToVelox(
+      memory::MemoryPool* pool,
+      int32_t size,
+      const std::vector<bool>* selected);
 
   // Returns a view on the null flags of the first 'size' rows as a bitmap.
   // The flags are converted to bits in place.
@@ -209,6 +275,59 @@ class WaveVector {
 
   // Members of a array/map/struct vector.
   std::vector<std::unique_ptr<WaveVector>> children_;
+
+  // Buffers referenced by non-inline strings in 'values_'.
+  std::vector<WaveBufferPtr> stringBuffers_;
+
+  // Operands of 'children_', pointed to by Operand::children.
+  mutable WaveBufferPtr childOperands_;
+
+  // Per row Operand* for Operand::childOverride. nullptr if not written by
+  // expressions.
+  WaveBufferPtr overrides_;
+
+  // Allocation state of one level of a variable length result.
+  struct VarlenLevel {
+    // The type whose bytes or elements the level allocates.
+    const Type* type{nullptr};
+
+    // VarlenAllocator, for level 0 followed by row states, give up rows and
+    // their work.
+    WaveBufferPtr allocator;
+
+    // Buffers of the installments, including the element Operands of arrays
+    // and maps.
+    std::vector<WaveBufferPtr> installments;
+
+    // Index in 'installments' of the first buffer of the current
+    // installment.
+    int32_t currentInstallment{0};
+
+    // Units used per row in the last batch, for sizing the first installment
+    // of the next batch.
+    double lastUnitsPerRow{0};
+
+    // Units of the current installment already added by countVarlenUnits().
+    int64_t unitsCounted{0};
+  };
+
+  // Makes 'numLevels' levels for the current size.
+  void setupVarlenLevels(int32_t numLevels);
+
+  // Sets up 'op' as 'units' rows of 'type' in new buffers added to
+  // 'buffers'. Rows of arrays and maps reference their elements through
+  // Operand::childOverride, rows of structs have their fields.
+  void allocateElements(
+      const Type& type,
+      int64_t units,
+      Operand& op,
+      std::vector<WaveBufferPtr>& buffers);
+
+  std::vector<VarlenLevel> varlenLevels_;
+
+  // Number of rows covered by the row states of level 0.
+  int32_t varlenRows_{0};
+
   bool notNull_{false};
 };
 

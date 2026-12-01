@@ -39,14 +39,15 @@ void AggregateGenerator::loadArgs(
       beginArgs = i + 1;
     }
   }
+  // A call in the args that raises an error jumps to the label after them.
   auto syncLabel = state.nextSyncLabel();
-  state.newSyncLabel();
   for (auto i = beginArgs; i < endArgs; ++i) {
     const_cast<KernelStep*>(probe.inlinedUpdates[i])
         ->generateMain(state, syncLabel);
   }
   state.ensureOperand(update.args[0]);
   state.generated() << fmt::format("  sync{}: ;\n", syncLabel);
+  state.newSyncLabel();
 }
 
 void maybeEnterCheck(std::stringstream& out, int32_t ord) {
