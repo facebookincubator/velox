@@ -64,7 +64,12 @@ EncodingSelectionPolicyCreator fallbackPolicyCreator() {
 }
 
 std::unique_ptr<EncodingSelectionPolicy<std::string_view>> fsstPolicy() {
+  // Pins both nested slots of FSST: the compressed lengths and the decoded
+  // lengths.
   std::vector<std::optional<const EncodingLayout>> children;
+  children.emplace_back(
+      EncodingLayout{
+          EncodingType::FixedBitWidth, {}, CompressionType::Uncompressed});
   children.emplace_back(
       EncodingLayout{
           EncodingType::FixedBitWidth, {}, CompressionType::Uncompressed});
@@ -185,6 +190,10 @@ class BenchmarkStringVisitor {
 
   vector_size_t currentRow() const {
     return rowAt(rowIndex_);
+  }
+
+  vector_size_t rowIndex() const {
+    return rowIndex_;
   }
 
   // Records one decoded value and advances to the next selected row.
@@ -952,6 +961,10 @@ class RangeBenchmarkVisitor {
   }
   auto currentRow() const {
     return rows_[rowIndex_];
+  }
+
+  vector_size_t rowIndex() const {
+    return static_cast<vector_size_t>(rowIndex_);
   }
   bool allowNulls() const {
     return false;

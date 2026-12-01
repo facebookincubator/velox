@@ -134,7 +134,7 @@ TEST_P(SerializerTest, validatesHybridFlatMapColumnConfiguration) {
           },
           type,
           pool_.get()),
-      "Hybrid FlatMap column 'missing' does not exist");
+      "Hybrid FlatMap column does not exist: missing");
 
   NIMBLE_ASSERT_USER_THROW(
       std::make_unique<Serializer>(
@@ -153,7 +153,7 @@ TEST_P(SerializerTest, validatesHybridFlatMapColumnConfiguration) {
           },
           type,
           pool_.get()),
-      "cannot use both FlatMap and hybrid FlatMap options");
+      "cannot use both FlatMap and Hybrid FlatMap options");
 
   const auto scalarType = velox::ROW({{"features", velox::BIGINT()}});
   NIMBLE_ASSERT_USER_THROW(
@@ -172,7 +172,7 @@ TEST_P(SerializerTest, validatesHybridFlatMapColumnConfiguration) {
           },
           scalarType,
           pool_.get()),
-      "Hybrid FlatMap column 'features' must be a MAP");
+      "Hybrid FlatMap column must be a MAP: features");
 }
 
 TEST_P(SerializerTest, hybridFlatMapSerializesDefaultFeature) {

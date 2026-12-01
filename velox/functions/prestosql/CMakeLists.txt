@@ -64,6 +64,7 @@ velox_add_library(
   Split.cpp
   SplitToMap.cpp
   StringFunctions.cpp
+  SubfieldFilterParser.cpp
   Subscript.cpp
   TimeIntervalYearMonth.cpp
   ToUtf8.cpp
@@ -142,6 +143,7 @@ velox_add_library(
   SplitToMap.h
   SplitToMultiMap.h
   StringFunctions.h
+  SubfieldFilterParser.h
   TDigestFunctions.h
   TimeIntervalYearMonth.h
   URIParser.h

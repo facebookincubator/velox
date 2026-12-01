@@ -37,7 +37,12 @@ if(NOT TARGET gflags::gflags)
   endforeach()
 endif()
 
-add_executable(nimble_encoding_fuzzer_tests EncodingFuzzerTest.cpp EncodingFuzzer.h)
+add_executable(
+  nimble_encoding_fuzzer_tests
+  EncodingFuzzerTest.cpp
+  EncodingFuzzer.h
+  FsstDecodedLengthsFuzzer.h
+)
 
 add_executable(nimble_fsst_reader_fuzzer_tests FsstReaderFuzzerTest.cpp)
 
@@ -79,6 +84,7 @@ target_compile_definitions(
 target_link_libraries(
   nimble_encoding_fuzzer_tests
   nimble_encodings_tests_utils
+  nimble_random_encoding_selection_policy
   nimble_encodings
   nimble_common
   gtest

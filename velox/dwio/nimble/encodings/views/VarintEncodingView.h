@@ -45,6 +45,22 @@ class VarintEncodingView final : public TypedEncodingView<T> {
       : TypedEncodingView<T>{data, pool, options},
         values_{this->template getVectorBuffer<physicalType>()} {
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::Varint);
+    bind(data);
+  }
+
+  ~VarintEncodingView() override {
+    this->releaseVectorBuffer(values_);
+  }
+
+ private:
+  bool rebindImpl(std::string_view data) final {
+    bind(data);
+    return true;
+  }
+
+  // Checks the payload of 'data', the encoding that the view is created over
+  // or rebound to, and decodes every value with cacheEncodingView.
+  void bind(std::string_view data) {
     // Decoders read each varint up to its last byte, so a non-empty payload
     // must follow the baseline and end with one.
     NIMBLE_CHECK_FILE_GE(
@@ -59,6 +75,7 @@ class VarintEncodingView final : public TypedEncodingView<T> {
           "Varint payload is truncated");
     }
     if (!this->options_.cacheEncodingView) {
+      values_.clear();
       return;
     }
     auto encoding = createDecoder();
@@ -66,11 +83,6 @@ class VarintEncodingView final : public TypedEncodingView<T> {
     encoding->materialize(this->rowCount_, values_.data());
   }
 
-  ~VarintEncodingView() override {
-    this->releaseVectorBuffer(values_);
-  }
-
- private:
   std::unique_ptr<Encoding> createDecoder() const {
     auto noStringBufferFactory = [](uint32_t) -> void* { return nullptr; };
     auto encoding = EncodingFactory().create(

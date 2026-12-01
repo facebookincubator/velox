@@ -268,7 +268,8 @@ class SelectiveNimbleIndexReader : public velox::dwio::common::IndexReader {
   // Adapts the output type for column reader construction. For
   // flatmap-as-struct columns (where outputType has ROW but the file has MAP),
   // replaces ROW with the file's MAP type so the column reader knows the
-  // physical format.
+  // physical format. Appends the columns that the scan spec reads only for
+  // their filters, with their file types.
   static velox::RowTypePtr adaptOutputTypeForReader(
       const velox::RowTypePtr& outputType,
       const velox::RowTypePtr& fileType,
@@ -287,7 +288,8 @@ class SelectiveNimbleIndexReader : public velox::dwio::common::IndexReader {
 
   // The file-facing output type. For flatmap-as-struct columns, ROW types
   // are replaced with the file's MAP types so the column reader knows the
-  // physical format. Used for column reader construction.
+  // physical format, and the columns read only for filters follow the output
+  // columns. Used for column reader construction.
   const velox::RowTypePtr fileOutputType_;
 
   const ClusterIndexBase* const clusterIndex_;

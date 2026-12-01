@@ -42,6 +42,7 @@ using Subfield = velox::common::Subfield;
 using testing::ElementsAre;
 using testing::FieldsAre;
 using testing::IsEmpty;
+using testing::IsSupersetOf;
 using testing::Optional;
 
 namespace {
@@ -378,18 +379,52 @@ TEST(SchemaUtilsTest, convertSlidingWindowArrayToVelox) {
       velox::TypeKind::BIGINT, veloxType->asArray().elementType()->kind());
 }
 
-TEST(SchemaUtilsTest, projectSlidingWindowArrayUnsupported) {
+TEST(SchemaUtilsTest, projectSlidingWindowArray) {
   {
+    // A top-level column keeps its kind and its offsets, lengths and elements
+    // streams. The offsets and lengths are barrier streams.
     SchemaBuilder schemaBuilder;
     NIMBLE_SCHEMA(
         schemaBuilder,
-        NIMBLE_ROW({{"swa", NIMBLE_SLIDINGWINDOWARRAY(NIMBLE_BIGINT())}}));
+        NIMBLE_ROW({
+            {"id", NIMBLE_BIGINT()},
+            {"swa", NIMBLE_SLIDINGWINDOWARRAY(NIMBLE_BIGINT())},
+        }));
     const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
-    NIMBLE_ASSERT_THROW(
-        buildProjectedNimbleType(source.get(), makeSubfields({"swa"})),
-        "Projection of SlidingWindowArray data is not supported");
+    const auto projection =
+        buildProjectedNimbleType(source.get(), makeSubfields({"swa"}));
+    const auto& row = projection.nimbleType->asRow();
+    ASSERT_EQ(row.childrenCount(), 1);
+    EXPECT_EQ(row.nameAt(0), "swa");
+    ASSERT_EQ(row.childAt(0)->kind(), Kind::SlidingWindowArray);
+    EXPECT_EQ(
+        row.childAt(0)
+            ->asSlidingWindowArray()
+            .elements()
+            ->asScalar()
+            .scalarDescriptor()
+            .scalarKind(),
+        ScalarKind::Int64);
+    const auto& sourceRow = source->asRow();
+    const auto& sourceArray = sourceRow.childAt(1)->asSlidingWindowArray();
+    EXPECT_THAT(
+        projection.streamOffsets,
+        ElementsAre(
+            sourceRow.nullsDescriptor().offset(),
+            sourceArray.offsetsDescriptor().offset(),
+            sourceArray.lengthsDescriptor().offset(),
+            sourceArray.elements()->asScalar().scalarDescriptor().offset()));
+    EXPECT_THAT(
+        projection.barrierStreams, ElementsAre(true, true, true, false));
+    EXPECT_EQ(
+        projectionStreamOffsets(
+            *projection.nimbleType, /*stringStreams=*/nullptr)
+            .size(),
+        projection.streamOffsets.size());
   }
   {
+    // The arrays under every FlatMap key, missing keys included, are
+    // SlidingWindowArray.
     SchemaBuilder schemaBuilder;
     test::FlatMapChildAdder featuresAdder;
     NIMBLE_SCHEMA(
@@ -403,12 +438,69 @@ TEST(SchemaUtilsTest, projectSlidingWindowArrayUnsupported) {
         }));
     featuresAdder.addChild("a");
     const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+    const auto projection = buildProjectedNimbleType(
+        source.get(), makeSubfields({"features[\"a\"]", "features[\"b\"]"}));
+    const auto& features =
+        projection.nimbleType->asRow().childAt(0)->asFlatMap();
+    ASSERT_EQ(features.childrenCount(), 2);
+    EXPECT_EQ(features.nameAt(0), "a");
+    EXPECT_EQ(features.childAt(0)->kind(), Kind::SlidingWindowArray);
+    EXPECT_EQ(features.nameAt(1), "b");
+    EXPECT_EQ(features.childAt(1)->kind(), Kind::SlidingWindowArray);
+    const auto& sourceRow = source->asRow();
+    const auto& sourceFeatures = sourceRow.childAt(0)->asFlatMap();
+    const auto& sourceArray = sourceFeatures.childAt(0)->asSlidingWindowArray();
+    EXPECT_THAT(
+        projection.streamOffsets,
+        ElementsAre(
+            sourceRow.nullsDescriptor().offset(),
+            sourceFeatures.nullsDescriptor().offset(),
+            sourceArray.offsetsDescriptor().offset(),
+            sourceArray.lengthsDescriptor().offset(),
+            sourceArray.elements()->asScalar().scalarDescriptor().offset(),
+            sourceFeatures.inMapDescriptorAt(0).offset(),
+            // Missing key b: offsets, lengths, elements, and in-map.
+            UINT32_MAX,
+            UINT32_MAX,
+            UINT32_MAX,
+            UINT32_MAX));
+    EXPECT_EQ(
+        projectionStreamOffsets(
+            *projection.nimbleType, /*stringStreams=*/nullptr)
+            .size(),
+        projection.streamOffsets.size());
+  }
+}
+
+TEST(SchemaUtilsTest, projectNestedEncodedTypeFails) {
+  // The writer encodes every array or map of a listed column, but a projection
+  // encodes only the column itself or the values of a FlatMap column.
+  constexpr std::string_view kError{
+      "Projection of a nested ArrayWithOffsets, SlidingWindowArray or "
+      "SlidingWindowMap is not supported"};
+  {
+    // An ArrayWithOffsets in a Row field fails the column, even when the
+    // projected subfield leaves it out.
+    SchemaBuilder schemaBuilder;
+    NIMBLE_SCHEMA(
+        schemaBuilder,
+        NIMBLE_ROW({
+            {"session",
+             NIMBLE_ROW({
+                 {"id", NIMBLE_BIGINT()},
+                 {"tags", NIMBLE_OFFSETARRAY(NIMBLE_BIGINT())},
+             })},
+        }));
+    const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
     NIMBLE_ASSERT_THROW(
-        buildProjectedNimbleType(
-            source.get(), makeSubfields({"features[\"a\"]"})),
-        "Projection of SlidingWindowArray data is not supported");
+        buildProjectedNimbleType(source.get(), makeSubfields({"session"})),
+        kError);
+    NIMBLE_ASSERT_THROW(
+        buildProjectedNimbleType(source.get(), makeSubfields({"session.id"})),
+        kError);
   }
   {
+    // A SlidingWindowArray in a Row field.
     SchemaBuilder schemaBuilder;
     NIMBLE_SCHEMA(
         schemaBuilder,
@@ -422,12 +514,65 @@ TEST(SchemaUtilsTest, projectSlidingWindowArrayUnsupported) {
     const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
     NIMBLE_ASSERT_THROW(
         buildProjectedNimbleType(source.get(), makeSubfields({"session"})),
-        "Projection of SlidingWindowArray data is not supported");
-    // The projected subfield leaves the SlidingWindowArray out, and the
-    // projection still fails, since its column holds one.
+        kError);
+  }
+  {
+    // A SlidingWindowMap in a Row field.
+    SchemaBuilder schemaBuilder;
+    NIMBLE_SCHEMA(
+        schemaBuilder,
+        NIMBLE_ROW({
+            {"session",
+             NIMBLE_ROW({
+                 {"id", NIMBLE_BIGINT()},
+                 {"scores",
+                  NIMBLE_SLIDINGWINDOWMAP(NIMBLE_STRING(), NIMBLE_BIGINT())},
+             })},
+        }));
+    const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
     NIMBLE_ASSERT_THROW(
-        buildProjectedNimbleType(source.get(), makeSubfields({"session.id"})),
-        "Projection of SlidingWindowArray data is not supported");
+        buildProjectedNimbleType(source.get(), makeSubfields({"session"})),
+        kError);
+  }
+  {
+    // An ArrayWithOffsets in the Row values of a FlatMap, for a present key
+    // and for a missing key, which projects the value type of the first key.
+    SchemaBuilder schemaBuilder;
+    test::FlatMapChildAdder featuresAdder;
+    NIMBLE_SCHEMA(
+        schemaBuilder,
+        NIMBLE_ROW({
+            {"features",
+             NIMBLE_FLATMAP(
+                 String,
+                 NIMBLE_ROW({{"tags", NIMBLE_OFFSETARRAY(NIMBLE_BIGINT())}}),
+                 featuresAdder)},
+        }));
+    featuresAdder.addChild("a");
+    const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+    NIMBLE_ASSERT_THROW(
+        buildProjectedNimbleType(
+            source.get(), makeSubfields({"features[\"a\"]"})),
+        kError);
+    NIMBLE_ASSERT_THROW(
+        buildProjectedNimbleType(
+            source.get(), makeSubfields({"features[\"b\"]"})),
+        kError);
+  }
+  {
+    // An ArrayWithOffsets in the values of a SlidingWindowMap column.
+    SchemaBuilder schemaBuilder;
+    NIMBLE_SCHEMA(
+        schemaBuilder,
+        NIMBLE_ROW({
+            {"scores",
+             NIMBLE_SLIDINGWINDOWMAP(
+                 NIMBLE_STRING(), NIMBLE_OFFSETARRAY(NIMBLE_BIGINT()))},
+        }));
+    const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+    NIMBLE_ASSERT_THROW(
+        buildProjectedNimbleType(source.get(), makeSubfields({"scores"})),
+        kError);
   }
 }
 
@@ -709,30 +854,106 @@ TEST(SchemaUtilsTest, projectionStreamOffsets) {
   const auto& attributes = root.childAt(4)->asMap();
   const auto& properties = root.childAt(5)->asSlidingWindowMap();
   const auto& features = root.childAt(6)->asFlatMap();
-  EXPECT_THAT(
-      projectionStreamOffsets(*schema),
-      testing::ElementsAre(
-          root.nullsDescriptor().offset(),
-          id.scalarDescriptor().offset(),
-          createdAt.microsDescriptor().offset(),
-          createdAt.nanosDescriptor().offset(),
-          items.lengthsDescriptor().offset(),
-          items.elements()->asScalar().scalarDescriptor().offset(),
-          tags.offsetsDescriptor().offset(),
-          tags.lengthsDescriptor().offset(),
-          tags.elements()->asScalar().scalarDescriptor().offset(),
-          attributes.lengthsDescriptor().offset(),
-          attributes.keys()->asScalar().scalarDescriptor().offset(),
-          attributes.values()->asScalar().scalarDescriptor().offset(),
-          properties.offsetsDescriptor().offset(),
-          properties.lengthsDescriptor().offset(),
-          properties.keys()->asScalar().scalarDescriptor().offset(),
-          properties.values()->asScalar().scalarDescriptor().offset(),
-          features.nullsDescriptor().offset(),
-          features.childAt(0)->asScalar().scalarDescriptor().offset(),
-          features.inMapDescriptorAt(0).offset(),
-          features.childAt(1)->asScalar().scalarDescriptor().offset(),
-          features.inMapDescriptorAt(1).offset()));
+
+  // Of these streams, only the elements of 'tags' and the keys of 'attributes'
+  // and 'properties' hold strings.
+  const std::vector<bool> expectedStringStreams{
+      /*root nulls=*/false,
+      /*id=*/false,
+      /*created_at micros=*/false,
+      /*created_at nanos=*/false,
+      /*items lengths=*/false,
+      /*items elements=*/false,
+      /*tags offsets=*/false,
+      /*tags lengths=*/false,
+      /*tags elements=*/true,
+      /*attributes lengths=*/false,
+      /*attributes keys=*/true,
+      /*attributes values=*/false,
+      /*properties offsets=*/false,
+      /*properties lengths=*/false,
+      /*properties keys=*/true,
+      /*properties values=*/false,
+      /*features nulls=*/false,
+      /*features a=*/false,
+      /*features a in-map=*/false,
+      /*features b=*/false,
+      /*features b in-map=*/false,
+  };
+
+  // Reporting the streams of strings leaves the offsets unchanged.
+  for (const bool withStringStreams : {false, true}) {
+    SCOPED_TRACE(fmt::format("withStringStreams={}", withStringStreams));
+    std::vector<bool> stringStreams;
+    EXPECT_THAT(
+        projectionStreamOffsets(
+            *schema, withStringStreams ? &stringStreams : nullptr),
+        testing::ElementsAre(
+            root.nullsDescriptor().offset(),
+            id.scalarDescriptor().offset(),
+            createdAt.microsDescriptor().offset(),
+            createdAt.nanosDescriptor().offset(),
+            items.lengthsDescriptor().offset(),
+            items.elements()->asScalar().scalarDescriptor().offset(),
+            tags.offsetsDescriptor().offset(),
+            tags.lengthsDescriptor().offset(),
+            tags.elements()->asScalar().scalarDescriptor().offset(),
+            attributes.lengthsDescriptor().offset(),
+            attributes.keys()->asScalar().scalarDescriptor().offset(),
+            attributes.values()->asScalar().scalarDescriptor().offset(),
+            properties.offsetsDescriptor().offset(),
+            properties.lengthsDescriptor().offset(),
+            properties.keys()->asScalar().scalarDescriptor().offset(),
+            properties.values()->asScalar().scalarDescriptor().offset(),
+            features.nullsDescriptor().offset(),
+            features.childAt(0)->asScalar().scalarDescriptor().offset(),
+            features.inMapDescriptorAt(0).offset(),
+            features.childAt(1)->asScalar().scalarDescriptor().offset(),
+            features.inMapDescriptorAt(1).offset()));
+    if (withStringStreams) {
+      EXPECT_EQ(stringStreams, expectedStringStreams);
+    }
+  }
+}
+
+TEST(SchemaUtilsTest, projectionStreamOffsetsOfStringStreams) {
+  SchemaBuilder schemaBuilder;
+  test::FlatMapChildAdder featuresAdder;
+  NIMBLE_SCHEMA(
+      schemaBuilder,
+      NIMBLE_ROW({
+          {"id", NIMBLE_BIGINT()},
+          {"name", NIMBLE_STRING()},
+          {"payload", NIMBLE_BINARY()},
+          {"tags", NIMBLE_ARRAY(NIMBLE_STRING())},
+          {"attributes", NIMBLE_MAP(NIMBLE_STRING(), NIMBLE_BIGINT())},
+          {"features", NIMBLE_FLATMAP(String, NIMBLE_STRING(), featuresAdder)},
+      }));
+  featuresAdder.addChild("a");
+  const auto schema = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+
+  // Only the values of String and Binary scalars hold strings. Null, length
+  // and in-map streams do not, and the keys of a flat map are no stream.
+  const std::vector<bool> expected{
+      /*root nulls=*/false,
+      /*id=*/false,
+      /*name=*/true,
+      /*payload=*/true,
+      /*tags lengths=*/false,
+      /*tags elements=*/true,
+      /*attributes lengths=*/false,
+      /*attributes keys=*/true,
+      /*attributes values=*/false,
+      /*features nulls=*/false,
+      /*features a=*/true,
+      /*features a in-map=*/false,
+  };
+
+  // Starts from a stale entry, which the call replaces.
+  std::vector<bool> stringStreams{true};
+  const auto streamOffsets = projectionStreamOffsets(*schema, &stringStreams);
+  EXPECT_EQ(stringStreams, expected);
+  EXPECT_EQ(streamOffsets.size(), expected.size());
 }
 
 // The keys that groups holding none lend to a type builder.
@@ -883,6 +1104,48 @@ TEST(SchemaUtilsTest, remapsEveryHybridValueTypeStream) {
       buildProjectedNimbleType(
           nestedSchema.get(), makeSubfields({"features[1]"}), &schemaPool()),
       "Nested FlatMap values are not supported");
+}
+
+TEST(SchemaUtilsTest, hybridProjectionKeepsSlidingWindowArray) {
+  // A Hybrid FlatMap copies its value types from the source, so its
+  // SlidingWindowArray values keep their kind and streams.
+  SchemaBuilder builder{&schemaPool()};
+  auto root = builder.createRowTypeBuilder(1);
+  auto hybridMap = builder.createHybridFlatMapTypeBuilder(
+      ScalarKind::Int64, HybridFlatMap::KeyPresenceMode::kBitmap);
+  const std::vector<std::string> groupKeys{"1"};
+  hybridMap->addGroup(
+      0,
+      groupKeys,
+      test::slidingWindowArray(
+          builder, builder.createScalarTypeBuilder(ScalarKind::Int64)));
+  hybridMap->addGroup(
+      HybridFlatMap::kDefaultGroupId,
+      kNoGroupKeys,
+      test::slidingWindowArray(
+          builder, builder.createScalarTypeBuilder(ScalarKind::Int64)));
+  root->addChild("features", hybridMap);
+  const auto source =
+      SchemaReader::getSchema(builder.schemaNodes(), &schemaPool());
+  const auto projection = buildProjectedNimbleType(
+      source.get(), makeSubfields({"features[1]"}), &schemaPool());
+  const auto& projectedMap =
+      projection.nimbleType->asRow().childAt(0)->asHybridFlatMap();
+  ASSERT_EQ(projectedMap.groupCount(), 1);
+  EXPECT_EQ(
+      projectedMap.groupAt(0).valueType->kind(), Kind::SlidingWindowArray);
+  const auto& sourceArray = source->asRow()
+                                .childAt(0)
+                                ->asHybridFlatMap()
+                                .groupAt(0)
+                                .valueType->asSlidingWindowArray();
+  EXPECT_THAT(
+      projection.streamOffsets,
+      IsSupersetOf({
+          sourceArray.offsetsDescriptor().offset(),
+          sourceArray.lengthsDescriptor().offset(),
+          sourceArray.elements()->asScalar().scalarDescriptor().offset(),
+      }));
 }
 
 TEST(SchemaUtilsTest, hybridProjectionRetainsOnlySelectedGroups) {
@@ -1378,6 +1641,109 @@ TEST(SchemaUtilsTest, projectionDictionaryArray) {
   EXPECT_EQ(
       ScalarKind::Int32,
       scoresArray.elements()->asScalar().scalarDescriptor().scalarKind());
+}
+
+TEST(SchemaUtilsTest, projectionDictionaryArrayFails) {
+  {
+    // The writer accepts only scalar elements.
+    const auto veloxType =
+        velox::ROW("tags", velox::ARRAY(velox::ARRAY(velox::BIGINT())));
+    ColumnEncodings encodings;
+    encodings.dictionaryArrayColumns = {"tags"};
+    NIMBLE_ASSERT_USER_THROW(
+        buildProjectedNimbleType(
+            *veloxType, makeSubfields({"tags"}), encodings),
+        "ArrayWithOffsets and SlidingWindowArray elements must be scalars");
+  }
+  {
+    // The same holds for the arrays under the keys of a FlatMap.
+    const auto veloxType = velox::ROW(
+        "features",
+        velox::MAP(
+            velox::INTEGER(), velox::ARRAY(velox::ARRAY(velox::BIGINT()))));
+    ColumnEncodings encodings;
+    encodings.dictionaryArrayColumns = {"features"};
+    encodings.flatMapColumns = {"features"};
+    NIMBLE_ASSERT_USER_THROW(
+        buildProjectedNimbleType(
+            *veloxType, makeSubfields({"features[1]"}), encodings),
+        "ArrayWithOffsets and SlidingWindowArray elements must be scalars");
+  }
+}
+
+TEST(SchemaUtilsTest, projectionSlidingWindowArray) {
+  // slidingWindowArrayColumns: ARRAY columns and the values of FlatMap columns
+  // become SlidingWindowArray.
+  const auto veloxType = velox::ROW({
+      {"events", velox::ARRAY(velox::BIGINT())},
+      {"features", velox::MAP(velox::INTEGER(), velox::ARRAY(velox::BIGINT()))},
+      {"tags", velox::ARRAY(velox::INTEGER())},
+  });
+  ColumnEncodings encodings;
+  encodings.slidingWindowArrayColumns = {"events", "features"};
+  encodings.flatMapColumns = {"features"};
+
+  const auto projected = buildProjectedNimbleType(
+      *veloxType,
+      makeSubfields({"events", "features[1]", "features[2]", "tags"}),
+      encodings);
+  const auto& row = projected->asRow();
+  ASSERT_EQ(row.childrenCount(), 3);
+  ASSERT_EQ(row.childAt(0)->kind(), Kind::SlidingWindowArray);
+  EXPECT_EQ(
+      row.childAt(0)
+          ->asSlidingWindowArray()
+          .elements()
+          ->asScalar()
+          .scalarDescriptor()
+          .scalarKind(),
+      ScalarKind::Int64);
+  const auto& features = row.childAt(1)->asFlatMap();
+  ASSERT_EQ(features.childrenCount(), 2);
+  EXPECT_EQ(features.childAt(0)->kind(), Kind::SlidingWindowArray);
+  EXPECT_EQ(features.childAt(1)->kind(), Kind::SlidingWindowArray);
+  // tags: plain Array (not in slidingWindowArrayColumns).
+  EXPECT_EQ(row.childAt(2)->kind(), Kind::Array);
+}
+
+TEST(SchemaUtilsTest, projectionSlidingWindowArrayFails) {
+  {
+    // The writer accepts only scalar elements.
+    const auto veloxType =
+        velox::ROW("windows", velox::ARRAY(velox::ARRAY(velox::BIGINT())));
+    ColumnEncodings encodings;
+    encodings.slidingWindowArrayColumns = {"windows"};
+    NIMBLE_ASSERT_USER_THROW(
+        buildProjectedNimbleType(
+            *veloxType, makeSubfields({"windows"}), encodings),
+        "ArrayWithOffsets and SlidingWindowArray elements must be scalars");
+  }
+  {
+    // The same holds for the arrays under the keys of a FlatMap.
+    const auto veloxType = velox::ROW(
+        "features",
+        velox::MAP(
+            velox::INTEGER(), velox::ARRAY(velox::ARRAY(velox::BIGINT()))));
+    ColumnEncodings encodings;
+    encodings.slidingWindowArrayColumns = {"features"};
+    encodings.flatMapColumns = {"features"};
+    NIMBLE_ASSERT_USER_THROW(
+        buildProjectedNimbleType(
+            *veloxType, makeSubfields({"features[1]"}), encodings),
+        "ArrayWithOffsets and SlidingWindowArray elements must be scalars");
+  }
+  {
+    // As in WriterOptions, a column must not be in both lists.
+    const auto veloxType = velox::ROW("events", velox::ARRAY(velox::BIGINT()));
+    ColumnEncodings encodings;
+    encodings.slidingWindowArrayColumns = {"events"};
+    encodings.dictionaryArrayColumns = {"events"};
+    NIMBLE_ASSERT_USER_THROW(
+        buildProjectedNimbleType(
+            *veloxType, makeSubfields({"events"}), encodings),
+        "Column must not be in both dictionaryArrayColumns and "
+        "slidingWindowArrayColumns: events");
+  }
 }
 
 TEST(SchemaUtilsTest, projectionDeduplicatedMap) {
@@ -2487,7 +2853,8 @@ TEST(SchemaUtilsTest, projectionEncodingHintsFlatMapValues) {
           sourceScoreMap.values()->asScalar().scalarDescriptor().offset(),
           sourceScoreMaps.inMapDescriptorAt(0).offset()));
   EXPECT_EQ(
-      projectionStreamOffsets(*projection.nimbleType).size(),
+      projectionStreamOffsets(*projection.nimbleType, /*stringStreams=*/nullptr)
+          .size(),
       projection.streamOffsets.size());
 }
 

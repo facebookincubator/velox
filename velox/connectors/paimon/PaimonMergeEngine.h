@@ -26,7 +26,8 @@ namespace facebook::velox::connector::paimon {
 enum class PaimonMergeEngine {
   /// Keeps the latest row of each key.
   kDeduplicate,
-  /// Keeps the latest non-null value of each column.
+  /// Keeps the latest non-null value of each column, or the values of the
+  /// latest rows of each sequence group.
   kPartialUpdate,
   /// Aggregates each column with its configured function.
   kAggregation,
