@@ -1076,22 +1076,34 @@ TEST_P(EncodingViewFactoryTest, rejectsCorruptFixedBitWidthPayloads) {
   }
 }
 
-TEST_P(EncodingViewFactoryTest, rejectsSubIntSplitWithTooManySections) {
+TEST_P(EncodingViewFactoryTest, rejectsMalformedSubIntSplitHeaders) {
   const nimble::Encoding::Options options{
       .cacheEncodingView = cacheEncodingView()};
+  const auto expectMalformed = [&](std::string_view payload,
+                                   std::string_view expectedMessage) {
+    NIMBLE_ASSERT_FILE_THROW(
+        nimble::createEncodingView(
+            withPrefix(
+                nimble::EncodingType::SubIntSplit,
+                nimble::DataType::Int32,
+                1,
+                payload),
+            pool_.get(),
+            options),
+        expectedMessage);
+  };
+  // The payload holds the section count, then the flags.
+  expectMalformed(std::string{'\1'}, "SubIntSplit stream header is truncated.");
   // Each section holds at least one bit, so an Int32 encoding has at most 32.
-  // The payload holds the section count, then the reserved section-order byte.
-  const std::string payload{static_cast<char>(40), '\0'};
-  NIMBLE_ASSERT_FILE_THROW(
-      nimble::createEncodingView(
-          withPrefix(
-              nimble::EncodingType::SubIntSplit,
-              nimble::DataType::Int32,
-              1,
-              payload),
-          pool_.get(),
-          options),
-      "SubIntSplit section count exceeds the bit width of its data type.");
+  expectMalformed(
+      std::string{static_cast<char>(40), '\0'},
+      "SubIntSplit stream has too many sections.");
+  expectMalformed(
+      std::string{'\1', static_cast<char>(0x80)},
+      "SubIntSplit stream has unsupported flags.");
+  expectMalformed(
+      std::string{'\1', '\0', '\0'},
+      "SubIntSplit section headers are truncated.");
 }
 
 TEST_P(EncodingViewFactoryTest, rejectsNestedEncodingsPastTheEnd) {
