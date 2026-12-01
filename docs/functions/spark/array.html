@@ -395,6 +395,24 @@ Returns NULL if <code class="docutils literal notranslate"><span class="pre">ind
 </dd></dl>
 
 <dl class="spark function">
+<dt class="sig sig-object spark" id="get_array_item">
+<span class="sig-name descname"><span class="pre">get_array_item</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">array(E)</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">index</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">E</span></span></span><a class="headerlink" href="#get_array_item" title="Link to this definition">¶</a></dt>
+<dd><p>Returns an element of the array at the specified 0-based <code class="docutils literal notranslate"><span class="pre">index</span></code>.
+<code class="docutils literal notranslate"><span class="pre">index</span></code> must be of an integral type. Corresponds to Spark’s
+<code class="docutils literal notranslate"><span class="pre">array[index]</span></code>: when <code class="docutils literal notranslate"><span class="pre">index</span></code> is negative or points outside of the array
+boundaries, returns NULL, or throws an error if Spark ANSI mode is enabled
+(<code class="docutils literal notranslate"><span class="pre">spark.ansi_enabled</span></code>). Spark’s <code class="docutils literal notranslate"><span class="pre">get(array,</span> <span class="pre">index)</span></code> never throws and
+corresponds to <a class="reference internal" href="#get" title="get"><code class="xref spark spark-func docutils literal notranslate"><span class="pre">get()</span></code></a>.</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">SELECT</span> <span class="n">get_array_item</span><span class="p">(</span><span class="n">array</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">),</span> <span class="mi">0</span><span class="p">);</span> <span class="o">--</span> <span class="mi">1</span>
+<span class="n">SELECT</span> <span class="n">get_array_item</span><span class="p">(</span><span class="n">array</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">),</span> <span class="mi">3</span><span class="p">);</span> <span class="o">--</span> <span class="n">NULL</span><span class="p">,</span> <span class="ow">or</span> <span class="n">error</span> <span class="ow">in</span> <span class="n">ANSI</span> <span class="n">mode</span>
+<span class="n">SELECT</span> <span class="n">get_array_item</span><span class="p">(</span><span class="n">array</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">),</span> <span class="o">-</span><span class="mi">1</span><span class="p">);</span> <span class="o">--</span> <span class="n">NULL</span><span class="p">,</span> <span class="ow">or</span> <span class="n">error</span> <span class="ow">in</span> <span class="n">ANSI</span> <span class="n">mode</span>
+<span class="n">SELECT</span> <span class="n">get_array_item</span><span class="p">(</span><span class="n">array</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">),</span> <span class="n">NULL</span><span class="p">);</span> <span class="o">--</span> <span class="n">NULL</span>
+<span class="n">SELECT</span> <span class="n">get_array_item</span><span class="p">(</span><span class="n">array</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="n">NULL</span><span class="p">),</span> <span class="mi">2</span><span class="p">);</span> <span class="o">--</span> <span class="n">NULL</span>
+</pre></div>
+</div>
+</dd></dl>
+
+<dl class="spark function">
 <dt class="sig sig-object spark" id="in">
 <span class="sig-name descname"><span class="pre">in</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">value</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">array(E)</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">boolean</span></span></span><a class="headerlink" href="#in" title="Link to this definition">¶</a></dt>
 <dd><p>Returns true if value matches at least one of the elements of the array.
@@ -553,6 +571,7 @@ longer array, before applying <code class="docutils literal notranslate"><span c
 <li><a class="reference internal" href="#filter"><code class="docutils literal notranslate"><span class="pre">filter()</span></code></a></li>
 <li><a class="reference internal" href="#flatten"><code class="docutils literal notranslate"><span class="pre">flatten()</span></code></a></li>
 <li><a class="reference internal" href="#get"><code class="docutils literal notranslate"><span class="pre">get()</span></code></a></li>
+<li><a class="reference internal" href="#get_array_item"><code class="docutils literal notranslate"><span class="pre">get_array_item()</span></code></a></li>
 <li><a class="reference internal" href="#in"><code class="docutils literal notranslate"><span class="pre">in()</span></code></a></li>
 <li><a class="reference internal" href="#sequence"><code class="docutils literal notranslate"><span class="pre">sequence()</span></code></a></li>
 <li><a class="reference internal" href="#shuffle"><code class="docutils literal notranslate"><span class="pre">shuffle()</span></code></a></li>
