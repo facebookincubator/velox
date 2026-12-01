@@ -218,6 +218,33 @@ TEST_F(CudfVectorDistanceFunctionsTest, guardedSizeMismatchKeepsDistanceOnCpu) {
       makeFlatVector<bool>({true, false}), andResult);
 }
 
+// A default-null function skips rows where another argument is NULL, so the
+// CPU never evaluates dot_product on row 0 and its size mismatch is not an
+// error. The GPU would evaluate dot_product before the addition.
+TEST_F(CudfVectorDistanceFunctionsTest, nullArgumentSkipsDistanceOnCpu) {
+  const auto input = makeRowVector({
+      makeNullableFlatVector<double>({std::nullopt, 1.0}),
+      makeArrayVector<double>({{1.0}, {2.0}}),
+      makeArrayVector<double>({{1.0, 2.0}, {3.0}}),
+  });
+  const auto rowType = asRowType(input->type());
+  const std::string sql = "c0 + dot_product(c1, c2)";
+  EXPECT_FALSE(
+      cudf_velox::canExprRunOnGpu(
+          makeTypedExpr(sql, rowType), execCtx_.queryCtx(), pool()));
+  // A constant beside the distance call has no NULL to skip.
+  EXPECT_TRUE(
+      cudf_velox::canExprRunOnGpu(
+          makeTypedExpr("dot_product(c1, c2) + 1.0", rowType),
+          execCtx_.queryCtx(),
+          pool()));
+
+  auto exprSet = compileExpression(sql, rowType);
+  auto result = functions::test::FunctionBaseTest::evaluate(*exprSet, input);
+  facebook::velox::test::assertEqualVectors(
+      makeNullableFlatVector<double>({std::nullopt, 7.0}), result);
+}
+
 class CudfFaissVectorDistanceFunctionsTest
     : public CudfVectorDistanceFunctionsTest {
  protected:

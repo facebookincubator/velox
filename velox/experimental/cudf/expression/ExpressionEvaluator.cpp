@@ -348,16 +348,33 @@ bool containsVectorDistanceCall(const core::TypedExprPtr& expr) {
   return std::ranges::any_of(expr->inputs(), containsVectorDistanceCall);
 }
 
-// Returns true if 'expr' is an AND or OR with a distance call in an input. The
-// CPU masks errors on rows another input decides, but AST and the GPU
-// evaluate every input on every row, so such a node stays on the CPU.
-bool logicalNeedsCpuForVectorDistance(const core::TypedExprPtr& expr) {
+// Returns true if the GPU would evaluate a distance call in 'expr' on rows the
+// CPU skips. A size mismatch on such a row is not an error on the CPU, but the
+// GPU evaluates every input on every row and fails the batch.
+// - AND and OR: ConjunctExpr masks errors on rows another input decides.
+// - A default-null function skips rows where another argument is NULL, so
+//   c0 + dot_product(a, b) never evaluates the distance where c0 is NULL.
+// if, switch and coalesce decline in their registrations, which still allow a
+// distance call in the argument that runs on every row.
+bool vectorDistanceNeedsCpu(const core::TypedExprPtr& expr) {
   if (!expr->isCallKind()) {
     return false;
   }
   const auto& name = expr->asUnchecked<core::CallTypedExpr>()->name();
-  return (name == "and" || name == "or") &&
-      std::ranges::any_of(expr->inputs(), containsVectorDistanceCall);
+  const auto& inputs = expr->inputs();
+  if (name == "and" || name == "or") {
+    return std::ranges::any_of(inputs, containsVectorDistanceCall);
+  }
+  if (name == "if" || name == "switch" || name == "coalesce") {
+    return false;
+  }
+  size_t nonConstantOrNullInputs{0};
+  for (const auto& input : inputs) {
+    nonConstantOrNullInputs += !input->isConstantKind() ||
+        input->asUnchecked<core::ConstantTypedExpr>()->isNull();
+  }
+  return nonConstantOrNullInputs >= 2 &&
+      std::ranges::any_of(inputs, containsVectorDistanceCall);
 }
 
 // Returns true if the tree holds a CAST from VARCHAR, which fails on a string
@@ -436,10 +453,10 @@ bool canBeEvaluatedByCudf(
     return false;
   }
 
-  if (logicalNeedsCpuForVectorDistance(expr)) {
+  if (vectorDistanceNeedsCpu(expr)) {
     LOG_FALLBACK(
         fmt::format(
-            "Distance call beside another AND or OR input stays on the CPU: {}",
+            "Distance call beside another argument stays on the CPU: {}",
             expr->toString()));
     return false;
   }

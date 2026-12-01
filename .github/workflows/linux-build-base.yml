@@ -190,6 +190,14 @@ jobs:
         run: |
           ccache -sz
 
+      - name: Install Python for cuVS
+        # cmake-flags.sh passes this interpreter as Python_EXECUTABLE. The
+        # image's Python 3.9 is too old for the bundled cuVS, which needs 3.10+.
+        if: ${{ ! inputs.use-clang }}
+        run: |
+          dnf install -y python3.12
+          /usr/bin/python3.12 --version
+
       - name: Make Release Build
         id: build
         env:
@@ -363,7 +371,9 @@ jobs:
               - 'velox/exec/**/VectorSearch*'
 
       - name: Copy Shared Libraries for cuDF Test Binaries
-        if: ${{ inputs.is-full-mode && ! inputs.use-clang && steps.changes.outputs.cudf && always() }}
+        # A failed build leaves no test binaries to copy, so the build error
+        # stays the first failure.
+        if: ${{ inputs.is-full-mode && ! inputs.use-clang && steps.changes.outputs.cudf && steps.build.outcome == 'success' && always() }}
         env:
           CUDF_DIR: _build/release/velox/experimental/cudf
           UCX_EXCHANGE_DIR: _build/release/velox/experimental/ucx-exchange
@@ -428,7 +438,7 @@ jobs:
 
       - name: Upload cuDF Test Binaries
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: ${{ inputs.is-full-mode && ! inputs.use-clang && steps.changes.outputs.cudf && always() }}
+        if: ${{ inputs.is-full-mode && ! inputs.use-clang && steps.changes.outputs.cudf && steps.build.outcome == 'success' && always() }}
         with:
           name: cudftestbinaries
           path: |
