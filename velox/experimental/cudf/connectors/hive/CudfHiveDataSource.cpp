@@ -237,10 +237,10 @@ SubfieldFilterTimestampTypes parquetTimestampTypes(
   return types;
 }
 
-// cuDF reads all timestamps of a file as one type and decodes INT96 as int64
-// nanoseconds, which overflow outside 1677-2262. Read files with any INT96
-// column as microseconds unless the session asks for nanoseconds; otherwise
-// read each column at its native unit (EMPTY).
+// cuDF overrides the timestamp unit for all of a file's columns at once and
+// decodes INT96 as int64 nanoseconds, which overflow outside 1677-2262. Read
+// files with any INT96 column as microseconds unless the session asks for
+// nanoseconds; otherwise keep each column's native unit (EMPTY).
 cudf::data_type parquetTimestampReadType(
     std::span<const cudf::io::parquet::SchemaElement> schema,
     cudf::type_id sessionType) {
