@@ -113,7 +113,8 @@ class CudfEqualityDeleteFileReader {
   /// @param rowMask Mutable view of row mask column.
   /// @param stream CUDA stream for kernel launches.
   /// @param timestampType If set, the session timestamp type to match the
-  ///   timestamp keys of 'table' at, as 'table' was read at file precision.
+  ///   timestamp keys of 'table' at, as they may have been read at another
+  ///   unit.
   void applyDeletes(
       cudf::table_view table,
       const std::vector<std::string>& inputColumnNames,
