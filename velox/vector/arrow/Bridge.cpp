@@ -1687,6 +1687,10 @@ void exportConstantValue(
         }
       }
 
+      // The value lives inside the constant vector, which the exported array
+      // does not hold, so the array gets its own copy.
+      auto values = AlignedBuffer::allocate<char>(bufferSize, pool);
+      std::memcpy(values->asMutable<char>(), vec.valuesAsVoid(), bufferSize);
       valuesVector = VELOX_DYNAMIC_SCALAR_TYPE_DISPATCH(
           createFlatVector,
           vec.typeKind(),
@@ -1694,7 +1698,7 @@ void exportConstantValue(
           vec.type(),
           vec.nulls(),
           1,
-          wrapInBufferViewAsViewer(vec.valuesAsVoid(), bufferSize),
+          std::move(values),
           vec.mayHaveNulls() ? 1 : 0,
           std::move(stringBuffers));
     }

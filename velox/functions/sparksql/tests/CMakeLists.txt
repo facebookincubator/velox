@@ -91,6 +91,7 @@ add_executable(
   SplitTest.cpp
   StringTest.cpp
   StringToMapTest.cpp
+  SubfieldFilterParserTest.cpp
   ToJsonTest.cpp
   ToPrettyStringTest.cpp
   TransformKeysTest.cpp

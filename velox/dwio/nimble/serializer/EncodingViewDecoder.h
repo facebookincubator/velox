@@ -35,7 +35,7 @@ class StringRetainer;
 // chunk ends in the stream.
 struct BoundChunk {
   // Random-access view over the chunk's encoded values.
-  std::shared_ptr<const EncodingView> view;
+  std::unique_ptr<EncodingView> view;
 
   // First stream row after this chunk. The chunk starts at the previous
   // chunk's endRow, or at row zero.
@@ -59,13 +59,16 @@ struct BoundChunk {
 /// output does not keep whole chunks alive.
 class EncodingViewDecoder final : public Decoder {
  public:
-  /// Creates an EncodingView over the encoding of one chunk.
-  /// `inputStringBuffer` holds the bytes of the encoding, or is null when no
-  /// buffer does. The factory points the view's
+  /// Returns the EncodingView over the encoding of one chunk: `view`, the view
+  /// of a chunk that the decoder bound before, rebound to the encoding
+  /// (EncodingView::rebind()) when it is not null and rebinds, or else a new
+  /// view. `inputStringBuffer` holds the bytes of the encoding, or is null
+  /// when no buffer does. The factory points the view's
   /// Encoding::Options::inputStringBuffer to it.
-  using EncodingViewFactory = std::function<std::shared_ptr<const EncodingView>(
+  using EncodingViewFactory = std::function<std::unique_ptr<EncodingView>(
       std::string_view encoding,
-      velox::Buffer* inputStringBuffer)>;
+      velox::Buffer* inputStringBuffer,
+      std::unique_ptr<EncodingView> view)>;
 
   /// Creates a decoder over the chunks of one stream, in stream order.
   /// `chunks` must be non-empty, and every chunk must store the same data type.
@@ -89,16 +92,27 @@ class EncodingViewDecoder final : public Decoder {
 
   /// Replaces the bound chunks with `chunks` and rewinds the sequential
   /// cursor. `chunks` and `chunkBufferHolders` have the same requirements as
-  /// in the constructor. The reads of `chunks` take scratch buffers from
-  /// `bufferPool` when it is not null, until the next rebind() or release().
-  /// A failed call leaves the decoder released.
+  /// in the constructor. Passes the view of the i-th chunk bound before, if
+  /// any, to the factory with the i-th of `chunks`, so that a stream whose
+  /// chunks keep their encodings rebinds its views instead of creating them.
+  /// A view of another encoding than the i-th of `chunks`, which cannot
+  /// rebind to it, becomes the spare of the i-th position instead, and the
+  /// spare before it goes to the factory when it has the encoding of the
+  /// chunk, so that a stream whose chunks alternate between two encodings
+  /// rebinds the views of both.
+  /// The reads of `chunks` take scratch buffers from `bufferPool` when it is
+  /// not null, until the next rebind() or release(). A failed call leaves the
+  /// decoder released without views to rebind.
   void rebind(
       std::span<const std::string_view> chunks,
       std::span<const velox::BufferPtr> chunkBufferHolders,
       velox::BufferPool* bufferPool);
 
-  /// Drops the views of the current chunks so their bytes can be freed. The
-  /// decoder must be rebound before it is used again.
+  /// Unbinds the current chunks so their bytes can be freed. Keeps their views
+  /// for the next rebind(): they read the bytes no more, but keep the buffers
+  /// that they reuse and return them to the buffer pool of their last binding
+  /// when they are destroyed, so that pool must outlive the decoder or the
+  /// next rebind(). The decoder must be rebound before it is used again.
   void release();
 
   uint32_t next(
@@ -219,6 +233,17 @@ class EncodingViewDecoder final : public Decoder {
 
   // Bound chunks in stream order.
   std::vector<detail::BoundChunk> chunks_;
+
+  // Holds the views of the chunks that release() unbound, in stream order,
+  // which the next rebind() passes to the factory to rebind. Empty while
+  // chunks are bound.
+  std::vector<std::unique_ptr<EncodingView>> releasedViews_;
+
+  // The spare view of each chunk position, in stream order, or null: the view
+  // of the encoding that the chunk at the position had before it switched to
+  // another, which rebind() passes to the factory when the chunk switches
+  // back. Kept across bindings, unlike releasedViews_.
+  std::vector<std::unique_ptr<EncodingView>> spareViews_;
 
   // Collects the buffers that hold the strings of the current read, when the
   // read holds them instead of copying. The first such read creates it, and

@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <folly/CancellationToken.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
@@ -444,10 +445,10 @@ TEST_F(HiveConnectorTest, makeScanSpecRequiredSubfieldsOnlyInFilters) {
   auto readerOutputType = ROW({{"c0", c0Type}});
 
   SubfieldFilters filters;
-  filters.emplace(Subfield("c0.c0c0"), exec::equal(42));
-  filters.emplace(Subfield("c0.c0c2"), exec::isNotNull());
-  filters.emplace(Subfield("c0.c0c3"), exec::isNotNull());
-  filters.emplace(Subfield("c1.c1c0.c1c0c0"), exec::equal(43));
+  filters.emplace(Subfield("c0.c0c0"), Filter::equal(42));
+  filters.emplace(Subfield("c0.c0c2"), Filter::isNotNull());
+  filters.emplace(Subfield("c0.c0c3"), Filter::isNotNull());
+  filters.emplace(Subfield("c1.c1c0.c1c0c0"), Filter::equal(43));
 
   auto scanSpec = connector::FileDataSource::makeScanSpec(
       readerOutputType,
@@ -551,7 +552,7 @@ TEST_F(HiveConnectorTest, makeScanSpecDuplicateSubfields) {
 TEST_F(HiveConnectorTest, makeScanSpecFilterPartitionKey) {
   auto rowType = ROW({{"c0", BIGINT()}});
   SubfieldFilters filters;
-  filters.emplace(Subfield("ds"), exec::equal("2023-10-13"));
+  filters.emplace(Subfield("ds"), Filter::equal("2023-10-13"));
   auto scanSpec = connector::FileDataSource::makeScanSpec(
       rowType,
       /*outputSubfields=*/{},
@@ -793,6 +794,43 @@ TEST_F(HiveConnectorTest, splitFileReadOpsAddKeys) {
       fileOpens_,
       testing::ElementsAre(
           testing::Field(&filesystems::FileOptions::fileReadOps, expected)));
+}
+
+TEST_F(HiveConnectorTest, queryCancellationReachesFileOpen) {
+  const auto rowType = ROW("c0", BIGINT());
+  const auto filePath = TempFilePath::create();
+  writeToFile(
+      filePath->getPath(),
+      makeNamedRowVector("c0", makeFlatVector<int64_t>({1, 2, 3})));
+  const config::ConfigBase sessionProperties({});
+  folly::CancellationSource cancellation;
+  const auto connectorQueryCtx = ConnectorQueryCtx::Builder()
+                                     .operatorPool(pool_.get())
+                                     .connectorPool(pool_.get())
+                                     .sessionProperties(&sessionProperties)
+                                     .queryId("query.HiveConnectorTest")
+                                     .taskId("task.HiveConnectorTest")
+                                     .planNodeId("planNodeId.HiveConnectorTest")
+                                     .cancellationToken(cancellation.getToken())
+                                     .build();
+  auto dataSource = ConnectorRegistry::tryGet(kHiveConnectorId)
+                        ->createDataSource(
+                            rowType,
+                            makeTableHandle(),
+                            allRegularColumns(rowType),
+                            connectorQueryCtx.get());
+  recordFileOpens();
+  dataSource->addSplit(
+      exec::test::HiveConnectorSplitBuilder(
+          tests::utils::FaultyFileSystem::scheme() + filePath->getPath())
+          .fileFormat(dwio::common::FileFormat::DWRF)
+          .build());
+
+  ASSERT_THAT(fileOpens_, testing::SizeIs(1));
+  const auto& openCancellation = fileOpens_[0].cancellationToken;
+  EXPECT_FALSE(openCancellation.isCancellationRequested());
+  cancellation.requestCancellation();
+  EXPECT_TRUE(openCancellation.isCancellationRequested());
 }
 
 /// Verifies that getRuntimeStats() merge logic allows IoStats (ReadFile-layer)

@@ -104,24 +104,33 @@ uint32_t readSelected(
   }
   NIMBLE_CHECK_NOT_NULL(output);
 
-  void* outputNulls{nullptr};
-  const auto setNull = [&](uint32_t outputIndex) {
+  // Holds the state of setNull, so that setNull captures a single reference.
+  // The reads of the views take setNull as a std::function, which stores a
+  // callable of at most two pointers in place and allocates a larger one on
+  // each read.
+  struct OutputNulls {
+    const std::function<void*()>& getNulls;
+    const uint32_t numRows{0};
+    void* nulls{nullptr};
+  } outputNulls{getOutputNulls, numRows};
+  const auto setNull = [&outputNulls](uint32_t outputIndex) {
     NIMBLE_CHECK_NOT_NULL(
-        getOutputNulls, "Nullable selected read requires output nulls");
-    if (outputNulls == nullptr) {
-      outputNulls = getOutputNulls();
+        outputNulls.getNulls, "Nullable selected read requires output nulls");
+    if (outputNulls.nulls == nullptr) {
+      outputNulls.nulls = outputNulls.getNulls();
       velox::bits::fillBits(
-          static_cast<uint64_t*>(outputNulls),
+          static_cast<uint64_t*>(outputNulls.nulls),
           0,
-          static_cast<velox::vector_size_t>(numRows),
+          static_cast<velox::vector_size_t>(outputNulls.numRows),
           velox::bits::kNotNull);
     }
-    velox::bits::clearBit(static_cast<uint64_t*>(outputNulls), outputIndex);
+    velox::bits::clearBit(
+        static_cast<uint64_t*>(outputNulls.nulls), outputIndex);
   };
 
   const auto numNonNulls = readFunction(setNull);
   if (dataType == DataType::String) {
-    retainFunction(outputNulls);
+    retainFunction(outputNulls.nulls);
   }
   return numNonNulls;
 }
@@ -270,14 +279,46 @@ void checkHoldsChunk(
       "A chunk buffer holder must not end before its chunk");
 }
 
-// Creates the view of each of 'chunks' with 'encodingViewFactory', which it
-// passes the chunk and the buffer that holds it: the chunk's entry of
-// 'chunkBufferHolders', or null when that is empty. Appends each view, with
-// the stream row where its chunk ends, to 'boundChunks', which must be empty.
+// Returns whether 'view' has the encoding type and data type of 'chunk', which
+// a view needs to rebind to it.
+bool hasEncodingOf(const EncodingView& view, std::string_view chunk) {
+  return chunk.size() >= EncodingPrefix::kRowCountOffset &&
+      view.encodingType() == EncodingPrefix::encodingType(chunk) &&
+      view.dataType() == EncodingPrefix::dataType(chunk);
+}
+
+// Returns the view to rebind to 'chunk' at a chunk position: 'releasedView',
+// the view of the chunk at the position before, when it has the encoding of
+// 'chunk'. Otherwise 'releasedView' becomes 'spareView', and the spare before
+// it is returned when it has the encoding of 'chunk', or else null.
+std::unique_ptr<EncodingView> takeViewToRebind(
+    std::string_view chunk,
+    std::unique_ptr<EncodingView> releasedView,
+    std::unique_ptr<EncodingView>& spareView) {
+  if (releasedView == nullptr || hasEncodingOf(*releasedView, chunk)) {
+    return releasedView;
+  }
+  std::swap(releasedView, spareView);
+  if (releasedView != nullptr && !hasEncodingOf(*releasedView, chunk)) {
+    releasedView.reset();
+  }
+  return releasedView;
+}
+
+// Gets the view of each of 'chunks' from 'encodingViewFactory', which it
+// passes the chunk, the buffer that holds it (the chunk's entry of
+// 'chunkBufferHolders', or null when that is empty) and the view to rebind,
+// if any: the entry of 'releasedViews' at the index of the chunk, or the entry
+// of 'spareViews' there when the released view has another encoding
+// (takeViewToRebind()). Appends each view, with the stream row where its chunk
+// ends, to 'boundChunks', which must be empty, and drops the released views
+// and spare views that no chunk took.
 void bindChunks(
     std::span<const std::string_view> chunks,
     std::span<const velox::BufferPtr> chunkBufferHolders,
     const EncodingViewDecoder::EncodingViewFactory& encodingViewFactory,
+    std::vector<std::unique_ptr<EncodingView>>& releasedViews,
+    std::vector<std::unique_ptr<EncodingView>>& spareViews,
     std::vector<detail::BoundChunk>& boundChunks) {
   NIMBLE_CHECK(boundChunks.empty(), "Chunks must be bound to an empty list");
   if (!chunkBufferHolders.empty()) {
@@ -286,6 +327,11 @@ void bindChunks(
         chunks.size(),
         "Chunk buffer holders must align with the chunks");
   }
+  SCOPE_EXIT {
+    releasedViews.clear();
+  };
+  spareViews.resize(chunks.size());
+  boundChunks.reserve(chunks.size());
   uint32_t endRow{0};
   for (size_t i{0}; i < chunks.size(); ++i) {
     const auto chunk = chunks[i];
@@ -294,7 +340,13 @@ void bindChunks(
     if (bufferHolder != nullptr) {
       checkHoldsChunk(*bufferHolder, chunk);
     }
-    auto encodingView = encodingViewFactory(chunk, bufferHolder);
+    auto encodingView = encodingViewFactory(
+        chunk,
+        bufferHolder,
+        takeViewToRebind(
+            chunk,
+            i < releasedViews.size() ? std::move(releasedViews[i]) : nullptr,
+            spareViews[i]));
     NIMBLE_CHECK_NOT_NULL(encodingView);
     // @lint-ignore NULLSAFECLANG nullable-dereference
     const auto& view = *encodingView;
@@ -336,18 +388,38 @@ void EncodingViewDecoder::rebind(
     std::span<const velox::BufferPtr> chunkBufferHolders,
     velox::BufferPool* bufferPool) {
   release();
+
+  // A view that failed to rebind can be unusable, so a failed call keeps no
+  // views.
+  SCOPE_FAIL {
+    chunks_.clear();
+    releasedViews_.clear();
+    spareViews_.clear();
+  };
   bufferPool_ = bufferPool;
   NIMBLE_CHECK(
       !chunks.empty(), "EncodingViewDecoder requires at least one chunk");
-  SCOPE_FAIL {
-    release();
-  };
-  bindChunks(chunks, chunkBufferHolders, encodingViewFactory_, chunks_);
+  bindChunks(
+      chunks,
+      chunkBufferHolders,
+      encodingViewFactory_,
+      releasedViews_,
+      spareViews_,
+      chunks_);
 }
 
 void EncodingViewDecoder::release() {
-  chunks_.clear();
   nextRow_ = 0;
+  if (chunks_.empty()) {
+    return;
+  }
+  NIMBLE_CHECK(
+      releasedViews_.empty(), "Bound chunks must have no released views");
+  releasedViews_.reserve(chunks_.size());
+  for (auto& chunk : chunks_) {
+    releasedViews_.emplace_back(std::move(chunk.view));
+  }
+  chunks_.clear();
 }
 
 bool EncodingViewDecoder::holdsStringBuffers(
