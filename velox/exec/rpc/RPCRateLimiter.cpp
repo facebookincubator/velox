@@ -226,6 +226,11 @@ int64_t RPCRateLimiter::defaultCapacity() {
   return defaultCapacityRef().load();
 }
 
+double RPCRateLimiter::effectiveDecreaseFactor(double decreaseFactor) {
+  return std::isnan(decreaseFactor) ? Config{}.decreaseFactor
+                                    : std::clamp(decreaseFactor, 0.01, 0.99);
+}
+
 int64_t RPCRateLimiter::ceilingLocked() const {
   return config_.ceiling > 0 ? config_.ceiling : defaultCapacityRef().load();
 }
@@ -349,9 +354,8 @@ RPCRateLimiter::Config clamped(RPCRateLimiter::Config config) {
   const RPCRateLimiter::Config defaults;
   config.floor =
       std::isnan(config.floor) ? defaults.floor : std::max(0.001, config.floor);
-  config.decreaseFactor = std::isnan(config.decreaseFactor)
-      ? defaults.decreaseFactor
-      : std::clamp(config.decreaseFactor, 0.01, 0.99);
+  config.decreaseFactor =
+      RPCRateLimiter::effectiveDecreaseFactor(config.decreaseFactor);
   config.maxProbeInterval =
       std::max(config.maxProbeInterval, std::chrono::milliseconds{0});
   if (!config.adaptive) {
