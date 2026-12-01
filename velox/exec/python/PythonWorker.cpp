@@ -17,6 +17,7 @@
 
 #include <arrow/buffer.h>
 #include <arrow/c/bridge.h>
+#include <arrow/io/buffered.h>
 #include <arrow/io/memory.h>
 #include <arrow/ipc/api.h>
 #include <arrow/record_batch.h>
@@ -28,6 +29,7 @@
 #include <folly/json.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <array>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -64,8 +66,12 @@ constexpr uint64_t kMaxMessageBytes{2ULL << 30};
 constexpr int kWorkerSocket{3};
 
 ArrowOptions arrowOptions() {
-  // The worker converts timestamps to the microsecond.
-  return ArrowOptions{.timestampUnit = TimestampUnit::kMicro};
+  // The worker converts timestamps to the microsecond. Strings go as Arrow
+  // string views, which share Velox's string buffers.
+  return ArrowOptions{
+      .timestampUnit = TimestampUnit::kMicro,
+      .varTypeLayout = ArrowOptions::VarTypeLayout::kStringView,
+  };
 }
 
 template <typename T>
@@ -86,9 +92,15 @@ std::shared_ptr<arrow::Schema> toArrowSchema(
   return arrowValue(arrow::ImportSchema(&schema));
 }
 
-std::string toString(const arrow::Buffer& buffer) {
-  return std::string{
-      buffer.data_as<char>(), static_cast<size_t>(buffer.size())};
+// Writes 'batch' to 'stream' as an Arrow IPC stream. Sizing a BATCH message
+// and writing it both use this, so the length in its header matches.
+arrow::Status writeIpcStream(
+    const arrow::RecordBatch& batch,
+    const std::shared_ptr<arrow::io::OutputStream>& stream) {
+  ARROW_ASSIGN_OR_RAISE(
+      const auto writer, arrow::ipc::MakeStreamWriter(stream, batch.schema()));
+  ARROW_RETURN_NOT_OK(writer->WriteRecordBatch(batch));
+  return writer->Close();
 }
 
 // Appends 'section' with its 4-byte little-endian length.
@@ -134,10 +146,12 @@ std::string makeSetupPayload(
   appendSection(payload, folly::toJson(header));
   const auto schema =
       toArrowSchema(ROW(std::move(names), std::move(resultTypes)), pool);
+  const auto serializedSchema = arrowValue(
+      arrow::ipc::SerializeSchema(*schema, arrow::default_memory_pool()));
   appendSection(
       payload,
-      toString(*arrowValue(
-          arrow::ipc::SerializeSchema(*schema, arrow::default_memory_pool()))));
+      {serializedSchema->data_as<char>(),
+       static_cast<size_t>(serializedSchema->size())});
   for (const auto& function : options.functions) {
     appendSection(payload, function.pickledFunction);
   }
@@ -370,17 +384,16 @@ void PythonWorker::send(const RowVectorPtr& arguments) {
   ArrowSchema schema;
   exportToArrow(flat, array, pool_, arrowOptions());
   exportToArrow(flat, schema, arrowOptions());
-  const auto batch = arrowValue(arrow::ImportRecordBatch(&array, &schema));
-  const auto stream = arrowValue(arrow::io::BufferOutputStream::Create());
-  const auto writer =
-      arrowValue(arrow::ipc::MakeStreamWriter(stream, batch->schema()));
-  checkArrow(writer->WriteRecordBatch(*batch));
-  checkArrow(writer->Close());
-  auto payload = toString(*arrowValue(stream->Finish()));
+  auto batch = arrowValue(arrow::ImportRecordBatch(&array, &schema));
+  // The message header carries the payload's length, so the stream is sized
+  // first; the writer then writes it to the socket without a copy.
+  const auto counter = std::make_shared<arrow::io::MockOutputStream>();
+  checkArrow(writeIpcStream(*batch, counter));
+  const auto bytes = static_cast<uint64_t>(arrowValue(counter->Tell()));
 
   {
     std::lock_guard<std::mutex> lock{mutex_};
-    outgoing_.push_back(std::move(payload));
+    outgoing_.push_back({.arguments = std::move(batch), .bytes = bytes});
   }
   stateChanged_.notify_all();
 }
@@ -437,9 +450,6 @@ std::optional<PythonWorker::Result> PythonWorker::receive(
 uint64_t PythonWorker::bufferedBytes() const {
   std::lock_guard<std::mutex> lock{mutex_};
   uint64_t bytes{0};
-  for (const auto& payload : outgoing_) {
-    bytes += payload.size();
-  }
   for (const auto& payload : incoming_) {
     bytes += payload.size();
   }
@@ -547,16 +557,82 @@ bool sendAll(int socket, const char* data, size_t size) {
   return true;
 }
 
-} // namespace
+// Writes to a socket as it is written to, with no buffer of its own.
+class SocketOutputStream : public arrow::io::OutputStream {
+ public:
+  explicit SocketOutputStream(int socket) : socket_{socket} {}
 
-bool PythonWorker::writeMessage(uint8_t type, std::string_view payload) const {
-  char header[kHeaderSize];
+  arrow::Status Close() override {
+    closed_ = true;
+    return arrow::Status::OK();
+  }
+
+  bool closed() const override {
+    return closed_;
+  }
+
+  arrow::Result<int64_t> Tell() const override {
+    return position_;
+  }
+
+  arrow::Status Write(const void* data, int64_t nbytes) override {
+    if (!sendAll(socket_, static_cast<const char*>(data), nbytes)) {
+      return arrow::Status::IOError("The Python worker closed its socket");
+    }
+    position_ += nbytes;
+    return arrow::Status::OK();
+  }
+
+  using arrow::io::OutputStream::Write;
+
+ private:
+  const int socket_;
+  int64_t position_{0};
+  bool closed_{false};
+};
+
+// Returns a message header: its type and the length of its payload.
+std::array<char, kHeaderSize> makeHeader(uint8_t type, uint64_t length) {
+  std::array<char, kHeaderSize> header;
   header[0] = static_cast<char>(type);
-  const uint64_t length = payload.size();
-  std::memcpy(header + 1, &length, sizeof(length));
-  return sendAll(socket_, header, kHeaderSize) &&
-      sendAll(socket_, payload.data(), payload.size());
+  std::memcpy(header.data() + 1, &length, sizeof(length));
+  return header;
 }
+
+// Writes one message. Returns false if the socket failed, as when the worker
+// exited.
+bool writeMessage(int socket, uint8_t type, std::string_view payload) {
+  const auto header = makeHeader(type, payload.size());
+  return sendAll(socket, header.data(), header.size()) &&
+      sendAll(socket, payload.data(), payload.size());
+}
+
+// Writes a BATCH message with 'arguments', whose IPC stream is 'bytes' long.
+// Returns an IOError if the socket failed, or Arrow's error.
+arrow::Status
+writeBatch(int socket, const arrow::RecordBatch& arguments, uint64_t bytes) {
+  // The IPC writer makes several small writes per buffer: lengths, metadata
+  // and padding. The buffer gathers them into one send; a write at least as
+  // large as the buffer goes to the socket directly.
+  static constexpr int64_t kBufferBytes{64 << 10};
+  const auto header = makeHeader(kBatch, bytes);
+  if (!sendAll(socket, header.data(), header.size())) {
+    return arrow::Status::IOError("The Python worker closed its socket");
+  }
+  ARROW_ASSIGN_OR_RAISE(
+      const auto stream,
+      arrow::io::BufferedOutputStream::Create(
+          kBufferBytes,
+          arrow::default_memory_pool(),
+          std::make_shared<SocketOutputStream>(socket)));
+  const auto status = writeIpcStream(arguments, stream);
+  // Closing flushes. Left to the destructor, a failed flush would be logged
+  // as an error even when the worker exited normally.
+  const auto closed = stream->Close();
+  return status.ok() ? closed : status;
+}
+
+} // namespace
 
 std::optional<std::pair<uint8_t, std::string>> PythonWorker::readMessage()
     const {
@@ -585,9 +661,10 @@ void PythonWorker::write() {
     fail(currentError());
     return;
   }
-  // From here on the reader reports failures: a write fails when the worker
-  // exited, and the reader then reads its ERROR or the end of the stream.
-  const bool setupSent = writeMessage(kSetup, setupPayload_);
+  // From here on the reader reports a failed socket: a write fails when the
+  // worker exited, and the reader then reads its ERROR or the end of the
+  // stream. A batch Arrow fails to write is reported here.
+  const bool setupSent = writeMessage(socket_, kSetup, setupPayload_);
   std::unique_lock<std::mutex> lock{mutex_};
   while (setupSent) {
     stateChanged_.wait(lock, [&] {
@@ -598,14 +675,24 @@ void PythonWorker::write() {
     }
     if (outgoing_.empty()) {
       lock.unlock();
-      writeMessage(kEnd, "");
+      writeMessage(socket_, kEnd, "");
       lock.lock();
       break;
     }
-    auto payload = std::move(outgoing_.front());
+    auto batch = std::move(outgoing_.front());
     outgoing_.pop_front();
     lock.unlock();
-    if (!writeMessage(kBatch, payload)) {
+    const auto status = writeBatch(socket_, *batch.arguments, batch.bytes);
+    if (!status.ok()) {
+      // The worker is left with part of a message, so the reader cannot
+      // report this failure.
+      if (!status.IsIOError()) {
+        fail(runtimeError(
+            fmt::format(
+                "Failed to send a batch to the Python worker: {}",
+                status.ToString())));
+        ::shutdown(socket_, SHUT_RDWR);
+      }
       lock.lock();
       break;
     }
