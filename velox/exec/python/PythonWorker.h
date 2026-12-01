@@ -29,6 +29,10 @@
 #include "velox/exec/python/PythonEnvironmentResolver.h"
 #include "velox/vector/ComplexVector.h"
 
+namespace arrow {
+class RecordBatch;
+} // namespace arrow
+
 namespace facebook::velox::exec::python {
 
 /// An argument of a Python function. Exactly one member is set.
@@ -62,8 +66,9 @@ struct PythonFunction {
 /// Runs Python functions in a worker process, which speaks the protocol in
 /// velox/exec/python/README.md. Two background threads start the process and
 /// move messages over its socket, one writing and one reading, so that large
-/// batches and results never block each other. Arrow conversion and memory
-/// allocation run on the caller's thread.
+/// batches and results never block each other. The caller's thread converts
+/// batches to Arrow; the writing thread writes them to the socket and may
+/// release their memory.
 class PythonWorker {
  public:
   struct Options {
@@ -117,7 +122,8 @@ class PythonWorker {
   void stop(bool waitForEnd);
 
   /// Converts a batch of argument columns to Arrow and queues it to send.
-  /// Never waits for the worker.
+  /// Never waits for the worker. README.md, "Copies of a batch's values",
+  /// says which copies of the values remain.
   void send(const RowVectorPtr& arguments);
 
   /// Returns the results for the oldest batch sent and not yet received,
@@ -141,8 +147,9 @@ class PythonWorker {
   /// they are the last values read.
   ProcessStats processStats();
 
-  /// Returns the bytes of the batches and results held in memory: queued to
-  /// send, or received and not yet returned by receive().
+  /// Returns the bytes of the results received and not yet returned by
+  /// receive(). Batches queued to send share the memory of their argument
+  /// vectors, which the caller's pool counts.
   uint64_t bufferedBytes() const;
 
  private:
@@ -159,10 +166,6 @@ class PythonWorker {
 
   // Resolves the environment and starts the process over a socket pair.
   void startProcess();
-
-  // Writes one message. Returns false if the socket failed, as when the worker
-  // exited.
-  bool writeMessage(uint8_t type, std::string_view payload) const;
 
   // Reads one message. Returns std::nullopt if the socket closed first.
   std::optional<std::pair<uint8_t, std::string>> readMessage() const;
@@ -184,8 +187,15 @@ class PythonWorker {
   // Guards the members below it, up to 'socket_'.
   mutable std::mutex mutex_;
   std::condition_variable stateChanged_;
-  // Payloads of BATCH messages to send, oldest first.
-  std::deque<std::string> outgoing_;
+  // A BATCH message to send: its arguments, written to the socket as an Arrow
+  // IPC stream of 'bytes' bytes.
+  struct OutgoingBatch {
+    std::shared_ptr<arrow::RecordBatch> arguments;
+    uint64_t bytes{0};
+  };
+
+  // BATCH messages to send, oldest first.
+  std::deque<OutgoingBatch> outgoing_;
   // Payloads of RESULT messages received, oldest first.
   std::deque<std::string> incoming_;
   // The promises receive() handed out, fulfilled when a RESULT arrives or the
