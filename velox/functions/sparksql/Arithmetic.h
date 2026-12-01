@@ -22,6 +22,7 @@
 #include <system_error>
 #include <type_traits>
 
+#include "velox/common/base/CheckedArithmetic.h"
 #include "velox/common/base/Doubles.h"
 #include "velox/common/base/Status.h"
 #include "velox/functions/Macros.h"
@@ -702,11 +703,12 @@ struct WidthBucketFunction {
         return numBuckets + 1;
       }
     }
-    const auto zeroBasedBucket =
-        safeDoubleToInt64(numBuckets * (value - bound1) / (bound2 - bound1));
-    return zeroBasedBucket == std::numeric_limits<int64_t>::max()
-        ? std::numeric_limits<int64_t>::min()
-        : zeroBasedBucket + 1;
+    int64_t bucket;
+    addWithOverflow(
+        safeDoubleToInt64(numBuckets * (value - bound1) / (bound2 - bound1)),
+        int64_t{1},
+        &bucket);
+    return bucket;
   }
 };
 
