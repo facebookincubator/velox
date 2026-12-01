@@ -21,6 +21,7 @@
 #include <folly/container/F14Map.h>
 #include <folly/dynamic.h>
 
+#include "velox/common/base/Exceptions.h"
 #include "velox/common/base/RuntimeMetrics.h"
 
 namespace facebook::velox::exec {
@@ -55,6 +56,28 @@ class ExchangeClient {
 
   /// Releases the producers and unblocks consumers. Idempotent. Must not throw.
   virtual void close() = 0;
+
+  /// Returns true if the client implements requestBarrier() and
+  /// releaseBarrier().
+  virtual bool supportsBarrier() const {
+    return false;
+  }
+
+  /// Puts a barrier after the remote tasks added so far. Each consumer gets the
+  /// barrier once, after all data of those remote tasks. Remote tasks added
+  /// later, and noMoreRemoteTasks(), take effect at releaseBarrier(). Called
+  /// under the Task lock.
+  virtual void requestBarrier() {
+    VELOX_UNSUPPORTED(
+        "Barriers are not supported by exchange client: {}", toString());
+  }
+
+  /// Starts reading the remote tasks added since requestBarrier(). Called
+  /// under the Task lock.
+  virtual void releaseBarrier() {
+    VELOX_UNSUPPORTED(
+        "Barriers are not supported by exchange client: {}", toString());
+  }
 
   /// Returns runtime statistics aggregated across all producers.
   /// Implementations are expected to report background CPU time as a metric

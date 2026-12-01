@@ -1864,6 +1864,10 @@ class TableWriteNode : public PlanNode {
     return "TableWrite";
   }
 
+  bool supportsBarrier() const override {
+    return true;
+  }
+
   folly::dynamic serialize() const override;
 
   static PlanNodePtr create(const folly::dynamic& obj, void* context);
@@ -2396,6 +2400,10 @@ class ExchangeNode : public PlanNode {
     return "Exchange";
   }
 
+  bool supportsBarrier() const override {
+    return true;
+  }
+
   const std::string& serdeKind() const {
     return serdeKind_;
   }
@@ -2543,6 +2551,10 @@ class MergeExchangeNode : public ExchangeNode {
 
   std::string_view name() const override {
     return "MergeExchange";
+  }
+
+  bool supportsBarrier() const override {
+    return false;
   }
 
   folly::dynamic serialize() const override;
@@ -3235,6 +3247,10 @@ class PartitionedOutputNode : public PlanNode {
     return "PartitionedOutput";
   }
 
+  bool supportsBarrier() const override {
+    return true;
+  }
+
   folly::dynamic serialize() const override;
 
   static PlanNodePtr create(const folly::dynamic& obj, void* context);
@@ -3756,6 +3772,14 @@ class HashJoinNode : public AbstractJoinNode {
 
   std::string_view name() const override {
     return "HashJoin";
+  }
+
+  /// Drains the probe side only; the hash table persists across barriers.
+  /// Joins that output build side rows after the last probe input do not
+  /// support barriers.
+  bool supportsBarrier() const override {
+    return !isRightJoin() && !isFullJoin() && !isRightSemiFilterJoin() &&
+        !isRightSemiProjectJoin();
   }
 
   void accept(const PlanNodeVisitor& visitor, PlanNodeVisitorContext& context)

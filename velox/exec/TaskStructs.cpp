@@ -23,23 +23,62 @@ void SplitsStore::addSplit(
     std::vector<ContinuePromise>& promises) {
   VELOX_CHECK(!noMoreSplits_);
   VELOX_CHECK(!(remoteSplit_ && split.isBarrier()));
-  VELOX_CHECK(barrierSplits_.empty());
   if (split.isBarrier()) {
+    VELOX_CHECK(barrierSplits_.empty());
+    VELOX_CHECK(!barrierActive_);
     for (auto i = 0; i < split.barrier->numDrivers; ++i) {
       barrierSplits_[i] = Split::createBarrier();
     }
+    barrierActive_ = true;
     VELOX_CHECK_LE(promises_.size(), split.barrier->numDrivers);
     // A barrier is assigned to every driver; wake up all currently blocked
     // drivers to process it.
     std::move(promises_.begin(), promises_.end(), std::back_inserter(promises));
     promises_.clear();
   } else {
+    VELOX_CHECK(barrierSplits_.empty() || barrierAtHead_);
     splits_.push_back(std::move(split));
     if (!promises_.empty()) {
       promises.push_back(std::move(promises_.back()));
       promises_.pop_back();
     }
   }
+}
+
+void SplitsStore::requestBarrierAtHead(
+    uint32_t numDrivers,
+    std::vector<ContinuePromise>& promises) {
+  VELOX_CHECK(!remoteSplit_);
+  addSplit(Split::createBarrier(numDrivers), promises);
+  barrierAtHead_ = true;
+}
+
+bool SplitsStore::getNextSplit(
+    uint32_t driverId,
+    int maxPreloadSplits,
+    const ConnectorSplitPreloadFunc& preload,
+    Split& split,
+    ContinueFuture& future) {
+  if (barrierActive_) {
+    if (barrierAtHead_ && tryGetBarrier(driverId, split)) {
+      finishRunningSplit(driverId);
+      return true;
+    }
+    if (driversPastBarrier_.contains(driverId)) {
+      future = makeFuture();
+      return false;
+    }
+  }
+  return nextSplit(driverId, maxPreloadSplits, preload, split, future);
+}
+
+void SplitsStore::finishBarrier(std::vector<ContinuePromise>& promises) {
+  barrierSplits_.clear();
+  driversPastBarrier_.clear();
+  barrierActive_ = false;
+  barrierAtHead_ = false;
+  std::move(promises_.begin(), promises_.end(), std::back_inserter(promises));
+  promises_.clear();
 }
 
 ContinueFuture SplitsStore::makeFuture() {
@@ -165,6 +204,7 @@ bool SplitsStore::tryGetBarrier(uint32_t driverId, Split& split) {
   }
   split = it->second;
   barrierSplits_.erase(it);
+  driversPastBarrier_.insert(driverId);
   return true;
 }
 

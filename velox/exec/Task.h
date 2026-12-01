@@ -76,6 +76,29 @@ struct TaskDeletionLatch {
 /// next(), addSplit() and noMoreSplits() to it.  Task stays the execution
 /// unit and stays concrete -- nothing on it is virtual.
 
+/// Options of Task::requestBarrier().
+struct BarrierOptions {
+  /// If true, a table scan takes the barrier before its queued splits and
+  /// processes them after the barrier ends, and splits may be added while the
+  /// barrier is on. If false, the barrier comes after the queued splits, and
+  /// adding a split under the barrier is an error. An exchange always takes
+  /// the barrier after all data of the remote tasks added before the request,
+  /// and reads remote tasks added later only after the barrier.
+  bool atHead{false};
+
+  /// Source nodes to put the barrier on. The drivers of their pipelines and
+  /// of the pipelines downstream of them through local exchanges drain. Empty
+  /// for every leaf node outside the build sides of hash joins: a build side
+  /// is not drained, and its hash table persists across barriers.
+  std::vector<core::PlanNodeId> nodes;
+
+  /// If true, the source nodes stay closed after the barrier completes until
+  /// Task::resumeAfterBarrier(): table scans give out no split and exchanges
+  /// read no remote task added after the barrier. Lets the caller act on the
+  /// drained state, e.g. commit the output so far, before new input flows.
+  bool hold{false};
+};
+
 class Task : public std::enable_shared_from_this<Task> {
  public:
   /// Threading mode the task is executed.
@@ -846,9 +869,32 @@ class Task : public std::enable_shared_from_this<Task> {
   /// Requests barrier on task execution to drain out all the buffered data
   /// after finishing processing all the queued source splits. The returned
   /// future is realized when the drain operation completes. This API is
-  /// supported only with single threaded execution mode and only when all plan
-  /// nodes support barrier processing.
+  /// supported only when all plan nodes support barrier processing, and only
+  /// in ungrouped execution.
   ContinueFuture requestBarrier();
+
+  /// Requests a barrier as above, with 'options'. A task with kParallel
+  /// execution drains the drivers of the pipelines the barrier reaches;
+  /// drivers that have finished are skipped.
+  ContinueFuture requestBarrier(const BarrierOptions& options);
+
+  /// Opens the source nodes of a barrier requested with 'hold' after it has
+  /// completed: table scans give out splits again and exchanges start reading
+  /// the remote tasks added since the barrier.
+  void resumeAfterBarrier();
+
+  /// Returns true after a barrier requested with 'hold' has completed, until
+  /// resumeAfterBarrier().
+  bool barrierHeld() const;
+
+  /// Runs 'func' on the split store of the ungrouped split group of
+  /// 'planNodeId' under the task lock. 'func' appends the split waiters it
+  /// wakes to its second argument; they are notified after the lock is
+  /// released. Creates the default store if the node has none yet.
+  void withSplitsStore(
+      const core::PlanNodeId& planNodeId,
+      const std::function<void(SplitsStore&, std::vector<ContinuePromise>&)>&
+          func);
 
   /// Returns true if this task is under barrier processing.
   bool underBarrier() const {
@@ -1309,15 +1355,44 @@ class Task : public std::enable_shared_from_this<Task> {
 
   // Invoked to start a barrier on the task. Returns a future that is realized
   // when the barrier processing is complete.
-  ContinueFuture startBarrier(std::string_view comment);
+  ContinueFuture startBarrier(
+      std::string_view comment,
+      const BarrierOptions& options);
+
+  // Returns the leaf nodes of the plan outside the build sides of hash joins.
+  std::vector<core::PlanNodeId> defaultBarrierNodes() const;
+
+  // Returns the ids of the pipelines whose drivers drain under a barrier on
+  // 'nodes': the pipelines of 'nodes' and, transitively, the pipelines fed by
+  // them through local exchanges.
+  folly::F14FastSet<uint32_t> barrierPipelines(
+      const std::vector<core::PlanNodeId>& nodes) const;
+
+  // Puts the barrier on one source node.
+  void startNodeBarrierLocked(
+      const core::PlanNodeId& planNodeId,
+      bool atHead,
+      std::vector<ContinuePromise>& promises);
+
+  // Opens the source nodes of the last barrier: their split stores give out
+  // splits again and their exchange clients read the remote tasks held behind
+  // the barrier.
+  void releaseBarrierNodesLocked(std::vector<ContinuePromise>& promises);
+
+  // Ends the barrier part of 'driver' if it is still under the barrier when it
+  // is removed.
+  void finishRemovedDriverBarrierLocked(
+      const Driver& driver,
+      std::vector<ContinuePromise>& promises);
 
   // Invoked when the last driver has finished the barrier processing. The
   // function resets the task barrier processing state, and returns the list of
   // user barrier request 'promises' to resume.
   void endBarrierLocked(std::vector<ContinuePromise>& promises);
 
-  // Invoked to start a barrier processig on a driver.
-  void startDriverBarriersLocked();
+  // Starts the barrier processing on the drivers of 'pipelineIds'.
+  void startDriverBarriersLocked(
+      const folly::F14FastSet<uint32_t>& pipelineIds);
 
   // Set to drop input for drivers that containing the operator instantiated
   // from the given plan node.
@@ -1738,6 +1813,15 @@ class Task : public std::enable_shared_from_this<Task> {
   uint32_t numDriversUnderBarrier_{0};
   // The promises for the futures returned to callers of requestBarrier().
   std::vector<ContinuePromise> barrierFinishPromises_;
+  // The source nodes of the current or held barrier.
+  std::vector<core::PlanNodeId> barrierNodes_;
+  // True if the current barrier holds its source nodes when it completes.
+  bool barrierHold_{false};
+  // True if the current barrier was requested at the head of the split queues.
+  bool barrierAtHead_{false};
+  // True from the completion of a barrier with 'hold' until
+  // resumeAfterBarrier().
+  bool barrierHeld_{false};
 
   std::atomic_int32_t toYield_ = 0;
   int32_t numThreads_ = 0;

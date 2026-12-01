@@ -54,6 +54,19 @@ class MaterializedOutputBufferManager final
   folly::F14FastMap<int32_t, std::string> outputLocations(
       const std::string& taskId) const;
 
+  /// Returns the unit of work of task 'taskId' closed last, also after the
+  /// task is removed. Nullopt if none was closed or the task is unknown.
+  std::optional<ClosedUnitOfWork> lastClosedUnitOfWork(
+      const std::string& taskId) const;
+
+  /// Starts the next unit of work of the buffer of 'taskId' after
+  /// MaterializedOutputBuffer::closeUnitOfWork(), with a sink made for
+  /// 'transportOptions' and 'numPartitions' partitions.
+  void openUnitOfWork(
+      const std::string& taskId,
+      const std::string& transportOptions,
+      int32_t numPartitions);
+
   /// Creates the Velox transport entry paired with this manager.
   std::shared_ptr<velox::exec::OutputTransportEntry> transportEntry();
 
@@ -97,8 +110,12 @@ class MaterializedOutputBufferManager final
   const int64_t maxBufferedBytes_;
   const MaterializedOutputBatchConfig outputBatchConfig_;
   std::unordered_map<std::string, TaskBuffer> buffers_;
-  std::unordered_map<std::string, folly::F14FastMap<int32_t, std::string>>
-      completedOutputs_;
+  struct CompletedTask {
+    folly::F14FastMap<int32_t, std::string> outputLocations;
+    std::optional<ClosedUnitOfWork> lastClosed;
+  };
+
+  std::unordered_map<std::string, CompletedTask> completedOutputs_;
 };
 
 } // namespace facebook::velox::exec

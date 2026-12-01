@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <folly/container/F14Set.h>
+
 #include "velox/exec/SerializedPage.h"
 
 #include <mutex>
@@ -79,6 +81,25 @@ class ExchangeQueue {
       ContinueFuture* future,
       ContinuePromise* stalePromise);
 
+  /// Same as above. If 'drained' is not null and a barrier is pending, sets
+  /// '*drained' to true and returns no pages once for each consumer, after all
+  /// pages of the sources added before the barrier have been dequeued.
+  std::vector<std::unique_ptr<SerializedPageBase>> dequeueLocked(
+      int consumerId,
+      uint32_t maxBytes,
+      bool* atEnd,
+      ContinueFuture* future,
+      ContinuePromise* stalePromise,
+      bool* drained);
+
+  /// Puts a barrier after the sources added so far. The caller adds no source
+  /// until clearBarrierLocked(). Returns the waiting consumers to wake if the
+  /// barrier is reached already.
+  std::vector<ContinuePromise> requestBarrierLocked();
+
+  /// Ends the barrier. Sources may be added again.
+  void clearBarrierLocked();
+
   /// Returns the total bytes held by SerializedPages in 'this'.
   int64_t totalBytes() const {
     return totalBytes_;
@@ -102,6 +123,7 @@ class ExchangeQueue {
 
   void addSourceLocked() {
     VELOX_CHECK(!noMoreSources_, "addSource called after noMoreSources");
+    VELOX_CHECK(!barrierPending_, "addSource called under a barrier");
     numSources_++;
   }
 
@@ -162,6 +184,12 @@ class ExchangeQueue {
 
   int64_t minOutputBatchBytesLocked() const;
 
+  // Returns true if a barrier is pending and all sources added before it have
+  // completed.
+  bool barrierReachedLocked() const {
+    return barrierPending_ && numCompleted_ == numSources_ && error_.empty();
+  }
+
   const int32_t numberOfConsumers_;
   const uint64_t minOutputBatchBytes_;
 
@@ -177,6 +205,11 @@ class ExchangeQueue {
   std::deque<std::unique_ptr<SerializedPageBase>> queue_;
   // The map from consumer id to the waiting promise
   folly::F14FastMap<int, ContinuePromise> promises_;
+
+  // True from requestBarrierLocked() until clearBarrierLocked().
+  bool barrierPending_{false};
+  // Consumers that have been given the pending barrier.
+  folly::F14FastSet<int> barrierConsumers_;
 
   // When set, all promises will be realized and the next dequeue will
   // throw an exception with this message.
