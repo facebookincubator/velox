@@ -507,6 +507,17 @@ RowVectorPtr PartitionedOutput::getOutput() {
   return nullptr;
 }
 
+bool PartitionedOutput::startDrain() {
+  VELOX_CHECK_NULL(input_);
+  auto bufferManager = bufferManager_.lock();
+  VELOX_CHECK_NOT_NULL(
+      bufferManager, "DefaultOutputBufferManager was already destructed");
+  for (auto& destination : destinations_) {
+    destination->flush(*bufferManager, bufferReleaseFn_, nullptr);
+  }
+  return false;
+}
+
 bool PartitionedOutput::isFinished() {
   return finished_;
 }

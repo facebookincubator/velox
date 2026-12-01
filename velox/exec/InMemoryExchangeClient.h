@@ -88,6 +88,14 @@ class InMemoryExchangeClient
 
   void close() override;
 
+  bool supportsBarrier() const override {
+    return true;
+  }
+
+  void requestBarrier() override;
+
+  void releaseBarrier() override;
+
   folly::F14FastMap<std::string, RuntimeMetric> stats() const override;
 
   std::string toString() const override;
@@ -110,6 +118,15 @@ class InMemoryExchangeClient
   /// size.
   std::vector<std::unique_ptr<SerializedPageBase>>
   next(int consumerId, uint32_t maxBytes, bool* atEnd, ContinueFuture* future);
+
+  /// Same as above. Sets '*drained' to true and returns no pages once for each
+  /// consumer when it reaches a barrier (requestBarrier()).
+  std::vector<std::unique_ptr<SerializedPageBase>> next(
+      int consumerId,
+      uint32_t maxBytes,
+      bool* atEnd,
+      ContinueFuture* future,
+      bool* drained);
 
   /// Max wait for a data-size request to a producer.
   std::chrono::seconds requestDataSizesMaxWaitSec() const {
@@ -182,6 +199,13 @@ class InMemoryExchangeClient
   std::unordered_set<std::string> remoteTaskIds_;
   std::vector<std::shared_ptr<ExchangeSource>> sources_;
   bool closed_{false};
+
+  // True from requestBarrier() until releaseBarrier().
+  bool barrierActive_{false};
+  // Remote tasks added under the barrier, read after releaseBarrier().
+  std::vector<std::string> heldRemoteTaskIds_;
+  // True if noMoreRemoteTasks() was called under the barrier.
+  bool noMoreRemoteTasksHeld_{false};
 
   // Mutable because stats() lazily populates this cache.
   mutable folly::F14FastMap<std::string, RuntimeMetric> stats_;

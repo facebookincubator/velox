@@ -74,9 +74,22 @@ MaterializedOutputBufferManager::outputLocations(
     return it->second.buffer->outputLocations();
   }
   if (auto it = completedOutputs_.find(taskId); it != completedOutputs_.end()) {
-    return it->second;
+    return it->second.outputLocations;
   }
   return {};
+}
+
+std::optional<ClosedUnitOfWork>
+MaterializedOutputBufferManager::lastClosedUnitOfWork(
+    const std::string& taskId) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (auto it = buffers_.find(taskId); it != buffers_.end()) {
+    return it->second.buffer->lastClosedUnitOfWork();
+  }
+  if (auto it = completedOutputs_.find(taskId); it != completedOutputs_.end()) {
+    return it->second.lastClosed;
+  }
+  return std::nullopt;
 }
 
 std::shared_ptr<velox::exec::OutputTransportEntry>
@@ -92,6 +105,27 @@ MaterializedOutputBufferManager::transportEntry() {
         return std::make_unique<MaterializedPartitionedOutput>(
             operatorId, ctx, node, manager);
       });
+}
+
+void MaterializedOutputBufferManager::openUnitOfWork(
+    const std::string& taskId,
+    const std::string& transportOptions,
+    int32_t numPartitions) {
+  std::shared_ptr<MaterializedOutputBuffer> buffer;
+  std::shared_ptr<velox::memory::MemoryPool> sinkPool;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = buffers_.find(taskId);
+    VELOX_CHECK(
+        it != buffers_.end(),
+        "Materialized output is not configured for task: {}",
+        taskId);
+    buffer = it->second.buffer;
+    sinkPool = it->second.sinkPool;
+  }
+  auto sink = sinkFactory_(transportOptions, taskId, sinkPool.get());
+  VELOX_CHECK_NOT_NULL(sink, "Exchange sink factory returned null");
+  buffer->openUnitOfWork(std::move(sink), numPartitions);
 }
 
 void MaterializedOutputBufferManager::initializeTask(
@@ -152,7 +186,10 @@ void MaterializedOutputBufferManager::removeTask(const std::string& taskId) {
   if (it == buffers_.end()) {
     return;
   }
-  completedOutputs_[taskId] = it->second.buffer->outputLocations();
+  completedOutputs_[taskId] = {
+      .outputLocations = it->second.buffer->outputLocations(),
+      .lastClosed = it->second.buffer->lastClosedUnitOfWork(),
+  };
   buffers_.erase(it);
 }
 
