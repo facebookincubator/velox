@@ -663,6 +663,10 @@ TEST_F(CudfStringExprTest, split) {
     SCOPED_TRACE(expr);
     assertExpressionMatchesCpu(expr, input, rowType);
   }
+  assertExpressionMatchesCpu(
+      "split(c0, '\u00e9')",
+      makeRowVector({makeFlatVector<std::string>({"a\u00e9b\u00e9\u00e9c"})}),
+      rowType);
 }
 
 TEST_F(CudfStringExprTest, splitOverlappingDelimiter) {
@@ -702,6 +706,7 @@ TEST_F(CudfStringExprTest, splitEligibility) {
        {"split(c0, '')",
         "split(c0, '', 2)",
         "split(c0, c0)",
+        "split(c0, c0, 2)",
         "split(c0, ',', 1)",
         "split(c0, ',', 0)",
         "split(c0, ',', -1)",

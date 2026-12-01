@@ -181,7 +181,7 @@ TEST_F(CudfSparkExpressionSelectionTest, isNullDialectRegistration) {
 
 // Spark trims spaces only, and its split takes a regular expression, so the
 // builtin and Spark registrations must not include the cuDF Presto versions.
-TEST_F(CudfSparkExpressionSelectionTest, prestoTrimAndSplitStayOnCpu) {
+TEST_F(CudfSparkExpressionSelectionTest, sparkTrimAndSplitStayOnCpu) {
   auto canRunOnGpu = [&](const char* sql) {
     auto expr = parseAndInferTypedExpr(
         sql,
