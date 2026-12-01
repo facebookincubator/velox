@@ -16,7 +16,36 @@
 
 #include "velox/experimental/wave/exec/WaveSplitReader.h"
 
+#include <folly/Synchronized.h>
+#include <folly/container/F14Map.h>
+
 namespace facebook::velox::wave {
+
+// static
+std::shared_ptr<SharedScanState> SharedScanState::get(
+    const std::string& taskId,
+    const core::PlanNodeId& planNodeId) {
+  static folly::Synchronized<
+      folly::F14FastMap<std::string, std::weak_ptr<SharedScanState>>>
+      states;
+  const auto key = fmt::format("{}/{}", taskId, planNodeId);
+  auto locked = states.wlock();
+  auto& weak = (*locked)[key];
+  auto state = weak.lock();
+  if (!state) {
+    state = std::make_shared<SharedScanState>();
+    weak = state;
+  }
+  // Drops the entries of scans that have ended.
+  for (auto it = locked->begin(); it != locked->end();) {
+    if (it->second.expired()) {
+      it = locked->erase(it);
+    } else {
+      ++it;
+    }
+  }
+  return state;
+}
 std::shared_ptr<WaveSplitReader> WaveSplitReader::create(
     const std::shared_ptr<velox::connector::ConnectorSplit>& split,
     const SplitReaderParams& params,

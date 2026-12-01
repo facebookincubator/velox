@@ -19,6 +19,7 @@
 /// Device-visible description of GPU decode ops. Included by host code and by
 /// run-time generated reader kernels, so no host-only includes here.
 
+#include "velox/experimental/wave/common/CompilerDefines.h"
 #include "velox/experimental/wave/vector/Operand.h"
 
 namespace facebook::velox::wave {
@@ -35,15 +36,41 @@ enum class NullMode : uint8_t {
   kSparseNullable
 };
 
+/// Kind of a filter pushed down into a column decode. The data is in
+/// WaveFilterBase. The null kinds and the ranges have the null result in
+/// GpuDecode::nullsAllowed.
 enum class WaveFilterKind : uint8_t {
   kAlwaysTrue,
+  /// Passes non-null rows.
   kNotNull,
+  /// Passes no non-null rows. The nulls pass by 'nullsAllowed'.
   kNull,
+  /// 'int64Range' is the inclusive range of integers of any width.
   kBigintRange,
+  /// 'doubleRange' with the flags. The values are the bits of doubles.
   kDoubleRange,
+  /// 'floatRange' with the flags. The values are the bits of floats.
   kFloatRange,
-  kBigintValues,
-  kDictFilter
+  /// Passes integers outside of 'int64Range'.
+  kNegatedBigintRange,
+  /// 'bitmap' is the set of passing integers. See IntSet.h.
+  kBigintBitmap,
+  /// 'bitmap' is the set of failing integers.
+  kNegatedBigintBitmap,
+  /// 'hashSet' is the set of passing integers. See IntSet.h.
+  kBigintHash,
+  /// 'hashSet' is the set of failing integers.
+  kNegatedBigintHash,
+  /// 'strings' is an array of the lower and upper bound, with the flags. See
+  /// StringFunctions.h.
+  kBytesRange,
+  /// Passes strings outside of the range of kBytesRange.
+  kNegatedBytesRange,
+  /// 'strings' is the set of passing strings. See StringFunctions.h.
+  kBytesValues,
+  /// 'strings' is the set of failing strings.
+  kNegatedBytesValues,
+  kDictFilter,
 };
 
 struct alignas(16) WaveFilterBase {
@@ -51,17 +78,157 @@ struct alignas(16) WaveFilterBase {
     int64_t int64Range[2];
     float floatRange[2];
     double doubleRange[2];
+    // Bits of the values in [min, min + range] in device memory.
+    struct {
+      int64_t min;
+      uint64_t range;
+      const uint64_t* bits;
+    } bitmap;
+    // Hash table of 'size' elements in device memory.
     struct {
       int32_t size;
-      void* table;
-    } values;
+      const int64_t* table;
+    } hashSet;
+    // String set of 'size' StringViews or array of the bounds of a range in
+    // device memory.
+    struct {
+      int32_t size;
+      const void* table;
+    } strings;
   } _;
-  // flags for float/double range.
+  // Flags of a float or double range. NaN is greater than all other values.
   bool lowerUnbounded;
   bool upperUnbounded;
   bool lowerExclusive;
   bool upperExclusive;
 };
+
+/// Node of a Nimble encoding tree in device memory. Offsets are relative to
+/// the start of the stream so that the descriptors have no pointers.
+struct NimbleNode {
+  /// Baseline of FixedBitWidth, Varint and SimdForBitpack, value of Constant.
+  /// Physical bits, zero extended. BlockBitPacking: rows per block in the low
+  /// 32 bits and rows of the first block in the high 32 bits. DeltaBlock: rows
+  /// per block.
+  int64_t value;
+  /// Offset of the payload from the start of the stream. DeltaBlock: offset
+  /// of a table made by the host with the base value, the payload offset and
+  /// the bit width of each block as 64 bit numbers.
+  int64_t dataOffset;
+  int32_t numRows;
+  /// Indices of child nodes in the node array of the stream, -1 if none.
+  /// Dictionary: alphabet, indices. Nullable: values, nulls. MainlyConstant:
+  /// isCommon, other values. RLE: run lengths, run values. SparseBool:
+  /// positions. BlockBitPacking: baseline of each block, bit width of each
+  /// block. Delta: deltas, restatements.
+  int32_t children[2];
+  /// Offset of data made by a prepare op in the aux area of the column, -1 if
+  /// none. Nullable and MainlyConstant: non-null (other value) count before
+  /// each 256 rows followed by a bitmap of non-null (other value) rows. RLE:
+  /// inclusive end row of each run, with kRunFilter followed by a bitmap of
+  /// the runs that pass. Dictionary with a filter: bitmap of alphabet entries
+  /// that pass. Varint: byte offset of each value from 'dataOffset'. Delta
+  /// and DeltaBlock: the value of each row as 64 bits, followed by scratch.
+  int32_t aux;
+  /// Varint: size of the payload in bytes. SimdForBitpack: rows of the first
+  /// group of 32, less than 32 only for a sliced stream. BlockBitPacking:
+  /// index of the node of the payload offset of each block. Delta: index of
+  /// the node of the is-restatement flags. DeltaBlock: number of blocks.
+  int32_t extra;
+  /// Bit width of FixedBitWidth, Trivial and SimdForBitpack values.
+  /// BlockBitPacking: bits of the physical type, the width of a raw block.
+  uint8_t bitWidth;
+  /// Nimble EncodingType.
+  uint8_t encoding;
+  /// Nimble DataType.
+  uint8_t dataType;
+  /// Bits of NimbleNodeFlags.
+  uint8_t flags;
+};
+
+/// Flags of a NimbleNode.
+struct NimbleNodeFlags {
+  /// The filter of the column was evaluated on the host for 'value' of a
+  /// Constant or the common value of a MainlyConstant.
+  static constexpr uint8_t kHasVerdict = 1;
+  /// 'value' passes the filter. Valid with kHasVerdict.
+  static constexpr uint8_t kPasses = 2;
+  /// RLE: the prepare op tested the filter of the column on the value of
+  /// each run. A bit per run that passes follows the run ends in the aux
+  /// data.
+  static constexpr uint8_t kRunFilter = 4;
+};
+
+/// Maximum number of nullable structs enclosing a column.
+constexpr int32_t kMaxLevels = 3;
+
+/// A separately encoded range of rows of a column in device memory, e.g. a
+/// chunk of a Nimble stream.
+struct ChunkDesc {
+  /// First row of the chunk in the column.
+  int32_t firstRow;
+  /// Index of the root node of the chunk's encoding tree in the node array of
+  /// the column.
+  int32_t root;
+  /// Position of the accessor of the chunk's tree in the accessor list of the
+  /// op.
+  int32_t shape;
+  int32_t padding;
+};
+
+/// The part of a decode op of a column that does not depend on the file
+/// format: where the encoded rows are, how top level rows map to rows of the
+/// column, and the results of arrays, maps and structs below the top level.
+/// It is the first member of the op data of each format, see
+/// GpuDecode::column().
+struct ColumnAccess {
+  /// Start of the encoded data in device memory.
+  const char* base;
+  /// The chunks that overlap the rows of the TB, in row order.
+  const ChunkDesc* chunks;
+  /// Data made by prepare ops.
+  char* aux;
+  /// Aux data of the nulls of each enclosing nullable struct, outermost
+  /// first. A row of a struct maps to the row of its child by rank in the
+  /// bitmap. See RankBitmap.
+  const char* levelAux[kMaxLevels];
+  /// Column rows of the rows of an op below an array or map. Row i of the op
+  /// reads column row elementRows[i]. nullptr for top level rows.
+  const int32_t* elementRows;
+  /// kNested of an array or map: the start of the elements of each row in the
+  /// element column, the number of elements of each row and the total number
+  /// of elements of the TB at 'totals[nthBlock]'.
+  int32_t* offsets;
+  int32_t* sizes;
+  int32_t* totals;
+  int32_t numChunks;
+  /// Host side id of the accessor list of the op. See accessorList().
+  int32_t accessorsId;
+  /// Number of enclosing nullable structs of the column.
+  int32_t numLevels;
+  /// Number of rows of each enclosing struct.
+  int32_t levelRows[kMaxLevels];
+  /// Rows of the lengths or struct nulls column.
+  int32_t streamRows;
+  /// kNested: Number of rows of the result vectors after the first row of the
+  /// op.
+  int32_t numResults;
+  /// kNested: true for the nulls of a struct, false for the lengths of an
+  /// array or map.
+  bool isStruct;
+  /// kNested of an array with offsets: the aux data has the end of the
+  /// elements of each row at lengthsEndsOffset(), because rows may share
+  /// elements.
+  bool hasEnds;
+};
+
+/// Byte offset of the element ends of the rows of an array with offsets in
+/// the aux data of its kNested op. The ends follow the element starts of
+/// 'streamRows' + 1 rows and the null flags of 'streamRows' rows.
+WAVE_DEVICE_HOST inline int32_t lengthsEndsOffset(int32_t streamRows) {
+  const int32_t bytes = (streamRows + 1) * 4 + streamRows;
+  return (bytes + 7) & ~7;
+}
 
 /// Instructions for GPU decode.  This can be decoding,
 /// or pre/post processing other than decoding.
@@ -102,6 +269,23 @@ enum class DecodeStep {
   kFlatMapNode,
   kRowCountNoFilter,
   kCountBits,
+  /// Encoding of a selective op over Nimble encoding trees. See
+  /// GpuDecode::Nimble.
+  kNimble,
+  /// Makes the aux data of one node of a Nimble stream. See NimbleNode::aux.
+  kNimblePrepare,
+  /// Reads the element range and null flag of arrays and maps or the null
+  /// flag of structs at the rows of the op from the aux data made by the
+  /// prepare ops. Format independent. See ColumnAccess.
+  kNested,
+  /// Turns the element starts and sizes of arrays into offsets in the element
+  /// vector and writes the element row of each element. See
+  /// GpuDecode::ExpandLengths.
+  kExpandLengths,
+  /// Tests IS NULL or IS NOT NULL of a struct on the nulls of the struct and
+  /// of the structs that enclose it, which are the levels of the column.
+  /// Writes the passing rows and no values. Format independent.
+  kStructNullFilter,
   kUnsupported,
 };
 
@@ -394,7 +578,45 @@ struct alignas(16) GpuDecode {
     uint8_t* sourceNull;
   };
 
+  /// Selective decode of a Nimble stream. Each row is read from the chunk
+  /// that contains it, with the accessor of the chunk's encoding tree.
+  struct Nimble {
+    ColumnAccess column;
+    /// All nodes of the stream.
+    const NimbleNode* nodes;
+    /// kArrayOffsets: the element starts of the distinct arrays and the end
+    /// of the last. See prepareLengths().
+    const int32_t* arrayStarts;
+    /// kArrayOffsets: the number of distinct arrays.
+    int32_t numArrays;
+    /// The node to prepare in a kNimblePrepare op. kStructNulls for the nulls
+    /// stream of a struct, kLengths for the lengths stream of an array or
+    /// map and kArrayOffsets for the offsets stream of an array with offsets,
+    /// whose chunks are in 'column.chunks'.
+    int32_t node;
+
+    static constexpr int32_t kStructNulls = -1;
+    static constexpr int32_t kLengths = -2;
+    static constexpr int32_t kArrayOffsets = -3;
+  };
+
+  /// Sizes of arrays to offsets in the element vector and element rows. The
+  /// TB covers the rows of one kNested TB.
+  struct ExpandLengths {
+    /// Element starts in the element stream on input, offsets in the element
+    /// vector on output.
+    int32_t* offsets;
+    const int32_t* sizes;
+    /// Element stream row of each element.
+    int32_t* rows;
+    /// Offset of the first element of the TB in the element vector.
+    int32_t base;
+    int32_t numRows;
+  };
+
   union {
+    Nimble nimble;
+    ExpandLengths expandLengths;
     Trivial trivial;
     MainlyConstant mainlyConstant;
     DictionaryOnBitpack dictionaryOnBitpack;
@@ -408,6 +630,15 @@ struct alignas(16) GpuDecode {
     CompactValues compact;
     SelectiveChunked selectiveChunked;
   } data{};
+
+  /// The format independent part of the data of a column op. It is the first
+  /// member of the op data of each file format.
+  WAVE_DEVICE_HOST ColumnAccess& column() {
+    return data.nimble.column;
+  }
+  WAVE_DEVICE_HOST const ColumnAccess& column() const {
+    return data.nimble.column;
+  }
 
   /// True if 'nulls' is a bitmap of nulls. False if 'nulls' an array of uint8_t
   bool isNullsBitmap{true};
