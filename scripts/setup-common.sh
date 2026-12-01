@@ -61,7 +61,12 @@ function install_folly {
 
 function install_fizz {
   wget_and_untar https://github.com/facebookincubator/fizz/archive/refs/tags/"${FB_OS_VERSION}".tar.gz fizz
-  cmake_install_dir fizz/fizz -DBUILD_TESTS=OFF
+  local FIZZ_FLAGS=(-DBUILD_TESTS=OFF)
+  # Keep gflags linkage consistent with Folly.
+  if [[ ${VELOX_BUILD_SHARED} != "ON" ]]; then
+    FIZZ_FLAGS+=(-DGFLAGS_SHARED=FALSE)
+  fi
+  cmake_install_dir fizz/fizz "${FIZZ_FLAGS[@]}"
 }
 
 function install_fast_float {
@@ -112,7 +117,11 @@ function install_openzl {
 
 function install_wangle {
   wget_and_untar https://github.com/facebook/wangle/archive/refs/tags/"${FB_OS_VERSION}".tar.gz wangle
-  cmake_install_dir wangle/wangle -DBUILD_TESTS=OFF
+  local WANGLE_FLAGS=(-DBUILD_TESTS=OFF)
+  if [[ ${VELOX_BUILD_SHARED} != "ON" ]]; then
+    WANGLE_FLAGS+=(-DGFLAGS_SHARED=FALSE)
+  fi
+  cmake_install_dir wangle/wangle "${WANGLE_FLAGS[@]}"
 }
 
 function install_mvfst {

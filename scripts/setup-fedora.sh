@@ -104,7 +104,7 @@ function install_velox_deps {
       export CXX=${CLANG_CXX}
     else
       # Activate gcc 14
-      export CC=/usr/bin/gcc-14
+      export CXX=/usr/bin/gcc-14
       export CXX=/usr/bin/g++-14
       set -u
     fi
@@ -125,7 +125,7 @@ function install_velox_deps {
       export CXX=${CLANG_CXX}
     else
       # Activate gcc 14
-      export CC=/usr/bin/gcc-14
+      export CXX=/usr/bin/gcc-14
       export CXX=/usr/bin/g++-14
       set -u
     fi
