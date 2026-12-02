@@ -21,6 +21,9 @@ target_link_libraries(
   velox_functions_flink_cast
   velox_functions_test_lib
   velox_exec_test_lib
+  # velox_parse_utils references velox_parse_expression, which is linked before
+  # it. GNU ld does not rescan archives, so rescan the pair on Linux.
+  "$<$<PLATFORM_ID:Linux>:$<LINK_GROUP:RESCAN,velox_parse_expression,velox_parse_utils>>"
   GTest::gtest
   GTest::gtest_main
 )
