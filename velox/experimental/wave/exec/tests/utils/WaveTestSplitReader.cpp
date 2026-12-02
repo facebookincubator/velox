@@ -15,6 +15,8 @@
  */
 
 #include "velox/experimental/wave/exec/tests/utils/WaveTestSplitReader.h"
+#include "velox/common/Casts.h"
+#include "velox/experimental/wave/dwio/StructColumnReader.h"
 #include "velox/experimental/wave/exec/tests/utils/TestFormatReader.h"
 
 namespace facebook::velox::wave::test {
@@ -25,7 +27,8 @@ WaveTestSplitReader::WaveTestSplitReader(
     const std::shared_ptr<connector::ConnectorSplit>& split,
     const SplitReaderParams& params,
     const DefinesMap* defines)
-    : StripedSplitReader(params), defines_(defines) {
+    : StripedSplitReader(params, defines),
+      pool_(params.connectorQueryCtx->memoryPool()) {
   auto hiveSplit =
       dynamic_cast<connector::hive::HiveConnectorSplit*>(split.get());
   VELOX_CHECK_NOT_NULL(hiveSplit);
@@ -57,14 +60,14 @@ WaveTestSplitReader::WaveTestSplitReader(
   }
 }
 
-std::unique_ptr<ColumnReader> WaveTestSplitReader::startStripe(
-    int32_t /*index*/,
-    int32_t& numRows) {
-  numRows = stripe_->columns[0]->numValues;
-  TestFormatParams formatParams(
-      *params_.connectorQueryCtx->memoryPool(), readerStats_, stripe_);
+std::string WaveTestSplitReader::treeKey() {
+  return stripe_->typeWithId->type()->toString();
+}
+
+std::shared_ptr<const ReaderTree> WaveTestSplitReader::makeTree() {
+  TestFormatParams formatParams(*pool_, readerStats_);
   std::vector<std::unique_ptr<Subfield::PathElement>> empty;
-  return TestFormatReader::build(
+  auto root = TestFormatReader::build(
       params_.readerOutputType,
       stripe_->typeWithId,
       formatParams,
@@ -72,6 +75,20 @@ std::unique_ptr<ColumnReader> WaveTestSplitReader::startStripe(
       empty,
       *defines_,
       true);
+  return std::make_shared<const ReaderTree>(
+      checkedPointerCast<StructColumnReader>(std::move(root)),
+      formatParams.releaseSlots(),
+      params_.scanSpec);
+}
+
+std::shared_ptr<StripeBinding> WaveTestSplitReader::bindStripe(
+    int32_t /*index*/,
+    int32_t& numRows) {
+  numRows = stripe_->columns[0]->numValues;
+  TestFormatParams formatParams(*pool_, readerStats_, stripe_);
+  auto binding = newBinding();
+  binding->bind(formatParams, nullptr);
+  return binding;
 }
 
 namespace {
