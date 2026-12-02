@@ -110,7 +110,9 @@ std::vector<AggregateInfo> toAggregateInfo(
     if (!lambdas.empty()) {
       if (expressionEvaluator == nullptr) {
         expressionEvaluator = std::make_shared<SimpleExpressionEvaluator>(
-            operatorCtx.execCtx()->queryCtx(), operatorCtx.execCtx()->pool());
+            operatorCtx.execCtx()->queryCtx(),
+            operatorCtx.execCtx()->pool(),
+            operatorCtx.execCtx()->driverUniqueId());
       }
       info.function->setLambdaExpressions(lambdas, expressionEvaluator);
     }

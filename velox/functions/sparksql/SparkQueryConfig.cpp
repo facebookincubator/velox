@@ -15,6 +15,10 @@
  */
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 
+#include <limits>
+
+#include "velox/core/ExprCompilationContext.h"
+
 namespace facebook::velox::functions::sparksql {
 
 const std::vector<config::ConfigProperty>&
@@ -44,6 +48,20 @@ SparkQueryConfig::registeredProperties() {
     return properties;
   }();
   return kProperties;
+}
+
+int32_t SparkQueryConfig::partitionId() const {
+  const auto driverUniqueId =
+      core::ExprCompilationContext::current().driverUniqueId;
+  if (!driverUniqueId.has_value()) {
+    return configuredPartitionId();
+  }
+  VELOX_USER_CHECK_LE(
+      *driverUniqueId,
+      std::numeric_limits<int32_t>::max(),
+      "Driver unique id exceeds the range of Spark partition ids: {}",
+      *driverUniqueId);
+  return static_cast<int32_t>(*driverUniqueId);
 }
 
 } // namespace facebook::velox::functions::sparksql

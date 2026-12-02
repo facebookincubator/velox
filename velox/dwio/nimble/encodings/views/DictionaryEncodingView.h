@@ -164,7 +164,7 @@ class SharedDictionaryEncodingView final : public TypedEncodingView<T> {
       : TypedEncodingView<T>{data, pool, options},
         alphabet_{options.sharedDictionaryAlphabet},
         indices_{detail::createTypedEncodingView<uint32_t>(
-            data.substr(this->dataOffset_),
+            getIndicesSection(data.substr(this->dataOffset_)),
             this->pool_,
             options)} {
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::SharedDictionary);
@@ -238,6 +238,19 @@ class SharedDictionaryEncodingView final : public TypedEncodingView<T> {
   }
 
  private:
+  // Returns the index encoding of 'data', the bytes after the prefix. A row of
+  // a stream with exceptions would need the count of in-dictionary rows before
+  // it to find its index or exception, which the view does not keep yet.
+  static std::string_view getIndicesSection(std::string_view data) {
+    const auto indices = encoding::readLengthPrefixedBytes(data);
+    const auto inDictionary = encoding::readLengthPrefixedBytes(data);
+    if (!inDictionary.empty()) {
+      NIMBLE_NOT_IMPLEMENTED(
+          "Shared dictionary encoding views do not support exceptions yet.");
+    }
+    return indices;
+  }
+
   T readTypedAt(uint32_t index) const final {
     NIMBLE_CHECK_LT(index, this->rowCount_);
     return detail::castFromPhysicalType<T>(

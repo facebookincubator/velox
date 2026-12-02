@@ -27,11 +27,12 @@ class TestFormatData : public wave::FormatData {
  public:
   static constexpr int32_t kNotRegistered = -1;
 
-  TestFormatData(
-      OperandId operand,
-      int32_t totalRows,
-      const test::Column* column)
-      : operand_(operand), totalRows_(totalRows), column_(column) {}
+  explicit TestFormatData(OperandId operand) : operand_(operand) {}
+
+  /// Binds 'this' to 'column' of a stripe of 'totalRows' rows.
+  void bind(int32_t totalRows, const test::Column* column);
+
+  void clear() override;
 
   bool hasNulls() const override {
     return column_->nulls != nullptr;
@@ -82,7 +83,7 @@ class TestFormatData : public wave::FormatData {
 
   int32_t totalRows_{0};
 
-  const test::Column* column_;
+  const test::Column* column_{nullptr};
   bool nullsStaged_{false};
   // The values of the column.
   StagedBuffers values_;
@@ -95,25 +96,41 @@ class TestFormatData : public wave::FormatData {
   uint32_t* filterBitmap_{nullptr};
 };
 
+/// FormatSlot of a column of a test table.
+struct TestFormatSlot : public FormatSlot {
+  std::shared_ptr<const dwio::common::TypeWithId> type;
+  OperandId operand{kNoOperand};
+};
+
 class TestFormatParams : public wave::FormatParams {
  public:
+  /// Makes the slots of a tree.
+  TestFormatParams(
+      memory::MemoryPool& pool,
+      dwio::common::ColumnRuntimeStats& stats)
+      : FormatParams(pool, stats) {}
+
+  /// Binds the slots of a tree to 'stripe'.
   TestFormatParams(
       memory::MemoryPool& pool,
       dwio::common::ColumnRuntimeStats& stats,
       const test::Stripe* stripe)
       : FormatParams(pool, stats), stripe_(stripe) {}
 
-  std::unique_ptr<FormatData> toFormatData(
+  void bindSlot(
+      const FormatSlot& slot,
+      std::vector<const FormatData*> levels,
+      const FormatData* nestedLengths,
+      std::unique_ptr<FormatData>& data) override;
+
+ protected:
+  std::unique_ptr<FormatSlot> makeSlot(
       const std::shared_ptr<const dwio::common::TypeWithId>& type,
       const velox::common::ScanSpec& scanSpec,
       OperandId operand) override;
 
-  const Stripe* stripe() const {
-    return stripe_;
-  }
-
  private:
-  const test::Stripe* stripe_;
+  const test::Stripe* const stripe_{nullptr};
 };
 
 class TestFormatReader {

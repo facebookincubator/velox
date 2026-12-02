@@ -933,6 +933,8 @@ TEST_F(SliceEncodingTest, deltaAppliesOverSharedDictionaryInner) {
   const auto encodedSharedDict =
       nimble::SharedDictionaryEncoding<int32_t>::encode(
           indices,
+          /*inDictionary=*/{},
+          /*exceptions=*/{},
           [](nimble::DataType dataType) {
             nimble::ManualEncodingSelectionPolicyFactory factory{
                 {{nimble::EncodingType::FixedBitWidth, 1.0}}, std::nullopt};

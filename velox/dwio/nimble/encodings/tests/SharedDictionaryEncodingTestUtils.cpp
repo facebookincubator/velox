@@ -22,12 +22,8 @@
 
 namespace facebook::nimble::test {
 
-std::string_view encodeSharedDictionary(
-    Buffer& buffer,
-    const std::vector<uint32_t>& indices) {
-  auto options = Encoding::Options{};
-  auto nestedPolicyCreator =
-      [](DataType dataType) -> std::unique_ptr<EncodingSelectionPolicyBase> {
+EncodingSelectionPolicyCreator sharedDictionaryNestedPolicyCreator() {
+  return [](DataType dataType) -> std::unique_ptr<EncodingSelectionPolicyBase> {
     const auto encodingType = dataType == DataType::Uint32
         ? EncodingType::FixedBitWidth
         : EncodingType::Trivial;
@@ -35,8 +31,19 @@ std::string_view encodeSharedDictionary(
         {{encodingType, 1.0}}, std::nullopt};
     return factory.createPolicy(dataType);
   };
+}
+
+std::string_view encodeSharedDictionary(
+    Buffer& buffer,
+    const std::vector<uint32_t>& indices) {
+  auto options = Encoding::Options{};
   return SharedDictionaryEncoding<int32_t>::encode(
-      indices, nestedPolicyCreator, buffer, options);
+      indices,
+      /*inDictionary=*/{},
+      /*exceptions=*/{},
+      sharedDictionaryNestedPolicyCreator(),
+      buffer,
+      options);
 }
 
 } // namespace facebook::nimble::test

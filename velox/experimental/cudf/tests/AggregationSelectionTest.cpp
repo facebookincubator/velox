@@ -298,32 +298,41 @@ TEST_F(CudfAggregationSelectionTest, arrayAggUnsupportedElementTypes) {
   }
 }
 
-// Test complex groupby clause with expressions
-TEST_F(CudfAggregationSelectionTest, complexGroupbyClauseExpressions) {
-  auto plan =
-      PlanBuilder()
-          .values({makeRowVector({
-              makeFlatVector<int64_t>({1, 2, 3, 4, 5}),
-              makeFlatVector<int64_t>({10, 20, 30, 40, 50}),
-          })})
-          .project(
-              {"c0",
-               "c1",
-               "to_big_endian_64(c0) AS endian_c0"}) // to_big_endian_64 is
-                                                     // unsupported by CUDF
-          .aggregation(
-              {"endian_c0"},
-              {"sum(c1)"},
-              {},
-              core::AggregationNode::Step::kSingle,
-              false)
-          .planNode();
+// An aggregation reads the columns that its source produces. Whether cuDF can
+// evaluate the expressions of a Project below it is the Project's question.
+TEST_F(CudfAggregationSelectionTest, columnsFromUnsupportedProjection) {
+  auto canBeEvaluated = [&](const std::vector<std::string>& groupingKeys,
+                            const std::vector<std::string>& aggregates) {
+    // cuDF implements neither to_big_endian_64 nor from_big_endian_64.
+    auto plan = PlanBuilder()
+                    .values({makeRowVector({
+                        makeFlatVector<int64_t>({1, 2, 3, 4, 5}),
+                        makeFlatVector<int64_t>({10, 20, 30, 40, 50}),
+                    })})
+                    .project(
+                        {"c1",
+                         "to_big_endian_64(c0) AS endian_c0",
+                         "from_big_endian_64(to_big_endian_64(c0)) AS "
+                         "round_trip_c0"})
+                    .aggregation(
+                        groupingKeys,
+                        aggregates,
+                        {},
+                        core::AggregationNode::Step::kSingle,
+                        false)
+                    .planNode();
+    return canBeEvaluatedByCudf(
+        *std::dynamic_pointer_cast<const core::AggregationNode>(plan),
+        queryCtx_.get(),
+        pool_.get());
+  };
 
-  auto aggregationNode =
-      std::dynamic_pointer_cast<const core::AggregationNode>(plan);
-
-  ASSERT_FALSE(
-      canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
+  // A grouping key, an input of a grouped aggregate, an input of a global
+  // aggregate, and the key of an aggregation without aggregates.
+  EXPECT_TRUE(canBeEvaluated({"endian_c0"}, {"sum(c1)"}));
+  EXPECT_TRUE(canBeEvaluated({"c1"}, {"sum(round_trip_c0)"}));
+  EXPECT_TRUE(canBeEvaluated({}, {"sum(round_trip_c0)"}));
+  EXPECT_TRUE(canBeEvaluated({"endian_c0"}, {}));
 }
 
 // Test nested aggregation: allowed -> not allowed

@@ -13,17 +13,11 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <folly/init/Init.h>
+#include <gtest/gtest.h>
 
-#pragma once
-
-#include "velox/experimental/wave/common/StringView.h"
-
-namespace facebook::velox::wave {
-
-__device__ StringView StringView::cas(StringView compare, StringView val) {
-  StringView old;
-  old.data_ = atomicCAS(&data_, compare.data_, val.data_);
-  return old;
+int main(int argc, char** argv) {
+  testing::InitGoogleTest(&argc, argv);
+  folly::Init init(&argc, &argv, false);
+  return RUN_ALL_TESTS();
 }
-
-} // namespace facebook::velox::wave

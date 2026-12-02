@@ -23,6 +23,7 @@ velox_add_library(
 )
 velox_link_libraries(velox_spark_query_config velox_config_property velox_core)
 
+add_subdirectory(coercion)
 add_subdirectory(specialforms)
 velox_add_library(
   velox_functions_spark_impl
@@ -66,6 +67,7 @@ velox_add_library(
   ArrayAppend.h
   ArrayConcat.h
   ArrayFlattenFunction.h
+  ArrayGetFunction.h
   ArrayInsert.h
   ArrayMinMaxFunction.h
   ArrayPrepend.h
