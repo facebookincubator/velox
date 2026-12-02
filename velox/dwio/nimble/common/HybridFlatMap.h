@@ -354,7 +354,9 @@ struct HybridFlatMapGroupMetadata {
   /// Whether the group lists its keys in each decode run.
   bool listsKeys{false};
   /// Whether any stream of the group's value subtree has data in this decode
-  /// run.
+  /// run. Only checks the layout. A reader that loads only some value streams
+  /// may report false for a group with values, such as a read of fewer ROW
+  /// fields than the file has.
   bool hasValueStreams{false};
 };
 

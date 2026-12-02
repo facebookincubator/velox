@@ -6066,8 +6066,7 @@ class HybridFlatMapGroupReader {
       std::function<bool()> hasValueStreams,
       std::unique_ptr<FieldReader> valueReader,
       velox::memory::MemoryPool* pool)
-      : pool_{velox::checkedNotNull(pool)},
-        keyPresenceDecoder_{keyPresenceDecoder},
+      : keyPresenceDecoder_{keyPresenceDecoder},
         inMapDecoder_{inMapDecoder},
         hasValueStreams_{std::move(hasValueStreams)},
         selectedKeys_{parameters.selectedKeys},
@@ -6208,13 +6207,12 @@ class HybridFlatMapGroupReader {
         static_cast<velox::vector_size_t>(layout_.numValues());
 
     NIMBLE_CHECK_NOT_NULL(valueReader_, "Missing hybrid FlatMap value reader.");
-    if (!hasValueStreams) {
-      values_ = velox::BaseVector::createNullConstant(
-          valueReader_->type(), numValues, pool_);
-    } else {
-      co_await valueReader_->co_next(
-          numValues, values_, /*scatterBitmap=*/nullptr);
-    }
+    // The value reader runs even when the values have no stream: a value
+    // without a stream reads as null, and a ROW without a nulls stream as a
+    // non-null row. For example, the map {1: {a: null}} with values of type
+    // ROW(a BIGINT) writes no value stream and reads back as written.
+    co_await valueReader_->co_next(
+        numValues, values_, /*scatterBitmap=*/nullptr);
     NIMBLE_CHECK_EQ(
         values_->size(), numValues, "Hybrid FlatMap value count mismatch.");
     co_return;
@@ -6348,8 +6346,6 @@ class HybridFlatMapGroupReader {
     return selectionMode_ == SelectionMode::Include ? listed : !listed;
   }
 
-  // Allocates implicit null values for metadata-only groups.
-  velox::memory::MemoryPool* const pool_;
   // Non-owning decoder for the schema-ordered key-presence bitmap, or for the
   // batch's listed keys.
   Decoder* const keyPresenceDecoder_;
@@ -6761,11 +6757,12 @@ class HybridFlatMapFieldReaderFactory final : public FieldReaderFactory {
       auto hasValueStreams = std::move(parameters.hasValueStreams);
       if (!hasValueStreams) {
         // Standalone readers have a fixed decoder map, so infer stream
-        // presence from its offsets. Deserializer supplies the batch-aware
-        // callback because it reuses decoders across batches.
+        // presence from its non-null decoders. Deserializer supplies the
+        // batch-aware callback because it reuses decoders across batches.
         const bool valueStreamsPresent = visitPresenceStreamOffsets(
-            *group.valueType,
-            [&](offset_size offset) { return decoders.contains(offset); });
+            *group.valueType, [&](offset_size offset) {
+              return hasDecoderStream(offset, decoders);
+            });
         hasValueStreams = [valueStreamsPresent]() {
           return valueStreamsPresent;
         };
@@ -7461,6 +7458,26 @@ std::unique_ptr<FieldReaderFactory> createHybridFlatMapFieldReaderFactory(
   }
 
   const auto& valueType = veloxType->childAt(1);
+
+  // A value reader leaves an unselected nested node without a vector. Copying
+  // a group's values into the output map needs every child vector, so a read
+  // selects every nested node of the values.
+  std::vector<const velox::dwio::common::TypeWithId*> nestedValueNodes;
+  for (uint32_t i = 0; i < valueType->size(); ++i) {
+    nestedValueNodes.push_back(valueType->childAt(i).get());
+  }
+  while (!nestedValueNodes.empty()) {
+    const auto* node = nestedValueNodes.back();
+    nestedValueNodes.pop_back();
+    NIMBLE_USER_CHECK(
+        isSelected(node->id()),
+        "Nested projection inside a Hybrid FlatMap value is not supported: {}",
+        *name);
+    for (uint32_t i = 0; i < node->size(); ++i) {
+      nestedValueNodes.push_back(node->childAt(i).get());
+    }
+  }
+
   std::vector<HybridFlatMapGroupReaderParams> hybridGroupParams;
   hybridGroupParams.reserve(hybridMap.groupCount());
   // Include mode lists the keys it reads, so the key index finds their groups
