@@ -8,6 +8,11 @@ In the function descriptions, a function is marked as *ANSI compliant*
 if it adheres to ANSI standard, subject to the :doc:`spark.ansi_enabled <configs>`
 configuration. Otherwise, it simply follows Spark's semantics in ANSI OFF mode.
 
+Some functions report errors with the error code ``SPARK:<condition>``, where
+``<condition>`` is the error condition Spark raises for the same error, as named
+in `error-conditions.json <https://github.com/apache/spark/blob/master/common/utils/src/main/resources/error/error-conditions.json>`_.
+The description of each function lists the codes it reports.
+
 .. toctree::
     :maxdepth: 1
 

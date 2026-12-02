@@ -45,6 +45,10 @@
 In the function descriptions, a function is marked as <em>ANSI compliant</em>
 if it adheres to ANSI standard, subject to the <a class="reference internal" href="configs.html"><span class="doc">spark.ansi_enabled</span></a>
 configuration. Otherwise, it simply follows Spark’s semantics in ANSI OFF mode.</p>
+<p>Some functions report errors with the error code <code class="docutils literal notranslate"><span class="pre">SPARK:&lt;condition&gt;</span></code>, where
+<code class="docutils literal notranslate"><span class="pre">&lt;condition&gt;</span></code> is the error condition Spark raises for the same error, as named
+in <a class="reference external" href="https://github.com/apache/spark/blob/master/common/utils/src/main/resources/error/error-conditions.json">error-conditions.json</a>.
+The description of each function lists the codes it reports.</p>
 <div class="toctree-wrapper compound">
 <ul>
 <li class="toctree-l1"><a class="reference internal" href="functions/spark/math.html">Mathematical Functions</a></li>
