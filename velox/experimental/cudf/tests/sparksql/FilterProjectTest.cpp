@@ -297,6 +297,11 @@ TEST_F(CudfFilterProjectTest, hashWithSeedMultiColumns) {
   });
   assertExpressionMatchesCpu(
       "hash_with_seed(42, c0, c1, c2, c3, c4, c5)", data, data->rowType());
+  // The GPU evaluator drops a NULL constant argument, which Spark skips.
+  assertExpressionMatchesCpu(
+      "hash_with_seed(42, c0, cast(null as varchar), c1)",
+      data,
+      data->rowType());
 }
 
 TEST_F(CudfFilterProjectTest, dateAdd) {
