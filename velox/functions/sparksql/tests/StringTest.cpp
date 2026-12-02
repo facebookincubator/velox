@@ -49,6 +49,18 @@ class StringTest : public SparkFunctionBaseTest {
     // No padding is added, so a size above the 1MB limit is not an error.
     EXPECT_EQ("abc", pad("abc", 2 * 1024 * 1024, ""));
 
+    // An invalid byte counts as one character, as in Spark.
+    EXPECT_EQ("", pad("\x80", 0, ""));
+    EXPECT_EQ("\x80", pad("\x80", 1, ""));
+    EXPECT_EQ("\x80", pad("\x80", 2, ""));
+    EXPECT_EQ("\x80", pad("\x80\x80", 1, ""));
+    EXPECT_EQ("a\x80", pad("a\x80z", 2, ""));
+    // A lead byte takes the bytes after it, even when they are not
+    // continuation bytes. A character cut off by the end of the string keeps
+    // the bytes it has.
+    EXPECT_EQ("\xE4yz", pad("\xE4yz", 1, ""));
+    EXPECT_EQ("\xE4\xBD", pad("\xE4\xBD", 1, ""));
+
     EXPECT_EQ("", pad("abc", -1, ""));
     EXPECT_EQ("", pad("abc", -1, "x"));
     EXPECT_EQ("", padWithSpaces("abc", -1));
@@ -914,6 +926,11 @@ TEST_F(StringTest, lpad) {
   EXPECT_EQ("x" + invalidString, lpadWithPadString(invalidString, 8, "x"));
   EXPECT_EQ(
       invalidPadString + "abc", lpadWithPadString("abc", 6, invalidPadString));
+  // An invalid byte counts as one character, as in Spark.
+  EXPECT_EQ("xx\x80", lpadWithPadString("\x80", 3, "x"));
+  EXPECT_EQ("a\x80", lpadWithPadString("a\x80z", 2, "x"));
+  EXPECT_EQ("xx\xE4yz", lpadWithPadString("\xE4yz", 3, "x"));
+  EXPECT_EQ("\x80\x80xyz", lpadWithPadString("xyz", 5, "\x80"));
 
   testPadWithoutPadding("lpad");
 }
@@ -1120,6 +1137,11 @@ TEST_F(StringTest, rpad) {
   EXPECT_EQ(invalidString + "x", rpadWithPadString(invalidString, 8, "x"));
   EXPECT_EQ(
       "abc" + invalidPadString, rpadWithPadString("abc", 6, invalidPadString));
+  // An invalid byte counts as one character, as in Spark.
+  EXPECT_EQ("\x80xx", rpadWithPadString("\x80", 3, "x"));
+  EXPECT_EQ("a\x80", rpadWithPadString("a\x80z", 2, "x"));
+  EXPECT_EQ("\xE4yzxx", rpadWithPadString("\xE4yz", 3, "x"));
+  EXPECT_EQ("xyz\x80\x80", rpadWithPadString("xyz", 5, "\x80"));
 
   testPadWithoutPadding("rpad");
 }

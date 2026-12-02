@@ -18,6 +18,7 @@
 #include "folly/ssl/OpenSSLHash.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include "velox/expression/StringWriter.h"
@@ -66,8 +67,12 @@ struct PadFunctionBase {
   }
 
  private:
-  // Spark returns an empty string for a negative size, and adds no padding for
-  // an empty pad string, only truncating the input to `size` characters.
+  static constexpr int64_t kMaxPaddedSize = 1024 * 1024;
+
+  // Pads or truncates `string` to `size` characters, the way Spark's
+  // UTF8String.lpad and rpad do. A negative size gives an empty string, and an
+  // empty pad string only truncates. Characters are counted as in Spark, so an
+  // invalid byte is one character.
   template <bool isAscii>
   FOLLY_ALWAYS_INLINE void padOrTruncate(
       out_type<Varchar>& result,
@@ -77,18 +82,82 @@ struct PadFunctionBase {
     if (size < 0) {
       return;
     }
-    if (padString.empty()) {
-      const int64_t keptChars =
-          std::min<int64_t>(size, stringImpl::length<isAscii>(string));
-      result.append(
-          std::string_view(
-              string.data(),
-              stringCore::getByteRange<isAscii>(
-                  string.data(), string.size(), 1, keptChars)
-                  .second));
+    const int64_t stringChars = numChars<isAscii>(string);
+    if (size <= stringChars || padString.empty()) {
+      result.append(prefix<isAscii>(string, size));
       return;
     }
-    stringImpl::pad<lpad, isAscii>(result, string, size, padString);
+    VELOX_USER_CHECK_LE(
+        size,
+        kMaxPaddedSize,
+        "pad size must be in the range [0..{})",
+        kMaxPaddedSize);
+
+    const int64_t padChars = numChars<isAscii>(padString);
+    const int64_t paddingChars = size - stringChars;
+    const int64_t fullCopies = paddingChars / padChars;
+    const std::string_view partialPad =
+        prefix<isAscii>(padString, paddingChars - fullCopies * padChars);
+    result.reserve(
+        string.size() + fullCopies * padString.size() + partialPad.size());
+    if constexpr (!lpad) {
+      result.append(string);
+    }
+    for (int64_t i = 0; i < fullCopies; ++i) {
+      result.append(padString);
+    }
+    result.append(partialPad);
+    if constexpr (lpad) {
+      result.append(string);
+    }
+  }
+
+  // The byte length of a character that starts with `firstByte`, as in Spark's
+  // UTF8String.numBytesForFirstByte: a valid lead byte gives the length of its
+  // sequence, and any other byte is a character of one byte.
+  static FOLLY_ALWAYS_INLINE int32_t charByteLength(uint8_t firstByte) {
+    if (firstByte >= 0xC2 && firstByte <= 0xDF) {
+      return 2;
+    }
+    if (firstByte >= 0xE0 && firstByte <= 0xEF) {
+      return 3;
+    }
+    if (firstByte >= 0xF0 && firstByte <= 0xF4) {
+      return 4;
+    }
+    return 1;
+  }
+
+  template <bool isAscii>
+  static FOLLY_ALWAYS_INLINE int64_t numChars(const StringView& input) {
+    if constexpr (isAscii) {
+      return input.size();
+    } else {
+      int64_t count = 0;
+      for (size_t i = 0; i < input.size();
+           i += charByteLength(static_cast<uint8_t>(input.data()[i]))) {
+        ++count;
+      }
+      return count;
+    }
+  }
+
+  // The first `count` characters of `input`, or all of it if it is shorter. A
+  // character cut off by the end of `input` keeps only the bytes it has.
+  template <bool isAscii>
+  static FOLLY_ALWAYS_INLINE std::string_view prefix(
+      const StringView& input,
+      int64_t count) {
+    size_t bytes = 0;
+    if constexpr (isAscii) {
+      bytes = std::min<size_t>(count, input.size());
+    } else {
+      for (int64_t i = 0; i < count && bytes < input.size(); ++i) {
+        bytes += charByteLength(static_cast<uint8_t>(input.data()[bytes]));
+      }
+      bytes = std::min(bytes, static_cast<size_t>(input.size()));
+    }
+    return std::string_view(input.data(), bytes);
   }
 };
 
