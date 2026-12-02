@@ -16,6 +16,7 @@
 
 #include "velox/common/testutil/OptionalEmpty.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
+#include "velox/functions/sparksql/types/CalendarInterval.h"
 
 #include <stdint.h>
 
@@ -97,6 +98,43 @@ TEST_F(XxHash64Test, longDecimal) {
 // Spark CLI select timestamp_micros(12345678) to get the Timestamp.
 // select xxhash64(Timestamp("1970-01-01 00:00:12.345678")) to get the hash
 // value.
+TEST_F(XxHash64Test, calendarInterval) {
+  // XXH64 applied to little-endian micros, days, then months, carrying seed 42.
+  auto intervals = makeNullableFlatVector<int128_t>(
+      {
+          CalendarInterval(0, 0, 0).pack(),
+          CalendarInterval(14, 5, 5'400'000'000).pack(),
+          CalendarInterval(-3, -10, -7'200'000'000).pack(),
+          CalendarInterval(0, 1, 0).pack(),
+          CalendarInterval(1, 0, 0).pack(),
+          std::nullopt,
+      },
+      CALENDAR_INTERVAL());
+  auto expected = makeFlatVector<int64_t>({
+      -2'727'093'262'435'419'702,
+      -6'665'404'608'260'156'713,
+      -1'863'044'575'588'486'562,
+      7'707'839'879'362'509'078,
+      4'053'265'761'549'866'026,
+      42,
+  });
+  assertEqualVectors(expected, xxhash64(intervals));
+  assertEqualVectors(
+      makeFlatVector<int64_t>({
+          -6'665'404'608'260'156'713,
+          -1'863'044'575'588'486'562,
+          4'053'265'761'549'866'026,
+      }),
+      xxhash64(
+          makeArrayVector<int128_t>(
+              {
+                  {CalendarInterval(14, 5, 5'400'000'000).pack()},
+                  {CalendarInterval(-3, -10, -7'200'000'000).pack()},
+                  {CalendarInterval(1, 0, 0).pack()},
+              },
+              CALENDAR_INTERVAL())));
+}
+
 TEST_F(XxHash64Test, timestamp) {
   EXPECT_EQ(
       xxhash64<Timestamp>(Timestamp::fromMicros(12345678)), 782671362992292307);

@@ -137,6 +137,7 @@ velox_link_libraries(
   velox_functions_lib
   velox_functions_prestosql_impl
   velox_functions_spark_specialforms
+  velox_spark_types
   velox_functions_util
   Folly::folly
   simdjson::simdjson
