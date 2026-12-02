@@ -19,6 +19,8 @@
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/row/UnsafeRowFast.h"
+#include "velox/vector/arrow/Abi.h"
+#include "velox/vector/arrow/Bridge.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
 namespace facebook::velox {
@@ -49,6 +51,38 @@ TEST_F(CalendarIntervalRegistrationTest, unsafeRowRequiresCodec) {
   VELOX_ASSERT_THROW(
       row::UnsafeRowFast::deserialize(rows, asRowType(input->type()), pool()),
       "No UnsafeRow codec registered for INTERVAL");
+}
+
+TEST_F(CalendarIntervalRegistrationTest, arrowRequiresMapping) {
+  auto input = makeFlatVector<int128_t>(
+      {CalendarInterval(1, 2, 1'000'000).pack()}, CALENDAR_INTERVAL());
+  auto noValues = std::make_shared<FlatVector<int128_t>>(
+      pool(),
+      CALENDAR_INTERVAL(),
+      allocateNulls(1, pool(), bits::kNull),
+      1,
+      nullptr,
+      std::vector<BufferPtr>{});
+  ASSERT_EQ(noValues->values(), nullptr);
+  ArrowSchema schema{};
+  VELOX_ASSERT_THROW(
+      exportToArrow(input, schema), "No Arrow mapping registered for INTERVAL");
+  if (schema.release) {
+    schema.release(&schema);
+  }
+  for (const bool decimalWidth : {false, true}) {
+    ArrowOptions options;
+    options.useDecimalTypeWidth = decimalWidth;
+    for (const auto& values : {input, noValues}) {
+      ArrowArray data{};
+      VELOX_ASSERT_THROW(
+          exportToArrow(values, data, pool(), options),
+          "No Arrow mapping registered for INTERVAL");
+      if (data.release) {
+        data.release(&data);
+      }
+    }
+  }
 }
 
 TEST_F(CalendarIntervalRegistrationTest, rejectsConflictingTypeFactory) {

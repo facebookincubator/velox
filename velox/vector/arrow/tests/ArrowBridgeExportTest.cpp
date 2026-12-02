@@ -798,6 +798,12 @@ TEST_F(ArrowBridgeExportTest, flatTime) {
   arrowSchema.release(&arrowSchema);
 }
 
+TEST_F(ArrowBridgeExportTest, unregisteredMonthDayNano) {
+  ArrowSchema schema{};
+  schema.format = "tin";
+  EXPECT_THROW(importFromArrow(schema), VeloxUserError);
+}
+
 TEST_F(ArrowBridgeExportTest, flatString) {
   const std::vector<std::optional<std::string>> inputData = {
       "my string",

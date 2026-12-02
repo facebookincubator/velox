@@ -24,6 +24,9 @@ velox_link_libraries(
   velox_row_fast
 )
 
+velox_add_library(velox_spark_arrow_types CalendarIntervalArrow.cpp)
+velox_link_libraries(velox_spark_arrow_types velox_spark_types velox_arrow_bridge)
+
 if(VELOX_BUILD_TESTING)
   add_subdirectory(tests)
 endif()

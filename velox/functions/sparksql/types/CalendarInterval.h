@@ -154,6 +154,11 @@ using CalendarIntervalValue = CustomType<CalendarIntervalT>;
 /// Registers the Spark type, casts, and its UnsafeRow representation.
 void registerCalendarIntervalType();
 
+/// Explicitly enables the Arrow MonthDayNano mapping for Spark callers.
+/// Rejects values that cannot be represented without overflow or precision
+/// loss.
+void registerCalendarIntervalArrow();
+
 FOLLY_ALWAYS_INLINE std::shared_ptr<const CalendarIntervalType>
 CALENDAR_INTERVAL() {
   return CalendarIntervalType::get();
