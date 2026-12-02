@@ -39,39 +39,53 @@ See https://github.com/google/re2/wiki/Syntax for more information.
 
 .. spark:function:: regexp_extract(string, pattern) -> varchar
 
-    Returns the first substring matched by the regular expression ``pattern``
-    in ``string``.
+    Finds the first occurrence of the regular expression ``pattern`` in
+    ``string`` and returns the first capturing group. Same as
+    ``regexp_extract(string, pattern, 1)``. Throws if ``pattern`` has no
+    capturing group and matches ``string``.
 
     regexp_extract does not support column references for the ``pattern`` argument.
     Patterns must be constant values. ::
 
-        SELECT regexp_extract('1a 2b 14m', '\d+'); -- 1
+        SELECT regexp_extract('1a 2b 14m', '(\d+)([a-z]+)'); -- '1'
+        SELECT regexp_extract('1a 2b 14m', '\d+'); -- error
 
 .. spark:function:: regexp_extract(string, pattern, group) -> varchar
     :noindex:
 
     Finds the first occurrence of the regular expression ``pattern`` in
-    ``string`` and returns the capturing group number ``group``.
+    ``string`` and returns the capturing group number ``group``. Returns an
+    empty string if ``pattern`` does not match ``string`` or the group does not
+    participate in the match. Throws if ``group`` is out of range and
+    ``pattern`` matches ``string``.
 
     regexp_extract does not support column references for the ``pattern`` argument.
     Patterns must be constant values. ::
 
         SELECT regexp_extract('1a 2b 14m', '(\d+)([a-z]+)', 2); -- 'a'
+        SELECT regexp_extract('1a 2b', 'x', 1); -- ''
 
 .. spark:function:: regexp_extract_all(string, pattern) -> array(varchar):
 
-    Returns the substring(s) matched by the regular expression ``pattern``
-    in ``string``::
+    Finds all occurrences of the regular expression ``pattern`` in ``string``
+    and returns the first capturing group of each. Same as
+    ``regexp_extract_all(string, pattern, 1)``. Throws if ``pattern`` has no
+    capturing group and matches ``string``::
 
-        SELECT regexp_extract_all('1a 2b 14m', '\d+'); -- [1, 2, 14]
+        SELECT regexp_extract_all('1a 2b 14m', '(\d+)([a-z]+)'); -- ['1', '2', '14']
+        SELECT regexp_extract_all('1a 2b 14m', '\d+'); -- error
 
 .. spark:function:: regexp_extract_all(string, pattern, group) -> array(varchar):
     :noindex:
 
     Finds all occurrences of the regular expression ``pattern`` in
-    ``string`` and returns the capturing group number ``group``::
+    ``string`` and returns the capturing group number ``group``. Returns an
+    empty string for each match in which the group does not participate.
+    Throws if ``group`` is out of range and ``pattern`` matches ``string``::
 
         SELECT regexp_extract_all('1a 2b 14m', '(\d+)([a-z]+)', 2); -- ['a', 'b', 'm']
+        SELECT regexp_extract_all('1a 2b', '([0-9]+)(x)?', 2); -- ['', '']
+        SELECT regexp_extract_all('1a 2b', 'x', 1); -- []
 
 .. spark:function:: regexp_instr(string, pattern) -> integer
 
