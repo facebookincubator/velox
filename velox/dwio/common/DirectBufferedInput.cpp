@@ -227,7 +227,8 @@ void DirectBufferedInput::readRegion(
       groupId_.id(),
       requests,
       pool_,
-      options_.loadQuantum());
+      options_.loadQuantum(),
+      zeroCopyIOBufReads());
   coalescedLoads_.push_back(load);
   streamToCoalescedLoad_.withWLock([&](auto& loads) {
     for (auto& request : requests) {
@@ -423,8 +424,22 @@ std::unique_ptr<SeekableInputStream> DirectBufferedInput::read(
       options_.loadQuantum());
 }
 
+DirectCoalescedLoad::~DirectCoalescedLoad() {
+  if (iobufBytes_ > 0) {
+    pool_->reportExternalFree(iobufBytes_);
+  }
+}
+
 std::vector<cache::CachePin> DirectCoalescedLoad::loadData(bool prefetch) {
   const int64_t avoidableAllocationBytes = computeLoadSizes();
+
+  // Zero-copy loads keep the file's IOBufs and allocate nothing from the pool.
+  if (zeroCopyIOBufReads_) {
+    loadIOBufs(prefetch);
+    TestValue::adjust(
+        "facebook::velox::cache::DirectCoalescedLoad::loadData", this);
+    return {};
+  }
 
   // The shared allocation has its own minimum run, so use it only when it
   // avoids more page padding and duplicate buffers than that minimum.
@@ -458,6 +473,64 @@ std::vector<cache::CachePin> DirectCoalescedLoad::loadData(bool prefetch) {
   TestValue::adjust(
       "facebook::velox::cache::DirectCoalescedLoad::loadData", this);
   return {};
+}
+
+void DirectCoalescedLoad::loadIOBufs(bool prefetch) {
+  // One region per non-duplicate request; the gaps between them are not read.
+  std::vector<Region> regions;
+  std::vector<LoadRequest*> sources;
+  regions.reserve(requests_.size());
+  sources.reserve(requests_.size());
+  int64_t size = 0;
+  for (size_t i = 0; i < requests_.size(); ++i) {
+    auto& request = requests_[i];
+    if (i > 0 && duplicateRegion(requests_[i - 1], request)) {
+      continue;
+    }
+    regions.push_back(
+        Region{
+            request.region.offset,
+            static_cast<uint64_t>(request.buffer.requestBytes)});
+    sources.push_back(&request);
+    size += request.buffer.requestBytes;
+  }
+
+  // Charge the IOBufs to the pool before reading, as an allocation would be.
+  if (size > 0) {
+    pool_->reportExternalAllocation(size);
+    iobufBytes_ = size;
+  }
+
+  // vread() counts the raw bytes and the scan time itself.
+  std::vector<folly::IOBuf> iobufs(regions.size());
+  uint64_t usecs{0};
+  {
+    MicrosecondWallTimer timer(&usecs);
+    input_->vread(
+        regions,
+        folly::Range<folly::IOBuf*>(iobufs.data(), iobufs.size()),
+        LogType::FILE);
+  }
+
+  // Keep each request's IOBufs and record how many segments they arrived in.
+  for (size_t i = 0; i < sources.size(); ++i) {
+    VELOX_CHECK_EQ(
+        iobufs[i].computeChainDataLength(),
+        regions[i].length,
+        "IOBuf read returned a wrong number of bytes");
+    for (const auto segment : iobufs[i]) {
+      if (!segment.empty()) {
+        ioStatistics_->zeroCopySegmentBytes().increment(segment.size());
+      }
+    }
+    sources[i]->iobuf = std::move(iobufs[i]);
+  }
+
+  ioStatistics_->read().increment(size);
+  ioStatistics_->storageReadLatencyUs().increment(usecs);
+  if (prefetch) {
+    ioStatistics_->prefetch().increment(size);
+  }
 }
 
 int64_t DirectCoalescedLoad::computeLoadSizes() {
@@ -572,6 +645,14 @@ LoadedBuffer DirectCoalescedLoad::getData(uint64_t offset) {
       });
   if (it == requests_.end() || it->region.offset != offset) {
     return {};
+  }
+  if (zeroCopyIOBufReads_) {
+    // Lends the IOBufs of the first request at 'offset', which duplicates
+    // share.
+    return LoadedBuffer{
+        .requestBytes = it->buffer.requestBytes,
+        .iobuf = &it->iobuf,
+    };
   }
   if (it->buffer.sharedData != nullptr) {
     // Duplicates backed by the shared allocation share one read-only slice;

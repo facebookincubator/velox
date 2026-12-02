@@ -19,6 +19,7 @@
 #include <fmt/core.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/executors/ManualExecutor.h>
+#include <folly/io/IOBuf.h>
 #include <folly/synchronization/Baton.h>
 #include <gtest/gtest.h>
 #include <thread>
@@ -29,6 +30,7 @@
 #include "velox/common/io/IoStatistics.h"
 #include "velox/common/io/Options.h"
 #include "velox/common/testutil/TestValue.h"
+#include "velox/dwio/common/PositionProvider.h"
 
 using namespace facebook::velox;
 using namespace facebook::velox::dwio::common;
@@ -48,6 +50,76 @@ std::optional<std::string> getNext(SeekableInputStream& input) {
     return std::nullopt;
   }
 }
+
+// Serves IOBuf reads as chains of 'segmentSize'-byte segments, as Warm Storage
+// does, and counts both kinds of reads.
+class ChainedIOBufReadFile : public InMemoryReadFile {
+ public:
+  ChainedIOBufReadFile(
+      const std::string& content,
+      uint64_t segmentSize,
+      bool zeroCopy)
+      : InMemoryReadFile(content),
+        content_(content),
+        segmentSize_(segmentSize),
+        zeroCopy_(zeroCopy) {}
+
+  bool hasZeroCopyIOBufReads() const override {
+    return zeroCopy_;
+  }
+
+  std::string_view pread(
+      uint64_t offset,
+      uint64_t length,
+      void* buf,
+      const FileIoContext& context = {}) const override {
+    ++numCopyReads_;
+    return InMemoryReadFile::pread(offset, length, buf, context);
+  }
+
+  uint64_t preadv(
+      folly::Range<const common::Region*> regions,
+      folly::Range<folly::IOBuf*> iobufs,
+      const FileIoContext& /*context*/ = {}) const override {
+    ++numIOBufReads_;
+    uint64_t length = 0;
+    for (size_t i = 0; i < regions.size(); ++i) {
+      const auto& region = regions[i];
+      folly::IOBuf chain;
+      for (uint64_t pos = 0; pos < region.length; pos += segmentSize_) {
+        auto segment = folly::IOBuf::copyBuffer(
+            content_.data() + region.offset + pos,
+            std::min(segmentSize_, region.length - pos));
+        if (pos == 0) {
+          chain = std::move(*segment);
+        } else {
+          chain.prependChain(std::move(segment));
+        }
+      }
+      iobufs[i] = std::move(chain);
+      length += region.length;
+    }
+    return length;
+  }
+
+  using InMemoryReadFile::pread;
+  using InMemoryReadFile::preadv;
+
+  uint64_t numCopyReads() const {
+    return numCopyReads_;
+  }
+
+  uint64_t numIOBufReads() const {
+    return numIOBufReads_;
+  }
+
+ private:
+  const std::string content_;
+  const uint64_t segmentSize_;
+  const bool zeroCopy_;
+  mutable std::atomic_uint64_t numCopyReads_{0};
+  mutable std::atomic_uint64_t numIOBufReads_{0};
+};
 
 class DirectBufferedInputTest : public testing::Test {
  protected:
@@ -1209,6 +1281,138 @@ TEST_F(DirectBufferedInputTest, readGapTracking) {
     EXPECT_EQ(ioStats->readGap().sum(), testCase.expectedGapSum);
     EXPECT_EQ(ioStats->readGap().min(), testCase.expectedGapMin);
     EXPECT_EQ(ioStats->readGap().max(), testCase.expectedGapMax);
+  }
+}
+
+// Zero-copy loads hand out the file's IOBuf segments without copying them,
+// charge them to the pool while they are alive, and serve duplicates, tiny
+// regions and quanta past the first load from IOBufs too. Without both the
+// option and file support, loads copy into pool memory as before.
+TEST_F(DirectBufferedInputTest, zeroCopyIOBufReads) {
+  constexpr int32_t kContentSize = 4 << 20; // 4MB
+  std::string content;
+  content.resize(kContentSize);
+  for (int32_t i = 0; i < kContentSize; ++i) {
+    content[i] = static_cast<char>(i % 251);
+  }
+  constexpr uint64_t kSegmentSize = 1'000;
+  constexpr uint64_t kLoadQuantum = 1 << 20; // 1MB
+
+  // The last region is longer than the quantum, so its second quantum is read
+  // by the stream itself.
+  const std::vector<common::Region> regions{
+      {100, 500},
+      {10'000, 20'000},
+      {10'000, 20'000},
+      {100'000, kLoadQuantum + (512 << 10)},
+  };
+
+  struct TestCase {
+    bool option;
+    bool fileSupport;
+    folly::Executor* executor;
+  };
+  // The executor case runs last: it joins the executor so that no prefetch
+  // still holds a load when the pool is checked.
+  for (const auto& testCase : std::vector<TestCase>{
+           {true, true, nullptr},
+           {true, false, nullptr},
+           {false, true, nullptr},
+           {true, true, executor_.get()}}) {
+    SCOPED_TRACE(
+        fmt::format(
+            "option: {}, fileSupport: {}, executor: {}",
+            testCase.option,
+            testCase.fileSupport,
+            testCase.executor != nullptr));
+    const bool zeroCopy = testCase.option && testCase.fileSupport;
+    auto ioStats = std::make_shared<IoStatistics>();
+    {
+      auto readFile = std::make_shared<ChainedIOBufReadFile>(
+          content, kSegmentSize, testCase.fileSupport);
+      io::ReaderOptions readerOptions(pool_.get());
+      readerOptions.setDataIoStats(ioStats);
+      readerOptions.setMetadataIoStats(metadataIoStats_);
+      readerOptions.setLoadQuantum(kLoadQuantum);
+      readerOptions.setZeroCopyIOBufReads(testCase.option);
+      auto& ids = fileIds();
+      StringIdLease fileId(ids, "zeroCopyFile");
+      StringIdLease groupId(ids, "zeroCopyGroup");
+      DirectBufferedInput input(
+          readFile,
+          MetricsLog::voidLog(),
+          std::move(fileId),
+          tracker_,
+          std::move(groupId),
+          ioStats,
+          nullptr,
+          testCase.executor,
+          readerOptions,
+          FileIoContext{.pool = &readerOptions.memoryPool()});
+      EXPECT_EQ(input.zeroCopyIOBufReads(), zeroCopy);
+
+      std::vector<std::unique_ptr<SeekableInputStream>> streams;
+      for (const auto& region : regions) {
+        streams.push_back(input.enqueue(region, nullptr));
+      }
+      input.load(LogType::TEST);
+      ASSERT_EQ(input.testingCoalescedLoads().size(), 1);
+
+      // Each region reads back whole. Zero-copy runs end at segment
+      // boundaries.
+      for (size_t i = 0; i < regions.size(); ++i) {
+        std::string got;
+        while (auto run = getNext(*streams[i])) {
+          if (zeroCopy) {
+            EXPECT_LE(run->size(), kSegmentSize);
+          }
+          got += run.value();
+        }
+        EXPECT_EQ(got, content.substr(regions[i].offset, regions[i].length));
+      }
+
+      // Seeking back restarts the segment search from the head.
+      std::vector<uint64_t> position{10};
+      PositionProvider provider(position);
+      streams[1]->seekToPosition(provider);
+      const auto run = getNext(*streams[1]).value();
+      EXPECT_EQ(run, content.substr(10'010, run.size()));
+      if (zeroCopy) {
+        EXPECT_EQ(run.size(), kSegmentSize - 10);
+      }
+
+      if (zeroCopy) {
+        // One IOBuf read for the load and one for the second quantum.
+        EXPECT_EQ(readFile->numCopyReads(), 0);
+        EXPECT_EQ(readFile->numIOBufReads(), 2);
+
+        // The duplicate is not read again.
+        const uint64_t bigBytes = regions[3].length;
+        const auto numSegments = [&](uint64_t bytes) {
+          return (bytes + kSegmentSize - 1) / kSegmentSize;
+        };
+        EXPECT_EQ(
+            ioStats->zeroCopySegmentBytes().sum(), 500 + 20'000 + bigBytes);
+        EXPECT_EQ(
+            ioStats->zeroCopySegmentBytes().count(),
+            1 + 20 + numSegments(kLoadQuantum) +
+                numSegments(bigBytes - kLoadQuantum));
+        EXPECT_EQ(ioStats->rawBytesRead(), 500 + 20'000 + bigBytes);
+
+        // The streams hold the load and the second quantum, both charged to
+        // the pool.
+        EXPECT_GE(pool_->usedBytes(), 500 + 20'000 + bigBytes);
+      } else {
+        EXPECT_GT(readFile->numCopyReads(), 0);
+        EXPECT_EQ(readFile->numIOBufReads(), 0);
+        EXPECT_EQ(ioStats->zeroCopySegmentBytes().count(), 0);
+      }
+      streams.clear();
+    }
+    if (testCase.executor != nullptr) {
+      executor_->join();
+    }
+    EXPECT_EQ(pool_->usedBytes(), 0);
   }
 }
 

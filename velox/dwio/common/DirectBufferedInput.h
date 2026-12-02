@@ -18,6 +18,7 @@
 
 #include <folly/Executor.h>
 #include <folly/Range.h>
+#include <folly/io/IOBuf.h>
 
 #include "velox/common/caching/AsyncDataCache.h"
 #include "velox/common/caching/FileGroupStats.h"
@@ -31,15 +32,18 @@
 
 namespace facebook::velox::dwio::common {
 
-/// Loaded bytes for one region. At most one of the three representations
-/// below -- 'sharedData', 'ownedData', 'tinyData' -- is ever set; all three are
-/// unset until the region is loaded.
+/// Loaded bytes for one region. At most one of the four representations
+/// below -- 'sharedData', 'iobuf', 'ownedData', 'tinyData' -- is ever set; all
+/// four are unset until the region is loaded.
 struct LoadedBuffer {
   /// Number of request bytes, or 0 if the region was not found.
   int32_t requestBytes{0};
   /// Borrowed read-only slice in the load's shared allocation. The consumer
   /// keeps the load alive while reading it.
   char* sharedData{nullptr};
+  /// Borrowed IOBuf chain kept by a zero-copy load. The consumer keeps the load
+  /// alive while reading it.
+  const folly::IOBuf* iobuf{nullptr};
   /// Owned non-contiguous allocation, moved to the consumer.
   memory::Allocation ownedData{};
   /// Owned bytes for a tiny region, moved to the consumer.
@@ -48,8 +52,8 @@ struct LoadedBuffer {
   /// True when no representation holds bytes, i.e. nothing has been loaded for
   /// this region yet.
   bool empty() const {
-    return sharedData == nullptr && ownedData.numPages() == 0 &&
-        tinyData.empty();
+    return sharedData == nullptr && iobuf == nullptr &&
+        ownedData.numPages() == 0 && tinyData.empty();
   }
 };
 
@@ -72,6 +76,9 @@ struct LoadRequest {
   /// Loaded bytes for this request; see LoadedBuffer.
   LoadedBuffer buffer;
 
+  /// Bytes a zero-copy load read for this request, lent out as 'buffer.iobuf'.
+  folly::IOBuf iobuf;
+
   /// Set once getData() moved 'buffer' out; lets it skip consumed duplicates.
   bool bufferConsumed{false};
 };
@@ -86,12 +93,14 @@ class DirectCoalescedLoad : public cache::CoalescedLoad {
       uint64_t /* groupId */,
       const std::vector<LoadRequest*>& requests,
       memory::MemoryPool* pool,
-      int32_t loadQuantum)
+      int32_t loadQuantum,
+      bool zeroCopyIOBufReads = false)
       : CoalescedLoad({}, {}),
         ioStatistics_(ioStatistics),
         ioStats_(ioStats),
         input_(std::move(input)),
         loadQuantum_(loadQuantum),
+        zeroCopyIOBufReads_(zeroCopyIOBufReads),
         pool_(pool),
         sharedAllocation_(pool) {
     VELOX_DCHECK_NOT_NULL(pool_);
@@ -105,6 +114,8 @@ class DirectCoalescedLoad : public cache::CoalescedLoad {
       requests_.push_back(std::move(*requests[i]));
     }
   };
+
+  ~DirectCoalescedLoad() override;
 
   /// Loads the regions. Returns {} since no cache entries are made. The loaded
   /// data is retrieved with getData().
@@ -144,6 +155,10 @@ class DirectCoalescedLoad : public cache::CoalescedLoad {
   std::vector<folly::Range<char*>>
   buildReadRanges(bool useSharedAllocation, int64_t& size, int64_t& overread);
 
+  // Reads each non-duplicate request into the IOBufs the file returns, without
+  // copying them. Duplicates share their source's IOBufs.
+  void loadIOBufs(bool prefetch);
+
   // Gives each duplicate region its buffer after the read: a copy of the source
   // for tiny duplicates and for per-request allocations; duplicates backed by
   // the shared allocation share the source's slice and are left untouched.
@@ -153,11 +168,15 @@ class DirectCoalescedLoad : public cache::CoalescedLoad {
   const std::shared_ptr<velox::IoStats> ioStats_;
   const std::shared_ptr<ReadFileInputStream> input_;
   const int32_t loadQuantum_;
+  // Keep the IOBufs the file returns instead of copying them into 'pool_'.
+  const bool zeroCopyIOBufReads_;
   memory::MemoryPool* const pool_;
   // Shared allocation backing all non-tiny request buffers; bump-packs them
   // into a few allocations, freed as a unit on destruction.
   memory::AllocationPool sharedAllocation_;
   std::vector<LoadRequest> requests_;
+  // Bytes of the kept IOBufs charged to 'pool_', released on destruction.
+  int64_t iobufBytes_{0};
 };
 
 class DirectBufferedInput : public BufferedInput {
@@ -226,6 +245,12 @@ class DirectBufferedInput : public BufferedInput {
 
   memory::MemoryPool* pool() const {
     return pool_;
+  }
+
+  /// True if loads keep the IOBufs the file returns instead of copying them.
+  bool zeroCopyIOBufReads() const {
+    return options_.zeroCopyIOBufReads() &&
+        input_->getReadFile()->hasZeroCopyIOBufReads();
   }
 
   /// Returns the contiguous byte range of preloaded data at 'offset' in the
