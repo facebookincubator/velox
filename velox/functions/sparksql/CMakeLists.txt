@@ -102,6 +102,7 @@ velox_add_library(
   LastWin.h
   LeastGreatest.h
   LuhnCheckFunction.h
+  MakeInterval.h
   MakeTimestamp.h
   Map.h
   MapFromArrays.h

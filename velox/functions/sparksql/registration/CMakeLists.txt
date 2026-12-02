@@ -42,6 +42,7 @@ endif()
 velox_link_libraries(
   velox_functions_spark
   velox_functions_spark_impl
+  velox_spark_type_registration
   velox_is_null_functions
   simdjson::simdjson
 )

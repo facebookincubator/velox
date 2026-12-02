@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "velox/functions/sparksql/types/CalendarInterval.h"
+#include "velox/functions/sparksql/MakeInterval.h"
 
 #include <folly/ScopeGuard.h>
 #include <array>
@@ -715,5 +715,29 @@ TEST_F(CalendarIntervalInteropTest, arrowRejectsSlicedRunEnds) {
       "Offsets are not supported during arrow conversion yet");
 }
 
+TEST_F(CalendarIntervalInteropTest, makeIntervalAnsiConfiguration) {
+  using functions::sparksql::MakeIntervalFunction;
+  using functions::sparksql::SparkQueryConfig;
+  for (const bool ansi : {false, true}) {
+    MakeIntervalFunction<exec::VectorExec> function;
+    core::QueryConfig config({
+        {SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled),
+         ansi ? "true" : "false"},
+    });
+    function.initialize({}, config);
+    int128_t result;
+    EXPECT_TRUE(function.call(result));
+    EXPECT_EQ(result, CalendarInterval().pack());
+    EXPECT_TRUE(function.call(result, 1, 2, 3, 4, 5, 6, int64_t{7'890'000}));
+    EXPECT_EQ(result, CalendarInterval(14, 25, 18'367'890'000).pack());
+    if (ansi) {
+      VELOX_ASSERT_THROW(
+          function.call(result, std::numeric_limits<int32_t>::max()),
+          "Integer overflow in make_interval");
+    } else {
+      EXPECT_FALSE(function.call(result, std::numeric_limits<int32_t>::max()));
+    }
+  }
+}
 } // namespace
 } // namespace facebook::velox
