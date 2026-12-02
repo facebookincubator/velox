@@ -2,11 +2,11 @@
 Conversion Functions
 ====================
 
-``cast(value AS type) -> type``
+.. flink:function:: cast(value AS type) -> type
 
     Explicitly casts a ``value`` to a specified ``type``.
 
-``try_cast(value AS type) -> type``
+.. flink:function:: try_cast(value AS type) -> type
 
     Returns the ``value`` cast to ``type`` if possible, or NULL if not
     possible. The conversions documented below never fail, so ``try_cast``
