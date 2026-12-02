@@ -23,6 +23,7 @@ add_library(
   KernelFsCache.cpp
   Type.cpp
   ResultStaging.cpp
+  StringFunctions.cpp
 )
 
 target_compile_options(velox_wave_common PRIVATE ${VELOX_CUDA_DEBUG_FLAGS})

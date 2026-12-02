@@ -32,6 +32,7 @@ WaveHiveDataSource::WaveHiveDataSource(
     const connector::ConnectorQueryCtx* connectorQueryCtx,
     const std::shared_ptr<HiveConfig>& hiveConfig,
     const std::shared_ptr<io::IoStatistics>& ioStatistics,
+    const std::shared_ptr<IoStats>& ioStats,
     const exec::ExprSet* remainingFilter,
     std::shared_ptr<common::MetadataFilter> metadataFilter) {
   params_.hiveTableHandle = hiveTableHandle;
@@ -43,6 +44,7 @@ WaveHiveDataSource::WaveHiveDataSource(
   params_.connectorQueryCtx = connectorQueryCtx;
   params_.hiveConfig = hiveConfig;
   params_.ioStatistics = ioStatistics;
+  params_.ioStats = ioStats;
   remainingFilter_ = remainingFilter ? remainingFilter->exprs().at(0) : nullptr;
   metadataFilter_ = metadataFilter;
 }
@@ -65,13 +67,19 @@ void WaveHiveDataSource::setFromDataSource(
     runtimeStats_.skippedSplitBytes += source->runtimeStats_.skippedSplitBytes;
     return;
   }
-  source->params_.scanSpec->moveAdaptationFrom(*params_.scanSpec);
+  // Wave does not adapt filters, so there is nothing to move from the
+  // ScanSpec of the previous split. The reader trees of earlier splits, which
+  // other drivers may use, keep that ScanSpec as it is.
   params_.scanSpec = std::move(source->params_.scanSpec);
   splitReader_ = std::move(source->splitReader_);
+  // The split may have been preloaded for another driver.
+  VELOX_CHECK_NOT_NULL(splitReader_);
+  splitReader_->setDriver(defines_, threadSubfieldMap(), sharedState_);
   // New io will be accounted on the stats of 'source'. Add the existing
   // balance to that.
   source->params_.ioStatistics->merge(*params_.ioStatistics);
   params_.ioStatistics = std::move(source->params_.ioStatistics);
+  params_.ioStats = std::move(source->params_.ioStats);
 }
 
 void WaveHiveDataSource::addSplit(
@@ -89,6 +97,8 @@ void WaveHiveDataSource::addSplit(
   }
 
   splitReader_ = WaveSplitReader::create(split, params_, defines_);
+  VELOX_CHECK_NOT_NULL(splitReader_);
+  splitReader_->setDriver(defines_, threadSubfieldMap(), sharedState_);
 
   // Split reader subclasses may need to use the reader options in prepareSplit
   // so we initialize it beforehand.
@@ -172,12 +182,14 @@ void WaveHiveDataSource::registerConnector() {
       [](const HiveTableHandlePtr& hiveTableHandle,
          const std::shared_ptr<common::ScanSpec>& scanSpec,
          const RowTypePtr& readerOutputType,
-         std::unordered_map<std::string, FileColumnHandlePtr>* partitionKeys,
+         std::unordered_map<std::string, connector::FileColumnHandlePtr>*
+             partitionKeys,
          FileHandleFactory* fileHandleFactory,
          folly::Executor* executor,
          const connector::ConnectorQueryCtx* connectorQueryCtx,
          const std::shared_ptr<HiveConfig>& hiveConfig,
          const std::shared_ptr<io::IoStatistics>& ioStatistics,
+         const std::shared_ptr<IoStats>& ioStats,
          const exec::ExprSet* remainingFilter,
          std::shared_ptr<common::MetadataFilter> metadataFilter) {
         // HiveColumnHandle extends FileColumnHandle, so this cast is safe.
@@ -194,6 +206,7 @@ void WaveHiveDataSource::registerConnector() {
             connectorQueryCtx,
             hiveConfig,
             ioStatistics,
+            ioStats,
             remainingFilter,
             metadataFilter);
       });

@@ -72,12 +72,6 @@ namespace facebook::nimble {
 
 class EncodingSelectionPolicyBase;
 
-/// Writer-provided input for shared dictionary value-stream encoding.
-struct SharedDictionaryEncodingInput {
-  /// One dictionary index for each non-null input value.
-  std::span<const uint32_t> indices;
-};
-
 /// Type representing a selected encoding.
 /// This is the result type returned from the select() method of an encoding
 /// selection policy. Also provides access to the compression policies for
@@ -264,7 +258,7 @@ bool useLogicalTypeForEncoding(
 
 namespace {
 template <typename T, typename S>
-std::unique_ptr<T> unique_ptr_cast(std::unique_ptr<S> src) {
+inline std::unique_ptr<T> unique_ptr_cast(std::unique_ptr<S> src) {
   return std::unique_ptr<T>(static_cast<T*>(src.release()));
 }
 } // namespace

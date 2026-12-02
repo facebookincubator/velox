@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <folly/Portability.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 
 #include <utility>
@@ -160,6 +161,14 @@ class E2EFilterTest
   void setUpRowReaderOptions(
       dwio::common::RowReaderOptions& opts,
       const std::shared_ptr<dwio::common::ScanSpec>& spec) override {
+    // Struct columns written as flat maps are read back as structs.
+    for (const auto& [name, _] : flatMapColumns_) {
+      auto* childSpec = spec->childByName(name);
+      if (childSpec != nullptr && rowType_->findChild(name)->isRow()) {
+        childSpec->setFlatMapAsStruct(true);
+      }
+    }
+
     opts.setScanSpec(spec);
     opts.setTimestampPrecision(TimestampPrecision::kNanoseconds);
     opts.setIndexEnabled(indexEnabled());
@@ -323,6 +332,11 @@ class E2EFilterTest
     // the minimum chunk size threshold. Without this, small writes get merged
     // into a single chunk regardless of the flush policy.
     options.minStreamChunkRawSize = 0;
+    if (typedLanesCompression_.has_value()) {
+      options.compressionOptions = *typedLanesCompression_;
+      options.fixedBitWidthTypedLanes = true;
+      options.fixedBitWidthTypedLanesMinValues = 0;
+    }
 
     // Force a specific encoding via layout tree, or use biased factors.
     if (forcedEncodingType_.has_value()) {
@@ -358,10 +372,12 @@ class E2EFilterTest
       // Use custom encoding factors if set.
       // Capture by value to avoid dangling reference.
       auto factors = encodingFactors_.value();
-      options.encodingSelectionPolicyCreator = [factors](DataType dataType) {
-        ManualEncodingSelectionPolicyFactory factory(factors);
-        return factory.createPolicy(dataType);
-      };
+      auto compression = typedLanesCompression_.value_or(CompressionOptions{});
+      options.encodingSelectionPolicyCreator =
+          [factors, compression](DataType dataType) {
+            ManualEncodingSelectionPolicyFactory factory(factors, compression);
+            return factory.createPolicy(dataType);
+          };
     }
 
     auto i = 0;
@@ -435,7 +451,8 @@ class E2EFilterTest
           dataIoStats_,
           nullptr,
           ioExecutor_.get(),
-          cacheReaderOpts);
+          cacheReaderOpts,
+          FileIoContext{.pool = &cacheReaderOpts.memoryPool()});
     }
     auto factory =
         dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE);
@@ -512,9 +529,13 @@ class E2EFilterTest
                       {},
                       CompressionType::Uncompressed,
                       {EncodingLayout{
-                          EncodingType::Trivial,
-                          {},
-                          CompressionType::Uncompressed}}}}},
+                           EncodingType::Trivial,
+                           {},
+                           CompressionType::Uncompressed},
+                       EncodingLayout{
+                           EncodingType::Trivial,
+                           {},
+                           CompressionType::Uncompressed}}}}},
                 std::string(childName)});
       } else {
         children.push_back(
@@ -628,7 +649,7 @@ class E2EFilterTest
 
     auto input = std::make_unique<velox::dwio::common::BufferedInput>(
         std::make_shared<velox::InMemoryReadFile>(sinkData_),
-        *leafPool_,
+        velox::FileIoContext{.pool = leafPool_.get()},
         velox::dwio::common::MetricsLog::voidLog());
 
     auto dataIoStats = std::make_shared<velox::io::IoStatistics>();
@@ -680,6 +701,53 @@ class E2EFilterTest
   // EncodingLayoutTree that forces every scalar column to use this encoding.
   // Takes precedence over encodingFactors_.
   std::optional<EncodingType> forcedEncodingType_;
+
+  // When set, writeToMemory turns typed lanes on with a floor of 0 and
+  // compresses with these options (the encoding selection policy too).
+  std::optional<CompressionOptions> typedLanesCompression_;
+
+  // integerBiasedFixedBitWidth's columns: short_val over 10 bits, int_val over
+  // 17 bits and long_val over 20 bits, FixedBitWidth favored, with nulls.
+  void testIntegerBiasedFixedBitWidth() {
+    testWithTypes(
+        "short_val:smallint,"
+        "int_val:int,"
+        "long_val:bigint",
+        [&]() {
+          makeIntDistribution<int16_t>(
+              "short_val",
+              /*min=*/10,
+              /*max=*/1000,
+              /*repeats=*/1,
+              /*rareFrequency=*/0,
+              /*rareMin=*/0,
+              /*rareMax=*/0,
+              /*keepNulls=*/false);
+          makeIntDistribution<int32_t>(
+              "int_val",
+              /*min=*/100,
+              /*max=*/100000,
+              /*repeats=*/1,
+              /*rareFrequency=*/0,
+              /*rareMin=*/0,
+              /*rareMax=*/0,
+              /*keepNulls=*/false);
+          makeIntDistribution<int64_t>(
+              "long_val",
+              /*min=*/1000,
+              /*max=*/1000000,
+              /*repeats=*/1,
+              /*rareFrequency=*/0,
+              /*rareMin=*/0,
+              /*rareMax=*/0,
+              /*keepNulls=*/false);
+        },
+        /*wrapInStruct=*/false,
+        {"short_val", "int_val", "long_val"},
+        /*numCombinations=*/20,
+        /*withRecursiveNulls=*/true,
+        biasedEncodingFactors(EncodingType::FixedBitWidth));
+  }
 
   // Cache infrastructure (only initialized when enableCache is true).
   std::shared_ptr<memory::MallocAllocator> allocator_;
@@ -874,44 +942,20 @@ TEST_P(E2EFilterTest, integer) {
 
 // Biased variant that forces FixedBitWidth encoding selection.
 TEST_P(E2EFilterTest, integerBiasedFixedBitWidth) {
-  testWithTypes(
-      "short_val:smallint,"
-      "int_val:int,"
-      "long_val:bigint",
-      [&]() {
-        makeIntDistribution<int16_t>(
-            "short_val",
-            /*min=*/10,
-            /*max=*/1000,
-            /*repeats=*/1,
-            /*rareFrequency=*/0,
-            /*rareMin=*/0,
-            /*rareMax=*/0,
-            /*keepNulls=*/false);
-        makeIntDistribution<int32_t>(
-            "int_val",
-            /*min=*/100,
-            /*max=*/100000,
-            /*repeats=*/1,
-            /*rareFrequency=*/0,
-            /*rareMin=*/0,
-            /*rareMax=*/0,
-            /*keepNulls=*/false);
-        makeIntDistribution<int64_t>(
-            "long_val",
-            /*min=*/1000,
-            /*max=*/1000000,
-            /*repeats=*/1,
-            /*rareFrequency=*/0,
-            /*rareMin=*/0,
-            /*rareMax=*/0,
-            /*keepNulls=*/false);
-      },
-      /*wrapInStruct=*/false,
-      {"short_val", "int_val", "long_val"},
-      /*numCombinations=*/20,
-      /*withRecursiveNulls=*/true,
-      biasedEncodingFactors(EncodingType::FixedBitWidth));
+  testIntegerBiasedFixedBitWidth();
+}
+
+// The same columns with typed lanes on (floor 0) and OpenZL, which reads the
+// payload's data type, so the FixedBitWidth chunks, the ones nested under nulls
+// included, are typed lanes: short_val as 16-bit full-width lanes, int_val as
+// 32-bit full-width lanes and long_val as 32-bit narrow lanes. Covers filtered,
+// sparse-row and skip() reads of typed lanes.
+TEST_P(E2EFilterTest, integerBiasedFixedBitWidthTypedLanes) {
+  typedLanesCompression_ = CompressionOptions{
+      .compressionType = CompressionType::OpenZL,
+      .openzlMinCompressionSize = 0,
+  };
+  testIntegerBiasedFixedBitWidth();
 }
 
 // Biased variant that forces BlockBitPacking encoding selection.
@@ -1904,14 +1948,19 @@ TEST_P(E2EFilterTest, filterStruct) {
       kNumCombinations);
 }
 
-// Enable once the writer support struct as flat map.
-TEST_P(E2EFilterTest, DISABLED_flatMapAsStruct) {
+// Struct columns are written as flat maps keyed by field name and read back as
+// structs.
+TEST_P(E2EFilterTest, flatMapAsStruct) {
   constexpr auto kColumns =
       "long_val:bigint,"
       "long_vals:struct<v1:bigint,v2:bigint,v3:bigint>,"
       "struct_vals:struct<nested1:struct<v1:bigint, v2:float>,nested2:struct<v1:bigint, v2:float>>";
   flatMapColumns_ = {{"long_vals", {}}, {"struct_vals", {}}};
-  testWithTypes(kColumns, [] {}, false, {"long_val"}, 10);
+  int numCombinations = 10;
+  if (folly::kIsSanitizeAddress || folly::kIsSanitizeThread) {
+    numCombinations = 1;
+  }
+  testWithTypes(kColumns, [] {}, false, {"long_val"}, numCombinations);
 }
 
 TEST_P(E2EFilterTest, flatMapScalar) {
@@ -1925,11 +1974,9 @@ TEST_P(E2EFilterTest, flatMapScalar) {
     dataSetBuilder_->makeMapStringValues(common::Subfield("string_vals"));
   };
   int numCombinations = 5;
-#if defined(__has_feature)
-#if __has_feature(thread_sanitizer) || __has_feature(__address_sanitizer__)
-  numCombinations = 1;
-#endif
-#endif
+  if (folly::kIsSanitizeAddress || folly::kIsSanitizeThread) {
+    numCombinations = 1;
+  }
   testWithTypes(
       kColumns, customize, false, {"long_val", "long_vals"}, numCombinations);
 }
@@ -1944,11 +1991,9 @@ TEST_P(E2EFilterTest, flatMapComplexNoRecursiveNulls) {
     dataSetBuilder_->makeUniformMapKeys(common::Subfield("struct_vals"));
   };
   int numCombinations = 5;
-#if defined(__has_feature)
-#if __has_feature(thread_sanitizer) || __has_feature(__address_sanitizer__)
-  numCombinations = 1;
-#endif
-#endif
+  if (folly::kIsSanitizeAddress || folly::kIsSanitizeThread) {
+    numCombinations = 1;
+  }
 #if !defined(NDEBUG)
   numCombinations = 1;
 #endif
@@ -1971,11 +2016,9 @@ TEST_P(E2EFilterTest, flatMapComplex) {
     dataSetBuilder_->makeUniformMapKeys(common::Subfield("struct_vals"));
   };
   int numCombinations = 5;
-#if defined(__has_feature)
-#if __has_feature(thread_sanitizer) || __has_feature(__address_sanitizer__)
-  numCombinations = 1;
-#endif
-#endif
+  if (folly::kIsSanitizeAddress || folly::kIsSanitizeThread) {
+    numCombinations = 1;
+  }
 #if !defined(NDEBUG)
   numCombinations = 1;
 #endif
@@ -2537,7 +2580,7 @@ TEST_P(E2EFilterTest, nestedMainlyConstantWithDictionary) {
   // Read back and verify the data is correct.
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
 
   velox::dwio::common::ReaderOptions readerOpts(leafPool_.get());
@@ -2743,7 +2786,7 @@ TEST_P(E2EFilterTest, fuzzMainlyConstantDictionaryVector) {
 
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
 
   velox::dwio::common::ReaderOptions readerOpts(leafPool_.get());
@@ -2859,7 +2902,7 @@ TEST_P(E2EFilterTest, fuzzRleDictionaryVector) {
 
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
 
   velox::dwio::common::ReaderOptions readerOpts(leafPool_.get());
@@ -2938,7 +2981,7 @@ TEST_P(E2EFilterTest, constantStringDictionaryVector) {
 
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
 
   velox::dwio::common::ReaderOptions readerOpts(leafPool_.get());
@@ -3007,7 +3050,7 @@ TEST_P(E2EFilterTest, constantStringWithNullsDictionaryVector) {
 
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
 
   velox::dwio::common::ReaderOptions readerOpts(leafPool_.get());
@@ -3136,7 +3179,7 @@ TEST_P(E2EFilterTest, crossChunkEncodingChange) {
   // Read back and verify the data is correct.
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
 
   velox::dwio::common::ReaderOptions crossChunkReaderOpts(leafPool_.get());
@@ -3228,7 +3271,8 @@ class NimbleExtractionTest : public E2EFilterTest {
     readerOpts.setDataIoStats(ioStats);
     readerOpts.setMetadataIoStats(ioStats);
     auto input = std::make_unique<dwio::common::BufferedInput>(
-        std::make_shared<InMemoryReadFile>(sinkData_), readerOpts.memoryPool());
+        std::make_shared<InMemoryReadFile>(sinkData_),
+        FileIoContext{.pool = &readerOpts.memoryPool()});
 
     ReadResult rr;
     rr.reader = makeReader(readerOpts, std::move(input));
@@ -3509,7 +3553,7 @@ TEST_P(E2EFilterTest, multiChunkDictionaryWithDifferentAlphabets) {
 
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
 
   velox::dwio::common::ReaderOptions readerOpts{leafPool_.get()};
@@ -3650,7 +3694,7 @@ TEST_P(E2EFilterTest, reactiveEncodingFallbackOutputRowsBias) {
 
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
 
   velox::dwio::common::ReaderOptions readerOpts{leafPool_.get()};
@@ -3778,7 +3822,7 @@ TEST_P(E2EFilterTest, multiChunkDictionaryWithFilter) {
 
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
 
   velox::dwio::common::ReaderOptions readerOpts{leafPool_.get()};
@@ -3885,7 +3929,7 @@ TEST_P(E2EFilterTest, filterOnlyDictionaryStringColumn) {
   // to force multiple next() calls and trigger stale state across batches.
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
   velox::dwio::common::ReaderOptions readerOpts{leafPool_.get()};
   readerOpts.setMetadataIoStats(metadataIoStats_);
@@ -4014,7 +4058,7 @@ TEST_P(E2EFilterTest, dictionaryStringInSparseNullableStruct) {
 
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
   velox::dwio::common::ReaderOptions readerOpts{leafPool_.get()};
   readerOpts.setMetadataIoStats(metadataIoStats_);
@@ -4195,7 +4239,7 @@ TEST_P(E2EFilterTest, dictionaryStringInSparseNullableStructMultiChild) {
 
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
   velox::dwio::common::ReaderOptions readerOpts{leafPool_.get()};
   readerOpts.setMetadataIoStats(metadataIoStats_);
@@ -4321,7 +4365,7 @@ TEST_P(E2EFilterTest, filterOnlyDictAbandonDropsFilter) {
   // Read with filter-only column, batch size that spans both chunks.
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
   velox::dwio::common::ReaderOptions readerOpts{leafPool_.get()};
   readerOpts.setMetadataIoStats(metadataIoStats_);
@@ -4426,7 +4470,7 @@ TEST_P(E2EFilterTest, dictionaryChunkExhaustedAllNullTail) {
 
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
   velox::dwio::common::ReaderOptions readerOpts{leafPool_.get()};
   readerOpts.setMetadataIoStats(metadataIoStats_);
@@ -4571,7 +4615,7 @@ TEST_P(E2EFilterTest, dictionaryStringAllNullRangeAfterStreamEnd) {
 
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
   velox::dwio::common::ReaderOptions readerOptions{leafPool_.get()};
   readerOptions.setMetadataIoStats(metadataIoStats_);
@@ -4717,7 +4761,7 @@ TEST_P(E2EFilterTest, dictionaryChunkGapBetweenChunks) {
 
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
   velox::dwio::common::ReaderOptions readerOpts{leafPool_.get()};
   readerOpts.setMetadataIoStats(metadataIoStats_);
@@ -4843,7 +4887,7 @@ TEST_P(E2EFilterTest, dictionaryChunkGapWithAbandon) {
 
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
   velox::dwio::common::ReaderOptions readerOpts{leafPool_.get()};
   readerOpts.setMetadataIoStats(metadataIoStats_);
@@ -5005,7 +5049,7 @@ TEST_P(E2EFilterTest, crossChunkEncodingChangeWithFilter) {
 
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
 
   velox::dwio::common::ReaderOptions readerOpts{leafPool_.get()};
@@ -5132,7 +5176,7 @@ TEST_P(E2EFilterTest, crossChunkAbandonWithNullsAndFilter) {
 
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
   velox::dwio::common::ReaderOptions readerOpts{leafPool_.get()};
   readerOpts.setMetadataIoStats(metadataIoStats_);
@@ -5239,7 +5283,7 @@ TEST_P(E2EFilterTest, crossChunkAbandonProjectedDictFilter) {
 
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
   velox::dwio::common::ReaderOptions readerOpts{leafPool_.get()};
   readerOpts.setMetadataIoStats(metadataIoStats_);
@@ -5358,7 +5402,7 @@ TEST_P(E2EFilterTest, crossChunkAbandonProjectedNullableDictFilter) {
 
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
   velox::dwio::common::ReaderOptions readerOpts{leafPool_.get()};
   readerOpts.setMetadataIoStats(metadataIoStats_);
@@ -5480,7 +5524,7 @@ TEST_P(E2EFilterTest, crossChunkAbandonSparseDictFilter) {
 
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
   velox::dwio::common::ReaderOptions readerOpts{leafPool_.get()};
   readerOpts.setMetadataIoStats(metadataIoStats_);
@@ -5578,7 +5622,7 @@ TEST_P(E2EFilterTest, isNullFilterWithNullableDictionary) {
 
   auto input = std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(sinkData_),
-      *leafPool_,
+      velox::FileIoContext{.pool = leafPool_.get()},
       velox::dwio::common::MetricsLog::voidLog());
 
   velox::dwio::common::ReaderOptions readerOpts{leafPool_.get()};

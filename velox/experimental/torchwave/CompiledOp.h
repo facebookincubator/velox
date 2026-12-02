@@ -18,6 +18,7 @@
 
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -64,6 +65,10 @@ struct Launch {
   /// Initialized from the op's Metadata, or true for prim.ListPack (which has
   /// no registry entry).
   bool metadataOnly{false};
+
+  /// For a kEmptyFactory shortcut, the output's static dtype. Lets the factory
+  /// run without its self operand when only the device holds that.
+  std::optional<c10::ScalarType> emptyFactoryDtype;
 
   /// Blocks per SM this op would rather run at, or 0 for unspecified. Taken
   /// from WaveConfig::preferBlocksPerSm by opcode when the launch is built, so
@@ -296,8 +301,19 @@ class CompositeKernel {
     std::unique_ptr<facebook::velox::wave::CompiledKernel> kernel;
   };
 
+  // Returns the kernel for module source 'text', from the on-disk cache in
+  // WaveConfig::kernelCacheDir when set, else from the in-process cache.
+  // 'genFunc' produces the KernelSpec on a miss.
+  static std::unique_ptr<facebook::velox::wave::CompiledKernel> compileModule(
+      const std::string& text,
+      std::function<facebook::velox::wave::KernelSpec()> genFunc);
+
   // The compiled modules, one per distinct set of ops that share a step.
   std::vector<std::unique_ptr<facebook::velox::wave::CompiledKernel>> modules_;
+  // Per module: the variant compiled without its ops' minimum blocks per SM,
+  // or null. warmup() keeps one of the two and clears these.
+  std::vector<std::unique_ptr<facebook::velox::wave::CompiledKernel>>
+      unboundedModules_;
   std::string entryPoint_;
   std::vector<std::unique_ptr<ProjectOperation>> ops_;
   std::vector<std::unique_ptr<KernelOperation>> kernelOpStorage_;
@@ -340,6 +356,14 @@ struct TensorListParam {
   std::vector<nativert::ValueId> elementIds;
 };
 
+/// Whether a launch counted by 'expr' also counts its outputs: one counted by
+/// its largest input, whose outputs can be larger than any input (a cat, a
+/// gather, an expanding row op). The count gives the launch its blocks.
+inline bool countsOutputs(const SizeExpr& expr) {
+  return expr.op == SizeShortcut::kMax && !expr.broadcast &&
+      expr.constShapes.empty() && expr.args.empty();
+}
+
 /// Runtime state for a single kernel launch: actual value IDs, parameter
 /// offsets, and return info.
 struct LaunchData {
@@ -362,6 +386,10 @@ struct LaunchData {
   std::vector<ValueCP> args;
   std::vector<int64_t> intArgs;
   std::vector<int64_t> intList;
+  /// For a slice whose start the device decides (DeviceSymbols): views the
+  /// whole extent of the sliced dim, and the fixups give the real start and
+  /// length.
+  bool wholeExtent{false};
 
   SizeExpr sizeExpr;
   int64_t numElements{0};
@@ -498,9 +526,21 @@ class CompositeInvocation {
     return prePassStandalones_;
   }
 
+  /// Builds the grid of a step on the device path without host counts: the
+  /// host grid over placeholder counts gives the block size and the target,
+  /// and the device grid assigns the blocks from the real counts. Returns
+  /// whether the step has its device grid.
+  bool prepareCountFreeGrid(StepVectors& sv);
+
   const AllocGroupPlan* allocGroupPlan() const {
     return allocGroupPlan_.get();
   }
+
+  /// Fills and allocates for step 'stepIdx' of this node ahead of its turn,
+  /// for the setup batch of an earlier step. Returns whether the batch's
+  /// setup kernel can set the step up: it is on the device path, its device
+  /// grid is laid, and it needs no demand probe.
+  bool prepareStepEarly(ExecutionState& state, int32_t stepIdx);
 
  private:
   /// Launches the kernel. In debug_single_ops mode, launches once per block
@@ -596,6 +636,28 @@ class CompositeInvocation {
 
   /// Runs the node's steps from their bound programs.
   void executeBound(ExecutionState& state);
+
+  /// Whether the device makes the grid of 'sv' in this execution. If so,
+  /// writes the launches' empty flags where the block table goes and the
+  /// blocks the step launches with.
+  static bool layDeviceGrid(StepVectors& sv, uint8_t* pinnedBase);
+
+  /// When step 'stepIdx' starts a setup batch: fills and allocates for the
+  /// later steps of the batch, up to the first that cannot join it, and
+  /// records in 'state' how many steps the batch's setup kernel sets up.
+  void prepareSetupBatch(ExecutionState& state, int32_t stepIdx);
+
+  /// Uploads the parameters of the later steps of the active setup batch and
+  /// launches the batch's setups on 'stream', for the batch's first step 'sv'.
+  void launchSetupBatch(
+      ExecutionState& state,
+      const StepVectors& sv,
+      facebook::velox::wave::Stream* stream);
+
+  /// The host part of a step on the device path: its groups from their
+  /// recorded demands, and no sizing.
+  void
+  runDeviceAllocStep(int32_t stepIdx, StepVectors& sv, ExecutionState& state);
 
   /// Sizes a bound launch and places its outputs.
   void runBoundLaunch(

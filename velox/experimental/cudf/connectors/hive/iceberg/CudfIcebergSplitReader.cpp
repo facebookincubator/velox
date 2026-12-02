@@ -26,7 +26,7 @@
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/encode/Base64.h"
-#include "velox/connectors/hive/FileSplitReader.h"
+#include "velox/connectors/common/FileSplitReader.h"
 #include "velox/connectors/hive/iceberg/IcebergMetadataColumns.h"
 #include "velox/dwio/common/BufferUtil.h"
 #include "velox/type/Type.h"
@@ -341,7 +341,7 @@ std::unique_ptr<cudf::column> CudfIcebergSplitReader::makeRowIndex(
       numRows,
       cudf::mask_state::UNALLOCATED,
       stream_,
-      get_temp_mr());
+      tempMrs());
   fillSequence<uint64_t>(
       rowIndex->mutable_view(),
       baseReadOffset_,
@@ -417,9 +417,9 @@ CudfIcebergSplitReader::readNextChunk() {
     // Allocate deletion mask column if needed (nothing is deleted)
     if (not deleteMask_ or std::cmp_less(deleteMask_->size(), numRows)) {
       auto false_scalar =
-          cudf::numeric_scalar<bool>(false, true, stream_, get_temp_mr());
+          cudf::numeric_scalar<bool>(false, true, stream_, tempMrs());
       deleteMask_ = cudf::make_column_from_scalar(
-          false_scalar, numRows, stream_, get_temp_mr());
+          false_scalar, numRows, stream_, tempMrs());
     } else {
       // Clear the bitmap
       CUDF_CUDA_TRY(cudaMemsetAsync(
@@ -465,7 +465,7 @@ CudfIcebergSplitReader::readNextChunk() {
     if (cudfTable->num_columns() > 0) {
       const auto deleteMr = deferredFilter() ? get_temp_mr() : get_output_mr();
       cudfTable = cudf::apply_deletion_mask(
-          cudfTable->view(), deleteMaskView_, stream_, deleteMr);
+          cudfTable->view(), deleteMaskView_, stream_, withTempMr(deleteMr));
     }
   }
 
@@ -495,10 +495,13 @@ CudfIcebergSplitReader::readNextChunk() {
 
   // Apply the deferred subfield filter.
   if (deferred) {
-    auto filterMask = cudf::compute_column(
-        cudfTable->view(), *deferred, stream_, get_temp_mr());
+    auto filterMask =
+        cudf::compute_column(cudfTable->view(), *deferred, stream_, tempMrs());
     cudfTable = cudf::apply_retention_mask(
-        cudfTable->view(), filterMask->view(), stream_, get_output_mr());
+        cudfTable->view(),
+        filterMask->view(),
+        stream_,
+        withTempMr(get_output_mr()));
   }
 
   // Update the base read offset
@@ -632,7 +635,8 @@ void CudfIcebergSplitReader::setupDeleteFileReaders(
             ioStats_,
             runtimeStats,
             /*splitOffset=*/0,
-            icebergSplit_->connectorId));
+            icebergSplit_->connectorId,
+            /*fileReadOps=*/folly::F14FastMap<std::string, std::string>{}));
   }
 
   for (const auto& [deleteFile, keyNames, keyTypes] : equalityDeleteFiles_) {
@@ -648,7 +652,6 @@ void CudfIcebergSplitReader::setupDeleteFileReaders(
             hiveConfig_,
             ioStatistics_,
             ioStats_,
-            runtimeStats,
             icebergSplit_->connectorId));
   }
 
@@ -873,7 +876,7 @@ bool CudfIcebergSplitReader::readTimestampAsLocalTime() const {
 std::unique_ptr<cudf::scalar> CudfIcebergSplitReader::makeInjectedScalar(
     const InjectedColumn& col) const {
   try {
-    const VectorPtr constant = velox::connector::hive::newConstantFromString(
+    const VectorPtr constant = velox::connector::newConstantFromString(
         col.veloxType,
         col.partitionValue,
         connectorQueryCtx_->memoryPool(),
@@ -916,7 +919,8 @@ std::unique_ptr<cudf::table> CudfIcebergSplitReader::buildOutputTable(
         injectedColIter->outputIndex == outIdx) {
       auto scalar = makeInjectedScalar(*injectedColIter++);
       output.push_back(
-          cudf::make_column_from_scalar(*scalar, numRows, stream_, mr));
+          cudf::make_column_from_scalar(
+              *scalar, numRows, stream_, withTempMr(mr)));
     } else {
       VELOX_CHECK(
           dataColIter != columns.end(),

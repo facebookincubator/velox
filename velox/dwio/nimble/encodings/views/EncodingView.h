@@ -26,7 +26,9 @@
 #include <span>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
+#include "velox/buffer/Buffer.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/RowRange.h"
@@ -62,17 +64,45 @@ class EncodingView {
 
   /// Reads selected physical values densely and reports null output positions.
   /// Non-nullable views ignore `setNull` and return `indices.size()`.
+  /// `addStringBuffer` is as for the read of ranges below.
   virtual uint32_t read(
       std::span<const uint32_t> indices,
       const std::function<void(uint32_t)>& setNull,
+      const std::function<void(velox::BufferPtr)>& addStringBuffer,
       void* output) const;
 
   /// Reads ordered, disjoint source ranges densely and reports null output
   /// positions. Non-nullable views ignore `setNull`.
+  ///
+  /// A caller passes a non-null `addStringBuffer` to a read of strings only if
+  /// it holds every buffer that the read passes to it for as long as it keeps
+  /// the values. The read must then pass to `addStringBuffer` buffers, each
+  /// non-null and non-empty, that hold every non-empty value it returns, and
+  /// may pass none only when every value is empty. A passed buffer can also
+  /// hold bytes that are not values of the read, such as values that later
+  /// reads decode into it while the caller holds it, so the caller reads the
+  /// values, never the whole buffer. The view may decode the values into
+  /// buffers that it does not keep. The default reads pass the values to
+  /// addStrings(), which copies them into one buffer that it passes.
+  /// A view whose values lie in a buffer that it can pass, such as its input,
+  /// overrides addStrings() to pass it, and a view that returns the values of
+  /// another view passes `addStringBuffer` to the read of that view.
   virtual uint32_t read(
       std::span<const RowRange> ranges,
       const std::function<void(uint32_t)>& setNull,
+      const std::function<void(velox::BufferPtr)>& addStringBuffer,
       void* output) const = 0;
+
+  /// Rebinds the view to `data`, another serialized encoding read with
+  /// `options`, as if the view were created over it, and reuses the objects
+  /// and buffers that it can. A nested view that does not rebind is created
+  /// anew. Returns false, leaving the view bound to its encoding, when `data`
+  /// holds another encoding or data type, or when the view does not support
+  /// rebinding. On success, `data` and what `options` point to must outlive
+  /// the reads, as for a new view. The view must not be read during the call,
+  /// and a call that throws leaves it unusable. `data` must start with a
+  /// complete encoding prefix, which only debug builds check.
+  bool rebind(std::string_view data, const Encoding::Options& options);
 
   /// Returns the number of rows in the encoded stream.
   uint32_t rowCount() const {
@@ -106,6 +136,15 @@ class EncodingView {
     NIMBLE_CHECK_NOT_NULL(pool_);
   }
 
+  // Reads the encoding-specific part of 'data' for rebind(), which has checked
+  // the prefix of 'data' and pointed data_, options_, rowCount_ and
+  // dataOffset_ to it, and replaces everything the view derived from its
+  // previous encoding. Returns false, before it reads 'data', when the view
+  // does not support rebinding.
+  virtual bool rebindImpl(std::string_view /*data*/) {
+    return false;
+  }
+
   template <typename V>
   Vector<V> getVectorBuffer() const {
     if (auto* bufferPool = options_.bufferPool) {
@@ -127,6 +166,19 @@ class EncodingView {
     NIMBLE_CHECK_LE(length, rowCount_ - offset);
   }
 
+  // Checks that every index is a row of the view and returns the largest.
+  // 'indices' must not be empty. Reduces the values instead of tracking a
+  // position as std::max_element does, so the loop vectorizes.
+  uint32_t checkReadIndices(std::span<const uint32_t> indices) const {
+    NIMBLE_DCHECK(!indices.empty(), "Read indices must not be empty");
+    uint32_t maxIndex{0};
+    for (const auto index : indices) {
+      maxIndex = std::max(maxIndex, index);
+    }
+    NIMBLE_CHECK_LT(maxIndex, rowCount_, "Read index out of range");
+    return maxIndex;
+  }
+
   uint32_t checkReadRanges(std::span<const RowRange> ranges) const {
     uint32_t numRows{0};
     for (size_t i{0}; i < ranges.size(); ++i) {
@@ -144,8 +196,36 @@ class EncodingView {
     return numRows;
   }
 
-  // Returns uncompressed bytes while retaining decompressed storage for the
-  // lifetime of the view. May be called at most once per view.
+  // Passes to 'addStringBuffer', which is not null, buffers that hold the
+  // non-empty strings in 'values', the values that a default read of strings
+  // returns. Copies them as copyStrings() does. A view whose strings lie in a
+  // buffer that it can pass overrides it to pass that buffer.
+  virtual void addStrings(
+      const std::function<void(velox::BufferPtr)>& addStringBuffer,
+      std::span<std::string_view> values) const {
+    copyStrings(addStringBuffer, values);
+  }
+
+  // Passes Encoding::Options::inputStringBuffer to 'addStringBuffer' for the
+  // strings in 'values', which point into the input of the view, or copies
+  // them as copyStrings() does when the view has no input string buffer. Does
+  // nothing when 'addStringBuffer' is null.
+  void addInputStrings(
+      const std::function<void(velox::BufferPtr)>& addStringBuffer,
+      std::span<std::string_view> values) const;
+
+  // Copies the non-empty strings in 'values' into one new buffer, points them
+  // to it and passes it to 'addStringBuffer'. A string that points to the same
+  // bytes as the non-empty string before it, such as a repeated value, shares
+  // its copy. Does nothing when 'addStringBuffer' is null or every string is
+  // empty.
+  void copyStrings(
+      const std::function<void(velox::BufferPtr)>& addStringBuffer,
+      std::span<std::string_view> values) const;
+
+  // Returns uncompressed bytes while retaining decompressed storage for as
+  // long as the view stays bound to its encoding. May be called at most once
+  // per encoding that the view is created over or rebound to.
   std::string_view decompressPayload(
       CompressionType compressionType,
       DataType dataType,
@@ -178,7 +258,8 @@ class EncodingView {
   DataType dataType_;
   uint32_t rowCount_;
   uint32_t dataOffset_;
-  // Keeps a codec-expanded payload alive for the lifetime of the view.
+  // Keeps a codec-expanded payload alive while the view is bound to its
+  // encoding.
   velox::BufferPtr decompressedPayload_;
 };
 
@@ -215,6 +296,7 @@ class TypedEncodingView : public EncodingView {
   uint32_t read(
       std::span<const RowRange> ranges,
       const std::function<void(uint32_t)>& /*setNull*/,
+      const std::function<void(velox::BufferPtr)>& addStringBuffer,
       void* output) const override {
     const auto numRows = this->checkReadRanges(ranges);
     auto* typedOutput = static_cast<physicalType*>(output);
@@ -222,6 +304,11 @@ class TypedEncodingView : public EncodingView {
     for (const auto& range : ranges) {
       readPhysical(range.startRow, range.numRows(), typedOutput + outputOffset);
       outputOffset += range.numRows();
+    }
+    if constexpr (std::is_same_v<physicalType, std::string_view>) {
+      if (addStringBuffer != nullptr) {
+        this->addStrings(addStringBuffer, {typedOutput, numRows});
+      }
     }
     return numRows;
   }

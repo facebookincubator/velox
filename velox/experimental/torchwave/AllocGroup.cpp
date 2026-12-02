@@ -26,7 +26,9 @@
 #include <tuple>
 #include <utility>
 
+#include "velox/experimental/torchwave/Derive.h"
 #include "velox/experimental/torchwave/Executor.h"
+#include "velox/experimental/torchwave/StepSupport.h"
 #include "velox/experimental/torchwave/Utils.h"
 #include "velox/experimental/torchwave/WaveConfig.h"
 
@@ -37,6 +39,22 @@ int64_t alignAllocSize(int64_t bytes) {
 }
 
 namespace {
+
+// The base of the host-side view 'desc' when the step's table derives that view
+// and groups may take its base, else -1. Same test the binder applies when it
+// gives the view a DeriveOp.
+nativert::ValueId derivedViewBase(const OutputDesc& desc) {
+  if (!WaveConfig::get().groupViewedValues ||
+      WaveConfig::get().debugSingleOps) {
+    return -1;
+  }
+  const auto recipe = makeViewRecipe(desc.viewNode);
+  if (recipe == nullptr || !derivable(recipe->launch.standaloneShortcut) ||
+      recipe->data.args.empty() || recipe->data.args[0] == nullptr) {
+    return -1;
+  }
+  return recipe->data.args[0]->id();
+}
 
 int64_t requestBytes(const AllocRequest& request) {
   int64_t numel = 1;
@@ -106,6 +124,12 @@ AllocGroupBuffer allocateAllocGroup(const std::vector<AllocRequest>& requests) {
   return result;
 }
 
+namespace {
+// The release point of a group of never-released values: the frame's end,
+// kept apart from the -1 of graph-output groups.
+constexpr int32_t kUnreleasedFree = -2;
+} // namespace
+
 std::vector<AllocGroup> buildAllocGroups(
     const std::vector<AllocLifetime>& lifetimes,
     std::vector<nativert::ValueId>* ungrouped) {
@@ -133,7 +157,8 @@ std::vector<AllocGroup> buildAllocGroups(
 
   std::map<Key, AllocGroup> byKey;
   for (const auto& lifetime : lifetimes) {
-    if (lifetime.freeStep < 0 && !lifetime.graphOutput) {
+    if (lifetime.freeStep < 0 && !lifetime.graphOutput &&
+        !lifetime.unreleased) {
       // Never released. Grouping it would hold every other slot in the group
       // alive for as long as it lives.
       if (ungrouped != nullptr) {
@@ -142,7 +167,7 @@ std::vector<AllocGroup> buildAllocGroups(
       continue;
     }
     TORCH_CHECK(
-        lifetime.graphOutput ||
+        lifetime.graphOutput || lifetime.unreleased ||
             std::tie(lifetime.freeNode, lifetime.freeStep) >=
                 std::tie(lifetime.allocNode, lifetime.allocStep),
         "Alloc lifetime frees at node ",
@@ -153,17 +178,23 @@ std::vector<AllocGroup> buildAllocGroups(
         lifetime.allocNode,
         " step ",
         lifetime.allocStep);
+    // Never-released values get a release point of their own, so they never
+    // share a group with graph outputs, whose buffers the caller keeps.
+    const int32_t freeNode =
+        lifetime.unreleased ? kUnreleasedFree : lifetime.freeNode;
+    const int32_t freeStep =
+        lifetime.unreleased ? kUnreleasedFree : lifetime.freeStep;
     Key key{
         lifetime.allocNode,
         lifetime.allocStep,
         lifetime.needsSync,
-        lifetime.freeNode,
-        lifetime.freeStep};
+        freeNode,
+        freeStep};
     auto& group = byKey[key];
     group.allocNode = lifetime.allocNode;
     group.allocStep = lifetime.allocStep;
-    group.freeNode = lifetime.freeNode;
-    group.freeStep = lifetime.freeStep;
+    group.freeNode = freeNode;
+    group.freeStep = freeStep;
     group.needsSync = lifetime.needsSync;
     group.actualIds.push_back(lifetime.actualId);
     group.dtypes.push_back(lifetime.dtype);
@@ -251,6 +282,30 @@ std::vector<AllocLifetime> graphAllocLifetimes(
   // Only the node matters, and a borrow cannot precede the write, so the first
   // borrow's node is the one that answers "does the allocating node take it".
   folly::F14FastMap<nativert::ValueId, int32_t> firstBorrowNode;
+  // The value whose buffer an in-place output shares, through chains of them.
+  folly::F14FastMap<nativert::ValueId, nativert::ValueId> aliasOf;
+  for (const auto& node : nodes) {
+    for (const auto& launch : node.launches) {
+      for (const auto& [alias, self] : launch.aliases) {
+        aliasOf.emplace(alias, self);
+      }
+    }
+  }
+  auto bufferOf = [&](nativert::ValueId id) {
+    for (auto it = aliasOf.find(id); it != aliasOf.end() && it->second != id;
+         it = aliasOf.find(id)) {
+      id = it->second;
+    }
+    return id;
+  };
+  auto later = [](folly::F14FastMap<nativert::ValueId, ExecPoint>& map,
+                  nativert::ValueId id,
+                  ExecPoint at) {
+    auto [it, inserted] = map.try_emplace(id, at);
+    if (!inserted && it->second < at) {
+      it->second = at;
+    }
+  };
 
   for (const auto& node : nodes) {
     for (auto borrowedId : node.borrowedIds) {
@@ -262,20 +317,21 @@ std::vector<AllocLifetime> graphAllocLifetimes(
     for (const auto& launch : node.launches) {
       const ExecPoint at{node.node, launch.step};
       for (auto readId : launch.reads) {
-        auto [it, inserted] = lastRead.try_emplace(readId, at);
-        if (!inserted && it->second < at) {
-          it->second = at;
+        later(lastRead, readId, at);
+        if (bufferOf(readId) != readId) {
+          later(lastRead, bufferOf(readId), at);
         }
       }
     }
     for (size_t i = 0; i < node.releasedIds.size(); ++i) {
       const ExecPoint at{
           node.node, i < node.releaseSteps.size() ? node.releaseSteps[i] : 0};
-      auto [it, inserted] = released.try_emplace(node.releasedIds[i], at);
       // A value named by two nodes' last-use sets is released by the later of
-      // them; the earlier one would free a buffer the later still reads.
-      if (!inserted && it->second < at) {
-        it->second = at;
+      // them; the earlier one would free a buffer the later still reads. The
+      // release of an in-place output is one of the buffer it shares.
+      later(released, node.releasedIds[i], at);
+      if (bufferOf(node.releasedIds[i]) != node.releasedIds[i]) {
+        later(released, bufferOf(node.releasedIds[i]), at);
       }
     }
   }
@@ -315,6 +371,16 @@ std::vector<AllocLifetime> graphAllocLifetimes(
         if (stats != nullptr) {
           ++stats->numGrouped;
           ++stats->numGraphOutputsGrouped;
+        }
+      } else if (
+          WaveConfig::get().groupUnreleasedValues &&
+          (graphOutputs == nullptr || graphOutputs->count(actualId) == 0) &&
+          (firstBorrowIt == firstBorrowNode.end() ||
+           firstBorrowIt->second != entry.at.first)) {
+        lifetime.unreleased = true;
+        if (stats != nullptr) {
+          ++stats->numGrouped;
+          ++stats->numUnreleasedGrouped;
         }
       } else {
         reject(&AllocGroupStats::numEscaping);
@@ -600,11 +666,29 @@ std::vector<AllocGroup> graphConcatGroups(
     }
   };
 
+  // The same holds for an operand placement carved. Its producer writes the
+  // band, and the concat's kernel emits no copy for it, so a concat refused or
+  // an operand left out here would leave that band unwritten.
+  auto checkNoOrphanCarves = [](const ConcatFootprint& concat,
+                                const char* reason) {
+    for (const auto& operand : concat.operands) {
+      TORCH_CHECK(
+          !operand.carve,
+          "Concat %",
+          concat.resultId,
+          " has an operand placement carved (%",
+          operand.valueId,
+          ") but gets no allocation group to bind the band: ",
+          reason);
+    }
+  };
+
   auto refuse = [&](int32_t AllocGroupStats::* counter,
                     const ConcatFootprint& concat,
                     const char* reason) {
     count(counter);
     checkNoOrphanCopies(concat, reason);
+    checkNoOrphanCarves(concat, reason);
     if (WaveConfig::get().trace & WaveConfig::kTiming) {
       std::cout << "  concat %" << concat.resultId << " of "
                 << concat.operands.size() << " operands not placed: " << reason
@@ -887,17 +971,28 @@ std::vector<AllocGroup> graphConcatGroups(
               written,
               ") was carved by placement but no launch of the compiled grid "
               "writes it");
-          if (occurrences[written] != 1) {
-            // cat([x, y, x]): one buffer cannot be two regions of the result.
-            // Placement counts occurrences too, so reaching this means the
-            // operand lists differ between the two.
-            leaveOut("joined at more than one position", operand.valueId);
-            continue;
-          }
-          if (claimed.count(written) != 0) {
-            leaveOut("already claimed by another group", operand.valueId);
-            continue;
-          }
+          // cat([x, y, x]): one buffer cannot be two regions of the result.
+          // Placement counts occurrences too, and gives the value a copy.
+          TORCH_CHECK(
+              occurrences[written] == 1,
+              "Concat %",
+              concat.resultId,
+              " operand %",
+              operand.valueId,
+              " was carved by placement but is joined at more than one "
+              "position");
+          // Placement copies a value an earlier concat carves or whose
+          // result it is, which are the two ways a value is claimed here.
+          TORCH_CHECK(
+              claimed.count(written) == 0,
+              "Concat %",
+              concat.resultId,
+              " operand %",
+              operand.valueId,
+              " (written as %",
+              written,
+              ") was carved by placement but another group already claims "
+              "it");
           // The band is bound to the value a launch writes. For an operand
           // reached through a prim.ListUnpack that is the packed value, not the
           // operand: the unpack aliases it into the operand's slot afterwards,
@@ -1030,6 +1125,20 @@ std::vector<LaunchFootprint> collectLaunchFootprints(
         LaunchFootprint footprint;
         footprint.step = static_cast<int32_t>(stepIdx);
         footprint.reads = data.actualInputs;
+        // A view a standalone shortcut makes shares its base's buffer. Under
+        // device alloc the step derives it on the device, so nothing on the
+        // host holds the base: reads of the view keep the base's group live.
+        const auto shortcut = launch.standaloneShortcut;
+        if (WaveConfig::get().deviceAlloc && derivable(shortcut) &&
+            shortcut != StandaloneShortcut::kListPack &&
+            shortcut != StandaloneShortcut::kListUnpack &&
+            shortcut != StandaloneShortcut::kSymSize &&
+            shortcut != StandaloneShortcut::kSymNumel && !data.args.empty() &&
+            data.args[0] != nullptr) {
+          for (auto output : data.actualOutputs) {
+            footprint.aliases.emplace_back(output, data.args[0]->id());
+          }
+        }
         // The kernel's own inputs are not everything the host touches while it
         // sizes this launch. A reserve function or a size expression reads the
         // operands of the subgraph nodes, and a host-side view output is built
@@ -1047,22 +1156,32 @@ std::vector<LaunchFootprint> collectLaunchFootprints(
         // another value's and carving it one of its own would drop the
         // mutation. Nothing in the descriptor says so -- the aliasing is done
         // by the reserve at execution time -- but the registration does. The
-        // arguments of such an op are borrowed for the same reason: the reserve
-        // takes self's tensor and stores it as the output.
+        // argument such an op mutates is borrowed for the same reason: the
+        // reserve takes its tensor and stores it as the output. When an output
+        // names it as its alias self it is only read: the alias of a member
+        // that is not carved yet waits for the carve (see runBoundOutput).
         folly::F14FastSet<nativert::ValueId> inPlaceOutputs;
+        folly::F14FastSet<nativert::ValueId> aliasSelves;
+        for (const auto& desc : data.actualOutputDescs) {
+          if (desc.aliasSelfId.has_value()) {
+            aliasSelves.insert(*desc.aliasSelfId);
+          }
+        }
         if (launch.op != nullptr) {
           for (const auto* node : launch.op->allNodes()) {
             const auto* meta = Registry::metadata(node->target());
             const bool mutates =
                 meta != nullptr && meta->mutatesArg.has_value();
-            for (const auto& input : node->inputs()) {
-              if (input.value == nullptr) {
+            const auto& inputs = node->inputs();
+            for (size_t k = 0; k < inputs.size(); ++k) {
+              if (inputs[k].value == nullptr) {
                 continue;
               }
-              auto it = bindings.find(input.value->id());
+              auto it = bindings.find(inputs[k].value->id());
               const auto actualId =
-                  it != bindings.end() ? it->second : input.value->id();
-              if (mutates) {
+                  it != bindings.end() ? it->second : inputs[k].value->id();
+              if (mutates && static_cast<int32_t>(k) == *meta->mutatesArg &&
+                  aliasSelves.count(actualId) == 0) {
                 addBorrow(actualId);
               } else {
                 footprint.reads.push_back(actualId);
@@ -1080,15 +1199,33 @@ std::vector<LaunchFootprint> collectLaunchFootprints(
         }
         for (const auto& desc : data.actualOutputDescs) {
           if (desc.viewNode != nullptr) {
+            // A view the table derives reads only its base's entry, which
+            // sizing writes before the carve. The step derives it again once
+            // the base has storage.
+            const auto base = derivedViewBase(desc);
             // Already an actual node, so its operands need no translation.
             for (const auto& input : desc.viewNode->inputs()) {
-              if (input.value != nullptr) {
+              if (input.value == nullptr) {
+                continue;
+              }
+              if (input.value->id() == base) {
+                footprint.reads.push_back(base);
+              } else {
                 addBorrow(input.value->id());
               }
             }
           }
           if (desc.aliasSelfId.has_value()) {
-            addBorrow(*desc.aliasSelfId);
+            footprint.reads.push_back(*desc.aliasSelfId);
+          }
+        }
+        for (size_t i = 0;
+             i < data.actualOutputDescs.size() && i < data.actualOutputs.size();
+             ++i) {
+          const auto& desc = data.actualOutputDescs[i];
+          if (desc.aliasSelfId.has_value()) {
+            footprint.aliases.emplace_back(
+                data.actualOutputs[i], *desc.aliasSelfId);
           }
         }
         auto addWrite = [&](nativert::ValueId actualId, bool needsSync) {
@@ -1312,7 +1449,7 @@ std::string allocGroupPlanReport(const GraphAllocGroupPlan& plan) {
   std::string out = fmt::format(
       "Alloc group plan: {} groups over {} of {} allocated values, "
       "{} fewer allocator calls per execution; {} of the values are graph "
-      "outputs\n"
+      "outputs, {} are never released\n"
       "  not grouped: {} never released, {} borrowed by their own node, "
       "{} written at several points, {} released before allocated, "
       "{} read after released, {} placed by a concat group\n"
@@ -1323,6 +1460,7 @@ std::string allocGroupPlanReport(const GraphAllocGroupPlan& plan) {
       stats.numAllocated,
       stats.numGrouped - stats.numGroups,
       stats.numGraphOutputsGrouped,
+      stats.numUnreleasedGrouped,
       stats.numEscaping,
       stats.numBorrowedInOwnNode,
       stats.numMultiWrite,

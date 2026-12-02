@@ -37,6 +37,7 @@
 #include "velox/dwio/parquet/writer/arrow/FileDecryptorInternal.h"
 #include "velox/dwio/parquet/writer/arrow/Schema.h"
 #include "velox/dwio/parquet/writer/arrow/SchemaInternal.h"
+#include "velox/dwio/parquet/writer/arrow/SizeStatistics.h"
 #include "velox/dwio/parquet/writer/arrow/ThriftInternal.h"
 
 namespace facebook::velox::parquet::arrow {
@@ -205,13 +206,11 @@ class ColumnCryptoMetaData::ColumnCryptoMetaDataImpl {
   }
   std::shared_ptr<schema::ColumnPath> pathInSchema() const {
     return std::make_shared<schema::ColumnPath>(
-        *cryptoMetadata_->get_ENCRYPTION_WITH_COLUMN_KEY().path_in_schema());
+        *cryptoMetadata_->ENCRYPTION_WITH_COLUMN_KEY()->path_in_schema());
   }
   const std::string& keyMetadata() const {
     return apache::thrift::can_throw(
-        cryptoMetadata_->get_ENCRYPTION_WITH_COLUMN_KEY()
-            .key_metadata()
-            .value());
+        cryptoMetadata_->ENCRYPTION_WITH_COLUMN_KEY()->key_metadata().value());
   }
 
  private:
@@ -270,9 +269,14 @@ class ColumnChunkMetaData::ColumnChunkMetaDataImpl {
           // Should decrypt metadata.
           std::shared_ptr<schema::ColumnPath> path =
               std::make_shared<schema::ColumnPath>(
-                  *ccmd.get_ENCRYPTION_WITH_COLUMN_KEY().path_in_schema());
-          std::string key_metadata = apache::thrift::can_throw(
-              ccmd.get_ENCRYPTION_WITH_COLUMN_KEY().key_metadata().value());
+                  *ccmd.ENCRYPTION_WITH_COLUMN_KEY()
+                       .as_const()
+                       ->path_in_schema());
+          std::string key_metadata =
+              apache::thrift::can_throw(ccmd.ENCRYPTION_WITH_COLUMN_KEY()
+                                            .as_const()
+                                            ->key_metadata()
+                                            .value());
 
           std::string aadColumnMetadata = encryption::createModuleAad(
               fileDecryptor->fileAad(),
@@ -313,6 +317,11 @@ class ColumnChunkMetaData::ColumnChunkMetaDataImpl {
              loadEnumSafe(&*encodingStatsEntry.encoding()),
              *encodingStatsEntry.count()});
       }
+    }
+    if (columnMetadata_->size_statistics()) {
+      sizeStatistics_ = std::make_shared<SizeStatistics>(
+          fromThrift(*columnMetadata_->size_statistics()));
+      sizeStatistics_->validate(descr);
     }
     possibleStats_ = nullptr;
   }
@@ -369,6 +378,10 @@ class ColumnChunkMetaData::ColumnChunkMetaDataImpl {
   inline std::shared_ptr<::facebook::velox::parquet::arrow::Statistics>
   statistics() const {
     return isStatsSet() ? possibleStats_ : nullptr;
+  }
+
+  inline std::shared_ptr<SizeStatistics> sizeStatistics() const {
+    return sizeStatistics_;
   }
 
   inline Compression::type compression() const {
@@ -447,6 +460,7 @@ class ColumnChunkMetaData::ColumnChunkMetaDataImpl {
  private:
   mutable std::shared_ptr<::facebook::velox::parquet::arrow::Statistics>
       possibleStats_;
+  std::shared_ptr<SizeStatistics> sizeStatistics_;
   std::vector<Encoding::type> encodings_;
   std::vector<PageEncodingStats> encodingStats_;
   const facebook::velox::parquet::thrift::ColumnChunk* column_;
@@ -539,6 +553,10 @@ std::shared_ptr<schema::ColumnPath> ColumnChunkMetaData::pathInSchema() const {
 
 std::shared_ptr<Statistics> ColumnChunkMetaData::statistics() const {
   return impl_->statistics();
+}
+
+std::shared_ptr<SizeStatistics> ColumnChunkMetaData::sizeStatistics() const {
+  return impl_->sizeStatistics();
 }
 
 bool ColumnChunkMetaData::isStatsSet() const {
@@ -1801,15 +1819,8 @@ class ColumnChunkMetaDataBuilder::ColumnChunkMetaDataBuilderImpl {
     }
   }
 
-  // column chunk
-  void set_file_path(const std::string& val) {
-    columnChunk_->file_path() = val;
-  }
-
-  // column metadata
-  void SetStatistics(const EncodedStatistics& val) {
-    apache::thrift::can_throw(*columnChunk_->meta_data()).statistics() =
-        toThrift(val);
+  void setSizeStatistics(const SizeStatistics& sizeStats) {
+    columnChunk_->meta_data()->size_statistics() = toThrift(sizeStats);
   }
 
   void finish(
@@ -1939,6 +1950,7 @@ class ColumnChunkMetaDataBuilder::ColumnChunkMetaDataBuilderImpl {
             columnChunk_->meta_data().ensure();
           }
           columnChunk_->meta_data()->statistics().reset();
+          columnChunk_->meta_data()->size_statistics().reset();
           columnChunk_->meta_data()->encoding_stats().reset();
         }
       }
@@ -2071,6 +2083,11 @@ const ColumnDescriptor* ColumnChunkMetaDataBuilder::descr() const {
 void ColumnChunkMetaDataBuilder::setStatistics(
     const EncodedStatistics& result) {
   impl_->setStatistics(result);
+}
+
+void ColumnChunkMetaDataBuilder::setSizeStatistics(
+    const SizeStatistics& sizeStats) {
+  impl_->setSizeStatistics(sizeStats);
 }
 
 int64_t ColumnChunkMetaDataBuilder::totalCompressedSize() const {

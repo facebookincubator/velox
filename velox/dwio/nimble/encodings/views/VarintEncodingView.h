@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include <span>
 
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
@@ -44,6 +45,22 @@ class VarintEncodingView final : public TypedEncodingView<T> {
       : TypedEncodingView<T>{data, pool, options},
         values_{this->template getVectorBuffer<physicalType>()} {
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::Varint);
+    bind(data);
+  }
+
+  ~VarintEncodingView() override {
+    this->releaseVectorBuffer(values_);
+  }
+
+ private:
+  bool rebindImpl(std::string_view data) final {
+    bind(data);
+    return true;
+  }
+
+  // Checks the payload of 'data', the encoding that the view is created over
+  // or rebound to, and decodes every value with cacheEncodingView.
+  void bind(std::string_view data) {
     // Decoders read each varint up to its last byte, so a non-empty payload
     // must follow the baseline and end with one.
     NIMBLE_CHECK_FILE_GE(
@@ -58,6 +75,7 @@ class VarintEncodingView final : public TypedEncodingView<T> {
           "Varint payload is truncated");
     }
     if (!this->options_.cacheEncodingView) {
+      values_.clear();
       return;
     }
     auto encoding = createDecoder();
@@ -65,11 +83,6 @@ class VarintEncodingView final : public TypedEncodingView<T> {
     encoding->materialize(this->rowCount_, values_.data());
   }
 
-  ~VarintEncodingView() override {
-    this->releaseVectorBuffer(values_);
-  }
-
- private:
   std::unique_ptr<Encoding> createDecoder() const {
     auto noStringBufferFactory = [](uint32_t) -> void* { return nullptr; };
     auto encoding = EncodingFactory().create(
@@ -99,6 +112,33 @@ class VarintEncodingView final : public TypedEncodingView<T> {
     }
     std::copy(
         values_.data() + offset, values_.data() + offset + length, output);
+  }
+
+  // Without cacheEncodingView, decodes the stream once up to the largest index
+  // instead of once per index, which matters for a view read once per row,
+  // such as an ALP Dictionary alphabet.
+  void readPhysicalAt(std::span<const uint32_t> indices, physicalType* output)
+      const final {
+    if (indices.empty()) {
+      return;
+    }
+    const auto maxIndex = this->checkReadIndices(indices);
+    if (this->options_.cacheEncodingView) {
+      for (size_t i{0}; i < indices.size(); ++i) {
+        output[i] = values_[indices[i]];
+      }
+      return;
+    }
+    if (indices.size() == 1) {
+      readPhysical(maxIndex, 1, output);
+      return;
+    }
+    ScopedVector<physicalType> decoded{
+        maxIndex + 1, this->pool_, this->options_.bufferPool};
+    createDecoder()->materialize(maxIndex + 1, decoded.data());
+    for (size_t i{0}; i < indices.size(); ++i) {
+      output[i] = decoded[indices[i]];
+    }
   }
 
   // Holds every decoded value. Empty without cacheEncodingView.

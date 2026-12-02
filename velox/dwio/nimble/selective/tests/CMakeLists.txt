@@ -14,6 +14,7 @@
 add_executable(
   nimble_velox_selective_tests
   ChunkedDecoderTest.cpp
+  ColumnReaderTest.cpp
   # This requires VELOX_BUILD_TEST_UTILS=ON but it also requires
   # VELOX_ENABLE_EXEC=ON. VELOX_ENABLE_EXEC is OFF by
   # VELOX_BUILD_MINIMAL_WITH_DWIO=ON.
@@ -21,6 +22,7 @@ add_executable(
   # E2EFilterTest.cpp
   # E2EIndexTest.cpp
   FlatMapColumnReaderTest.cpp
+  FlatMapKeyNodeTest.cpp
   FloatingPointColumnReaderTest.cpp
   NimbleDataTest.cpp
   NullColumnReaderTest.cpp
@@ -51,3 +53,24 @@ target_link_libraries(
   gtest_main
   Folly::folly
 )
+
+# Query tests use the execution engine, which minimal DWIO builds disable.
+if(VELOX_ENABLE_EXEC AND VELOX_BUILD_TEST_UTILS)
+  add_executable(nimble_fsst_query_test FsstQueryTest.cpp ../../../../exec/tests/Main.cpp)
+  target_link_libraries(
+    nimble_fsst_query_test
+    nimble_velox_selective
+    nimble_common_file_writer
+    nimble_velox_chunked_stream
+    nimble_velox_schema_serialization
+    nimble_encodings
+    nimble_tablet_reader
+    nimble_writer
+    velox_exec_test_lib
+    velox_hive_connector
+    velox_vector_test_lib
+    gtest
+    gtest_main
+  )
+  add_test(nimble_fsst_query_test nimble_fsst_query_test)
+endif()

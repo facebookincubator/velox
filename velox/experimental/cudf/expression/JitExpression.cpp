@@ -64,7 +64,11 @@ ColumnOrView JitExpression::eval(
       }
     } else {
       return cudf::compute_column_jit(
-          astInputTableView, expr_.cudfTree_.back(), stream, mr);
+          astInputTableView,
+          expr_.cudfTree_.back(),
+          /*fragments=*/{},
+          stream,
+          withTempMr(mr));
     }
   }();
   if (finalize) {
@@ -72,7 +76,7 @@ ColumnOrView JitExpression::eval(
         cudf_velox::veloxToCudfDataType(expr_.expr_->type());
     auto resultView = asView(result);
     if (resultView.type() != requestedType) {
-      result = cudf::cast(resultView, requestedType, stream, mr);
+      result = cudf::cast(resultView, requestedType, stream, withTempMr(mr));
     }
   }
   return result;
@@ -86,7 +90,7 @@ void registerJitEvaluator(int priority) {
   registerCudfExpressionEvaluator(
       kJitEvaluatorName,
       priority,
-      [](const core::TypedExprPtr& expr) {
+      [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
         return JitExpression::canEvaluate(expr);
       },
       [](const core::TypedExprPtr& expr,

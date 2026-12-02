@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <condition_variable>
+#include <deque>
 #include <future>
 #include <limits>
 #include <map>
@@ -62,7 +63,9 @@
 #include "velox/dwio/nimble/tablet/Constants.h"
 #include "velox/dwio/nimble/tablet/FileLayout.h"
 #include "velox/dwio/nimble/tablet/tests/TabletTestUtils.h"
+#include "velox/dwio/nimble/tests/HybridFlatMapGroup.h"
 #include "velox/dwio/nimble/tests/WriterTestUtils.h"
+#include "velox/dwio/nimble/writer/BufferPolicy.h"
 #include "velox/dwio/nimble/writer/EncodingLayoutTree.h"
 #include "velox/dwio/nimble/writer/FlushPolicy.h"
 #include "velox/dwio/nimble/writer/Writer.h"
@@ -73,6 +76,7 @@
 #include "velox/serializers/KeyEncoder.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 #include "velox/vector/tests/utils/VectorMaker.h"
+#include "velox/vector/tests/utils/VectorTestBase.h"
 
 namespace facebook {
 DEFINE_uint32(
@@ -531,7 +535,7 @@ nimble::EncodingLayout captureStreamEncoding(
       tablet->loadOptionalSection(std::string(nimble::kSchemaSection));
   NIMBLE_CHECK(section.has_value(), "Schema not found.");
   auto schema =
-      nimble::SchemaDeserializer::deserialize(section->content().data());
+      nimble::SchemaDeserializer::deserialize(section->content().data(), &pool);
   const auto& descriptor =
       std::forward<DescriptorSelector>(descriptorSelector)(schema->asRow());
   auto streams = tablet->load(
@@ -703,58 +707,6 @@ TEST_F(WriterTest, subIntSplitRejectsDictionaryCollision) {
       "Targeted SubIntSplit and shared dictionary column");
 }
 
-TEST_F(WriterTest, encodingLayoutTreeTakesPrecedenceOverFsstSubfield) {
-  velox::test::VectorMaker vectorMaker{leafPool_.get()};
-  auto strings = vectorMaker.flatVector<std::string>(4'096, [](auto row) {
-    return fmt::format("common/prefix/for/fsst/selective/{}", row % 8);
-  });
-  auto vector =
-      vectorMaker.rowVector({"regular", "target"}, {strings, strings});
-
-  std::string file;
-  auto writeFile = std::make_unique<velox::InMemoryWriteFile>(&file);
-  nimble::WriterOptions options;
-  options.fsstEncodingSubfields = {"target"};
-  options.compressionOptions.compressionType = nimble::CompressionType::Zstd;
-  options.compressionOptions.compressionAcceptRatio = 1.0;
-  options.compressionOptions.zstdMinCompressionSize = 0;
-  options.encodingSelectionPolicyCreator = [](nimble::DataType dataType) {
-    return nimble::ManualEncodingSelectionPolicyFactory{
-        {{nimble::EncodingType::FixedBitWidth, 1.0}},
-        nimble::CompressionOptions{}}
-        .createPolicy(dataType);
-  };
-  const nimble::EncodingLayout replayedTrivialLayout{
-      nimble::EncodingType::Trivial, {}, nimble::CompressionType::Uncompressed};
-  options.encodingLayoutTree.emplace(
-      nimble::Kind::Row,
-      std::unordered_map<
-          nimble::EncodingLayoutTree::StreamIdentifier,
-          nimble::EncodingLayout>{},
-      "",
-      std::vector<nimble::EncodingLayoutTree>{
-          {nimble::Kind::Scalar,
-           {{nimble::EncodingLayoutTree::StreamIdentifiers::Scalar::
-                 ScalarStream,
-             replayedTrivialLayout}},
-           "regular"},
-          {nimble::Kind::Scalar,
-           {{nimble::EncodingLayoutTree::StreamIdentifiers::Scalar::
-                 ScalarStream,
-             replayedTrivialLayout}},
-           "target"}});
-  nimble::Writer writer(
-      vector->type(), std::move(writeFile), *rootPool_, std::move(options));
-  writer.write(vector);
-  writer.close();
-
-  EXPECT_EQ(
-      captureColumnEncoding(file, *leafPool_, 0).encodingType(),
-      nimble::EncodingType::Trivial);
-  const auto targetEncoding = captureColumnEncoding(file, *leafPool_, 1);
-  EXPECT_EQ(targetEncoding.encodingType(), nimble::EncodingType::Trivial);
-}
-
 TEST_F(WriterTest, encodingLayoutTreeTakesPrecedenceOverSubIntSplitSubfield) {
   velox::test::VectorMaker vectorMaker{leafPool_.get()};
   auto values =
@@ -803,361 +755,6 @@ TEST_F(WriterTest, encodingLayoutTreeTakesPrecedenceOverSubIntSplitSubfield) {
       nimble::EncodingType::Trivial);
   const auto targetEncoding = captureColumnEncoding(file, *leafPool_, 1);
   EXPECT_EQ(targetEncoding.encodingType(), nimble::EncodingType::Trivial);
-}
-
-TEST_F(WriterTest, fsstSubfieldTargetsArrayElementsAndMapValues) {
-  constexpr velox::vector_size_t kRows = 4'096;
-  velox::test::VectorMaker vectorMaker{leafPool_.get()};
-  auto items = vectorMaker.arrayVector<std::string>(
-      kRows,
-      [](auto) { return 2; },
-      [](auto row, auto index) {
-        return fmt::format("array/common/prefix/{}", (row + index) % 8);
-      });
-  auto properties = vectorMaker.mapVector<int32_t, std::string>(
-      kRows,
-      [](auto) { return 2; },
-      [](auto, auto index) { return static_cast<int32_t>(index); },
-      [](auto row, auto index) {
-        return fmt::format("map/common/prefix/{}", (row + index) % 8);
-      });
-  std::vector<velox::vector_size_t> metadataOffsets(kRows);
-  for (velox::vector_size_t row = 0; row < kRows; ++row) {
-    metadataOffsets[row] = row * 2;
-  }
-  const auto metadataValueCount = kRows * 2;
-  auto metadataKeys = vectorMaker.flatVector<int32_t>(
-      metadataValueCount, [](auto index) { return index % 2; });
-  auto metadataLabels =
-      vectorMaker.flatVector<std::string>(metadataValueCount, [](auto index) {
-        return fmt::format("metadata/common/prefix/{}", index % 8);
-      });
-  auto metadataSiblings = vectorMaker.flatVector<int32_t>(
-      metadataValueCount, [](auto index) { return index; });
-  auto metadataValues = vectorMaker.rowVector(
-      {"label", "sibling"}, {metadataLabels, metadataSiblings});
-  auto metadata =
-      vectorMaker.mapVector(metadataOffsets, metadataKeys, metadataValues);
-  auto vector = vectorMaker.rowVector(
-      {"items", "properties", "metadata"}, {items, properties, metadata});
-
-  std::string file;
-  auto writeFile = std::make_unique<velox::InMemoryWriteFile>(&file);
-  nimble::WriterOptions options;
-  options.fsstEncodingSubfields = {
-      "items[*]", "properties[*]", "metadata[*].label"};
-  options.encodingSelectionPolicyCreator = [](nimble::DataType dataType) {
-    return nimble::ManualEncodingSelectionPolicyFactory{
-        {{nimble::EncodingType::Trivial, 1.0}}, nimble::CompressionOptions{}}
-        .createPolicy(dataType);
-  };
-  nimble::Writer writer(
-      vector->type(), std::move(writeFile), *rootPool_, std::move(options));
-  writer.write(vector);
-  writer.close();
-
-  const auto arrayElement = [](const nimble::RowType& root) -> const auto& {
-    return root.childAt(0)->asArray().elements()->asScalar().scalarDescriptor();
-  };
-  const auto mapValue = [](const nimble::RowType& root) -> const auto& {
-    return root.childAt(1)->asMap().values()->asScalar().scalarDescriptor();
-  };
-  const auto metadataLabel = [](const nimble::RowType& root) -> const auto& {
-    return root.childAt(2)
-        ->asMap()
-        .values()
-        ->asRow()
-        .childAt(0)
-        ->asScalar()
-        .scalarDescriptor();
-  };
-  EXPECT_EQ(
-      captureStreamEncoding(file, *leafPool_, arrayElement).encodingType(),
-      nimble::EncodingType::Fsst);
-  EXPECT_EQ(
-      captureStreamEncoding(file, *leafPool_, mapValue).encodingType(),
-      nimble::EncodingType::Fsst);
-  EXPECT_EQ(
-      captureStreamEncoding(file, *leafPool_, metadataLabel).encodingType(),
-      nimble::EncodingType::Fsst);
-  expectRoundTrip(file, *leafPool_, vector);
-}
-
-TEST_F(WriterTest, fsstSubfieldTargetsNestedFlatMapValues) {
-  constexpr velox::vector_size_t kRows = 4'096;
-  constexpr velox::vector_size_t kValuesPerRow = 2;
-  velox::test::VectorMaker vectorMaker{leafPool_.get()};
-  std::vector<velox::vector_size_t> offsets(kRows);
-  for (velox::vector_size_t row = 0; row < kRows; ++row) {
-    offsets[row] = row * kValuesPerRow;
-  }
-  const auto valueCount = kRows * kValuesPerRow;
-  auto keys = vectorMaker.flatVector<int32_t>(
-      valueCount, [](auto index) { return index % kValuesPerRow; });
-  auto targets =
-      vectorMaker.flatVector<std::string>(valueCount, [](auto index) {
-        return fmt::format("flat-map/nested/target/{}", index % 8);
-      });
-  auto siblings = vectorMaker.flatVector<std::string>(
-      valueCount, [](auto index) { return fmt::format("sibling/{}", index); });
-  auto values =
-      vectorMaker.rowVector({"target", "sibling"}, {targets, siblings});
-  auto vector = vectorMaker.rowVector(
-      {"features"}, {vectorMaker.mapVector(offsets, keys, values)});
-
-  std::string file;
-  auto writeFile = std::make_unique<velox::InMemoryWriteFile>(&file);
-  nimble::WriterOptions options;
-  options.fsstEncodingSubfields = {"features[*].target"};
-  options.flatMapColumns.emplace("features", std::set<std::string>{});
-  options.encodingSelectionPolicyCreator = [](nimble::DataType dataType) {
-    return nimble::ManualEncodingSelectionPolicyFactory{
-        {{nimble::EncodingType::Trivial, 1.0}}, nimble::CompressionOptions{}}
-        .createPolicy(dataType);
-  };
-  nimble::Writer writer(
-      vector->type(), std::move(writeFile), *rootPool_, std::move(options));
-  writer.write(vector);
-  writer.close();
-
-  for (const auto& key : {"0", "1"}) {
-    const auto targetDescriptor =
-        [key](const nimble::RowType& root) -> const auto& {
-      const auto& flatMap = root.childAt(0)->asFlatMap();
-      const auto child = flatMap.findChild(key);
-      NIMBLE_CHECK(child.has_value(), "Expected flat-map key {}.", key);
-      return flatMap.childAt(*child)
-          ->asRow()
-          .childAt(0)
-          ->asScalar()
-          .scalarDescriptor();
-    };
-    const auto siblingDescriptor =
-        [key](const nimble::RowType& root) -> const auto& {
-      const auto& flatMap = root.childAt(0)->asFlatMap();
-      const auto child = flatMap.findChild(key);
-      NIMBLE_CHECK(child.has_value(), "Expected flat-map key {}.", key);
-      return flatMap.childAt(*child)
-          ->asRow()
-          .childAt(1)
-          ->asScalar()
-          .scalarDescriptor();
-    };
-    EXPECT_EQ(
-        captureStreamEncoding(file, *leafPool_, targetDescriptor)
-            .encodingType(),
-        nimble::EncodingType::Fsst);
-    EXPECT_EQ(
-        captureStreamEncoding(file, *leafPool_, siblingDescriptor)
-            .encodingType(),
-        nimble::EncodingType::Trivial);
-  }
-  expectRoundTrip(file, *leafPool_, vector);
-}
-
-TEST_F(WriterTest, fsstSubfieldRejectsNonString) {
-  nimble::WriterOptions options;
-  options.fsstEncodingSubfields = {"target"};
-  expectWriterCreationThrows(
-      velox::ROW("target", velox::INTEGER()),
-      std::move(options),
-      "FSST subfield 'target' must resolve to VARCHAR");
-}
-
-TEST_F(WriterTest, fsstSubfieldRejectsDuplicateTargets) {
-  nimble::WriterOptions options;
-  options.fsstEncodingSubfields = {"target", "target"};
-  expectWriterCreationThrows(
-      velox::ROW("target", velox::VARCHAR()),
-      std::move(options),
-      "Duplicate FSST subfield configuration for schema node");
-}
-
-TEST_F(WriterTest, fsstSubfieldRejectsCustomClusterIndexConfig) {
-  class CustomClusterIndexConfig final : public nimble::index::IndexConfig {
-   public:
-    CustomClusterIndexConfig()
-        : IndexConfig{
-              nimble::index::IndexFamily::Cluster,
-              "custom_cluster_index"} {}
-  };
-
-  nimble::WriterOptions options;
-  options.fsstEncodingSubfields = {"target"};
-  options.clusterIndexConfig =
-      std::make_shared<const CustomClusterIndexConfig>();
-  expectWriterCreationThrows(
-      velox::ROW("target", velox::VARCHAR()),
-      std::move(options),
-      "Cluster index configuration 'custom_cluster_index' does not expose key columns");
-}
-
-TEST_F(WriterTest, fsstSubfieldRejectsSharedDictionaryCollision) {
-  struct TestCase {
-    std::string_view name;
-    velox::TypePtr type;
-    std::string fsstPath;
-    std::string dictionaryPath;
-  };
-  const std::vector<TestCase> testCases{
-      {"top level", velox::ROW("target", velox::VARCHAR()), "target", "target"},
-      {"array element",
-       velox::ROW("items", velox::ARRAY(velox::VARCHAR())),
-       "items[*]",
-       "items"},
-      {"map value",
-       velox::ROW("properties", velox::MAP(velox::INTEGER(), velox::VARCHAR())),
-       "properties[*]",
-       "properties"},
-  };
-
-  for (const auto& testCase : testCases) {
-    SCOPED_TRACE(testCase.name);
-    nimble::WriterOptions options;
-    options.fsstEncodingSubfields = {testCase.fsstPath};
-    options.experimentalSharedDictionaryEncoding =
-        nimble::SharedDictionaryEncodingConfig::builder()
-            .addColumnDictionary(
-                testCase.dictionaryPath, nimble::SharedDictionaryConfig{})
-            .build();
-    expectWriterCreationThrows(
-        testCase.type,
-        std::move(options),
-        "Targeted FSST and shared dictionary column");
-  }
-}
-
-TEST_F(WriterTest, fsstSubfieldRejectsFlatMapSharedDictionaryCollision) {
-  const auto expectCollision = [this](
-                                   velox::TypePtr valueType,
-                                   std::string fsstPath,
-                                   std::string dictionaryValuePath) {
-    nimble::WriterOptions options;
-    options.fsstEncodingSubfields = {std::move(fsstPath)};
-    options.flatMapColumns.emplace("features", std::set<std::string>{});
-    options.experimentalSharedDictionaryEncoding =
-        nimble::SharedDictionaryEncodingConfig::builder()
-            .addFlatmapValueDictionary(
-                "features",
-                /*key=*/10,
-                nimble::SharedDictionaryConfig{},
-                std::move(dictionaryValuePath))
-            .build();
-    expectWriterCreationThrows(
-        velox::ROW(
-            "features", velox::MAP(velox::BIGINT(), std::move(valueType))),
-        std::move(options),
-        "Targeted FSST and shared dictionary flat-map column 'features'");
-  };
-
-  expectCollision(velox::VARCHAR(), "features[*]", "");
-  expectCollision(
-      velox::ROW({
-          {"target", velox::VARCHAR()},
-          {"other", velox::VARCHAR()},
-      }),
-      "features[*].target",
-      "target");
-}
-
-TEST_F(WriterTest, fsstSubfieldAllowsSeparateFlatMapDictionaryStream) {
-  nimble::WriterOptions options;
-  options.fsstEncodingSubfields = {"features[*].target"};
-  options.flatMapColumns.emplace("features", std::set<std::string>{});
-  options.experimentalSharedDictionaryEncoding =
-      nimble::SharedDictionaryEncodingConfig::builder()
-          .addFlatmapValueDictionary(
-              "features",
-              /*key=*/10,
-              nimble::SharedDictionaryConfig{},
-              "other")
-          .build();
-
-  std::string file;
-  nimble::Writer writer(
-      velox::ROW(
-          "features",
-          velox::MAP(
-              velox::BIGINT(),
-              velox::ROW({
-                  {"target", velox::VARCHAR()},
-                  {"other", velox::VARCHAR()},
-              }))),
-      std::make_unique<velox::InMemoryWriteFile>(&file),
-      *rootPool_,
-      std::move(options));
-}
-
-TEST_F(WriterTest, fsstSubfieldAllowsSeparateSharedDictionaryStream) {
-  velox::test::VectorMaker vectorMaker{leafPool_.get()};
-  auto dictionaryValues = vectorMaker.flatVector<std::string>(
-      4'096,
-      [](auto row) { return fmt::format("dictionary/value/{}", row % 16); });
-  auto fsstValues = vectorMaker.flatVector<std::string>(4'096, [](auto row) {
-    return fmt::format("fsst/common/prefix/value/{}", row % 16);
-  });
-  auto vector = vectorMaker.rowVector(
-      {"dictionary", "target"}, {dictionaryValues, fsstValues});
-
-  nimble::WriterOptions options;
-  options.fsstEncodingSubfields = {"target"};
-  options.fsstCompressionTargetRatio = 10;
-  options.experimentalSharedDictionaryEncoding =
-      nimble::SharedDictionaryEncodingConfig::builder()
-          .addColumnDictionary("dictionary", nimble::SharedDictionaryConfig{})
-          .build();
-  const auto file =
-      writeWithWriterOptions(*rootPool_, vector, std::move(options));
-
-  EXPECT_EQ(
-      captureColumnEncoding(file, *leafPool_, 0).encodingType(),
-      nimble::EncodingType::SharedDictionary);
-  EXPECT_EQ(
-      captureColumnEncoding(file, *leafPool_, 1).encodingType(),
-      nimble::EncodingType::Fsst);
-  expectRoundTrip(file, *leafPool_, vector);
-}
-
-TEST_F(WriterTest, fsstUsesStandardEncodingCompression) {
-  velox::test::VectorMaker vectorMaker{leafPool_.get()};
-  auto strings = vectorMaker.flatVector<std::string>(4'096, [](auto row) {
-    return fmt::format("common/prefix/for/fallback/{}", row % 8);
-  });
-  auto vector =
-      vectorMaker.rowVector({"regular", "target"}, {strings, strings});
-
-  nimble::CompressionOptions compressionOptions;
-  compressionOptions.compressionType = nimble::CompressionType::Zstd;
-  compressionOptions.compressionAcceptRatio = 1.0;
-  compressionOptions.zstdMinCompressionSize = 0;
-  compressionOptions.zstdCompressionLevel = 1;
-
-  for (const bool fallback : {false, true}) {
-    SCOPED_TRACE(fallback);
-    nimble::WriterOptions options;
-    options.fsstEncodingSubfields = {"target"};
-    options.fsstCompressionTargetRatio = fallback ? 0 : 10;
-    options.compressionOptions = compressionOptions;
-    options.encodingSelectionPolicyCreator =
-        [factory = nimble::ManualEncodingSelectionPolicyFactory{
-             {{nimble::EncodingType::Trivial, 0.01},
-              {nimble::EncodingType::Dictionary, 1'000.0}},
-             compressionOptions}](nimble::DataType dataType) {
-          return factory.createPolicy(dataType);
-        };
-
-    const auto file =
-        writeWithWriterOptions(*rootPool_, vector, std::move(options));
-    const auto regularEncoding = captureColumnEncoding(file, *leafPool_, 0);
-    EXPECT_EQ(regularEncoding.encodingType(), nimble::EncodingType::Trivial);
-    EXPECT_EQ(regularEncoding.compressionType(), nimble::CompressionType::Zstd);
-    const auto targetEncoding = captureColumnEncoding(file, *leafPool_, 1);
-    EXPECT_EQ(
-        targetEncoding.encodingType(),
-        fallback ? nimble::EncodingType::Trivial : nimble::EncodingType::Fsst);
-    EXPECT_EQ(targetEncoding.compressionType(), nimble::CompressionType::Zstd);
-    expectRoundTrip(file, *leafPool_, vector);
-  }
 }
 
 template <typename T>
@@ -1254,6 +851,10 @@ TEST_F(WriterTest, buildEncodingOptionsPropagatesEncodingOptions) {
     const nimble::WriterOptions options;
     const auto encodingOptions = options.buildEncodingOptions();
     EXPECT_FALSE(encodingOptions.fixedBitWidthUseExactBits);
+    EXPECT_FALSE(encodingOptions.sortDictionaryAlphabet);
+    EXPECT_DOUBLE_EQ(encodingOptions.reversedMinDescendingRatio, 1.0);
+    EXPECT_FALSE(encodingOptions.fixedBitWidthTypedLanes);
+    EXPECT_EQ(encodingOptions.fixedBitWidthTypedLanesMinValues, 256);
 
     // The delta pre-transform ships disabled. Assert the flag's own default
     // too, so lowering the bar to enabling it fails here rather than silently
@@ -1273,6 +874,30 @@ TEST_F(WriterTest, buildEncodingOptionsPropagatesEncodingOptions) {
 
     EXPECT_DOUBLE_EQ(encodingOptions.fsstCompressionTargetRatio, 0.42);
     EXPECT_EQ(encodingOptions.fixedBitWidthUseExactBits, useExactBits);
+  }
+
+  {
+    nimble::WriterOptions options;
+    options.sortDictionaryAlphabet = true;
+    EXPECT_TRUE(options.buildEncodingOptions().sortDictionaryAlphabet);
+  }
+
+  {
+    nimble::WriterOptions options;
+    options.reversedMinDescendingRatio = 2.5;
+    EXPECT_DOUBLE_EQ(
+        options.buildEncodingOptions().reversedMinDescendingRatio, 2.5);
+  }
+
+  {
+    nimble::WriterOptions options;
+    options.fixedBitWidthTypedLanes = true;
+    options.fixedBitWidthTypedLanesMinValues = 4'096;
+
+    const auto encodingOptions = options.buildEncodingOptions();
+
+    EXPECT_TRUE(encodingOptions.fixedBitWidthTypedLanes);
+    EXPECT_EQ(encodingOptions.fixedBitWidthTypedLanesMinValues, 4'096);
   }
 }
 
@@ -1558,9 +1183,13 @@ TEST_F(WriterTest, fsstEncodingTargetControlsWriterEncoding) {
         {},
         testCase.fsstCompressionType,
         {nimble::EncodingLayout{
-            nimble::EncodingType::Trivial,
-            {},
-            nimble::CompressionType::Uncompressed}}};
+             nimble::EncodingType::Trivial,
+             {},
+             nimble::CompressionType::Uncompressed},
+         nimble::EncodingLayout{
+             nimble::EncodingType::Trivial,
+             {},
+             nimble::CompressionType::Uncompressed}}};
 
     std::string file;
     auto writeFile = std::make_unique<velox::InMemoryWriteFile>(&file);
@@ -1611,6 +1240,10 @@ TEST_F(WriterTest, fsstEncodingTargetControlsWriterEncoding) {
     if (testCase.expectedEncodingType == nimble::EncodingType::Fsst) {
       EXPECT_EQ(
           capture.child(nimble::EncodingIdentifiers::Fsst::Lengths)
+              ->encodingType(),
+          nimble::EncodingType::Trivial);
+      EXPECT_EQ(
+          capture.child(nimble::EncodingIdentifiers::Fsst::DecodedLengths)
               ->encodingType(),
           nimble::EncodingType::Trivial);
     }
@@ -1889,6 +1522,67 @@ TEST_F(WriterTest, rootHasNulls) {
   for (auto i = 0; i < batchSize; ++i) {
     ASSERT_TRUE(result->equalValueAt(vector.get(), i, i));
   }
+}
+
+TEST_F(WriterTest, flatMapVectorIntoMapColumn) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  auto map = vectorMaker.mapVector(
+      {0, 2, 2, 4, 4, 5},
+      vectorMaker.flatVector<int64_t>({1, 2, 1, 3, 2, 1, 2, 3}),
+      vectorMaker.arrayVectorNullable<int64_t>({
+          {{1, 2}},
+          {{3}},
+          std::nullopt,
+          {{4, std::nullopt, 6}},
+          {std::vector<std::optional<int64_t>>{}},
+          {{7}},
+          {{8}},
+          {{9}},
+      }),
+      {1});
+  auto flatMap = velox::FlatMapVector::fromMapVector(*map);
+  ASSERT_EQ(flatMap->encoding(), velox::VectorEncoding::Simple::FLAT_MAP);
+  ASSERT_EQ(flatMap->numDistinctKeys(), 3);
+
+  auto testRoundTrip = [&](const velox::VectorPtr& input,
+                           const velox::VectorPtr& expected,
+                           bool flatColumn) {
+    auto vector = vectorMaker.rowVector({"m"}, {input});
+    std::string file;
+    {
+      auto writeFile = std::make_unique<velox::InMemoryWriteFile>(&file);
+      nimble::WriterOptions options;
+      if (flatColumn) {
+        options.flatMapColumns = {{"m", {}}};
+      }
+      nimble::Writer writer(
+          vector->type(), std::move(writeFile), *rootPool_, std::move(options));
+      writer.write(vector);
+      writer.close();
+    }
+
+    auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+    nimble::BatchReader reader(readFile.get(), *leafPool_);
+    ASSERT_EQ(
+        reader.schema()->asRow().childAt(0)->kind(),
+        flatColumn ? nimble::Kind::FlatMap : nimble::Kind::Map);
+    velox::VectorPtr result;
+    ASSERT_TRUE(reader.next(100, result));
+    velox::test::assertEqualVectors(
+        expected, result->as<velox::RowVector>()->childAt(0));
+    ASSERT_FALSE(reader.next(100, result));
+  };
+
+  testRoundTrip(flatMap, map, false);
+  testRoundTrip(flatMap, map, true);
+
+  auto indices =
+      velox::test::makeIndicesInReverse(map->size(), leafPool_.get());
+  testRoundTrip(
+      velox::BaseVector::wrapInDictionary(
+          nullptr, indices, map->size(), flatMap),
+      velox::BaseVector::wrapInDictionary(nullptr, indices, map->size(), map),
+      false);
 }
 
 TEST_F(WriterTest, schemaGrowthExtraColumn) {
@@ -3517,6 +3211,68 @@ TEST_F(WriterTest, encodingLayoutSchemaEvolutionFlamapToMap) {
   // that no captured encoding was used.
 }
 
+// A MAP or FlatMap column does not replay a layout captured while it was a
+// Hybrid FlatMap.
+TEST_F(WriterTest, encodingLayoutSchemaEvolutionFromHybridFlatMap) {
+  const nimble::EncodingLayoutTree layout{
+      nimble::Kind::Row,
+      {},
+      "",
+      {{nimble::Kind::HybridFlatMap,
+        {{nimble::EncodingLayoutTree::StreamIdentifiers::FlatMap::NullsStream,
+          nimble::EncodingLayout{
+              nimble::EncodingType::SparseBool,
+              {},
+              nimble::CompressionType::Uncompressed,
+              {/*Indices=*/std::nullopt}}}},
+        "",
+        {{nimble::Kind::Scalar, {}, ""}}}}};
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  const auto input = vectorMaker.rowVector(
+      {"map"},
+      {vectorMaker.mapVectorFromJson<int32_t, int64_t>({
+          "{1: 10, 2: 20}",
+          "null",
+          "{3: 30}",
+      })});
+  // Writes `input` with `options` and checks that it reads back.
+  const auto writeAndRead = [&](nimble::WriterOptions options) {
+    std::string file;
+    {
+      nimble::Writer writer(
+          input->type(),
+          std::make_unique<velox::InMemoryWriteFile>(&file),
+          *rootPool_,
+          std::move(options));
+      writer.write(input);
+      writer.close();
+    }
+    auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+    nimble::BatchReader reader(readFile.get(), *leafPool_);
+    velox::VectorPtr result;
+    ASSERT_TRUE(reader.next(input->size(), result));
+    ASSERT_EQ(result->size(), input->size());
+    for (velox::vector_size_t row = 0; row < input->size(); ++row) {
+      EXPECT_TRUE(input->equalValueAt(result.get(), row, row))
+          << "Mismatch at row " << row;
+    }
+  };
+
+  {
+    SCOPED_TRACE("MAP column");
+    nimble::WriterOptions options;
+    options.encodingLayoutTree.emplace(layout);
+    writeAndRead(std::move(options));
+  }
+  {
+    SCOPED_TRACE("FlatMap column");
+    nimble::WriterOptions options;
+    options.flatMapColumns = {{"map", {}}};
+    options.encodingLayoutTree.emplace(layout);
+    writeAndRead(std::move(options));
+  }
+}
+
 TEST_F(WriterTest, encodingLayoutSchemaEvolutionExpandingRow) {
   nimble::EncodingLayoutTree expected{
       nimble::Kind::Row,
@@ -4656,6 +4412,33 @@ TEST_F(WriterTest, canonicalChunkStatsWritesV2Section) {
       tablet->hasOptionalSection(std::string(nimble::kChunkStatsSection)));
   EXPECT_TRUE(
       tablet->hasOptionalSection(std::string(nimble::kChunkStatsV2Section)));
+}
+
+TEST_F(WriterTest, chunkStatsWrittenForSingleChunkStreamsByDefault) {
+  // One stripe with one chunk per stream still gets chunk stats, so readers
+  // can prune the whole stripe with them.
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  auto vector = vectorMaker.rowVector(
+      {"c1"}, {vectorMaker.flatVector<int32_t>({1, 2, 3})});
+
+  std::string file;
+  auto writeFile = std::make_unique<velox::InMemoryWriteFile>(&file);
+  nimble::Writer writer(
+      vector->type(),
+      std::move(writeFile),
+      *rootPool_,
+      {
+          .enableChunkStats = true,
+          .enableChunking = true,
+      });
+  writer.write(vector);
+  writer.close();
+
+  auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+  auto tablet = nimble::TabletReader::create(
+      readFile, leafPool_.get(), makeTestTabletOptions(leafPool_.get()));
+  ASSERT_EQ(tablet->stripeCount(), 1);
+  EXPECT_NE(tablet->stripeIdentifier(0).chunkStats(), nullptr);
 }
 
 TEST_F(WriterTest, conflictingChunkStatsVersionsFail) {
@@ -7670,6 +7453,8 @@ struct IndexTestParams {
   bool enableChunking;
   nimble::EncodingType encodingType;
   std::optional<uint32_t> prefixRestartInterval;
+  nimble::index::KeyStreamLayout keyStreamLayout{
+      nimble::index::KeyStreamLayout::kPartition};
 
   std::string toString() const {
     std::string name =
@@ -7678,6 +7463,9 @@ struct IndexTestParams {
       name += "_restart" + std::to_string(prefixRestartInterval.value());
     }
     name += enableChunking ? "_WithKeyChunking" : "_NoKeyChunking";
+    if (keyStreamLayout == nimble::index::KeyStreamLayout::kStripe) {
+      name += "_StripeKeyStreams";
+    }
     return name;
   }
 };
@@ -7695,6 +7483,10 @@ class WriterIndexTest : public WriterTest,
 
   std::optional<uint32_t> prefixRestartInterval() const {
     return GetParam().prefixRestartInterval;
+  }
+
+  nimble::index::KeyStreamLayout keyStreamLayout() const {
+    return GetParam().keyStreamLayout;
   }
 
   // Default type with integer key column and multiple scalar/complex non-key
@@ -7820,6 +7612,7 @@ class WriterIndexTest : public WriterTest,
           flushPolicyFactory = nullptr) {
     nimble::WriterOptions options{
         .clusterIndexConfig = clusterIndexConfig,
+        .clusterIndexKeyStreamLayout = keyStreamLayout(),
     };
     if (enableChunking()) {
       options.minStreamChunkRawSize = 1 << 10; // 1KB
@@ -8101,7 +7894,7 @@ class WriterIndexTest : public WriterTest,
         velox::serializer::EncodedKeyBounds bounds{
             .lowerKey = std::string(encodedKeyView), .upperKey = std::nullopt};
         auto lookupResult = index->lookup(
-            nimble::index::IndexLookup::LookupRequest::rangeScan({bounds}));
+            *nimble::index::IndexLookup::LookupRequest::rangeScan({bounds}));
         const auto rowRanges = lookupResult[0];
         ASSERT_EQ(rowRanges.size(), 1)
             << "Key at row " << currentRowId << " should be found in index";
@@ -8117,13 +7910,10 @@ class WriterIndexTest : public WriterTest,
         const auto chunkLocation =
             indexHelper.lookupChunk(kPartitionIndex, encodedKeyView);
 
-        // Get key stream region for this partition
-        const auto keyStreamRegion =
-            indexHelper.keyStreamRegion(kPartitionIndex);
-
         // Cache key: chunk file offset (unique across all stripes)
         const uint64_t chunkFileOffset =
-            keyStreamRegion.offset + chunkLocation.chunkOffset;
+            indexHelper.chunkStreamRegion(kPartitionIndex, chunkLocation)
+                .offset;
 
         // Load and decode key chunk if not cached
         if (keyStreamCache.find(chunkFileOffset) == keyStreamCache.end()) {
@@ -8191,143 +7981,6 @@ class WriterIndexTest : public WriterTest,
     }
   }
 };
-
-TEST_P(WriterIndexTest, targetedFsstCoexistsWithClusterIndex) {
-  constexpr int kBatchCount = 3;
-  constexpr int kRowsPerBatch = 256;
-  const auto type = velox::ROW({
-      {"key", velox::VARCHAR()},
-      {"control", velox::VARCHAR()},
-      {"target", velox::VARCHAR()},
-  });
-  velox::test::VectorMaker vectorMaker{leafPool_.get()};
-  std::vector<velox::RowVectorPtr> batches;
-  for (int batch = 0; batch < kBatchCount; ++batch) {
-    auto keys =
-        vectorMaker.flatVector<std::string>(kRowsPerBatch, [batch](auto row) {
-          return fmt::format(
-              "cluster-key/common-prefix/{:08}", batch * kRowsPerBatch + row);
-        });
-    auto control = vectorMaker.flatVector<std::string>(
-        kRowsPerBatch,
-        [batch](auto row) { return fmt::format("control/{}/{}", batch, row); });
-    auto target =
-        vectorMaker.flatVector<std::string>(kRowsPerBatch, [batch](auto row) {
-          return fmt::format("fsst/common-prefix/{}/{}", row % 8, batch);
-        });
-    batches.push_back(vectorMaker.rowVector(
-        {"key", "control", "target"}, {keys, control, target}));
-  }
-
-  const nimble::EncodingLayout trivial{
-      nimble::EncodingType::Trivial, {}, nimble::CompressionType::Uncompressed};
-  auto scalarLayout = [&trivial](std::string name) {
-    return nimble::EncodingLayoutTree{
-        nimble::Kind::Scalar,
-        {{nimble::EncodingLayoutTree::StreamIdentifiers::Scalar::ScalarStream,
-          trivial}},
-        std::move(name)};
-  };
-
-  for (const bool omitKeyStorage : {false, true}) {
-    SCOPED_TRACE(omitKeyStorage ? "omitted key storage" : "retained key");
-    auto options = createWriterOptions(createIndexConfig({"key"}));
-    options.experimentalOmitClusterIndexKeyColumnStorage = omitKeyStorage;
-    // The target must map to its renumbered stored-schema node when the key is
-    // omitted.
-    options.fsstEncodingSubfields = {"target"};
-    options.fsstCompressionTargetRatio = 10;
-    options.enableEncodingSelectionCache = true;
-    options.enableChunking = true;
-    options.minStreamChunkRawSize = 0;
-    options.flushPolicyFactory = [] {
-      return std::make_unique<nimble::LambdaFlushPolicy>(
-          /*flushLambda=*/[](auto&) { return false; },
-          /*chunkLambda=*/[](auto&) { return true; });
-    };
-    options.encodingLayoutTree.emplace(
-        nimble::Kind::Row,
-        std::unordered_map<
-            nimble::EncodingLayoutTree::StreamIdentifier,
-            nimble::EncodingLayout>{},
-        "",
-        std::vector<nimble::EncodingLayoutTree>{
-            scalarLayout("key"),
-            scalarLayout("control"),
-            {nimble::Kind::Scalar, {}, "target"}});
-
-    std::string file;
-    nimble::Writer writer(
-        type,
-        std::make_unique<velox::InMemoryWriteFile>(&file),
-        *rootPool_,
-        std::move(options));
-    for (const auto& batch : batches) {
-      writer.write(batch);
-    }
-    writer.close();
-
-    const auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
-    const auto expectEncoding = [&](int storedColumnIndex,
-                                    nimble::EncodingType expected) {
-      const auto layouts = captureColumnChunkLayouts(
-          readFile, storedColumnIndex, /*expectedStripeCount=*/1);
-      ASSERT_GT(layouts.size(), 1);
-      for (const auto& layout : layouts) {
-        EXPECT_EQ(layout.encodingType(), expected);
-      }
-    };
-    if (omitKeyStorage) {
-      expectEncoding(0, nimble::EncodingType::Trivial);
-      expectEncoding(1, nimble::EncodingType::Fsst);
-
-      const auto storedType = velox::ROW({
-          {"control", velox::VARCHAR()},
-          {"target", velox::VARCHAR()},
-      });
-      std::vector<velox::RowVectorPtr> storedBatches;
-      storedBatches.reserve(batches.size());
-      for (const auto& batch : batches) {
-        storedBatches.push_back(
-            std::make_shared<velox::RowVector>(
-                leafPool_.get(),
-                storedType,
-                nullptr,
-                batch->size(),
-                std::vector<velox::VectorPtr>{
-                    batch->childAt(1), batch->childAt(2)}));
-      }
-      verifyFileData(file, storedType, storedBatches);
-    } else {
-      expectEncoding(0, nimble::EncodingType::Trivial);
-      expectEncoding(1, nimble::EncodingType::Trivial);
-      expectEncoding(2, nimble::EncodingType::Fsst);
-      verifyFileData(file, type, batches);
-    }
-
-    auto tablet = nimble::TabletReader::create(
-        readFile, leafPool_.get(), makeTestTabletOptions(leafPool_.get()));
-    verifyValueIndex(*tablet, readFile.get(), type, batches, {"key"});
-  }
-}
-
-TEST_P(WriterIndexTest, targetedFsstRejectsClusterIndexKey) {
-  const auto type = velox::ROW({
-      {"key", velox::VARCHAR()},
-      {"target", velox::VARCHAR()},
-  });
-
-  for (const bool omitKeyStorage : {false, true}) {
-    SCOPED_TRACE(omitKeyStorage ? "omitted key storage" : "retained key");
-    auto options = createWriterOptions(createIndexConfig({"key"}));
-    options.experimentalOmitClusterIndexKeyColumnStorage = omitKeyStorage;
-    options.fsstEncodingSubfields = {"key"};
-    expectWriterCreationThrows(
-        type,
-        std::move(options),
-        "FSST subfield 'key' cannot target cluster index key column 'key'");
-  }
-}
 
 TEST_P(WriterIndexTest, targetedSubIntSplitRejectsClusterIndexKey) {
   const auto type = velox::ROW({
@@ -8424,18 +8077,18 @@ TEST_P(WriterIndexTest, singleGroup) {
     return nimble::index::IndexLookup::LookupRequest::rangeScan({bounds});
   };
   {
-    auto r = index->lookup(makeLookup(partitionKeys.front()));
+    auto r = index->lookup(*makeLookup(partitionKeys.front()));
     EXPECT_FALSE(r[0].empty());
   }
   {
-    auto r = index->lookup(makeLookup(partitionKeys.back()));
+    auto r = index->lookup(*makeLookup(partitionKeys.back()));
     EXPECT_FALSE(r[0].empty());
   }
 
   // Empty key with range scan (no upper bound) matches all rows since
   // "" is less than any encoded key.
   {
-    auto r = index->lookup(makeLookup(""));
+    auto r = index->lookup(*makeLookup(""));
     EXPECT_FALSE(r[0].empty());
   }
 
@@ -8526,13 +8179,13 @@ TEST_P(WriterIndexTest, multipleGroups) {
         .lowerKey = std::string(key), .upperKey = std::nullopt};
     return nimble::index::IndexLookup::LookupRequest::rangeScan({bounds});
   };
-  auto firstResult = index->lookup(makeLookup2(index->minKey()));
+  auto firstResult = index->lookup(*makeLookup2(index->minKey()));
   auto firstRanges = firstResult[0];
   ASSERT_EQ(firstRanges.size(), 1);
   EXPECT_EQ(firstRanges[0].startRow, 0);
 
   // Get the last key and verify lookup returns a valid location
-  auto lastResult = index->lookup(makeLookup2(index->maxKey()));
+  auto lastResult = index->lookup(*makeLookup2(index->maxKey()));
   auto lastRanges = lastResult[0];
   ASSERT_EQ(lastRanges.size(), 1);
   EXPECT_GT(lastRanges[0].endRow, 0);
@@ -8551,6 +8204,227 @@ TEST_P(WriterIndexTest, multipleGroups) {
 
   // Verify value index maps each key to correct row position
   verifyValueIndex(*tablet, readFile.get(), type, batches, {"key_col"});
+}
+
+TEST_P(WriterIndexTest, keyStreamLayout) {
+  // One stripe per batch, with either one stripe per stripe group or one
+  // stripe group for all stripes.
+  const auto type = defaultType();
+  constexpr int kNumBatches = 6;
+  constexpr int kBatchSize = 100;
+  const auto batches =
+      generateFuzzedSortedBatches(type, kNumBatches, kBatchSize);
+
+  // The encoded key of each row, and the first row of each key.
+  auto keyEncoder = velox::serializer::KeyEncoder::create(
+      {"key_col"},
+      type,
+      {velox::core::SortOrder(true, false)},
+      leafPool_.get());
+  std::vector<std::string> keys;
+  std::map<std::string, uint32_t> firstRows;
+  for (const auto& batch : batches) {
+    velox::HashStringAllocator allocator(leafPool_.get());
+    std::vector<std::string_view> encodedKeys;
+    keyEncoder->encode(batch, encodedKeys, [&allocator](size_t size) {
+      return allocator.allocate(static_cast<int32_t>(size))->begin();
+    });
+    for (const auto encodedKey : encodedKeys) {
+      firstRows.try_emplace(
+          std::string(encodedKey), static_cast<uint32_t>(keys.size()));
+      keys.emplace_back(encodedKey);
+    }
+  }
+
+  for (const uint32_t metadataFlushThreshold :
+       {1u, nimble::kMetadataFlushThreshold}) {
+    SCOPED_TRACE(
+        fmt::format("metadataFlushThreshold {}", metadataFlushThreshold));
+    std::string file;
+    auto options = createWriterOptions(createIndexConfig({"key_col"}), [] {
+      return std::make_unique<nimble::LambdaFlushPolicy>(
+          [](auto) { return true; }, [](auto) { return false; });
+    });
+    options.metadataFlushThreshold = metadataFlushThreshold;
+    nimble::Writer writer(
+        type,
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        std::move(options));
+    for (const auto& batch : batches) {
+      writer.write(batch);
+    }
+    writer.close();
+
+    auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+    auto tablet = nimble::TabletReader::create(
+        readFile, leafPool_.get(), makeTestTabletOptions(leafPool_.get()));
+    ASSERT_EQ(tablet->stripeCount(), kNumBatches);
+    const auto* index = tablet->clusterIndex();
+    ASSERT_NE(index, nullptr);
+    EXPECT_EQ(index->keyStreamLayout(), keyStreamLayout());
+    const auto layout = index->layout();
+    EXPECT_EQ(
+        layout.partitions.size(),
+        metadataFlushThreshold == 1 ? kNumBatches : 1);
+
+    // Neither layout needs a reader feature.
+    EXPECT_THAT(tablet->properties().requiredFeatures(), testing::IsEmpty());
+    if (keyStreamLayout() == nimble::index::KeyStreamLayout::kStripe) {
+      // Each stripe leads with its key stream, stream 0, where the index finds
+      // it.
+      uint32_t stripeIndex{0};
+      for (const auto& partition : layout.partitions) {
+        for (const auto& region : partition.keyStreamRegions) {
+          ASSERT_LT(stripeIndex, tablet->stripeCount());
+          SCOPED_TRACE(fmt::format("stripe {}", stripeIndex));
+          const auto stripe = tablet->stripeIdentifier(stripeIndex);
+          EXPECT_EQ(tablet->streamOffset(stripe, 0), 0);
+          EXPECT_EQ(region.offset, tablet->stripeOffset(stripeIndex));
+          EXPECT_EQ(region.length, tablet->streamSize(stripe, 0));
+          ++stripeIndex;
+        }
+      }
+      EXPECT_EQ(stripeIndex, tablet->stripeCount());
+    }
+
+    const auto cursor = index->keyCursor(
+        nimble::RowRange(0, static_cast<uint32_t>(keys.size())));
+    for (uint32_t row = 0; row < keys.size(); ++row) {
+      SCOPED_TRACE(fmt::format("row {}", row));
+      ASSERT_TRUE(cursor->hasNext());
+      EXPECT_EQ(cursor->next(), keys[row]);
+      EXPECT_EQ(index->keyAtRow(row), keys[row]);
+      const auto result =
+          index->lookup(*nimble::index::IndexLookup::LookupRequest::rangeScan(
+              {{.lowerKey = keys[row], .upperKey = keys[row] + '\0'}}));
+      ASSERT_EQ(result[0].size(), 1);
+      EXPECT_EQ(result[0][0].startRow, firstRows.at(keys[row]));
+      EXPECT_GT(result[0][0].endRow, row);
+    }
+    verifyFileData(file, type, batches);
+  }
+}
+
+// A trie cluster index reads the same keys and finds the same rows
+// whether it stores its key chunks in stripes or after them.
+TEST_F(WriterTest, trieClusterIndexStripeKeyStreams) {
+  constexpr int kNumBatches = 4;
+  constexpr int kBatchSize = 100;
+  const auto type = velox::ROW(
+      {{"key_col", velox::BIGINT()}, {"data_col", velox::INTEGER()}});
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  std::vector<velox::RowVectorPtr> batches;
+  batches.reserve(kNumBatches);
+  for (int batch = 0; batch < kNumBatches; ++batch) {
+    batches.push_back(vectorMaker.rowVector(
+        {"key_col", "data_col"},
+        {vectorMaker.flatVector<int64_t>(
+             kBatchSize,
+             [batch](auto row) { return 3 * (batch * kBatchSize + row); }),
+         vectorMaker.flatVector<int32_t>(
+             kBatchSize, [](auto row) { return row; })}));
+  }
+
+  // One stripe per batch and one stripe group per stripe.
+  const auto writeFile = [&](nimble::index::KeyStreamLayout layout) {
+    std::string file;
+    nimble::WriterOptions options;
+    options.flushPolicyFactory = [] {
+      return std::make_unique<nimble::LambdaFlushPolicy>(
+          [](auto) { return true; }, [](auto) { return false; });
+    };
+    options.metadataFlushThreshold = 1;
+    options.clusterIndexConfig =
+        nimble::index::ClusterIndexConfigBuilder{
+            nimble::index::kTrieClusterIndexName}
+            .withKeyColumns({"key_col"})
+            .withEnforceKeyOrder(true)
+            .withMaxRowsPerKeyChunk(64)
+            .build();
+    options.clusterIndexKeyStreamLayout = layout;
+    nimble::Writer writer(
+        type,
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        std::move(options));
+    for (const auto& batch : batches) {
+      writer.write(batch);
+    }
+    writer.close();
+    return file;
+  };
+  const auto openTablet = [&](const std::string& file) {
+    auto options = makeTestTabletOptions(leafPool_.get());
+    options.clusterIndexName = nimble::index::kTrieClusterIndexName;
+    return nimble::TabletReader::create(
+        std::make_shared<velox::InMemoryReadFile>(file),
+        leafPool_.get(),
+        options);
+  };
+  const auto partitionTablet =
+      openTablet(writeFile(nimble::index::KeyStreamLayout::kPartition));
+  const auto stripeTablet =
+      openTablet(writeFile(nimble::index::KeyStreamLayout::kStripe));
+  const auto* expectedIndex = partitionTablet->clusterIndex();
+  const auto* index = stripeTablet->clusterIndex();
+  ASSERT_NE(expectedIndex, nullptr);
+  ASSERT_NE(index, nullptr);
+  EXPECT_EQ(index->keyStreamLayout(), nimble::index::KeyStreamLayout::kStripe);
+  EXPECT_EQ(index->numPartitions(), kNumBatches);
+
+  for (uint32_t row = 0; row < kNumBatches * kBatchSize; ++row) {
+    SCOPED_TRACE(fmt::format("row {}", row));
+    const auto key = expectedIndex->keyAtRow(row);
+    EXPECT_EQ(index->keyAtRow(row), key);
+    // Trie keys must be complete, so a key's successor cannot bound a
+    // range scan; a point lookup finds the rows of the key.
+    const auto request =
+        nimble::index::IndexLookup::LookupRequest::pointLookup({key});
+    const auto expected = expectedIndex->lookup(*request);
+    const auto actual = index->lookup(*request);
+    ASSERT_EQ(actual[0].size(), 1);
+    ASSERT_EQ(expected[0].size(), 1);
+    EXPECT_EQ(actual[0][0], expected[0][0]);
+  }
+}
+
+// A file without rows has no stripes, so it writes no stripe key stream and no
+// cluster index.
+TEST_F(WriterTest, stripeKeyStreamLayoutWithoutRows) {
+  std::string file;
+  nimble::WriterOptions options;
+  options.clusterIndexConfig = nimble::index::ClusterIndexConfigBuilder{}
+                                   .withKeyColumns({"c0"})
+                                   .withEnforceKeyOrder(true)
+                                   .build();
+  options.clusterIndexKeyStreamLayout = nimble::index::KeyStreamLayout::kStripe;
+  nimble::Writer writer(
+      velox::ROW({{"c0", velox::BIGINT()}}),
+      std::make_unique<velox::InMemoryWriteFile>(&file),
+      *rootPool_,
+      std::move(options));
+  writer.close();
+
+  auto tablet = nimble::TabletReader::create(
+      std::make_shared<velox::InMemoryReadFile>(file),
+      leafPool_.get(),
+      makeTestTabletOptions(leafPool_.get()));
+  EXPECT_EQ(tablet->stripeCount(), 0);
+  EXPECT_EQ(tablet->clusterIndex(), nullptr);
+}
+
+TEST_F(WriterTest, stripeKeyStreamLayoutRequiresClusterIndex) {
+  std::string file;
+  nimble::WriterOptions options;
+  options.clusterIndexKeyStreamLayout = nimble::index::KeyStreamLayout::kStripe;
+  NIMBLE_ASSERT_USER_THROW(
+      nimble::Writer(
+          velox::ROW({{"c0", velox::BIGINT()}}),
+          std::make_unique<velox::InMemoryWriteFile>(&file),
+          *rootPool_,
+          std::move(options)),
+      "The Stripe cluster index key stream layout requires a cluster index");
 }
 
 TEST_F(WriterTest, compactRowCountEncodingIsPersistedAsFileFeature) {
@@ -9072,12 +8946,12 @@ TEST_P(WriterIndexTest, duplicateKeys) {
         .lowerKey = std::string(key), .upperKey = std::nullopt};
     return nimble::index::IndexLookup::LookupRequest::rangeScan({bounds});
   };
-  auto firstResult = index->lookup(makeLookup3(index->minKey()));
+  auto firstResult = index->lookup(*makeLookup3(index->minKey()));
   auto firstRanges = firstResult[0];
   ASSERT_EQ(firstRanges.size(), 1);
   EXPECT_EQ(firstRanges[0].startRow, 0);
 
-  auto lastResult = index->lookup(makeLookup3(index->maxKey()));
+  auto lastResult = index->lookup(*makeLookup3(index->maxKey()));
   auto lastRanges = lastResult[0];
   ASSERT_EQ(lastRanges.size(), 1);
   EXPECT_GT(lastRanges[0].endRow, 0);
@@ -9257,12 +9131,12 @@ TEST_P(WriterIndexTest, streamDeduplication) {
         .lowerKey = std::string(key), .upperKey = std::nullopt};
     return nimble::index::IndexLookup::LookupRequest::rangeScan({bounds});
   };
-  auto firstResult = index->lookup(makeLookup4(index->minKey()));
+  auto firstResult = index->lookup(*makeLookup4(index->minKey()));
   auto firstRanges = firstResult[0];
   ASSERT_EQ(firstRanges.size(), 1);
   EXPECT_EQ(firstRanges[0].startRow, 0);
 
-  auto lastResult = index->lookup(makeLookup4(index->maxKey()));
+  auto lastResult = index->lookup(*makeLookup4(index->maxKey()));
   auto lastRanges = lastResult[0];
   ASSERT_EQ(lastRanges.size(), 1);
   EXPECT_GT(lastRanges[0].endRow, 0);
@@ -9485,7 +9359,22 @@ INSTANTIATE_TEST_SUITE_P(
         IndexTestParams{true, nimble::EncodingType::Prefix, 1},
         IndexTestParams{true, nimble::EncodingType::Prefix, 1024},
         IndexTestParams{false, nimble::EncodingType::Trivial, std::nullopt},
-        IndexTestParams{true, nimble::EncodingType::Trivial, std::nullopt}),
+        IndexTestParams{true, nimble::EncodingType::Trivial, std::nullopt},
+        IndexTestParams{
+            false,
+            nimble::EncodingType::Prefix,
+            std::nullopt,
+            nimble::index::KeyStreamLayout::kStripe},
+        IndexTestParams{
+            true,
+            nimble::EncodingType::Prefix,
+            std::nullopt,
+            nimble::index::KeyStreamLayout::kStripe},
+        IndexTestParams{
+            true,
+            nimble::EncodingType::Trivial,
+            std::nullopt,
+            nimble::index::KeyStreamLayout::kStripe}),
     [](const ::testing::TestParamInfo<IndexTestParams>& info) {
       return info.param.toString();
     });
@@ -10858,6 +10747,762 @@ TEST_F(WriterTest, flatmapColumnsKeysImplicitFlatMapColumn) {
   for (auto i = 0; i < kTotalRows; ++i) {
     ASSERT_TRUE(expected->equalValueAt(result.get(), i, i))
         << "Mismatch at row " << i;
+  }
+}
+
+TEST_F(WriterTest, hybridFlatMapRoundtrip) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  const auto type =
+      velox::ROW("m", velox::MAP(velox::INTEGER(), velox::BIGINT()));
+  // The grouped keys 3 and 7 are absent from the second batch. Default keys
+  // first appear in different batches.
+  const std::vector<std::vector<int32_t>> batchKeys{
+      {3, 20, 7, 5, 10},
+      {40, 20, 10},
+      {10, 1, 5},
+      {7, 3, 20, 40},
+  };
+  constexpr velox::vector_size_t kRowsPerBatch{250};
+
+  std::vector<velox::RowVectorPtr> batches;
+  for (size_t batch = 0; batch < batchKeys.size(); ++batch) {
+    const auto& keys = batchKeys[batch];
+    const auto numKeys = static_cast<velox::vector_size_t>(keys.size());
+    const auto firstRow = static_cast<int64_t>(batch) * kRowsPerBatch;
+    batches.push_back(vectorMaker.rowVector(
+        {"m"},
+        {vectorMaker.mapVector<int32_t, int64_t>(
+            kRowsPerBatch,
+            /*sizeAt=*/[&](auto row) { return row % (numKeys + 1); },
+            /*keyAt=*/
+            [&](auto /*row*/, auto mapIndex) { return keys[mapIndex]; },
+            /*valueAt=*/
+            [&](auto row, auto mapIndex) {
+              return (firstRow + row) * 100 + mapIndex;
+            },
+            /*isNullAt=*/[](auto row) { return row % 100 == 0; })}));
+  }
+
+  std::string file;
+  {
+    nimble::WriterOptions options;
+    options.hybridFlatMapColumns.emplace(
+        "m",
+        nimble::test::makeHybridFlatMap(
+            nimble::ScalarKind::Int32,
+            {{"3", "10", "7"}},
+            nimble::HybridFlatMap::KeyPresenceMode::kBitmap));
+    nimble::Writer writer(
+        type,
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        std::move(options));
+    for (const auto& batch : batches) {
+      writer.write(batch);
+      writer.flush();
+    }
+    writer.close();
+  }
+
+  auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+  auto tablet = nimble::TabletReader::create(
+      readFile, leafPool_.get(), makeTestTabletOptions(leafPool_.get()));
+  EXPECT_EQ(tablet->stripeCount(), batches.size());
+
+  nimble::BatchReader reader(readFile.get(), *leafPool_);
+  const auto& hybridMap =
+      reader.schema()->asRow().childAt(0)->asHybridFlatMap();
+  ASSERT_EQ(hybridMap.groupCount(), 2);
+  EXPECT_THAT(
+      hybridMap.groupAt(0).groupKeys, testing::ElementsAre("3", "7", "10"));
+  EXPECT_THAT(
+      hybridMap.defaultGroup().groupKeys,
+      testing::ElementsAre("20", "5", "40", "1"));
+
+  velox::VectorPtr result;
+  for (const auto& batch : batches) {
+    ASSERT_TRUE(reader.next(batch->size(), result));
+    ASSERT_EQ(result->size(), batch->size());
+    for (velox::vector_size_t row = 0; row < batch->size(); ++row) {
+      ASSERT_TRUE(batch->equalValueAt(result.get(), row, row))
+          << "Mismatch at row " << row;
+    }
+  }
+  EXPECT_FALSE(reader.next(1, result));
+}
+
+// The streams of a stripe hold one key-major batch of each Hybrid FlatMap
+// column, so a stripe cannot take the rows of a second write.
+TEST_F(WriterTest, hybridFlatMapRejectsTwoWritesInOneStripe) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  const auto input = vectorMaker.rowVector(
+      {"m"},
+      {vectorMaker.mapVectorFromJson<int32_t, int64_t>(
+          {"{1: 10, 2: 20}", "{3: 30}"})});
+  const auto makeOptions = [] {
+    nimble::WriterOptions options;
+    options.hybridFlatMapColumns.emplace(
+        "m",
+        nimble::test::makeHybridFlatMap(
+            nimble::ScalarKind::Int32,
+            {{"1"}},
+            nimble::HybridFlatMap::KeyPresenceMode::kBitmap));
+    return options;
+  };
+  const std::string message{
+      "A stripe with a Hybrid FlatMap column must hold the rows of one write."};
+
+  {
+    SCOPED_TRACE("flush policy");
+    std::string file;
+    nimble::Writer writer(
+        input->type(),
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        makeOptions());
+    writer.write(input);
+    NIMBLE_ASSERT_USER_THROW(writer.write(input), message);
+  }
+
+  {
+    SCOPED_TRACE("buffer policy");
+    // Both writes fit in one raw-size stripe, which close() emits.
+    auto options = makeOptions();
+    options.bufferPolicyFactory = [] {
+      return std::make_unique<nimble::StripeRawSizeBufferPolicy>(1 << 20);
+    };
+    std::string file;
+    nimble::Writer writer(
+        input->type(),
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        std::move(options));
+    writer.write(input);
+    writer.write(input);
+    NIMBLE_ASSERT_USER_THROW(writer.close(), message);
+  }
+}
+
+TEST_F(WriterTest, hybridFlatMapWritesEmptyFile) {
+  const auto type =
+      velox::ROW("m", velox::MAP(velox::INTEGER(), velox::BIGINT()));
+  nimble::WriterOptions options;
+  options.hybridFlatMapColumns.emplace(
+      "m",
+      nimble::test::makeHybridFlatMap(
+          nimble::ScalarKind::Int32,
+          {{"1"}},
+          nimble::HybridFlatMap::KeyPresenceMode::kBitmap));
+
+  // A file without rows has no stripes, but its schema keeps every explicit
+  // group and an empty Default group.
+  std::string file;
+  {
+    nimble::Writer writer(
+        type,
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        std::move(options));
+    writer.close();
+  }
+
+  auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+  auto tablet = nimble::TabletReader::create(
+      readFile, leafPool_.get(), makeTestTabletOptions(leafPool_.get()));
+  EXPECT_EQ(tablet->stripeCount(), 0);
+
+  nimble::BatchReader reader(readFile.get(), *leafPool_);
+  const auto& hybridMap =
+      reader.schema()->asRow().childAt(0)->asHybridFlatMap();
+  ASSERT_EQ(hybridMap.groupCount(), 2);
+  EXPECT_THAT(hybridMap.groupAt(0).groupKeys, testing::ElementsAre("1"));
+  EXPECT_THAT(hybridMap.defaultGroup().groupKeys, testing::IsEmpty());
+  velox::VectorPtr result;
+  EXPECT_FALSE(reader.next(1, result));
+}
+
+TEST_F(WriterTest, hybridFlatMapRejectsInvalidOptions) {
+  const auto type =
+      velox::ROW("m", velox::MAP(velox::INTEGER(), velox::BIGINT()));
+  const auto makeOptions = [](const nimble::HybridFlatMap& grouping) {
+    nimble::WriterOptions options;
+    options.hybridFlatMapColumns.emplace("m", grouping);
+    return options;
+  };
+  const auto grouping = nimble::test::makeHybridFlatMap(
+      nimble::ScalarKind::Int32,
+      {{"1"}},
+      nimble::HybridFlatMap::KeyPresenceMode::kBitmap);
+
+  {
+    nimble::WriterOptions options;
+    options.hybridFlatMapColumns.emplace("missing", grouping);
+    expectWriterCreationThrows(
+        type,
+        std::move(options),
+        "Hybrid FlatMap column does not exist: missing.");
+  }
+
+  {
+    auto options = makeOptions(grouping);
+    options.flatMapColumns.emplace("m", std::set<std::string>{});
+    expectWriterCreationThrows(
+        type,
+        std::move(options),
+        "Column cannot use both FlatMap and Hybrid FlatMap options: m.");
+  }
+
+  expectWriterCreationThrows(
+      velox::ROW("m", velox::BIGINT()),
+      makeOptions(grouping),
+      "Hybrid FlatMap column must be a MAP: m.");
+
+  for (const auto* fieldPath : {"m", "m[*]"}) {
+    SCOPED_TRACE(fieldPath);
+    auto options = makeOptions(grouping);
+    options.experimentalSharedDictionaryEncoding =
+        nimble::SharedDictionaryEncodingConfig::builder()
+            .addColumnDictionary(fieldPath, nimble::SharedDictionaryConfig{})
+            .build();
+    expectWriterCreationThrows(
+        type,
+        std::move(options),
+        fmt::format(
+            "Shared dictionary column cannot target a Hybrid FlatMap column: {}.",
+            fieldPath));
+  }
+
+  for (const auto& keyType :
+       std::vector<velox::TypePtr>{velox::BOOLEAN(), velox::VARBINARY()}) {
+    SCOPED_TRACE(keyType->toString());
+    expectWriterCreationThrows(
+        velox::ROW("m", velox::MAP(keyType, velox::BIGINT())),
+        makeOptions(grouping),
+        "Unsupported hybrid FlatMap key type");
+  }
+
+  const auto expectWriteThrows = [&](const velox::RowVectorPtr& input,
+                                     const std::string& message) {
+    std::string file;
+    nimble::Writer writer(
+        type,
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        makeOptions(grouping));
+    NIMBLE_ASSERT_USER_THROW(writer.write(input), message);
+  };
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  {
+    SCOPED_TRACE("null key");
+    expectWriteThrows(
+        vectorMaker.rowVector(
+            {"m"},
+            {vectorMaker.mapVector(
+                {0, 1},
+                vectorMaker.flatVectorNullable<int32_t>({1, std::nullopt}),
+                vectorMaker.flatVector<int64_t>({10, 20}))}),
+        "Hybrid FlatMap keys cannot be null for node");
+  }
+
+  // A FlatMap column also takes a ROW with one field per key.
+  {
+    SCOPED_TRACE("ROW input");
+    expectWriteThrows(
+        vectorMaker.rowVector(
+            {"m"},
+            {vectorMaker.rowVector(
+                {"1", "2"},
+                {vectorMaker.flatVector<int64_t>({10}),
+                 vectorMaker.flatVector<int64_t>({20})})}),
+        "Hybrid FlatMap writer expects MAP input");
+  }
+
+  {
+    std::string file;
+    nimble::Writer writer(
+        type,
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        makeOptions(grouping));
+    NIMBLE_ASSERT_THROW(
+        writer.write(vectorMaker.rowVector(
+            {"m"},
+            {vectorMaker.flatMapVectorFromJson<int32_t, int64_t>(
+                {"{1: 10, 2: 20}"})})),
+        "FlatMapVector input to a Hybrid FlatMap column is not implemented yet.");
+  }
+}
+
+// The dictionaryArrayColumns, slidingWindowArrayColumns and
+// deduplicatedMapColumns options of a Hybrid FlatMap column apply to the arrays
+// and maps in its values. Group 0 holds key 1, whose value repeats in all 3
+// rows, so these encodings store that value once.
+TEST_F(WriterTest, hybridFlatMapValuesUseColumnEncodings) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  const std::vector<velox::vector_size_t> offsets{0, 2, 4};
+  const auto keys = vectorMaker.flatVector<int32_t>({1, 2, 1, 2, 1, 3});
+  const auto arrayInput = vectorMaker.rowVector(
+      {"m"},
+      {vectorMaker.mapVector(
+          offsets,
+          keys,
+          vectorMaker.arrayVector<int64_t>(
+              {{1, 2}, {3}, {1, 2}, {3}, {1, 2}, {4, 5}}))});
+  const auto mapInput = vectorMaker.rowVector(
+      {"m"},
+      {vectorMaker.mapVector(
+          offsets,
+          keys,
+          vectorMaker.mapVector(
+              {0, 1, 2, 3, 4, 5},
+              vectorMaker.flatVector<int64_t>({10, 20, 10, 20, 10, 30}),
+              vectorMaker.flatVector<int64_t>(
+                  {100, 200, 100, 200, 100, 300})))});
+  // Returns the number of values that the stream at `offset` holds in the
+  // file's only stripe.
+  const auto numStreamValues = [&](const std::string& file, uint32_t offset) {
+    auto tablet = nimble::TabletReader::create(
+        std::make_shared<velox::InMemoryReadFile>(file),
+        leafPool_.get(),
+        makeTestTabletOptions(leafPool_.get()));
+    auto streams = tablet->load(
+        tablet->stripeIdentifier(0), std::vector<uint32_t>{offset});
+    NIMBLE_CHECK_NOT_NULL(streams[0], "Expected a loaded stream.");
+    nimble::InMemoryChunkedStream chunkedStream{
+        *leafPool_, std::move(streams[0])};
+    std::vector<velox::BufferPtr> stringBuffers;
+    uint32_t numValues{0};
+    while (chunkedStream.hasNext()) {
+      numValues += nimble::EncodingFactory()
+                       .create(
+                           *leafPool_,
+                           chunkedStream.nextChunk(),
+                           [&](uint32_t totalLength) {
+                             auto& buffer = stringBuffers.emplace_back(
+                                 velox::AlignedBuffer::allocate<char>(
+                                     totalLength, leafPool_.get()));
+                             return buffer->asMutable<void>();
+                           },
+                           nimble::Encoding::Options{})
+                       ->rowCount();
+    }
+    return numValues;
+  };
+  // Writes `input` with `options`, checks that group 0's value has
+  // `valueKind` and that the stream `dedupedStream` picks from it holds
+  // `numDedupedValues`, and reads `input` back.
+  const auto verify = [&](const velox::RowVectorPtr& input,
+                          nimble::WriterOptions options,
+                          nimble::Kind valueKind,
+                          const std::function<const nimble::StreamDescriptor&(
+                              const nimble::Type&)>& dedupedStream,
+                          uint32_t numDedupedValues) {
+    options.hybridFlatMapColumns.emplace(
+        "m",
+        nimble::test::makeHybridFlatMap(
+            nimble::ScalarKind::Int32,
+            {{"1"}},
+            nimble::HybridFlatMap::KeyPresenceMode::kBitmap));
+    const auto file =
+        nimble::test::createNimbleFile(*rootPool_, input, std::move(options));
+
+    auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+    nimble::BatchReader reader(readFile.get(), *leafPool_);
+    const auto& groupValueType = *reader.schema()
+                                      ->asRow()
+                                      .childAt(0)
+                                      ->asHybridFlatMap()
+                                      .groupAt(0)
+                                      .valueType;
+    ASSERT_EQ(groupValueType.kind(), valueKind);
+    EXPECT_EQ(
+        numStreamValues(file, dedupedStream(groupValueType).offset()),
+        numDedupedValues);
+
+    velox::VectorPtr result;
+    ASSERT_TRUE(reader.next(input->size(), result));
+    ASSERT_EQ(result->size(), input->size());
+    for (velox::vector_size_t row = 0; row < input->size(); ++row) {
+      EXPECT_TRUE(input->equalValueAt(result.get(), row, row))
+          << "Mismatch at row " << row << ": expected " << input->toString(row)
+          << " got " << result->toString(row);
+    }
+  };
+
+  {
+    SCOPED_TRACE("dictionary arrays");
+    nimble::WriterOptions options;
+    options.dictionaryArrayColumns.insert("m");
+    verify(
+        arrayInput,
+        std::move(options),
+        nimble::Kind::ArrayWithOffsets,
+        [](const nimble::Type& type) -> const nimble::StreamDescriptor& {
+          return type.asArrayWithOffsets()
+              .elements()
+              ->asScalar()
+              .scalarDescriptor();
+        },
+        /*numDedupedValues=*/2);
+  }
+
+  {
+    SCOPED_TRACE("sliding window arrays");
+    nimble::WriterOptions options;
+    options.slidingWindowArrayColumns.insert("m");
+    verify(
+        arrayInput,
+        std::move(options),
+        nimble::Kind::SlidingWindowArray,
+        [](const nimble::Type& type) -> const nimble::StreamDescriptor& {
+          return type.asSlidingWindowArray()
+              .elements()
+              ->asScalar()
+              .scalarDescriptor();
+        },
+        /*numDedupedValues=*/2);
+  }
+
+  {
+    SCOPED_TRACE("deduplicated maps");
+    nimble::WriterOptions options;
+    options.deduplicatedMapColumns.insert("m");
+    verify(
+        mapInput,
+        std::move(options),
+        nimble::Kind::SlidingWindowMap,
+        [](const nimble::Type& type) -> const nimble::StreamDescriptor& {
+          return type.asSlidingWindowMap()
+              .keys()
+              ->asScalar()
+              .scalarDescriptor();
+        },
+        /*numDedupedValues=*/1);
+  }
+}
+
+TEST_F(WriterTest, hybridFlatMapEncodingLayoutReplay) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  // Key 1 is in group 0, and keys 2 and 3 are in Default. The null map makes
+  // the writer write the nulls stream.
+  const auto input = vectorMaker.rowVector(
+      {"m"},
+      {vectorMaker.mapVectorFromJson<int32_t, int64_t>({
+          "{1: 10, 2: 20}",
+          "null",
+          "{3: 30, 1: 11}",
+      })});
+  const auto makeOptions = [](nimble::EncodingLayoutTree columnLayout) {
+    nimble::WriterOptions options;
+    options.hybridFlatMapColumns.emplace(
+        "m",
+        nimble::test::makeHybridFlatMap(
+            nimble::ScalarKind::Int32,
+            {{"1"}},
+            nimble::HybridFlatMap::KeyPresenceMode::kBitmap));
+    options.encodingLayoutTree.emplace(
+        nimble::Kind::Row,
+        std::unordered_map<
+            nimble::EncodingLayoutTree::StreamIdentifier,
+            nimble::EncodingLayout>{},
+        "",
+        std::vector<nimble::EncodingLayoutTree>{std::move(columnLayout)});
+    return options;
+  };
+  // Writes `input` with `options`, checks that it reads back, and returns the
+  // file.
+  const auto writeAndRead = [&](nimble::WriterOptions options) {
+    std::string file;
+    {
+      nimble::Writer writer(
+          input->type(),
+          std::make_unique<velox::InMemoryWriteFile>(&file),
+          *rootPool_,
+          std::move(options));
+      writer.write(input);
+      writer.close();
+    }
+    auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+    nimble::BatchReader reader(readFile.get(), *leafPool_);
+    velox::VectorPtr result;
+    EXPECT_TRUE(reader.next(input->size(), result));
+    EXPECT_EQ(result->size(), input->size());
+    for (velox::vector_size_t row = 0; row < input->size(); ++row) {
+      EXPECT_TRUE(input->equalValueAt(result.get(), row, row))
+          << "Mismatch at row " << row;
+    }
+    return file;
+  };
+
+  // A layout captured while the column was a MAP or a FlatMap is not
+  // replayed.
+  {
+    SCOPED_TRACE("MAP layout");
+    writeAndRead(
+        makeOptions(nimble::EncodingLayoutTree{nimble::Kind::Map, {}, "m"}));
+  }
+  {
+    SCOPED_TRACE("FlatMap layout");
+    writeAndRead(makeOptions(
+        nimble::EncodingLayoutTree{
+            nimble::Kind::FlatMap,
+            {},
+            "m",
+            {nimble::EncodingLayoutTree{nimble::Kind::Scalar, {}, "1"}}}));
+  }
+
+  // The nulls stream takes the layout's nulls stream encoding, and the value
+  // stream of every group takes the encoding of the layout's child.
+  {
+    SCOPED_TRACE("Hybrid FlatMap layout");
+    const auto file = writeAndRead(makeOptions(
+        nimble::EncodingLayoutTree{
+            nimble::Kind::HybridFlatMap,
+            {{nimble::EncodingLayoutTree::StreamIdentifiers::FlatMap::
+                  NullsStream,
+              nimble::EncodingLayout{
+                  nimble::EncodingType::SparseBool,
+                  {},
+                  nimble::CompressionType::Uncompressed,
+                  {/*Indices=*/std::nullopt}}}},
+            "m",
+            {nimble::EncodingLayoutTree{
+                nimble::Kind::Scalar,
+                {{nimble::EncodingLayoutTree::StreamIdentifiers::Scalar::
+                      ScalarStream,
+                  nimble::EncodingLayout{
+                      nimble::EncodingType::Dictionary,
+                      {},
+                      nimble::CompressionType::Uncompressed,
+                      {nimble::EncodingLayout{
+                           nimble::EncodingType::Trivial,
+                           {},
+                           nimble::CompressionType::Uncompressed},
+                       std::nullopt}}}},
+                ""}}}));
+    EXPECT_EQ(
+        captureStreamEncoding(
+            file,
+            *leafPool_,
+            [](const nimble::RowType& root) -> const auto& {
+              return root.childAt(0)->asHybridFlatMap().nullsDescriptor();
+            })
+            .encodingType(),
+        nimble::EncodingType::SparseBool);
+    for (size_t group = 0; group < 2; ++group) {
+      SCOPED_TRACE(fmt::format("group {}", group));
+      EXPECT_EQ(
+          captureStreamEncoding(
+              file,
+              *leafPool_,
+              [group](const nimble::RowType& root) -> const auto& {
+                return root.childAt(0)
+                    ->asHybridFlatMap()
+                    .groupAt(group)
+                    .valueType->asScalar()
+                    .scalarDescriptor();
+              })
+              .encodingType(),
+          nimble::EncodingType::Dictionary);
+    }
+  }
+
+  {
+    SCOPED_TRACE("other layout");
+    std::string file;
+    NIMBLE_ASSERT_THROW(
+        nimble::Writer(
+            input->type(),
+            std::make_unique<velox::InMemoryWriteFile>(&file),
+            *rootPool_,
+            makeOptions(
+                nimble::EncodingLayoutTree{nimble::Kind::Scalar, {}, "m"})),
+        "Incompatible encoding layout node. Expecting Hybrid FlatMap node.");
+  }
+}
+
+// A buffer policy may emit a range without rows. It writes no stripe and does
+// not use up the one write the Hybrid FlatMap field writer takes per stripe.
+TEST_F(WriterTest, hybridFlatMapSkipsEmptyBufferRanges) {
+  // Emits each write as a range without rows, then a range of all its rows.
+  class EmptyRangeFirstBufferPolicy final : public nimble::BufferPolicy {
+   public:
+    void bufferInput(velox::VectorPtr input) override {
+      for (const auto numRows : {0U, static_cast<uint32_t>(input->size())}) {
+        nimble::BufferRange range;
+        range.inputs.push_back(input);
+        range.rowRanges.emplace_back(0, numRows);
+        ready_.push_back(std::move(range));
+      }
+    }
+
+    nimble::BufferRange flushInput() override {
+      if (ready_.empty()) {
+        return {};
+      }
+      auto range = std::move(ready_.front());
+      ready_.pop_front();
+      return range;
+    }
+
+    void finalize() override {}
+
+   private:
+    // Ranges not yet returned by flushInput(), oldest first.
+    std::deque<nimble::BufferRange> ready_;
+  };
+
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  const std::vector<velox::RowVectorPtr> writes{
+      vectorMaker.rowVector(
+          {"m"},
+          {vectorMaker.mapVectorFromJson<int32_t, int64_t>(
+              {"{1: 10, 2: 20}", "{3: 30}"})}),
+      vectorMaker.rowVector(
+          {"m"},
+          {vectorMaker.mapVectorFromJson<int32_t, int64_t>(
+              {"{1: 11, 2: 21}"})}),
+  };
+  nimble::WriterOptions options;
+  options.hybridFlatMapColumns.emplace(
+      "m",
+      nimble::test::makeHybridFlatMap(
+          nimble::ScalarKind::Int32,
+          {{"1"}},
+          nimble::HybridFlatMap::KeyPresenceMode::kBitmap));
+  options.bufferPolicyFactory = [] {
+    return std::make_unique<EmptyRangeFirstBufferPolicy>();
+  };
+  std::string file;
+  {
+    nimble::Writer writer(
+        writes[0]->type(),
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        std::move(options));
+    for (const auto& write : writes) {
+      writer.write(write);
+    }
+    writer.close();
+  }
+
+  auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+  auto tablet = nimble::TabletReader::create(
+      readFile, leafPool_.get(), makeTestTabletOptions(leafPool_.get()));
+  EXPECT_EQ(tablet->stripeCount(), writes.size());
+  nimble::BatchReader reader(readFile.get(), *leafPool_);
+  for (const auto& expected : writes) {
+    velox::VectorPtr result;
+    ASSERT_TRUE(reader.next(expected->size(), result));
+    ASSERT_EQ(result->size(), expected->size());
+    for (velox::vector_size_t row = 0; row < expected->size(); ++row) {
+      EXPECT_TRUE(expected->equalValueAt(result.get(), row, row))
+          << "Mismatch at row " << row;
+    }
+  }
+}
+
+// A Default group that lists its keys writes them in one chunk per stripe,
+// which the reader requires, however far the keys exceed the chunk size.
+TEST_F(WriterTest, hybridFlatMapStringKeyListStaysInOneChunk) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  // Each key is longer than a StringView holds inline, and the listed keys
+  // take several times the 64-byte chunk size.
+  const auto input = vectorMaker.rowVector(
+      {"m"},
+      {vectorMaker.mapVectorFromJson<std::string, int64_t>({
+          R"({"default_key_one": 1, "default_key_two": 2})",
+          R"({"default_key_three": 3, "default_key_four": 4})",
+          R"({"default_key_five": 5, "default_key_one": 6})",
+      })});
+  nimble::WriterOptions options;
+  options.hybridFlatMapColumns.emplace(
+      "m",
+      nimble::test::makeHybridFlatMap(
+          nimble::ScalarKind::String,
+          {},
+          nimble::HybridFlatMap::KeyPresenceMode::kKeyList));
+  options.minStreamChunkRawSize = 0;
+  options.maxStreamChunkRawSize = 64;
+  const auto file =
+      nimble::test::createNimbleFile(*rootPool_, input, std::move(options));
+
+  auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+  nimble::BatchReader reader(readFile.get(), *leafPool_);
+  velox::VectorPtr result;
+  ASSERT_TRUE(reader.next(input->size(), result));
+  ASSERT_EQ(result->size(), input->size());
+  for (velox::vector_size_t row = 0; row < input->size(); ++row) {
+    EXPECT_TRUE(input->equalValueAt(result.get(), row, row))
+        << "Mismatch at row " << row;
+  }
+}
+
+TEST_F(WriterTest, hybridFlatMapRejectsTopLevelNullRows) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  const auto input = vectorMaker.rowVector(
+      {"id", "m"},
+      {vectorMaker.flatVector<int64_t>({11, 12, 13, 14}),
+       vectorMaker.mapVectorFromJson<int32_t, int64_t>({
+           "{1: 10, 2: 20}",
+           "{4: 40}",
+           "{3: 30}",
+           "null",
+       })});
+  input->setNull(1, true);
+  input->setNull(3, true);
+  const auto makeOptions = [](bool ignoreTopLevelNulls) {
+    nimble::WriterOptions options;
+    options.hybridFlatMapColumns.emplace(
+        "m",
+        nimble::test::makeHybridFlatMap(
+            nimble::ScalarKind::Int32,
+            {{"1"}},
+            nimble::HybridFlatMap::KeyPresenceMode::kBitmap));
+    options.ignoreTopLevelNulls = ignoreTopLevelNulls;
+    return options;
+  };
+
+  {
+    std::string file;
+    nimble::Writer writer(
+        input->type(),
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        makeOptions(/*ignoreTopLevelNulls=*/false));
+    NIMBLE_ASSERT_USER_THROW(
+        writer.write(input),
+        "Nimble files with Hybrid FlatMap columns cannot contain top-level null rows");
+  }
+
+  // Ignored top-level nulls are written as present rows that keep their
+  // fields.
+  std::string file;
+  {
+    nimble::Writer writer(
+        input->type(),
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        makeOptions(/*ignoreTopLevelNulls=*/true));
+    writer.write(input);
+    writer.close();
+  }
+
+  auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+  auto tablet = nimble::TabletReader::create(
+      readFile, leafPool_.get(), makeTestTabletOptions(leafPool_.get()));
+  EXPECT_FALSE(tablet->properties().hasTopLevelNulls());
+
+  const auto expected = vectorMaker.rowVector(
+      {"id", "m"}, {input->childAt(0), input->childAt(1)});
+  nimble::BatchReader reader(readFile.get(), *leafPool_);
+  velox::VectorPtr result;
+  ASSERT_TRUE(reader.next(expected->size(), result));
+  ASSERT_EQ(result->size(), expected->size());
+  for (velox::vector_size_t row = 0; row < expected->size(); ++row) {
+    EXPECT_TRUE(expected->equalValueAt(result.get(), row, row))
+        << "Mismatch at row " << row << ": expected " << expected->toString(row)
+        << " got " << result->toString(row);
   }
 }
 

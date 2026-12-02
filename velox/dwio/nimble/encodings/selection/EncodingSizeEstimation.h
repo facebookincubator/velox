@@ -25,7 +25,7 @@
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/encodings/ALPEncoding.h"
 #include "velox/dwio/nimble/encodings/ALPRDEncoding.h"
-#include "velox/dwio/nimble/encodings/BlockBitPackingEncoding.h"
+#include "velox/dwio/nimble/encodings/BlockBitPackingV2Encoding.h"
 #include "velox/dwio/nimble/encodings/ConstantEncoding.h"
 #include "velox/dwio/nimble/encodings/DeltaBlockEncoding.h"
 #include "velox/dwio/nimble/encodings/DictionaryEncoding.h"
@@ -34,13 +34,17 @@
 #include "velox/dwio/nimble/encodings/FsstEncoding.h"
 #include "velox/dwio/nimble/encodings/HuffmanEncoding.h"
 #include "velox/dwio/nimble/encodings/MainlyConstantEncoding.h"
+#include "velox/dwio/nimble/encodings/MainlyIntegerEncoding.h"
 #include "velox/dwio/nimble/encodings/PFOREncoding.h"
 #include "velox/dwio/nimble/encodings/PartitionedEliasFanoEncoding.h"
 #include "velox/dwio/nimble/encodings/RLEEncoding.h"
+#include "velox/dwio/nimble/encodings/ReversedEncoding.h"
+#include "velox/dwio/nimble/encodings/SequenceEncoding.h"
 #include "velox/dwio/nimble/encodings/SimdForBitpackEncoding.h"
 #include "velox/dwio/nimble/encodings/SparseBoolEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/VarintEncoding.h"
+#include "velox/dwio/nimble/encodings/deprecated/BlockBitPackingEncoding.h"
 
 namespace facebook::nimble {
 
@@ -181,7 +185,11 @@ struct EncodingSizeEstimation {
         // estimateSize() returns nullopt when the stream has more blocks than
         // the uint16_t block index can address, so selection skips this
         // encoding instead of picking it and hard-failing in encode().
-        return BlockBitPackingEncoding<physicalType>::estimateSize(
+        return deprecated::BlockBitPackingEncoding<physicalType>::estimateSize(
+            statistics, options.blockBitPackingBlockSize);
+      }
+      case EncodingType::BlockBitPackingV2: {
+        return BlockBitPackingV2Encoding<physicalType>::estimateSize(
             statistics, options.blockBitPackingBlockSize);
       }
       default: {
@@ -246,6 +254,24 @@ struct EncodingSizeEstimation {
       case EncodingType::PartitionedEliasFano: {
         if constexpr (isIntegralType<T>()) {
           return PartitionedEliasFanoEncoding<T>::estimateSize(values, options);
+        } else {
+          return std::nullopt;
+        }
+      }
+      // Sequence needs every value, since a sample can form a progression
+      // that the whole stream does not. The statistics-only estimate above
+      // declines it.
+      case EncodingType::Sequence: {
+        if constexpr (isIntegralType<T>()) {
+          return SequenceEncoding<T>::estimateSize(values, statistics, options);
+        } else {
+          return std::nullopt;
+        }
+      }
+      case EncodingType::Reversed: {
+        if constexpr (isIntegralType<T>()) {
+          return ReversedEncoding<T>::estimateSize(
+              values, statistics, options, nestedEncodingReadFactors);
         } else {
           return std::nullopt;
         }
@@ -348,6 +374,11 @@ struct EncodingSizeEstimation {
       case EncodingType::Constant: {
         return ConstantEncoding<std::string_view>::estimateSize(
             values, statistics, options);
+      }
+      // MainlyInteger converts the values, so the statistics-only estimate
+      // declines it.
+      case EncodingType::MainlyInteger: {
+        return MainlyIntegerEncoding::estimateSize(values, options);
       }
       default: {
         return estimateStringSize(

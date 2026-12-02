@@ -25,6 +25,8 @@
 #include <initializer_list>
 #include <memory>
 #include <string_view>
+#include <vector>
+#include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/HybridFlatMap.h"
 #include "velox/dwio/nimble/common/SchemaBuilder.h"
 #include "velox/dwio/nimble/common/SchemaReader.h"
@@ -40,9 +42,18 @@ using Subfield = velox::common::Subfield;
 using testing::ElementsAre;
 using testing::FieldsAre;
 using testing::IsEmpty;
+using testing::IsSupersetOf;
 using testing::Optional;
 
 namespace {
+
+// Returns the pool that Hybrid FlatMap schemas are read and written with.
+velox::memory::MemoryPool& schemaPool() {
+  // Owns its manager, which tests that reset the default manager cannot free.
+  static velox::memory::MemoryManager manager;
+  static const auto pool = manager.addLeafPool();
+  return *pool;
+}
 
 std::vector<Subfield> makeSubfields(
     std::initializer_list<std::string_view> paths) {
@@ -116,6 +127,12 @@ void expectSameType(const Type& a, const Type& b, const std::string& path) {
       expectSameType(
           *a.asArrayWithOffsets().elements(),
           *b.asArrayWithOffsets().elements(),
+          path + "[]");
+      break;
+    case Kind::SlidingWindowArray:
+      expectSameType(
+          *a.asSlidingWindowArray().elements(),
+          *b.asSlidingWindowArray().elements(),
           path + "[]");
       break;
     case Kind::Map:
@@ -350,6 +367,237 @@ TEST(SchemaUtilsTest, convertArrayWithOffsetsToVelox) {
       velox::TypeKind::BIGINT, veloxType->asArray().elementType()->kind());
 }
 
+TEST(SchemaUtilsTest, convertSlidingWindowArrayToVelox) {
+  SchemaBuilder schemaBuilder;
+  NIMBLE_SCHEMA(
+      schemaBuilder,
+      NIMBLE_ROW({{"swa", NIMBLE_SLIDINGWINDOWARRAY(NIMBLE_BIGINT())}}));
+  auto nimbleType = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+  auto veloxType = convertToVeloxType(*nimbleType->asRow().childAt(0));
+  EXPECT_EQ(velox::TypeKind::ARRAY, veloxType->kind());
+  EXPECT_EQ(
+      velox::TypeKind::BIGINT, veloxType->asArray().elementType()->kind());
+}
+
+TEST(SchemaUtilsTest, projectSlidingWindowArray) {
+  {
+    // A top-level column keeps its kind and its offsets, lengths and elements
+    // streams. The offsets and lengths are barrier streams.
+    SchemaBuilder schemaBuilder;
+    NIMBLE_SCHEMA(
+        schemaBuilder,
+        NIMBLE_ROW({
+            {"id", NIMBLE_BIGINT()},
+            {"swa", NIMBLE_SLIDINGWINDOWARRAY(NIMBLE_BIGINT())},
+        }));
+    const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+    const auto projection =
+        buildProjectedNimbleType(source.get(), makeSubfields({"swa"}));
+    const auto& row = projection.nimbleType->asRow();
+    ASSERT_EQ(row.childrenCount(), 1);
+    EXPECT_EQ(row.nameAt(0), "swa");
+    ASSERT_EQ(row.childAt(0)->kind(), Kind::SlidingWindowArray);
+    EXPECT_EQ(
+        row.childAt(0)
+            ->asSlidingWindowArray()
+            .elements()
+            ->asScalar()
+            .scalarDescriptor()
+            .scalarKind(),
+        ScalarKind::Int64);
+    const auto& sourceRow = source->asRow();
+    const auto& sourceArray = sourceRow.childAt(1)->asSlidingWindowArray();
+    EXPECT_THAT(
+        projection.streamOffsets,
+        ElementsAre(
+            sourceRow.nullsDescriptor().offset(),
+            sourceArray.offsetsDescriptor().offset(),
+            sourceArray.lengthsDescriptor().offset(),
+            sourceArray.elements()->asScalar().scalarDescriptor().offset()));
+    EXPECT_THAT(
+        projection.barrierStreams, ElementsAre(true, true, true, false));
+    EXPECT_EQ(
+        projectionStreamOffsets(
+            *projection.nimbleType, /*stringStreams=*/nullptr)
+            .size(),
+        projection.streamOffsets.size());
+  }
+  {
+    // The arrays under every FlatMap key, missing keys included, are
+    // SlidingWindowArray.
+    SchemaBuilder schemaBuilder;
+    test::FlatMapChildAdder featuresAdder;
+    NIMBLE_SCHEMA(
+        schemaBuilder,
+        NIMBLE_ROW({
+            {"features",
+             NIMBLE_FLATMAP(
+                 String,
+                 NIMBLE_SLIDINGWINDOWARRAY(NIMBLE_BIGINT()),
+                 featuresAdder)},
+        }));
+    featuresAdder.addChild("a");
+    const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+    const auto projection = buildProjectedNimbleType(
+        source.get(), makeSubfields({"features[\"a\"]", "features[\"b\"]"}));
+    const auto& features =
+        projection.nimbleType->asRow().childAt(0)->asFlatMap();
+    ASSERT_EQ(features.childrenCount(), 2);
+    EXPECT_EQ(features.nameAt(0), "a");
+    EXPECT_EQ(features.childAt(0)->kind(), Kind::SlidingWindowArray);
+    EXPECT_EQ(features.nameAt(1), "b");
+    EXPECT_EQ(features.childAt(1)->kind(), Kind::SlidingWindowArray);
+    const auto& sourceRow = source->asRow();
+    const auto& sourceFeatures = sourceRow.childAt(0)->asFlatMap();
+    const auto& sourceArray = sourceFeatures.childAt(0)->asSlidingWindowArray();
+    EXPECT_THAT(
+        projection.streamOffsets,
+        ElementsAre(
+            sourceRow.nullsDescriptor().offset(),
+            sourceFeatures.nullsDescriptor().offset(),
+            sourceArray.offsetsDescriptor().offset(),
+            sourceArray.lengthsDescriptor().offset(),
+            sourceArray.elements()->asScalar().scalarDescriptor().offset(),
+            sourceFeatures.inMapDescriptorAt(0).offset(),
+            // Missing key b: offsets, lengths, elements, and in-map.
+            UINT32_MAX,
+            UINT32_MAX,
+            UINT32_MAX,
+            UINT32_MAX));
+    EXPECT_EQ(
+        projectionStreamOffsets(
+            *projection.nimbleType, /*stringStreams=*/nullptr)
+            .size(),
+        projection.streamOffsets.size());
+  }
+}
+
+TEST(SchemaUtilsTest, projectNestedEncodedTypeFails) {
+  // The writer encodes every array or map of a listed column, but a projection
+  // encodes only the column itself or the values of a FlatMap column.
+  constexpr std::string_view kError{
+      "Projection of a nested ArrayWithOffsets, SlidingWindowArray or "
+      "SlidingWindowMap is not supported"};
+  {
+    // An ArrayWithOffsets in a Row field fails the column, even when the
+    // projected subfield leaves it out.
+    SchemaBuilder schemaBuilder;
+    NIMBLE_SCHEMA(
+        schemaBuilder,
+        NIMBLE_ROW({
+            {"session",
+             NIMBLE_ROW({
+                 {"id", NIMBLE_BIGINT()},
+                 {"tags", NIMBLE_OFFSETARRAY(NIMBLE_BIGINT())},
+             })},
+        }));
+    const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+    NIMBLE_ASSERT_THROW(
+        buildProjectedNimbleType(source.get(), makeSubfields({"session"})),
+        kError);
+    NIMBLE_ASSERT_THROW(
+        buildProjectedNimbleType(source.get(), makeSubfields({"session.id"})),
+        kError);
+  }
+  {
+    // A SlidingWindowArray in a Row field.
+    SchemaBuilder schemaBuilder;
+    NIMBLE_SCHEMA(
+        schemaBuilder,
+        NIMBLE_ROW({
+            {"session",
+             NIMBLE_ROW({
+                 {"id", NIMBLE_BIGINT()},
+                 {"events", NIMBLE_SLIDINGWINDOWARRAY(NIMBLE_BIGINT())},
+             })},
+        }));
+    const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+    NIMBLE_ASSERT_THROW(
+        buildProjectedNimbleType(source.get(), makeSubfields({"session"})),
+        kError);
+  }
+  {
+    // A SlidingWindowMap in a Row field.
+    SchemaBuilder schemaBuilder;
+    NIMBLE_SCHEMA(
+        schemaBuilder,
+        NIMBLE_ROW({
+            {"session",
+             NIMBLE_ROW({
+                 {"id", NIMBLE_BIGINT()},
+                 {"scores",
+                  NIMBLE_SLIDINGWINDOWMAP(NIMBLE_STRING(), NIMBLE_BIGINT())},
+             })},
+        }));
+    const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+    NIMBLE_ASSERT_THROW(
+        buildProjectedNimbleType(source.get(), makeSubfields({"session"})),
+        kError);
+  }
+  {
+    // An ArrayWithOffsets in the Row values of a FlatMap, for a present key
+    // and for a missing key, which projects the value type of the first key.
+    SchemaBuilder schemaBuilder;
+    test::FlatMapChildAdder featuresAdder;
+    NIMBLE_SCHEMA(
+        schemaBuilder,
+        NIMBLE_ROW({
+            {"features",
+             NIMBLE_FLATMAP(
+                 String,
+                 NIMBLE_ROW({{"tags", NIMBLE_OFFSETARRAY(NIMBLE_BIGINT())}}),
+                 featuresAdder)},
+        }));
+    featuresAdder.addChild("a");
+    const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+    NIMBLE_ASSERT_THROW(
+        buildProjectedNimbleType(
+            source.get(), makeSubfields({"features[\"a\"]"})),
+        kError);
+    NIMBLE_ASSERT_THROW(
+        buildProjectedNimbleType(
+            source.get(), makeSubfields({"features[\"b\"]"})),
+        kError);
+  }
+  {
+    // An ArrayWithOffsets in the values of a SlidingWindowMap column.
+    SchemaBuilder schemaBuilder;
+    NIMBLE_SCHEMA(
+        schemaBuilder,
+        NIMBLE_ROW({
+            {"scores",
+             NIMBLE_SLIDINGWINDOWMAP(
+                 NIMBLE_STRING(), NIMBLE_OFFSETARRAY(NIMBLE_BIGINT()))},
+        }));
+    const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+    NIMBLE_ASSERT_THROW(
+        buildProjectedNimbleType(source.get(), makeSubfields({"scores"})),
+        kError);
+  }
+}
+
+TEST(SchemaUtilsTest, projectColumnBesideSlidingWindowArray) {
+  SchemaBuilder schemaBuilder;
+  NIMBLE_SCHEMA(
+      schemaBuilder,
+      NIMBLE_ROW({
+          {"id", NIMBLE_BIGINT()},
+          {"swa", NIMBLE_SLIDINGWINDOWARRAY(NIMBLE_BIGINT())},
+      }));
+  const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+  const auto projection =
+      buildProjectedNimbleType(source.get(), makeSubfields({"id"}));
+  const auto& row = projection.nimbleType->asRow();
+  ASSERT_EQ(row.childrenCount(), 1);
+  EXPECT_EQ(row.nameAt(0), "id");
+  const auto& sourceRow = source->asRow();
+  EXPECT_THAT(
+      projection.streamOffsets,
+      ElementsAre(
+          sourceRow.nullsDescriptor().offset(),
+          sourceRow.childAt(0)->asScalar().scalarDescriptor().offset()));
+}
+
 TEST(SchemaUtilsTest, convertMapToVelox) {
   SchemaBuilder schemaBuilder;
   NIMBLE_SCHEMA(
@@ -468,6 +716,65 @@ TEST(SchemaUtilsTest, convertVeloxRowToNimble) {
       row.childAt(1)->asScalar().scalarDescriptor().scalarKind());
 }
 
+TEST(SchemaUtilsTest, hybridFlatMapKeyKind) {
+  EXPECT_EQ(hybridFlatMapKeyKind(*velox::TINYINT()), ScalarKind::Int8);
+  EXPECT_EQ(hybridFlatMapKeyKind(*velox::SMALLINT()), ScalarKind::Int16);
+  EXPECT_EQ(hybridFlatMapKeyKind(*velox::INTEGER()), ScalarKind::Int32);
+  EXPECT_EQ(hybridFlatMapKeyKind(*velox::BIGINT()), ScalarKind::Int64);
+  EXPECT_EQ(hybridFlatMapKeyKind(*velox::VARCHAR()), ScalarKind::String);
+
+  // Every key kind it returns is one HybridFlatMap accepts.
+  for (const auto& keyType : std::vector<velox::TypePtr>{
+           velox::TINYINT(),
+           velox::SMALLINT(),
+           velox::INTEGER(),
+           velox::BIGINT(),
+           velox::VARCHAR()}) {
+    SCOPED_TRACE(keyType->toString());
+    EXPECT_TRUE(
+        HybridFlatMap::supportedKeyKind(hybridFlatMapKeyKind(*keyType)));
+  }
+
+  for (const auto& keyType : std::vector<velox::TypePtr>{
+           velox::BOOLEAN(),
+           velox::REAL(),
+           velox::DOUBLE(),
+           velox::VARBINARY(),
+           velox::TIMESTAMP(),
+           velox::HUGEINT(),
+           velox::ARRAY(velox::BIGINT()),
+           velox::MAP(velox::BIGINT(), velox::BIGINT()),
+           velox::ROW("a", velox::BIGINT())}) {
+    SCOPED_TRACE(keyType->toString());
+    NIMBLE_ASSERT_USER_THROW(
+        hybridFlatMapKeyKind(*keyType),
+        fmt::format(
+            "Unsupported hybrid FlatMap key type {}.", keyType->toString()));
+  }
+}
+
+TEST(SchemaUtilsTest, hybridFlatMapKeyKindOfColumn) {
+  const auto rowType = velox::ROW({
+      {"int_map", velox::MAP(velox::INTEGER(), velox::BIGINT())},
+      {"bigint_map", velox::MAP(velox::BIGINT(), velox::BIGINT())},
+      {"varchar_map", velox::MAP(velox::VARCHAR(), velox::BIGINT())},
+      {"real_map", velox::MAP(velox::REAL(), velox::BIGINT())},
+      {"array", velox::ARRAY(velox::BIGINT())},
+  });
+  EXPECT_EQ(hybridFlatMapKeyKind(*rowType, "int_map"), ScalarKind::Int32);
+  EXPECT_EQ(hybridFlatMapKeyKind(*rowType, "bigint_map"), ScalarKind::Int64);
+  EXPECT_EQ(hybridFlatMapKeyKind(*rowType, "varchar_map"), ScalarKind::String);
+  NIMBLE_ASSERT_USER_THROW(
+      hybridFlatMapKeyKind(*rowType, "real_map"),
+      "Unsupported hybrid FlatMap key type REAL.");
+  NIMBLE_ASSERT_USER_THROW(
+      hybridFlatMapKeyKind(*rowType, "array"),
+      "Hybrid FlatMap column array must be a MAP, not ARRAY<BIGINT>.");
+  NIMBLE_ASSERT_USER_THROW(
+      hybridFlatMapKeyKind(*rowType, "missing"),
+      "Hybrid FlatMap column missing is not in the row type.");
+}
+
 // --- Round-trip tests ---
 
 TEST(SchemaUtilsTest, roundTripScalarTypes) {
@@ -547,44 +854,127 @@ TEST(SchemaUtilsTest, projectionStreamOffsets) {
   const auto& attributes = root.childAt(4)->asMap();
   const auto& properties = root.childAt(5)->asSlidingWindowMap();
   const auto& features = root.childAt(6)->asFlatMap();
-  EXPECT_THAT(
-      projectionStreamOffsets(*schema),
-      testing::ElementsAre(
-          root.nullsDescriptor().offset(),
-          id.scalarDescriptor().offset(),
-          createdAt.microsDescriptor().offset(),
-          createdAt.nanosDescriptor().offset(),
-          items.lengthsDescriptor().offset(),
-          items.elements()->asScalar().scalarDescriptor().offset(),
-          tags.offsetsDescriptor().offset(),
-          tags.lengthsDescriptor().offset(),
-          tags.elements()->asScalar().scalarDescriptor().offset(),
-          attributes.lengthsDescriptor().offset(),
-          attributes.keys()->asScalar().scalarDescriptor().offset(),
-          attributes.values()->asScalar().scalarDescriptor().offset(),
-          properties.offsetsDescriptor().offset(),
-          properties.lengthsDescriptor().offset(),
-          properties.keys()->asScalar().scalarDescriptor().offset(),
-          properties.values()->asScalar().scalarDescriptor().offset(),
-          features.nullsDescriptor().offset(),
-          features.childAt(0)->asScalar().scalarDescriptor().offset(),
-          features.inMapDescriptorAt(0).offset(),
-          features.childAt(1)->asScalar().scalarDescriptor().offset(),
-          features.inMapDescriptorAt(1).offset()));
+
+  // Of these streams, only the elements of 'tags' and the keys of 'attributes'
+  // and 'properties' hold strings.
+  const std::vector<bool> expectedStringStreams{
+      /*root nulls=*/false,
+      /*id=*/false,
+      /*created_at micros=*/false,
+      /*created_at nanos=*/false,
+      /*items lengths=*/false,
+      /*items elements=*/false,
+      /*tags offsets=*/false,
+      /*tags lengths=*/false,
+      /*tags elements=*/true,
+      /*attributes lengths=*/false,
+      /*attributes keys=*/true,
+      /*attributes values=*/false,
+      /*properties offsets=*/false,
+      /*properties lengths=*/false,
+      /*properties keys=*/true,
+      /*properties values=*/false,
+      /*features nulls=*/false,
+      /*features a=*/false,
+      /*features a in-map=*/false,
+      /*features b=*/false,
+      /*features b in-map=*/false,
+  };
+
+  // Reporting the streams of strings leaves the offsets unchanged.
+  for (const bool withStringStreams : {false, true}) {
+    SCOPED_TRACE(fmt::format("withStringStreams={}", withStringStreams));
+    std::vector<bool> stringStreams;
+    EXPECT_THAT(
+        projectionStreamOffsets(
+            *schema, withStringStreams ? &stringStreams : nullptr),
+        testing::ElementsAre(
+            root.nullsDescriptor().offset(),
+            id.scalarDescriptor().offset(),
+            createdAt.microsDescriptor().offset(),
+            createdAt.nanosDescriptor().offset(),
+            items.lengthsDescriptor().offset(),
+            items.elements()->asScalar().scalarDescriptor().offset(),
+            tags.offsetsDescriptor().offset(),
+            tags.lengthsDescriptor().offset(),
+            tags.elements()->asScalar().scalarDescriptor().offset(),
+            attributes.lengthsDescriptor().offset(),
+            attributes.keys()->asScalar().scalarDescriptor().offset(),
+            attributes.values()->asScalar().scalarDescriptor().offset(),
+            properties.offsetsDescriptor().offset(),
+            properties.lengthsDescriptor().offset(),
+            properties.keys()->asScalar().scalarDescriptor().offset(),
+            properties.values()->asScalar().scalarDescriptor().offset(),
+            features.nullsDescriptor().offset(),
+            features.childAt(0)->asScalar().scalarDescriptor().offset(),
+            features.inMapDescriptorAt(0).offset(),
+            features.childAt(1)->asScalar().scalarDescriptor().offset(),
+            features.inMapDescriptorAt(1).offset()));
+    if (withStringStreams) {
+      EXPECT_EQ(stringStreams, expectedStringStreams);
+    }
+  }
 }
 
+TEST(SchemaUtilsTest, projectionStreamOffsetsOfStringStreams) {
+  SchemaBuilder schemaBuilder;
+  test::FlatMapChildAdder featuresAdder;
+  NIMBLE_SCHEMA(
+      schemaBuilder,
+      NIMBLE_ROW({
+          {"id", NIMBLE_BIGINT()},
+          {"name", NIMBLE_STRING()},
+          {"payload", NIMBLE_BINARY()},
+          {"tags", NIMBLE_ARRAY(NIMBLE_STRING())},
+          {"attributes", NIMBLE_MAP(NIMBLE_STRING(), NIMBLE_BIGINT())},
+          {"features", NIMBLE_FLATMAP(String, NIMBLE_STRING(), featuresAdder)},
+      }));
+  featuresAdder.addChild("a");
+  const auto schema = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+
+  // Only the values of String and Binary scalars hold strings. Null, length
+  // and in-map streams do not, and the keys of a flat map are no stream.
+  const std::vector<bool> expected{
+      /*root nulls=*/false,
+      /*id=*/false,
+      /*name=*/true,
+      /*payload=*/true,
+      /*tags lengths=*/false,
+      /*tags elements=*/true,
+      /*attributes lengths=*/false,
+      /*attributes keys=*/true,
+      /*attributes values=*/false,
+      /*features nulls=*/false,
+      /*features a=*/true,
+      /*features a in-map=*/false,
+  };
+
+  // Starts from a stale entry, which the call replaces.
+  std::vector<bool> stringStreams{true};
+  const auto streamOffsets = projectionStreamOffsets(*schema, &stringStreams);
+  EXPECT_EQ(stringStreams, expected);
+  EXPECT_EQ(streamOffsets.size(), expected.size());
+}
+
+// The keys that groups holding none lend to a type builder.
+const std::vector<std::string> kNoGroupKeys;
+
 TEST(SchemaUtilsTest, remapsEveryHybridValueTypeStream) {
-  SchemaBuilder builder;
+  SchemaBuilder builder{&schemaPool()};
   auto root = builder.createRowTypeBuilder(1);
   auto hybridMap = builder.createHybridFlatMapTypeBuilder(
       ScalarKind::Int64, HybridFlatMap::KeyPresenceMode::kBitmap);
-  hybridMap->addGroup(0, {"1"}, makeAllKindValueType(builder));
+  const std::vector<std::string> groupKeys{"1"};
+  hybridMap->addGroup(0, groupKeys, makeAllKindValueType(builder));
   hybridMap->addGroup(
-      HybridFlatMap::kDefaultGroupId, {}, makeAllKindValueType(builder));
+      HybridFlatMap::kDefaultGroupId,
+      kNoGroupKeys,
+      makeAllKindValueType(builder));
   root->addChild("features", hybridMap);
-  const auto source = SchemaReader::getSchema(builder.schemaNodes());
-  const auto projection =
-      buildProjectedNimbleType(source.get(), makeSubfields({"features[1]"}));
+  const auto source =
+      SchemaReader::getSchema(builder.schemaNodes(), &schemaPool());
+  const auto projection = buildProjectedNimbleType(
+      source.get(), makeSubfields({"features[1]"}), &schemaPool());
   const auto& projectedMap =
       projection.nimbleType->asRow().childAt(0)->asHybridFlatMap();
   ASSERT_EQ(projectedMap.groupCount(), 1);
@@ -683,10 +1073,16 @@ TEST(SchemaUtilsTest, remapsEveryHybridValueTypeStream) {
   expectedBarriers[0] = true;
   expectedBarriers[1] = true;
   expectedBarriers[2] = true;
+  // The offsets and lengths of offset_array and sliding_map are barrier
+  // streams.
+  expectedBarriers[8] = true;
+  expectedBarriers[9] = true;
+  expectedBarriers[14] = true;
+  expectedBarriers[15] = true;
   expectedBarriers[18] = true;
-  EXPECT_EQ(projection.rowOrFlatMapNullStreams, expectedBarriers);
+  EXPECT_EQ(projection.barrierStreams, expectedBarriers);
 
-  SchemaBuilder nestedFlatMapBuilder;
+  SchemaBuilder nestedFlatMapBuilder{&schemaPool()};
   auto nestedRoot = nestedFlatMapBuilder.createRowTypeBuilder(1);
   auto nestedHybrid = nestedFlatMapBuilder.createHybridFlatMapTypeBuilder(
       ScalarKind::Int32, HybridFlatMap::KeyPresenceMode::kBitmap);
@@ -697,35 +1093,81 @@ TEST(SchemaUtilsTest, remapsEveryHybridValueTypeStream) {
         "1", nestedFlatMapBuilder.createScalarTypeBuilder(ScalarKind::Int64));
     return value;
   };
-  nestedHybrid->addGroup(0, {"1"}, makeFlatMapValue());
+  const std::vector<std::string> nestedGroupKeys{"1"};
+  nestedHybrid->addGroup(0, nestedGroupKeys, makeFlatMapValue());
   nestedHybrid->addGroup(
-      HybridFlatMap::kDefaultGroupId, {}, makeFlatMapValue());
+      HybridFlatMap::kDefaultGroupId, kNoGroupKeys, makeFlatMapValue());
   nestedRoot->addChild("features", nestedHybrid);
-  const auto nestedSchema =
-      SchemaReader::getSchema(nestedFlatMapBuilder.schemaNodes());
+  const auto nestedSchema = SchemaReader::getSchema(
+      nestedFlatMapBuilder.schemaNodes(), &schemaPool());
   NIMBLE_ASSERT_THROW(
       buildProjectedNimbleType(
-          nestedSchema.get(), makeSubfields({"features[1]"})),
+          nestedSchema.get(), makeSubfields({"features[1]"}), &schemaPool()),
       "Nested FlatMap values are not supported");
 }
 
-TEST(SchemaUtilsTest, hybridProjectionRetainsOnlySelectedGroups) {
-  SchemaBuilder builder;
+TEST(SchemaUtilsTest, hybridProjectionKeepsSlidingWindowArray) {
+  // A Hybrid FlatMap copies its value types from the source, so its
+  // SlidingWindowArray values keep their kind and streams.
+  SchemaBuilder builder{&schemaPool()};
   auto root = builder.createRowTypeBuilder(1);
   auto hybridMap = builder.createHybridFlatMapTypeBuilder(
       ScalarKind::Int64, HybridFlatMap::KeyPresenceMode::kBitmap);
-  const auto addGroup = [&](uint32_t groupId, std::vector<std::string> keys) {
-    hybridMap->addGroup(
-        groupId,
-        std::move(keys),
-        builder.createScalarTypeBuilder(ScalarKind::Double));
-  };
-  addGroup(0, {"1"});
-  addGroup(1, {"2", "3"});
-  addGroup(HybridFlatMap::kDefaultGroupId, {});
-  hybridMap->appendDefaultGroupKey("9");
+  const std::vector<std::string> groupKeys{"1"};
+  hybridMap->addGroup(
+      0,
+      groupKeys,
+      test::slidingWindowArray(
+          builder, builder.createScalarTypeBuilder(ScalarKind::Int64)));
+  hybridMap->addGroup(
+      HybridFlatMap::kDefaultGroupId,
+      kNoGroupKeys,
+      test::slidingWindowArray(
+          builder, builder.createScalarTypeBuilder(ScalarKind::Int64)));
   root->addChild("features", hybridMap);
-  const auto schema = SchemaReader::getSchema(builder.schemaNodes());
+  const auto source =
+      SchemaReader::getSchema(builder.schemaNodes(), &schemaPool());
+  const auto projection = buildProjectedNimbleType(
+      source.get(), makeSubfields({"features[1]"}), &schemaPool());
+  const auto& projectedMap =
+      projection.nimbleType->asRow().childAt(0)->asHybridFlatMap();
+  ASSERT_EQ(projectedMap.groupCount(), 1);
+  EXPECT_EQ(
+      projectedMap.groupAt(0).valueType->kind(), Kind::SlidingWindowArray);
+  const auto& sourceArray = source->asRow()
+                                .childAt(0)
+                                ->asHybridFlatMap()
+                                .groupAt(0)
+                                .valueType->asSlidingWindowArray();
+  EXPECT_THAT(
+      projection.streamOffsets,
+      IsSupersetOf({
+          sourceArray.offsetsDescriptor().offset(),
+          sourceArray.lengthsDescriptor().offset(),
+          sourceArray.elements()->asScalar().scalarDescriptor().offset(),
+      }));
+}
+
+TEST(SchemaUtilsTest, hybridProjectionRetainsOnlySelectedGroups) {
+  SchemaBuilder builder{&schemaPool()};
+  auto root = builder.createRowTypeBuilder(1);
+  auto hybridMap = builder.createHybridFlatMapTypeBuilder(
+      ScalarKind::Int64, HybridFlatMap::KeyPresenceMode::kBitmap);
+  const auto addGroup = [&](uint32_t groupId,
+                            const std::vector<std::string>& keys) {
+    hybridMap->addGroup(
+        groupId, keys, builder.createScalarTypeBuilder(ScalarKind::Double));
+  };
+  const std::vector<std::string> firstGroupKeys{"1"};
+  const std::vector<std::string> secondGroupKeys{"2", "3"};
+  std::vector<std::string> defaultKeys;
+  addGroup(0, firstGroupKeys);
+  addGroup(1, secondGroupKeys);
+  addGroup(HybridFlatMap::kDefaultGroupId, defaultKeys);
+  defaultKeys.push_back("9");
+  root->addChild("features", hybridMap);
+  const auto schema =
+      SchemaReader::getSchema(builder.schemaNodes(), &schemaPool());
   const auto& sourceRoot = schema->asRow();
   const auto& sourceMap = sourceRoot.childAt(0)->asHybridFlatMap();
 
@@ -733,7 +1175,8 @@ TEST(SchemaUtilsTest, hybridProjectionRetainsOnlySelectedGroups) {
   // projected schema and stream mapping.
   std::vector<Subfield> subfields;
   subfields.emplace_back("features[2]");
-  const auto projection = buildProjectedNimbleType(schema.get(), subfields);
+  const auto projection =
+      buildProjectedNimbleType(schema.get(), subfields, &schemaPool());
   const auto& projectedMap =
       projection.nimbleType->asRow().childAt(0)->asHybridFlatMap();
 
@@ -757,14 +1200,13 @@ TEST(SchemaUtilsTest, hybridProjectionRetainsOnlySelectedGroups) {
           sourceGroup.keyPresenceDescriptor.offset(),
           sourceGroup.inMapDescriptor.offset()));
   EXPECT_THAT(
-      projection.rowOrFlatMapNullStreams,
-      ElementsAre(true, true, false, true, false));
+      projection.barrierStreams, ElementsAre(true, true, false, true, false));
 
-  SchemaSerializer serializer;
+  SchemaSerializer serializer{&schemaPool()};
   const auto serializedProjection =
       std::string(serializer.serialize(*projection.nimbleType));
   const auto roundTripped =
-      SchemaDeserializer::deserialize(serializedProjection);
+      SchemaDeserializer::deserialize(serializedProjection, &schemaPool());
   const auto& roundTrippedMap =
       roundTripped->asRow().childAt(0)->asHybridFlatMap();
   ASSERT_EQ(roundTrippedMap.groupCount(), 1);
@@ -778,7 +1220,7 @@ TEST(SchemaUtilsTest, hybridProjectionRetainsOnlySelectedGroups) {
   std::vector<Subfield> unconfigured;
   unconfigured.emplace_back("features[9]");
   const auto defaultProjection =
-      buildProjectedNimbleType(schema.get(), unconfigured);
+      buildProjectedNimbleType(schema.get(), unconfigured, &schemaPool());
   const auto& defaultMap =
       defaultProjection.nimbleType->asRow().childAt(0)->asHybridFlatMap();
   ASSERT_EQ(defaultMap.groupCount(), 1);
@@ -798,7 +1240,8 @@ TEST(SchemaUtilsTest, hybridProjectionRetainsOnlySelectedGroups) {
   std::vector<Subfield> mixed;
   mixed.emplace_back("features[2]");
   mixed.emplace_back("features[9]");
-  const auto mixedProjection = buildProjectedNimbleType(schema.get(), mixed);
+  const auto mixedProjection =
+      buildProjectedNimbleType(schema.get(), mixed, &schemaPool());
   const auto& mixedMap =
       mixedProjection.nimbleType->asRow().childAt(0)->asHybridFlatMap();
   ASSERT_EQ(mixedMap.groupCount(), 2);
@@ -819,7 +1262,7 @@ TEST(SchemaUtilsTest, hybridProjectionRetainsOnlySelectedGroups) {
           sourceDefault.keyPresenceDescriptor.offset(),
           sourceDefault.inMapDescriptor.offset()));
   EXPECT_THAT(
-      mixedProjection.rowOrFlatMapNullStreams,
+      mixedProjection.barrierStreams,
       ElementsAre(true, true, false, true, false, false, true, false));
 
   // Group selection is deduplicated and emitted in source schema order, not
@@ -830,7 +1273,7 @@ TEST(SchemaUtilsTest, hybridProjectionRetainsOnlySelectedGroups) {
   reordered.emplace_back("features[1]");
   reordered.emplace_back("features[2]");
   const auto reorderedProjection =
-      buildProjectedNimbleType(schema.get(), reordered);
+      buildProjectedNimbleType(schema.get(), reordered, &schemaPool());
   const auto& reorderedMap =
       reorderedProjection.nimbleType->asRow().childAt(0)->asHybridFlatMap();
   ASSERT_EQ(reorderedMap.groupCount(), 3);
@@ -844,27 +1287,30 @@ TEST(SchemaUtilsTest, hybridProjectionRetainsOnlySelectedGroups) {
 }
 
 TEST(SchemaUtilsTest, hybridProjectionUsesEmptyDefaultForAbsentKeys) {
-  SchemaBuilder builder;
+  SchemaBuilder builder{&schemaPool()};
   auto root = builder.createRowTypeBuilder(1);
   auto hybridMap = builder.createHybridFlatMapTypeBuilder(
       ScalarKind::Int64, HybridFlatMap::KeyPresenceMode::kBitmap);
+  const std::vector<std::string> groupKeys{"1"};
   hybridMap->addGroup(
-      0, {"1"}, builder.createScalarTypeBuilder(ScalarKind::Double));
+      0, groupKeys, builder.createScalarTypeBuilder(ScalarKind::Double));
+  std::vector<std::string> defaultKeys;
   hybridMap->addGroup(
       HybridFlatMap::kDefaultGroupId,
-      {},
+      defaultKeys,
       builder.createScalarTypeBuilder(ScalarKind::Double));
-  hybridMap->appendDefaultGroupKey("9");
+  defaultKeys.push_back("9");
   root->addChild("features", hybridMap);
-  const auto schema = SchemaReader::getSchema(builder.schemaNodes());
+  const auto schema =
+      SchemaReader::getSchema(builder.schemaNodes(), &schemaPool());
   const auto& sourceRoot = schema->asRow();
   const auto& sourceMap = sourceRoot.childAt(0)->asHybridFlatMap();
 
   // A key in no group keeps the column as a keyless Default group whose
   // streams map to no source stream.
   {
-    const auto projection =
-        buildProjectedNimbleType(schema.get(), makeSubfields({"features[99]"}));
+    const auto projection = buildProjectedNimbleType(
+        schema.get(), makeSubfields({"features[99]"}), &schemaPool());
     const auto& projectedMap =
         projection.nimbleType->asRow().childAt(0)->asHybridFlatMap();
     ASSERT_EQ(projectedMap.groupCount(), 1);
@@ -882,12 +1328,12 @@ TEST(SchemaUtilsTest, hybridProjectionUsesEmptyDefaultForAbsentKeys) {
             UINT32_MAX,
             UINT32_MAX));
     EXPECT_THAT(
-        projection.rowOrFlatMapNullStreams,
-        ElementsAre(true, true, false, true, false));
+        projection.barrierStreams, ElementsAre(true, true, false, true, false));
 
-    SchemaSerializer serializer;
+    SchemaSerializer serializer{&schemaPool()};
     const auto roundTripped = SchemaDeserializer::deserialize(
-        std::string(serializer.serialize(*projection.nimbleType)));
+        std::string(serializer.serialize(*projection.nimbleType)),
+        &schemaPool());
     const auto& roundTrippedMap =
         roundTripped->asRow().childAt(0)->asHybridFlatMap();
     ASSERT_EQ(roundTrippedMap.groupCount(), 1);
@@ -899,7 +1345,9 @@ TEST(SchemaUtilsTest, hybridProjectionUsesEmptyDefaultForAbsentKeys) {
   // An absent key next to a configured key adds no group.
   {
     const auto projection = buildProjectedNimbleType(
-        schema.get(), makeSubfields({"features[1]", "features[99]"}));
+        schema.get(),
+        makeSubfields({"features[1]", "features[99]"}),
+        &schemaPool());
     const auto& projectedMap =
         projection.nimbleType->asRow().childAt(0)->asHybridFlatMap();
     ASSERT_EQ(projectedMap.groupCount(), 1);
@@ -918,10 +1366,12 @@ TEST(SchemaUtilsTest, hybridProjectionUsesEmptyDefaultForAbsentKeys) {
   // Projecting configured key 1 drops Default. Projecting that schema again
   // with an absent key still yields the keyless Default group.
   {
-    const auto configured =
-        buildProjectedNimbleType(schema.get(), makeSubfields({"features[1]"}));
+    const auto configured = buildProjectedNimbleType(
+        schema.get(), makeSubfields({"features[1]"}), &schemaPool());
     const auto projection = buildProjectedNimbleType(
-        configured.nimbleType.get(), makeSubfields({"features[99]"}));
+        configured.nimbleType.get(),
+        makeSubfields({"features[99]"}),
+        &schemaPool());
     const auto& projectedMap =
         projection.nimbleType->asRow().childAt(0)->asHybridFlatMap();
     ASSERT_EQ(projectedMap.groupCount(), 1);
@@ -943,18 +1393,20 @@ TEST(SchemaUtilsTest, hybridProjectionUsesEmptyDefaultForAbsentKeys) {
 }
 
 TEST(SchemaUtilsTest, hybridProjectionSelectsKeyListDefaultForUngroupedKey) {
-  SchemaBuilder builder;
+  SchemaBuilder builder{&schemaPool()};
   auto root = builder.createRowTypeBuilder(1);
   auto hybridMap = builder.createHybridFlatMapTypeBuilder(
       ScalarKind::Int64, HybridFlatMap::KeyPresenceMode::kKeyList);
+  const std::vector<std::string> groupKeys{"1"};
   hybridMap->addGroup(
-      0, {"1"}, builder.createScalarTypeBuilder(ScalarKind::Double));
+      0, groupKeys, builder.createScalarTypeBuilder(ScalarKind::Double));
   hybridMap->addGroup(
       HybridFlatMap::kDefaultGroupId,
-      {},
+      kNoGroupKeys,
       builder.createScalarTypeBuilder(ScalarKind::Double));
   root->addChild("features", hybridMap);
-  const auto schema = SchemaReader::getSchema(builder.schemaNodes());
+  const auto schema =
+      SchemaReader::getSchema(builder.schemaNodes(), &schemaPool());
   const auto& sourceRoot = schema->asRow();
   const auto& sourceMap = sourceRoot.childAt(0)->asHybridFlatMap();
   const auto& sourceGroup = sourceMap.groupAt(0);
@@ -963,8 +1415,8 @@ TEST(SchemaUtilsTest, hybridProjectionSelectsKeyListDefaultForUngroupedKey) {
   // Any batch may list a key in no configured group in its Default, so the key
   // selects the whole Default group, which keeps listing its keys.
   {
-    const auto projection =
-        buildProjectedNimbleType(schema.get(), makeSubfields({"features[99]"}));
+    const auto projection = buildProjectedNimbleType(
+        schema.get(), makeSubfields({"features[99]"}), &schemaPool());
     const auto& projectedMap =
         projection.nimbleType->asRow().childAt(0)->asHybridFlatMap();
     EXPECT_EQ(
@@ -981,9 +1433,10 @@ TEST(SchemaUtilsTest, hybridProjectionSelectsKeyListDefaultForUngroupedKey) {
             sourceDefault.keyPresenceDescriptor.offset(),
             sourceDefault.inMapDescriptor.offset()));
 
-    SchemaSerializer serializer;
+    SchemaSerializer serializer{&schemaPool()};
     const auto roundTripped = SchemaDeserializer::deserialize(
-        std::string(serializer.serialize(*projection.nimbleType)));
+        std::string(serializer.serialize(*projection.nimbleType)),
+        &schemaPool());
     const auto& roundTrippedMap =
         roundTripped->asRow().childAt(0)->asHybridFlatMap();
     EXPECT_EQ(
@@ -997,7 +1450,9 @@ TEST(SchemaUtilsTest, hybridProjectionSelectsKeyListDefaultForUngroupedKey) {
   // A configured key next to an ungrouped key selects both groups.
   {
     const auto projection = buildProjectedNimbleType(
-        schema.get(), makeSubfields({"features[1]", "features[99]"}));
+        schema.get(),
+        makeSubfields({"features[1]", "features[99]"}),
+        &schemaPool());
     EXPECT_THAT(
         projection.streamOffsets,
         ElementsAre(
@@ -1014,10 +1469,12 @@ TEST(SchemaUtilsTest, hybridProjectionSelectsKeyListDefaultForUngroupedKey) {
   // A source that projected Default away has nothing to select for an
   // ungrouped key, so the column keeps a keyless Default group.
   {
-    const auto configured =
-        buildProjectedNimbleType(schema.get(), makeSubfields({"features[1]"}));
+    const auto configured = buildProjectedNimbleType(
+        schema.get(), makeSubfields({"features[1]"}), &schemaPool());
     const auto projection = buildProjectedNimbleType(
-        configured.nimbleType.get(), makeSubfields({"features[99]"}));
+        configured.nimbleType.get(),
+        makeSubfields({"features[99]"}),
+        &schemaPool());
     const auto& projectedMap =
         projection.nimbleType->asRow().childAt(0)->asHybridFlatMap();
     ASSERT_EQ(projectedMap.groupCount(), 1);
@@ -1184,6 +1641,109 @@ TEST(SchemaUtilsTest, projectionDictionaryArray) {
   EXPECT_EQ(
       ScalarKind::Int32,
       scoresArray.elements()->asScalar().scalarDescriptor().scalarKind());
+}
+
+TEST(SchemaUtilsTest, projectionDictionaryArrayFails) {
+  {
+    // The writer accepts only scalar elements.
+    const auto veloxType =
+        velox::ROW("tags", velox::ARRAY(velox::ARRAY(velox::BIGINT())));
+    ColumnEncodings encodings;
+    encodings.dictionaryArrayColumns = {"tags"};
+    NIMBLE_ASSERT_USER_THROW(
+        buildProjectedNimbleType(
+            *veloxType, makeSubfields({"tags"}), encodings),
+        "ArrayWithOffsets and SlidingWindowArray elements must be scalars");
+  }
+  {
+    // The same holds for the arrays under the keys of a FlatMap.
+    const auto veloxType = velox::ROW(
+        "features",
+        velox::MAP(
+            velox::INTEGER(), velox::ARRAY(velox::ARRAY(velox::BIGINT()))));
+    ColumnEncodings encodings;
+    encodings.dictionaryArrayColumns = {"features"};
+    encodings.flatMapColumns = {"features"};
+    NIMBLE_ASSERT_USER_THROW(
+        buildProjectedNimbleType(
+            *veloxType, makeSubfields({"features[1]"}), encodings),
+        "ArrayWithOffsets and SlidingWindowArray elements must be scalars");
+  }
+}
+
+TEST(SchemaUtilsTest, projectionSlidingWindowArray) {
+  // slidingWindowArrayColumns: ARRAY columns and the values of FlatMap columns
+  // become SlidingWindowArray.
+  const auto veloxType = velox::ROW({
+      {"events", velox::ARRAY(velox::BIGINT())},
+      {"features", velox::MAP(velox::INTEGER(), velox::ARRAY(velox::BIGINT()))},
+      {"tags", velox::ARRAY(velox::INTEGER())},
+  });
+  ColumnEncodings encodings;
+  encodings.slidingWindowArrayColumns = {"events", "features"};
+  encodings.flatMapColumns = {"features"};
+
+  const auto projected = buildProjectedNimbleType(
+      *veloxType,
+      makeSubfields({"events", "features[1]", "features[2]", "tags"}),
+      encodings);
+  const auto& row = projected->asRow();
+  ASSERT_EQ(row.childrenCount(), 3);
+  ASSERT_EQ(row.childAt(0)->kind(), Kind::SlidingWindowArray);
+  EXPECT_EQ(
+      row.childAt(0)
+          ->asSlidingWindowArray()
+          .elements()
+          ->asScalar()
+          .scalarDescriptor()
+          .scalarKind(),
+      ScalarKind::Int64);
+  const auto& features = row.childAt(1)->asFlatMap();
+  ASSERT_EQ(features.childrenCount(), 2);
+  EXPECT_EQ(features.childAt(0)->kind(), Kind::SlidingWindowArray);
+  EXPECT_EQ(features.childAt(1)->kind(), Kind::SlidingWindowArray);
+  // tags: plain Array (not in slidingWindowArrayColumns).
+  EXPECT_EQ(row.childAt(2)->kind(), Kind::Array);
+}
+
+TEST(SchemaUtilsTest, projectionSlidingWindowArrayFails) {
+  {
+    // The writer accepts only scalar elements.
+    const auto veloxType =
+        velox::ROW("windows", velox::ARRAY(velox::ARRAY(velox::BIGINT())));
+    ColumnEncodings encodings;
+    encodings.slidingWindowArrayColumns = {"windows"};
+    NIMBLE_ASSERT_USER_THROW(
+        buildProjectedNimbleType(
+            *veloxType, makeSubfields({"windows"}), encodings),
+        "ArrayWithOffsets and SlidingWindowArray elements must be scalars");
+  }
+  {
+    // The same holds for the arrays under the keys of a FlatMap.
+    const auto veloxType = velox::ROW(
+        "features",
+        velox::MAP(
+            velox::INTEGER(), velox::ARRAY(velox::ARRAY(velox::BIGINT()))));
+    ColumnEncodings encodings;
+    encodings.slidingWindowArrayColumns = {"features"};
+    encodings.flatMapColumns = {"features"};
+    NIMBLE_ASSERT_USER_THROW(
+        buildProjectedNimbleType(
+            *veloxType, makeSubfields({"features[1]"}), encodings),
+        "ArrayWithOffsets and SlidingWindowArray elements must be scalars");
+  }
+  {
+    // As in WriterOptions, a column must not be in both lists.
+    const auto veloxType = velox::ROW("events", velox::ARRAY(velox::BIGINT()));
+    ColumnEncodings encodings;
+    encodings.slidingWindowArrayColumns = {"events"};
+    encodings.dictionaryArrayColumns = {"events"};
+    NIMBLE_ASSERT_USER_THROW(
+        buildProjectedNimbleType(
+            *veloxType, makeSubfields({"events"}), encodings),
+        "Column must not be in both dictionaryArrayColumns and "
+        "slidingWindowArrayColumns: events");
+  }
 }
 
 TEST(SchemaUtilsTest, projectionDeduplicatedMap) {
@@ -1442,7 +2002,7 @@ TEST(SchemaUtilsTest, projectionDeepWithStreamOffsets) {
   // key1.Row.nulls (4), key1.inner_b (3), key1.inMap (5).
   EXPECT_EQ(projection.streamOffsets, std::vector<uint32_t>({1, 0, 4, 3, 5}));
   EXPECT_EQ(
-      projection.rowOrFlatMapNullStreams,
+      projection.barrierStreams,
       std::vector<bool>({true, true, true, false, false}));
 }
 
@@ -1505,8 +2065,7 @@ TEST(SchemaUtilsTest, projectionKeepsStructSelectedWhole) {
         convertToVeloxType(*projection.nimbleType)->toString(),
         convertToVeloxType(*expected.nimbleType)->toString());
     EXPECT_EQ(projection.streamOffsets, expected.streamOffsets);
-    EXPECT_EQ(
-        projection.rowOrFlatMapNullStreams, expected.rowOrFlatMapNullStreams);
+    EXPECT_EQ(projection.barrierStreams, expected.barrierStreams);
 
     // The velox-source overload, which builds the projected schema above,
     // agrees on its own.
@@ -1521,7 +2080,7 @@ TEST(SchemaUtilsTest, projectionKeepsStructSelectedWhole) {
   }
 }
 
-TEST(SchemaUtilsTest, projectionMarksRowOrFlatMapNullStreams) {
+TEST(SchemaUtilsTest, projectionMarksBarrierStreams) {
   SchemaBuilder schemaBuilder;
   test::FlatMapChildAdder featuresAdder;
   NIMBLE_SCHEMA(
@@ -1595,7 +2154,7 @@ TEST(SchemaUtilsTest, projectionMarksRowOrFlatMapNullStreams) {
     std::string subfield;
     ProjectedShape shape;
     std::vector<uint32_t> expectedStreamOffsets;
-    std::vector<bool> expectedRowOrFlatMapNullStreams;
+    std::vector<bool> expectedBarrierStreams;
   };
   const std::vector<TestCase> testCases{
       {"scalar",
@@ -1681,9 +2240,7 @@ TEST(SchemaUtilsTest, projectionMarksRowOrFlatMapNullStreams) {
       }
     }
     EXPECT_EQ(metadata.streamOffsets, testCase.expectedStreamOffsets);
-    EXPECT_EQ(
-        metadata.rowOrFlatMapNullStreams,
-        testCase.expectedRowOrFlatMapNullStreams);
+    EXPECT_EQ(metadata.barrierStreams, testCase.expectedBarrierStreams);
   }
 }
 
@@ -1721,7 +2278,7 @@ TEST(SchemaUtilsTest, projectionMissingFlatMapComplexValueUsesPlaceholders) {
   expectedBarriers[0] = true;
   expectedBarriers[1] = true;
   expectedBarriers[2] = true;
-  EXPECT_EQ(projection.rowOrFlatMapNullStreams, expectedBarriers);
+  EXPECT_EQ(projection.barrierStreams, expectedBarriers);
 }
 
 TEST(SchemaUtilsTest, nestedFlatMapProjectionFails) {
@@ -1748,24 +2305,25 @@ TEST(SchemaUtilsTest, nestedFlatMapProjectionFails) {
 }
 
 TEST(SchemaUtilsTest, hybridFlatMapProjectionUsesSchemaGroups) {
-  SchemaBuilder schemaBuilder;
+  SchemaBuilder schemaBuilder{&schemaPool()};
   auto root = schemaBuilder.createRowTypeBuilder(1);
   auto features = schemaBuilder.createHybridFlatMapTypeBuilder(
       ScalarKind::String, HybridFlatMap::KeyPresenceMode::kBitmap);
+  const std::vector<std::string> groupKeys{"configured"};
   features->addGroup(
-      0,
-      {"configured"},
-      schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
+      0, groupKeys, schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
   features->addGroup(
       HybridFlatMap::kDefaultGroupId,
-      {},
+      kNoGroupKeys,
       schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
   root->addChild("features", features);
-  const auto schema = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+  const auto schema =
+      SchemaReader::getSchema(schemaBuilder.schemaNodes(), &schemaPool());
   std::vector<Subfield> subfields;
   subfields.emplace_back("features");
 
-  const auto projection = buildProjectedNimbleType(schema.get(), subfields);
+  const auto projection =
+      buildProjectedNimbleType(schema.get(), subfields, &schemaPool());
   const auto& projectedMap =
       projection.nimbleType->asRow().childAt(0)->asHybridFlatMap();
   ASSERT_EQ(projectedMap.groupCount(), 2);
@@ -1773,7 +2331,7 @@ TEST(SchemaUtilsTest, hybridFlatMapProjectionUsesSchemaGroups) {
   EXPECT_EQ(projectedMap.groupAt(1).groupId, HybridFlatMap::kDefaultGroupId);
 
   const auto configuredProjection = buildProjectedNimbleType(
-      schema.get(), makeSubfields({"features[\"configured\"]"}));
+      schema.get(), makeSubfields({"features[\"configured\"]"}), &schemaPool());
   const auto& configuredMap =
       configuredProjection.nimbleType->asRow().childAt(0)->asHybridFlatMap();
   ASSERT_EQ(configuredMap.groupCount(), 1);
@@ -1782,36 +2340,40 @@ TEST(SchemaUtilsTest, hybridFlatMapProjectionUsesSchemaGroups) {
       configuredMap.groupAt(0).groupKeys,
       (std::vector<std::string>{"configured"}));
   NIMBLE_ASSERT_THROW(
-      buildProjectedNimbleType(schema.get(), makeSubfields({"features[\"\"]"})),
+      buildProjectedNimbleType(
+          schema.get(), makeSubfields({"features[\"\"]"}), &schemaPool()),
       "Hybrid FlatMap key projection cannot use an empty key");
   NIMBLE_ASSERT_THROW(
       buildProjectedNimbleType(
-          schema.get(), makeSubfields({"features[\"configured\"].nested"})),
+          schema.get(),
+          makeSubfields({"features[\"configured\"].nested"}),
+          &schemaPool()),
       "Nested projection inside hybrid FlatMap key 'configured' is not supported");
 }
 
 TEST(SchemaUtilsTest, hybridFlatMapProjectionNumbersFollowingColumn) {
-  SchemaBuilder schemaBuilder;
+  SchemaBuilder schemaBuilder{&schemaPool()};
   auto root = schemaBuilder.createRowTypeBuilder(2);
   auto features = schemaBuilder.createHybridFlatMapTypeBuilder(
       ScalarKind::String, HybridFlatMap::KeyPresenceMode::kBitmap);
+  const std::vector<std::string> groupKeys{"configured"};
   features->addGroup(
-      0,
-      {"configured"},
-      schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
+      0, groupKeys, schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
   features->addGroup(
       HybridFlatMap::kDefaultGroupId,
-      {},
+      kNoGroupKeys,
       schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
   root->addChild("features", features);
   root->addChild(
       "id", schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
-  const auto schema = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+  const auto schema =
+      SchemaReader::getSchema(schemaBuilder.schemaNodes(), &schemaPool());
   std::vector<Subfield> subfields;
   subfields.emplace_back("features[\"configured\"]");
   subfields.emplace_back("id");
 
-  const auto projection = buildProjectedNimbleType(schema.get(), subfields);
+  const auto projection =
+      buildProjectedNimbleType(schema.get(), subfields, &schemaPool());
 
   // A projected descriptor offset indexes projection.streamOffsets. The final
   // Hybrid FlatMap shape is built before the following column, so the latter
@@ -1834,26 +2396,30 @@ TEST(SchemaUtilsTest, hybridFlatMapProjectionNumbersFollowingColumn) {
   EXPECT_EQ(projectedMap.groupAt(0).keyPresenceDescriptor.offset(), 3);
   EXPECT_EQ(projectedMap.groupAt(0).inMapDescriptor.offset(), 4);
   EXPECT_EQ(projection.streamOffsets.size(), 6);
-  EXPECT_EQ(
-      projection.rowOrFlatMapNullStreams.size(),
-      projection.streamOffsets.size());
+  EXPECT_EQ(projection.barrierStreams.size(), projection.streamOffsets.size());
 }
 
 TEST(SchemaUtilsTest, hybridFlatMapEmptyDefaultNumbersFollowingColumn) {
-  SchemaBuilder schemaBuilder;
+  SchemaBuilder schemaBuilder{&schemaPool()};
   auto root = schemaBuilder.createRowTypeBuilder(2);
   auto features = schemaBuilder.createHybridFlatMapTypeBuilder(
       ScalarKind::String, HybridFlatMap::KeyPresenceMode::kBitmap);
-  features->addGroup(0, {"configured"}, makeAllKindValueType(schemaBuilder));
+  const std::vector<std::string> groupKeys{"configured"};
+  features->addGroup(0, groupKeys, makeAllKindValueType(schemaBuilder));
   features->addGroup(
-      HybridFlatMap::kDefaultGroupId, {}, makeAllKindValueType(schemaBuilder));
+      HybridFlatMap::kDefaultGroupId,
+      kNoGroupKeys,
+      makeAllKindValueType(schemaBuilder));
   root->addChild("features", features);
   root->addChild(
       "id", schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
-  const auto schema = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+  const auto schema =
+      SchemaReader::getSchema(schemaBuilder.schemaNodes(), &schemaPool());
 
   const auto projection = buildProjectedNimbleType(
-      schema.get(), makeSubfields({"features[\"absent\"]", "id"}));
+      schema.get(),
+      makeSubfields({"features[\"absent\"]", "id"}),
+      &schemaPool());
 
   // The keyless Default group needs one placeholder for each value stream, then
   // one each for key presence and in-map. A wrong count would shift the
@@ -1871,14 +2437,20 @@ TEST(SchemaUtilsTest, hybridFlatMapEmptyDefaultNumbersFollowingColumn) {
   EXPECT_EQ(projection.streamOffsets, expectedStreamOffsets);
   EXPECT_EQ(
       projection.streamOffsets.size(),
-      schemaNodes(*projection.nimbleType).size());
+      schemaNodes(*projection.nimbleType, &schemaPool()).size());
 
   std::vector<bool> expectedBarriers(expectedStreamOffsets.size(), false);
   expectedBarriers[0] = true;
   expectedBarriers[1] = true;
   expectedBarriers[2] = true;
+  // The placeholder offsets and lengths of offset_array and sliding_map are
+  // barrier streams.
+  expectedBarriers[8] = true;
+  expectedBarriers[9] = true;
+  expectedBarriers[14] = true;
+  expectedBarriers[15] = true;
   expectedBarriers[2 + kNumValueStreams] = true;
-  EXPECT_EQ(projection.rowOrFlatMapNullStreams, expectedBarriers);
+  EXPECT_EQ(projection.barrierStreams, expectedBarriers);
 
   const auto& projectedRoot = projection.nimbleType->asRow();
   const auto& projectedMap = projectedRoot.childAt(0)->asHybridFlatMap();
@@ -1894,17 +2466,16 @@ TEST(SchemaUtilsTest, hybridFlatMapEmptyDefaultNumbersFollowingColumn) {
 }
 
 TEST(SchemaUtilsTest, hybridFlatMapProjectionNumbersFollowingFlatMap) {
-  SchemaBuilder schemaBuilder;
+  SchemaBuilder schemaBuilder{&schemaPool()};
   auto root = schemaBuilder.createRowTypeBuilder(2);
   auto features = schemaBuilder.createHybridFlatMapTypeBuilder(
       ScalarKind::String, HybridFlatMap::KeyPresenceMode::kBitmap);
+  const std::vector<std::string> groupKeys{"configured"};
   features->addGroup(
-      0,
-      {"configured"},
-      schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
+      0, groupKeys, schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
   features->addGroup(
       HybridFlatMap::kDefaultGroupId,
-      {},
+      kNoGroupKeys,
       schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
   root->addChild("features", features);
   auto flatMap = schemaBuilder.createFlatMapTypeBuilder(ScalarKind::String);
@@ -1913,12 +2484,14 @@ TEST(SchemaUtilsTest, hybridFlatMapProjectionNumbersFollowingFlatMap) {
   flatMap->addChild(
       "b", schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
   root->addChild("fm", flatMap);
-  const auto schema = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+  const auto schema =
+      SchemaReader::getSchema(schemaBuilder.schemaNodes(), &schemaPool());
   std::vector<Subfield> subfields;
   subfields.emplace_back("features[\"configured\"]");
   subfields.emplace_back("fm[\"a\"]");
 
-  const auto projection = buildProjectedNimbleType(schema.get(), subfields);
+  const auto projection =
+      buildProjectedNimbleType(schema.get(), subfields, &schemaPool());
 
   // A FlatMap carries an in-map descriptor per key alongside its nulls stream,
   // so it verifies every following descriptor is allocated after the HFM.
@@ -1933,32 +2506,35 @@ TEST(SchemaUtilsTest, hybridFlatMapProjectionNumbersFollowingFlatMap) {
 }
 
 TEST(SchemaUtilsTest, hybridFlatMapProjectionNumbersMultipleHybridColumns) {
-  SchemaBuilder schemaBuilder;
+  SchemaBuilder schemaBuilder{&schemaPool()};
   auto root = schemaBuilder.createRowTypeBuilder(3);
-  const auto addHybrid = [&](std::string_view name) {
+  const auto addHybrid = [&](std::string_view name,
+                             const std::vector<std::string>& groupKeys) {
     auto map = schemaBuilder.createHybridFlatMapTypeBuilder(
         ScalarKind::String, HybridFlatMap::KeyPresenceMode::kBitmap);
     map->addGroup(
-        0,
-        {std::string{name} + "_key"},
-        schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
+        0, groupKeys, schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
     map->addGroup(
         HybridFlatMap::kDefaultGroupId,
-        {},
+        kNoGroupKeys,
         schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
     root->addChild(std::string{name}, map);
   };
-  addHybrid("first");
-  addHybrid("second");
+  const std::vector<std::string> firstGroupKeys{"first_key"};
+  const std::vector<std::string> secondGroupKeys{"second_key"};
+  addHybrid("first", firstGroupKeys);
+  addHybrid("second", secondGroupKeys);
   root->addChild(
       "id", schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
-  const auto schema = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+  const auto schema =
+      SchemaReader::getSchema(schemaBuilder.schemaNodes(), &schemaPool());
   std::vector<Subfield> subfields;
   subfields.emplace_back("first[\"first_key\"]");
   subfields.emplace_back("second[\"second_key\"]");
   subfields.emplace_back("id");
 
-  const auto projection = buildProjectedNimbleType(schema.get(), subfields);
+  const auto projection =
+      buildProjectedNimbleType(schema.get(), subfields, &schemaPool());
 
   // Each selected HFM is built with its final stream count before the next
   // column, so the second HFM and trailing scalar receive cumulative offsets.
@@ -1972,17 +2548,16 @@ TEST(SchemaUtilsTest, hybridFlatMapProjectionNumbersMultipleHybridColumns) {
 }
 
 TEST(SchemaUtilsTest, hybridFlatMapProjectionNumbersFollowingNestedRow) {
-  SchemaBuilder schemaBuilder;
+  SchemaBuilder schemaBuilder{&schemaPool()};
   auto root = schemaBuilder.createRowTypeBuilder(2);
   auto features = schemaBuilder.createHybridFlatMapTypeBuilder(
       ScalarKind::String, HybridFlatMap::KeyPresenceMode::kBitmap);
+  const std::vector<std::string> groupKeys{"configured"};
   features->addGroup(
-      0,
-      {"configured"},
-      schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
+      0, groupKeys, schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
   features->addGroup(
       HybridFlatMap::kDefaultGroupId,
-      {},
+      kNoGroupKeys,
       schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
   root->addChild("features", features);
   auto nested = schemaBuilder.createRowTypeBuilder(2);
@@ -1992,12 +2567,14 @@ TEST(SchemaUtilsTest, hybridFlatMapProjectionNumbersFollowingNestedRow) {
   array->setChildren(schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
   nested->addChild("array", array);
   root->addChild("nested", nested);
-  const auto schema = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+  const auto schema =
+      SchemaReader::getSchema(schemaBuilder.schemaNodes(), &schemaPool());
   std::vector<Subfield> subfields;
   subfields.emplace_back("features[\"configured\"]");
   subfields.emplace_back("nested");
 
-  const auto projection = buildProjectedNimbleType(schema.get(), subfields);
+  const auto projection =
+      buildProjectedNimbleType(schema.get(), subfields, &schemaPool());
 
   // The following nested subtree is allocated contiguously after the HFM.
   const auto& projectedNested =
@@ -2013,26 +2590,28 @@ TEST(SchemaUtilsTest, hybridFlatMapProjectionNumbersFollowingNestedRow) {
 }
 
 TEST(SchemaUtilsTest, hybridFlatMapProjectionNumbersFollowingArrayWithOffsets) {
-  SchemaBuilder schemaBuilder;
+  SchemaBuilder schemaBuilder{&schemaPool()};
   auto root = schemaBuilder.createRowTypeBuilder(2);
   auto features = schemaBuilder.createHybridFlatMapTypeBuilder(
       ScalarKind::String, HybridFlatMap::KeyPresenceMode::kBitmap);
+  const std::vector<std::string> groupKeys{"configured"};
   features->addGroup(
-      0,
-      {"configured"},
-      schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
+      0, groupKeys, schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
   features->addGroup(
       HybridFlatMap::kDefaultGroupId,
-      {},
+      kNoGroupKeys,
       schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
   root->addChild("features", features);
   auto array = schemaBuilder.createArrayWithOffsetsTypeBuilder();
   array->setChildren(schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
   root->addChild("array", array);
-  const auto schema = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+  const auto schema =
+      SchemaReader::getSchema(schemaBuilder.schemaNodes(), &schemaPool());
 
   const auto projection = buildProjectedNimbleType(
-      schema.get(), makeSubfields({"features[\"configured\"]", "array"}));
+      schema.get(),
+      makeSubfields({"features[\"configured\"]", "array"}),
+      &schemaPool());
 
   const auto& projectedArray =
       projection.nimbleType->asRow().childAt(1)->asArrayWithOffsets();
@@ -2044,7 +2623,7 @@ TEST(SchemaUtilsTest, hybridFlatMapProjectionNumbersFollowingArrayWithOffsets) {
 }
 
 TEST(SchemaUtilsTest, hybridFlatMapConvertsToVeloxMap) {
-  SchemaBuilder builder;
+  SchemaBuilder builder{&schemaPool()};
   const auto makeValue = [&]() {
     auto array = builder.createArrayTypeBuilder();
     array->setChildren(builder.createScalarTypeBuilder(ScalarKind::String));
@@ -2052,10 +2631,13 @@ TEST(SchemaUtilsTest, hybridFlatMapConvertsToVeloxMap) {
   };
   auto hybridMap = builder.createHybridFlatMapTypeBuilder(
       ScalarKind::Int32, HybridFlatMap::KeyPresenceMode::kBitmap);
-  hybridMap->addGroup(0, {"1"}, makeValue());
-  hybridMap->addGroup(HybridFlatMap::kDefaultGroupId, {}, makeValue());
+  const std::vector<std::string> groupKeys{"1"};
+  hybridMap->addGroup(0, groupKeys, makeValue());
+  hybridMap->addGroup(
+      HybridFlatMap::kDefaultGroupId, kNoGroupKeys, makeValue());
 
-  const auto schema = SchemaReader::getSchema(builder.schemaNodes());
+  const auto schema =
+      SchemaReader::getSchema(builder.schemaNodes(), &schemaPool());
   const auto veloxType = convertToVeloxType(*schema);
   ASSERT_EQ(veloxType->kind(), velox::TypeKind::MAP);
   EXPECT_EQ(veloxType->asMap().keyType()->kind(), velox::TypeKind::INTEGER);
@@ -2106,12 +2688,13 @@ TEST(SchemaUtilsTest, projectionEncodingHintsSlidingWindowMap) {
   EXPECT_EQ(root.childAt(1)->kind(), Kind::SlidingWindowMap);
 
   // Walker visits: outer-Row.nulls (5), id Scalar (0), dedup_map offsets (3),
-  // lengths (4), keys (1), values (2).
+  // lengths (4), keys (1), values (2). The offsets and lengths of the
+  // SlidingWindowMap are barrier streams.
   EXPECT_EQ(
       projection.streamOffsets, std::vector<uint32_t>({5, 0, 3, 4, 1, 2}));
   EXPECT_EQ(
-      projection.rowOrFlatMapNullStreams,
-      std::vector<bool>({true, false, false, false, false, false}));
+      projection.barrierStreams,
+      std::vector<bool>({true, false, true, true, false, false}));
 }
 
 TEST(SchemaUtilsTest, projectionEncodingHintsMixed) {
@@ -2182,16 +2765,18 @@ TEST(SchemaUtilsTest, projectionEncodingHintsMixed) {
       projection.streamOffsets,
       std::vector<uint32_t>(
           {9, 0, 2, 3, 1, 6, 7, 4, 5, 8, 10, 11, UINT32_MAX, UINT32_MAX}));
+  // Barrier streams: the Row and FlatMap nulls, and the offsets and lengths of
+  // the ArrayWithOffsets and the SlidingWindowMap.
   EXPECT_EQ(
-      projection.rowOrFlatMapNullStreams,
+      projection.barrierStreams,
       std::vector<bool>(
           {true,
            false,
+           true,
+           true,
            false,
-           false,
-           false,
-           false,
-           false,
+           true,
+           true,
            false,
            false,
            true,
@@ -2199,6 +2784,78 @@ TEST(SchemaUtilsTest, projectionEncodingHintsMixed) {
            false,
            false,
            false}));
+}
+
+TEST(SchemaUtilsTest, projectionEncodingHintsFlatMapValues) {
+  // A writer column in flatMapColumns and dictionaryArrayColumns stores the
+  // array of every key as ArrayWithOffsets, and one in flatMapColumns and
+  // deduplicatedMapColumns stores the map of every key as SlidingWindowMap.
+  // The projection keeps these value kinds for present and missing keys, so
+  // its schema has one stream for every projected source stream.
+  SchemaBuilder schemaBuilder;
+  test::FlatMapChildAdder idListsAdder;
+  test::FlatMapChildAdder scoreMapsAdder;
+  NIMBLE_SCHEMA(
+      schemaBuilder,
+      NIMBLE_ROW({
+          {"id_lists",
+           NIMBLE_FLATMAP(
+               Int32, NIMBLE_OFFSETARRAY(NIMBLE_BIGINT()), idListsAdder)},
+          {"score_maps",
+           NIMBLE_FLATMAP(
+               Int32,
+               NIMBLE_SLIDINGWINDOWMAP(NIMBLE_INTEGER(), NIMBLE_REAL()),
+               scoreMapsAdder)},
+      }));
+  idListsAdder.addChild("1");
+  scoreMapsAdder.addChild("2");
+  const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+
+  const auto projection = buildProjectedNimbleType(
+      source.get(),
+      makeSubfields({"id_lists[1]", "id_lists[3]", "score_maps[2]"}));
+
+  const auto& root = projection.nimbleType->asRow();
+  ASSERT_EQ(root.childrenCount(), 2);
+  const auto& idLists = root.childAt(0)->asFlatMap();
+  ASSERT_EQ(idLists.childrenCount(), 2);
+  EXPECT_EQ(idLists.nameAt(0), "1");
+  EXPECT_EQ(idLists.childAt(0)->kind(), Kind::ArrayWithOffsets);
+  EXPECT_EQ(idLists.nameAt(1), "3");
+  EXPECT_EQ(idLists.childAt(1)->kind(), Kind::ArrayWithOffsets);
+  const auto& scoreMaps = root.childAt(1)->asFlatMap();
+  ASSERT_EQ(scoreMaps.childrenCount(), 1);
+  EXPECT_EQ(scoreMaps.childAt(0)->kind(), Kind::SlidingWindowMap);
+
+  const auto& sourceRoot = source->asRow();
+  const auto& sourceIdLists = sourceRoot.childAt(0)->asFlatMap();
+  const auto& sourceIdList = sourceIdLists.childAt(0)->asArrayWithOffsets();
+  const auto& sourceScoreMaps = sourceRoot.childAt(1)->asFlatMap();
+  const auto& sourceScoreMap = sourceScoreMaps.childAt(0)->asSlidingWindowMap();
+  EXPECT_THAT(
+      projection.streamOffsets,
+      ElementsAre(
+          sourceRoot.nullsDescriptor().offset(),
+          sourceIdLists.nullsDescriptor().offset(),
+          sourceIdList.offsetsDescriptor().offset(),
+          sourceIdList.lengthsDescriptor().offset(),
+          sourceIdList.elements()->asScalar().scalarDescriptor().offset(),
+          sourceIdLists.inMapDescriptorAt(0).offset(),
+          // Missing key 3: offsets, lengths, elements, and in-map.
+          UINT32_MAX,
+          UINT32_MAX,
+          UINT32_MAX,
+          UINT32_MAX,
+          sourceScoreMaps.nullsDescriptor().offset(),
+          sourceScoreMap.offsetsDescriptor().offset(),
+          sourceScoreMap.lengthsDescriptor().offset(),
+          sourceScoreMap.keys()->asScalar().scalarDescriptor().offset(),
+          sourceScoreMap.values()->asScalar().scalarDescriptor().offset(),
+          sourceScoreMaps.inMapDescriptorAt(0).offset()));
+  EXPECT_EQ(
+      projectionStreamOffsets(*projection.nimbleType, /*stringStreams=*/nullptr)
+          .size(),
+      projection.streamOffsets.size());
 }
 
 TEST(SchemaUtilsTest, projectionEmptySubfieldsFails) {

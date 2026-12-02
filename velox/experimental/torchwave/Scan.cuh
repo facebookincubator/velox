@@ -60,6 +60,10 @@ __device__ T reduce(T input, Func func, void* temp) {
     warpResult =
         facebook::velox::wave::WarpReduce<T, kNumWarps>().reduce(val, func);
   }
+  // The first warp is still reading 'temp' when the others leave. A caller
+  // that reduces again in a loop would otherwise have its other warps store
+  // their next partials over the ones being read.
+  __syncthreads();
   return warpResult;
 }
 
@@ -435,6 +439,35 @@ __device__ void scanRows(
   }
   TIn* in = storage<TIn>(input);
   TOut* out = storage<TOut>(output);
+  if constexpr (kSumOnly) {
+    // A row of up to kWarpRowMax elements is summed by one warp, rows striding
+    // over the op's warps, as any_rows does. A block per row would run one
+    // block-wide scan per row, which dominates when there are many short rows
+    // and few blocks.
+    constexpr uint32_t kWarpRowMax = 1024;
+    if (size <= kWarpRowMax) {
+      const uint32_t lane = threadIdx.x & 31;
+      const int64_t warpsPerBlock = blockDim.x / 32;
+      for (int64_t row = block.blockInOp * warpsPerBlock + threadIdx.x / 32;
+           row < numRows;
+           row += block.numBlocksInOp * warpsPerBlock) {
+        TOut sum = 0;
+        for (uint32_t i = lane; i < size; i += 32) {
+          sum += static_cast<TOut>(in[rowOffset(input, lastDim, row, i)]);
+        }
+        for (int32_t offset = 16; offset > 0; offset /= 2) {
+          sum += __shfl_xor_sync(0xffffffff, sum, offset);
+        }
+        if (lane == 0) {
+          const int64_t outLast = output->dims[lastDim - 1];
+          out[rowOffset(output, lastDim - 1, row / outLast, row % outLast)] =
+              sum;
+        }
+      }
+      __syncthreads();
+      return;
+    }
+  }
   for (int64_t row = block.blockInOp; row < numRows;
        row += block.numBlocksInOp) {
     if (threadIdx.x == 0) {
@@ -641,6 +674,133 @@ __device__ void min_rows(
             values, lastDim - 1, row / outLast, row % outLast)] = best;
         storage<int64_t>(indices)[rowOffset(
             indices, lastDim - 1, row / outLast, row % outLast)] = bestIdx;
+      }
+    }
+    __syncthreads();
+  }
+}
+
+// Whether key 'a' sorts before 'b': ascending puts NaN last, descending
+// first, as aten's sort.
+template <bool kDescending, typename T>
+__device__ inline bool sortKeyBefore(T a, T b) {
+  if constexpr (kDescending) {
+    return a > b;
+  } else {
+    return a < b;
+  }
+}
+
+template <bool kDescending>
+__device__ inline bool sortKeyBefore(float a, float b) {
+  return kDescending ? (isnan(a) && !isnan(b)) || a > b
+                     : (!isnan(a) && isnan(b)) || a < b;
+}
+
+template <bool kDescending>
+__device__ inline bool sortKeyBefore(double a, double b) {
+  return kDescending ? (isnan(a) && !isnan(b)) || a > b
+                     : (!isnan(a) && isnan(b)) || a < b;
+}
+
+// sort(input, dim=-1) of an input of rank 2 or more: each row's values in
+// order and their indices in the row. A block takes whole rows, rows striding
+// over the op's blocks, and bitonic-sorts a row's (key, index) pairs in the
+// kernel's dynamic shared memory, padded to a power of two with entries that
+// sort last. Ordering equal keys by index makes the sort stable, as aten's
+// radix sort of rows is. The launch provides room for 'kMaxRow' pairs: the
+// row length rounded up but at least a few hundred, or the cap when the data
+// decides the length.
+template <int32_t kBlockSize, typename T, int32_t kDescending, int32_t kMaxRow>
+__device__ void
+sort_rows(Tensor* input, Tensor* values, Tensor* indices, BlockInfo& block) {
+  extern __shared__ int64_t sortShared[];
+  const int32_t lastDim = input->rank - 1;
+  const int32_t size = input->dims[lastDim];
+  int64_t numRows = 1;
+  for (int32_t d = 0; d < lastDim; ++d) {
+    numRows *= input->dims[d];
+  }
+  // A row length only the data decides is bounded by the room the launch
+  // has; a longer row cannot be sorted here.
+  if (size > kMaxRow) {
+    if (kernelError(block, __LINE__)) {
+      block.debugInfo->line = __LINE__;
+      block.debugInfo->extra[0] = size;
+      block.debugInfo->extra[1] = kMaxRow;
+      SET_MSG(block.debugInfo, "Sort row too long\0");
+    }
+    return;
+  }
+  int32_t padShift = 0;
+  while ((1 << padShift) < size) {
+    ++padShift;
+  }
+  const int32_t padded = 1 << padShift;
+  // Short rows are sorted several at a time, one group of 'padded' entries
+  // per row, so that a block's threads have work.
+  const int32_t passEntries =
+      max(padded, min(static_cast<int32_t>(blockDim.x), kMaxRow));
+  const int32_t rowsPerPass = passEntries >> padShift;
+  T* keys = reinterpret_cast<T*>(sortShared);
+  int32_t* positions = reinterpret_cast<int32_t*>(
+      reinterpret_cast<char*>(sortShared) + kMaxRow * sizeof(int64_t));
+  const T* in = storage<T>(input);
+  // Another op of the block may have used the same memory before.
+  __syncthreads();
+  for (int64_t firstRow = block.blockInOp * static_cast<int64_t>(rowsPerPass);
+       firstRow < numRows;
+       firstRow += static_cast<int64_t>(block.numBlocksInOp) * rowsPerPass) {
+    for (auto e = threadIdx.x; e < passEntries; e += blockDim.x) {
+      const int32_t i = e & (padded - 1);
+      const int64_t row = firstRow + (e >> padShift);
+      if (i < size && row < numRows) {
+        keys[e] = in[rowOffset(input, lastDim, row, i)];
+      }
+      positions[e] = i;
+    }
+    __syncthreads();
+    for (int32_t k = 2; k <= padded; k <<= 1) {
+      for (int32_t j = k >> 1; j > 0; j >>= 1) {
+        for (auto e = threadIdx.x; e < passEntries; e += blockDim.x) {
+          const int32_t other = e ^ j;
+          if (other <= e) {
+            continue;
+          }
+          const int32_t i = e & (padded - 1);
+          const int32_t pi = positions[e];
+          const int32_t po = positions[other];
+          // Whether the pair at 'other' sorts before the one at 'e'. The
+          // entries of a row past the end of the data are never read.
+          bool otherFirst;
+          if (pi >= size || po >= size) {
+            otherFirst = po < pi;
+          } else if (sortKeyBefore<kDescending != 0>(keys[other], keys[e])) {
+            otherFirst = true;
+          } else if (sortKeyBefore<kDescending != 0>(keys[e], keys[other])) {
+            otherFirst = false;
+          } else {
+            otherFirst = po < pi;
+          }
+          if (otherFirst == ((i & k) == 0)) {
+            // A padding entry's key is never read.
+            const T key = keys[e];
+            keys[e] = keys[other];
+            keys[other] = key;
+            positions[e] = po;
+            positions[other] = pi;
+          }
+        }
+        __syncthreads();
+      }
+    }
+    for (auto e = threadIdx.x; e < passEntries; e += blockDim.x) {
+      const int32_t i = e & (padded - 1);
+      const int64_t row = firstRow + (e >> padShift);
+      if (i < size && row < numRows) {
+        storage<T>(values)[rowOffset(values, lastDim, row, i)] = keys[e];
+        storage<int64_t>(indices)[rowOffset(indices, lastDim, row, i)] =
+            positions[e];
       }
     }
     __syncthreads();
@@ -1028,7 +1188,7 @@ __device__ void repeat_interleave_bcast_head(
   // repeatInterleaveFinalReserve refuses a 'total' at INT32_MAX on the host.
   const int64_t totalSum = static_cast<int64_t>(segments) * repeatCount;
   if (totalSum > INT32_MAX && block.blockInOp == 0 && threadIdx.x == 0 &&
-      block.debugInfo) {
+      kernelError(block, __LINE__)) {
     block.debugInfo->line = __LINE__;
     block.debugInfo->extra[0] = segments;
     block.debugInfo->extra[1] = repeatCount;

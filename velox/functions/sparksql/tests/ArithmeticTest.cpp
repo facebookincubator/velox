@@ -18,6 +18,7 @@
 #include <limits>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 namespace facebook::velox::functions::sparksql::test {
@@ -25,6 +26,12 @@ namespace {
 
 class PmodTest : public SparkFunctionBaseTest {
  protected:
+  void setAnsi(bool enabled) {
+    queryCtx_->testingOverrideConfigUnsafe(
+        {{SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled),
+          enabled ? "true" : "false"}});
+  }
+
   template <typename T>
   std::optional<T> pmod(std::optional<T> a, std::optional<T> n) {
     return evaluateOnce<T>("pmod(c0, c1)", a, n);
@@ -40,7 +47,11 @@ TEST_F(PmodTest, int8) {
   EXPECT_EQ(std::nullopt, pmod<int8_t>(std::nullopt, 3));
   EXPECT_EQ(INT8_MAX, pmod<int8_t>(INT8_MAX, INT8_MIN));
   EXPECT_EQ(INT8_MAX - 1, pmod<int8_t>(INT8_MIN, INT8_MAX));
-  EXPECT_EQ(0, pmod<int64_t>(INT8_MIN, -1));
+  EXPECT_EQ(0, pmod<int8_t>(INT8_MIN, -1));
+  EXPECT_EQ(-1, pmod<int8_t>(-1, INT8_MIN));
+
+  setAnsi(true);
+  VELOX_ASSERT_THROW(pmod<int8_t>(1, 0), "Division by zero");
 }
 
 TEST_F(PmodTest, int16) {
@@ -50,7 +61,11 @@ TEST_F(PmodTest, int16) {
   EXPECT_EQ(-8, pmod<int16_t>(-1052, -12));
   EXPECT_EQ(INT16_MAX, pmod<int16_t>(INT16_MAX, INT16_MIN));
   EXPECT_EQ(INT16_MAX - 1, pmod<int16_t>(INT16_MIN, INT16_MAX));
-  EXPECT_EQ(0, pmod<int64_t>(INT16_MIN, -1));
+  EXPECT_EQ(0, pmod<int16_t>(INT16_MIN, -1));
+  EXPECT_EQ(-1, pmod<int16_t>(-1, INT16_MIN));
+
+  setAnsi(true);
+  VELOX_ASSERT_THROW(pmod<int16_t>(1, 0), "Division by zero");
 }
 
 TEST_F(PmodTest, int32) {
@@ -60,7 +75,13 @@ TEST_F(PmodTest, int32) {
   EXPECT_EQ(-11, pmod<int32_t>(-15181535, -12));
   EXPECT_EQ(INT32_MAX, pmod<int32_t>(INT32_MAX, INT32_MIN));
   EXPECT_EQ(INT32_MAX - 1, pmod<int32_t>(INT32_MIN, INT32_MAX));
-  EXPECT_EQ(0, pmod<int64_t>(INT32_MIN, -1));
+  EXPECT_EQ(0, pmod<int32_t>(INT32_MIN, -1));
+  EXPECT_EQ(INT32_MAX, pmod<int32_t>(-1, INT32_MIN));
+
+  setAnsi(true);
+  EXPECT_EQ(INT32_MAX, pmod<int32_t>(-1, INT32_MIN));
+  VELOX_ASSERT_THROW(pmod<int32_t>(1, 0), "Division by zero");
+  EXPECT_EQ(std::nullopt, pmod<int32_t>(std::nullopt, 0));
 }
 
 TEST_F(PmodTest, int64) {
@@ -71,13 +92,29 @@ TEST_F(PmodTest, int64) {
   EXPECT_EQ(INT64_MAX, pmod<int64_t>(INT64_MAX, INT64_MIN));
   EXPECT_EQ(INT64_MAX - 1, pmod<int64_t>(INT64_MIN, INT64_MAX));
   EXPECT_EQ(0, pmod<int64_t>(INT64_MIN, -1));
+  EXPECT_EQ(INT64_MAX, pmod<int64_t>(-1, INT64_MIN));
+
+  setAnsi(true);
+  EXPECT_EQ(INT64_MAX, pmod<int64_t>(-1, INT64_MIN));
+  VELOX_ASSERT_THROW(pmod<int64_t>(1, 0), "Division by zero");
 }
 
 TEST_F(PmodTest, float) {
   EXPECT_FLOAT_EQ(0.2, pmod<float>(0.5, 0.3).value());
   EXPECT_FLOAT_EQ(0.9, pmod<float>(-1.1, 2).value());
   EXPECT_EQ(std::nullopt, pmod<float>(2.14159, 0.0));
-  EXPECT_DOUBLE_EQ(0.1, pmod<double>(0.7, -0.3).value());
+  EXPECT_FLOAT_EQ(0x1.99999p-4f, pmod<float>(0.7f, -0.3f).value());
+  EXPECT_TRUE(std::signbit(pmod<float>(-0.0f, 3).value()));
+  EXPECT_TRUE(std::signbit(pmod<float>(-6, -3).value()));
+  EXPECT_FALSE(std::signbit(pmod<float>(6, -3).value()));
+  EXPECT_EQ(0, pmod<float>(0, std::numeric_limits<float>::infinity()));
+  EXPECT_TRUE(
+      std::isnan(
+          pmod<float>(-1, std::numeric_limits<float>::infinity()).value()));
+  EXPECT_EQ(1, pmod<float>(1, -std::numeric_limits<float>::infinity()).value());
+
+  setAnsi(true);
+  VELOX_ASSERT_THROW(pmod<float>(1, -0.0f), "Division by zero");
 }
 
 TEST_F(PmodTest, double) {
@@ -85,6 +122,18 @@ TEST_F(PmodTest, double) {
   EXPECT_DOUBLE_EQ(0.9, pmod<double>(-1.1, 2).value());
   EXPECT_EQ(std::nullopt, pmod<double>(2.14159, 0.0));
   EXPECT_DOUBLE_EQ(0.1, pmod<double>(0.7, -0.3).value());
+  EXPECT_TRUE(std::signbit(pmod<double>(-0.0, 3).value()));
+  EXPECT_TRUE(std::signbit(pmod<double>(-6, -3).value()));
+  EXPECT_FALSE(std::signbit(pmod<double>(6, -3).value()));
+  EXPECT_EQ(0, pmod<double>(0, std::numeric_limits<double>::infinity()));
+  EXPECT_TRUE(
+      std::isnan(
+          pmod<double>(-1, std::numeric_limits<double>::infinity()).value()));
+  EXPECT_EQ(
+      1, pmod<double>(1, -std::numeric_limits<double>::infinity()).value());
+
+  setAnsi(true);
+  VELOX_ASSERT_THROW(pmod<double>(1, -0.0), "Division by zero");
 }
 
 class RemainderTest : public SparkFunctionBaseTest {
@@ -276,16 +325,14 @@ class ArithmeticTest : public SparkFunctionBaseTest {
       const std::string& func,
       const std::optional<T> a,
       const std::optional<T> b,
-      const std::string& errorMessage) {
+      const std::string& errorMessage,
+      std::string_view errorCode = error_code::kInvalidArgument.c_str()) {
     auto res = evaluateOnce<T>(fmt::format("try({}(c0, c1))", func), a, b);
     ASSERT_TRUE(!res.has_value());
-    try {
-      evaluateOnce<T>(fmt::format("{}(c0, c1)", func), a, b);
-      FAIL() << "Expected an error";
-    } catch (const std::exception& e) {
-      ASSERT_TRUE(
-          std::string(e.what()).find(errorMessage) != std::string::npos);
-    }
+    VELOX_ASSERT_USER_THROW_CODE(
+        evaluateOnce<T>(fmt::format("{}(c0, c1)", func), a, b),
+        errorCode,
+        errorMessage);
   }
 
   template <typename T>
@@ -300,8 +347,10 @@ class ArithmeticTest : public SparkFunctionBaseTest {
   void assertErrorForCheckedDivide(
       const std::optional<T> a,
       const std::optional<T> b,
-      const std::string& errorMessage) {
-    assertErrorForCheckedArithmetic("checked_divide", a, b, errorMessage);
+      const std::string& errorMessage,
+      std::string_view errorCode = error_code::kInvalidArgument.c_str()) {
+    assertErrorForCheckedArithmetic(
+        "checked_divide", a, b, errorMessage, errorCode);
   }
 
   template <typename T>
@@ -577,6 +626,62 @@ TEST_F(CeilFloorTest, limits) {
   EXPECT_EQ(std::nullopt, floor<int64_t>(std::nullopt));
 }
 
+TEST_F(CeilFloorTest, ansiOverflow) {
+  queryCtx_->testingOverrideConfigUnsafe(
+      {{SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled), "true"}});
+  constexpr auto kInt64Max = std::numeric_limits<int64_t>::max();
+  constexpr auto kInt64Min = std::numeric_limits<int64_t>::min();
+  constexpr auto kInfinity = std::numeric_limits<double>::infinity();
+
+  // Values in the BIGINT range are unchanged.
+  EXPECT_EQ(3, ceil<double>(2.878));
+  EXPECT_EQ(2, floor<double>(2.878));
+  EXPECT_EQ(-2, ceil<double>(-2.878));
+  EXPECT_EQ(-3, floor<double>(-2.878));
+  EXPECT_EQ(kInt64Min, floor<double>(-9223372036854775808.0));
+  EXPECT_EQ(kInt64Min, ceil<double>(-9223372036854775808.0));
+  EXPECT_EQ(std::nullopt, ceil<double>(std::nullopt));
+  EXPECT_EQ(std::nullopt, floor<double>(std::nullopt));
+
+  // BIGINT input cannot overflow.
+  EXPECT_EQ(kInt64Max, ceil<int64_t>(kInt64Max));
+  EXPECT_EQ(kInt64Min, floor<int64_t>(kInt64Min));
+
+  // NaN is not an overflow in Spark: it maps to 0.
+  EXPECT_EQ(0, ceil<double>(std::numeric_limits<double>::quiet_NaN()));
+  EXPECT_EQ(0, floor<double>(std::numeric_limits<double>::quiet_NaN()));
+
+  // Values outside the BIGINT range throw instead of saturating.
+  VELOX_ASSERT_USER_THROW(
+      ceil<double>(1e30), "Arithmetic overflow: ceil(1e+30)");
+  VELOX_ASSERT_USER_THROW(
+      floor<double>(1e30), "Arithmetic overflow: floor(1e+30)");
+  VELOX_ASSERT_USER_THROW(
+      ceil<double>(-1e30), "Arithmetic overflow: ceil(-1e+30)");
+  VELOX_ASSERT_USER_THROW(
+      floor<double>(-1e30), "Arithmetic overflow: floor(-1e+30)");
+  VELOX_ASSERT_USER_THROW(
+      ceil<double>(kInfinity), "Arithmetic overflow: ceil(inf)");
+  VELOX_ASSERT_USER_THROW(
+      floor<double>(-kInfinity), "Arithmetic overflow: floor(-inf)");
+  // 2^63 is the smallest double above the BIGINT range, like Spark's
+  // `value >= Long.MaxValue.toDouble`.
+  VELOX_ASSERT_USER_THROW(
+      ceil<double>(9223372036854775808.0),
+      "Arithmetic overflow: ceil(9.223372036854776e+18)");
+  VELOX_ASSERT_USER_THROW(
+      floor<double>(9223372036854775808.0),
+      "Arithmetic overflow: floor(9.223372036854776e+18)");
+
+  // try() turns the error into NULL.
+  EXPECT_EQ(
+      std::nullopt,
+      evaluateOnce<int64_t>("try(ceil(c0))", std::optional<double>(1e30)));
+  EXPECT_EQ(
+      std::nullopt,
+      evaluateOnce<int64_t>("try(floor(c0))", std::optional<double>(-1e30)));
+}
+
 TEST_F(ArithmeticTest, sinh) {
   const auto sinh = [&](std::optional<double> a) {
     return evaluateOnce<double>("sinh(c0)", a);
@@ -836,6 +941,7 @@ TEST_F(ArithmeticTest, hexWithVarbinaryAndVarchar) {
 
 TEST_F(ArithmeticTest, widthBucket) {
   constexpr int64_t kMaxInt64 = std::numeric_limits<int64_t>::max();
+  constexpr int64_t kMinInt64 = std::numeric_limits<int64_t>::min();
 
   const auto widthBucket = [&](std::optional<double> value,
                                std::optional<double> min,
@@ -859,6 +965,16 @@ TEST_F(ArithmeticTest, widthBucket) {
 
   // max - min + 1 > Long.MaxValue
   EXPECT_EQ(widthBucket(5.3, 0, 9223372036854775807, 10), 1);
+
+  // Intermediate arithmetic overflows to NaN. Spark converts NaN to zero
+  // before adding one.
+  EXPECT_EQ(1, widthBucket(0, -1e308, 1e308, 10));
+  EXPECT_EQ(1, widthBucket(0, 1e308, -1e308, 10));
+
+  // Intermediate arithmetic overflows to infinity. Spark converts infinity
+  // to Long.MaxValue, then adding one wraps to Long.MinValue.
+  EXPECT_EQ(kMinInt64, widthBucket(-5e307, -1e308, 0, kMaxInt64 - 1));
+  EXPECT_EQ(kMinInt64, widthBucket(-5e307, 0, -1e308, kMaxInt64 - 1));
 
   // Cases to get null result.
   EXPECT_EQ(widthBucket(3.14, 0, 4, 0), std::nullopt);
@@ -973,7 +1089,12 @@ TEST_F(ArithmeticTest, tryArithmeticKeepsArgumentErrors) {
 }
 
 TEST_F(ArithmeticTest, checkedDivide) {
-  assertErrorForCheckedDivide<int32_t>(1, 0, "division by zero");
+  // Division by zero reports the Spark error condition as the error code.
+  // Overflow is not mapped to a Spark condition and keeps the default code.
+  assertErrorForCheckedDivide<int32_t>(
+      1, 0, "division by zero", spark_error_code::kDivideByZero);
+  assertErrorForCheckedDivide<double>(
+      1.0, 0.0, "division by zero", spark_error_code::kDivideByZero);
   assertErrorForCheckedDivide<int8_t>(
       INT8_MIN, -1, "Arithmetic overflow: -128 / -1");
   assertErrorForCheckedDivide<int16_t>(
@@ -984,6 +1105,17 @@ TEST_F(ArithmeticTest, checkedDivide) {
       INT64_MIN, -1, "Arithmetic overflow: -9223372036854775808 / -1");
   EXPECT_EQ(checkedDivide<float>(kInf, 1), kInf);
   EXPECT_EQ(checkedDivide<double>(kInfDouble, 1), kInfDouble);
+
+  // AND evaluates checked_divide with errors captured and raises the captured
+  // error when no other conjunct is false. The captured error keeps the code.
+  const std::optional<int32_t> one = 1;
+  const std::optional<int32_t> zero = 0;
+  const std::optional<bool> isTrue = true;
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluateOnce<bool>(
+          "equalto(checked_divide(c0, c1), c0) and c2", one, zero, isTrue),
+      spark_error_code::kDivideByZero,
+      "division by zero");
 }
 
 TEST_F(ArithmeticTest, checkedDiv) {

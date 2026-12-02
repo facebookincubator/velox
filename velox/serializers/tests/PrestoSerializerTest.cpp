@@ -16,15 +16,20 @@
 #include "velox/serializers/PrestoSerializer.h"
 #include <boost/random/uniform_int_distribution.hpp>
 #include <folly/Random.h>
+#include <folly/compression/Compression.h>
+#include <folly/io/IOBuf.h>
+#include <folly/lang/Bits.h>
 #include <gtest/gtest.h>
 #include <vector>
 #include "folly/synchronization/EventCount.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/ByteStream.h"
+#include "velox/common/testutil/OptionalEmpty.h"
 #include "velox/functions/prestosql/types/IPAddressType.h"
 #include "velox/functions/prestosql/types/IPPrefixType.h"
 #include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/serializers/PrestoBatchVectorSerializer.h"
+#include "velox/serializers/PrestoSerializerSerializationUtils.h"
 #include "velox/serializers/PrestoVectorLexer.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
@@ -130,6 +135,143 @@ class PrestoSerializerTest
     paramOptions.useMicrosecondPrecision = useMicrosecondPrecision;
 
     return paramOptions;
+  }
+
+  std::string serializeFlatMapPage(const std::vector<RowVectorPtr>& batches) {
+    const auto paramOptions = getParamSerdeOptions(nullptr);
+    StreamArena arena(pool_.get());
+    auto pageSerializer = serde_->createIterativeSerializer(
+        asRowType(batches[0]->type()),
+        batches[0]->size(),
+        &arena,
+        &paramOptions);
+    for (const auto& batch : batches) {
+      pageSerializer->append(batch);
+    }
+    const auto maxSize = pageSerializer->maxSerializedSize();
+    std::ostringstream out;
+    facebook::velox::serializer::presto::PrestoOutputStreamListener listener;
+    OStreamOutputStream output(&out, &listener);
+    pageSerializer->flush(&output);
+    if (paramOptions.compressionKind == common::CompressionKind_NONE) {
+      EXPECT_EQ(maxSize, out.str().size());
+    }
+    return out.str();
+  }
+
+  RowVectorPtr deserializeFlatMapPage(
+      const RowTypePtr& rowType,
+      const std::string& page) {
+    return deserialize(rowType, page, nullptr);
+  }
+
+  // Returns 'times' copies of the flat maps in the first column of 'data', one
+  // after the other.
+  RowVectorPtr repeatFlatMaps(const RowVectorPtr& data, int32_t times) {
+    const auto& flatMap = data->childAt(0);
+    const auto size = flatMap->size();
+    auto result =
+        BaseVector::createEmptyLike(flatMap.get(), size * times, pool());
+    for (auto i = 0; i < times; ++i) {
+      result->copy(flatMap.get(), i * size, 0, size);
+    }
+    return makeRowVector({result});
+  }
+
+  // Returns a flat map with keys 0 to 3 and values of 'valueType'. Key 0 is in
+  // every row, key 1 is in every row but each third, key 2 is in the same rows
+  // as key 1 and key 3 is in every row. Keys 2 and 3 have a null value in each
+  // fifth row. Each seventh row is null if 'pageNulls' is true.
+  FlatMapVectorPtr makeFixedWidthFlatMap(
+      const TypePtr& valueType,
+      vector_size_t numRows,
+      bool pageNulls) {
+    VectorFuzzer::Options options;
+    options.nullRatio = 0;
+    options.timestampPrecision =
+        VectorFuzzer::Options::TimestampPrecision::kMilliSeconds;
+    VectorFuzzer fuzzer(options, pool());
+    BufferPtr nulls;
+    if (pageNulls) {
+      nulls = allocateNulls(numRows, pool());
+      for (auto row = 0; row < numRows; row += 7) {
+        bits::setNull(nulls->asMutable<uint64_t>(), row);
+      }
+    }
+    std::vector<VectorPtr> values;
+    std::vector<BufferPtr> inMaps;
+    for (auto key = 0; key < 4; ++key) {
+      values.push_back(fuzzer.fuzzFlat(valueType, numRows));
+      if (key >= 2) {
+        for (auto row = 1; row < numRows; row += 5) {
+          values.back()->setNull(row, true);
+        }
+      }
+      BufferPtr inMap;
+      if (key == 1 || key == 2) {
+        inMap = AlignedBuffer::allocate<bool>(numRows, pool(), true);
+        for (auto row = 0; row < numRows; row += 3) {
+          bits::clearBit(inMap->asMutable<uint64_t>(), row);
+        }
+      }
+      inMaps.push_back(std::move(inMap));
+    }
+    return std::make_shared<FlatMapVector>(
+        pool(),
+        MAP(INTEGER(), valueType),
+        std::move(nulls),
+        numRows,
+        makeFlatVector<int32_t>({0, 1, 2, 3}),
+        std::move(values),
+        std::move(inMaps));
+  }
+
+  // Asserts that the rows of 'expected' are the rows of 'actual' from
+  // 'offset' on: the same nulls, each key in the same rows with the same
+  // values and, if 'absentIsNull' is true, a null value where a row does not
+  // have the key.
+  void assertFlatMapKeys(
+      const FlatMapVector& expected,
+      const FlatMapVector& actual,
+      vector_size_t offset,
+      bool absentIsNull) {
+    for (column_index_t channel = 0; channel < expected.numDistinctKeys();
+         ++channel) {
+      const auto actualChannel =
+          actual.getKeyChannel(expected.distinctKeys(), channel);
+      ASSERT_TRUE(actualChannel.has_value());
+      const auto& expectedValues = expected.mapValuesAt(channel);
+      const auto& actualValues = actual.mapValuesAt(actualChannel.value());
+      for (auto row = 0; row < expected.size(); ++row) {
+        SCOPED_TRACE(fmt::format("key {}, row {}", channel, row));
+        const auto actualRow = offset + row;
+        ASSERT_EQ(actual.isNullAt(actualRow), expected.isNullAt(row));
+        const bool present =
+            !expected.isNullAt(row) && expected.isInMap(channel, row);
+        ASSERT_EQ(
+            !actual.isNullAt(actualRow) &&
+                actual.isInMap(actualChannel.value(), actualRow),
+            present);
+        if (present) {
+          ASSERT_EQ(
+              actualValues->isNullAt(actualRow), expectedValues->isNullAt(row));
+          ASSERT_TRUE(
+              actualValues->equalValueAt(expectedValues.get(), actualRow, row));
+        } else if (absentIsNull) {
+          ASSERT_TRUE(actualValues->isNullAt(actualRow));
+        }
+      }
+    }
+  }
+
+  void assertFlatMapRoundTrip(
+      const std::vector<RowVectorPtr>& batches,
+      const RowVectorPtr& expected) {
+    const auto page = serializeFlatMapPage(batches);
+    const auto result =
+        deserializeFlatMapPage(asRowType(expected->type()), page);
+    ASSERT_EQ(result->childAt(0)->encoding(), VectorEncoding::Simple::FLAT_MAP);
+    assertEqualVectors(expected, result);
   }
 
   SerializeStats serialize(
@@ -1028,6 +1170,1032 @@ TEST_P(PrestoSerializerTest, emptyMap) {
   testRoundTrip(mapVector);
 }
 
+TEST_P(PrestoSerializerTest, flatMap) {
+  const auto data = makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+      "{1: 10, 2: 20}",
+      "null",
+      "{}",
+      "{2: null, 3: 30}",
+      "{1: 11}",
+  })});
+
+  const auto page = serializeFlatMapPage({data});
+  const auto result = deserializeFlatMapPage(asRowType(data->type()), page);
+  ASSERT_EQ(result->childAt(0)->encoding(), VectorEncoding::Simple::FLAT_MAP);
+  assertEqualVectors(data, result);
+
+  const auto* flatMap = result->childAt(0)->as<FlatMapVector>();
+  const auto channel = flatMap->getKeyChannel(int32_t{2});
+  ASSERT_TRUE(channel.has_value());
+  EXPECT_TRUE(flatMap->isInMap(channel.value(), 3));
+  EXPECT_TRUE(flatMap->mapValuesAt(channel.value())->isNullAt(3));
+  EXPECT_FALSE(flatMap->isInMap(channel.value(), 4));
+  EXPECT_EQ(flatMap->sizeAt(2), 0);
+  EXPECT_TRUE(flatMap->isNullAt(1));
+}
+
+TEST_P(PrestoSerializerTest, flatMapKeySetsDifferAcrossBatches) {
+  const auto first = makeRowVector({makeFlatMapVectorFromJson<int64_t, double>({
+      "{1: 1.5, 2: 2.5}",
+      "{2: 3.5}",
+  })});
+  const auto second =
+      makeRowVector({makeFlatMapVectorFromJson<int64_t, double>({
+          "{3: 4.5}",
+          "null",
+          "{2: 5.5, 3: null}",
+      })});
+  const auto third = makeRowVector({makeFlatMapVectorFromJson<int64_t, double>({
+      "{}",
+  })});
+  const auto expected =
+      makeRowVector({makeFlatMapVectorFromJson<int64_t, double>({
+          "{1: 1.5, 2: 2.5}",
+          "{2: 3.5}",
+          "{3: 4.5}",
+          "null",
+          "{2: 5.5, 3: null}",
+          "{}",
+      })});
+  assertFlatMapRoundTrip({first, second, third}, expected);
+}
+
+TEST_P(PrestoSerializerTest, flatMapRangesAndRows) {
+  const auto data = makeRowVector({makeFlatMapVectorFromJson<int32_t, int32_t>({
+      "{1: 1}",
+      "{1: 2, 2: 2}",
+      "null",
+      "{3: 3}",
+      "{2: 4}",
+  })});
+  const auto rowType = asRowType(data->type());
+  const auto options = getParamSerdeOptions(nullptr);
+  Scratch scratch;
+
+  {
+    StreamArena arena(pool_.get());
+    auto pageSerializer =
+        serde_->createIterativeSerializer(rowType, 3, &arena, &options);
+    const std::vector<IndexRange> ranges{{1, 2}, {4, 1}};
+    pageSerializer->append(
+        data, folly::Range(ranges.data(), ranges.size()), scratch);
+    std::ostringstream out;
+    facebook::velox::serializer::presto::PrestoOutputStreamListener listener;
+    OStreamOutputStream output(&out, &listener);
+    pageSerializer->flush(&output);
+
+    const auto expected =
+        makeRowVector({makeFlatMapVectorFromJson<int32_t, int32_t>({
+            "{1: 2, 2: 2}",
+            "null",
+            "{2: 4}",
+        })});
+    const auto result = deserializeFlatMapPage(rowType, out.str());
+    ASSERT_EQ(result->childAt(0)->encoding(), VectorEncoding::Simple::FLAT_MAP);
+    assertEqualVectors(expected, result);
+  }
+
+  {
+    StreamArena arena(pool_.get());
+    auto pageSerializer =
+        serde_->createIterativeSerializer(rowType, 3, &arena, &options);
+    const std::vector<vector_size_t> rows{0, 3, 4};
+    pageSerializer->append(
+        data, folly::Range(rows.data(), rows.size()), scratch);
+    std::ostringstream out;
+    facebook::velox::serializer::presto::PrestoOutputStreamListener listener;
+    OStreamOutputStream output(&out, &listener);
+    pageSerializer->flush(&output);
+
+    const auto expected =
+        makeRowVector({makeFlatMapVectorFromJson<int32_t, int32_t>({
+            "{1: 1}",
+            "{3: 3}",
+            "{2: 4}",
+        })});
+    const auto result = deserializeFlatMapPage(rowType, out.str());
+    ASSERT_EQ(result->childAt(0)->encoding(), VectorEncoding::Simple::FLAT_MAP);
+    assertEqualVectors(expected, result);
+  }
+}
+
+TEST_P(PrestoSerializerTest, flatMapKeyPresence) {
+  const auto assertPresence = [](const RowVectorPtr& result,
+                                 int32_t key,
+                                 const std::vector<bool>& expected) {
+    const auto* flatMap = result->childAt(0)->as<FlatMapVector>();
+    const auto channel = flatMap->getKeyChannel(key);
+    ASSERT_TRUE(channel.has_value());
+    for (auto row = 0; row < expected.size(); ++row) {
+      if (!flatMap->isNullAt(row)) {
+        EXPECT_EQ(flatMap->isInMap(channel.value(), row), expected[row])
+            << "key " << key << ", row " << row;
+      }
+    }
+  };
+
+  {
+    const auto first =
+        makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+            "{1: 10, 2: 20}",
+            "null",
+            "{1: 11}",
+            "{1: 12, 2: 22}",
+        })});
+    const auto second =
+        makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+            "{1: 13}",
+        })});
+    const auto expected =
+        makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+            "{1: 10, 2: 20}",
+            "null",
+            "{1: 11}",
+            "{1: 12, 2: 22}",
+            "{1: 13}",
+        })});
+    const auto result = deserializeFlatMapPage(
+        asRowType(expected->type()), serializeFlatMapPage({first, second}));
+    assertEqualVectors(expected, result);
+    const auto* flatMap = result->childAt(0)->as<FlatMapVector>();
+    EXPECT_EQ(
+        flatMap->rawInMapsAt(flatMap->getKeyChannel(int32_t{1}).value()),
+        nullptr);
+    assertPresence(result, 1, {true, false, true, true, true});
+    assertPresence(result, 2, {true, false, false, true, false});
+  }
+
+  {
+    const auto first =
+        makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+            "{1: 1, 2: 2}",
+            "{1: 3}",
+        })});
+    const auto second =
+        makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+            "{2: 4}",
+            "{1: 5}",
+            "null",
+        })});
+    const auto expected =
+        makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+            "{1: 1, 2: 2}",
+            "{1: 3}",
+            "{2: 4}",
+            "{1: 5}",
+            "null",
+        })});
+    const auto result = deserializeFlatMapPage(
+        asRowType(expected->type()), serializeFlatMapPage({first, second}));
+    assertEqualVectors(expected, result);
+    assertPresence(result, 1, {true, true, false, true, false});
+    assertPresence(result, 2, {true, false, true, false, false});
+  }
+
+  {
+    const auto first =
+        makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+            "{1: 1}",
+            "{1: 2}",
+        })});
+    const auto second =
+        makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+            "{2: 3}",
+        })});
+    const auto expected =
+        makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+            "{1: 1}",
+            "{1: 2}",
+            "{2: 3}",
+        })});
+    const auto result = deserializeFlatMapPage(
+        asRowType(expected->type()), serializeFlatMapPage({first, second}));
+    assertEqualVectors(expected, result);
+    assertPresence(result, 1, {true, true, false});
+    assertPresence(result, 2, {false, false, true});
+  }
+
+  {
+    const auto data =
+        makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+            "{1: 1, 2: 2}",
+        })});
+    const auto result = deserializeFlatMapPage(
+        asRowType(data->type()), serializeFlatMapPage({data}));
+    assertEqualVectors(data, result);
+    assertPresence(result, 1, {true});
+    assertPresence(result, 2, {true});
+  }
+
+  {
+    constexpr vector_size_t kSize{1'000};
+    std::vector<
+        std::optional<std::vector<std::pair<int32_t, std::optional<int64_t>>>>>
+        maps(kSize);
+    for (auto row = 0; row < kSize; ++row) {
+      if (row % 10 == 3) {
+        continue;
+      }
+      std::vector<std::pair<int32_t, std::optional<int64_t>>> map;
+      map.emplace_back(1, row);
+      if (row % 2 == 0) {
+        map.emplace_back(2, row * 2);
+      }
+      maps[row] = std::move(map);
+    }
+    const auto data =
+        makeRowVector({makeNullableFlatMapVector<int32_t, int64_t>(maps)});
+    assertFlatMapRoundTrip({data, data}, repeatFlatMaps(data, 2));
+  }
+}
+
+TEST_P(PrestoSerializerTest, flatMapKeyValuesInRowsWithKey) {
+  const auto data = makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+      "{1: 10, 2: 20, 3: 30}",
+      "null",
+      "{1: 11, 3: null}",
+      "{1: 12, 2: 22}",
+  })});
+  const auto result = deserializeFlatMapPage(
+      asRowType(data->type()), serializeFlatMapPage({data}));
+  assertEqualVectors(data, result);
+  const auto* flatMap = result->childAt(0)->as<FlatMapVector>();
+  const auto assertValues =
+      [&](int32_t key,
+          bool hasInMap,
+          const std::vector<std::optional<std::optional<int64_t>>>& expected) {
+        const auto channel = flatMap->getKeyChannel(key).value();
+        EXPECT_EQ(flatMap->rawInMapsAt(channel) != nullptr, hasInMap);
+        const auto* values =
+            flatMap->mapValuesAt(channel)->as<SimpleVector<int64_t>>();
+        ASSERT_EQ(values->size(), expected.size());
+        for (auto row = 0; row < expected.size(); ++row) {
+          SCOPED_TRACE(fmt::format("key {}, row {}", key, row));
+          if (!flatMap->isNullAt(row)) {
+            EXPECT_EQ(
+                flatMap->isInMap(channel, row), expected[row].has_value());
+          }
+          if (expected[row].has_value() && expected[row]->has_value()) {
+            ASSERT_FALSE(values->isNullAt(row));
+            EXPECT_EQ(values->valueAt(row), expected[row]->value());
+          } else {
+            EXPECT_TRUE(values->isNullAt(row));
+          }
+        }
+      };
+  assertValues(1, false, {10, std::nullopt, 11, 12});
+  assertValues(2, true, {20, std::nullopt, std::nullopt, 22});
+  assertValues(
+      3, true, {30, std::nullopt, std::optional<int64_t>{}, std::nullopt});
+}
+
+TEST_P(PrestoSerializerTest, flatMapLayout) {
+  if (getParamSerdeOptions(nullptr).compressionKind !=
+      common::CompressionKind_NONE) {
+    GTEST_SKIP() << "Reads the uncompressed page";
+  }
+  const auto readHeader = [](ByteInputStream& input, int32_t numRows) {
+    input.skip(serializer::presto::detail::kHeaderSize);
+    EXPECT_EQ(input.read<int32_t>(), 1);
+    std::string encoding(input.read<int32_t>(), '\0');
+    input.readBytes(encoding.data(), encoding.size());
+    EXPECT_EQ(encoding, "FLAT_MAP");
+    EXPECT_EQ(input.read<int32_t>(), numRows);
+  };
+  const auto readIntColumn = [](ByteInputStream& input) {
+    std::string encoding(input.read<int32_t>(), '\0');
+    input.readBytes(encoding.data(), encoding.size());
+    std::vector<int64_t> values(input.read<int32_t>());
+    EXPECT_EQ(input.readByte(), 0);
+    for (auto& value : values) {
+      value = encoding == "INT_ARRAY" ? input.read<int32_t>()
+                                      : input.read<int64_t>();
+    }
+    return values;
+  };
+  const auto makeFlatMap =
+      [&](const std::vector<int32_t>& keys,
+          const std::vector<std::vector<std::optional<int64_t>>>& values,
+          std::optional<vector_size_t> nullRow = std::nullopt) {
+        const vector_size_t size = values[0].size();
+        std::vector<VectorPtr> mapValues;
+        std::vector<BufferPtr> inMaps;
+        for (const auto& keyValues : values) {
+          auto inMap = AlignedBuffer::allocate<bool>(size, pool());
+          for (auto row = 0; row < size; ++row) {
+            bits::setBit(
+                inMap->asMutable<uint64_t>(), row, keyValues[row].has_value());
+          }
+          mapValues.push_back(makeFlatVector<int64_t>(size, [&](auto row) {
+            return keyValues[row].value_or(0);
+          }));
+          inMaps.push_back(std::move(inMap));
+        }
+        BufferPtr nulls;
+        if (nullRow.has_value()) {
+          nulls = allocateNulls(size, pool());
+          bits::setNull(nulls->asMutable<uint64_t>(), nullRow.value());
+        }
+        return makeRowVector({std::make_shared<FlatMapVector>(
+            pool(),
+            MAP(INTEGER(), BIGINT()),
+            std::move(nulls),
+            size,
+            makeFlatVector<int32_t>(keys),
+            std::move(mapValues),
+            std::move(inMaps))});
+      };
+
+  {
+    const auto first = makeFlatMap(
+        {1, 2}, {{10, std::nullopt, 11}, {20, std::nullopt, std::nullopt}}, 1);
+    const auto second = makeFlatMap({2, 3}, {{21, 22}, {30, std::nullopt}});
+    const auto page = serializeFlatMapPage({first, second});
+    auto input = toByteStream(page);
+    readHeader(*input, 5);
+    EXPECT_EQ(input->readByte(), 1);
+    EXPECT_EQ(input->readByte() >> 3, 0b01000);
+    EXPECT_EQ(readIntColumn(*input), (std::vector<int64_t>{1, 2, 3}));
+    EXPECT_EQ(input->read<int32_t>(), 3);
+    EXPECT_EQ(input->read<int32_t>(), 2);
+    EXPECT_EQ(input->readByte(), 0b0'0101);
+    EXPECT_EQ(readIntColumn(*input), (std::vector<int64_t>{10, 11}));
+    EXPECT_EQ(input->read<int32_t>(), 3);
+    EXPECT_EQ(input->readByte(), 0b1'1001);
+    EXPECT_EQ(readIntColumn(*input), (std::vector<int64_t>{20, 21, 22}));
+    EXPECT_EQ(input->read<int32_t>(), 1);
+    EXPECT_EQ(input->readByte(), 0b0'1000);
+    EXPECT_EQ(readIntColumn(*input), (std::vector<int64_t>{30}));
+    EXPECT_TRUE(input->atEnd());
+
+    const auto expected =
+        makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+            "{1: 10, 2: 20}",
+            "null",
+            "{1: 11}",
+            "{2: 21, 3: 30}",
+            "{2: 22}",
+        })});
+    const auto result =
+        deserializeFlatMapPage(asRowType(expected->type()), page);
+    assertEqualVectors(expected, result);
+    const auto* flatMap = result->childAt(0)->as<FlatMapVector>();
+    for (const auto key : {1, 2, 3}) {
+      const auto channel = flatMap->getKeyChannel(int32_t{key}).value();
+      EXPECT_NE(flatMap->rawInMapsAt(channel), nullptr) << key;
+      EXPECT_EQ(
+          flatMap->mapValuesAt(channel)->encoding(),
+          VectorEncoding::Simple::FLAT)
+          << key;
+    }
+  }
+
+  {
+    const auto first = makeFlatMap({1}, {{10, std::nullopt}}, 1);
+    const auto second = makeFlatMap({1, 2}, {{11, 12}, {20, std::nullopt}});
+    const auto page = serializeFlatMapPage({first, second});
+    auto input = toByteStream(page);
+    readHeader(*input, 4);
+    EXPECT_EQ(input->readByte(), 1);
+    EXPECT_EQ(input->readByte() >> 4, 0b0100);
+    EXPECT_EQ(readIntColumn(*input), (std::vector<int64_t>{1, 2}));
+    EXPECT_EQ(input->read<int32_t>(), 2);
+    EXPECT_EQ(input->read<int32_t>(), 3);
+    EXPECT_EQ(readIntColumn(*input), (std::vector<int64_t>{10, 11, 12}));
+    EXPECT_EQ(input->read<int32_t>(), 1);
+    EXPECT_EQ(input->readByte(), 0b0100);
+    EXPECT_EQ(readIntColumn(*input), (std::vector<int64_t>{20}));
+    EXPECT_TRUE(input->atEnd());
+
+    const auto expected =
+        makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+            "{1: 10}",
+            "null",
+            "{1: 11, 2: 20}",
+            "{1: 12}",
+        })});
+    const auto result =
+        deserializeFlatMapPage(asRowType(expected->type()), page);
+    assertEqualVectors(expected, result);
+    const auto* flatMap = result->childAt(0)->as<FlatMapVector>();
+    const auto channel = flatMap->getKeyChannel(int32_t{1}).value();
+    EXPECT_EQ(flatMap->rawInMapsAt(channel), nullptr);
+    const auto& values = flatMap->mapValuesAt(channel);
+    ASSERT_EQ(values->size(), 4);
+    for (const auto& [row, value] :
+         std::vector<std::pair<vector_size_t, int64_t>>{
+             {0, 10}, {2, 11}, {3, 12}}) {
+      EXPECT_EQ(values->as<SimpleVector<int64_t>>()->valueAt(row), value)
+          << row;
+    }
+  }
+}
+
+TEST_P(PrestoSerializerTest, flatMapKeyPresenceAcrossAppends) {
+  constexpr vector_size_t kSize{100};
+  const auto early = makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>(
+      {"{1: 10, 2: 20}", "{1: 11}", "{2: 21}"})});
+  std::vector<std::string> laterMaps;
+  for (auto row = 0; row < kSize; ++row) {
+    laterMaps.push_back(
+        row % 7 == 3 ? fmt::format("{{2: {}, 3: {}}}", row, row * 2)
+                     : fmt::format("{{2: {}}}", row));
+  }
+  const auto later =
+      makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>(laterMaps)});
+  std::vector<std::string> expectedMaps{"{1: 10, 2: 20}", "{1: 11}", "{2: 21}"};
+  expectedMaps.insert(expectedMaps.end(), laterMaps.begin(), laterMaps.end());
+  expectedMaps.insert(expectedMaps.end(), laterMaps.begin(), laterMaps.end());
+  const auto expected = makeRowVector(
+      {makeFlatMapVectorFromJson<int32_t, int64_t>(expectedMaps)});
+  const auto result = deserializeFlatMapPage(
+      asRowType(expected->type()), serializeFlatMapPage({early, later, later}));
+  assertEqualVectors(expected, result);
+
+  const auto* flatMap = result->childAt(0)->as<FlatMapVector>();
+  const auto firstKey = flatMap->getKeyChannel(int32_t{1}).value();
+  const auto laterKey = flatMap->getKeyChannel(int32_t{3}).value();
+  for (auto row = 0; row < expected->size(); ++row) {
+    EXPECT_EQ(flatMap->isInMap(firstKey, row), row < 2) << row;
+    EXPECT_EQ(
+        flatMap->isInMap(laterKey, row), row >= 3 && (row - 3) % kSize % 7 == 3)
+        << row;
+  }
+}
+
+TEST_P(PrestoSerializerTest, flatMapManyAppends) {
+  VectorFuzzer::Options opts;
+  opts.vectorSize = 50;
+  opts.nullRatio = 0.1;
+  opts.allowFlatMapVector = true;
+  opts.flatMapRatio = 1;
+  VectorFuzzer fuzzer(opts, pool_.get());
+  const auto rowType = ROW(
+      {"a", "b"}, {MAP(INTEGER(), BIGINT()), MAP(VARCHAR(), ARRAY(DOUBLE()))});
+  for (auto i = 0; i < 5; ++i) {
+    std::vector<RowVectorPtr> batches;
+    auto expected = BaseVector::create<RowVector>(rowType, 0, pool());
+    for (auto batch = 0; batch < 16; ++batch) {
+      batches.push_back(fuzzer.fuzzInputRow(rowType));
+      expected->append(batches.back().get());
+    }
+    const auto result =
+        deserializeFlatMapPage(rowType, serializeFlatMapPage(batches));
+    ASSERT_EQ(result->childAt(0)->encoding(), VectorEncoding::Simple::FLAT_MAP);
+    assertEqualVectors(expected, result);
+  }
+}
+
+TEST_P(PrestoSerializerTest, flatMapWrapped) {
+  const auto flatMap = makeFlatMapVectorFromJson<int32_t, int64_t>({
+      "{1: 10}",
+      "{2: 20}",
+      "{1: 30, 2: 40}",
+  });
+  const auto rowType = ROW("c0", flatMap->type());
+
+  {
+    auto nulls = makeNulls(4, [](auto row) { return row == 1; });
+    auto indices = makeIndices({2, 0, 0, 1});
+    const auto data = makeRowVector(
+        {BaseVector::wrapInDictionary(nulls, indices, 4, flatMap)});
+    const auto expected =
+        makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+            "{1: 30, 2: 40}",
+            "null",
+            "{1: 10}",
+            "{2: 20}",
+        })});
+    assertFlatMapRoundTrip({data}, expected);
+  }
+
+  {
+    auto nulls = makeNulls(3, [](auto row) { return row == 0; });
+    auto indices = makeIndices({0, 1, 2});
+    const auto data = makeRowVector(
+        {BaseVector::wrapInDictionary(nulls, indices, 3, flatMap)});
+    const auto expected =
+        makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+            "null",
+            "{2: 20}",
+            "{1: 30, 2: 40}",
+        })});
+    assertFlatMapRoundTrip({data}, expected);
+  }
+
+  {
+    const auto data =
+        makeRowVector({BaseVector::wrapInConstant(3, 2, flatMap)});
+    const auto expected =
+        makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+            "{1: 30, 2: 40}",
+            "{1: 30, 2: 40}",
+            "{1: 30, 2: 40}",
+        })});
+    assertFlatMapRoundTrip({data}, expected);
+  }
+}
+
+TEST_P(PrestoSerializerTest, flatMapStringKeysAndArrayValues) {
+  const std::string longKey(40, 'k');
+  const auto keys = makeFlatVector<std::string>({"a", longKey});
+  const auto values = makeNullableArrayVector<int64_t>({
+      {1, 2},
+      {std::nullopt},
+      {},
+  });
+  const auto otherValues = makeArrayVector<int64_t>({{3}, {4, 5}, {6}});
+  auto inMap = AlignedBuffer::allocate<bool>(3, pool(), true);
+  bits::setBit(inMap->asMutable<uint64_t>(), 1, false);
+  const auto flatMap = std::make_shared<FlatMapVector>(
+      pool(),
+      MAP(VARCHAR(), ARRAY(BIGINT())),
+      nullptr,
+      3,
+      keys,
+      std::vector<VectorPtr>{values, otherValues},
+      std::vector<BufferPtr>{nullptr, inMap});
+  const auto data = makeRowVector({flatMap});
+  assertFlatMapRoundTrip({data, data}, repeatFlatMaps(data, 2));
+}
+
+TEST_P(PrestoSerializerTest, flatMapAppendDeserialize) {
+  const auto first =
+      makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+          "{1: 10}",
+          "{1: 11, 2: 21}",
+      })});
+  const auto second =
+      makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+          "{3: 30}",
+          "null",
+      })});
+  const auto rowType = asRowType(first->type());
+  const auto options = getParamSerdeOptions(nullptr);
+
+  RowVectorPtr result;
+  vector_size_t resultOffset{0};
+  for (const auto& batch : {first, second}) {
+    const auto page = serializeFlatMapPage({batch});
+    auto input = toByteStream(page);
+    serde_->deserialize(
+        input.get(), pool(), rowType, &result, resultOffset, &options);
+    resultOffset = result->size();
+  }
+  const auto expected =
+      makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+          "{1: 10}",
+          "{1: 11, 2: 21}",
+          "{3: 30}",
+          "null",
+      })});
+  ASSERT_EQ(result->childAt(0)->encoding(), VectorEncoding::Simple::FLAT_MAP);
+  assertEqualVectors(expected, result);
+}
+
+TEST_P(PrestoSerializerTest, flatMapBatchSerializer) {
+  const auto data = makeRowVector({
+      makeFlatMapVectorFromJson<int32_t, int64_t>({
+          "{1: 10, 2: 20}",
+          "null",
+          "{2: null}",
+      }),
+      makeRowVector(
+          {makeFlatVector<int64_t>({1, 2, 3})},
+          [](auto row) { return row == 1; }),
+  });
+  std::ostringstream out;
+  serializeBatch(data, &out, nullptr);
+  const auto result =
+      deserializeFlatMapPage(asRowType(data->type()), out.str());
+  ASSERT_EQ(result->childAt(0)->encoding(), VectorEncoding::Simple::FLAT_MAP);
+  assertEqualVectors(data, result);
+}
+
+TEST_P(PrestoSerializerTest, flatMapBatchSerializerPreserveEncodings) {
+  const auto flatMap = makeFlatMapVectorFromJson<int32_t, int64_t>({
+      "{1: 10, 2: 20}",
+      "null",
+      "{2: null}",
+      "{3: 30}",
+  });
+  const auto indices = makeIndices(8, [](auto row) { return row / 2; });
+  const auto data = makeRowVector({
+      makeFlatMapVectorFromJson<int32_t, int64_t>({
+          "{1: 10, 2: 20}",
+          "null",
+          "{2: null}",
+          "{3: 30}",
+          "{}",
+          "{1: 40}",
+          "{1: 50, 3: 60}",
+          "{2: 70}",
+      }),
+      BaseVector::wrapInDictionary(nullptr, indices, 8, flatMap),
+      makeRowVector({BaseVector::wrapInDictionary(
+          nullptr,
+          makeIndices(8, [](auto row) { return 3 - row / 2; }),
+          8,
+          flatMap)}),
+  });
+  serializer::presto::PrestoVectorSerde::PrestoOptions serdeOptions;
+  serdeOptions.preserveEncodings = true;
+  std::ostringstream out;
+  serializeBatch(data, &out, &serdeOptions);
+  const auto result =
+      deserialize(asRowType(data->type()), out.str(), &serdeOptions);
+  ASSERT_EQ(result->size(), data->size());
+  ASSERT_EQ(result->childAt(0)->encoding(), VectorEncoding::Simple::FLAT_MAP);
+  ASSERT_EQ(result->childAt(1)->encoding(), VectorEncoding::Simple::DICTIONARY);
+  ASSERT_EQ(
+      result->childAt(1)->valueVector()->encoding(),
+      VectorEncoding::Simple::FLAT_MAP);
+  const std::vector<std::pair<VectorPtr, VectorPtr>> columns{
+      {data->childAt(0), result->childAt(0)},
+      {data->childAt(1), result->childAt(1)},
+      {data->childAt(2)->as<RowVector>()->childAt(0),
+       result->childAt(2)->as<RowVector>()->childAt(0)},
+  };
+  for (const auto& [expected, actual] : columns) {
+    DecodedVector decodedExpected(*expected);
+    DecodedVector decodedActual(*actual);
+    const auto* expectedMap = decodedExpected.base()->as<FlatMapVector>();
+    const auto* actualMap = decodedActual.base()->as<FlatMapVector>();
+    ASSERT_NE(actualMap, nullptr);
+    for (auto row = 0; row < expected->size(); ++row) {
+      ASSERT_EQ(decodedExpected.isNullAt(row), decodedActual.isNullAt(row))
+          << row;
+      if (decodedExpected.isNullAt(row)) {
+        continue;
+      }
+      const auto expectedIndex = decodedExpected.index(row);
+      const auto actualIndex = decodedActual.index(row);
+      for (int32_t key = 1; key <= 3; ++key) {
+        const auto expectedChannel = expectedMap->getKeyChannel(key);
+        const auto actualChannel = actualMap->getKeyChannel(key);
+        const bool expectedPresent = expectedChannel.has_value() &&
+            expectedMap->isInMap(expectedChannel.value(), expectedIndex);
+        const bool actualPresent = actualChannel.has_value() &&
+            actualMap->isInMap(actualChannel.value(), actualIndex);
+        ASSERT_EQ(expectedPresent, actualPresent) << row << " " << key;
+        if (expectedPresent) {
+          EXPECT_TRUE(
+              expectedMap->mapValuesAt(expectedChannel.value())
+                  ->equalValueAt(
+                      actualMap->mapValuesAt(actualChannel.value()).get(),
+                      expectedIndex,
+                      actualIndex))
+              << row << " " << key;
+        }
+      }
+    }
+  }
+  assertEqualVectors(data, result);
+}
+
+TEST_P(PrestoSerializerTest, flatMapUnderNullableRow) {
+  const auto first = makeRowVector({makeRowVector(
+      {makeFlatMapVectorFromJson<int32_t, int64_t>({
+           "{1: 10}",
+           "{9: 90}",
+           "{1: 11, 2: 21}",
+           "null",
+       }),
+       makeFlatVector<int64_t>({1, 2, 3, 4})},
+      [](auto row) { return row == 1; })});
+  const auto second = makeRowVector({makeRowVector(
+      {makeFlatMapVectorFromJson<int32_t, int64_t>({
+           "{8: 80}",
+           "{3: 30}",
+           "{7: 70}",
+           "{}",
+       }),
+       makeFlatVector<int64_t>({5, 6, 7, 8})},
+      [](auto row) { return row == 0 || row == 2; })});
+  const auto expected = makeRowVector({makeRowVector(
+      {makeFlatMapVectorFromJson<int32_t, int64_t>({
+           "{1: 10}",
+           "{}",
+           "{1: 11, 2: 21}",
+           "null",
+           "{}",
+           "{3: 30}",
+           "{}",
+           "{}",
+       }),
+       makeFlatVector<int64_t>({1, 2, 3, 4, 5, 6, 7, 8})},
+      [](auto row) { return row == 1 || row == 4 || row == 6; })});
+  const auto rowType = asRowType(expected->type());
+  const auto flatMapAt = [](const RowVectorPtr& result) {
+    return result->childAt(0)->as<RowVector>()->childAt(0);
+  };
+
+  {
+    const auto page = serializeFlatMapPage({first, second});
+    const auto result = deserializeFlatMapPage(rowType, page);
+    ASSERT_EQ(flatMapAt(result)->encoding(), VectorEncoding::Simple::FLAT_MAP);
+    assertEqualVectors(expected, result);
+  }
+
+  {
+    const auto options = getParamSerdeOptions(nullptr);
+    RowVectorPtr result;
+    vector_size_t resultOffset{0};
+    for (const auto& batch : {first, second}) {
+      const auto page = serializeFlatMapPage({batch});
+      auto input = toByteStream(page);
+      serde_->deserialize(
+          input.get(), pool(), rowType, &result, resultOffset, &options);
+      resultOffset = result->size();
+    }
+    ASSERT_EQ(flatMapAt(result)->encoding(), VectorEncoding::Simple::FLAT_MAP);
+    assertEqualVectors(expected, result);
+  }
+}
+
+TEST_P(PrestoSerializerTest, flatMapFailures) {
+  const auto data = makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+      "{1: 10}",
+  })});
+  const auto rowType = asRowType(data->type());
+
+  {
+    const auto map = makeRowVector({makeMapVectorFromJson<int32_t, int64_t>({
+        "{1: 10}",
+    })});
+    VELOX_ASSERT_THROW(
+        serializeFlatMapPage({data, map}),
+        "Cannot append a regular map to a stream that holds flat maps: MAP<INTEGER,BIGINT>");
+    VELOX_ASSERT_THROW(
+        serializeFlatMapPage({map, data}),
+        "Cannot append a flat map to a stream that holds regular maps: MAP<INTEGER,BIGINT>");
+  }
+}
+
+TEST_P(PrestoSerializerTest, flatMapKeyTable) {
+  const std::string firstKey(20, 'a');
+  const std::string secondKey(20, 'b');
+  const std::string thirdKey(20, 'c');
+  const auto numOccurrences = [](const std::string& page,
+                                 const std::string& key) {
+    int32_t count{0};
+    for (auto pos = page.find(key); pos != std::string::npos;
+         pos = page.find(key, pos + key.size())) {
+      ++count;
+    }
+    return count;
+  };
+  const auto compressed = getParamSerdeOptions(nullptr).compressionKind !=
+      common::CompressionKind_NONE;
+
+  {
+    const auto first =
+        makeRowVector({makeFlatMapVectorFromJson<std::string, int64_t>({
+            fmt::format(R"({{"{}": 1, "{}": 2}})", firstKey, secondKey),
+            fmt::format(R"({{"{}": 3}})", firstKey),
+        })});
+    const auto second =
+        makeRowVector({makeFlatMapVectorFromJson<std::string, int64_t>({
+            fmt::format(R"({{"{}": 4}})", secondKey),
+            fmt::format(R"({{"{}": 5}})", thirdKey),
+        })});
+    const auto third =
+        makeRowVector({makeFlatMapVectorFromJson<std::string, int64_t>({
+            fmt::format(R"({{"{}": 6, "{}": 7}})", firstKey, thirdKey),
+            "null",
+            fmt::format(R"({{"{}": 8}})", firstKey),
+        })});
+    const auto expected =
+        makeRowVector({makeFlatMapVectorFromJson<std::string, int64_t>({
+            fmt::format(R"({{"{}": 1, "{}": 2}})", firstKey, secondKey),
+            fmt::format(R"({{"{}": 3}})", firstKey),
+            fmt::format(R"({{"{}": 4}})", secondKey),
+            fmt::format(R"({{"{}": 5}})", thirdKey),
+            fmt::format(R"({{"{}": 6, "{}": 7}})", firstKey, thirdKey),
+            "null",
+            fmt::format(R"({{"{}": 8}})", firstKey),
+        })});
+    const auto page = serializeFlatMapPage({first, second, third});
+    const auto result =
+        deserializeFlatMapPage(asRowType(expected->type()), page);
+    ASSERT_EQ(result->childAt(0)->encoding(), VectorEncoding::Simple::FLAT_MAP);
+    assertEqualVectors(expected, result);
+    const auto* flatMap = result->childAt(0)->as<FlatMapVector>();
+    ASSERT_EQ(flatMap->numDistinctKeys(), 3);
+    EXPECT_EQ(
+        flatMap->distinctKeys()->as<SimpleVector<StringView>>()->valueAt(2),
+        StringView(thirdKey));
+    if (!compressed) {
+      EXPECT_EQ(numOccurrences(page, firstKey), 1);
+      EXPECT_EQ(numOccurrences(page, secondKey), 1);
+      EXPECT_EQ(numOccurrences(page, thirdKey), 1);
+    }
+  }
+
+  {
+    const auto data =
+        makeRowVector({makeFlatMapVectorFromJson<std::string, int64_t>({
+            fmt::format(R"({{"{}": 1, "{}": 2}})", firstKey, secondKey),
+            fmt::format(R"({{"{}": 3}})", firstKey),
+        })});
+    const auto page = serializeFlatMapPage({data});
+    const auto result = deserializeFlatMapPage(asRowType(data->type()), page);
+    assertEqualVectors(data, result);
+    const auto* flatMap = result->childAt(0)->as<FlatMapVector>();
+    const auto channel = flatMap->getKeyChannel(StringView(firstKey));
+    ASSERT_TRUE(channel.has_value());
+    EXPECT_EQ(flatMap->rawInMapsAt(channel.value()), nullptr);
+    EXPECT_NE(
+        flatMap->mapValuesAt(channel.value())->encoding(),
+        VectorEncoding::Simple::DICTIONARY);
+    if (!compressed) {
+      EXPECT_EQ(numOccurrences(page, firstKey), 1);
+      EXPECT_EQ(numOccurrences(page, secondKey), 1);
+    }
+  }
+}
+
+TEST_P(PrestoSerializerTest, flatMapKeyTypes) {
+  const auto makeFlatMap = [&](const VectorPtr& keys) {
+    std::vector<VectorPtr> values;
+    for (auto i = 0; i < keys->size(); ++i) {
+      values.push_back(makeFlatVector<int64_t>({i * 10, i * 10 + 1}));
+    }
+    return std::make_shared<FlatMapVector>(
+        pool(),
+        MAP(keys->type(), BIGINT()),
+        nullptr,
+        2,
+        keys,
+        std::move(values),
+        std::vector<BufferPtr>(keys->size()));
+  };
+  const auto assertKeysRoundTrip = [&](const VectorPtr& firstKeys,
+                                       const VectorPtr& secondKeys) {
+    const auto first = makeFlatMap(firstKeys);
+    const auto second = makeFlatMap(secondKeys);
+    auto expected = BaseVector::createEmptyLike(first.get(), 4, pool());
+    expected->copy(first.get(), 0, 0, 2);
+    expected->copy(second.get(), 2, 0, 2);
+    assertFlatMapRoundTrip(
+        {makeRowVector({first}), makeRowVector({second})},
+        makeRowVector({expected}));
+  };
+
+  assertKeysRoundTrip(
+      makeFlatVector<float>({1.5, 2.5}), makeFlatVector<float>({2.5, 3.5}));
+  assertKeysRoundTrip(
+      makeFlatVector<double>({1.5, 2.5}), makeFlatVector<double>({2.5, 3.5}));
+  assertKeysRoundTrip(
+      makeFlatVector<bool>({true}), makeFlatVector<bool>({false, true}));
+  assertKeysRoundTrip(
+      makeFlatVector<int32_t>({1, 2}, DATE()),
+      makeFlatVector<int32_t>({2, 3}, DATE()));
+  assertKeysRoundTrip(
+      makeFlatVector<int64_t>(
+          {pack(1'000, 0), pack(2'000, 0)}, TIMESTAMP_WITH_TIME_ZONE()),
+      makeFlatVector<int64_t>(
+          {pack(2'000, 0), pack(3'000, 0)}, TIMESTAMP_WITH_TIME_ZONE()));
+  assertKeysRoundTrip(
+      makeArrayVector<int32_t>({{1, 2}, {3}}),
+      makeArrayVector<int32_t>({{3}, {4, 5}}));
+}
+
+TEST_P(PrestoSerializerTest, flatMapFuzz) {
+  VectorFuzzer::Options opts;
+  opts.nullRatio = 0.1;
+  opts.allowFlatMapVector = true;
+  opts.flatMapRatio = 1;
+  VectorFuzzer fuzzer(opts, pool_.get());
+  const auto rowType = ROW(
+      {"a", "b", "c", "d"},
+      {MAP(INTEGER(), BIGINT()),
+       MAP(VARCHAR(), ARRAY(DOUBLE())),
+       MAP(DOUBLE(), BOOLEAN()),
+       ROW({"e", "f"}, {MAP(BIGINT(), VARCHAR()), MAP(TINYINT(), REAL())})});
+
+  for (auto i = 0; i < 40; ++i) {
+    const auto data = fuzzer.fuzzInputRow(rowType);
+    serializer::presto::PrestoVectorSerde::PrestoOptions serdeOptions;
+    serdeOptions.nullsFirst = i % 2 == 0;
+    testRoundTrip(data, &serdeOptions);
+    std::ostringstream out;
+    serializeBatch(data, &out, &serdeOptions);
+    assertEqualVectors(
+        data, deserialize(asRowType(data->type()), out.str(), &serdeOptions));
+  }
+}
+
+TEST_P(PrestoSerializerTest, flatMapEdgeCases) {
+  const auto type = MAP(INTEGER(), BIGINT());
+  const auto noKeys = std::make_shared<FlatMapVector>(
+      pool(),
+      type,
+      nullptr,
+      4,
+      makeFlatVector<int32_t>(std::vector<int32_t>{}),
+      std::vector<VectorPtr>{},
+      std::vector<BufferPtr>{});
+  const auto withKeys = makeFlatMapVectorFromJson<int32_t, int64_t>({
+      "{1: 10}",
+      "{2: 20}",
+      "{1: 11, 2: 21}",
+      "{}",
+  });
+
+  {
+    const auto data = makeRowVector({noKeys});
+    assertFlatMapRoundTrip({data, data}, repeatFlatMaps(data, 2));
+  }
+
+  {
+    const auto data = makeRowVector({withKeys});
+    const auto rowType = asRowType(data->type());
+    const auto options = getParamSerdeOptions(nullptr);
+    StreamArena arena(pool_.get());
+    auto pageSerializer =
+        serde_->createIterativeSerializer(rowType, 4, &arena, &options);
+    const IndexRange noRows{0, 0};
+    pageSerializer->append(data, folly::Range(&noRows, 1));
+    std::ostringstream out;
+    facebook::velox::serializer::presto::PrestoOutputStreamListener listener;
+    OStreamOutputStream output(&out, &listener);
+    pageSerializer->flush(&output);
+    const auto result = deserializeFlatMapPage(rowType, out.str());
+    EXPECT_EQ(result->size(), 0);
+  }
+
+  {
+    const auto data = makeRowVector({std::make_shared<FlatMapVector>(
+        pool(),
+        type,
+        allocateNulls(4, pool(), bits::kNull),
+        4,
+        withKeys->distinctKeys(),
+        withKeys->mapValues(),
+        withKeys->inMaps())});
+    assertFlatMapRoundTrip({data, data}, repeatFlatMaps(data, 2));
+    const auto result = deserializeFlatMapPage(
+        asRowType(data->type()), serializeFlatMapPage({data}));
+    for (auto row = 0; row < 4; ++row) {
+      EXPECT_TRUE(result->childAt(0)->isNullAt(row));
+    }
+  }
+
+  {
+    const auto lazy = std::make_shared<LazyVector>(
+        pool(), type, 4, std::make_unique<SimpleVectorLoader>([&](auto) {
+          return withKeys;
+        }));
+    assertFlatMapRoundTrip({makeRowVector({lazy})}, makeRowVector({withKeys}));
+  }
+}
+
+TEST_P(PrestoSerializerTest, flatMapNullValuesVector) {
+  const auto withValues = makeFlatMapVectorFromJson<int32_t, int64_t>({
+      "{1: 10, 3: 30}",
+      "{1: 11}",
+      "null",
+      "{3: 33}",
+  });
+  const auto expected = makeRowVector({withValues});
+  for (const auto& nullKeyInMap :
+       {BufferPtr{nullptr}, AlignedBuffer::allocate<bool>(4, pool(), true)}) {
+    SCOPED_TRACE(nullKeyInMap == nullptr ? "no in-map" : "in-map");
+    const auto data = makeRowVector({std::make_shared<FlatMapVector>(
+        pool(),
+        withValues->type(),
+        withValues->nulls(),
+        4,
+        makeFlatVector<int32_t>({1, 2, 3}),
+        std::vector<VectorPtr>{
+            withValues->mapValuesAt(withValues->getKeyChannel(1).value()),
+            nullptr,
+            withValues->mapValuesAt(withValues->getKeyChannel(3).value()),
+        },
+        std::vector<BufferPtr>{
+            withValues->inMapsAt(withValues->getKeyChannel(1).value()),
+            nullKeyInMap,
+            withValues->inMapsAt(withValues->getKeyChannel(3).value()),
+        })});
+    sanityCheckEstimateSerializedSize(data);
+    assertFlatMapRoundTrip({data, data}, repeatFlatMaps(expected, 2));
+
+    std::ostringstream out;
+    serializeBatch(data, &out, nullptr);
+    const auto result =
+        deserializeFlatMapPage(asRowType(data->type()), out.str());
+    assertEqualVectors(expected, result);
+    const auto* flatMap = result->childAt(0)->as<FlatMapVector>();
+    const auto channel = flatMap->getKeyChannel(int32_t{2});
+    if (channel.has_value()) {
+      for (auto row = 0; row < result->size(); ++row) {
+        EXPECT_FALSE(flatMap->isInMap(channel.value(), row)) << row;
+      }
+    }
+  }
+}
+
 TEST_P(PrestoSerializerTest, timestampWithTimeZone) {
   auto timestamp = makeFlatVector<int64_t>(
       100,
@@ -1122,6 +2290,239 @@ TEST_P(PrestoSerializerTest, unknown) {
   testAllNullSerializedAsUnknown(flatVector, BIGINT());
 }
 
+TEST_P(PrestoSerializerTest, flatMapMultiPage) {
+  const auto pageBatches = std::vector<std::vector<RowVectorPtr>>{
+      {
+          makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+              "{1: 10, 2: 20}",
+              "null",
+          })}),
+          makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+              "{3: 30}",
+              "{2: null}",
+          })}),
+      },
+      {
+          makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+              "{4: 40}",
+              "{}",
+              "{5: 50, 4: 41}",
+          })}),
+      },
+      {
+          makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+              "null",
+              "null",
+          })}),
+      },
+      {
+          makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+              "{2: 22, 5: 55}",
+              "{1: 11}",
+          })}),
+          makeRowVector({makeFlatMapVectorFromJson<int32_t, int64_t>({
+              "{6: 60, 1: null}",
+          })}),
+      },
+  };
+  const auto expectedPages = std::vector<MapVectorPtr>{
+      makeMapVectorFromJson<int32_t, int64_t>({
+          "{1: 10, 2: 20}",
+          "null",
+          "{3: 30}",
+          "{2: null}",
+      }),
+      makeMapVectorFromJson<int32_t, int64_t>({
+          "{4: 40}",
+          "{}",
+          "{5: 50, 4: 41}",
+      }),
+      makeMapVectorFromJson<int32_t, int64_t>({
+          "null",
+          "null",
+      }),
+      makeMapVectorFromJson<int32_t, int64_t>({
+          "{2: 22, 5: 55}",
+          "{1: 11}",
+          "{6: 60, 1: null}",
+      }),
+  };
+  const auto rowType = asRowType(pageBatches[0][0]->type());
+  const auto options = getParamSerdeOptions(nullptr);
+
+  std::ostringstream out;
+  StreamArena arena(pool_.get());
+  auto pageSerializer =
+      serde_->createIterativeSerializer(rowType, 4, &arena, &options);
+  facebook::velox::serializer::presto::PrestoOutputStreamListener listener;
+  OStreamOutputStream output(&out, &listener);
+  for (const auto& batches : pageBatches) {
+    for (const auto& batch : batches) {
+      pageSerializer->append(batch);
+    }
+    pageSerializer->flush(&output);
+    pageSerializer->clear();
+  }
+
+  const auto bytes = out.str();
+  auto input = toByteStream(bytes);
+  for (const auto& expected : expectedPages) {
+    RowVectorPtr result;
+    serde_->deserialize(input.get(), pool(), rowType, &result, 0, &options);
+    ASSERT_EQ(result->size(), expected->size());
+    ASSERT_EQ(result->childAt(0)->encoding(), VectorEncoding::Simple::FLAT_MAP);
+    const auto* flatMap = result->childAt(0)->as<FlatMapVector>();
+    const auto* keys = expected->mapKeys()->as<SimpleVector<int32_t>>();
+    const auto& values = expected->mapValues();
+    for (auto row = 0; row < expected->size(); ++row) {
+      ASSERT_EQ(flatMap->isNullAt(row), expected->isNullAt(row)) << row;
+      if (expected->isNullAt(row)) {
+        continue;
+      }
+      ASSERT_EQ(flatMap->sizeAt(row), expected->sizeAt(row)) << row;
+      const auto offset = expected->offsetAt(row);
+      for (auto entry = offset; entry < offset + expected->sizeAt(row);
+           ++entry) {
+        const auto channel = flatMap->getKeyChannel(keys->valueAt(entry));
+        ASSERT_TRUE(channel.has_value()) << row;
+        ASSERT_TRUE(flatMap->isInMap(channel.value(), row)) << row;
+        ASSERT_TRUE(flatMap->mapValuesAt(channel.value())
+                        ->equalValueAt(values.get(), row, entry))
+            << row;
+      }
+    }
+  }
+  ASSERT_TRUE(input->atEnd());
+}
+
+TEST_P(PrestoSerializerTest, flatMapFixedWidthValues) {
+  const auto options = getParamSerdeOptions(nullptr);
+  for (const auto& valueType : std::vector<TypePtr>{
+           TINYINT(),
+           SMALLINT(),
+           INTEGER(),
+           BIGINT(),
+           REAL(),
+           DOUBLE(),
+           DATE(),
+           DECIMAL(10, 2),
+           BOOLEAN(),
+           TIMESTAMP()}) {
+    SCOPED_TRACE(valueType->toString());
+    for (const auto pageNulls : {false, true}) {
+      SCOPED_TRACE(fmt::format("pageNulls {}", pageNulls));
+      const auto data = makeFixedWidthFlatMap(valueType, 130, pageNulls);
+      const auto rowType = ROW("c0", data->type());
+      const auto result = deserializeFlatMapPage(
+          rowType, serializeFlatMapPage({makeRowVector({data})}));
+      ASSERT_EQ(
+          result->childAt(0)->encoding(), VectorEncoding::Simple::FLAT_MAP);
+      assertFlatMapKeys(
+          *data, *result->childAt(0)->as<FlatMapVector>(), 0, true);
+    }
+
+    const auto first = makeFixedWidthFlatMap(valueType, 70, false);
+    const auto second = makeFixedWidthFlatMap(valueType, 90, true);
+    const auto rowType = ROW("c0", first->type());
+    std::ostringstream out;
+    StreamArena arena(pool_.get());
+    auto pageSerializer =
+        serde_->createIterativeSerializer(rowType, 90, &arena, &options);
+    facebook::velox::serializer::presto::PrestoOutputStreamListener listener;
+    OStreamOutputStream output(&out, &listener);
+    for (const auto& page : {first, second}) {
+      pageSerializer->append(makeRowVector({page}));
+      pageSerializer->flush(&output);
+      pageSerializer->clear();
+    }
+    const auto bytes = out.str();
+    auto input = toByteStream(bytes);
+    RowVectorPtr result;
+    serde_->deserialize(input.get(), pool(), rowType, &result, 0, &options);
+    serde_->deserialize(
+        input.get(), pool(), rowType, &result, first->size(), &options);
+    ASSERT_TRUE(input->atEnd());
+    ASSERT_EQ(result->size(), first->size() + second->size());
+    ASSERT_EQ(result->childAt(0)->encoding(), VectorEncoding::Simple::FLAT_MAP);
+    const auto* flatMap = result->childAt(0)->as<FlatMapVector>();
+    assertFlatMapKeys(*first, *flatMap, 0, false);
+    assertFlatMapKeys(*second, *flatMap, first->size(), false);
+  }
+}
+
+TEST_P(PrestoSerializerTest, flatMapNestedInCollections) {
+  const auto flatMap = makeNullableFlatMapVector<int32_t, int64_t>({
+      {{{1, 10}, {2, std::nullopt}}},
+      std::nullopt,
+      common::testutil::optionalEmpty,
+      {{{3, 30}}},
+      {{{1, 11}, {3, 31}}},
+  });
+  const auto map = makeNullableMapVector<int32_t, int64_t>({
+      {{{1, 10}, {2, std::nullopt}}},
+      std::nullopt,
+      common::testutil::optionalEmpty,
+      {{{3, 30}}},
+      {{{1, 11}, {3, 31}}},
+  });
+  {
+    SCOPED_TRACE("array elements");
+    const auto data = makeRowVector({makeArrayVector({0, 2, 2}, flatMap, {1})});
+    const auto expected = makeRowVector({makeArrayVector({0, 2, 2}, map, {1})});
+    const auto page = serializeFlatMapPage({data});
+    const auto result = deserializeFlatMapPage(asRowType(data->type()), page);
+    ASSERT_EQ(
+        result->childAt(0)->as<ArrayVector>()->elements()->encoding(),
+        VectorEncoding::Simple::FLAT_MAP);
+    assertEqualVectors(expected, result);
+  }
+  {
+    SCOPED_TRACE("map values");
+    const auto keys = makeFlatVector<int32_t>({1, 2, 3, 4, 5});
+    const auto data =
+        makeRowVector({makeMapVector({0, 2, 2}, keys, flatMap, {1})});
+    const auto expected =
+        makeRowVector({makeMapVector({0, 2, 2}, keys, map, {1})});
+    const auto page = serializeFlatMapPage({data});
+    const auto result = deserializeFlatMapPage(asRowType(data->type()), page);
+    ASSERT_EQ(
+        result->childAt(0)->as<MapVector>()->mapValues()->encoding(),
+        VectorEncoding::Simple::FLAT_MAP);
+    assertEqualVectors(expected, result);
+  }
+  {
+    SCOPED_TRACE("flat map values");
+    const auto inner = makeFlatMapVectorFromJson<int32_t, int64_t>({
+        "{1: 10, 2: 20}",
+        "{1: 11}",
+        "{3: 30}",
+    });
+    auto inMap = AlignedBuffer::allocate<bool>(3, pool(), true);
+    bits::clearBit(inMap->asMutable<uint64_t>(), 1);
+    const auto data = makeRowVector({std::make_shared<FlatMapVector>(
+        pool(),
+        MAP(INTEGER(), inner->type()),
+        nullptr,
+        3,
+        makeFlatVector<int32_t>({1, 2}),
+        std::vector<VectorPtr>{inner, inner},
+        std::vector<BufferPtr>{nullptr, inMap})});
+    const auto result = deserializeFlatMapPage(
+        asRowType(data->type()), serializeFlatMapPage({data}));
+    const auto* resultMap = result->childAt(0)->as<FlatMapVector>();
+    ASSERT_NE(resultMap, nullptr);
+    EXPECT_EQ(
+        resultMap->mapValuesAt(resultMap->getKeyChannel(int32_t{1}).value())
+            ->encoding(),
+        VectorEncoding::Simple::FLAT_MAP);
+    EXPECT_EQ(
+        resultMap->mapValuesAt(resultMap->getKeyChannel(int32_t{2}).value())
+            ->encoding(),
+        VectorEncoding::Simple::FLAT_MAP);
+    assertEqualVectors(data, result);
+  }
+}
+
 TEST_P(PrestoSerializerTest, multiPage) {
   std::ostringstream out;
   std::vector<RowVectorPtr> testVectors;
@@ -1157,6 +2558,332 @@ TEST_P(PrestoSerializerTest, multiPage) {
     }
     assertEqualVectors(deserialized, vec);
     deserialized->validate({});
+  }
+}
+
+namespace {
+// Presents 'out' as the tail of a stream that already holds 'base' bytes.
+class OffsetOutputStream : public OutputStream {
+ public:
+  OffsetOutputStream(
+      std::ostream* out,
+      int64_t base,
+      OutputStreamListener* listener)
+      : OutputStream(listener), out_(out), base_(base) {}
+
+  void write(const char* data, std::streamsize count) override {
+    out_->write(data, count);
+    if (listener_) {
+      listener_->onWrite(data, count);
+    }
+  }
+
+  std::streampos tellp() const override {
+    return base_ + static_cast<int64_t>(out_->tellp());
+  }
+
+  void seekp(std::streampos pos) override {
+    out_->seekp(static_cast<int64_t>(pos) - base_);
+  }
+
+ private:
+  std::ostream* const out_;
+  const int64_t base_;
+};
+
+// Counts each byte written as 'scale' bytes, so a small page reports the
+// positions of a much larger one.
+class ScaledOutputStream : public OutputStream {
+ public:
+  ScaledOutputStream(std::ostream* out, int64_t scale)
+      : out_(out), scale_(scale) {}
+
+  void write(const char* data, std::streamsize count) override {
+    out_->write(data, count);
+  }
+
+  std::streampos tellp() const override {
+    return static_cast<int64_t>(out_->tellp()) * scale_;
+  }
+
+  void seekp(std::streampos pos) override {
+    out_->seekp(static_cast<int64_t>(pos) / scale_);
+  }
+
+ private:
+  std::ostream* const out_;
+  const int64_t scale_;
+};
+
+// Counts 'padding' more bytes than were written once more than 'start' bytes
+// are written, so a small page reports the size of a larger one.
+class PaddedOutputStream : public OutputStream {
+ public:
+  PaddedOutputStream(std::ostream* out, int64_t start, int64_t padding)
+      : out_(out), start_(start), padding_(padding) {}
+
+  void write(const char* data, std::streamsize count) override {
+    out_->write(data, count);
+  }
+
+  std::streampos tellp() const override {
+    const int64_t position = out_->tellp();
+    return position > start_ ? position + padding_ : position;
+  }
+
+  void seekp(std::streampos pos) override {
+    const int64_t position = pos;
+    out_->seekp(position > start_ ? position - padding_ : position);
+  }
+
+ private:
+  std::ostream* const out_;
+  const int64_t start_;
+  const int64_t padding_;
+};
+
+// Compresses any input to 'numBlocks' copies of one 1MB block, so a large
+// output takes 1MB of memory.
+class RepeatingCodec : public folly::compression::Codec {
+ public:
+  explicit RepeatingCodec(int32_t numBlocks)
+      : Codec(folly::compression::CodecType::USER_DEFINED),
+        numBlocks_(numBlocks) {}
+
+ private:
+  static constexpr uint64_t kBlockSize{1 << 20};
+
+  uint64_t doMaxCompressedLength(
+      uint64_t /*uncompressedLength*/) const override {
+    return numBlocks_ * kBlockSize;
+  }
+
+  std::unique_ptr<folly::IOBuf> doCompress(
+      const folly::IOBuf* /*data*/) override {
+    auto output = folly::IOBuf::wrapBuffer(block_.data(), block_.size());
+    for (int32_t i = 1; i < numBlocks_; ++i) {
+      output->prependChain(
+          folly::IOBuf::wrapBuffer(block_.data(), block_.size()));
+    }
+    return output;
+  }
+
+  std::unique_ptr<folly::IOBuf> doUncompress(
+      const folly::IOBuf* /*data*/,
+      folly::Optional<uint64_t> /*uncompressedLength*/) override {
+    VELOX_UNREACHABLE();
+  }
+
+  const int32_t numBlocks_;
+  const std::string block_ = std::string(kBlockSize, 'x');
+};
+} // namespace
+
+// A page written into a stream that already holds more than 2GB keeps its
+// sizes and checksum in its own header.
+TEST_P(PrestoSerializerTest, flushPast2GB) {
+  constexpr int64_t kBase{3LL << 30};
+  const auto rowVector = makeTestVector(100);
+  const auto rowType = asRowType(rowVector->type());
+  const auto options = getParamSerdeOptions(nullptr);
+  StreamArena arena(pool_.get());
+  auto serializer = serde_->createIterativeSerializer(
+      rowType, rowVector->size(), &arena, &options);
+  serializer->append(rowVector);
+  serializer::presto::PrestoOutputStreamListener listener;
+  std::ostringstream output;
+  OffsetOutputStream out(&output, kBase, &listener);
+  serializer->flush(&out);
+
+  const auto serialized = output.str();
+  ASSERT_EQ(
+      static_cast<int64_t>(out.tellp()),
+      kBase + static_cast<int64_t>(serialized.size()));
+  assertEqualVectors(deserialize(rowType, serialized, nullptr), rowVector);
+}
+
+// A page of 2GB or more cannot record its size in the header's 32-bit fields,
+// so flushing one throws instead of writing truncated sizes.
+TEST_P(PrestoSerializerTest, flushPageOver2GB) {
+  if (GetParam() != common::CompressionKind::CompressionKind_NONE) {
+    GTEST_SKIP() << "A compressed page is measured in the serializer's buffer";
+  }
+
+  const auto rowVector = makeTestVector(100);
+  const auto options = getParamSerdeOptions(nullptr);
+  StreamArena arena(pool_.get());
+  auto serializer = serde_->createIterativeSerializer(
+      asRowType(rowVector->type()), rowVector->size(), &arena, &options);
+  serializer->append(rowVector);
+  std::ostringstream output;
+  // Every byte counts as 1GB, so the page reports a size far past 2GB.
+  ScaledOutputStream out(&output, 1LL << 30);
+  VELOX_ASSERT_THROW(serializer->flush(&out), "Serialized page exceeds 2GB");
+}
+
+// The 2GB limit applies to the bytes after the page header: the largest page
+// records INT32_MAX in both size fields, and one more byte throws.
+TEST_F(PrestoSerializerTest, flushPageAt2GB) {
+  using serializer::presto::detail::kHeaderSize;
+  using serializer::presto::detail::kSizeInBytesOffset;
+  constexpr int32_t kMaxSize{std::numeric_limits<int32_t>::max()};
+  const auto rowVector = makeTestVector(100);
+  const serializer::presto::PrestoVectorSerde::PrestoOptions options;
+  StreamArena arena(pool_.get());
+  auto serializer = serde_->createIterativeSerializer(
+      asRowType(rowVector->type()), rowVector->size(), &arena, &options);
+  serializer->append(rowVector);
+  std::ostringstream unpadded;
+  OStreamOutputStream unpaddedOut(&unpadded);
+  serializer->flush(&unpaddedOut);
+  // Padding the bytes after the header by this much makes them INT32_MAX.
+  const int64_t maxPadding =
+      kMaxSize - (static_cast<int64_t>(unpadded.str().size()) - kHeaderSize);
+
+  {
+    std::ostringstream output;
+    PaddedOutputStream out(&output, kHeaderSize, maxPadding);
+    serializer->flush(&out);
+    const auto serialized = output.str();
+    ASSERT_EQ(
+        folly::loadUnaligned<int32_t>(serialized.data() + kSizeInBytesOffset),
+        kMaxSize);
+    ASSERT_EQ(
+        folly::loadUnaligned<int32_t>(
+            serialized.data() + kSizeInBytesOffset + sizeof(int32_t)),
+        kMaxSize);
+  }
+  {
+    std::ostringstream output;
+    PaddedOutputStream out(&output, kHeaderSize, maxPadding + 1);
+    VELOX_ASSERT_THROW(serializer->flush(&out), "Serialized page exceeds 2GB");
+  }
+}
+
+// A page whose compressed form is 2GB or more, and larger than the page, is
+// written uncompressed.
+TEST_F(PrestoSerializerTest, flushCompressedFallbackPast2GB) {
+  // 2048 blocks of 1MB make INT32_MAX + 1 bytes.
+  RepeatingCodec codec(2'048);
+  StreamArena arena(pool_.get());
+  std::vector<serializer::presto::detail::VectorStream> streams;
+  std::ostringstream output;
+  OStreamOutputStream out(&output);
+  const auto sizes = serializer::presto::detail::flushCompressed(
+      streams, arena, codec, 0, 0.8, &out, nullptr);
+
+  // A page of no columns holds only the column count.
+  constexpr int64_t kPageSize{sizeof(int32_t)};
+  ASSERT_EQ(sizes.uncompressedSize, kPageSize);
+  ASSERT_EQ(sizes.compressedSize, kPageSize);
+  ASSERT_EQ(
+      output.str().size(), serializer::presto::detail::kHeaderSize + kPageSize);
+}
+
+// A compressed page of 2GB or more throws. Only a minimum compression ratio
+// above 1 keeps compressed output that is larger than its input.
+TEST_F(PrestoSerializerTest, flushCompressedPageOver2GB) {
+  // 2048 blocks of 1MB make INT32_MAX + 1 bytes.
+  RepeatingCodec codec(2'048);
+  StreamArena arena(pool_.get());
+  std::vector<serializer::presto::detail::VectorStream> streams;
+  std::ostringstream output;
+  OStreamOutputStream out(&output);
+  VELOX_ASSERT_THROW(
+      serializer::presto::detail::flushCompressed(
+          streams, arena, codec, 0, 1e9, &out, nullptr),
+      "Serialized page exceeds 2GB");
+}
+
+// A string whose end offset would pass INT32_MAX fails the append before any
+// of its bytes are copied.
+TEST_F(PrestoSerializerTest, appendStringPast2GBOffset) {
+  // The strings end at offset INT32_MAX + 1. Only the first 16 bytes of the
+  // second one are real, so it must not be copied.
+  auto strings =
+      makeFlatVector<std::string>({std::string(16, 'a'), std::string(16, 'b')});
+  strings->setNoCopy(
+      1,
+      StringView(
+          strings->valueAt(1).data(),
+          std::numeric_limits<int32_t>::max() - 15));
+  const auto rowVector = makeRowVector({strings});
+  const serializer::presto::PrestoVectorSerde::PrestoOptions options;
+  StreamArena arena(pool_.get());
+  auto serializer = serde_->createIterativeSerializer(
+      asRowType(rowVector->type()), rowVector->size(), &arena, &options);
+  VELOX_ASSERT_THROW(
+      serializer->append(rowVector), "Serialized page exceeds 2GB");
+}
+
+// A row of 4GB or more saturates its estimate instead of wrapping to a small
+// size that would pass for a real one.
+TEST_P(PrestoSerializerTest, estimateSerializedSizeSaturates) {
+  // Estimation reads only the string sizes, so the strings need no memory.
+  static const char kPrefix[] = "abcd";
+  auto makeMaxSizeString = [&]() {
+    auto strings =
+        BaseVector::create<FlatVector<StringView>>(VARCHAR(), 1, pool_.get());
+    strings->setNoCopy(
+        0, StringView(kPrefix, std::numeric_limits<int32_t>::max()));
+    return strings;
+  };
+  // Two strings of INT32_MAX bytes and one of 12 add up to 2^32+10.
+  const auto rowVector = makeRowVector(
+      {makeMaxSizeString(),
+       makeMaxSizeString(),
+       makeFlatVector<std::string>({std::string(12, 'x')})});
+  constexpr vector_size_t kMaxSize{std::numeric_limits<vector_size_t>::max()};
+  const IndexRange range{0, 1};
+  Scratch scratch;
+  {
+    const vector_size_t row{0};
+    vector_size_t size{0};
+    vector_size_t* sizePtr = &size;
+    serde_->estimateSerializedSize(
+        rowVector.get(), folly::Range(&row, 1), &sizePtr, scratch);
+    ASSERT_EQ(size, kMaxSize);
+  }
+  {
+    vector_size_t size{0};
+    vector_size_t* sizePtr = &size;
+    serde_->estimateSerializedSize(
+        rowVector.get(), folly::Range(&range, 1), &sizePtr, scratch);
+    ASSERT_EQ(size, kMaxSize);
+  }
+}
+
+// Each null string adds 4 bytes to the estimate it is added to, so null strings
+// added to an estimate near INT32_MAX saturate it.
+TEST_P(PrestoSerializerTest, estimateSerializedSizeSaturatesOnNullStrings) {
+  constexpr vector_size_t kNumRows{8};
+  constexpr vector_size_t kMaxSize{std::numeric_limits<vector_size_t>::max()};
+  const auto strings = makeAllNullFlatVector<StringView>(kNumRows);
+  Scratch scratch;
+  {
+    // All rows of a range add to one estimate, which passes INT32_MAX at the
+    // third row.
+    const IndexRange range{0, kNumRows};
+    vector_size_t size{kMaxSize - 10};
+    vector_size_t* sizePtr = &size;
+    serde_->estimateSerializedSize(
+        strings.get(), folly::Range(&range, 1), &sizePtr, scratch);
+    ASSERT_EQ(size, kMaxSize);
+  }
+  {
+    std::vector<vector_size_t> rows(kNumRows);
+    std::iota(rows.begin(), rows.end(), 0);
+    std::vector<vector_size_t> sizes(kNumRows, kMaxSize - 1);
+    std::vector<vector_size_t*> sizePtrs(kNumRows);
+    for (auto i = 0; i < kNumRows; ++i) {
+      sizePtrs[i] = &sizes[i];
+    }
+    serde_->estimateSerializedSize(
+        strings.get(),
+        folly::Range(rows.data(), rows.size()),
+        sizePtrs.data(),
+        scratch);
+    ASSERT_EQ(sizes, std::vector<vector_size_t>(kNumRows, kMaxSize));
   }
 }
 
@@ -1812,6 +3539,41 @@ TEST_P(PrestoSerializerTest, lexer) {
   }
 }
 
+TEST_P(PrestoSerializerTest, lexerFlatMap) {
+  const auto options = getParamSerdeOptions(nullptr);
+  if (options.compressionKind != common::CompressionKind_NONE) {
+    GTEST_SKIP() << "The lexer does not support compression";
+  }
+  const auto data = makeRowVector({
+      makeFlatMapVectorFromJson<int32_t, int64_t>({
+          "{1: 10, 2: 20}",
+          "null",
+          "{2: null}",
+      }),
+      makeRowVector(
+          {makeFlatMapVectorFromJson<std::string, std::string>({
+              R"({"a": "x", "b": "y"})",
+              R"({"b": "z"})",
+              "{}",
+          })},
+          [](auto row) { return row == 1; }),
+  });
+  std::ostringstream out;
+  serialize(data, &out, nullptr);
+  validateLexer(out.str(), options);
+
+  std::vector<serializer::presto::Token> tokens;
+  const auto status =
+      serializer::presto::PrestoVectorSerde::lex(out.str(), tokens, &options);
+  ASSERT_TRUE(status.ok()) << status.message();
+  const auto numTokens = [&](serializer::presto::TokenType tokenType) {
+    return std::count_if(tokens.begin(), tokens.end(), [&](const auto& token) {
+      return token.tokenType == tokenType;
+    });
+  };
+  EXPECT_EQ(numTokens(serializer::presto::TokenType::FLAT_MAP_PRESENCE), 4);
+}
+
 TEST_P(PrestoSerializerTest, checksum) {
   std::ostringstream output;
   // The payload (doesn't matter what as long as it's not 0).
@@ -2353,6 +4115,45 @@ TEST_F(PrestoSerializerBatchEstimateSizeTest, map) {
       mapVectorWithNulls, {{0, 4}, {4, 8}, {12, 4}}, {105, 209, 105});
 }
 
+TEST_F(PrestoSerializerBatchEstimateSizeTest, flatMap) {
+  auto values =
+      makeFlatVector<double>(16, [](vector_size_t row) { return row; });
+  auto inMap = AlignedBuffer::allocate<bool>(16, pool(), false);
+  for (auto row = 0; row < 16; row += 2) {
+    bits::setBit(inMap->asMutable<uint64_t>(), row);
+  }
+  auto flatMap = std::make_shared<FlatMapVector>(
+      pool(),
+      MAP(INTEGER(), DOUBLE()),
+      nullptr,
+      16,
+      makeFlatVector<int32_t>({1, 2}),
+      std::vector<VectorPtr>{values, values},
+      std::vector<BufferPtr>{nullptr, inMap});
+
+  // The doubles are 8 bytes each. Each key adds its 4 byte key, a 4 byte
+  // count, a 2 byte bitmap and the 19 byte header of its value column, 29 bytes
+  // spread over its rows and rounded up: 2 bytes per row for the key in all 16
+  // rows, 4 bytes per row for the key in 8 rows.
+  // 16 * (8 + 2) + 8 * (8 + 4) = 256
+  testEstimateSerializedSize(flatMap, 256);
+
+  auto stringKeysFlatMap = std::make_shared<FlatMapVector>(
+      pool(),
+      MAP(VARCHAR(), DOUBLE()),
+      nullptr,
+      16,
+      makeFlatVector<std::string>({"first", "second"}),
+      std::vector<VectorPtr>{values, values},
+      std::vector<BufferPtr>{nullptr, inMap});
+
+  // A string key takes 4 bytes for its length plus its bytes, so the keys add
+  // 4 + 5 + 4 + 2 + 19 = 34 and 4 + 6 + 4 + 2 + 19 = 35 bytes spread over their
+  // rows: 3 bytes per row over 16 rows, 5 bytes per row over 8 rows.
+  // 16 * (8 + 3) + 8 * (8 + 5) = 280
+  testEstimateSerializedSize(stringKeysFlatMap, 280);
+}
+
 TEST_F(PrestoSerializerBatchEstimateSizeTest, row) {
   auto field1 =
       makeFlatVector<int32_t>(32, [](vector_size_t row) { return row; });
@@ -2503,4 +4304,282 @@ TEST_F(PrestoSerializerBatchEstimateSizeTest, dictionary) {
       dictionaryWithNulls, {{0, 16}, {16, 16}}, {33, 33});
   testEstimateSerializedSize(
       dictionaryWithNulls, {{0, 8}, {8, 16}, {24, 8}}, {17, 33, 17});
+}
+
+// Tests the row overload, which estimates each row as the iterative serializer
+// writes it.
+class PrestoSerializerEstimateSizeTest
+    : public PrestoSerializerBatchEstimateSizeTest {
+ protected:
+  void testEstimateSerializedSizeByRows(
+      VectorPtr input,
+      const std::vector<vector_size_t>& rows,
+      const std::vector<vector_size_t>& expectedRowSizes) {
+    auto row = makeRowVector({input});
+    std::vector<vector_size_t> sizes(rows.size(), 0);
+    std::vector<vector_size_t*> sizePointers(rows.size());
+    for (auto i = 0; i < rows.size(); ++i) {
+      sizePointers[i] = &sizes[i];
+    }
+
+    Scratch scratch;
+    serde_->estimateSerializedSize(
+        row.get(),
+        folly::Range(rows.data(), rows.size()),
+        sizePointers.data(),
+        scratch);
+
+    ASSERT_EQ(sizes.size(), expectedRowSizes.size());
+    for (auto i = 0; i < sizes.size(); ++i) {
+      EXPECT_EQ(sizes[i], expectedRowSizes[i]) << "at row " << rows[i];
+    }
+  }
+};
+
+TEST_F(PrestoSerializerEstimateSizeTest, rows) {
+  auto flatVector =
+      makeFlatVector<int32_t>(32, [](vector_size_t row) { return row; });
+  std::vector<vector_size_t> rows(32);
+  std::iota(rows.begin(), rows.end(), 0);
+
+  auto constant = BaseVector::wrapInConstant(32, 0, flatVector);
+  // The row overload flattens the constant: 4 bytes for the row wrapper and 4
+  // for the int32 value.
+  testEstimateSerializedSizeByRows(
+      constant, rows, std::vector<vector_size_t>(32, 8));
+
+  auto indices = makeIndices(32, [](auto row) { return (row * 2) % 32; });
+  auto dictionary =
+      BaseVector::wrapInDictionary(nullptr, indices, 32, flatVector);
+  // The row overload flattens the dictionary: 4 bytes for the row wrapper and
+  // 4 for the int32 value.
+  testEstimateSerializedSizeByRows(
+      dictionary, rows, std::vector<vector_size_t>(32, 8));
+
+  auto nullableValues = makeFlatVector<double>(
+      32,
+      [](vector_size_t row) { return row; },
+      [](auto row) { return row % 4 == 0; });
+  auto nullableDictionary =
+      BaseVector::wrapInDictionary(nullptr, indices, 32, nullableValues);
+  // indices contains each even position twice: reference 0, 2, 4, ..., 30.
+  // Thus, the 8 null positions produce 16 null rows and 16 non-null doubles.
+  // Null bitmaps are excluded from per-row estimates, so a row takes 4 bytes
+  // for the row wrapper and 8 if its double is not null.
+  std::vector<vector_size_t> expectedDictionaryRowSizes(32);
+  for (auto i = 0; i < 32; ++i) {
+    expectedDictionaryRowSizes[i] = i % 2 == 0 ? 4 : 12;
+  }
+  testEstimateSerializedSizeByRows(
+      nullableDictionary, rows, expectedDictionaryRowSizes);
+
+  auto nullableDoubles = makeFlatVector<double>(
+      32,
+      [](vector_size_t row) { return row; },
+      [](vector_size_t row) { return row % 4 == 0; });
+  std::vector<vector_size_t> expectedRowSizes(32);
+  for (auto i = 0; i < 32; ++i) {
+    // 4 bytes for the row wrapper and 8 bytes for non-null doubles.
+    expectedRowSizes[i] = i % 4 == 0 ? 4 : 12;
+  }
+  // 24 non-null doubles and 8 nulls.
+  testEstimateSerializedSizeByRows(nullableDoubles, rows, expectedRowSizes);
+}
+
+// The row overload, which PartitionedOutput calls on its output, counts 4 bytes
+// for each row, top-level or nested, and for the length of each string, null or
+// not, flat or constant.
+TEST_F(PrestoSerializerEstimateSizeTest, rowsCountLengths) {
+  constexpr vector_size_t kNumRows{8};
+  const auto output = makeRowVector({
+      makeFlatVector<std::string>(
+          kNumRows, [](auto /*row*/) { return "abc"; }, nullEvery(2, 1)),
+      makeRowVector(
+          {makeFlatVector<int32_t>(kNumRows, [](auto row) { return row; })},
+          nullEvery(4)),
+      makeConstant(StringView("abc"), kNumRows),
+      makeNullConstant(TypeKind::VARCHAR, kNumRows),
+  });
+  std::vector<vector_size_t> rows(kNumRows);
+  std::iota(rows.begin(), rows.end(), 0);
+  std::vector<vector_size_t> sizes(kNumRows, 0);
+  std::vector<vector_size_t*> sizePointers(kNumRows);
+  for (auto i = 0; i < kNumRows; ++i) {
+    sizePointers[i] = &sizes[i];
+  }
+  Scratch scratch;
+  serde_->estimateSerializedSize(
+      output.get(),
+      folly::Range(rows.data(), rows.size()),
+      sizePointers.data(),
+      scratch);
+
+  // 4 for the row; 4 for the string length plus 3 bytes if not null; 4 for the
+  // nested row plus 4 for its value if not null; 4 + 3 for the constant string
+  // and 4 for the null one.
+  EXPECT_EQ(
+      sizes, (std::vector<vector_size_t>{26, 27, 30, 27, 26, 27, 30, 27}));
+}
+
+// A join repeats one collection for many rows through a dictionary. The
+// elements of 65,544 rows x 65,536 elements per row don't fit in 32 bits.
+TEST_F(PrestoSerializerEstimateSizeTest, repeatedCollectionRows) {
+  constexpr vector_size_t kNumRows = 65'544;
+  constexpr vector_size_t kNumElements = 65'536;
+  std::vector<vector_size_t> rows(kNumRows);
+  std::iota(rows.begin(), rows.end(), 0);
+  auto indices = makeIndices(kNumRows, [](auto /*row*/) { return 0; });
+
+  {
+    auto array = makeArrayVector<int64_t>(
+        1,
+        [&](auto /*row*/) { return kNumElements; },
+        [](auto index) { return index; });
+    // 4 bytes for the row, 4 for the array length and 8 per element.
+    testEstimateSerializedSizeByRows(
+        BaseVector::wrapInDictionary(nullptr, indices, kNumRows, array),
+        rows,
+        std::vector<vector_size_t>(kNumRows, 4 + 4 + 8 * kNumElements));
+  }
+
+  {
+    auto map = makeMapVector<int64_t, int64_t>(
+        1,
+        [&](auto /*row*/) { return kNumElements; },
+        [](auto index) { return index; },
+        [](auto index) { return index; });
+    // 4 bytes for the row, 4 for the map length and 16 per entry.
+    testEstimateSerializedSizeByRows(
+        BaseVector::wrapInDictionary(nullptr, indices, kNumRows, map),
+        rows,
+        std::vector<vector_size_t>(kNumRows, 4 + 4 + 16 * kNumElements));
+  }
+}
+
+// Per-row estimates of a dictionary over collections match those of a flat
+// copy, with repeated, unsorted and null rows at the outer and inner levels.
+TEST_F(PrestoSerializerEstimateSizeTest, repeatedCollectionRowsMatchFlat) {
+  constexpr vector_size_t kNumRows = 32;
+  std::vector<vector_size_t> rows(kNumRows);
+  std::iota(rows.begin(), rows.end(), 0);
+  auto estimate = [&](const VectorPtr& vector) {
+    auto row = makeRowVector({vector});
+    std::vector<vector_size_t> sizes(kNumRows, 0);
+    std::vector<vector_size_t*> sizePointers(kNumRows);
+    for (auto i = 0; i < kNumRows; ++i) {
+      sizePointers[i] = &sizes[i];
+    }
+    Scratch scratch;
+    serde_->estimateSerializedSize(
+        row.get(),
+        folly::Range(rows.data(), rows.size()),
+        sizePointers.data(),
+        scratch);
+    return sizes;
+  };
+
+  // [[1, null], null, [], [3, 4, 5], [6]]
+  auto inner = makeNullableArrayVector<int64_t>(
+      std::vector<std::optional<std::vector<std::optional<int64_t>>>>{
+          {{1, std::nullopt}},
+          std::nullopt,
+          std::vector<std::optional<int64_t>>{},
+          {{3, 4, 5}},
+          {{6}}});
+  // [inner0, inner1], null, [inner2, inner3, inner4]
+  auto array = makeArrayVector({0, 2, 2}, inner, {1});
+  // {0: inner0}, {1: inner1, 2: inner2}, {3: inner3, 4: inner4}
+  auto map =
+      makeMapVector({0, 1, 3}, makeFlatVector<int64_t>({0, 1, 2, 3, 4}), inner);
+  auto indices = makeIndices(kNumRows, [](auto row) { return (row * 7) % 3; });
+
+  for (const auto& collection : std::vector<VectorPtr>{array, map}) {
+    for (const auto& nulls : std::vector<BufferPtr>{
+             nullptr,
+             makeNulls(kNumRows, [](auto row) { return row % 5 == 0; })}) {
+      auto dictionary =
+          BaseVector::wrapInDictionary(nulls, indices, kNumRows, collection);
+      EXPECT_EQ(estimate(dictionary), estimate(BaseVector::copy(*dictionary)));
+    }
+  }
+}
+
+// Rows that repeat a collection of 2GB or more saturate their estimates
+// instead of wrapping when its size is added to each of them.
+TEST_F(PrestoSerializerEstimateSizeTest, repeatedCollectionRowsSaturate) {
+  // Estimation reads only the string size, so a 16-byte string can claim
+  // INT32_MAX bytes. A dictionary checks only that it starts in a string
+  // buffer.
+  auto strings = makeFlatVector<std::string>({std::string(16, 'x')});
+  strings->setNoCopy(
+      0,
+      StringView(
+          strings->valueAt(0).data(), std::numeric_limits<int32_t>::max()));
+  // A whole SIMD batch of rows, which the dictionary reads at once.
+  constexpr vector_size_t kNumRows{8};
+  std::vector<vector_size_t> rows(kNumRows);
+  std::iota(rows.begin(), rows.end(), 0);
+  testEstimateSerializedSizeByRows(
+      BaseVector::wrapInDictionary(
+          nullptr,
+          makeIndices(kNumRows, [](auto /*row*/) { return 0; }),
+          kNumRows,
+          makeArrayVector({0}, strings)),
+      rows,
+      std::vector<vector_size_t>(
+          kNumRows, std::numeric_limits<vector_size_t>::max()));
+}
+
+// Collections of fixed-width elements are estimated from their lengths, and
+// other elements a bounded batch at a time, so the scratch memory does not grow
+// with the number of elements.
+TEST_F(PrestoSerializerEstimateSizeTest, largeCollectionScratch) {
+  constexpr vector_size_t kNumElements{1 << 22};
+  auto estimate = [&](const VectorPtr& elements, vector_size_t expectedSize) {
+    const auto row = makeRowVector({makeArrayVector({0}, elements)});
+    const vector_size_t rowNumber{0};
+    vector_size_t size{0};
+    vector_size_t* sizePointer = &size;
+    Scratch scratch;
+    serde_->estimateSerializedSize(
+        row.get(), folly::Range(&rowNumber, 1), &sizePointer, scratch);
+    // 4 bytes for the row wrapper and 4 for the array length.
+    EXPECT_EQ(size, 8 + expectedSize);
+    // Expanding all elements would take 12 bytes each, 48MB.
+    EXPECT_LT(scratch.retainedSize(), 4 << 20);
+  };
+
+  estimate(
+      makeFlatVector<int8_t>(kNumElements, [](auto row) { return row; }),
+      kNumElements);
+  // Null elements take no bytes.
+  estimate(
+      makeFlatVector<int8_t>(
+          kNumElements, [](auto row) { return row; }, nullEvery(2)),
+      kNumElements / 2);
+  // Each string takes 4 bytes for its length.
+  estimate(
+      makeFlatVector<StringView>(
+          kNumElements, [](auto /*row*/) { return StringView(); }),
+      4 * kNumElements);
+}
+
+// Rows of a collection can share elements. Here 70,000 rows each hold the same
+// 65,000 elements, more element rows in all than 32 bits count.
+TEST_F(PrestoSerializerEstimateSizeTest, overlappingCollectionRows) {
+  constexpr vector_size_t kNumRows{70'000};
+  constexpr vector_size_t kNumElements{65'000};
+  const auto array = std::make_shared<ArrayVector>(
+      pool(),
+      ARRAY(BIGINT()),
+      nullptr,
+      kNumRows,
+      makeIndices(kNumRows, [](auto /*row*/) { return 0; }),
+      makeIndices(kNumRows, [&](auto /*row*/) { return kNumElements; }),
+      makeFlatVector<int64_t>(kNumElements, [](auto row) { return row; }));
+  std::vector<vector_size_t> rows(kNumRows);
+  std::iota(rows.begin(), rows.end(), 0);
+  // 4 bytes for the row wrapper, 4 for the array length and 8 per element.
+  testEstimateSerializedSizeByRows(
+      array, rows, std::vector<vector_size_t>(kNumRows, 8 + 8 * kNumElements));
 }

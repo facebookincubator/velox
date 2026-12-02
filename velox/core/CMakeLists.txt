@@ -17,9 +17,11 @@ endif()
 
 velox_add_library(
   velox_core
+  ExprCompilationContext.cpp
   Expressions.cpp
   FixedPointPlanNodes.cpp
   ITypedExpr.cpp
+  MultiStagePlan.cpp
   PlanConsistencyChecker.cpp
   PlanFragment.cpp
   PlanNode.cpp
@@ -29,9 +31,11 @@ velox_add_library(
   TableWriteTraits.cpp
   HEADERS
   CoreTypeSystem.h
+  ExprCompilationContext.h
   Expressions.h
   FixedPointPlanNodes.h
   ITypedExpr.h
+  MultiStagePlan.h
   PlanConsistencyChecker.h
   PlanFragment.h
   PlanNode.h

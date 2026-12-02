@@ -16,10 +16,12 @@
 
 #include <numeric>
 
+#include <folly/container/F14Set.h>
 #include <folly/hash/Hash.h>
 
 #include "velox/vector/FlatMapVector.h"
 
+#include "velox/common/base/RuntimeMetrics.h"
 #include "velox/vector/DecodedVector.h"
 #include "velox/vector/FlatVector.h"
 #include "velox/vector/SimpleVector.h"
@@ -65,6 +67,9 @@ FlatMapVector::FlatMapVector(
       "Wrong number of map value vectors.");
   VELOX_CHECK_LE(
       inMaps_.size(), numDistinctKeys(), "Wrong number of in map buffers.");
+  for (const auto& inMap : inMaps_) {
+    VELOX_DCHECK_BUFFER_ALIGNED(inMap, bool);
+  }
 }
 
 void FlatMapVector::setDistinctKeys(VectorPtr distinctKeys, bool sortedKeys) {
@@ -359,6 +364,35 @@ vector_size_t FlatMapVector::sizeAt(vector_size_t index) const {
   return size;
 }
 
+void FlatMapVector::prepareForReuse() {
+  BaseVector::prepareForReuse();
+
+  bool keepKeys = distinctKeys_.use_count() == 1 && keyIndex_.use_count() == 1;
+  for (column_index_t channel = 0; keepKeys && channel < mapValues_.size();
+       ++channel) {
+    keepKeys = BaseVector::recursivelyReusable(mapValues_[channel]) &&
+        (channel >= inMaps_.size() || inMaps_[channel] == nullptr ||
+         inMaps_[channel]->isMutable());
+  }
+  if (!keepKeys) {
+    setDistinctKeys(BaseVector::create(keyType(), 0, pool_));
+    return;
+  }
+
+  inMaps_.resize(mapValues_.size());
+  for (column_index_t channel = 0; channel < mapValues_.size(); ++channel) {
+    auto& inMap = inMaps_[channel];
+    if (inMap == nullptr || inMap->capacity() < bits::nbytes(size())) {
+      inMap = AlignedBuffer::allocate<bool>(size(), pool_, false);
+    } else {
+      bits::fillBits(inMap->asMutable<uint64_t>(), 0, size(), false);
+    }
+    if (mapValues_[channel] != nullptr) {
+      BaseVector::prepareForReuse(mapValues_[channel], size());
+    }
+  }
+}
+
 void FlatMapVector::resize(vector_size_t newSize, bool setNotNull) {
   const auto oldSize = size();
   BaseVector::resize(newSize, setNotNull);
@@ -516,6 +550,99 @@ bool FlatMapVector::containsNullAt(vector_size_t index) const {
     }
   }
   return false;
+}
+
+namespace {
+
+uint64_t vectorSize(const BaseVector& vector, uint64_t* totalStringBufferSize) {
+  return totalStringBufferSize != nullptr
+      ? vector.retainedSize(*totalStringBufferSize)
+      : vector.estimateFlatSize();
+}
+
+uint64_t sizeOfIfNew(
+    const VectorPtr& vector,
+    folly::F14FastSet<const BaseVector*>& counted,
+    uint64_t* totalStringBufferSize) {
+  return counted.insert(vector.get()).second
+      ? vectorSize(*vector, totalStringBufferSize)
+      : 0;
+}
+
+uint64_t valueSize(
+    const VectorPtr& vector,
+    folly::F14FastSet<const BaseVector*>& counted,
+    uint64_t* totalStringBufferSize) {
+  if (vector->type()->isPrimitiveType()) {
+    return vectorSize(*vector, totalStringBufferSize);
+  }
+  const auto encoding = vector->encoding();
+  const uint64_t nullsSize = vector->nulls() ? vector->nulls()->capacity() : 0;
+  uint64_t size{0};
+  if (encoding == VectorEncoding::Simple::ARRAY) {
+    const auto* array = vector->asUnchecked<ArrayVector>();
+    size = nullsSize + array->offsets()->capacity() +
+        array->sizes()->capacity() +
+        sizeOfIfNew(array->elements(), counted, totalStringBufferSize);
+  } else if (encoding == VectorEncoding::Simple::MAP) {
+    const auto* map = vector->asUnchecked<MapVector>();
+    size = nullsSize + map->offsets()->capacity() + map->sizes()->capacity() +
+        sizeOfIfNew(map->mapKeys(), counted, totalStringBufferSize) +
+        sizeOfIfNew(map->mapValues(), counted, totalStringBufferSize);
+  } else if (encoding == VectorEncoding::Simple::ROW) {
+    size = nullsSize;
+    for (const auto& child : vector->asUnchecked<RowVector>()->children()) {
+      if (child) {
+        size += sizeOfIfNew(child, counted, totalStringBufferSize);
+      }
+    }
+  }
+  return size;
+}
+
+// Sums the sizes of the values of each key.
+uint64_t mapValuesSize(
+    const std::vector<VectorPtr>& mapValues,
+    uint64_t* totalStringBufferSize) {
+  folly::F14FastSet<const BaseVector*> counted;
+  uint64_t size{0};
+  for (const auto& values : mapValues) {
+    if (values) {
+      size += valueSize(values, counted, totalStringBufferSize);
+    }
+  }
+  return size;
+}
+
+} // namespace
+
+uint64_t FlatMapVector::retainedSizeImpl(
+    uint64_t& totalStringBufferSize) const {
+  auto size = BaseVector::retainedSizeImpl();
+  if (distinctKeys_) {
+    size += distinctKeys_->retainedSize(totalStringBufferSize);
+  }
+  size += mapValuesSize(mapValues_, &totalStringBufferSize);
+  for (const auto& inMap : inMaps_) {
+    if (inMap) {
+      size += inMap->capacity();
+    }
+  }
+  return size;
+}
+
+uint64_t FlatMapVector::estimateFlatSize() const {
+  auto size = BaseVector::retainedSizeImpl();
+  if (distinctKeys_) {
+    size += distinctKeys_->estimateFlatSize();
+  }
+  size += mapValuesSize(mapValues_, nullptr);
+  for (const auto& inMap : inMaps_) {
+    if (inMap) {
+      size += inMap->capacity();
+    }
+  }
+  return size;
 }
 
 uint64_t FlatMapVector::hashValueAt(vector_size_t index) const {
@@ -774,6 +901,71 @@ uint64_t* FlatMapVector::ensureInMapAt(column_index_t channel) {
   return inMap->asMutable<uint64_t>();
 }
 
+bool FlatMapVector::mergeChannels(
+    const SelectivityVector& rows,
+    const VectorPtr& values,
+    BufferPtr inMap,
+    bool isShared,
+    vector_size_t size,
+    memory::MemoryPool* pool,
+    bool throwOnDuplicateKeys,
+    const BaseVector& keys,
+    vector_size_t keyIndex,
+    VectorPtr& resultValues,
+    BufferPtr& resultInMap) {
+  SelectivityVector keyRows(rows);
+  if (inMap != nullptr) {
+    keyRows.deselectNulls(inMap->as<uint64_t>(), rows.begin(), rows.end());
+  }
+  SelectivityVector resultKeyRows(rows);
+  if (resultInMap != nullptr) {
+    resultKeyRows.deselectNulls(
+        resultInMap->as<uint64_t>(), rows.begin(), rows.end());
+  }
+  if (throwOnDuplicateKeys &&
+      bits::hasIntersection(
+          keyRows.asRange().bits(),
+          resultKeyRows.asRange().bits(),
+          rows.begin(),
+          rows.end())) {
+    VELOX_USER_FAIL("Duplicate map key was found: {}", keys.toString(keyIndex));
+  }
+
+  // When the later channel holds the key in every row the earlier one does,
+  // its values win in all of them, so the merged channel shares them instead.
+  if (bits::isSubset(
+          resultKeyRows.asRange().bits(),
+          keyRows.asRange().bits(),
+          rows.begin(),
+          rows.end())) {
+    resultValues = values;
+    resultInMap = std::move(inMap);
+    return true;
+  }
+
+  if (isShared) {
+    auto mergedInMap = AlignedBuffer::allocate<bool>(size, pool, false);
+    bits::copyBits(
+        resultKeyRows.asRange().bits(),
+        0,
+        mergedInMap->asMutable<uint64_t>(),
+        0,
+        rows.end());
+    resultKeyRows.deselect(keyRows);
+    auto mergedValues = BaseVector::create(resultValues->type(), size, pool);
+    mergedValues->copy(resultValues.get(), resultKeyRows, nullptr);
+    resultValues = std::move(mergedValues);
+    resultInMap = std::move(mergedInMap);
+  }
+  resultValues->copy(values.get(), keyRows, nullptr);
+  bits::orBits(
+      resultInMap->asMutable<uint64_t>(),
+      keyRows.asRange().bits(),
+      rows.begin(),
+      rows.end());
+  return false;
+}
+
 void FlatMapVector::copyRanges(
     const BaseVector* source,
     const folly::Range<const CopyRange*>& ranges) {
@@ -988,6 +1180,7 @@ FlatMapVectorPtr FlatMapVector::fromMapVector(const MapVector& map) {
 // scatter-like operation. This prevents the lack of cache locality for reads in
 // a gather-like operation.
 MapVectorPtr FlatMapVector::toMapVector() const {
+  RuntimeStatWallTimer timer{kMapConversionWallNanos};
   // We first need to count how many key/value pairs per row. We do so by
   // couting how many "full" maps we have (when inMap buffers are not
   // materialized), then counting the ones that have inMap buffers.
@@ -1042,20 +1235,26 @@ MapVectorPtr FlatMapVector::toMapVector() const {
 
   // The main scatter loop. Scan each map values vector, and copy the elements
   // to the right offsets in the flattened output.
+  std::vector<CopyRange> ranges;
   for (vector_size_t i = 0; i < mapValues_.size(); i++) {
     if (mapValues_[i] != nullptr) {
+      ranges.clear();
       for (vector_size_t j = 0; j < length_; j++) {
         // If needed, this check could be unrolled out of the loop (in many
         // cases the inMap buffer doesn't exist).
         if (isInMap(i, j)) {
-          mapValues->copy(
-              mapValues_[i].get(), rawOffsets[j] + rawSizes[j], j, 1);
+          ranges.push_back({j, rawOffsets[j] + rawSizes[j], 1});
           rawKeyDictIndices[rawOffsets[j] + rawSizes[j]] = i;
           ++rawSizes[j];
         }
       }
+      mapValues->copyRanges(mapValues_[i].get(), ranges);
     }
   }
+
+  addThreadLocalRuntimeStat(kNumMapConversions, RuntimeCounter(1));
+  addThreadLocalRuntimeStat(
+      kNumMapConversionEntries, RuntimeCounter(totalElements));
 
   auto mapKeys = distinctKeys_
       ? BaseVector::wrapInDictionary(

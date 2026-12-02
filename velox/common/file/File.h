@@ -44,6 +44,7 @@
 #include "velox/buffer/Buffer.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/RuntimeMetrics.h"
+#include "velox/common/file/FileIoContext.h"
 #include "velox/common/file/FileIoTracer.h"
 #include "velox/common/file/FileSystems.h"
 #include "velox/common/file/Region.h"
@@ -68,43 +69,21 @@ class IoStats {
   folly::Synchronized<folly::F14FastMap<std::string, RuntimeMetric>> stats_;
 };
 
-struct FileIoContext {
-  /// Stats for IO operations.
-  IoStats* ioStats{nullptr};
-
-  /// Options for file read operations.
-  folly::F14FastMap<std::string, std::string> fileOpts;
-
-  /// Tracer for IO operations, providing call stack context.
-  std::shared_ptr<FileIoTracer> ioTracer;
-
-  /// When false, hints to the storage layer that this read should not be cached
-  /// or should be evicted soon after reading. This is useful for one-time reads
-  /// where caching would waste resources.
-  bool cacheable{false};
-
-  /// Pool for scratch memory a read needs only until it returns, such as a
-  /// staging buffer. Supplied per call because one ReadFile can serve many
-  /// queries, and the memory belongs to the query doing the read. Null means
-  /// the file allocates outside any pool.
-  memory::MemoryPool* pool{nullptr};
-
-  FileIoContext() = default;
-
-  explicit FileIoContext(
-      IoStats* stats,
-      folly::F14FastMap<std::string, std::string> fileOpts = {},
-      std::shared_ptr<FileIoTracer> tracer = nullptr,
-      bool cacheable = false,
-      memory::MemoryPool* pool = nullptr)
-      : ioStats(stats),
-        fileOpts(std::move(fileOpts)),
-        ioTracer(std::move(tracer)),
-        cacheable(cacheable),
-        pool(pool) {}
-};
-
-// A read-only file.  All methods in this object should be thread safe.
+/// A read-only file. All methods in this object should be thread safe.
+///
+/// One ReadFile can serve reads for many queries at once, so a query's
+/// cancellation travels with each call, not with the file:
+/// - A read takes a FileIoContext. Once its 'cancellationToken' is canceled, a
+///   read that retries throws before its next attempt or during the backoff
+///   between attempts. An attempt already in flight runs to completion,
+///   including any wait inside it, such as for admission or throttling. The
+///   caller sees an exception, never a short read. Other reads of the same file
+///   are not affected.
+/// - Opening a file takes FileOptions, whose 'cancellationToken' stops the open
+///   the same way.
+/// - size() takes no token. See size().
+///
+/// An implementation that does not retry can ignore the tokens.
 class ReadFile {
  public:
   virtual ~ReadFile() = default;
@@ -183,7 +162,9 @@ class ReadFile {
   }
 
   /// Returns true if this file requires direct-I/O alignment. Sets alignment to
-  /// the byte alignment required for positioned reads, or 1 otherwise.
+  /// the byte alignment required for positioned reads, or 1 otherwise. A
+  /// direct-I/O read may run past the end of the file, and the bytes it returns
+  /// past the end are unspecified.
   virtual bool directIo(uint64_t& alignment) const {
     alignment = 1;
     return false;
@@ -193,7 +174,9 @@ class ReadFile {
   // set to true, in-memory to false.
   virtual bool shouldCoalesce() const = 0;
 
-  // Number of bytes in the file.
+  /// Returns the number of bytes in the file. Takes no cancellation token, so
+  /// an implementation that needs a storage call to learn the size makes it
+  /// while opening the file, where FileOptions::cancellationToken applies.
   virtual uint64_t size() const = 0;
 
   // An estimate for the total amount of memory *this uses.

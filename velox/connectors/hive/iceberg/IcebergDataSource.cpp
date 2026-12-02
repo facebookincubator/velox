@@ -89,7 +89,6 @@ IcebergDataSource::IcebergDataSource(
       dataReaderOutputType,
       /*outputSubfields=*/{},
       common::SubfieldFilters{},
-      /*indexColumns=*/{},
       tableHandle_->dataColumns(),
       partitionKeys_,
       infoColumns_,
@@ -121,7 +120,7 @@ void IcebergDataSource::addDynamicFilter(
       VELOX_CHECK_NOT_NULL(icebergSplitReader);
       icebergSplitReader->enableFilterForDynamicFilter(columnName);
     }
-    FileDataSource::addDynamicFilter(outputChannel, filter);
+    HiveDataSource::addDynamicFilter(outputChannel, filter);
     return;
   }
 
@@ -151,9 +150,13 @@ void IcebergDataSource::addDynamicFilter(
   }
 }
 
-std::unique_ptr<FileSplitReader> IcebergDataSource::createSplitReader() {
+std::unique_ptr<connector::FileSplitReader>
+IcebergDataSource::createSplitReader() {
   prepareSplit();
   auto icebergSplit = checkedPointerCast<const HiveIcebergSplit>(split_);
+  auto* icebergTableHandle = tableHandle_->as<IcebergTableHandle>();
+  VELOX_CHECK_NOT_NULL(
+      icebergTableHandle, "tableHandle_ is not IcebergTableHandle");
 
   if (changelogScanContext_.has_value()) {
     // Pass readerOutputType_ (not outputType()) so that columns referenced
@@ -210,6 +213,10 @@ void IcebergDataSource::setFromDataSource(
       source->scanSpecState_.dynamicFilterColumns.end());
   HiveDataSource::setFromDataSource(std::move(sourceUnique));
 
+  // A skipped split has no reader.
+  if (splitReader_ == nullptr) {
+    return;
+  }
   auto* icebergSplitReader =
       dynamic_cast<IcebergSplitReader*>(splitReader_.get());
   VELOX_CHECK_NOT_NULL(icebergSplitReader);

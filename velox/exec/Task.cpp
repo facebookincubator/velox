@@ -265,10 +265,6 @@ class QueueSplitsStore : public SplitsStore {
     future = makeFuture();
     return false;
   }
-
-  bool allSplitsConsumed() const override {
-    return noMoreSplits_ && splits_.empty();
-  }
 };
 
 // Identifies the split sources consumed by a pipeline, including an index
@@ -470,7 +466,8 @@ std::shared_ptr<Task> Task::create(
       std::move(onError),
       nested != nullptr ? nested->state : std::weak_ptr<PersistentState>{},
       nested != nullptr ? nested->statePool : nullptr,
-      nested != nullptr ? nested->ownerDeletionLatch : nullptr));
+      nested != nullptr ? nested->ownerDeletionLatch : nullptr,
+      nested != nullptr ? nested->uniqueRowIdPool : nullptr));
   if (fixedPoint != nullptr) {
     task->fixedPoint_ = std::make_unique<FixedPointLoop>(
         task.get(),
@@ -495,7 +492,8 @@ Task::Task(
     std::function<void(std::exception_ptr)> onError,
     std::weak_ptr<PersistentState> fixedPointState,
     std::shared_ptr<memory::MemoryPool> fixedPointStatePool,
-    std::shared_ptr<TaskDeletionLatch> ownerDeletionLatch)
+    std::shared_ptr<TaskDeletionLatch> ownerDeletionLatch,
+    std::shared_ptr<std::atomic_int64_t> uniqueRowIdPool)
     : uuid_{makeUuid()},
       taskId_(taskId),
       destination_(destination),
@@ -506,6 +504,10 @@ Task::Task(
       firstNodeNotSupportingBarrier_(
           planFragment_.firstNodeNotSupportingBarrier()),
       traceCtx_(maybeMakeTraceCtx()),
+      uniqueRowIdPool_(
+          uniqueRowIdPool != nullptr
+              ? std::move(uniqueRowIdPool)
+              : std::make_shared<std::atomic_int64_t>(0)),
       consumerSupplier_(std::move(consumerSupplier)),
       fixedPointState_(std::move(fixedPointState)),
       fixedPointStatePool_(std::move(fixedPointStatePool)),
@@ -740,7 +742,7 @@ uint64_t Task::timeSinceStartMsLocked() const {
 SplitsState& Task::getPlanNodeSplitsStateLocked(
     const core::PlanNodeId& planNodeId) {
   auto it = splitsStates_.find(planNodeId);
-  if (FOLLY_LIKELY(it != splitsStates_.end())) {
+  if (it != splitsStates_.end()) [[likely]] {
     return it->second;
   }
 
@@ -1259,6 +1261,18 @@ void Task::start(uint32_t maxDrivers, uint32_t concurrentSplitGroups) {
           maxDrivers, [self = shared_from_this()](std::exception_ptr error) {
             self->setError(error);
           });
+    }
+
+    // A task with no split groups has no grouped driver to trigger completion.
+    // Recheck split notifications received before driver factories were
+    // created.
+    bool allFinished{false};
+    {
+      std::lock_guard<std::timed_mutex> lock(mutex_);
+      allFinished = isRunningLocked() && checkNoMoreSplitGroupsLocked();
+    }
+    if (allFinished) {
+      terminate(TaskState::kFinished);
     }
   } catch (const std::exception&) {
     if (isRunning()) {
@@ -1812,8 +1826,6 @@ void Task::removeDriver(std::shared_ptr<Task> self, Driver* driver) {
             std::move(self->allDriversClosedPromises_));
       }
 
-      allFinished = self->checkIfFinishedLocked();
-
       // Check if a split group is finished.
       if (splitGroupState.numRunningDrivers == 0) {
         if (splitGroupId != kUngroupedGroupId) {
@@ -1826,6 +1838,7 @@ void Task::removeDriver(std::shared_ptr<Task> self, Driver* driver) {
           splitGroupState.clear();
         }
       }
+      allFinished = self->checkIfFinishedLocked();
       foundDriver = true;
       break;
     }
@@ -2620,31 +2633,6 @@ bool Task::hasMixedExecutionGroupJoin(
   return probeAnyGroupedLeaf != buildAnyGroupedLeaf;
 }
 
-bool Task::allSplitsConsumedHelper(const core::PlanNode* planNode) const {
-  if (planNode->sources().empty()) {
-    const auto& planNodeId = planNode->id();
-    VELOX_CHECK_NE(splitsStates_.count(planNodeId), 0);
-    for (const auto& [_, splitsStore] :
-         splitsStates_.at(planNodeId).groupSplitsStores) {
-      if (splitsStore && !splitsStore->allSplitsConsumed()) {
-        return false;
-      }
-    }
-    return splitsStates_.at(planNodeId).noMoreSplits;
-  }
-  for (const auto& upstreamNode : planNode->sources()) {
-    if (!allSplitsConsumedHelper(upstreamNode.get())) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool Task::allSplitsConsumed(const core::PlanNode* planNode) const {
-  std::lock_guard<std::timed_mutex> l(mutex_);
-  return allSplitsConsumedHelper(planNode);
-}
-
 bool Task::isRunning() const {
   std::lock_guard<std::timed_mutex> l(mutex_);
   return isRunningLocked();
@@ -2741,7 +2729,6 @@ bool Task::checkIfFinishedLocked() {
     return false;
   }
 
-  // TODO Add support for terminating processing early in grouped execution.
   bool allFinished = numFinishedDrivers_ == numTotalDrivers_;
   if (!allFinished && isUngroupedExecution()) {
     const auto outputPipelineId = getOutputPipelineId();
@@ -2749,6 +2736,15 @@ bool Task::checkIfFinishedLocked() {
         numDrivers(outputPipelineId)) {
       allFinished = true;
     }
+  } else if (
+      !allFinished && isGroupedExecution() && numDriversPerSplitGroup_ != 0 &&
+      driverFactories_[getOutputPipelineId()]->groupedExecution &&
+      numRunningSplitGroups_ == 0 && queuedSplitGroups_.empty() &&
+      allNodesReceivedNoMoreSplitsMessageLocked()) {
+    // Task termination releases shared build pipelines that outlive the final
+    // probe group. Partitioned output delays termination until downstream
+    // consumers drain it, so those pipelines can retain resources meanwhile.
+    allFinished = true;
   }
 
   if (allFinished) {
@@ -4194,7 +4190,7 @@ ContinueFuture Task::requestPause() {
 }
 
 bool Task::pauseRequested(ContinueFuture* future) {
-  if (FOLLY_LIKELY(future == nullptr)) {
+  if (future == nullptr) [[likely]] {
     // It is ok to return 'pauseRequested_' without a mutex lock if user doesn't
     // want to wait for task to resume.
     return pauseRequested_;
@@ -4359,7 +4355,7 @@ uint64_t Task::MemoryReclaimer::reclaim(
     uint64_t maxWaitMs,
     memory::MemoryReclaimer::Stats& stats) {
   auto task = ensureTask();
-  if (FOLLY_UNLIKELY(task == nullptr)) {
+  if (task == nullptr) [[unlikely]] {
     return 0;
   }
   VELOX_CHECK_EQ(task->pool()->name(), pool->name());
@@ -4443,7 +4439,7 @@ void Task::MemoryReclaimer::abort(
     memory::MemoryPool* pool,
     const std::exception_ptr& error) {
   auto task = ensureTask();
-  if (FOLLY_UNLIKELY(task == nullptr)) {
+  if (task == nullptr) [[unlikely]] {
     return;
   }
   VELOX_CHECK_EQ(task->pool()->name(), pool->name());

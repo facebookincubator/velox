@@ -12,56 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-velox_add_library(
-  velox_file_config
-  STATIC
-  FileConfig.cpp
-  FileConfigProvider.cpp
-  HEADERS
-  FileConfig.h
-  HiveConfigMacrosDefine.h
-  HiveConfigMacrosUndef.h
-  FileConfigProvider.h
-)
-velox_link_libraries(velox_file_config velox_core velox_dwio_dwrf_common velox_exception)
-
-velox_add_library(
-  velox_file_connector
-  STATIC
-  BufferedInputBuilder.cpp
-  ExtractionUtils.cpp
-  FileColumnHandle.cpp
-  FileConnector.cpp
-  FileConnectorUtil.cpp
-  FileDataSource.cpp
-  FileSplitReader.cpp
-  FileTableHandle.cpp
-  PartitionValue.cpp
-  HEADERS
-  BufferedInputBuilder.h
-  ExtractionUtils.h
-  FileColumnHandle.h
-  FileConnector.h
-  FileConnectorSplit.h
-  FileConnectorUtil.h
-  FileDataSource.h
-  FileScanState.h
-  FileSplitReader.h
-  FileTableHandle.h
-  PartitionValue.h
-)
-
-velox_link_libraries(
-  velox_file_connector
-  PUBLIC velox_file_config velox_connector velox_caching velox_dwio_common
-  PRIVATE velox_common_io velox_dwio_dwrf_common velox_exec
-)
-
-if(VELOX_ENABLE_PARQUET)
-  velox_link_libraries(velox_file_config velox_dwio_parquet_common)
-  velox_link_libraries(velox_file_connector PRIVATE velox_dwio_parquet_common)
-endif()
-
 velox_add_library(velox_hive_config OBJECT HiveConfig.cpp)
 velox_link_libraries(
   velox_hive_config
@@ -76,22 +26,22 @@ if(VELOX_ENABLE_PARQUET)
 endif()
 
 add_subdirectory(iceberg)
-add_subdirectory(paimon)
 
 velox_add_library(
   velox_hive_connector
   OBJECT
   FileDataSink.cpp
   FileIndexReader.cpp
+  HiveBucketProperty.cpp
   HiveConfig.cpp
   HiveConfigProvider.cpp
   HiveConnector.cpp
   HiveConnectorSplit.cpp
-  HiveConnectorUtil.cpp
   HiveDataSink.cpp
   HiveDataSource.cpp
   HiveIndexSource.cpp
   HiveIndexSourceUtils.cpp
+  HiveInsertTableHandle.cpp
   HivePartitionName.cpp
   HiveSplitReader.cpp
   PartitionIdGenerator.cpp
@@ -102,15 +52,17 @@ velox_add_library(
   FileHandle.h
   FileIndexReader.h
   FileProperties.h
+  HiveBucketProperty.h
+  HiveBucketPruning.h
   HiveConfig.h
   HiveConfigProvider.h
   HiveConnector.h
   HiveConnectorSplit.h
-  HiveConnectorUtil.h
   HiveDataSink.h
   HiveDataSource.h
   HiveIndexSource.h
   HiveIndexSourceUtils.h
+  HiveInsertTableHandle.h
   HivePartitionFunction.h
   HivePartitionName.h
   HiveSplitReader.h
@@ -137,7 +89,7 @@ if(VELOX_ENABLE_PARQUET)
   velox_link_libraries(velox_hive_connector PRIVATE velox_dwio_parquet_common)
 endif()
 
-velox_add_library(velox_hive_partition_function HivePartitionFunction.cpp)
+velox_add_library(velox_hive_partition_function HiveBucketPruning.cpp HivePartitionFunction.cpp)
 
 velox_link_libraries(velox_hive_partition_function velox_core velox_exec velox_hive_hash)
 

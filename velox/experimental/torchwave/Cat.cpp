@@ -507,6 +507,52 @@ NodeCP FOLLY_NULLABLE isExclusiveSumPattern(NodeCP node) {
 // another dtype cannot be written through a view that would have to convert it;
 // and a pitched band needs a producer that indexes its output through strides.
 
+// Whether cat([operand]) can be replaced by 'operand': the cat only copies
+// it. The copy stays when either side is written in place later, when the
+// result would alias a graph input, or when both would be the same graph
+// output twice.
+bool isRedundantCat(NodeCP node, ValueCP operand, const ValueTypes& types) {
+  auto writtenInPlace = [](ValueCP value) {
+    for (const auto* user : value->users()) {
+      const auto target = user->target();
+      if (target.find("_.") != std::string_view::npos ||
+          target.ends_with("_")) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto isGraphOutput = [&](ValueCP value) {
+    const auto id = value->id();
+    return id >= 0 && static_cast<size_t>(id) < types.constraints.size() &&
+        types.constraints[id].graphOutput;
+  };
+  const auto* result = node->outputs()[0];
+  const auto* producer = operand->producer();
+  const bool fromInput = producer == nullptr ||
+      producer->target() == "prim.Input" ||
+      producer->target() == "tw.placeholder";
+  if (writtenInPlace(operand) || writtenInPlace(result)) {
+    return false;
+  }
+  // A view may be strided where the cat's result is dense.
+  if (producer != nullptr) {
+    const auto* metadata = Registry::metadata(producer->target());
+    if (metadata != nullptr && metadata->isView()) {
+      return false;
+    }
+  }
+  if (isGraphOutput(result) && (fromInput || isGraphOutput(operand))) {
+    return false;
+  }
+  const auto operandId = operand->id();
+  const auto resultId = result->id();
+  return operandId >= 0 && resultId >= 0 &&
+      static_cast<size_t>(std::max(operandId, resultId)) < types.types.size() &&
+      types.types[operandId] != nullptr && types.types[resultId] != nullptr &&
+      types.types[operandId]->dtype() == types.types[resultId]->dtype();
+}
+
 std::vector<std::pair<ValueCP, ValueCP>>
 concatMaybeReplace(NodeCP node, ValueTypes& types, WaveGraph& waveGraph) {
   normalizeConcatDim(node, types);
@@ -569,6 +615,9 @@ concatMaybeReplace(NodeCP node, ValueTypes& types, WaveGraph& waveGraph) {
   }
 
   auto elements = node->inputs()[0].value->getListElements();
+  if (elements.size() == 1 && isRedundantCat(node, elements[0], types)) {
+    return {{node->outputs()[0], elements[0]}};
+  }
   bool hasNestedCat = false;
   for (auto* elem : elements) {
     auto* producer = elem->producer();
@@ -663,6 +712,7 @@ void concatSpecialForm(
   }
 
   auto& op = *ctx->generatingOp();
+  const bool parallelFill = concatFillsInParallel(node, types);
 
   bool needsViewFixup = false;
   // int64_t: the accumulator sums the operands' join-axis extents, which for a
@@ -703,9 +753,27 @@ void concatSpecialForm(
     // so the offsets of any that remain stay right.
     const bool copiedByOwnOp =
         ctx->concatOperandIsCopied(node, static_cast<int32_t>(i));
-    if (copiedByOwnOp) {
+    // An operand the allocation group carves was written into its band by its
+    // own launch before this kernel runs. For a concat of more than two
+    // operands the group pass applies placement's carve or fails the build, so
+    // there is no fallback to copy for. A narrower concat forms no group, and
+    // the copy below finds its source already in place only by chance.
+    const auto* carve = ctx->concatCarve(node, static_cast<int32_t>(i));
+    const bool carved = parallelFill && carve != nullptr && carve->groupCarves;
+    if (copiedByOwnOp || carved) {
       // Nothing to emit.
     } else if (isCopyInput) {
+      TORCH_CHECK(
+          !parallelFill,
+          node->target(),
+          " of ",
+          elements.size(),
+          " operands would copy operand ",
+          i,
+          " (%",
+          elem->id(),
+          ") in its own kernel. Placement gives every operand of a concat "
+          "this wide a band of its own or a copy op of its own.");
       // A view element (e.g. slice(cumsum(...)) in an exclusive-prefix
       // cat([zeros, cumsum[:-1]])) is metadata-only, but its producer chain
       // holds interior fused compute that must still run -- otherwise the copy
@@ -715,6 +783,13 @@ void concatSpecialForm(
       if (producerIsView && !isSubgraphInput && !ctx->isPlaced(producer)) {
         auto viewSpecs = outputSpecs(producer);
         ctx->fusedCode(producer, viewSpecs);
+      }
+      // The copy partitions by source index, but the operand's producer in
+      // this kernel need not have written it that way: a scatter writes any
+      // destination, so the elements of one block's copy range come from all
+      // blocks of the scatter.
+      if (ctx->valueNeedsBarrier(elem, node)) {
+        ctx->emitBarrier();
       }
       std::string offsetExpr;
       if (spec.isStack) {
