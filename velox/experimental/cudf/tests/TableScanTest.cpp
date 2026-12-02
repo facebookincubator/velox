@@ -896,7 +896,7 @@ TEST_F(TableScanTest, queryConfigAloneDisablingCudf) {
   {
     SCOPED_TRACE("scan the connector reads on the GPU");
     std::shared_ptr<Task> task;
-    VELOX_ASSERT_THROW(
+    VELOX_ASSERT_USER_THROW(
         run(makePlan("c0 % 2 = 0"), task),
         "cudf.enabled must be false in the connector session properties of "
         "each catalog a query reads when cuDF is disabled for the query: " +
