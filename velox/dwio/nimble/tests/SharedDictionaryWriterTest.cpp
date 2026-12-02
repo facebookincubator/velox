@@ -390,11 +390,9 @@ std::vector<uint32_t> sharedDictionaryIndices(
   EXPECT_EQ(EncodingPrefix::dataType(encoded), dataType);
   EXPECT_EQ(EncodingPrefix::readRowCount(encoded, useVarintRowCount), rowCount);
 
-  const char* pos =
-      encoded.data() + EncodingPrefix::prefixSize(encoded, useVarintRowCount);
-  EXPECT_LE(pos, encoded.end());
-  const std::string_view encodedIndices{
-      pos, static_cast<size_t>(encoded.end() - pos)};
+  auto children =
+      encoded.substr(EncodingPrefix::prefixSize(encoded, useVarintRowCount));
+  const auto encodedIndices = encoding::readLengthPrefixedBytes(children);
 
   auto indicesEncoding = EncodingFactory{}.create(
       *pool,

@@ -402,6 +402,8 @@ std::string_view EncodingFactory::encode(
             sharedDictionaryInput->indices.size(),
             castedValues.size(),
             "SharedDictionary index count differs from value count.");
+        // Writer input holds no misses, so only the indices child is
+        // written.
         EncodingSelectionPolicyCreator nestedPolicyCreator =
             [&selection](DataType nestedDataType)
             -> std::unique_ptr<EncodingSelectionPolicyBase> {
@@ -415,6 +417,8 @@ std::string_view EncodingFactory::encode(
         };
         return SharedDictionaryEncoding<T>::encode(
             sharedDictionaryInput->indices,
+            /*inDictionary=*/{},
+            /*exceptions=*/{},
             nestedPolicyCreator,
             buffer,
             options);
