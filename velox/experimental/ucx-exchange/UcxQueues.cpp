@@ -22,12 +22,10 @@ namespace facebook::velox::ucx_exchange {
 
 ReaderStep ReaderStep::chunk(
     std::shared_ptr<cudf::packed_columns> chunk,
-    vector_size_t numRows,
-    std::vector<int64_t> remainingBytes) {
+    vector_size_t numRows) {
   ReaderStep step{Kind::kChunk};
   step.data = std::move(chunk);
   step.numRows = numRows;
-  step.remainingBytes = std::move(remainingBytes);
   return step;
 }
 
@@ -107,18 +105,7 @@ std::optional<ReaderStep> UcxDestinationQueue::getData(ReaderCallback notify) {
     VELOX_CHECK(queue_.empty(), "null marker found in the middle");
     return ReaderStep::end(ChannelOutcome::clean());
   }
-  std::vector<int64_t> remainingBytes;
-  remainingBytes.reserve(queue_.size());
-  // fill in the remainingbytes vector.
-  for (std::size_t i = 0; i < queue_.size(); ++i) {
-    if (queue_[i].data == nullptr) {
-      VELOX_CHECK_EQ(i, queue_.size() - 1, "null marker found in the middle");
-      break;
-    }
-    remainingBytes.push_back(queue_[i].data->gpu_data->size());
-  }
-  return ReaderStep::chunk(
-      std::move(page.data), page.numRows, std::move(remainingBytes));
+  return ReaderStep::chunk(std::move(page.data), page.numRows);
 }
 
 std::vector<std::shared_ptr<cudf::packed_columns>>
@@ -164,6 +151,12 @@ std::string UcxDestinationQueue::toString() {
 void UcxDataAvailable::notify() {
   if (callback) {
     VELOX_DCHECK(step.has_value());
+    if (!step.has_value()) {
+      // A queue sets the step with every callback. Without it, a Release build
+      // drops the notification instead of reading an empty optional.
+      LOG(ERROR) << "UcxDataAvailable has a callback and no step";
+      return;
+    }
     callback(std::move(*step));
   }
 }
@@ -199,7 +192,8 @@ void UcxOutputQueue::Deferred::run() {
 }
 
 UcxOutputQueue::UcxOutputQueue(std::string taskId)
-    : taskId_(std::move(taskId)) {}
+    : taskId_(std::move(taskId)),
+      createdAt_(std::chrono::steady_clock::now()) {}
 
 bool UcxOutputQueue::initialize(
     std::shared_ptr<exec::Task> task,
@@ -208,7 +202,7 @@ bool UcxOutputQueue::initialize(
     core::PartitionedOutputNode::Kind kind,
     std::vector<UcxDataAvailable>& notifications) {
   // Checked before any member changes, so that a failed initialization leaves
-  // the entry Pending for removeTask() to find.
+  // the output queue Pending for removeTask() to find.
   VELOX_CHECK_GE(
       numDestinations, 0, "Number of destinations must be non-negative");
   VELOX_CHECK_NOT_NULL(task);
@@ -218,7 +212,7 @@ bool UcxOutputQueue::initialize(
   Deferred deferred;
   {
     std::lock_guard<std::mutex> l(mutex_);
-    if (state_ != TaskEntryState::kPending) {
+    if (state_ != OutputQueueState::kPending) {
       return false;
     }
     kind_ = kind;
@@ -227,12 +221,12 @@ bool UcxOutputQueue::initialize(
     removedTask_.reset();
     maxSize_ = maxSize;
     continueSize_ = (maxSize_ * kContinuePct) / 100;
-    state_.store(TaskEntryState::kActive, std::memory_order_release);
-    // Publish task metadata before destination queue expansion. Acceptor only
+    state_.store(OutputQueueState::kActive, std::memory_order_release);
+    // Publish task metadata before destination expansion. Acceptor only
     // needs task/kind to choose the intra-node path; getData() takes mutex_
-    // and waits for any queue expansion in this function to finish.
+    // and waits for any destination expansion in this function to finish.
     initialized_.store(true, std::memory_order_release);
-    addDestinationQueuesLocked(numDestinations, deferred);
+    addDestinationsLocked(numDestinations, deferred);
     if (kind_ == core::PartitionedOutputNode::Kind::kPartitioned) {
       clearPendingReadersLocked(deferred);
     }
@@ -251,7 +245,7 @@ bool UcxOutputQueue::initialize(
 std::shared_ptr<exec::Task> UcxOutputQueue::task() {
   std::lock_guard<std::mutex> l(mutex_);
   // task_ is only set while Active; the check states the contract.
-  return state_ == TaskEntryState::kActive ? task_ : nullptr;
+  return state_ == OutputQueueState::kActive ? task_ : nullptr;
 }
 
 void UcxOutputQueue::addBoundReader() {
@@ -275,12 +269,12 @@ bool UcxOutputQueue::removeBoundReader(int destination) {
     onReleased = std::move(it->second);
     onReleased_.erase(it);
   }
-  return state_ == TaskEntryState::kPending && numBoundReaders_ == 0 &&
+  return state_ == OutputQueueState::kPending && numBoundReaders_ == 0 &&
       !failedInitialization_ && !hasReleasedDestinationLocked();
 }
 
 bool UcxOutputQueue::hasReleasedDestinationLocked() const {
-  for (const auto& [index, destination] : pendingQueues_) {
+  for (const auto& [index, destination] : unpublishedDestinations_) {
     if (destination.state == DestinationState::kReleased) {
       return true;
     }
@@ -297,8 +291,19 @@ void UcxOutputQueue::recordFailedInitialization(
 
 bool UcxOutputQueue::isDroppable() {
   std::lock_guard<std::mutex> l(mutex_);
-  return state_ == TaskEntryState::kRemoved && removedTask_.expired() &&
+  return state_ == OutputQueueState::kRemoved && removedTask_.expired() &&
       numBoundReaders_ == 0;
+}
+
+bool UcxOutputQueue::isStalePending(
+    std::chrono::steady_clock::time_point now,
+    std::chrono::milliseconds timeout) {
+  // createdAt_ never changes, so a young output queue is not locked.
+  if (now - createdAt_ <= timeout) {
+    return false;
+  }
+  std::lock_guard<std::mutex> l(mutex_);
+  return state_ == OutputQueueState::kPending && numBoundReaders_ == 0;
 }
 
 DestinationDecision UcxOutputQueue::applyLocked(
@@ -365,6 +370,10 @@ void UcxOutputQueue::notifyReadyReaderLocked(
   if (ready.callback == nullptr) {
     return;
   }
+  if (ready.step->kind == ReaderStep::Kind::kChunk &&
+      destination.intraNodeReader) {
+    ++destination.numIntraNodeChunksInFlight;
+  }
   const bool endMarkerTaken = ready.step->kind == ReaderStep::Kind::kEnd;
   deferred.notifications.push_back(std::move(ready));
   if (endMarkerTaken) {
@@ -381,11 +390,11 @@ UcxOutputQueue::Destination* UcxOutputQueue::findDestinationLocked(int index) {
   if (index < 0) {
     return nullptr;
   }
-  if (static_cast<size_t>(index) < queues_.size()) {
-    return &queues_[index];
+  if (static_cast<size_t>(index) < destinations_.size()) {
+    return &destinations_[index];
   }
-  auto it = pendingQueues_.find(index);
-  return it != pendingQueues_.end() ? &it->second : nullptr;
+  auto it = unpublishedDestinations_.find(index);
+  return it != unpublishedDestinations_.end() ? &it->second : nullptr;
 }
 
 std::shared_ptr<const ChannelOutcome> UcxOutputQueue::discardedOutcome() const {
@@ -401,7 +410,7 @@ std::shared_ptr<const ChannelOutcome> UcxOutputQueue::discardedOutcome() const {
 
 ChannelOutcome UcxOutputQueue::removalOutcomeLocked(
     const RemovalFacts& facts) const {
-  if (state_ == TaskEntryState::kPending) {
+  if (state_ == OutputQueueState::kPending) {
     return ChannelOutcome::producerError(
         truncateProducerError(std::string{kProducerNotInitializedError}));
   }
@@ -413,12 +422,23 @@ ChannelOutcome UcxOutputQueue::removalOutcomeLocked(
             facts.state,
             facts.error)));
   }
-  // A chunk counts as delivered once a server took it from its queue: the
-  // send keeps it alive until it completes.
+  // Counts only the output that removal destroys: chunks still queued, chunks
+  // kept for broadcast destinations not added yet, and intra-node chunks
+  // published but not read, which the registry drops with the task. The count
+  // of a source that has not reported its read yet can only turn a clean end
+  // into an error. A chunk that a remote server took is not destroyed:
+  // removal ends an Open destination without stopping its server, which keeps
+  // the chunk until its send completes and then gets the end with this
+  // outcome. A send that fails ends the server without an end message, so a
+  // clean end never follows a lost chunk. A Released destination has no
+  // consumer waiting.
   int64_t numUndelivered{0};
-  for (const auto& destination : queues_) {
+  for (const auto& destination : destinations_) {
     if (destination.queue != nullptr) {
       numUndelivered += destination.queue->stats().packedColumnsQueued;
+    }
+    if (destination.state != DestinationState::kReleased) {
+      numUndelivered += destination.numIntraNodeChunksInFlight;
     }
   }
   if (kind_ == core::PartitionedOutputNode::Kind::kBroadcast &&
@@ -437,27 +457,28 @@ ChannelOutcome UcxOutputQueue::removalOutcomeLocked(
           facts.error)));
 }
 
-void UcxOutputQueue::remove(const RemovalFacts& facts) {
+ChannelOutcome UcxOutputQueue::remove(const RemovalFacts& facts) {
   // Released after the deferred work, outside the lock, so that ~Task never
   // runs under mutex_.
   std::shared_ptr<exec::Task> task;
   Deferred deferred;
+  std::shared_ptr<const ChannelOutcome> outcome;
   {
     std::lock_guard<std::mutex> l(mutex_);
-    if (state_ == TaskEntryState::kRemoved) {
-      return;
+    if (state_ == OutputQueueState::kRemoved) {
+      return *removedOutcome_;
     }
     removedOutcome_ =
         std::make_shared<const ChannelOutcome>(removalOutcomeLocked(facts));
-    for (size_t index = 0; index < queues_.size(); ++index) {
+    for (size_t index = 0; index < destinations_.size(); ++index) {
       applyLocked(
-          queues_[index],
+          destinations_[index],
           index,
           DestinationEvent::kRemoved,
           removedOutcome_,
           deferred);
     }
-    for (auto& [index, destination] : pendingQueues_) {
+    for (auto& [index, destination] : unpublishedDestinations_) {
       applyLocked(
           destination,
           index,
@@ -479,9 +500,11 @@ void UcxOutputQueue::remove(const RemovalFacts& facts) {
       removedTask_ = task_;
     }
     task = std::move(task_);
-    state_.store(TaskEntryState::kRemoved, std::memory_order_release);
+    state_.store(OutputQueueState::kRemoved, std::memory_order_release);
+    outcome = removedOutcome_;
   }
   deferred.run();
+  return *outcome;
 }
 
 void UcxOutputQueue::consumerGone(int destination) {
@@ -495,11 +518,11 @@ void UcxOutputQueue::consumerGone(int destination) {
     if (slot == nullptr) {
       // Once the count is final, the reader of a destination beyond it already
       // ended.
-      if (state_ == TaskEntryState::kRemoved ||
+      if (state_ == OutputQueueState::kRemoved ||
           isDestinationCountFinalLocked()) {
         return;
       }
-      slot = &pendingQueues_[destination];
+      slot = &unpublishedDestinations_[destination];
     }
     const auto previous = slot->state;
     const auto decision = applyLocked(
@@ -581,13 +604,14 @@ void UcxOutputQueue::enqueue(
   Deferred deferred;
   {
     std::lock_guard<std::mutex> l(mutex_);
-    // The entry's state tells, since no Task method may run under mutex_.
+    // The output queue's state tells, since no Task method may run under
+    // mutex_.
     VELOX_CHECK(
-        state_ != TaskEntryState::kPending,
+        state_ != OutputQueueState::kPending,
         "Cannot add data to output that is not initialized.");
     // removeTask() ends the output of a task that failed or was aborted.
     VELOX_CHECK(
-        state_ != TaskEntryState::kRemoved,
+        state_ != OutputQueueState::kRemoved,
         "Task is terminated, cannot add data to output.");
     auto numBytes = data->gpu_data->size();
     auto sharedData = std::shared_ptr<cudf::packed_columns>(std::move(data));
@@ -598,8 +622,8 @@ void UcxOutputQueue::enqueue(
       // destination's dequeue symmetrically decrements it. The total sent
       // stats count the logical data once.
       int numOpen{0};
-      for (size_t index = 0; index < queues_.size(); ++index) {
-        auto& slot = queues_[index];
+      for (size_t index = 0; index < destinations_.size(); ++index) {
+        auto& slot = destinations_[index];
         if (slot.state == DestinationState::kOpen) {
           slot.queue->enqueueBack(sharedData, numRows);
           notifyReadyReaderLocked(slot, index, deferred);
@@ -619,8 +643,8 @@ void UcxOutputQueue::enqueue(
         deferred.freedChunks.push_back(std::move(sharedData));
       }
     } else {
-      VELOX_CHECK_LT(destination, queues_.size());
-      auto& slot = queues_[destination];
+      VELOX_CHECK_LT(destination, destinations_.size());
+      auto& slot = destinations_[destination];
       if (slot.state == DestinationState::kOpen) {
         slot.queue->enqueueBack(std::move(sharedData), numRows);
         notifyReadyReaderLocked(slot, destination, deferred);
@@ -649,39 +673,61 @@ bool UcxOutputQueue::checkBlocked(ContinueFuture* future) {
   return false;
 }
 
+void UcxOutputQueue::intraNodeChunkRetrieved(int destination) {
+  std::lock_guard<std::mutex> l(mutex_);
+  auto* slot = findDestinationLocked(destination);
+  VELOX_DCHECK_NOT_NULL(slot, "No destination for an intra-node read");
+  if (slot == nullptr) {
+    return;
+  }
+  VELOX_DCHECK_GT(
+      slot->numIntraNodeChunksInFlight,
+      0,
+      "Intra-node read reported without a chunk in flight");
+  // A floor in release builds, so that a count that went wrong cannot hide a
+  // later lost chunk.
+  if (slot->numIntraNodeChunksInFlight > 0) {
+    --slot->numIntraNodeChunksInFlight;
+  }
+}
+
 bool UcxOutputQueue::isDestinationCountFinalLocked() const {
-  return state_ == TaskEntryState::kRemoved || noMoreQueues_ ||
-      (state_ == TaskEntryState::kActive &&
+  return state_ == OutputQueueState::kRemoved || noMoreQueues_ ||
+      (state_ == OutputQueueState::kActive &&
        kind_ == core::PartitionedOutputNode::Kind::kPartitioned);
 }
 
-void UcxOutputQueue::getData(int destination, ReaderCallback notify) {
+void UcxOutputQueue::getData(
+    int destination,
+    ReaderCallback notify,
+    bool intraNode) {
   std::optional<ReaderStep> step;
   Deferred deferred;
   {
     std::unique_lock<std::mutex> l(mutex_);
-    if (state_ == TaskEntryState::kRemoved && destination >= 0) {
+    if (state_ == OutputQueueState::kRemoved && destination >= 0) {
       const auto* slot = findDestinationLocked(destination);
       step = slot != nullptr && hasEnded(slot->state)
           ? endedStep(*slot)
           : ReaderStep::end(*removedOutcome_);
     } else if (
         destination < 0 ||
-        (static_cast<size_t>(destination) >= queues_.size() &&
+        (static_cast<size_t>(destination) >= destinations_.size() &&
          isDestinationCountFinalLocked())) {
       // No rows are ever produced for such a destination.
       VLOG(1) << "UCX reader outside published destinations: task=" << taskId_
-              << " destination=" << destination << " queues=" << queues_.size()
-              << " kind=" << kind_ << " noMoreQueues=" << noMoreQueues_;
+              << " destination=" << destination
+              << " destinations=" << destinations_.size() << " kind=" << kind_
+              << " noMoreQueues=" << noMoreQueues_;
       step = ReaderStep::end(ChannelOutcome::clean());
     } else {
       Destination* slot{nullptr};
-      if (static_cast<size_t>(destination) < queues_.size()) {
-        slot = &queues_[destination];
+      if (static_cast<size_t>(destination) < destinations_.size()) {
+        slot = &destinations_[destination];
       } else {
         // A reader's ID is not authority to allocate or backfill intermediate
         // destinations. Wait for initialize() or updateOutputBuffers().
-        slot = &pendingQueues_[destination];
+        slot = &unpublishedDestinations_[destination];
         if (slot->state == DestinationState::kUnpublished &&
             slot->queue == nullptr) {
           slot->queue = std::make_unique<UcxDestinationQueue>();
@@ -690,6 +736,7 @@ void UcxOutputQueue::getData(int destination, ReaderCallback notify) {
       if (hasEnded(slot->state)) {
         step = endedStep(*slot);
       } else {
+        slot->intraNodeReader = intraNode;
         // Capture weak_ptr instead of raw `this` to prevent use-after-free.
         // The callback fires outside the lock, and the last reference to the
         // UcxOutputQueue can go while the callback is still executing.
@@ -701,7 +748,7 @@ void UcxOutputQueue::getData(int destination, ReaderCallback notify) {
           if (bytes >= 0L) {
             auto self = weakSelf.lock();
             if (!self) {
-              // The entry is gone, safe to skip the stats update.
+              // The output queue is gone, safe to skip the stats update.
               return;
             }
             std::lock_guard<std::mutex> l(self->mutex_);
@@ -721,6 +768,9 @@ void UcxOutputQueue::getData(int destination, ReaderCallback notify) {
           // No notify upcall will be done. Need to update the stats here.
           updateStatsWithFreedLocked(
               step->data->gpu_data->size(), 1L, deferred.promises);
+          if (intraNode) {
+            ++slot->numIntraNodeChunksInFlight;
+          }
         } else {
           applyLocked(
               *slot,
@@ -774,8 +824,8 @@ void UcxOutputQueue::checkIfDone(bool oneDriverFinished) {
               << " avgRowsPerChunk=" << avgRows
               << " totalBytes=" << totalBytesSent_;
     }
-    for (size_t index = 0; index < queues_.size(); ++index) {
-      auto& slot = queues_[index];
+    for (size_t index = 0; index < destinations_.size(); ++index) {
+      auto& slot = destinations_[index];
       if (slot.state == DestinationState::kOpen) {
         slot.queue->enqueueBack(nullptr, /*numRows=*/0);
         notifyReadyReaderLocked(slot, index, deferred);
@@ -799,10 +849,10 @@ bool UcxOutputQueue::isFinished() {
 }
 
 bool UcxOutputQueue::isFinishedLocked() {
-  if (state_ != TaskEntryState::kActive) {
+  if (state_ != OutputQueueState::kActive) {
     return false;
   }
-  for (const auto& [index, destination] : pendingQueues_) {
+  for (const auto& [index, destination] : unpublishedDestinations_) {
     if (destination.state == DestinationState::kUnpublished) {
       return false;
     }
@@ -813,7 +863,7 @@ bool UcxOutputQueue::isFinishedLocked() {
       !noMoreQueues_) {
     return false;
   }
-  for (const auto& destination : queues_) {
+  for (const auto& destination : destinations_) {
     if (destination.state != DestinationState::kReleased) {
       return false;
     }
@@ -821,12 +871,12 @@ bool UcxOutputQueue::isFinishedLocked() {
   return true;
 }
 
-void UcxOutputQueue::addDestinationQueuesLocked(
+void UcxOutputQueue::addDestinationsLocked(
     int32_t numDestinations,
     Deferred& deferred) {
   VELOX_CHECK_GE(
       numDestinations, 0, "Number of destinations must be non-negative");
-  if (static_cast<size_t>(numDestinations) <= queues_.size()) {
+  if (static_cast<size_t>(numDestinations) <= destinations_.size()) {
     return;
   }
 
@@ -839,14 +889,14 @@ void UcxOutputQueue::addDestinationQueuesLocked(
   if (isBroadcast && !dataToBroadcast_.empty()) {
     updateTotalQueuedBytesMsLocked();
   }
-  queues_.reserve(numDestinations);
-  while (queues_.size() < static_cast<size_t>(numDestinations)) {
-    const int index = queues_.size();
+  destinations_.reserve(numDestinations);
+  while (destinations_.size() < static_cast<size_t>(numDestinations)) {
+    const int index = destinations_.size();
     Destination destination;
-    auto it = pendingQueues_.find(index);
-    if (it != pendingQueues_.end()) {
+    auto it = unpublishedDestinations_.find(index);
+    if (it != unpublishedDestinations_.end()) {
       destination = std::move(it->second);
-      pendingQueues_.erase(it);
+      unpublishedDestinations_.erase(it);
     }
     if (destination.state == DestinationState::kUnpublished &&
         destination.queue == nullptr) {
@@ -871,12 +921,12 @@ void UcxOutputQueue::addDestinationQueuesLocked(
       }
       notifyReadyReaderLocked(destination, index, deferred);
     }
-    queues_.emplace_back(std::move(destination));
+    destinations_.emplace_back(std::move(destination));
   }
 }
 
 void UcxOutputQueue::clearPendingReadersLocked(Deferred& deferred) {
-  for (auto& [index, destination] : pendingQueues_) {
+  for (auto& [index, destination] : unpublishedDestinations_) {
     if (destination.state != DestinationState::kUnpublished) {
       continue;
     }
@@ -891,7 +941,7 @@ void UcxOutputQueue::clearPendingReadersLocked(Deferred& deferred) {
               std::move(reader), ReaderStep::end(ChannelOutcome::clean())});
     }
   }
-  pendingQueues_.clear();
+  unpublishedDestinations_.clear();
 }
 
 void UcxOutputQueue::updateOutputBuffers(int numBuffers, bool noMoreBuffers) {
@@ -900,18 +950,18 @@ void UcxOutputQueue::updateOutputBuffers(int numBuffers, bool noMoreBuffers) {
   size_t numRejected{0};
   {
     std::lock_guard<std::mutex> l(mutex_);
-    if (state_ == TaskEntryState::kRemoved) {
+    if (state_ == OutputQueueState::kRemoved) {
       return;
     }
     if (kind_ == Kind::kPartitioned) {
-      VELOX_CHECK_EQ(queues_.size(), numBuffers);
+      VELOX_CHECK_EQ(destinations_.size(), numBuffers);
       VELOX_CHECK(noMoreBuffers);
       noMoreQueues_ = true;
       return;
     }
 
     VELOX_CHECK_EQ(kind_, Kind::kBroadcast);
-    addDestinationQueuesLocked(numBuffers, deferred);
+    addDestinationsLocked(numBuffers, deferred);
 
     if (noMoreBuffers) {
       noMoreQueues_ = true;
@@ -946,12 +996,12 @@ void UcxOutputQueue::deleteResults(int destination) {
     if (slot == nullptr) {
       // Once the count is final, the reader of a destination beyond it already
       // ended, and a slot for it would wedge isFinishedLocked().
-      if (state_ == TaskEntryState::kRemoved ||
+      if (state_ == OutputQueueState::kRemoved ||
           isDestinationCountFinalLocked()) {
         return;
       }
       // Kept, so that publication cannot resurrect deleted results.
-      slot = &pendingQueues_[destination];
+      slot = &unpublishedDestinations_[destination];
     }
     const auto previous = slot->state;
     const auto decision = applyLocked(

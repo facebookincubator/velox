@@ -14,13 +14,17 @@
  * limitations under the License.
  */
 
+#include <functional>
 #include <optional>
 #include <thread>
 
 #include <cudf/contiguous_split.hpp>
 #include <folly/String.h>
 #include <folly/Uri.h>
+#include <folly/executors/InlineExecutor.h>
+#include <folly/futures/Future.h>
 #include "velox/common/base/Exceptions.h"
+#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/ucx-exchange/IntraNodeTransferRegistry.h"
@@ -51,12 +55,29 @@ receiverStateNames() {
       };
   return kNames;
 }
+
+// A failed receive of the HandshakeResponse, both when the post fails and when
+// the receive completes with an error.
+constexpr std::string_view kHandshakeResponseFailure{
+    "Failed to receive HandshakeResponse from"};
 } // namespace
 
 VELOX_DEFINE_EMBEDDED_ENUM_NAME(
     UcxExchangeSource,
     ReceiverState,
     receiverStateNames)
+
+std::string UcxExchangeSource::formatError(
+    std::string_view prefix,
+    std::string_view detail) const {
+  return fmt::format(
+      "{} host {}:{}, task {}: {}",
+      prefix,
+      host_,
+      port_,
+      partitionKey_.toString(),
+      detail);
+}
 
 void UcxExchangeSource::setState(ReceiverState newState) {
   auto oldState = state_.exchange(newState, std::memory_order_seq_cst);
@@ -72,22 +93,29 @@ UcxExchangeSource::UcxExchangeSource(
     std::string_view host,
     uint16_t port,
     const PartitionKey& partitionKey,
-    const std::shared_ptr<UcxExchangeQueue> queue)
+    const std::shared_ptr<UcxExchangeQueue> queue,
+    UcxExchangeQueue::SourceId sourceId)
     : CommElement(communicator),
       host_(host),
       port_(port),
       taskId_(taskId),
       partitionKey_(partitionKey),
-      partitionKeyHash_(fnv1a_32(partitionKey_.toString())),
-      queue_(std::move(queue)) {
+      channelId_(communicator->allocateChannelId()),
+      queue_(std::move(queue)),
+      sourceId_(sourceId) {
   setState(ReceiverState::Created);
+}
+
+UcxExchangeSource::~UcxExchangeSource() {
+  communicator_->releaseChannelId(channelId_);
 }
 
 /*static*/
 std::shared_ptr<UcxExchangeSource> UcxExchangeSource::create(
     std::string_view taskId,
     std::string_view url,
-    const std::shared_ptr<UcxExchangeQueue>& queue) {
+    const std::shared_ptr<UcxExchangeQueue>& queue,
+    UcxExchangeQueue::SourceId sourceId) {
   folly::Uri uri(url);
   // Note that there is no distinct schema for the UCXX exchange.
   // The approach is to ignore the schema and not check for HTTP or HTTPS.
@@ -97,8 +125,8 @@ std::shared_ptr<UcxExchangeSource> UcxExchangeSource::create(
   int port = uri.port() + 3;
   std::shared_ptr<Communicator> communicator = Communicator::getInstance();
   auto key = extractTaskAndDestinationId(uri.path());
-  auto source = std::shared_ptr<UcxExchangeSource>(
-      new UcxExchangeSource(communicator, taskId, host, port, key, queue));
+  auto source = std::shared_ptr<UcxExchangeSource>(new UcxExchangeSource(
+      communicator, taskId, host, port, key, queue, sourceId));
   // register the exchange source with the communicator. This makes sure that
   // "progress" is called.
   communicator->registerCommElement(source);
@@ -108,37 +136,34 @@ std::shared_ptr<UcxExchangeSource> UcxExchangeSource::create(
 }
 
 void UcxExchangeSource::process() {
-  if (closed_) {
-    // Driver thread called closed
-    cleanUp();
+  if (closed_.load(std::memory_order_acquire)) {
+    processClosed();
     return;
   }
 
   switch (state_) {
     case ReceiverState::Created: {
-      // Get the endpoint.
-      HostPort hp{host_, port_};
-      std::shared_ptr<UcxExchangeSource> selfPtr = getSelfPtr();
-      auto epRef = communicator_->assocEndpointRef(selfPtr, hp);
-      if (epRef) {
-        setEndpoint(epRef);
-        setStateIf(
-            ReceiverState::Created, ReceiverState::WaitingForHandshakeComplete);
-        sendHandshake();
-      } else {
-        // connection failed.
-        VLOG(0) << toString() << " Failed to connect to " << host_ << ":"
-                << std::to_string(port_);
-        deliverEndMarker();
-        setState(ReceiverState::Done);
+      if (!connect()) {
+        break;
       }
+      setStateIf(
+          ReceiverState::Created, ReceiverState::WaitingForHandshakeComplete);
+      sendHandshake();
       communicator_->addToWorkQueue(getSelfPtr());
     } break;
     case ReceiverState::WaitingForHandshakeComplete:
       // Waiting for handshake send completion is handled by callback.
+      if (handshakeDeadlineExpired_.load(std::memory_order_acquire)) {
+        onHandshakeTimeout();
+      }
       break;
     case ReceiverState::WaitingForHandshakeResponse:
-      // Waiting for HandshakeResponse is handled by callback.
+      if (handshakeDeadlineExpired_.load(std::memory_order_acquire)) {
+        onHandshakeTimeout();
+        break;
+      }
+      // Posts the receive once; its callback handles the HandshakeResponse.
+      receiveHandshakeResponse();
       break;
     case ReceiverState::ReadyToReceive: {
       // Backpressure: don't post the next receive if the consumer queue is
@@ -191,7 +216,117 @@ void UcxExchangeSource::process() {
   }
 }
 
+void UcxExchangeSource::processClosed() {
+  switch (getState()) {
+    case ReceiverState::Created:
+      // Connects only to send the close message: the producer's destination
+      // for this source may be published and wait for a reader. A failed
+      // connect ends the source, and the queue ignores the error of a Released
+      // source.
+      if (!connect()) {
+        return;
+      }
+      sendClose();
+      setState(ReceiverState::Done);
+      cleanUp();
+      return;
+    case ReceiverState::WaitingForHandshakeComplete:
+    case ReceiverState::WaitingForHandshakeResponse:
+      // The handshake may reach the producer's worker before or after the
+      // close, or not at all. The close goes to the producer task's output
+      // queue, which the producer's worker creates if it does not know the
+      // task yet, and releases the destination whether or not a server exists.
+      // A server that the handshake creates later stops without sending.
+      VLOG(1) << toString()
+              << " closed during the handshake, sending the close";
+      [[fallthrough]];
+    case ReceiverState::ReadyToReceive:
+    case ReceiverState::WaitingForMetadata:
+    case ReceiverState::WaitingForData:
+    case ReceiverState::WaitingForIntraNodeData:
+      // The channel has not ended.
+      sendClose();
+      setState(ReceiverState::Done);
+      cleanUp();
+      return;
+    case ReceiverState::Done:
+      cleanUp();
+      return;
+  }
+  VELOX_UNREACHABLE();
+}
+
+ucxx::RequestCallbackUserFunction UcxExchangeSource::completionCallback(
+    void (UcxExchangeSource::*handler)(ucs_status_t, std::shared_ptr<void>)) {
+  // A weak pointer, so that a completion after the source is gone does
+  // nothing.
+  std::weak_ptr<UcxExchangeSource> weak = weak_from_this();
+  return [weak, handler](ucs_status_t status, std::shared_ptr<void> arg) {
+    auto self = weak.lock();
+    if (self == nullptr) {
+      return;
+    }
+    try {
+      std::invoke(handler, *self, status, std::move(arg));
+      return;
+    } catch (const VeloxException& e) {
+      // what() of a VeloxException carries its context and stack trace.
+      self->failCompletion(e.message());
+    } catch (const std::exception& e) {
+      self->failCompletion(e.what());
+    } catch (...) {
+      self->failCompletion("unknown exception");
+    }
+  };
+}
+
+void UcxExchangeSource::failCompletion(std::string_view error) noexcept {
+  try {
+    end(ChannelOutcome::transportError(formatError(
+        "Failed to handle a UCX completion from producer,", error)));
+  } catch (const std::exception& e) {
+    LOG(ERROR) << toString()
+               << " cannot end after a failed UCX completion: " << e.what();
+  }
+}
+
+void UcxExchangeSource::sendClose() {
+  if (endpointRef_ == nullptr || endpointRef_->endpoint_ == nullptr) {
+    return;
+  }
+  auto message =
+      std::make_shared<std::vector<uint8_t>>(encodeCloseMessage(partitionKey_));
+  VLOG(3) << toString() << " sending the close message";
+  try {
+    // The request holds 'message' until the send completes.
+    auto request =
+        endpointRef_->endpoint_
+            ->tagSendBuilder(
+                message->data(), message->size(), ucxx::Tag{getCloseTag()})
+            .callbackFunction(
+                [key = partitionKey_.toString()](
+                    ucs_status_t status, std::shared_ptr<void> /*arg*/) {
+                  if (status != UCS_OK) {
+                    VLOG(1) << "Failed to send the close message for " << key
+                            << ": " << ucs_status_string(status);
+                  }
+                })
+            .callbackData(message)
+            .build();
+    communicator_->deferRequestCleanup(std::move(request));
+  } catch (const std::exception& e) {
+    // The producer then learns that its consumer is gone only when the
+    // endpoint closes.
+    LOG(WARNING) << toString()
+                 << " cannot send the close message: " << e.what();
+  }
+}
+
 void UcxExchangeSource::cleanUp() {
+  // The unregister below may drop the last reference. Hold one to the end, so
+  // that the object is not destroyed in the middle of this function. Empty if
+  // no shared_ptr owns the object.
+  auto self = weak_from_this().lock();
   uint32_t value = static_cast<uint32_t>(getState());
   if (value != static_cast<uint32_t>(ReceiverState::Done)) {
     // Unexpected cleanup
@@ -201,15 +336,19 @@ void UcxExchangeSource::cleanUp() {
 
   // Cancel any outstanding request. With weak_ptr callbacks, the callback
   // will safely no-op if we're destroyed before it completes.
-  if (request_ && !request_->isCompleted()) {
-    // The Task has failed and we may need to cancel outstanding requests
-    request_->cancel();
+  for (const auto& request : {handshakeRequest_, request_}) {
+    if (request && !request->isCompleted()) {
+      request->cancel();
+    }
   }
 
   // Move all requests to the Communicator's deferred list so the GPU
   // buffers they reference (via their arg shared_ptr) stay alive until
   // UCX has fully processed any in-flight operations.
   if (communicator_) {
+    if (handshakeRequest_) {
+      communicator_->deferRequestCleanup(std::move(handshakeRequest_));
+    }
     if (request_) {
       communicator_->deferRequestCleanup(std::move(request_));
     }
@@ -244,26 +383,13 @@ void UcxExchangeSource::close() {
 
   VLOG(1) << toString() << " UcxExchangeSource::close called.";
 
-  // Guarantee the end marker is delivered before transitioning to Done.
-  deliverEndMarker();
-
-  // Let the Communicator progress thread do the actual clean-up.
-  setState(ReceiverState::Done);
+  // Let the Communicator progress thread tell the server and clean up.
   communicator_->addToWorkQueue(getSelfPtr());
 }
 
 void UcxExchangeSource::onEndpointClosed(std::string_view reason) {
-  if (!closed_.load(std::memory_order_acquire) && !atEnd_) {
-    std::string errorMsg = fmt::format(
-        "Connection to producer closed before it sent all its data, host {}:{}, task {}: {}",
-        host_,
-        port_,
-        partitionKey_.toString(),
-        reason);
-    VLOG(0) << errorMsg;
-    queue_->setError(errorMsg);
-  }
-  close();
+  end(ChannelOutcome::transportError(formatError(
+      "Connection to producer closed before it sent all its data,", reason)));
 }
 
 void UcxExchangeSource::resumeFromBackpressure() {
@@ -325,10 +451,11 @@ std::shared_ptr<UcxExchangeSource> UcxExchangeSource::getSelfPtr() {
 
 void UcxExchangeSource::enqueue(PackedTableWithStreamPtr data) {
   std::vector<velox::ContinuePromise> queuePromises;
-  {
-    std::lock_guard<std::mutex> l(queue_->mutex());
-
-    queue_->enqueueLocked(std::move(data), queuePromises);
+  if (!queue_->enqueueTable(sourceId_, data, queuePromises)) {
+    // The consumer failed or closed. Free the table here, outside the queue's
+    // lock.
+    VLOG(3) << toString() << " exchange queue refused a table, freeing it";
+    data.reset();
   }
   // wake up consumers of the UcxExchangeQueue
   for (auto& promise : queuePromises) {
@@ -336,24 +463,52 @@ void UcxExchangeSource::enqueue(PackedTableWithStreamPtr data) {
   }
 }
 
-void UcxExchangeSource::deliverEndMarker() {
-  if (!registered_.load(std::memory_order_acquire)) {
-    // Never registered with queue -- don't deliver end marker to avoid
-    // spurious numCompleted_ increments.
-    return;
+void UcxExchangeSource::end(ChannelOutcome outcome) {
+  // The queue logs the error if it decides it.
+  VLOG(3) << toString() << " ends: " << outcome.kind;
+  queue_->end(sourceId_, std::move(outcome));
+  setState(ReceiverState::Done);
+  communicator_->addToWorkQueue(getSelfPtr());
+}
+
+void UcxExchangeSource::endWithProducerOutcome(const ChannelOutcome& outcome) {
+  if (outcome.kind == OutcomeKind::kProducerError) {
+    // The producer ended early and its output is lost: fail the query rather
+    // than end the stream as complete.
+    end(ChannelOutcome::producerError(formatError(
+        "Producer failed before sending all its data,", outcome.error)));
+  } else {
+    end(ChannelOutcome::clean());
   }
-  bool expected = false;
-  if (!endMarkerDelivered_.compare_exchange_strong(
-          expected, true, std::memory_order_acq_rel)) {
-    // Already delivered by another thread/path.
-    return;
-  }
-  VLOG(3) << toString() << " delivering end-of-stream marker to queue";
-  enqueue(nullptr);
 }
 
 void UcxExchangeSource::setEndpoint(std::shared_ptr<EndpointRef> endpointRef) {
   endpointRef_ = std::move(endpointRef);
+}
+
+bool UcxExchangeSource::connect() {
+  // Creating the endpoint throws when the address does not resolve; the
+  // exception must not leave the Communicator thread.
+  std::shared_ptr<EndpointRef> epRef;
+  std::optional<std::string> connectError;
+  try {
+    epRef =
+        communicator_->assocEndpointRef(getSelfPtr(), HostPort{host_, port_});
+    if (epRef == nullptr) {
+      connectError = "no endpoint";
+    }
+  } catch (const VeloxException& e) {
+    connectError = e.message();
+  } catch (const std::exception& e) {
+    connectError = e.what();
+  }
+  if (connectError.has_value()) {
+    end(ChannelOutcome::transportError(
+        formatError("Failed to connect to producer,", *connectError)));
+    return false;
+  }
+  setEndpoint(std::move(epRef));
+  return true;
 }
 
 void UcxExchangeSource::sendHandshake() {
@@ -368,34 +523,74 @@ void UcxExchangeSource::sendHandshake() {
   handshakeReq->taskId[sizeof(handshakeReq->taskId) - 1] = '\0';
   handshakeReq->workerId = communicator_->getWorkerId();
   handshakeReq->protocolVersion = kProtocolVersion;
+  handshakeReq->channelId = channelId_;
 
   VLOG(3) << toString() << " Sending handshake with initial value: "
-          << partitionKey_.toString() << " to server";
+          << partitionKey_.toString() << " on channel " << channelId_
+          << " to server";
 
   // Create the handshake which will register client's existence with the server
   ucxx::AmReceiverCallbackInfo info(
-      communicator_->kAmCallbackOwner, communicator_->kAmCallbackId);
-  // Use weak_ptr to prevent use-after-free if close() is called during callback
-  std::weak_ptr<UcxExchangeSource> weak = weak_from_this();
-  if (request_) {
-    completedRequests_.push_back(std::move(request_));
-  }
+      communicator_->kAmCallbackOwner, Communicator::kAmCallbackId);
   // Pass handshakeReq as the callback arg to keep the send buffer alive until
   // the async amSend completes. UCXX stores it as shared_ptr<void> but the
   // type-erased deleter still calls ~HandshakeMsg correctly.
-  request_ =
+  handshakeRequest_ =
       endpointRef_->endpoint_
           ->amSendBuilder(
               handshakeReq.get(), sizeof(*handshakeReq), UCS_MEMORY_TYPE_HOST)
           .receiverCallbackInfo(info)
-          .callbackFunction(
-              [weak](ucs_status_t status, std::shared_ptr<void> arg) {
-                if (auto self = weak.lock()) {
-                  self->onHandshake(status, arg);
-                }
-              })
+          .callbackFunction(completionCallback(&UcxExchangeSource::onHandshake))
           .callbackData(handshakeReq)
           .build();
+  startHandshakeTimer();
+}
+
+void UcxExchangeSource::startHandshakeTimer() {
+  handshakeTimeout_ = std::chrono::milliseconds(
+      cudf_velox::CudfConfig::getInstance().exchangeHandshakeTimeoutMs);
+  // The timer fires on the Timekeeper's thread, so it only sets a flag and
+  // requeues; the Communicator thread acts on it. A timer that cannot be
+  // scheduled leaves the wait unbounded rather than fail the source.
+  std::weak_ptr<UcxExchangeSource> weak = weak_from_this();
+  folly::futures::sleep(handshakeTimeout_)
+      .via(&folly::InlineExecutor::instance())
+      .thenTry([weak](folly::Try<folly::Unit>&& result) {
+        auto self = weak.lock();
+        if (self == nullptr) {
+          return;
+        }
+        if (result.hasException()) {
+          LOG(WARNING) << self->toString()
+                       << " cannot time the handshake response: "
+                       << result.exception().what();
+          return;
+        }
+        const auto state = self->getState();
+        if (state != ReceiverState::WaitingForHandshakeComplete &&
+            state != ReceiverState::WaitingForHandshakeResponse) {
+          return;
+        }
+        self->handshakeDeadlineExpired_.store(true, std::memory_order_release);
+        self->communicator_->addToWorkQueue(self);
+      });
+}
+
+void UcxExchangeSource::onHandshakeTimeout() {
+  VLOG(1) << toString() << " got no handshake response within "
+          << handshakeTimeout_.count() << " ms, sending the close";
+  // The producer's worker may have created a server whose response is lost or
+  // late. The close goes to the producer task's output queue, if there is one,
+  // which releases the destination whether or not that server exists. A
+  // response that arrives later finds the source Done and is ignored.
+  sendClose();
+  end(ChannelOutcome::transportError(formatError(
+      fmt::format(
+          "No handshake response from producer within {} ms,",
+          handshakeTimeout_.count()),
+      "the producer may be unreachable, may have dropped the handshake, or may "
+      "run an older UCX exchange protocol version")));
+  cleanUp();
 }
 
 void UcxExchangeSource::onHandshake(
@@ -406,12 +601,8 @@ void UcxExchangeSource::onHandshake(
   // transmitted). The parameter exists only because UCXX uses it as a lifetime
   // handle; letting it go out of scope releases the send buffer.
 
-  // Check if close() was called - avoid processing if we're shutting down
-  if (closed_.load(std::memory_order_acquire)) {
-    VLOG(3) << toString() << " onHandshake called after close, ignoring";
-    deliverEndMarker();
-    return;
-  }
+  // A closed source that process() has not yet ended completes the handshake
+  // too; process() then sends the close message.
   // Guard against replayed callbacks from UCP wireup replay.
   if (getState() != ReceiverState::WaitingForHandshakeComplete) {
     VLOG(2) << toString() << " onHandshake called in state "
@@ -419,24 +610,16 @@ void UcxExchangeSource::onHandshake(
     return;
   }
   if (status != UCS_OK) {
-    std::string errorMsg = fmt::format(
-        "Failed to send handshake to host {}:{}, task {}: {}",
-        host_,
-        port_,
-        partitionKey_.toString(),
-        ucs_status_string(status));
-    VLOG(0) << errorMsg;
-    queue_->setError(errorMsg);
-    deliverEndMarker();
-    setState(ReceiverState::Done);
-    communicator_->addToWorkQueue(getSelfPtr());
+    end(ChannelOutcome::transportError(
+        formatError("Failed to send handshake to", ucs_status_string(status))));
   } else {
     VLOG(3) << toString() << "+ onHandshake " << ucs_status_string(status);
-    // Now wait for the HandshakeResponse from the server
+    // process() posts the receive of the HandshakeResponse, outside the UCX
+    // callback.
     setStateIf(
         ReceiverState::WaitingForHandshakeComplete,
         ReceiverState::WaitingForHandshakeResponse);
-    receiveHandshakeResponse();
+    communicator_->addToWorkQueue(getSelfPtr());
   }
 }
 
@@ -444,31 +627,25 @@ void UcxExchangeSource::getMetadata() {
   // Use kMaxMetaBufSize to support tables with many columns.
   // The sender allocates exact size needed; receiver pre-allocates max.
   auto metadataReq = std::make_shared<std::vector<uint8_t>>(kMaxMetaBufSize);
-  uint64_t metadataTag = getMetadataTag(partitionKeyHash_, sequenceNumber_);
+  uint64_t metadataTag = getMetadataTag(channelId_, sequenceNumber_);
 
   VLOG(3) << toString()
           << " waiting for metadata for chunk: " << sequenceNumber_
           << " using tag: " << std::hex << metadataTag << std::dec;
 
-  // Use weak_ptr to prevent use-after-free if close() is called during callback
-  std::weak_ptr<UcxExchangeSource> weak = weak_from_this();
   if (request_) {
     completedRequests_.push_back(std::move(request_));
   }
-  request_ = endpointRef_->endpoint_
-                 ->tagRecvBuilder(
-                     reinterpret_cast<void*>(metadataReq->data()),
-                     kMaxMetaBufSize,
-                     ucxx::Tag{metadataTag},
-                     ucxx::TagMaskFull)
-                 .callbackFunction(
-                     [weak](ucs_status_t status, std::shared_ptr<void> arg) {
-                       if (auto self = weak.lock()) {
-                         self->onMetadata(status, arg);
-                       }
-                     })
-                 .callbackData(metadataReq)
-                 .build();
+  request_ =
+      endpointRef_->endpoint_
+          ->tagRecvBuilder(
+              reinterpret_cast<void*>(metadataReq->data()),
+              kMaxMetaBufSize,
+              ucxx::Tag{metadataTag},
+              ucxx::TagMaskFull)
+          .callbackFunction(completionCallback(&UcxExchangeSource::onMetadata))
+          .callbackData(metadataReq)
+          .build();
 }
 
 void UcxExchangeSource::onMetadata(
@@ -477,7 +654,6 @@ void UcxExchangeSource::onMetadata(
   // Check if close() was called - avoid processing if we're shutting down
   if (closed_.load(std::memory_order_acquire)) {
     VLOG(3) << toString() << " onMetadata called after close, ignoring";
-    deliverEndMarker();
     return;
   }
   // Guard against replayed callbacks from UCP wireup replay.
@@ -489,17 +665,8 @@ void UcxExchangeSource::onMetadata(
   VLOG(3) << toString() << " + onMetadata " << ucs_status_string(status);
 
   if (status != UCS_OK) {
-    std::string errorMsg = fmt::format(
-        "Failed to receive metadata from host {}:{}, task {}: {}",
-        host_,
-        port_,
-        partitionKey_.toString(),
-        ucs_status_string(status));
-    VLOG(0) << errorMsg;
-    queue_->setError(errorMsg);
-    deliverEndMarker();
-    setState(ReceiverState::Done);
-    communicator_->addToWorkQueue(getSelfPtr());
+    end(ChannelOutcome::transportError(formatError(
+        "Failed to receive metadata from", ucs_status_string(status))));
   } else {
     VELOX_CHECK_NOT_NULL(arg, "Didn't get metadata");
 
@@ -519,42 +686,13 @@ void UcxExchangeSource::onMetadata(
       decodeError = e.what();
     }
     if (decodeError.has_value()) {
-      std::string errorMsg = fmt::format(
-          "Cannot decode message from producer, host {}:{}, task {}: {}",
-          host_,
-          port_,
-          partitionKey_.toString(),
-          *decodeError);
-      VLOG(0) << errorMsg;
-      queue_->setError(errorMsg);
-      deliverEndMarker();
-      setState(ReceiverState::Done);
-      communicator_->addToWorkQueue(getSelfPtr());
+      end(ChannelOutcome::transportError(
+          formatError("Cannot decode message from producer,", *decodeError)));
       return;
     }
 
     if (std::holds_alternative<ChannelOutcome>(message)) {
-      const auto& outcome = std::get<ChannelOutcome>(message);
-      if (outcome.kind == OutcomeKind::kProducerError) {
-        // The producer ended early and its output is lost: fail the query
-        // rather than end the stream as complete.
-        std::string errorMsg = fmt::format(
-            "Producer failed before sending all its data, host {}:{}, task {}: {}",
-            host_,
-            port_,
-            partitionKey_.toString(),
-            outcome.error);
-        VLOG(0) << errorMsg;
-        queue_->setError(errorMsg);
-      }
-      // The producer ended the stream.
-      atEnd_ = true;
-      // enqueue a nullpointer to mark the end for this source.
-      VLOG(3) << "There is no more data to transfer for " << toString();
-      deliverEndMarker();
-      setStateIf(ReceiverState::WaitingForMetadata, ReceiverState::Done);
-      communicator_->addToWorkQueue(getSelfPtr());
-      // jump out of this function.
+      endWithProducerOutcome(std::get<ChannelOutcome>(message));
       return;
     }
 
@@ -578,11 +716,9 @@ void UcxExchangeSource::onMetadata(
           cudf::get_current_device_resource_ref());
     } catch (const rmm::bad_alloc& e) {
       VLOG(0) << toString() << " *** RMM  failed to allocate: " << e.what();
-      queue_->setError("Failed to alloc GPU memory"); // Let the operator know
-                                                      // via the queue
-      deliverEndMarker();
-      setState(ReceiverState::Done);
-      communicator_->addToWorkQueue(getSelfPtr());
+      end(ChannelOutcome::transportError(formatError(
+          "Failed to allocate GPU memory for a chunk from producer,",
+          fmt::format("{} bytes", ptr->metadata.dataSizeBytes))));
       return;
     }
 
@@ -593,7 +729,7 @@ void UcxExchangeSource::onMetadata(
             << " bytes of device memory";
 
     // Initiate the transfer of the actual data from GPU-2-GPU
-    uint64_t dataTag = getDataTag(partitionKeyHash_, sequenceNumber_);
+    uint64_t dataTag = getDataTag(channelId_, sequenceNumber_);
     VLOG(3) << toString() << " waiting for data for chunk: " << sequenceNumber_
             << " using tag: " << std::hex << dataTag << std::dec;
 
@@ -602,26 +738,19 @@ void UcxExchangeSource::onMetadata(
       VLOG(1) << toString() << " onMetadata Invalid previous state ";
       return;
     }
-    // Use weak_ptr to prevent use-after-free if close() is called during
-    // callback
-    std::weak_ptr<UcxExchangeSource> weak = weak_from_this();
     if (request_) {
       completedRequests_.push_back(std::move(request_));
     }
-    request_ = endpointRef_->endpoint_
-                   ->tagRecvBuilder(
-                       ptr->dataBuf->data(),
-                       ptr->metadata.dataSizeBytes,
-                       ucxx::Tag{dataTag},
-                       ucxx::TagMaskFull)
-                   .callbackFunction(
-                       [weak](ucs_status_t status, std::shared_ptr<void> arg) {
-                         if (auto self = weak.lock()) {
-                           self->onData(status, arg);
-                         }
-                       })
-                   .callbackData(ptr)
-                   .build();
+    request_ =
+        endpointRef_->endpoint_
+            ->tagRecvBuilder(
+                ptr->dataBuf->data(),
+                ptr->metadata.dataSizeBytes,
+                ucxx::Tag{dataTag},
+                ucxx::TagMaskFull)
+            .callbackFunction(completionCallback(&UcxExchangeSource::onData))
+            .callbackData(ptr)
+            .build();
   }
 }
 
@@ -629,7 +758,6 @@ void UcxExchangeSource::onData(ucs_status_t status, std::shared_ptr<void> arg) {
   // Check if close() was called - avoid processing if we're shutting down
   if (closed_.load(std::memory_order_acquire)) {
     VLOG(3) << toString() << " onData called after close, ignoring";
-    deliverEndMarker();
     return;
   }
   // Guard against replayed callbacks from UCP wireup replay.
@@ -641,91 +769,88 @@ void UcxExchangeSource::onData(ucs_status_t status, std::shared_ptr<void> arg) {
   VLOG(3) << toString() << " + onData " << ucs_status_string(status);
 
   if (status != UCS_OK) {
-    std::string errorMsg = fmt::format(
-        "Failed to receive data from host {}:{}, task {}: {}",
-        host_,
-        port_,
-        partitionKey_.toString(),
-        ucs_status_string(status));
-    VLOG(0) << toString() << errorMsg;
-    queue_->setError(errorMsg);
-    deliverEndMarker();
-    setState(ReceiverState::Done);
-  } else {
-    VLOG(3) << toString() << "+ onData " << ucs_status_string(status)
-            << " got chunk: " << sequenceNumber_;
-
-    this->sequenceNumber_++;
-
-    std::shared_ptr<DataAndMetadata> ptr =
-        std::static_pointer_cast<DataAndMetadata>(arg);
-
-    metrics_.numPackedColumns_.addValue(1);
-    metrics_.totalBytes_.addValue(ptr->metadata.dataSizeBytes);
-
-    // Create packed_columns from the received metadata and data buffer
-    cudf::packed_columns packedCols(
-        std::move(ptr->metadata.cudfMetadata), std::move(ptr->dataBuf));
-
-    // Unpack to get the table_view and create a packed_table
-    cudf::table_view tableView = cudf::unpack(packedCols);
-    auto packedTable = std::make_unique<cudf::packed_table>(
-        cudf::packed_table{tableView, std::move(packedCols)});
-
-    // Bundle the packed_table with the stream that was used for allocation
-    // and the producer's row count, which the packed table cannot report for
-    // itself when it has no columns.
-    auto data = std::make_unique<PackedTableWithStream>(
-        std::move(packedTable), ptr->stream, ptr->metadata.numRows);
-
-    enqueue(std::move(data));
-    setStateIf(ReceiverState::WaitingForData, ReceiverState::ReadyToReceive);
+    end(ChannelOutcome::transportError(
+        formatError("Failed to receive data from", ucs_status_string(status))));
+    return;
   }
+
+  VLOG(3) << toString() << "+ onData " << ucs_status_string(status)
+          << " got chunk: " << sequenceNumber_;
+
+  this->sequenceNumber_++;
+
+  std::shared_ptr<DataAndMetadata> ptr =
+      std::static_pointer_cast<DataAndMetadata>(arg);
+
+  metrics_.numPackedColumns_.addValue(1);
+  metrics_.totalBytes_.addValue(ptr->metadata.dataSizeBytes);
+
+  // Create packed_columns from the received metadata and data buffer
+  cudf::packed_columns packedCols(
+      std::move(ptr->metadata.cudfMetadata), std::move(ptr->dataBuf));
+
+  // Unpack to get the table_view and create a packed_table
+  cudf::table_view tableView = cudf::unpack(packedCols);
+  auto packedTable = std::make_unique<cudf::packed_table>(
+      cudf::packed_table{tableView, std::move(packedCols)});
+
+  // Bundle the packed_table with the stream that was used for allocation
+  // and the producer's row count, which the packed table cannot report for
+  // itself when it has no columns.
+  auto data = std::make_unique<PackedTableWithStream>(
+      std::move(packedTable), ptr->stream, ptr->metadata.numRows);
+
+  enqueue(std::move(data));
+  setStateIf(ReceiverState::WaitingForData, ReceiverState::ReadyToReceive);
   communicator_->addToWorkQueue(getSelfPtr());
 }
 
 void UcxExchangeSource::receiveHandshakeResponse() {
+  if (responseReceivePosted_) {
+    return;
+  }
+  responseReceivePosted_ = true;
   // Zero-filled, because UCXX does not report a message shorter than the
-  // buffer: an older server's 8 bytes leave the version at 0.
+  // buffer: a shorter response leaves the version at 0.
   auto responseBuffer =
       std::make_shared<std::array<uint8_t, sizeof(HandshakeResponse)>>();
-  uint64_t responseTag = getHandshakeResponseTag(partitionKeyHash_);
+  uint64_t responseTag = getHandshakeResponseTag(channelId_);
 
   VLOG(3) << toString()
           << " waiting for HandshakeResponse with tag: " << std::hex
           << responseTag << std::dec;
 
-  // Use weak_ptr to prevent use-after-free if close() is called during callback
-  std::weak_ptr<UcxExchangeSource> weak = weak_from_this();
   if (request_) {
     completedRequests_.push_back(std::move(request_));
   }
-  request_ = endpointRef_->endpoint_
-                 ->tagRecvBuilder(
-                     responseBuffer->data(),
-                     responseBuffer->size(),
-                     ucxx::Tag{responseTag},
-                     ucxx::TagMaskFull)
-                 .callbackFunction(
-                     [weak](ucs_status_t status, std::shared_ptr<void> arg) {
-                       if (auto self = weak.lock()) {
-                         self->onHandshakeResponse(status, arg);
-                       }
-                     })
-                 .callbackData(responseBuffer)
-                 .build();
+  // Called from process(), which must not throw out of the Communicator loop.
+  std::optional<std::string> error;
+  try {
+    request_ = endpointRef_->endpoint_
+                   ->tagRecvBuilder(
+                       responseBuffer->data(),
+                       responseBuffer->size(),
+                       ucxx::Tag{responseTag},
+                       ucxx::TagMaskFull)
+                   .callbackFunction(completionCallback(
+                       &UcxExchangeSource::onHandshakeResponse))
+                   .callbackData(responseBuffer)
+                   .build();
+  } catch (const std::exception& e) {
+    error = e.what();
+  }
+  if (error.has_value()) {
+    end(ChannelOutcome::transportError(
+        formatError(kHandshakeResponseFailure, *error)));
+  }
 }
 
 void UcxExchangeSource::onHandshakeResponse(
     ucs_status_t status,
     std::shared_ptr<void> arg) {
-  // Check if close() was called - avoid processing if we're shutting down
-  if (closed_.load(std::memory_order_acquire)) {
-    VLOG(3) << toString()
-            << " onHandshakeResponse called after close, ignoring";
-    deliverEndMarker();
-    return;
-  }
+  // A closed source that process() has not yet ended handles the response too:
+  // process() then sends the close message, unless the response rejected the
+  // handshake.
   // Guard against replayed callbacks from UCP wireup replay.
   if (getState() != ReceiverState::WaitingForHandshakeResponse) {
     VLOG(2) << toString() << " onHandshakeResponse called in state "
@@ -734,17 +859,8 @@ void UcxExchangeSource::onHandshakeResponse(
   }
 
   if (status != UCS_OK) {
-    std::string errorMsg = fmt::format(
-        "Failed to receive HandshakeResponse from host {}:{}, task {}: {}",
-        host_,
-        port_,
-        partitionKey_.toString(),
-        ucs_status_string(status));
-    VLOG(0) << errorMsg;
-    queue_->setError(errorMsg);
-    deliverEndMarker();
-    setState(ReceiverState::Done);
-    communicator_->addToWorkQueue(getSelfPtr());
+    end(ChannelOutcome::transportError(
+        formatError(kHandshakeResponseFailure, ucs_status_string(status))));
     return;
   }
 
@@ -752,25 +868,34 @@ void UcxExchangeSource::onHandshakeResponse(
       *std::static_pointer_cast<std::array<uint8_t, sizeof(HandshakeResponse)>>(
           arg));
 
+  // The status values are those of this worker's version only.
+  if (response.protocolVersion == kProtocolVersion &&
+      response.status == HandshakeStatus::kMalformedHandshake) {
+    end(ChannelOutcome::transportError(formatError(
+        "Producer rejected the handshake as malformed,",
+        fmt::format(
+            "this worker sent a handshake of {} bytes of protocol version {}",
+            sizeof(HandshakeMsg),
+            kProtocolVersion))));
+    return;
+  }
+
   // A server of another version, or one that rejects this source, will not
   // serve it. An unknown status is a rejection too.
   if (response.status != HandshakeStatus::kAccepted ||
       response.protocolVersion != kProtocolVersion) {
-    std::string errorMsg = fmt::format(
-        "UCX exchange peers must run the same protocol version: this worker "
-        "runs {}, producer worker {}:{} runs {}",
-        kProtocolVersion,
-        host_,
-        port_,
-        response.protocolVersion);
-    VLOG(0) << errorMsg;
-    queue_->setError(errorMsg);
-    deliverEndMarker();
-    setState(ReceiverState::Done);
-    communicator_->addToWorkQueue(getSelfPtr());
+    end(ChannelOutcome::versionMismatch(
+        fmt::format(
+            "UCX exchange peers must run the same protocol version: this worker "
+            "runs {}, producer worker {}:{} runs {}",
+            kProtocolVersion,
+            host_,
+            port_,
+            response.protocolVersion)));
     return;
   }
 
+  queue_->sourceOpened(sourceId_);
   isIntraNodeTransfer_ = response.isIntraNodeTransfer;
 
   VLOG(3) << toString() << " + onHandshakeResponse isIntraNodeTransfer="
@@ -787,7 +912,6 @@ void UcxExchangeSource::waitForIntraNodeData() {
   if (closed_.load(std::memory_order_acquire)) {
     VLOG(3) << toString()
             << " waitForIntraNodeData called after close, ignoring";
-    deliverEndMarker();
     return;
   }
 
@@ -808,43 +932,35 @@ void UcxExchangeSource::waitForIntraNodeData() {
   }
 
   intraNodePollCount_ = 0;
-  onIntraNodeData(std::move(result->data), result->numRows, result->atEnd);
+  onIntraNodeData(
+      std::move(result->data), result->numRows, result->atEnd, result->outcome);
 }
 
 void UcxExchangeSource::onIntraNodeData(
     std::shared_ptr<cudf::packed_columns> data,
     vector_size_t numRows,
-    bool atEnd) {
+    bool atEnd,
+    const ChannelOutcome& outcome) {
   // Check if close() was called
   if (closed_.load(std::memory_order_acquire)) {
     VLOG(3) << toString() << " onIntraNodeData called after close, ignoring";
-    deliverEndMarker();
     return;
   }
 
   if (atEnd) {
-    // End of stream
-    atEnd_ = true;
     VLOG(3) << toString() << " Intra-node transfer: end of stream";
-    deliverEndMarker();
-    setState(ReceiverState::Done);
-
-    communicator_->addToWorkQueue(getSelfPtr());
+    endWithProducerOutcome(outcome);
     return;
   }
 
   if (!data) {
     // Error - should not happen if atEnd is false
-    std::string errorMsg = fmt::format(
-        "Intra-node transfer data is null for task {}, dest {}, seq {}",
-        partitionKey_.taskId,
-        partitionKey_.destination,
-        sequenceNumber_);
-    VLOG(0) << toString() << " " << errorMsg;
-    queue_->setError(errorMsg);
-    deliverEndMarker();
-    setState(ReceiverState::Done);
-    communicator_->addToWorkQueue(getSelfPtr());
+    end(ChannelOutcome::transportError(
+        fmt::format(
+            "Intra-node transfer data is null for task {}, dest {}, seq {}",
+            partitionKey_.taskId,
+            partitionKey_.destination,
+            sequenceNumber_)));
     return;
   }
 

@@ -25,10 +25,11 @@
 namespace facebook::velox::ucx_exchange {
 namespace {
 
-// The receiver callback of the handshake. It is the same in every protocol
-// version, so it is spelled out here rather than taken from the Communicator.
+// The receiver callback of the handshake from protocol version 1 on. It is
+// part of the frozen prefix, so it is spelled out here rather than taken from
+// the Communicator.
 const ucxx::AmReceiverCallbackOwnerType kAmCallbackOwner{"velox"};
-constexpr ucxx::AmReceiverCallbackIdType kAmCallbackId{123};
+constexpr ucxx::AmReceiverCallbackIdType kAmCallbackId{124};
 
 // How long the progress thread may block without a UCX event or a new action.
 constexpr int kEpollTimeoutMs{10};
@@ -205,15 +206,18 @@ std::vector<uint8_t> FakeUcxPeer::waitForHandshake(
   return handshake;
 }
 
-void FakeUcxPeer::sendAm(const void* data, size_t size) {
+void FakeUcxPeer::sendAm(
+    const void* data,
+    size_t size,
+    ucxx::AmReceiverCallbackIdType callbackId) {
   const auto* bytes = static_cast<const uint8_t*>(data);
   auto buffer = std::make_shared<std::vector<uint8_t>>(bytes, bytes + size);
-  auto request = runOnProgressThread([this, buffer] {
+  auto request = runOnProgressThread([this, buffer, callbackId] {
     VELOX_CHECK_NOT_NULL(endpoint_, "FakeUcxPeer has no connection");
     return endpoint_
         ->amSendBuilder(buffer->data(), buffer->size(), UCS_MEMORY_TYPE_HOST)
         .receiverCallbackInfo(
-            ucxx::AmReceiverCallbackInfo(kAmCallbackOwner, kAmCallbackId))
+            ucxx::AmReceiverCallbackInfo(kAmCallbackOwner, callbackId))
         .callbackData(buffer)
         .build();
   });

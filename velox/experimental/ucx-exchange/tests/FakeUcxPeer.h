@@ -40,7 +40,7 @@ class FakeUcxPeer {
  public:
   /// Returns a fake producer that listens on 'port'. It accepts one connection
   /// and captures each handshake that arrives as an active message for the
-  /// UCX exchange's receiver callback.
+  /// receiver callback of a version 1 handshake.
   static std::unique_ptr<FakeUcxPeer> listen(uint16_t port);
 
   /// Returns a fake consumer connected to the listener at 'host':'port'.
@@ -58,9 +58,14 @@ class FakeUcxPeer {
   std::vector<uint8_t> waitForHandshake(std::chrono::milliseconds timeout);
 
   /// Sends 'size' bytes at 'data' as an active message for the UCX exchange's
-  /// receiver callback, as a source sends its handshake. Throws if the send
-  /// fails or does not complete within a few seconds.
-  void sendAm(const void* data, size_t size);
+  /// receiver callback 'callbackId', as a source sends its handshake: a source
+  /// of version 0 under Communicator::kLegacyAmCallbackId, one of version 1 or
+  /// later under Communicator::kAmCallbackId. Throws if the send fails or does
+  /// not complete within a few seconds.
+  void sendAm(
+      const void* data,
+      size_t size,
+      ucxx::AmReceiverCallbackIdType callbackId);
 
   /// Sends 'size' bytes at 'data' with 'tag' on the connection. Returns the
   /// send's status, or UCS_ERR_TIMED_OUT after cancelling the send if it does

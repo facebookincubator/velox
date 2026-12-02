@@ -98,10 +98,11 @@ UcxExchangeServer::UcxExchangeServer(
     const std::shared_ptr<Communicator> communicator,
     std::shared_ptr<EndpointRef> endpointRef,
     const PartitionKey& key,
-    bool isIntraNodeTransfer)
+    bool isIntraNodeTransfer,
+    uint32_t channelId)
     : CommElement(communicator, endpointRef),
       partitionKey_(key),
-      partitionKeyHash_(fnv1a_32(partitionKey_.toString())),
+      channelId_(channelId),
       isIntraNodeTransfer_(isIntraNodeTransfer),
       queueMgr_(UcxOutputQueueManager::getInstanceRef()) {
   setState(ServerState::Created);
@@ -118,13 +119,14 @@ std::shared_ptr<UcxExchangeServer> UcxExchangeServer::create(
     const std::shared_ptr<Communicator> communicator,
     std::shared_ptr<EndpointRef> endpointRef,
     const PartitionKey& key,
-    bool isIntraNodeTransfer) {
+    bool isIntraNodeTransfer,
+    uint32_t channelId) {
   auto ptr = std::shared_ptr<UcxExchangeServer>(new UcxExchangeServer(
-      communicator, endpointRef, key, isIntraNodeTransfer));
+      communicator, endpointRef, key, isIntraNodeTransfer, channelId));
   std::weak_ptr<UcxExchangeServer> weakServer = ptr;
   // Runs on any thread, possibly before bindReader() returns, so it only marks
-  // the server and never touches 'entry_'. process() acts on the mark.
-  ptr->entry_ =
+  // the server and never touches 'outputQueue_'. process() acts on the mark.
+  ptr->outputQueue_ =
       ptr->queueMgr_->bindReader(key.taskId, key.destination, [weakServer]() {
         if (auto self = weakServer.lock()) {
           self->released_.store(true, std::memory_order_release);
@@ -154,12 +156,11 @@ void UcxExchangeServer::process() {
       // Fetch the data from UcxQueueManager and store it in the dataPtr_;
       setState(ServerState::WaitingForDataFromQueue);
       // Register the callback with the destination queue to get data. If the
-      // task's entry is still Pending, the callback is triggered once the
-      // source task has initialized it and added data to it.
-      // Use weak_ptr to prevent use-after-free if close() is called during
-      // callback
+      // task's output queue is still Pending, the callback is triggered once
+      // the source task has initialized it and added data to it. Use weak_ptr
+      // to prevent use-after-free if close() is called during callback
       std::weak_ptr<UcxExchangeServer> weakQueue = weak_from_this();
-      entry_->getData(partitionKey_.destination, [weakQueue](ReaderStep step) {
+      auto onStep = [weakQueue](ReaderStep step) {
         auto self = weakQueue.lock();
         if (!self) {
           return; // Object was destroyed, safe to ignore
@@ -195,7 +196,9 @@ void UcxExchangeServer::process() {
             break;
         }
         self->communicator_->addToWorkQueue(self);
-      });
+      };
+      outputQueue_->getData(
+          partitionKey_.destination, std::move(onStep), isIntraNodeTransfer_);
       this->communicator_->addToWorkQueue(getSelfPtr());
     } break;
     case ServerState::WaitingForDataFromQueue:
@@ -217,6 +220,15 @@ void UcxExchangeServer::process() {
         if (status == std::future_status::ready) {
           intraNodeRetrieveFuture_.get(); // Clear the future
           intraNodePollCount_ = 0;
+          // The future is also ready when cancelTask() dropped the chunk, or
+          // when the task was cancelled before the publish. Reporting the chunk
+          // retrieved then is harmless: a task is cancelled only after its
+          // removal decided the outcome, counting this chunk, and nothing reads
+          // the count again. cancelTransfer() runs only in close(), which drops
+          // the future without a report.
+          if (!intraNodeAtEndPublished_) {
+            outputQueue_->intraNodeChunkRetrieved(partitionKey_.destination);
+          }
           onIntraNodeRetrieveComplete();
         } else {
           // Not ready yet, re-queue to check later
@@ -239,7 +251,7 @@ void UcxExchangeServer::process() {
 
 void UcxExchangeServer::onEndpointClosed(std::string_view reason) {
   VLOG(1) << toString() << " " << reason;
-  entry_->consumerGone(partitionKey_.destination);
+  outputQueue_->consumerGone(partitionKey_.destination);
   close();
 }
 
@@ -252,6 +264,9 @@ void UcxExchangeServer::close() {
           expected, desired, std::memory_order_acq_rel)) {
     return; // already closed.
   }
+  // The unregister below may drop the last reference. Hold one to the end, so
+  // that the object is not destroyed in the middle of this function.
+  auto self = weak_from_this().lock();
   VLOG(3) << "@" << partitionKey_.taskId
           << " Close UcxExchangeServer to remote " << partitionKey_.toString();
 
@@ -282,7 +297,16 @@ void UcxExchangeServer::close() {
   metaContext_.reset();
   dataContext_.reset();
 
-  queueMgr_->releaseReader(entry_, partitionKey_.destination);
+  if (intraNodeRetrieveFuture_.valid()) {
+    // No source reads the published transfer any more. A chunk dropped here
+    // while its destination is not Released stays counted as in flight, so
+    // that a removal of the producer fails its consumer.
+    IntraNodeTransferRegistry::getInstance()->cancelTransfer(
+        {partitionKey_.taskId, partitionKey_.destination, sequenceNumber_});
+    intraNodeRetrieveFuture_ = {};
+  }
+
+  queueMgr_->releaseReader(outputQueue_, partitionKey_.destination);
 
   if (endpointRef_) {
     endpointRef_->removeCommElem(getSelfPtr());
@@ -333,7 +357,11 @@ void UcxExchangeServer::sendData() {
       // dataPtr_ is already a shared_ptr, pass directly to share ownership.
       intraNodeRetrieveFuture_ =
           IntraNodeTransferRegistry::getInstance()->publish(
-              key, dataPtr_, dataNumRows_, /*atEnd=*/false);
+              key,
+              dataPtr_,
+              dataNumRows_,
+              /*atEnd=*/false,
+              ChannelOutcome::clean());
       dataPtr_.reset();
       dataNumRows_ = 0;
       intraNodeAtEndPublished_ = false;
@@ -352,15 +380,12 @@ void UcxExchangeServer::sendData() {
           partitionKey_.taskId, partitionKey_.destination, sequenceNumber_};
       intraNodeRetrieveFuture_ =
           IntraNodeTransferRegistry::getInstance()->publish(
-              key, nullptr, /*numRows=*/0, /*atEnd=*/true);
+              key, nullptr, /*numRows=*/0, /*atEnd=*/true, endOutcome_);
       intraNodeAtEndPublished_ = true;
 
-      // Wait for source to acknowledge atEnd before finishing
+      // The output stays alive until the source read the end, as on the
+      // remote path until the end message is received.
       setState(ServerState::WaitingForIntraNodeRetrieve);
-      // deleteResults() may finish the producer task, which must not happen
-      // under 'dataMutex_'.
-      lock.unlock();
-      entry_->deleteResults(partitionKey_.destination);
       communicator_->addToWorkQueue(getSelfPtr());
     }
   } else {
@@ -376,7 +401,6 @@ void UcxExchangeServer::sendData() {
           std::make_unique<std::vector<uint8_t>>(*dataPtr_->metadata);
       metadataMsg.dataSizeBytes = dataPtr_->gpu_data->size();
       metadataMsg.numRows = dataNumRows_;
-      metadataMsg.remainingBytes = {};
       serialized = metadataMsg.serialize();
     } else {
       VLOG(3) << "@" << partitionKey_.taskId << " Final exchange for "
@@ -391,7 +415,7 @@ void UcxExchangeServer::sendData() {
 
     // send metadata.
     uint64_t metadataTag =
-        getMetadataTag(this->partitionKeyHash_, this->sequenceNumber_);
+        getMetadataTag(this->channelId_, this->sequenceNumber_);
     // Use weak_ptr to prevent use-after-free if close() is called during
     // callback
     std::weak_ptr<UcxExchangeServer> weakMeta = weak_from_this();
@@ -447,8 +471,7 @@ void UcxExchangeServer::sendData() {
               << partitionKey_.toString() << ":" << this->sequenceNumber_
               << std::dec << " of size " << bytes_;
 
-      uint64_t dataTag =
-          getDataTag(this->partitionKeyHash_, this->sequenceNumber_);
+      uint64_t dataTag = getDataTag(this->channelId_, this->sequenceNumber_);
       // Use weak_ptr to prevent use-after-free if close() is called during
       // callback
       std::weak_ptr<UcxExchangeServer> weakData = weak_from_this();
@@ -517,7 +540,7 @@ void UcxExchangeServer::onSendsCompleted() {
             << " Finished transferring partition for task "
             << partitionKey_.toString();
     metaContext_.reset();
-    entry_->deleteResults(partitionKey_.destination);
+    outputQueue_->deleteResults(partitionKey_.destination);
     setState(ServerState::Done);
     communicator_->addToWorkQueue(getSelfPtr());
     return;
@@ -561,13 +584,13 @@ void UcxExchangeServer::onSendFailed(ucs_status_t status) {
     case SendFailureCause::kNone:
       break;
     case SendFailureCause::kConsumerGone:
-      entry_->consumerGone(partitionKey_.destination);
+      outputQueue_->consumerGone(partitionKey_.destination);
       break;
     case SendFailureCause::kSendFailed:
-      if (auto error = entry_->sendFailed(
+      if (auto error = outputQueue_->sendFailed(
               partitionKey_.destination, ucs_status_string(status))) {
         LOG(ERROR) << *error;
-        if (auto task = entry_->task()) {
+        if (auto task = outputQueue_->task()) {
           task->setError(*error);
         }
       }
@@ -605,6 +628,7 @@ void UcxExchangeServer::onIntraNodeRetrieveComplete() {
     // This was the final atEnd marker, we're done
     VLOG(3) << "@" << partitionKey_.taskId
             << " Intra-node transfer: atEnd acknowledged, finishing";
+    outputQueue_->deleteResults(partitionKey_.destination);
     setState(ServerState::Done);
   } else {
     // More data may be coming, continue transfer loop

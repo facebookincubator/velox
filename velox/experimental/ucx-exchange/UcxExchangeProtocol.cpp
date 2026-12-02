@@ -31,6 +31,10 @@ uint32_t fnv1a_32(std::string_view s) {
   return hash;
 }
 
+uint64_t getLegacyHandshakeResponseTag(const PartitionKey& key) {
+  return (uint64_t{fnv1a_32(key.toString())} << 32) | HANDSHAKE_RESPONSE_TAG;
+}
+
 namespace {
 
 std::shared_ptr<uint8_t> allocateMessage(uint32_t totalSize) {
@@ -38,7 +42,7 @@ std::shared_ptr<uint8_t> allocateMessage(uint32_t totalSize) {
       new uint8_t[totalSize], [](uint8_t* p) { delete[] p; });
 }
 
-/// Writes the header of a message and returns the position after it.
+// Writes the header of a message and returns the position after it.
 uint8_t*
 writeHeader(uint8_t* ptr, uint32_t totalSize, ProducerMessageKind kind) {
   std::memcpy(ptr, &kMagicNumber, sizeof(kMagicNumber));
@@ -51,8 +55,8 @@ writeHeader(uint8_t* ptr, uint32_t totalSize, ProducerMessageKind kind) {
   return ptr + sizeof(uint8_t);
 }
 
-/// Reads the fields of a message from a byte range, checking each length
-/// against the bytes that remain.
+// Reads the fields of a message from a byte range, checking each length
+// against the bytes that remain.
 class MessageReader {
  public:
   MessageReader(const uint8_t* begin, const uint8_t* end)
@@ -72,7 +76,7 @@ class MessageReader {
     return true;
   }
 
-  /// Copies 'size' bytes to 'out', if that many remain.
+  // Copies 'size' bytes to 'out', if that many remain.
   bool readBytes(void* out, size_t size) {
     if (remaining() < size) {
       return false;
@@ -112,23 +116,6 @@ MetadataMsg decodeChunk(MessageReader& reader) {
   VELOX_CHECK(reader.read(chunk.dataSizeBytes), "{}: data size", kTruncated);
   VELOX_CHECK(reader.read(chunk.numRows), "{}: row count", kTruncated);
 
-  WireLengthType numRemaining = 0;
-  VELOX_CHECK(reader.read(numRemaining), "{}: remaining count", kTruncated);
-  VELOX_CHECK_LE(
-      numRemaining,
-      reader.remaining() / sizeof(WireRemainingElementType),
-      "{}: {} remaining sizes, {} bytes remain",
-      kTruncated,
-      numRemaining,
-      reader.remaining());
-  chunk.remainingBytes.resize(numRemaining);
-  VELOX_CHECK(
-      reader.readBytes(
-          chunk.remainingBytes.data(),
-          numRemaining * sizeof(WireRemainingElementType)),
-      "{}: remaining sizes",
-      kTruncated);
-
   return chunk;
 }
 
@@ -148,10 +135,8 @@ ChannelOutcome decodeEnd(MessageReader& reader) {
       errorSize,
       reader.remaining());
 
-  VELOX_CHECK(
-      outcome <= 1,
-      "Invalid end message outcome: {}",
-      static_cast<int>(outcome));
+  VELOX_CHECK_LE(
+      outcome, 1, "Invalid end message outcome: {}", static_cast<int>(outcome));
   VELOX_CHECK_LE(
       errorSize,
       kMaxProducerErrorSize,
@@ -193,21 +178,66 @@ HandshakeResponse decodeHandshakeResponse(
   return response;
 }
 
-CloseMsg makeCloseMsg(const PartitionKey& key) {
-  CloseMsg message{};
+std::vector<uint8_t> encodeCloseMessage(const PartitionKey& key) {
+  ControlMessageHeader header{
+      ControlMessageType::kClose, static_cast<uint32_t>(sizeof(CloseBody))};
+  CloseBody body{};
   // Copy at most sizeof - 1 bytes: the buffer stays null-terminated even if
   // the task ID is longer.
-  std::strncpy(message.taskId, key.taskId.c_str(), sizeof(message.taskId) - 1);
-  message.destination = key.destination;
+  std::strncpy(body.taskId, key.taskId.c_str(), sizeof(body.taskId) - 1);
+  body.destination = key.destination;
+
+  std::vector<uint8_t> message(kMaxControlMessageSize);
+  std::memcpy(message.data(), &header, sizeof(header));
+  std::memcpy(message.data() + sizeof(header), &body, sizeof(body));
   return message;
 }
 
-PartitionKey decodeCloseMsg(const CloseMsg& message) {
+std::variant<PartitionKey, std::string> decodeControlMessage(
+    const uint8_t* data,
+    size_t size) {
+  if (size < sizeof(ControlMessageHeader)) {
+    return fmt::format(
+        "Truncated UCX exchange control message: {} bytes, the header has {}",
+        size,
+        sizeof(ControlMessageHeader));
+  }
+  ControlMessageHeader header;
+  std::memcpy(&header, data, sizeof(header));
+
+  if (header.type != ControlMessageType::kClose) {
+    return fmt::format(
+        "Unknown UCX exchange control message type: {}",
+        static_cast<uint32_t>(header.type));
+  }
+  if (header.length != sizeof(CloseBody)) {
+    return fmt::format(
+        "Invalid UCX exchange close message length: {}, expected {}",
+        header.length,
+        sizeof(CloseBody));
+  }
+  if (size - sizeof(header) < header.length) {
+    return fmt::format(
+        "Truncated UCX exchange close message: {} bytes after the header, "
+        "expected {}",
+        size - sizeof(header),
+        header.length);
+  }
+
+  CloseBody body;
+  std::memcpy(&body, data + sizeof(header), sizeof(body));
+  // A partition number is a non-negative int32, as the Communicator reads it.
+  if (body.destination >
+      static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+    return fmt::format(
+        "Invalid UCX exchange close message destination: {}, the largest is {}",
+        body.destination,
+        std::numeric_limits<int32_t>::max());
+  }
   // The sender null-terminates, but a corrupt message may not.
   return PartitionKey{
-      std::string(
-          message.taskId, strnlen(message.taskId, sizeof(message.taskId))),
-      message.destination};
+      std::string(body.taskId, strnlen(body.taskId, sizeof(body.taskId))),
+      body.destination};
 }
 
 std::pair<std::shared_ptr<uint8_t>, size_t> MetadataMsg::serialize() {
@@ -239,17 +269,6 @@ std::pair<std::shared_ptr<uint8_t>, size_t> MetadataMsg::serialize() {
   ptr += sizeof(dataSizeBytes);
 
   std::memcpy(ptr, &numRows, sizeof(numRows));
-  ptr += sizeof(numRows);
-
-  WireLengthType numRemaining = remainingBytes.size();
-  std::memcpy(ptr, &numRemaining, sizeof(numRemaining));
-  ptr += sizeof(numRemaining);
-
-  if (numRemaining > 0) {
-    auto bytesSize = numRemaining * sizeof(remainingBytes[0]);
-    std::memcpy(ptr, remainingBytes.data(), bytesSize);
-    ptr += bytesSize;
-  }
 
   return {std::move(buffer), totalSize};
 }

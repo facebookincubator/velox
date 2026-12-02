@@ -15,6 +15,7 @@
  */
 #include "velox/experimental/ucx-exchange/Communicator.h"
 #include <cuda_runtime.h>
+#include <folly/ScopeGuard.h>
 #include <ucxx/api.h>
 #include <ucxx/utils/ucx.h>
 #include <algorithm>
@@ -24,8 +25,10 @@
 #include "velox/experimental/ucx-exchange/CommElement.h"
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeModules.h"
+#include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeServer.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeSource.h"
+#include "velox/experimental/ucx-exchange/UcxOutputQueueManager.h"
 
 #include <glog/logging.h>
 
@@ -89,7 +92,14 @@ std::shared_ptr<Communicator> Communicator::getInstance() {
     void* arg) {
   // cast the argument back to our instance variable:
   Communicator* instance = static_cast<Communicator*>(arg);
-  instance->listenerCallback(conn_request);
+  // Runs inside UCX progress, which an exception must not leave.
+  try {
+    instance->listenerCallback(conn_request);
+  } catch (const std::exception& e) {
+    LOG(ERROR) << "Cannot accept a UCX exchange connection: " << e.what();
+  } catch (...) {
+    LOG(ERROR) << "Cannot accept a UCX exchange connection: unknown exception";
+  }
 }
 
 Communicator::~Communicator() {
@@ -139,10 +149,22 @@ void Communicator::run() {
           ->listenerBuilder(port_, Communicator::cStyleListenerCallback, this)
           .build();
 
-  // Setup the active message callback that handles the
-  // initial handshake and creates the senders.
-  ucxx::AmReceiverCallbackInfo info(kAmCallbackOwner, kAmCallbackId);
-  worker_->registerAmReceiverCallback(info, &Acceptor::cStyleAMCallback);
+  // Set up the active message callbacks that handle the handshakes: the one
+  // of this protocol version creates the servers, and the one of version 0
+  // only rejects.
+  worker_->registerAmReceiverCallback(
+      ucxx::AmReceiverCallbackInfo(kAmCallbackOwner, kAmCallbackId),
+      &Acceptor::cStyleAMCallback);
+  worker_->registerAmReceiverCallback(
+      ucxx::AmReceiverCallbackInfo(kAmCallbackOwner, kLegacyAmCallbackId),
+      &Acceptor::cStyleLegacyAMCallback);
+
+  postCloseReceive();
+  // Every exit, also by an exception, cancels the receive while the worker
+  // still progresses.
+  SCOPE_EXIT {
+    cancelCloseReceive();
+  };
 
   promise_.setValue();
 
@@ -151,6 +173,7 @@ void Communicator::run() {
   while (running_) {
     try {
       runPostedActions();
+      handleCloseReceives();
 
       // Periodic heartbeat for diagnostic logging.
       auto now = std::chrono::steady_clock::now();
@@ -212,7 +235,15 @@ void Communicator::run() {
 
       // Process the work queue. Make sure that communication is progressed
       // after each call to a comms element, otherwise we will deadlock.
-      while (auto comms = workQueue_.pop()) {
+      // Process at most the elements queued when this drain began. An element
+      // that requeues itself while it waits, such as an intra-node server,
+      // would otherwise keep the drain from ever ending and starve posted
+      // actions, deferred endpoint cleanups and the close receive.
+      for (size_t numItems = workQueue_.size(); numItems > 0; --numItems) {
+        auto comms = workQueue_.pop();
+        if (!comms) {
+          break;
+        }
         comms->process();
         ++workItemsProcessed_;
         // Progress after each work item to allow UCXX to advance
@@ -249,6 +280,92 @@ void Communicator::run() {
     }
   }
   VLOG(3) << "Communicator stopping.";
+}
+
+void Communicator::postCloseReceive() {
+  // A new, zero-filled buffer for each receive: a message shorter than the
+  // buffer leaves the rest of it zero.
+  closeBuffer_ = std::make_shared<std::vector<uint8_t>>(kMaxControlMessageSize);
+  try {
+    // The receive only records its status. handleCloseReceives() acts on it
+    // in the loop, outside every UCX callback. The request owns the buffer,
+    // and the worker holds the request until it completes, also after a
+    // cancellation that does not complete in time.
+    closeReceive_ = worker_
+                        ->tagRecvBuilder(
+                            closeBuffer_->data(),
+                            closeBuffer_->size(),
+                            ucxx::Tag{CLOSE_TAG},
+                            ucxx::TagMask{kOperationTagMask})
+                        .callbackData(closeBuffer_)
+                        .build();
+  } catch (const std::exception& e) {
+    // Producers on this worker then learn that a consumer left only when its
+    // endpoint closes.
+    LOG(ERROR) << "Cannot post the receive of UCX exchange close messages: "
+               << e.what();
+    closeReceive_ = nullptr;
+  }
+}
+
+void Communicator::handleCloseReceives() {
+  // A posted receive can complete at once, with a message that arrived
+  // before it, so keep going until one is pending.
+  while (closeReceive_ != nullptr && closeReceive_->isCompleted()) {
+    const auto status = closeReceive_->getStatus();
+    if (status == UCS_OK) {
+      const auto decoded =
+          decodeControlMessage(closeBuffer_->data(), closeBuffer_->size());
+      if (const auto* reason = std::get_if<std::string>(&decoded)) {
+        LOG(ERROR) << "Dropped a malformed UCX exchange control message: "
+                   << *reason;
+      } else {
+        const auto& key = std::get<PartitionKey>(decoded);
+        VLOG(2) << "Received the close message for " << key.toString();
+        try {
+          UcxOutputQueueManager::getInstanceRef()->consumerGone(
+              key.taskId, static_cast<int>(key.destination));
+        } catch (const std::exception& e) {
+          LOG(ERROR)
+              << "Cannot release a UCX exchange destination closed by its "
+                 "consumer: "
+              << key.toString() << ": " << e.what();
+        }
+      }
+    } else if (status != UCS_ERR_CANCELED) {
+      LOG(ERROR) << "Failed to receive a UCX exchange control message: "
+                 << ucs_status_string(status);
+    }
+    closeReceive_ = nullptr;
+    if (!running_) {
+      return;
+    }
+    postCloseReceive();
+  }
+}
+
+void Communicator::cancelCloseReceive() noexcept {
+  if (closeReceive_ == nullptr || closeReceive_->isCompleted()) {
+    return;
+  }
+  try {
+    closeReceive_->cancel();
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!closeReceive_->isCompleted() &&
+           std::chrono::steady_clock::now() < deadline) {
+      worker_->progress();
+    }
+  } catch (const std::exception& e) {
+    LOG(ERROR) << "Cannot cancel the receive of UCX exchange close messages: "
+               << e.what();
+  }
+  if (!closeReceive_->isCompleted()) {
+    // The request, which owns the buffer, stays with the worker, which
+    // cancels it again when it is destroyed.
+    LOG(ERROR) << "The receive of UCX exchange close messages did not complete "
+                  "after it was cancelled";
+  }
 }
 
 /// @brief Stops the communicator, called from an outside thread.
@@ -343,6 +460,9 @@ void Communicator::removeEndpointRef(std::shared_ptr<EndpointRef> ep) {
       ++it;
     }
   }
+  // UCP may reuse the endpoint's handle for a new connection, whose handshakes
+  // must not resolve to this endpoint.
+  acceptor_.unregisterEndpointRef(ep);
   VLOG(3) << "- Communicator::removeEndpointRef";
 }
 
@@ -389,11 +509,26 @@ void Communicator::deferRequestCleanup(std::shared_ptr<ucxx::Request> request) {
 
 std::shared_ptr<EndpointRef> Communicator::findEndpointRefByHandle(
     ucp_ep_h handle) {
-  auto it = acceptor_.handleToEndpointRef_.find(handle);
-  if (it != acceptor_.handleToEndpointRef_.end()) {
-    return it->second;
+  return acceptor_.findEndpointRef(handle);
+}
+
+bool Communicator::hasPendingCloseReceive() const {
+  return closeReceive_ != nullptr && !closeReceive_->isCompleted();
+}
+
+uint32_t Communicator::allocateChannelId() {
+  std::lock_guard<std::mutex> lock(channelIdMutex_);
+  for (;;) {
+    const uint32_t channelId = nextChannelId_++;
+    if (channelId != 0 && channelIdsInUse_.insert(channelId).second) {
+      return channelId;
+    }
   }
-  return nullptr;
+}
+
+void Communicator::releaseChannelId(uint32_t channelId) {
+  std::lock_guard<std::mutex> lock(channelIdMutex_);
+  channelIdsInUse_.erase(channelId);
 }
 
 const std::string& Communicator::getCoordinatorUrl() {
@@ -461,7 +596,7 @@ void Communicator::listenerCallback(ucp_conn_request_h conn_request) {
       return;
     }
   }
-  acceptor_.registerEndpointRef(epRef);
+  acceptor_.registerEndpointRef(endpoint->getHandle(), epRef);
 }
 
 } // namespace facebook::velox::ucx_exchange

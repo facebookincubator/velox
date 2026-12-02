@@ -37,14 +37,18 @@
 
 namespace facebook::velox::ucx_exchange {
 
-// Data and metadata tags are a uint64_t split into 3 fields, most-significant
-// first:
-// - Bits 63..32 (4 bytes): FNV-1a hash of the producing taskId, which is
-//   unique within a cluster.
+// Tags are a uint64_t split into 3 fields, most-significant first:
+// - Bits 63..32 (4 bytes): The channel ID, which the consumer's Communicator
+//   gives each source and the source sends in its handshake. UCX matches tagged
+//   receives per worker, so tags must be unique among all channels whose source
+//   is on the same consumer worker, and no live source on a worker shares its
+//   channel ID with another. In the close tag these bits are zero: the close
+//   message's body names its task and destination.
 // - Bits 31..24 (1 byte): Operation type (metadata, data, handshake response,
 //   or close).
 // - Bits 23..0  (3 bytes): Sequence number of the chunk exchanged between 2
-//   tasks.
+//   tasks. A channel of more than 2^24 chunks wraps it, and the producer side
+//   and the consumer side wrap it the same way.
 
 // Definition of the operations.
 constexpr uint64_t METADATA_TAG = 0x02000000;
@@ -55,72 +59,96 @@ constexpr uint64_t CLOSE_TAG = 0x05000000;
 /// The bits of a tag that hold the operation.
 inline constexpr uint64_t kOperationTagMask{0x00000000FF000000};
 
+/// The bits of a tag that hold the sequence number of a chunk.
+inline constexpr uint64_t kSequenceNumberMask{0xFF'FFFF};
+
 /// The version of the wire protocol in this file. Peers of different versions
 /// do not exchange data.
 inline constexpr uint32_t kProtocolVersion{1};
 
-/// The size of the handshake before protocol version 1 added its version. An
-/// older peer sends this many bytes.
-inline constexpr size_t kLegacyHandshakeSize{272};
-
 // Implementation of the fowler-noll-vo hash function for 32 bits.
 uint32_t fnv1a_32(std::string_view s);
 
-// Gets the tag used for metadata communication
-// Note: taskHash and sequenceNumber are implicitly converted to 64 bits.
-inline uint64_t getMetadataTag(uint64_t taskHash, uint64_t sequenceNumber) {
-  return (taskHash << 32) | METADATA_TAG | sequenceNumber;
+// Gets the tag used for metadata communication on channel 'channelId'.
+// Note: channelId and sequenceNumber are implicitly converted to 64 bits. The
+// sequence number is cut to its 24 bits, so that it cannot reach the operation
+// field.
+inline uint64_t getMetadataTag(uint64_t channelId, uint64_t sequenceNumber) {
+  return (channelId << 32) | METADATA_TAG |
+      (sequenceNumber & kSequenceNumberMask);
 }
 
-// Gets the tag used for data communication
-// Note: taskHash and sequenceNumber are implicitly converted to 64 bits.
-inline uint64_t getDataTag(uint64_t taskHash, uint64_t sequenceNumber) {
-  return (taskHash << 32) | DATA_TAG | sequenceNumber;
+// Gets the tag used for data communication on channel 'channelId'.
+// Note: channelId and sequenceNumber are implicitly converted to 64 bits. The
+// sequence number is cut to its 24 bits, as in getMetadataTag().
+inline uint64_t getDataTag(uint64_t channelId, uint64_t sequenceNumber) {
+  return (channelId << 32) | DATA_TAG | (sequenceNumber & kSequenceNumberMask);
 }
 
-// Gets the tag used for handshake response communication.
-// Note: taskHash is implicitly converted to 64 bits.
-inline uint64_t getHandshakeResponseTag(uint64_t taskHash) {
-  return (taskHash << 32) | HANDSHAKE_RESPONSE_TAG;
+// Gets the tag used for the handshake response on channel 'channelId'.
+// Note: channelId is implicitly converted to 64 bits.
+inline uint64_t getHandshakeResponseTag(uint64_t channelId) {
+  return (channelId << 32) | HANDSHAKE_RESPONSE_TAG;
 }
 
-// Gets the tag used for the close message, which a source sends to its server.
-// Note: taskHash is implicitly converted to 64 bits.
-inline uint64_t getCloseTag(uint64_t taskHash) {
-  return (taskHash << 32) | CLOSE_TAG;
+/// Returns the tag on which a consumer of protocol version 0, which sends no
+/// channel ID, receives the handshake response for 'key': the response tag
+/// with the FNV-1a hash of the partition key in place of the channel ID.
+uint64_t getLegacyHandshakeResponseTag(const PartitionKey& key);
+
+// Gets the tag used for the close message, which a source sends to its server:
+// the close operation alone. Every close travels on this tag.
+inline constexpr uint64_t getCloseTag() {
+  return CLOSE_TAG;
 }
 
 /// @brief Request that is sent from the client (UcxExchangeSource) to the
-/// server (UcxExchangeServer) after connection.
+/// server (UcxExchangeServer) after connection, as an active message for
+/// Communicator::kAmCallbackId.
 ///
-/// The handshake establishes the partition key for data exchange.
-/// The workerId identifies the source's Communicator instance (process).
-/// If the server's workerId matches, both are in the same process, enabling
-/// intra-node transfer via IntraNodeTransferRegistry instead of UCXX.
+/// The handshake establishes the partition key for data exchange and the
+/// channel ID of its tags. The workerId identifies the source's Communicator
+/// instance (process). If the server's workerId matches, both are in the same
+/// process, enabling intra-node transfer via IntraNodeTransferRegistry instead
+/// of UCXX.
+///
+/// The version and the channel ID form the prefix that every protocol version
+/// keeps. The fields after it may change with the version, and a server that
+/// reads another version rejects the handshake without interpreting them.
 struct HandshakeMsg {
-  char taskId[256];
-  uint32_t destination;
+  /// The protocol version of the sender.
+  uint32_t protocolVersion{kProtocolVersion};
+  /// The upper 32 bits of the tags of the handshake response, the metadata and
+  /// the data of this channel.
+  uint32_t channelId{0};
+  /// The destination of the producer task that the source reads.
+  uint32_t destination{0};
+  /// Padding for alignment.
+  uint32_t padding{0};
   /// Unique identifier for the source's Communicator instance.
   /// Generated randomly at Communicator startup. The server compares this
   /// against its own workerId to detect same-process (intra-node) transfers.
   uint64_t workerId{0};
-  /// The protocol version of the sender. A server that runs another version
-  /// refuses the handshake. The fields before it keep their offsets from
-  /// version 0.
-  uint32_t protocolVersion{kProtocolVersion};
-  uint32_t reserved{0};
+  /// The producer task, NUL-terminated: a longer task ID is cut.
+  char taskId[256]{};
 };
 
-static_assert(offsetof(HandshakeMsg, destination) == 256);
-static_assert(offsetof(HandshakeMsg, workerId) == 264);
-static_assert(offsetof(HandshakeMsg, protocolVersion) == kLegacyHandshakeSize);
+static_assert(offsetof(HandshakeMsg, protocolVersion) == 0);
+static_assert(offsetof(HandshakeMsg, channelId) == 4);
 static_assert(sizeof(HandshakeMsg) == 280);
+
+/// The bytes of the prefix of every handshake: the version and the channel ID.
+inline constexpr size_t kHandshakePrefixSize{
+    offsetof(HandshakeMsg, channelId) + sizeof(HandshakeMsg::channelId)};
 
 /// Whether the server accepted the handshake.
 enum class HandshakeStatus : uint8_t {
   kAccepted = 0,
   /// The server runs another protocol version and will not serve the source.
   kVersionMismatch = 1,
+  /// The handshake has the server's protocol version but not the size of a
+  /// handshake of that version. The server will not serve the source.
+  kMalformedHandshake = 2,
 };
 
 /// @brief Response sent from server to source after handshake.
@@ -148,21 +176,47 @@ static_assert(sizeof(HandshakeResponse) == 16);
 HandshakeResponse decodeHandshakeResponse(
     const std::array<uint8_t, sizeof(HandshakeResponse)>& bytes);
 
-/// Tells a server that its consumer closed. A source sends it with
-/// getCloseTag(), as a tagged message.
-struct CloseMsg {
+/// The type of a control message, a message from a consumer to the producer
+/// worker after the handshake. All control messages travel on the tag of
+/// getCloseTag(), and the per-worker receive of the Communicator dispatches
+/// them by type.
+enum class ControlMessageType : uint32_t {
+  /// The consumer of a destination closed.
+  kClose = 1,
+};
+
+/// The start of every control message.
+struct ControlMessageHeader {
+  ControlMessageType type;
+  /// The number of bytes after the header.
+  uint32_t length;
+};
+
+static_assert(sizeof(ControlMessageHeader) == 8);
+
+/// The body of a close message.
+struct CloseBody {
   char taskId[256];
   uint32_t destination;
 };
 
-static_assert(sizeof(CloseMsg) == 260);
+static_assert(sizeof(CloseBody) == 260);
 
-/// Builds the close message of 'key'. A task ID of 256 bytes or more is cut,
-/// as in the handshake.
-CloseMsg makeCloseMsg(const PartitionKey& key);
+/// The size of the largest control message of this protocol version, and the
+/// size of the buffer that the per-worker receive posts.
+constexpr size_t kMaxControlMessageSize =
+    sizeof(ControlMessageHeader) + sizeof(CloseBody);
 
-/// Returns the partition that 'message' closes.
-PartitionKey decodeCloseMsg(const CloseMsg& message);
+/// Builds the close message of 'key', of kMaxControlMessageSize bytes. A task
+/// ID of 256 bytes or more is cut, as in the handshake.
+std::vector<uint8_t> encodeCloseMessage(const PartitionKey& key);
+
+/// Reads a control message of 'size' bytes in 'data'. Returns the partition
+/// of a valid close message, otherwise the reason to drop the message. Does
+/// not throw for a malformed message.
+std::variant<PartitionKey, std::string> decodeControlMessage(
+    const uint8_t* data,
+    size_t size);
 
 constexpr uint32_t kMagicNumber = 0x12345678;
 /// Maximum metadata buffer size for receiving. This should be large enough
@@ -187,14 +241,13 @@ enum class ProducerMessageKind : uint8_t {
 /// ensures serialize() and decodeProducerMessage() agree on field widths.
 using WireLengthType = uint64_t;
 using WireDataSizeType = int64_t;
-using WireRemainingElementType = int64_t;
 /// A cuDF table's row count is a cudf::size_type, so it cannot exceed
 /// 2^31 - 1 and needs no more than 32 bits on the wire.
 using WireRowCountType = int32_t;
 
 /// The metadata of one chunk: a message of kind ProducerMessageKind::kChunk.
 /// Body: [cudf metadata size u64][cudf metadata][dataSizeBytes i64]
-/// [numRows i32][remaining count u64][remainingBytes i64...]
+/// [numRows i32]. The message has 29 bytes and the cuDF metadata.
 struct MetadataMsg {
   std::unique_ptr<std::vector<uint8_t>> cudfMetadata;
   WireDataSizeType dataSizeBytes;
@@ -205,8 +258,6 @@ struct MetadataMsg {
   /// row count once it has been packed. Bounded by cudf::size_type, which is
   /// also what bounds the CudfVector the consumer rebuilds.
   WireRowCountType numRows;
-
-  std::vector<WireRemainingElementType> remainingBytes;
 
   uint32_t getSerializedSize() const {
     // The header: the magic number, the message size and the kind.
@@ -219,9 +270,6 @@ struct MetadataMsg {
     totalSize += sizeof(dataSizeBytes);
     // numRows
     totalSize += sizeof(numRows);
-    // remainingBytes: length and then the data.
-    totalSize += sizeof(WireLengthType); // for numRemaining count
-    totalSize += remainingBytes.size() * sizeof(remainingBytes[0]);
 
     return totalSize;
   }

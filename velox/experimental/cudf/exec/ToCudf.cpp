@@ -526,6 +526,10 @@ void CudfConfig::initialize(
   if (config.find(kUcxExchangeLogLevel) != config.end()) {
     exchangeLogLevel = folly::to<int32_t>(config[kUcxExchangeLogLevel]);
   }
+  if (config.find(kExchangeHandshakeTimeoutMs) != config.end()) {
+    exchangeHandshakeTimeoutMs =
+        folly::to<int32_t>(config[kExchangeHandshakeTimeoutMs]);
+  }
   if (config.find(kUcxPartitionedOutputBatchRows) != config.end()) {
     partitionedOutputBatchRows =
         folly::to<int64_t>(config[kUcxPartitionedOutputBatchRows]);
