@@ -21,6 +21,7 @@
 #include <fstream>
 #include <sstream>
 
+#include <folly/Singleton.h>
 #include <folly/json.h>
 #include <gtest/gtest.h>
 
@@ -292,6 +293,7 @@ GoldenTable readGoldenTable(const std::string& name) {
 class PaimonGoldenTableTest : public exec::test::HiveConnectorTestBase {
  protected:
   void SetUp() override {
+    folly::SingletonVault::singleton()->registrationComplete();
     HiveConnectorTestBase::SetUp();
     nimble::registerSelectiveNimbleReaderFactory();
     auto connector = PaimonConnectorFactory().newConnector(
@@ -389,6 +391,13 @@ TEST_F(PaimonGoldenTableTest, javaTables) {
       "partial_update_collections",
   };
   for (const auto& name : cases) {
+#ifdef DISABLE_META_INTERNAL_COMPRESSOR
+    // These golden files contain streams compressed with the MetaInternal codec.
+    if (name == "deletion_vectors" || name == "aggregation_lookup" ||
+        name == "aggregation_bitmaps" || name == "aggregation_sketches") {
+      continue;
+    }
+#endif
     SCOPED_TRACE(name);
     assertGoldenRows(readGoldenTable(name));
   }
