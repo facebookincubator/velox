@@ -201,6 +201,131 @@ bool isCleanEnd(const std::vector<uint8_t>& buffer) {
   }
 }
 
+// Records the result of each drain of a closed source that ends while the
+// recorder exists, through the drainEnded test value. Test values must be
+// enabled.
+class DrainRecorder {
+ public:
+  DrainRecorder()
+      : state_(std::make_shared<State>()),
+        testValue_(
+            "facebook::velox::ucx_exchange::UcxExchangeSource::drainEnded",
+            std::function<void(DrainResult*)>(
+                [state = state_](DrainResult* result) {
+                  std::lock_guard<std::mutex> lock(state->mutex);
+                  state->results.push_back(*result);
+                  state->endTimes.push_back(std::chrono::steady_clock::now());
+                })) {}
+
+  // Returns the results recorded so far, in the order the drains ended.
+  std::vector<DrainResult> results() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->results;
+  }
+
+  // Returns when the first recorded drain ended, or std::nullopt if none did.
+  std::optional<std::chrono::steady_clock::time_point> firstEndTime() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (state_->endTimes.empty()) {
+      return std::nullopt;
+    }
+    return state_->endTimes.front();
+  }
+
+  // Waits up to 'timeout' for 'count' drains to end, and returns whether they
+  // did.
+  bool waitFor(size_t count, std::chrono::milliseconds timeout) const {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+      if (results().size() >= count) {
+        return true;
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+
+ private:
+  // Shared with the test value's callback, which may still run on the
+  // Communicator thread while the recorder is destroyed.
+  struct State {
+    std::mutex mutex;
+    std::vector<DrainResult> results;
+    std::vector<std::chrono::steady_clock::time_point> endTimes;
+  };
+
+  const std::shared_ptr<State> state_;
+  // Declared last, so that it is cleared first.
+  common::testutil::ScopedTestValue testValue_;
+};
+
+// Keeps the last server of producer task 'taskId' that stepped, through the
+// UcxExchangeServer::process test value. Test values must be enabled.
+class ServerRecorder {
+ public:
+  explicit ServerRecorder(std::string taskId)
+      : state_(std::make_shared<State>()),
+        testValue_(
+            "facebook::velox::ucx_exchange::UcxExchangeServer::process",
+            std::function<void(UcxExchangeServer*)>(
+                [state = state_,
+                 taskId = std::move(taskId)](UcxExchangeServer* server) {
+                  if (server->getPartitionKey().taskId != taskId) {
+                    return;
+                  }
+                  std::lock_guard<std::mutex> lock(state->mutex);
+                  state->server = server->weak_from_this();
+                })) {}
+
+  // Returns the server, which may be gone, or none if no server stepped.
+  std::weak_ptr<UcxExchangeServer> server() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->server;
+  }
+
+  // Returns true if the server exists and is in 'state'.
+  bool isIn(UcxExchangeServer::ServerState state) const {
+    auto locked = server().lock();
+    return locked != nullptr && locked->getState() == state;
+  }
+
+ private:
+  struct State {
+    std::mutex mutex;
+    std::weak_ptr<UcxExchangeServer> server;
+  };
+
+  const std::shared_ptr<State> state_;
+  common::testutil::ScopedTestValue testValue_;
+};
+
+// Packs a table of one INT column of 'numRows' rows. 100 rows make a chunk
+// well below the eager threshold of UCX, which sends it at once, without
+// waiting for its receive.
+std::unique_ptr<cudf::packed_columns> makeSmallPackedColumns(
+    vector_size_t numRows) {
+  auto stream = cuda::stream_ref{cudaStream_t{cudaStreamDefault}};
+  auto column = cudf::make_numeric_column(
+      cudf::data_type{cudf::type_id::INT32},
+      numRows,
+      cudf::mask_state::UNALLOCATED,
+      stream);
+  auto packed = std::make_unique<cudf::packed_columns>(
+      cudf::pack(cudf::table_view({column->view()}), stream));
+  stream.sync();
+  return packed;
+}
+
+// Returns the channel ID in 'handshake', the bytes of a whole HandshakeMsg.
+uint32_t channelIdOf(const std::vector<uint8_t>& handshake) {
+  VELOX_CHECK_EQ(handshake.size(), sizeof(HandshakeMsg));
+  HandshakeMsg message;
+  std::memcpy(&message, handshake.data(), sizeof(message));
+  return message.channelId;
+}
+
 } // namespace
 
 // Fixture for focused behavioral tests that should run once per process rather
@@ -370,6 +495,155 @@ class UcxExchangeFocusedTest : public UcxExchangeTestBase {
     peer.closeBlocking();
     EXPECT_TRUE(waitUntil(
         [&]() { return done->load(); }, std::chrono::milliseconds(10'000)));
+  }
+
+  // Sends from 'peer', a fake consumer, the handshake of destination 0 of
+  // 'taskId' on channel 'channelId'. Returns the status of the response, or
+  // std::nullopt if none arrives within 3 seconds.
+  static std::optional<HandshakeStatus>
+  handshake(FakeUcxPeer& peer, std::string_view taskId, uint32_t channelId) {
+    HandshakeMsg message{};
+    message.channelId = channelId;
+    std::memcpy(
+        message.taskId,
+        taskId.data(),
+        std::min(taskId.size(), sizeof(message.taskId) - 1));
+    message.destination = 0;
+    peer.sendAm(&message, sizeof(message), Communicator::kAmCallbackId);
+    const auto [status, bytes] = peer.receiveTag(
+        getHandshakeResponseTag(channelId),
+        sizeof(HandshakeResponse),
+        std::chrono::seconds(3));
+    if (status != UCS_OK) {
+      return std::nullopt;
+    }
+    std::array<uint8_t, sizeof(HandshakeResponse)> responseBytes{};
+    std::memcpy(responseBytes.data(), bytes.data(), responseBytes.size());
+    return decodeHandshakeResponse(responseBytes).status;
+  }
+
+  // Sends from 'peer' the close message of destination 0 of 'taskId', as a
+  // source that closes does. Returns the send's status.
+  static ucs_status_t sendClose(FakeUcxPeer& peer, std::string_view taskId) {
+    const auto message =
+        encodeCloseMessage(PartitionKey{std::string(taskId), 0});
+    return peer.sendTag(
+        getCloseTag(), message.data(), message.size(), std::chrono::seconds(3));
+  }
+
+  // Receives at 'peer' the producer message with 'tag'. Returns true if it
+  // arrives within 3 seconds and is an end message with a clean outcome.
+  static bool receiveCleanEnd(FakeUcxPeer& peer, uint64_t tag) {
+    const auto [status, bytes] =
+        peer.receiveTag(tag, kMaxMetaBufSize, std::chrono::seconds(3));
+    return status == UCS_OK && isCleanEnd(bytes);
+  }
+
+  // Sends from 'peer', a fake producer, an end message with a clean outcome
+  // with 'tag'. Returns the send's status.
+  static ucs_status_t sendCleanEnd(FakeUcxPeer& peer, uint64_t tag) {
+    const auto [message, size] = serializeEndMessage(ChannelOutcome::clean());
+    return peer.sendTag(tag, message.get(), size, std::chrono::seconds(3));
+  }
+
+  // Returns the URL of destination 0 of 'taskId' whose producer listens on
+  // 'port' of 127.0.0.1.
+  static std::string producerUrl(uint16_t port, std::string_view taskId) {
+    return fmt::format(
+        "http://127.0.0.1:{}/v1/task/{}/results/0",
+        port - UcxExchangeSource::kListenerPortOffset,
+        taskId);
+  }
+
+  // A source of destination 0 of a task whose producer is a fake peer.
+  struct FakeProducerSession {
+    std::string taskId;
+    uint16_t port{0};
+    std::unique_ptr<FakeUcxPeer> peer;
+    std::shared_ptr<UcxExchangeQueue> queue;
+    UcxExchangeQueue::SourceId sourceId{0};
+    // The Communicator owns the source until the source cleans up.
+    std::weak_ptr<UcxExchangeSource> source;
+    // The channel ID of the source's handshake.
+    uint32_t channelId{0};
+  };
+
+  // Starts a source of destination 0 of task 'taskId', whose producer is a new
+  // fake peer, and waits for its handshake at the peer. With 'accept', the peer
+  // accepts the handshake, and the source opens. Returns null if the handshake
+  // or, with 'accept', the opening does not happen within 3 seconds.
+  static std::unique_ptr<FakeProducerSession> startFakeProducerSession(
+      const std::string& taskId,
+      bool accept) {
+    auto session = std::make_unique<FakeProducerSession>();
+    session->taskId = taskId;
+    session->port = exec::test::Ports::findFreePort();
+    session->peer = FakeUcxPeer::listen(session->port);
+    session->queue = std::make_shared<UcxExchangeQueue>(1);
+    session->sourceId = addSource(*session->queue);
+    session->queue->noMoreSources();
+    session->source = UcxExchangeSource::create(
+        taskId + "Consumer",
+        producerUrl(session->port, taskId),
+        session->queue,
+        session->sourceId);
+    const auto handshake =
+        session->peer->waitForHandshake(std::chrono::seconds(3));
+    if (handshake.size() != sizeof(HandshakeMsg)) {
+      return nullptr;
+    }
+    session->channelId = channelIdOf(handshake);
+    if (accept) {
+      const HandshakeResponse response{};
+      if (session->peer->sendTag(
+              getHandshakeResponseTag(session->channelId),
+              &response,
+              sizeof(response),
+              std::chrono::seconds(3)) != UCS_OK) {
+        return nullptr;
+      }
+      if (!waitUntil(
+              [&]() {
+                return session->queue->sourceState(session->sourceId) ==
+                    SourceState::kOpen;
+              },
+              std::chrono::milliseconds(3'000))) {
+        return nullptr;
+      }
+    }
+    return session;
+  }
+
+  // Closes the source of 'session' as UcxExchangeClient::close() does. Returns
+  // true if its close message then arrives at the peer within 3 seconds.
+  static bool closeSource(FakeProducerSession& session) {
+    if (session.queue->close() !=
+        std::vector<UcxExchangeQueue::SourceId>{session.sourceId}) {
+      return false;
+    }
+    if (auto source = session.source.lock()) {
+      source->close();
+    }
+    const auto [status, bytes] = session.peer->receiveTag(
+        getCloseTag(), kMaxControlMessageSize, std::chrono::seconds(3));
+    return status == UCS_OK &&
+        decodeControlMessage(bytes.data(), bytes.size()) ==
+        std::variant<PartitionKey, std::string>{
+            PartitionKey{session.taskId, 0}};
+  }
+
+  // Returns true if the consumer of 'queue' is at its end without an error.
+  static bool isAtCleanEnd(UcxExchangeQueue& queue) {
+    bool atEnd{false};
+    return dequeue(queue, atEnd) == nullptr && atEnd;
+  }
+
+  // Waits up to 3 seconds for every server of 'taskId' to close, which unbinds
+  // it from the task's output queue.
+  bool waitForServersClosed(std::string_view taskId) {
+    return waitUntil(
+        [&]() { return queueManager()->numBoundReaders(taskId) == 0; },
+        std::chrono::milliseconds(3'000));
   }
 
   // Waits up to 'timeout' for 'condition' to hold, and returns whether it
@@ -3274,10 +3548,9 @@ TEST_F(UcxExchangeFocusedTest, terminalMetadataCallbackStaysWithOriginalTask) {
           *newTask, TaskState::kAborted, 3'000'000));
 }
 
-// A consumer that goes away while the end send is unmatched Releases the
-// destination. The output queue tells the server, which stops. The server does
-// not cancel the send, since UCX cannot cancel a send: it stays with the
-// Communicator until UCP completes it.
+// A consumer that closes while the end send is unmatched Releases the
+// destination. The end message in flight then acknowledges the close: the
+// server sends no second one, and stops once the consumer received the first.
 TEST_F(UcxExchangeFocusedTest, terminalMetadataReleasedDestinationStopsServer) {
   if (std::getenv("UCX_RNDV_THRESH") == nullptr ||
       std::string_view(std::getenv("UCX_RNDV_THRESH")) != "0") {
@@ -3294,9 +3567,366 @@ TEST_F(UcxExchangeFocusedTest, terminalMetadataReleasedDestinationStopsServer) {
 
   ASSERT_FALSE(session->server.expired());
   queueManager()->consumerGone(session->taskId, 0);
-  EXPECT_TRUE(waitForServerDestroyed(session->server));
   EXPECT_TRUE(queueManager()->isFinished(session->taskId));
+  postTerminalMetadataReceive(session);
+  EXPECT_TRUE(waitForTerminalReceive(session));
+  EXPECT_TRUE(waitForServerDestroyed(session->server));
+  auto secondEnd = std::make_shared<std::vector<uint8_t>>(kMaxMetaBufSize);
+  EXPECT_EQ(
+      receive(
+          session,
+          getMetadataTag(session->channelId, 1),
+          secondEnd->data(),
+          secondEnd->size(),
+          secondEnd),
+      UCS_ERR_TIMED_OUT);
   EXPECT_EQ(destinationState(session->taskId), DestinationState::kReleased);
+}
+
+// A consumer that closes its channel gets the producer's clean end message,
+// which acknowledges the close, on the channel's next metadata tag. The server
+// then closes, and the producer finishes once its drivers do.
+TEST_F(UcxExchangeFocusedTest, closedDestinationAcknowledgesTheClose) {
+  const auto taskId = getUniqueTaskPrefix() + "closeAcknowledged";
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  SCOPE_EXIT {
+    queueManager()->removeTask(taskId);
+  };
+
+  auto peer = FakeUcxPeer::connect(
+      "127.0.0.1", Communicator::getInstance()->getListenerPort());
+  // The fake consumer has its own worker, so any channel ID is unique there.
+  constexpr uint32_t kChannelId{42};
+  ASSERT_EQ(handshake(*peer, taskId, kChannelId), HandshakeStatus::kAccepted);
+  ASSERT_EQ(sendClose(*peer, taskId), UCS_OK);
+
+  EXPECT_TRUE(receiveCleanEnd(*peer, getMetadataTag(kChannelId, 0)));
+  EXPECT_TRUE(waitForServersClosed(taskId));
+  queueManager()->noMoreData(taskId);
+  EXPECT_TRUE(waitForOutputFinished(taskId));
+  EXPECT_TRUE(
+      exec::test::TaskMonitor::waitForStateChange(
+          *task, TaskState::kFinished, 3'000'000));
+}
+
+// A close that the producer's worker handles while the server holds chunk 0,
+// taken but not sent, is acknowledged on the metadata tag of chunk 0. The
+// server frees the chunk unsent, so that the consumer gets the end message and
+// no data.
+DEBUG_ONLY_TEST_F(
+    UcxExchangeFocusedTest,
+    closeBeforeNextChunkSendsAckInItsPlace) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  const auto taskId = getUniqueTaskPrefix() + "closeBeforeNextChunk";
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  SCOPE_EXIT {
+    queueManager()->removeTask(taskId);
+  };
+  queueManager()->enqueue(taskId, 0, makePackedColumns(100), /*numRows=*/100);
+
+  std::atomic<bool> released{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::UcxExchangeServer::process",
+      std::function<void(UcxExchangeServer*)>([&](UcxExchangeServer* server) {
+        if (server->getPartitionKey().taskId != taskId || released.load()) {
+          return;
+        }
+        // The server took chunk 0 in its previous step, and sends it in this
+        // one. The close message arrives first: the Communicator hands it to
+        // the output queue manager on this thread, between two steps of the
+        // server.
+        const auto stats = queueManager()->stats(taskId);
+        if (stats.has_value() && stats->bufferedPages == 0) {
+          queueManager()->consumerGone(taskId, 0);
+          released = true;
+        }
+      }));
+
+  auto peer = FakeUcxPeer::connect(
+      "127.0.0.1", Communicator::getInstance()->getListenerPort());
+  // The fake consumer has its own worker, so any channel ID is unique there.
+  constexpr uint32_t kChannelId{42};
+  ASSERT_EQ(handshake(*peer, taskId, kChannelId), HandshakeStatus::kAccepted);
+
+  EXPECT_TRUE(receiveCleanEnd(*peer, getMetadataTag(kChannelId, 0)));
+  EXPECT_TRUE(released.load());
+  EXPECT_EQ(
+      peer->receiveTag(
+              getDataTag(kChannelId, 0),
+              kMaxMetaBufSize,
+              std::chrono::milliseconds(500))
+          .first,
+      UCS_ERR_TIMED_OUT);
+  EXPECT_TRUE(waitForServersClosed(taskId));
+  queueManager()->noMoreData(taskId);
+  EXPECT_TRUE(waitForOutputFinished(taskId));
+}
+
+// A driver's enqueue() can hand chunk 0 to the waiting server before the close
+// arrives, while the step that carries it reaches the server only after the
+// server acknowledged the close. The server drops that step: the consumer gets
+// the end message, and no chunk or second end after it.
+DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, chunkHandedOutBeforeCloseIsNotSent) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  const auto taskId = getUniqueTaskPrefix() + "chunkHandedOutBeforeClose";
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  SCOPE_EXIT {
+    queueManager()->removeTask(taskId);
+  };
+
+  std::mutex serverMutex;
+  std::weak_ptr<UcxExchangeServer> server;
+  std::atomic<std::thread::id> driverThread{};
+  std::atomic<bool> stepHeld{false};
+  std::atomic<bool> stepAllowed{false};
+  std::atomic<bool> lateStepApplied{false};
+  // Holds the step of the driver's enqueue() before the server takes its lock.
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::UcxExchangeServer::onStep",
+      std::function<void(UcxExchangeServer*)>([&](UcxExchangeServer* stepped) {
+        if (stepped->getPartitionKey().taskId != taskId ||
+            std::this_thread::get_id() != driverThread.load()) {
+          return;
+        }
+        stepHeld = true;
+        waitUntil(
+            [&]() { return stepAllowed.load(); },
+            std::chrono::milliseconds(10'000));
+      }));
+  // Lets the held step through at the server's first step after it posted the
+  // acknowledgement, and waits for the step to be applied.
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::UcxExchangeServer::process",
+      std::function<void(UcxExchangeServer*)>([&](UcxExchangeServer* stepped) {
+        if (stepped->getPartitionKey().taskId != taskId) {
+          return;
+        }
+        {
+          std::lock_guard<std::mutex> lock(serverMutex);
+          server = stepped->weak_from_this();
+        }
+        if (stepHeld.load() && !stepAllowed.load() &&
+            stepped->getState() ==
+                UcxExchangeServer::ServerState::WaitingForSendComplete) {
+          stepAllowed = true;
+          waitUntil(
+              [&]() { return lateStepApplied.load(); },
+              std::chrono::milliseconds(3'000));
+        }
+      }));
+
+  auto peer = FakeUcxPeer::connect(
+      "127.0.0.1", Communicator::getInstance()->getListenerPort());
+  // The fake consumer has its own worker, so any channel ID is unique there.
+  constexpr uint32_t kChannelId{42};
+  ASSERT_EQ(handshake(*peer, taskId, kChannelId), HandshakeStatus::kAccepted);
+  ASSERT_TRUE(waitUntil(
+      [&]() {
+        std::lock_guard<std::mutex> lock(serverMutex);
+        auto locked = server.lock();
+        return locked != nullptr &&
+            locked->getState() ==
+            UcxExchangeServer::ServerState::WaitingForDataFromQueue;
+      },
+      std::chrono::milliseconds(3'000)));
+  // The step that asked for data has finished: the server's step and this
+  // action both run on the Communicator thread.
+  ASSERT_TRUE(runOnCommunicator([] {}));
+
+  std::thread driver([&]() {
+    driverThread = std::this_thread::get_id();
+    queueManager()->enqueue(taskId, 0, makePackedColumns(100), /*numRows=*/100);
+    lateStepApplied = true;
+  });
+  SCOPE_EXIT {
+    stepAllowed = true;
+    driver.join();
+  };
+  ASSERT_TRUE(waitUntil(
+      [&]() { return stepHeld.load(); }, std::chrono::milliseconds(3'000)));
+
+  ASSERT_EQ(sendClose(*peer, taskId), UCS_OK);
+  EXPECT_TRUE(receiveCleanEnd(*peer, getMetadataTag(kChannelId, 0)));
+  EXPECT_EQ(
+      peer->receiveTag(
+              getDataTag(kChannelId, 0),
+              kMaxMetaBufSize,
+              std::chrono::milliseconds(500))
+          .first,
+      UCS_ERR_TIMED_OUT);
+  EXPECT_EQ(
+      peer->receiveTag(
+              getMetadataTag(kChannelId, 1),
+              kMaxMetaBufSize,
+              std::chrono::milliseconds(500))
+          .first,
+      UCS_ERR_TIMED_OUT);
+  EXPECT_TRUE(stepAllowed.load());
+  EXPECT_TRUE(lateStepApplied.load());
+  EXPECT_TRUE(waitForServersClosed(taskId));
+  queueManager()->noMoreData(taskId);
+  EXPECT_TRUE(waitForOutputFinished(taskId));
+}
+
+// A close that arrives while the data of chunk 0 is in flight is acknowledged
+// after that send completed, on the metadata tag of chunk 1. A consumer that
+// does not want the data posts a receive shorter than the message: it then
+// completes with UCS_ERR_MESSAGE_TRUNCATED without the data, and the producer's
+// send with UCS_OK.
+TEST_F(UcxExchangeFocusedTest, closeAckFollowsTheChunkInFlight) {
+  if (!isRendezvousOnly()) {
+    GTEST_SKIP() << "Requires UCX_RNDV_THRESH=0";
+  }
+
+  const auto taskId = getUniqueTaskPrefix() + "closeAckAfterChunk";
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  SCOPE_EXIT {
+    queueManager()->removeTask(taskId);
+  };
+  queueManager()->enqueue(taskId, 0, makePackedColumns(100), /*numRows=*/100);
+
+  auto peer = FakeUcxPeer::connect(
+      "127.0.0.1", Communicator::getInstance()->getListenerPort());
+  // The fake consumer has its own worker, so any channel ID is unique there.
+  constexpr uint32_t kChannelId{42};
+  ASSERT_EQ(handshake(*peer, taskId, kChannelId), HandshakeStatus::kAccepted);
+  {
+    const auto [status, bytes] = peer->receiveTag(
+        getMetadataTag(kChannelId, 0),
+        kMaxMetaBufSize,
+        std::chrono::seconds(3));
+    ASSERT_EQ(status, UCS_OK);
+    ASSERT_TRUE(
+        std::holds_alternative<MetadataMsg>(
+            decodeProducerMessage(bytes.data(), bytes.size())));
+  }
+  // The data send stays pending: no receive is posted for it.
+  ASSERT_EQ(sendClose(*peer, taskId), UCS_OK);
+
+  EXPECT_EQ(
+      peer->receiveTag(
+              getDataTag(kChannelId, 0),
+              /*bufferSize=*/0,
+              std::chrono::seconds(3))
+          .first,
+      UCS_ERR_MESSAGE_TRUNCATED);
+  EXPECT_TRUE(receiveCleanEnd(*peer, getMetadataTag(kChannelId, 1)));
+  EXPECT_TRUE(waitForServersClosed(taskId));
+  queueManager()->noMoreData(taskId);
+  EXPECT_TRUE(waitForOutputFinished(taskId));
+}
+
+// The endpoint of a consumer that closed can fail before the producer's
+// acknowledgement of the close is sent. The server then closes, and the
+// producer does not fail: the destination is Released, so the failed send
+// fails nothing. With rendezvous, the acknowledgement is pending when the
+// endpoint closes, since nothing receives it.
+TEST_F(UcxExchangeFocusedTest, ackThatCannotBeSentDoesNotFailProducer) {
+  auto session = std::make_shared<TerminalMetadataSession>();
+  session->taskId = getUniqueTaskPrefix() + "ackNotSent";
+  session->task = makeProducerTask(session->taskId, pool_.get());
+  SCOPE_EXIT {
+    cleanUpTerminalMetadataSession(session);
+  };
+  queueManager()->initializeTask(
+      session->task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  // No chunk, and no noMoreData(): the server waits for data.
+  startServer(session, /*intraNode=*/false);
+  ASSERT_FALSE(session->server.expired());
+
+  sendCloseMessage(session);
+  ASSERT_TRUE(waitUntil(
+      [&]() { return session->closeRequest->isCompleted(); },
+      std::chrono::milliseconds(3'000)));
+  // Lets the Communicator hand the close to the output queue manager and run
+  // the server, which posts the acknowledgement.
+  ASSERT_TRUE(runOnCommunicator([] {}));
+  ASSERT_TRUE(runOnCommunicator([] {}));
+  Communicator::getInstance()->deferEndpointCleanup(session->endpoint);
+
+  EXPECT_TRUE(waitForServerDestroyed(session->server));
+  EXPECT_NE(session->task->state(), TaskState::kFailed);
+  queueManager()->noMoreData(session->taskId);
+  EXPECT_TRUE(waitForOutputFinished(session->taskId));
+  EXPECT_TRUE(
+      exec::test::TaskMonitor::waitForStateChange(
+          *session->task, TaskState::kFinished, 3'000'000));
+}
+
+// A Release that carries an error, as when a producer out of GPU memory deletes
+// the results of a destination not published yet, ends the channel with that
+// error. The consumer, which did not close, must not read a clean end that
+// hides the output it never got.
+TEST_F(UcxExchangeFocusedTest, errorReleaseSendsTheProducerError) {
+  auto session =
+      startPendingSession(getUniqueTaskPrefix() + "errorReleaseOfBoundServer");
+  SCOPE_EXIT {
+    cleanUpTerminalMetadataSession(session);
+  };
+  ASSERT_FALSE(session->server.expired());
+
+  // On the Communicator thread, so that the server's next step sees both the
+  // Release and the end step that carries the error.
+  ASSERT_TRUE(runOnCommunicator(
+      [this, session] { queueManager()->deleteResults(session->taskId, 0); }));
+
+  auto buffer = std::make_shared<std::vector<uint8_t>>(kMaxMetaBufSize);
+  ASSERT_EQ(
+      receive(
+          session,
+          getMetadataTag(session->channelId, 0),
+          buffer->data(),
+          buffer->size(),
+          buffer),
+      UCS_OK);
+  const auto message = decodeProducerMessage(buffer->data(), buffer->size());
+  ASSERT_TRUE(std::holds_alternative<ChannelOutcome>(message));
+  const auto& outcome = std::get<ChannelOutcome>(message);
+  EXPECT_EQ(outcome.kind, OutcomeKind::kProducerError);
+  EXPECT_THAT(
+      outcome.error,
+      testing::HasSubstr(
+          "Producer task discarded its output before sending all of it. "
+          "Task: " +
+          session->taskId));
+  EXPECT_TRUE(waitForServerDestroyed(session->server));
 }
 
 // An endpoint that closes before a source's stream ended fails the consumer
@@ -3491,6 +4121,236 @@ TEST_F(UcxExchangeFocusedTest, consumerCloseReleasesProducer) {
   EXPECT_NE(task->state(), TaskState::kFailed);
 }
 
+// A consumer that closes in the middle of its stream drains the channel: its
+// source receives and drops what the producer's server sent before the server
+// learned of the close, until the server's end message acknowledges the close.
+// The source stays registered with the Communicator until then, so that its
+// receives complete, and is destroyed after. The server's sends all complete,
+// and the server closes. The source holds its exchange queue until it is
+// destroyed, so the test sees the source end when the queue expires. Release
+// builds, which have no test values, check only that the source and the server
+// end. The drain recorder checks the drain in Debug builds.
+TEST_F(UcxExchangeFocusedTest, closeDrainsUntilTheAck) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  DrainRecorder drains;
+  const auto taskId = getUniqueTaskPrefix() + "closeDrainsUntilTheAck";
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  SCOPE_EXIT {
+    queueManager()->removeTask(taskId);
+  };
+  // No noMoreData(): the producer is still running when the consumer closes.
+  constexpr int32_t kNumChunks{3};
+  for (int32_t chunk = 0; chunk < kNumChunks; ++chunk) {
+    queueManager()->enqueue(taskId, 0, makePackedColumns(100), /*numRows=*/100);
+  }
+
+  auto client = std::make_shared<UcxExchangeClient>(
+      taskId + "Consumer", /*destination=*/0, /*numberOfConsumers=*/1);
+  std::weak_ptr<UcxExchangeQueue> queue = client->queue();
+  client->addRemoteTaskId(remoteTaskUrl(taskId));
+  client->noMoreRemoteTasks();
+  auto table = nextTable(*client);
+  ASSERT_NE(table, nullptr);
+  EXPECT_EQ(table->numRows, 100);
+  table.reset();
+  client->close();
+  // The client no longer holds the source.
+  client.reset();
+
+  EXPECT_TRUE(waitUntil(
+      [&]() { return queue.expired(); }, std::chrono::milliseconds(3'000)));
+  EXPECT_TRUE(waitForServersClosed(taskId));
+#ifndef NDEBUG
+  // The source ended its drain before it was destroyed.
+  const auto results = drains.results();
+  ASSERT_THAT(results, testing::SizeIs(1));
+  EXPECT_TRUE(results[0].acknowledged);
+  // The chunks after the one read, unless the source queued them before the
+  // close.
+  EXPECT_LE(results[0].numDroppedChunks, kNumChunks - 1);
+#endif
+  queueManager()->noMoreData(taskId);
+  EXPECT_TRUE(waitForOutputFinished(taskId));
+  EXPECT_NE(task->state(), TaskState::kFailed);
+}
+
+// A source that pauses for backpressure posts no receive, while the producer's
+// server sends small chunks ahead, which UCX sends eagerly into the consumer's
+// worker. The drain of the closed source takes every one of them, in order,
+// and then the acknowledgement on the next metadata tag. Debug only: an eager
+// send completes without its receive, so only the drain's count of dropped
+// chunks shows the messages it took.
+DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, closeDrainsEagerChunksSentAhead) {
+  if (isRendezvousOnly()) {
+    GTEST_SKIP() << "Requires eager sends: a rendezvous send waits for its "
+                    "receive, so the server cannot send ahead";
+  }
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  DrainRecorder drains;
+  const auto taskId = getUniqueTaskPrefix() + "closeDrainsEagerChunks";
+  ServerRecorder servers(taskId);
+  std::atomic<bool> paused{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::UcxExchangeSource::pauseForBackpressure",
+      std::function<void(UcxExchangeSource*)>(
+          [&](UcxExchangeSource* /*source*/) { paused = true; }));
+
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  SCOPE_EXIT {
+    queueManager()->removeTask(taskId);
+  };
+  // More chunks than the source queues before it pauses, and no noMoreData().
+  constexpr int32_t kNumChunks{
+      UcxExchangeSource::kBackpressureHighWaterMark + 4};
+  for (int32_t chunk = 0; chunk < kNumChunks; ++chunk) {
+    queueManager()->enqueue(
+        taskId, 0, makeSmallPackedColumns(100), /*numRows=*/100);
+  }
+
+  auto client = std::make_shared<UcxExchangeClient>(
+      taskId + "Consumer", /*destination=*/0, /*numberOfConsumers=*/1);
+  client->addRemoteTaskId(remoteTaskUrl(taskId));
+  client->noMoreRemoteTasks();
+  // Nothing reads, so that the source pauses.
+  ASSERT_TRUE(waitUntil(
+      [&]() { return paused.load(); }, std::chrono::milliseconds(10'000)));
+  // The server sent every chunk and waits for more.
+  ASSERT_TRUE(waitUntil(
+      [&]() {
+        const auto stats = queueManager()->stats(taskId);
+        return stats.has_value() && stats->bufferedPages == 0 &&
+            servers.isIn(
+                UcxExchangeServer::ServerState::WaitingForDataFromQueue);
+      },
+      std::chrono::milliseconds(3'000)));
+  const auto numQueued = client->queue()->size();
+  EXPECT_LT(numQueued, kNumChunks);
+  client->close();
+
+  ASSERT_TRUE(drains.waitFor(1, std::chrono::milliseconds(3'000)));
+  const auto results = drains.results();
+  ASSERT_THAT(results, testing::SizeIs(1));
+  EXPECT_TRUE(results[0].acknowledged);
+  EXPECT_EQ(results[0].numDroppedChunks, kNumChunks - numQueued);
+  EXPECT_TRUE(waitForServerDestroyed(servers.server()));
+  queueManager()->noMoreData(taskId);
+  EXPECT_TRUE(waitForOutputFinished(taskId));
+  EXPECT_NE(task->state(), TaskState::kFailed);
+}
+
+// A source that pauses for backpressure posts no receive, while its producer's
+// server posts the sends of the next chunk. A chunk of 1'000'000 rows goes by
+// rendezvous whatever UCX_RNDV_THRESH says, so its data send completes only
+// once a receive matched it. The drain of the closed source receives the
+// chunk's metadata and posts a receive of 0 bytes for its data, which completes
+// the data send without moving the data. The server then frees the chunk,
+// sends the acknowledgement and closes. Without the drain, the data send stays
+// pending and keeps the server until the endpoint closes.
+TEST_F(
+    UcxExchangeFocusedTest,
+    closeWithPendingRendezvousSendFreesTheProducerChunk) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  DrainRecorder drains;
+  const auto taskId = getUniqueTaskPrefix() + "closeWithPendingSend";
+  ServerRecorder servers(taskId);
+
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  SCOPE_EXIT {
+    queueManager()->removeTask(taskId);
+  };
+  // As many small chunks as the source queues before it pauses, then the large
+  // one, and no noMoreData().
+  constexpr int32_t kNumSmallChunks{
+      UcxExchangeSource::kBackpressureHighWaterMark + 1};
+  for (int32_t chunk = 0; chunk < kNumSmallChunks; ++chunk) {
+    queueManager()->enqueue(
+        taskId, 0, makeSmallPackedColumns(100), /*numRows=*/100);
+  }
+  queueManager()->enqueue(
+      taskId, 0, makePackedColumns(1'000'000), /*numRows=*/1'000'000);
+
+  auto client = std::make_shared<UcxExchangeClient>(
+      taskId + "Consumer", /*destination=*/0, /*numberOfConsumers=*/1);
+  std::weak_ptr<UcxExchangeQueue> queue = client->queue();
+  client->addRemoteTaskId(remoteTaskUrl(taskId));
+  client->noMoreRemoteTasks();
+  // Nothing reads, so that the source pauses with the small chunks queued, and
+  // the server takes the large one.
+  ASSERT_TRUE(waitUntil(
+      [&]() {
+        const auto stats = queueManager()->stats(taskId);
+        return client->queue()->size() == kNumSmallChunks &&
+            stats.has_value() && stats->bufferedPages == 0;
+      },
+      std::chrono::milliseconds(10'000)));
+  // Waits until the server posted the large chunk's sends.
+#ifndef NDEBUG
+  ASSERT_TRUE(waitUntil(
+      [&]() {
+        return servers.isIn(
+            UcxExchangeServer::ServerState::WaitingForSendComplete);
+      },
+      std::chrono::milliseconds(3'000)));
+#else
+  // Release builds have no test values to show the server's state. The 200 ms
+  // waits out the Communicator step in which the server posts the sends, which
+  // takes a few milliseconds. A close that comes first only weakens the case:
+  // the server then frees the chunk unsent.
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+#endif
+  client->close();
+  client.reset();
+
+  EXPECT_TRUE(waitForServersClosed(taskId));
+  EXPECT_TRUE(waitUntil(
+      [&]() { return queue.expired(); }, std::chrono::milliseconds(3'000)));
+#ifndef NDEBUG
+  const auto results = drains.results();
+  ASSERT_THAT(results, testing::SizeIs(1));
+  EXPECT_TRUE(results[0].acknowledged);
+  EXPECT_EQ(results[0].numDroppedChunks, 1);
+#endif
+  queueManager()->noMoreData(taskId);
+  EXPECT_TRUE(waitForOutputFinished(taskId));
+  EXPECT_NE(task->state(), TaskState::kFailed);
+}
+
 // A source drops each metadata receive once it completes, and with it the
 // receive buffer of kMaxMetaBufSize bytes. Otherwise a source keeps one such
 // buffer for every chunk it received.
@@ -3566,7 +4426,9 @@ DEBUG_ONLY_TEST_F(
 // UCX completes a metadata receive inside the call that posts it when the
 // metadata arrived before the receive was posted. The source then posts the
 // receive of the chunk's data inside that call, and must keep that receive
-// rather than the completed one, so that closing the source cancels it.
+// rather than the completed one, so that the end of the closed source's drain
+// cancels it. The peer never acknowledges the close, so the drain ends after
+// its deadline.
 DEBUG_ONLY_TEST_F(
     UcxExchangeFocusedTest,
     closeCancelsDataReceivePostedInsideMetadataPost) {
@@ -3582,6 +4444,12 @@ DEBUG_ONLY_TEST_F(
       TestValue::disable();
     }
   };
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto previousTimeout = config.exchangeHandshakeTimeoutMs;
+  SCOPE_EXIT {
+    config.exchangeHandshakeTimeoutMs = previousTimeout;
+  };
+  config.exchangeHandshakeTimeoutMs = 500;
   std::atomic<bool> metadataReceivePosted{false};
   SCOPED_TESTVALUE_SET(
       "facebook::velox::ucx_exchange::UcxExchangeSource::getMetadata",
@@ -4044,8 +4912,9 @@ DEBUG_ONLY_TEST_F(
 // A source that closes while it waits for the handshake response sends the
 // close message at once: the producer's worker may have created a server, and
 // the close releases the destination whether or not that server exists. The
-// peer never answers the handshake, so the close does not wait for the
-// handshake timeout either.
+// close does not wait for the response or the handshake timeout. The source
+// then drains its channel: it ends once the producer accepted the handshake and
+// acknowledged the close with its end message.
 TEST_F(UcxExchangeFocusedTest, closeDuringHandshakeIsSentAtOnce) {
   const auto taskId = getUniqueTaskPrefix() + "closeDuringHandshake";
   const PartitionKey key{taskId, 0};
@@ -4055,19 +4924,14 @@ TEST_F(UcxExchangeFocusedTest, closeDuringHandshakeIsSentAtOnce) {
   const auto sourceId = addSource(*queue);
   queue->noMoreSources();
   std::weak_ptr<UcxExchangeSource> source;
+  uint32_t channelId{0};
   {
     auto created = UcxExchangeSource::create(
-        "closedConsumer",
-        fmt::format(
-            "http://127.0.0.1:{}/v1/task/{}/results/0",
-            port - UcxExchangeSource::kListenerPortOffset,
-            taskId),
-        queue,
-        sourceId);
+        "closedConsumer", producerUrl(port, taskId), queue, sourceId);
     source = created;
-    ASSERT_EQ(
-        peer->waitForHandshake(std::chrono::seconds(3)).size(),
-        sizeof(HandshakeMsg));
+    const auto handshake = peer->waitForHandshake(std::chrono::seconds(3));
+    ASSERT_EQ(handshake.size(), sizeof(HandshakeMsg));
+    channelId = channelIdOf(handshake);
     // As UcxExchangeClient::close() does.
     ASSERT_THAT(queue->close(), testing::ElementsAre(sourceId));
     created->close();
@@ -4082,9 +4946,23 @@ TEST_F(UcxExchangeFocusedTest, closeDuringHandshakeIsSentAtOnce) {
   EXPECT_EQ(
       decodeControlMessage(bytes.data(), bytes.size()),
       (std::variant<PartitionKey, std::string>{key}));
+  // The source drains until the acknowledgement.
+  EXPECT_FALSE(waitUntil(
+      [&]() { return source.expired(); }, std::chrono::milliseconds(300)));
+
+  const HandshakeResponse response{};
+  ASSERT_EQ(
+      peer->sendTag(
+          getHandshakeResponseTag(channelId),
+          &response,
+          sizeof(response),
+          std::chrono::seconds(3)),
+      UCS_OK);
+  ASSERT_EQ(sendCleanEnd(*peer, getMetadataTag(channelId, 0)), UCS_OK);
   EXPECT_TRUE(waitUntil(
       [&]() { return source.expired(); }, std::chrono::milliseconds(3'000)));
   EXPECT_EQ(queue->sourceState(sourceId), SourceState::kReleased);
+  EXPECT_TRUE(isAtCleanEnd(*queue));
 }
 
 // A source closed before it connected connects only to send the close message,
@@ -4125,16 +5003,71 @@ TEST_F(UcxExchangeFocusedTest, closedSourceSendsOnlyTheClose) {
   EXPECT_EQ(queue->sourceState(sourceId), SourceState::kReleased);
 }
 
+// A source closed before it connected sent no handshake, so no server will
+// acknowledge its close: it does not drain, and cleans up once it sent the
+// close. Debug only: the test reads the drainEnded test value.
+// closedSourceSendsOnlyTheClose covers the behavior in Release: there the
+// source is destroyed although the producer sends no acknowledgement.
+DEBUG_ONLY_TEST_F(
+    UcxExchangeFocusedTest,
+    closeOfUnconnectedSourceDoesNotDrain) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  DrainRecorder drains;
+  const auto taskId = getUniqueTaskPrefix() + "unconnectedClose";
+  const auto port = exec::test::Ports::findFreePort();
+  auto peer = FakeUcxPeer::listen(port);
+  auto queue = std::make_shared<UcxExchangeQueue>(1);
+  const auto sourceId = addSource(*queue);
+  queue->noMoreSources();
+  ASSERT_THAT(queue->close(), testing::ElementsAre(sourceId));
+  const auto url = producerUrl(port, taskId);
+  std::weak_ptr<UcxExchangeSource> source;
+  // Closed on the Communicator thread, so that the source is still in Created
+  // when it first runs.
+  ASSERT_TRUE(runOnCommunicator([&source, queue, sourceId, url] {
+    auto created =
+        UcxExchangeSource::create("closedConsumer", url, queue, sourceId);
+    created->close();
+    source = created;
+  }));
+
+  EXPECT_EQ(
+      peer->receiveTag(
+              getCloseTag(), kMaxControlMessageSize, std::chrono::seconds(3))
+          .first,
+      UCS_OK);
+  EXPECT_TRUE(waitUntil(
+      [&]() { return source.expired(); }, std::chrono::milliseconds(3'000)));
+  EXPECT_THAT(drains.results(), testing::IsEmpty());
+}
+
 // A source closed while its handshake send is stalled, because the producer's
-// worker has not accepted the connection yet, sends the close message at once
-// and ends. The close reaches the producer once it accepts, and so does the
-// handshake: UCP cannot cancel a send, so the source keeps its buffers until
-// UCP sent it.
+// worker has not accepted the connection yet, sends the close message at once.
+// The close reaches the producer once it accepts, and so does the handshake:
+// UCP cannot cancel a send. The source drains its channel meanwhile: it
+// receives the producer's response to the handshake, and then the end message
+// that acknowledges the close, and is destroyed only then.
 TEST_F(
     UcxExchangeFocusedTest,
-    terminalMetadataCloseDuringStalledHandshakeSend) {
+    closeDuringStalledHandshakeDrainsResponseAndAck) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
   for (const bool errorHandling : {false, true}) {
     SCOPED_TRACE(errorHandling);
+    DrainRecorder drains;
     // Declared before the worker, whose receiver callback adds to it.
     std::vector<std::vector<uint8_t>> handshakes;
     auto context =
@@ -4188,11 +5121,10 @@ TEST_F(
     if (auto active = source.lock()) {
       active->close();
     }
-    // The source ends while its handshake send is still stalled. A source
-    // that waited for the send would never end while the send stalls, so 3 s,
-    // as the other waits on the Communicator loop, separates the two.
-    EXPECT_TRUE(waitUntil(
-        [&]() { return source.expired(); }, std::chrono::milliseconds(3'000)));
+    // The source drains while its handshake send stalls.
+    EXPECT_FALSE(waitUntil(
+        [&]() { return source.expired(); }, std::chrono::milliseconds(300)));
+    EXPECT_THAT(drains.results(), testing::IsEmpty());
 
     captureHandshakes(*worker, handshakes);
     auto peer = listener->endpointBuilder(connectionRequest)
@@ -4219,9 +5151,266 @@ TEST_F(
         (std::variant<PartitionKey, std::string>{key}));
     ASSERT_THAT(handshakes, testing::SizeIs(1));
     EXPECT_EQ(handshakeTaskId(handshakes[0]), taskId);
+
+    // As a server that the handshake creates after the close does: the
+    // response, then the acknowledgement on the first metadata tag.
+    const auto channelId = channelIdOf(handshakes[0]);
+    auto response = std::make_shared<HandshakeResponse>();
+    auto responseSend = peer->tagSendBuilder(
+                                response.get(),
+                                sizeof(*response),
+                                ucxx::Tag{getHandshakeResponseTag(channelId)})
+                            .callbackData(response)
+                            .build();
+    auto [endMessage, endSize] = serializeEndMessage(ChannelOutcome::clean());
+    auto endSend = peer->tagSendBuilder(
+                           endMessage.get(),
+                           endSize,
+                           ucxx::Tag{getMetadataTag(channelId, 0)})
+                       .callbackData(endMessage)
+                       .build();
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while ((!responseSend->isCompleted() || !endSend->isCompleted() ||
+            !source.expired()) &&
+           std::chrono::steady_clock::now() < deadline) {
+      worker->progress();
+    }
+    EXPECT_EQ(responseSend->getStatus(), UCS_OK);
+    EXPECT_EQ(endSend->getStatus(), UCS_OK);
+    EXPECT_TRUE(source.expired());
+#ifndef NDEBUG
+    const auto results = drains.results();
+    ASSERT_THAT(results, testing::SizeIs(1));
+    EXPECT_TRUE(results[0].acknowledged);
+    EXPECT_EQ(results[0].numDroppedChunks, 0);
+#endif
     EXPECT_EQ(queue->sourceState(sourceId), SourceState::kReleased);
     closeConnection(port, *peer);
   }
+}
+
+// A producer that rejects the handshake of a source that closed during the
+// handshake creates no server, so nothing will acknowledge the close. The
+// drain ends at once, unacknowledged, rather than wait for its deadline, and
+// the consumer, which closed, does not fail.
+TEST_F(UcxExchangeFocusedTest, rejectedHandshakeEndsTheDrain) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  const auto taskPrefix = getUniqueTaskPrefix();
+  for (const auto status :
+       {HandshakeStatus::kVersionMismatch,
+        HandshakeStatus::kMalformedHandshake}) {
+    SCOPED_TRACE(static_cast<int>(status));
+    DrainRecorder drains;
+    auto session = startFakeProducerSession(
+        taskPrefix + "rejected" + std::to_string(static_cast<int>(status)),
+        /*accept=*/false);
+    ASSERT_NE(session, nullptr);
+    ASSERT_TRUE(closeSource(*session));
+    // The source drains, waiting for the response.
+    EXPECT_FALSE(waitUntil(
+        [&]() { return session->source.expired(); },
+        std::chrono::milliseconds(300)));
+    EXPECT_THAT(drains.results(), testing::IsEmpty());
+
+    HandshakeResponse response{};
+    response.status = status;
+    ASSERT_EQ(
+        session->peer->sendTag(
+            getHandshakeResponseTag(session->channelId),
+            &response,
+            sizeof(response),
+            std::chrono::seconds(3)),
+        UCS_OK);
+    // The drain deadline is 30 s.
+    EXPECT_TRUE(waitUntil(
+        [&]() { return session->source.expired(); },
+        std::chrono::milliseconds(3'000)));
+#ifndef NDEBUG
+    const auto results = drains.results();
+    ASSERT_THAT(results, testing::SizeIs(1));
+    EXPECT_FALSE(results[0].acknowledged);
+    EXPECT_EQ(results[0].numDroppedChunks, 0);
+#endif
+    EXPECT_EQ(
+        session->queue->sourceState(session->sourceId), SourceState::kReleased);
+    EXPECT_TRUE(isAtCleanEnd(*session->queue));
+  }
+}
+
+// A drain ends, unacknowledged, when the consumer's endpoint closes, since no
+// message can arrive then. The consumer, which closed, does not fail.
+TEST_F(UcxExchangeFocusedTest, drainEndsOnEndpointClose) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  DrainRecorder drains;
+  auto session = startFakeProducerSession(
+      getUniqueTaskPrefix() + "drainEndpointClose", /*accept=*/true);
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(closeSource(*session));
+  // The source drains, waiting for a message.
+  EXPECT_FALSE(waitUntil(
+      [&]() { return session->source.expired(); },
+      std::chrono::milliseconds(300)));
+  EXPECT_THAT(drains.results(), testing::IsEmpty());
+
+  // Close the consumer's connection to the producer the way a dead peer does.
+  std::shared_ptr<EndpointRef> endpoint;
+  const auto port = session->port;
+  ASSERT_TRUE(runOnCommunicator([&endpoint, port] {
+    auto communicator = Communicator::getInstance();
+    endpoint =
+        communicator->assocEndpointRef(nullptr, HostPort{"127.0.0.1", port});
+    if (endpoint != nullptr) {
+      communicator->deferEndpointCleanup(endpoint);
+    }
+  }));
+  ASSERT_NE(endpoint, nullptr);
+
+  // The drain deadline is 30 s.
+  EXPECT_TRUE(waitUntil(
+      [&]() { return session->source.expired(); },
+      std::chrono::milliseconds(3'000)));
+#ifndef NDEBUG
+  const auto results = drains.results();
+  ASSERT_THAT(results, testing::SizeIs(1));
+  EXPECT_FALSE(results[0].acknowledged);
+#endif
+  EXPECT_EQ(
+      session->queue->sourceState(session->sourceId), SourceState::kReleased);
+  EXPECT_TRUE(isAtCleanEnd(*session->queue));
+}
+
+// A producer that never acknowledges the close, such as one whose worker
+// hangs, cannot keep the closed source forever: the drain ends after the
+// handshake timeout, unacknowledged, and cancels the receive it posted. The
+// consumer does not wait for the drain.
+TEST_F(UcxExchangeFocusedTest, drainEndsAfterTimeout) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto previousTimeout = config.exchangeHandshakeTimeoutMs;
+  SCOPE_EXIT {
+    config.exchangeHandshakeTimeoutMs = previousTimeout;
+  };
+  config.exchangeHandshakeTimeoutMs = 500;
+
+  DrainRecorder drains;
+  auto session = startFakeProducerSession(
+      getUniqueTaskPrefix() + "drainTimeout", /*accept=*/true);
+  ASSERT_NE(session, nullptr);
+  const auto closeTime = std::chrono::steady_clock::now();
+  ASSERT_TRUE(closeSource(*session));
+  // The consumer is at its end while the source drains.
+  EXPECT_TRUE(isAtCleanEnd(*session->queue));
+  EXPECT_FALSE(session->source.expired());
+
+  EXPECT_TRUE(waitUntil(
+      [&]() { return session->source.expired(); },
+      std::chrono::milliseconds(3'000)));
+  EXPECT_GE(
+      std::chrono::steady_clock::now() - closeTime,
+      std::chrono::milliseconds(500));
+#ifndef NDEBUG
+  const auto results = drains.results();
+  ASSERT_THAT(results, testing::SizeIs(1));
+  EXPECT_FALSE(results[0].acknowledged);
+  EXPECT_EQ(results[0].numDroppedChunks, 0);
+  EXPECT_GE(*drains.firstEndTime() - closeTime, std::chrono::milliseconds(500));
+#endif
+  EXPECT_TRUE(isAtCleanEnd(*session->queue));
+
+  // A synchronous send completes only once a receive matched it. The drain
+  // cancelled its receive of the first metadata message, so none does.
+  const auto [endMessage, endSize] =
+      serializeEndMessage(ChannelOutcome::clean());
+  EXPECT_EQ(
+      session->peer->sendTagSync(
+          getMetadataTag(session->channelId, 0),
+          endMessage.get(),
+          endSize,
+          std::chrono::milliseconds(500)),
+      UCS_ERR_TIMED_OUT);
+}
+
+// The drain deadline can pass while the acknowledgement arrives. The
+// acknowledgement ends the drain, and the deadline then does nothing: the
+// drain ends once, and the source sends no second close. Debug only: a test
+// value holds the deadline until the acknowledgement arrived.
+DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, drainTimeoutAfterAckDoesNothing) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto previousTimeout = config.exchangeHandshakeTimeoutMs;
+  SCOPE_EXIT {
+    config.exchangeHandshakeTimeoutMs = previousTimeout;
+  };
+  config.exchangeHandshakeTimeoutMs = 500;
+
+  DrainRecorder drains;
+  auto session = startFakeProducerSession(
+      getUniqueTaskPrefix() + "drainTimeoutAfterAck", /*accept=*/true);
+  ASSERT_NE(session, nullptr);
+  const auto* target = session->source.lock().get();
+  std::atomic<bool> deadlineHeld{false};
+  std::atomic<ucs_status_t> ackStatus{UCS_INPROGRESS};
+  // Runs on the timer's thread once the deadline passed, with the drain still
+  // on. Sends the acknowledgement and lets the deadline act only once it ended
+  // the drain.
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::UcxExchangeSource::drainDeadline",
+      std::function<void(UcxExchangeSource*)>([&](UcxExchangeSource* source) {
+        if (source != target || deadlineHeld.exchange(true)) {
+          return;
+        }
+        ackStatus =
+            sendCleanEnd(*session->peer, getMetadataTag(session->channelId, 0));
+        drains.waitFor(1, std::chrono::milliseconds(3'000));
+      }));
+  ASSERT_TRUE(closeSource(*session));
+
+  ASSERT_TRUE(waitUntil(
+      [&]() { return session->source.expired(); },
+      std::chrono::milliseconds(3'000)));
+  EXPECT_TRUE(deadlineHeld.load());
+  EXPECT_EQ(ackStatus.load(), UCS_OK);
+  // The source requeued by the deadline has run.
+  ASSERT_TRUE(runOnCommunicator([] {}));
+  const auto results = drains.results();
+  ASSERT_THAT(results, testing::SizeIs(1));
+  EXPECT_TRUE(results[0].acknowledged);
+  EXPECT_EQ(
+      session->peer
+          ->receiveTag(
+              getCloseTag(),
+              kMaxControlMessageSize,
+              std::chrono::milliseconds(300))
+          .first,
+      UCS_ERR_TIMED_OUT);
 }
 
 // A source whose handshake send stalls, because the producer's worker does not
@@ -4358,8 +5547,9 @@ TEST_F(UcxExchangeFocusedTest, terminalMetadataCloseBeforeRemoteTaskAdded) {
 }
 
 // A close message that arrives before the producer initializes its output
-// Releases the destination of the Pending output queue. The server stops, and
-// the producer finishes once it initializes and its drivers finish.
+// Releases the destination of the Pending output queue. The server
+// acknowledges the close and stops, and the producer finishes once it
+// initializes and its drivers finish.
 TEST_F(UcxExchangeFocusedTest, terminalMetadataCancellationBeforeTaskInit) {
   if (!isRendezvousOnly()) {
     GTEST_SKIP() << "Requires UCX_RNDV_THRESH=0";
@@ -4373,6 +5563,8 @@ TEST_F(UcxExchangeFocusedTest, terminalMetadataCancellationBeforeTaskInit) {
 
   ASSERT_FALSE(session->server.expired());
   sendCloseMessage(session);
+  postTerminalMetadataReceive(session);
+  EXPECT_TRUE(waitForTerminalReceive(session));
   EXPECT_TRUE(waitForServerDestroyed(session->server));
   EXPECT_EQ(destinationState(session->taskId), DestinationState::kReleased);
 
@@ -4457,9 +5649,9 @@ DEBUG_ONLY_TEST_F(
 // A close message handled before the handshake, while the output queue is
 // Active and no server exists yet, Releases the destination: a close goes to
 // the output queue, not to a server. The server that the handshake then creates
-// binds to the Released destination and stops without sending anything, and
-// the producer finishes once its drivers do.
-TEST_F(UcxExchangeFocusedTest, closeBeforeHandshakeStopsServer) {
+// binds to the Released destination and acknowledges the close at once, after
+// the handshake response. The producer finishes once its drivers do.
+TEST_F(UcxExchangeFocusedTest, serverCreatedAfterCloseAcknowledgesAtOnce) {
   const auto taskId = getUniqueTaskPrefix() + "closeBeforeHandshake";
   const PartitionKey key{taskId, 0};
   auto task = makeProducerTask(taskId, pool_.get());
@@ -4491,39 +5683,14 @@ TEST_F(UcxExchangeFocusedTest, closeBeforeHandshakeStopsServer) {
 
   // The fake consumer has its own worker, so any channel ID is unique there.
   constexpr uint32_t kChannelId{42};
-  HandshakeMsg handshake{};
-  handshake.channelId = kChannelId;
-  std::memcpy(
-      handshake.taskId,
-      taskId.data(),
-      std::min(taskId.size(), sizeof(handshake.taskId) - 1));
-  handshake.destination = 0;
-  peer->sendAm(&handshake, sizeof(handshake), Communicator::kAmCallbackId);
-  const auto [status, bytes] = peer->receiveTag(
-      getHandshakeResponseTag(kChannelId),
-      sizeof(HandshakeResponse),
-      std::chrono::seconds(3));
-  ASSERT_EQ(status, UCS_OK);
-  std::array<uint8_t, sizeof(HandshakeResponse)> responseBytes{};
-  std::memcpy(responseBytes.data(), bytes.data(), responseBytes.size());
-  EXPECT_EQ(
-      decodeHandshakeResponse(responseBytes).status,
-      HandshakeStatus::kAccepted);
+  ASSERT_EQ(handshake(*peer, taskId, kChannelId), HandshakeStatus::kAccepted);
+  EXPECT_TRUE(receiveCleanEnd(*peer, getMetadataTag(kChannelId, 0)));
 
   queueManager()->noMoreData(taskId);
   EXPECT_TRUE(waitForOutputFinished(taskId));
   EXPECT_TRUE(
       exec::test::TaskMonitor::waitForStateChange(
           *task, TaskState::kFinished, 3'000'000));
-  // A server that got its destination's end, rather than kStop, would send it
-  // now.
-  EXPECT_EQ(
-      peer->receiveTag(
-              getMetadataTag(kChannelId, 0),
-              kMaxMetaBufSize,
-              std::chrono::milliseconds(500))
-          .first,
-      UCS_ERR_TIMED_OUT);
   // A removed output queue whose Task is gone is droppable only once no server
   // is bound to it.
   queueManager()->removeTask(taskId);
@@ -4536,8 +5703,9 @@ TEST_F(UcxExchangeFocusedTest, closeBeforeHandshakeStopsServer) {
 // The close message, a tagged send, can arrive before the handshake, an active
 // message, and before the producer's worker knows the task. It then leaves a
 // Pending output queue with the destination Released. The server that the
-// handshake creates binds to it and stops, and once the producer initializes,
-// it finishes without sending anything to the gone consumer.
+// handshake creates binds to it, acknowledges the close at once and stops, and
+// once the producer initializes, it finishes without sending anything else to
+// the consumer that closed.
 TEST_F(UcxExchangeFocusedTest, closeBeforeHandshakeArrivesStopsServer) {
   const auto taskId = getUniqueTaskPrefix() + "closeBeforeHandshakeArrives";
   const PartitionKey key{taskId, 0};
@@ -4563,19 +5731,8 @@ TEST_F(UcxExchangeFocusedTest, closeBeforeHandshakeArrivesStopsServer) {
 
   // The fake consumer has its own worker, so any channel ID is unique there.
   constexpr uint32_t kChannelId{42};
-  HandshakeMsg handshake{};
-  handshake.channelId = kChannelId;
-  std::memcpy(
-      handshake.taskId,
-      taskId.data(),
-      std::min(taskId.size(), sizeof(handshake.taskId) - 1));
-  handshake.destination = 0;
-  peer->sendAm(&handshake, sizeof(handshake), Communicator::kAmCallbackId);
-  const auto [status, bytes] = peer->receiveTag(
-      getHandshakeResponseTag(kChannelId),
-      sizeof(HandshakeResponse),
-      std::chrono::seconds(3));
-  ASSERT_EQ(status, UCS_OK);
+  ASSERT_EQ(handshake(*peer, taskId, kChannelId), HandshakeStatus::kAccepted);
+  EXPECT_TRUE(receiveCleanEnd(*peer, getMetadataTag(kChannelId, 0)));
 
   queueManager()->initializeTask(
       task,
@@ -4587,11 +5744,11 @@ TEST_F(UcxExchangeFocusedTest, closeBeforeHandshakeArrivesStopsServer) {
   EXPECT_TRUE(
       exec::test::TaskMonitor::waitForStateChange(
           *task, TaskState::kFinished, 3'000'000));
-  // A server that got its destination's end, rather than kStop, would send it
-  // now.
+  // The end that the initialized producer decides is not sent after the
+  // acknowledgement.
   EXPECT_EQ(
       peer->receiveTag(
-              getMetadataTag(kChannelId, 0),
+              getMetadataTag(kChannelId, 1),
               kMaxMetaBufSize,
               std::chrono::milliseconds(500))
           .first,

@@ -667,6 +667,16 @@ DestinationState UcxOutputQueue::destinationState(int destination) {
   return slot != nullptr ? slot->state : DestinationState::kUnpublished;
 }
 
+ChannelOutcome UcxOutputQueue::releasedOutcome(int destination) {
+  std::lock_guard<std::mutex> l(mutex_);
+  const auto* slot = findDestinationLocked(destination);
+  if (slot == nullptr) {
+    return ChannelOutcome::clean();
+  }
+  VELOX_DCHECK_EQ(slot->state, DestinationState::kReleased);
+  return slot->outcome != nullptr ? *slot->outcome : ChannelOutcome::clean();
+}
+
 void UcxOutputQueue::updateNumDrivers(uint32_t newNumDrivers) {
   bool isNoMoreDrivers{false};
   {

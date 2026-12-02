@@ -1981,9 +1981,9 @@ TEST_F(UcxOutputQueueManagerTest, releasingGoneConsumerDeletesItsResults) {
 
 // A close can arrive before the producer's worker knows the task, also before
 // the handshake that names the same destination. It then creates a Pending
-// output queue with the destination Released, whose server stops at once. The
-// producer that initializes later claims the output queue and finishes without
-// that consumer.
+// output queue with the destination Released, whose server gets a kStop step
+// at once. The producer that initializes later claims the output queue and
+// finishes without that consumer.
 TEST_F(UcxOutputQueueManagerTest, closeOfUnknownTaskCreatesPendingQueue) {
   const std::string taskId = "closeOfUnknownTask";
   queueManager_ = std::make_shared<UcxOutputQueueManager>();

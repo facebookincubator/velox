@@ -39,7 +39,8 @@ class UcxExchangeServer
     : public CommElement,
       public std::enable_shared_from_this<UcxExchangeServer> {
  public:
-  // Public for logging and the VELOX_DEFINE_EMBEDDED_ENUM_NAME names map.
+  // Public for logging, the VELOX_DEFINE_EMBEDDED_ENUM_NAME names map and
+  // tests, which check getState().
   enum class ServerState : uint32_t {
     Created,
     ReadyToTransfer,
@@ -98,6 +99,12 @@ class UcxExchangeServer
     return isIntraNodeTransfer_;
   }
 
+  /// Returns the state of this server. Public for tests, which wait for a
+  /// server to reach a state.
+  ServerState getState() const {
+    return state_.load(std::memory_order_seq_cst);
+  }
+
  private:
   explicit UcxExchangeServer(
       const std::shared_ptr<Communicator> communicator,
@@ -125,6 +132,26 @@ class UcxExchangeServer
   // by process() with no lock held.
   void onSendFailed(ucs_status_t status);
 
+  // Returns true if the endpoint to the consumer is open.
+  bool isEndpointAlive() const;
+
+  // Acts once on the Release of the destination: by the consumer's close, a
+  // lost handshake response, the deletion of its results, or an error. On the
+  // UCX path with a live endpoint, the server lets the sends in flight
+  // complete, and then sends the end message with the outcome that the output
+  // queue decided. After a consumer's close, that end message acknowledges
+  // the close, and the consumer drains its channel up to it. An intra-node
+  // server, a server that is Done, and one whose endpoint is not alive close
+  // at once. Returns false if the server closed. Called by process() with no
+  // lock held.
+  bool onDestinationReleased();
+
+  // Frees the chunk taken but not sent, and makes the end message the next
+  // send, with the outcome that the output queue decided for the Released
+  // destination: clean after a consumer's close, the producer's error after a
+  // Release with an error. Called with no lock held.
+  void prepareCloseAck();
+
   // Releases the destination as for a send that failed while the endpoint
   // stayed open, and fails the producer task with an error that names
   // 'reason' if the output queue decides one. Called with no lock held.
@@ -138,11 +165,6 @@ class UcxExchangeServer
   // sequential consistency. Logs transitions at VLOG(2).
   // @param newState the new state of the UcxExchangeServer.
   void setState(ServerState newState);
-
-  // @brief Returns the state.
-  ServerState getState() {
-    return state_.load(std::memory_order_seq_cst);
-  }
 
   const PartitionKey partitionKey_;
 
@@ -171,8 +193,15 @@ class UcxExchangeServer
 
   // Set when the destination was Released, by a kStop step or the output
   // queue's onReleased callback, either of which may run on any thread.
-  // process() then stops; close() leaves the sends in flight to complete.
+  // process() then sends the end message or closes, and a step that arrives
+  // later is dropped; close() leaves the sends in flight to complete.
   std::atomic<bool> released_{false};
+
+  // True once process() acted on 'released_' by preparing the end message,
+  // which acknowledges a consumer's close or carries the error of the Release:
+  // it is the next send, or follows the sends in flight. A second Release or
+  // close message changes nothing. Touched on the Communicator thread only.
+  bool acknowledgingClose_{false};
 
   // The current sends: the metadata or end message, and the chunk's data. A
   // null 'dataContext_' while WaitingForSendComplete means the end message is

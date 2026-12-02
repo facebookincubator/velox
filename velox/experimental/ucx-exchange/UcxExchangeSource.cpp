@@ -66,9 +66,21 @@ receiverStateNames() {
           {UcxExchangeSource::ReceiverState::WaitingForData, "WaitingForData"},
           {UcxExchangeSource::ReceiverState::WaitingForIntraNodeData,
            "WaitingForIntraNodeData"},
+          {UcxExchangeSource::ReceiverState::DrainingHandshakeResponse,
+           "DrainingHandshakeResponse"},
+          {UcxExchangeSource::ReceiverState::DrainingMetadata,
+           "DrainingMetadata"},
+          {UcxExchangeSource::ReceiverState::DrainingData, "DrainingData"},
           {UcxExchangeSource::ReceiverState::Done, "Done"},
       };
   return kNames;
+}
+
+// Returns true if a source in 'state' drains the channel that it closed.
+bool isDraining(UcxExchangeSource::ReceiverState state) {
+  return state == UcxExchangeSource::ReceiverState::DrainingHandshakeResponse ||
+      state == UcxExchangeSource::ReceiverState::DrainingMetadata ||
+      state == UcxExchangeSource::ReceiverState::DrainingData;
 }
 
 // A failed receive of the HandshakeResponse, both when the post fails and when
@@ -231,7 +243,7 @@ void UcxExchangeSource::process() {
         // REMOTE EXCHANGE: Use UCXX for metadata and data
         setStateIf(
             ReceiverState::ReadyToReceive, ReceiverState::WaitingForMetadata);
-        getMetadata();
+        getMetadata(ReceiverState::WaitingForMetadata);
       }
     } break;
     case ReceiverState::WaitingForMetadata:
@@ -244,6 +256,10 @@ void UcxExchangeSource::process() {
       // Poll for intra-node transfer data
       waitForIntraNodeData();
       break;
+    case ReceiverState::DrainingHandshakeResponse:
+    case ReceiverState::DrainingMetadata:
+    case ReceiverState::DrainingData:
+      VELOX_UNREACHABLE("Only a closed source drains its channel");
     case ReceiverState::Done:
       // The source may have ended after the consumer closed, and before
       // close() reached it.
@@ -260,7 +276,7 @@ void UcxExchangeSource::processClosed() {
       // Connects only to send the close message: the producer's destination
       // for this source may be published and wait for a reader. A failed
       // connect ends the source, and the queue ignores the error of a Released
-      // source.
+      // source. No handshake was sent, so no server acknowledges the close.
       if (!connect()) {
         return;
       }
@@ -274,7 +290,8 @@ void UcxExchangeSource::processClosed() {
       // close, or not at all. The close goes to the producer task's output
       // queue, which the producer's worker creates if it does not know the
       // task yet, and releases the destination whether or not a server exists.
-      // A server that the handshake creates later stops without sending.
+      // A server that the handshake creates later sends its response and then
+      // the end message that acknowledges the close.
       VLOG(1) << toString()
               << " closed during the handshake, sending the close";
       [[fallthrough]];
@@ -283,18 +300,197 @@ void UcxExchangeSource::processClosed() {
     case ReceiverState::WaitingForData:
     case ReceiverState::WaitingForIntraNodeData:
       // The channel has not ended.
-      sendClose();
-      setState(ReceiverState::Done);
-      cleanUp();
+      if (isIntraNodeTransfer_) {
+        // An intra-node server stops without an end message, and nothing of
+        // the source is posted in UCX.
+        sendClose();
+        setState(ReceiverState::Done);
+        cleanUp();
+        return;
+      }
+      startDrain();
+      postDrainReceive();
+      return;
+    case ReceiverState::DrainingHandshakeResponse:
+    case ReceiverState::DrainingMetadata:
+    case ReceiverState::DrainingData:
+      if (drainDeadlineExpired_.load(std::memory_order_acquire)) {
+        LOG(WARNING)
+            << toString() << " got no acknowledgement of its close within "
+            << cudf_velox::CudfConfig::getInstance().exchangeHandshakeTimeoutMs
+            << " ms, ending its drain";
+        endDrain(/*acknowledged=*/false);
+        return;
+      }
+      postDrainReceive();
       return;
     case ReceiverState::Done:
+      if (cleanedUp_) {
+        // The source sent its close already, as after its drain, and a late
+        // requeue, such as by the drain deadline, sends nothing.
+        return;
+      }
       // The source ended after the exchange queue decided that it tells the
-      // server, as when a receive failed in between.
+      // server, as when a receive failed in between. Its receives failed or
+      // its end arrived, so there is nothing to drain.
       sendCloseIfOwed();
       cleanUp();
       return;
   }
   VELOX_UNREACHABLE();
+}
+
+void UcxExchangeSource::startDrain() {
+  sendClose();
+  ReceiverState drainingState{ReceiverState::Done};
+  switch (getState()) {
+    case ReceiverState::WaitingForHandshakeComplete:
+    case ReceiverState::WaitingForHandshakeResponse:
+      drainingState = ReceiverState::DrainingHandshakeResponse;
+      break;
+    case ReceiverState::ReadyToReceive:
+    case ReceiverState::WaitingForMetadata:
+      drainingState = ReceiverState::DrainingMetadata;
+      break;
+    case ReceiverState::WaitingForData:
+      drainingState = ReceiverState::DrainingData;
+      break;
+    default:
+      VELOX_UNREACHABLE(
+          "A source cannot start to drain in state {}", toName(getState()));
+  }
+  VLOG(1) << toString()
+          << " drains its channel until the producer acknowledges the close";
+  setState(drainingState);
+  startTimer([](const std::shared_ptr<UcxExchangeSource>& self) {
+    if (!isDraining(self->getState())) {
+      return;
+    }
+    common::testutil::TestValue::adjust(
+        "facebook::velox::ucx_exchange::UcxExchangeSource::drainDeadline",
+        self.get());
+    self->drainDeadlineExpired_.store(true, std::memory_order_release);
+    self->communicator_->addToWorkQueue(self);
+  });
+}
+
+void UcxExchangeSource::postDrainReceive() {
+  switch (getState()) {
+    case ReceiverState::DrainingHandshakeResponse:
+      // Posts the receive once.
+      receiveHandshakeResponse();
+      return;
+    case ReceiverState::DrainingMetadata:
+      if (request_ == nullptr || request_->isCompleted()) {
+        getMetadata(ReceiverState::DrainingMetadata);
+      }
+      return;
+    case ReceiverState::DrainingData:
+      if (request_ == nullptr || request_->isCompleted()) {
+        const uint64_t dataTag = getDataTag(channelId_, sequenceNumber_);
+        VLOG(3) << toString() << " dropping the data of chunk "
+                << sequenceNumber_ << " using tag: " << std::hex << dataTag
+                << std::dec;
+        communicator_->deferRequestCleanup(std::move(request_));
+        // A receive of 0 bytes: UCX completes it without moving the data, and
+        // completes the producer's send too.
+        request_ = endpointRef_->endpoint_
+                       ->tagRecvBuilder(
+                           nullptr, 0, ucxx::Tag{dataTag}, ucxx::TagMaskFull)
+                       .callbackFunction(
+                           completionCallback(&UcxExchangeSource::onData))
+                       .build();
+      }
+      return;
+    default:
+      // The drain ended inside a post.
+      return;
+  }
+}
+
+void UcxExchangeSource::drainHandshakeResponse(
+    ucs_status_t status,
+    const std::shared_ptr<void>& arg) {
+  if (status != UCS_OK) {
+    VLOG(1) << toString() << " failed to receive the HandshakeResponse: "
+            << ucs_status_string(status);
+    endDrain(/*acknowledged=*/false);
+    return;
+  }
+  const auto response = decodeHandshakeResponse(
+      *std::static_pointer_cast<std::array<uint8_t, sizeof(HandshakeResponse)>>(
+          arg));
+  if (response.status != HandshakeStatus::kAccepted ||
+      response.protocolVersion != kProtocolVersion) {
+    VLOG(1) << toString() << " producer rejected the handshake";
+    endDrain(/*acknowledged=*/false);
+    return;
+  }
+  if (response.isIntraNodeTransfer) {
+    // An intra-node server stops without an end message.
+    endDrain(/*acknowledged=*/false);
+    return;
+  }
+  setState(ReceiverState::DrainingMetadata);
+  communicator_->addToWorkQueue(getSelfPtr());
+}
+
+void UcxExchangeSource::drainMetadata(
+    ucs_status_t status,
+    const std::shared_ptr<void>& arg) {
+  if (status != UCS_OK) {
+    VLOG(1) << toString() << " failed to receive a message to drain: "
+            << ucs_status_string(status);
+    endDrain(/*acknowledged=*/false);
+    return;
+  }
+  const auto& buffer = *std::static_pointer_cast<std::vector<uint8_t>>(arg);
+  ProducerMessage message;
+  std::optional<std::string> decodeError;
+  try {
+    message = decodeProducerMessage(buffer.data(), kMaxMetaBufSize);
+  } catch (...) {
+    decodeError = exceptionMessage(std::current_exception());
+  }
+  if (decodeError.has_value()) {
+    VLOG(1) << toString()
+            << " cannot decode a message to drain: " << *decodeError;
+    endDrain(/*acknowledged=*/false);
+    return;
+  }
+  if (std::holds_alternative<ChannelOutcome>(message)) {
+    // The end message acknowledges the close whatever its outcome: a server
+    // whose destination was Released with an error sends that error.
+    endDrain(/*acknowledged=*/true);
+    return;
+  }
+  setState(ReceiverState::DrainingData);
+  communicator_->addToWorkQueue(getSelfPtr());
+}
+
+void UcxExchangeSource::drainData(ucs_status_t status) {
+  if (status != UCS_OK && status != UCS_ERR_MESSAGE_TRUNCATED) {
+    VLOG(1) << toString() << " failed to drop the data of chunk "
+            << sequenceNumber_ << ": " << ucs_status_string(status);
+    endDrain(/*acknowledged=*/false);
+    return;
+  }
+  ++numDroppedChunks_;
+  ++sequenceNumber_;
+  setState(ReceiverState::DrainingMetadata);
+  communicator_->addToWorkQueue(getSelfPtr());
+}
+
+void UcxExchangeSource::endDrain(bool acknowledged) {
+  VLOG(1) << toString() << " ends its drain "
+          << (acknowledged ? "acknowledged" : "unacknowledged")
+          << " after dropping " << numDroppedChunks_ << " chunks";
+  DrainResult result{
+      .numDroppedChunks = numDroppedChunks_, .acknowledged = acknowledged};
+  common::testutil::TestValue::adjust(
+      "facebook::velox::ucx_exchange::UcxExchangeSource::drainEnded", &result);
+  setState(ReceiverState::Done);
+  cleanUp();
 }
 
 ucxx::RequestCallbackUserFunction UcxExchangeSource::completionCallback(
@@ -368,6 +564,10 @@ void UcxExchangeSource::sendCloseIfOwed() {
 }
 
 void UcxExchangeSource::cleanUp() {
+  if (cleanedUp_) {
+    return;
+  }
+  cleanedUp_ = true;
   // The unregister below may drop the last reference. Hold one to the end, so
   // that the object is not destroyed in the middle of this function. Empty if
   // no shared_ptr owns the object.
@@ -506,6 +706,13 @@ void UcxExchangeSource::enqueue(PackedTableWithStreamPtr data) {
 }
 
 void UcxExchangeSource::end(ChannelOutcome outcome) {
+  if (isDraining(getState())) {
+    // The exchange queue Released the source when the consumer closed, so the
+    // outcome decides nothing.
+    VLOG(1) << toString() << " drain ends: " << outcome.kind;
+    endDrain(/*acknowledged=*/false);
+    return;
+  }
   // The queue logs the error if it decides it.
   VLOG(3) << toString() << " ends: " << outcome.kind;
   queue_->end(sourceId_, std::move(outcome));
@@ -587,25 +794,8 @@ void UcxExchangeSource::sendHandshake() {
 }
 
 void UcxExchangeSource::startHandshakeTimer() {
-  handshakeTimeout_ = std::chrono::milliseconds(
-      cudf_velox::CudfConfig::getInstance().exchangeHandshakeTimeoutMs);
-  // The timer fires on the Timekeeper's thread, so it only sets a flag and
-  // requeues; the Communicator thread acts on it. A timer that cannot be
-  // scheduled leaves the wait unbounded rather than fail the source.
-  std::weak_ptr<UcxExchangeSource> weak = weak_from_this();
-  folly::futures::sleep(handshakeTimeout_)
-      .via(&folly::InlineExecutor::instance())
-      .thenTry([weak](folly::Try<folly::Unit>&& result) {
-        auto self = weak.lock();
-        if (self == nullptr) {
-          return;
-        }
-        if (result.hasException()) {
-          LOG(WARNING) << self->toString()
-                       << " cannot time the handshake response: "
-                       << result.exception().what();
-          return;
-        }
+  handshakeTimeout_ =
+      startTimer([](const std::shared_ptr<UcxExchangeSource>& self) {
         const auto state = self->getState();
         if (state != ReceiverState::WaitingForHandshakeComplete &&
             state != ReceiverState::WaitingForHandshakeResponse) {
@@ -614,6 +804,31 @@ void UcxExchangeSource::startHandshakeTimer() {
         self->handshakeDeadlineExpired_.store(true, std::memory_order_release);
         self->communicator_->addToWorkQueue(self);
       });
+}
+
+std::chrono::milliseconds UcxExchangeSource::startTimer(
+    void (*onExpired)(const std::shared_ptr<UcxExchangeSource>& self)) {
+  const std::chrono::milliseconds timeout{
+      cudf_velox::CudfConfig::getInstance().exchangeHandshakeTimeoutMs};
+  // The timer fires on the Timekeeper's thread, so 'onExpired' only sets a
+  // flag and requeues; the Communicator thread acts on it.
+  std::weak_ptr<UcxExchangeSource> weak = weak_from_this();
+  folly::futures::sleep(timeout)
+      .via(&folly::InlineExecutor::instance())
+      .thenTry([weak, onExpired](folly::Try<folly::Unit>&& result) {
+        auto self = weak.lock();
+        if (self == nullptr) {
+          return;
+        }
+        if (result.hasException()) {
+          LOG(WARNING) << self->toString()
+                       << " cannot time its wait for the producer: "
+                       << result.exception().what();
+          return;
+        }
+        onExpired(self);
+      });
+  return timeout;
 }
 
 void UcxExchangeSource::onHandshakeTimeout() {
@@ -641,10 +856,20 @@ void UcxExchangeSource::onHandshake(
   // transmitted). The parameter exists only because UCXX uses it as a lifetime
   // handle; letting it go out of scope releases the send buffer.
 
-  // A closed source that process() has not yet ended completes the handshake
-  // too; process() then sends the close message.
+  // A closed source that process() has not yet started to drain completes the
+  // handshake too; process() then sends the close message and drains.
+  const auto state = getState();
+  if (state == ReceiverState::DrainingHandshakeResponse) {
+    if (status != UCS_OK) {
+      // No server sees the handshake, so none acknowledges the close.
+      VLOG(1) << toString()
+              << " failed to send the handshake: " << ucs_status_string(status);
+      endDrain(/*acknowledged=*/false);
+    }
+    return;
+  }
   // Ignore a completion that arrives after the source moved on.
-  if (getState() != ReceiverState::WaitingForHandshakeComplete) {
+  if (state != ReceiverState::WaitingForHandshakeComplete) {
     VLOG(2) << toString() << " onHandshake called in state "
             << toName(getState()) << ", ignoring";
     return;
@@ -665,7 +890,7 @@ void UcxExchangeSource::onHandshake(
   }
 }
 
-void UcxExchangeSource::getMetadata() {
+void UcxExchangeSource::getMetadata(ReceiverState waitingState) {
   // Use kMaxMetaBufSize to support tables with many columns.
   // The sender allocates exact size needed; receiver pre-allocates max.
   auto metadataReq = std::make_shared<std::vector<uint8_t>>(kMaxMetaBufSize);
@@ -692,7 +917,7 @@ void UcxExchangeSource::getMetadata() {
   // UCX completes the receive inside build() if the metadata arrived already.
   // onMetadata() then ran there and may have posted the data receive into
   // 'request_', which cleanUp() must find to cancel it.
-  if (getState() == ReceiverState::WaitingForMetadata) {
+  if (getState() == waitingState) {
     request_ = std::move(request);
   } else {
     communicator_->deferRequestCleanup(std::move(request));
@@ -702,13 +927,19 @@ void UcxExchangeSource::getMetadata() {
 void UcxExchangeSource::onMetadata(
     ucs_status_t status,
     std::shared_ptr<void> arg) {
-  // Check if close() was called - avoid processing if we're shutting down
-  if (closed_.load(std::memory_order_acquire)) {
-    VLOG(3) << toString() << " onMetadata called after close, ignoring";
+  if (getState() == ReceiverState::WaitingForMetadata &&
+      closed_.load(std::memory_order_acquire)) {
+    // close() came after the receive was posted, and process() has not acted
+    // on it yet. The drain drops what arrived, without allocating.
+    startDrain();
+  }
+  const auto state = getState();
+  if (state == ReceiverState::DrainingMetadata) {
+    drainMetadata(status, arg);
     return;
   }
   // Ignore a completion that arrives after the source moved on.
-  if (getState() != ReceiverState::WaitingForMetadata) {
+  if (state != ReceiverState::WaitingForMetadata) {
     VLOG(2) << toString() << " onMetadata called in state "
             << toName(getState()) << ", ignoring";
     return;
@@ -804,13 +1035,19 @@ void UcxExchangeSource::onMetadata(
 }
 
 void UcxExchangeSource::onData(ucs_status_t status, std::shared_ptr<void> arg) {
-  // Check if close() was called - avoid processing if we're shutting down
-  if (closed_.load(std::memory_order_acquire)) {
-    VLOG(3) << toString() << " onData called after close, ignoring";
+  if (getState() == ReceiverState::WaitingForData &&
+      closed_.load(std::memory_order_acquire)) {
+    // close() came after the receive was posted, and process() has not acted
+    // on it yet. The drain drops the chunk.
+    startDrain();
+  }
+  const auto state = getState();
+  if (state == ReceiverState::DrainingData) {
+    drainData(status);
     return;
   }
   // Ignore a completion that arrives after the source moved on.
-  if (getState() != ReceiverState::WaitingForData) {
+  if (state != ReceiverState::WaitingForData) {
     VLOG(2) << toString() << " onData called in state " << toName(getState())
             << ", ignoring";
     return;
@@ -895,11 +1132,16 @@ void UcxExchangeSource::receiveHandshakeResponse() {
 void UcxExchangeSource::onHandshakeResponse(
     ucs_status_t status,
     std::shared_ptr<void> arg) {
-  // A closed source that process() has not yet ended handles the response too:
-  // process() then sends the close message, unless the response rejected the
-  // handshake.
+  // A closed source that process() has not yet started to drain handles the
+  // response as an open one does: process() then sends the close message, and
+  // drains unless the response rejected the handshake.
+  const auto state = getState();
+  if (state == ReceiverState::DrainingHandshakeResponse) {
+    drainHandshakeResponse(status, arg);
+    return;
+  }
   // Ignore a completion that arrives after the source moved on.
-  if (getState() != ReceiverState::WaitingForHandshakeResponse) {
+  if (state != ReceiverState::WaitingForHandshakeResponse) {
     VLOG(2) << toString() << " onHandshakeResponse called in state "
             << toName(getState()) << ", ignoring";
     return;

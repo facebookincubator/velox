@@ -144,14 +144,12 @@ void UcxExchangeServer::process() {
   if (closed_.load(std::memory_order_acquire)) {
     return;
   }
-  if (released_.load(std::memory_order_acquire)) {
-    // The destination's consumer is gone, or its output was deleted.
-    setState(ServerState::Done);
-    close();
-    return;
-  }
   common::testutil::TestValue::adjust(
       "facebook::velox::ucx_exchange::UcxExchangeServer::process", this);
+  if (released_.load(std::memory_order_acquire) && !acknowledgingClose_ &&
+      !onDestinationReleased()) {
+    return;
+  }
   switch (state_) {
     case ServerState::Created:
       setState(ServerState::ReadyToTransfer);
@@ -170,6 +168,9 @@ void UcxExchangeServer::process() {
         if (!self) {
           return; // Object was destroyed, safe to ignore
         }
+        common::testutil::TestValue::adjust(
+            "facebook::velox::ucx_exchange::UcxExchangeServer::onStep",
+            self.get());
         // Check if close() was called - avoid processing if we're shutting
         // down
         if (self->closed_.load(std::memory_order_acquire)) {
@@ -183,6 +184,14 @@ void UcxExchangeServer::process() {
         VLOG(3) << "@" << self->partitionKey_.taskId
                 << " Found data for client: " << self->partitionKey_.toString();
         std::lock_guard<std::mutex> lock(self->dataMutex_);
+        // A step handed out before the Release can arrive after process()
+        // acted on it. The end message then carries the outcome that the
+        // output queue decided, and the step's chunk is freed unsent.
+        // process() reads 'released_' before prepareCloseAck() takes this
+        // lock, so a step that passes this check is overwritten there.
+        if (self->released_.load(std::memory_order_acquire)) {
+          return;
+        }
         VELOX_CHECK_NULL(self->dataPtr_, "Data pointer exists: Illegal state!");
         switch (step.kind) {
           case ReaderStep::Kind::kChunk:
@@ -252,6 +261,35 @@ void UcxExchangeServer::process() {
       close();
       break;
   };
+}
+
+bool UcxExchangeServer::onDestinationReleased() {
+  // An intra-node source reads nothing after its close, and a closed endpoint
+  // cannot carry an end message.
+  if (isIntraNodeTransfer_ || getState() == ServerState::Done ||
+      !isEndpointAlive()) {
+    setState(ServerState::Done);
+    close();
+    return false;
+  }
+  acknowledgingClose_ = true;
+  // A posted send completes before the end message goes on the next tag:
+  // UCP cannot cancel a send, and the consumer drains up to the end message.
+  if (getState() != ServerState::WaitingForSendComplete) {
+    prepareCloseAck();
+  }
+  return true;
+}
+
+void UcxExchangeServer::prepareCloseAck() {
+  // The output queue decides the outcome, whatever step arrived: a step handed
+  // out before the Release may never reach the server.
+  auto outcome = outputQueue_->releasedOutcome(partitionKey_.destination);
+  std::lock_guard<std::mutex> lock(dataMutex_);
+  dataPtr_.reset();
+  dataNumRows_ = 0;
+  endOutcome_ = std::move(outcome);
+  setState(ServerState::DataReady);
 }
 
 void UcxExchangeServer::onEndpointClosed(std::string_view reason) {
@@ -580,18 +618,24 @@ void UcxExchangeServer::onSendsCompleted() {
   this->sequenceNumber_++;
   metaContext_.reset();
   dataContext_.reset();
-  {
+  if (acknowledgingClose_) {
+    prepareCloseAck();
+  } else {
     std::lock_guard<std::mutex> lock(dataMutex_);
     dataPtr_.reset(); // release memory.
     dataNumRows_ = 0;
+    setState(ServerState::ReadyToTransfer);
   }
-  setState(ServerState::ReadyToTransfer);
   communicator_->addToWorkQueue(getSelfPtr());
 }
 
+bool UcxExchangeServer::isEndpointAlive() const {
+  return endpointRef_ != nullptr && endpointRef_->endpoint_ != nullptr &&
+      endpointRef_->endpoint_->isAlive();
+}
+
 void UcxExchangeServer::onSendFailed(ucs_status_t status) {
-  const bool endpointAlive = endpointRef_ != nullptr &&
-      endpointRef_->endpoint_ != nullptr && endpointRef_->endpoint_->isAlive();
+  const bool endpointAlive = isEndpointAlive();
   const auto cause = classifySendFailure(
       closed_.load(std::memory_order_acquire) ||
           released_.load(std::memory_order_acquire),

@@ -44,7 +44,10 @@ struct ReaderStep {
     kChunk,
     /// No more chunks follow. 'outcome' says how the channel ended.
     kEnd,
-    /// The reader must finish without sending anything.
+    /// The destination was Released without an error. A remote reader with a
+    /// live endpoint sends a clean end message, which acknowledges the
+    /// consumer's close; an intra-node reader finishes without publishing
+    /// anything.
     kStop,
   };
 
@@ -291,6 +294,14 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   /// Returns the state of 'destination'. A destination the output queue has not
   /// seen is Unpublished. Used by tests only.
   DestinationState destinationState(int destination);
+
+  /// Returns the outcome that the end message of the Released 'destination'
+  /// carries: the error that its Release decided, as when the producer deleted
+  /// the results of a destination not published yet, and a clean outcome
+  /// otherwise. A destination that the output queue no longer tracks, being
+  /// beyond the final destination count, gets a clean outcome, as its reader
+  /// does from getData().
+  ChannelOutcome releasedOutcome(int destination);
 
   /// True once Removed, its Task is gone (the weak pointer expired), and no
   /// reader is bound.

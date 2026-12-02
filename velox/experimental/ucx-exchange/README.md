@@ -79,6 +79,16 @@ A version 0 peer knows no versions, so it cannot report a mismatch. Version 1 se
 
 A handshake of the producer's version whose size does not match that version is malformed, and so is one for a destination above 2147483647, the largest destination a producer has. The producer's worker rejects it at once from its version and channel ID, logs it and leaves the task running, since it cannot name the task reliably. The consumer reports `Producer rejected the handshake as malformed, host <host>:<port>, task <task>/<destination>: this worker sent a handshake of <size> bytes of protocol version <version>`. A handshake too short to hold the version and the channel ID is logged and dropped.
 
+## Closing a channel
+
+A consumer closes a channel early when it needs no more data, as after a `LIMIT`. Its source sends a close message to the producer's worker at once, also during the handshake. The close releases the producer's destination, so that the producer task can finish.
+
+The producer acknowledges the close. Its server lets the sends it already posted complete, since UCX cannot cancel a send. It then sends an end message on the channel's next metadata tag, and closes. A handshake can arrive after the close. The producer's worker then creates a server and sends the handshake response right after. The server sends the end message in its first step.
+
+After the close, the source drains the channel. It receives what the producer sent, in sequence order, and drops it. It drops a chunk's data with a receive of 0 bytes. UCX completes that receive without moving the data, with `UCS_ERR_MESSAGE_TRUNCATED`, and completes the producer's rendezvous send, which frees its GPU buffer. The drain ends when the end message arrives, the endpoint closes, or `cudf.exchange_handshake_timeout_ms` passes from the start of the drain. It also ends when the handshake cannot be sent, the producer rejects the handshake, or a message cannot be received or decoded. The source then cleans up. The consumer does not wait for the drain: its close returns at once.
+
+A source closed before it sent its handshake sends only the close. A source that ended before its close does not drain. With `cudf.intra_node_exchange` on, a channel within one worker sends no end message after a close. Its source drains at most the handshake response: a source closed during the handshake ends its drain once the response says that the channel is within one worker.
+
 ## Code Formatting
 
 We use the same code formating as velox.
