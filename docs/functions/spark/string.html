@@ -421,10 +421,14 @@ Returns 0 if <code class="docutils literal notranslate"><span class="pre">substr
 <dd><p>Returns <code class="docutils literal notranslate"><span class="pre">string</span></code>, left-padded with pad to a length of <code class="docutils literal notranslate"><span class="pre">len</span></code>. If <code class="docutils literal notranslate"><span class="pre">string</span></code> is
 longer than <code class="docutils literal notranslate"><span class="pre">len</span></code>, the return value is shortened to <code class="docutils literal notranslate"><span class="pre">len</span></code> characters or bytes.
 If <code class="docutils literal notranslate"><span class="pre">pad</span></code> is not specified, <code class="docutils literal notranslate"><span class="pre">string</span></code> will be padded to the left with space characters
-if it is a character string, and with zeros if it is a byte sequence.</p>
+if it is a character string, and with zeros if it is a byte sequence.
+If <code class="docutils literal notranslate"><span class="pre">pad</span></code> is empty, no padding is added and <code class="docutils literal notranslate"><span class="pre">string</span></code> is only shortened to <code class="docutils literal notranslate"><span class="pre">len</span></code>
+characters. If <code class="docutils literal notranslate"><span class="pre">len</span></code> is negative, the result is an empty string. A byte that
+does not start a valid UTF-8 character counts as one character.</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span>SELECT lpad('hi', 5, '??'); -- ???hi
 SELECT lpad('hi', 1, '??'); -- h
-SELECT lpad('hi', 4); --   hi
+SELECT lpad('hi', 4); -- '  hi'
+SELECT lpad('hi', 5, ''); -- hi
 </pre></div>
 </div>
 </dd></dl>
@@ -628,10 +632,14 @@ If <code class="docutils literal notranslate"><span class="pre">length</span></c
 <dd><p>Returns <code class="docutils literal notranslate"><span class="pre">string</span></code>, right-padded with <code class="docutils literal notranslate"><span class="pre">pad</span></code> to a length of <code class="docutils literal notranslate"><span class="pre">len</span></code>.
 If <code class="docutils literal notranslate"><span class="pre">string</span></code> is longer than <code class="docutils literal notranslate"><span class="pre">len</span></code>, the return value is shortened to <code class="docutils literal notranslate"><span class="pre">len</span></code> characters.
 If <code class="docutils literal notranslate"><span class="pre">pad</span></code> is not specified, <code class="docutils literal notranslate"><span class="pre">string</span></code> will be padded to the right with space characters
-if it is a character string, and with zeros if it is a binary string.</p>
-<div class="highlight-default notranslate"><div class="highlight"><pre><span></span>SELECT lpad('hi', 5, '??'); -- ???hi
-SELECT lpad('hi', 1, '??'); -- h
-SELECT lpad('hi', 4); -- hi
+if it is a character string, and with zeros if it is a binary string.
+If <code class="docutils literal notranslate"><span class="pre">pad</span></code> is empty, no padding is added and <code class="docutils literal notranslate"><span class="pre">string</span></code> is only shortened to <code class="docutils literal notranslate"><span class="pre">len</span></code>
+characters. If <code class="docutils literal notranslate"><span class="pre">len</span></code> is negative, the result is an empty string. A byte that
+does not start a valid UTF-8 character counts as one character.</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span>SELECT rpad('hi', 5, '??'); -- hi???
+SELECT rpad('hi', 1, '??'); -- h
+SELECT rpad('hi', 4); -- 'hi  '
+SELECT rpad('hi', 5, ''); -- hi
 </pre></div>
 </div>
 </dd></dl>
