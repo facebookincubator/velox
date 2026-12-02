@@ -1339,6 +1339,29 @@ TEST_F(ToCudfSelectionTest, countNullAggregationUsesGpu) {
   ASSERT_FALSE(wasDefaultHashAggregationUsed(task));
 }
 
+// A query that turns cuDF off runs entirely on CPU operators even though cuDF
+// is registered in this process. kCudfAllowCpuFallback governs what happens
+// when a GPU conversion fails, not whether the query asked for one, so turning
+// it off must not bring GPU execution back.
+TEST_F(ToCudfSelectionTest, queryDisabledKeepsCpuOperators) {
+  auto input = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
+  auto plan =
+      PlanBuilder().values({input}).project({"c0 + 1 AS result"}).planNode();
+
+  for (const bool allowCpuFallback : {true, false}) {
+    SCOPED_TRACE(fmt::format("allow_cpu_fallback: {}", allowCpuFallback));
+    std::shared_ptr<Task> task;
+    AssertQueryBuilder(plan)
+        .config(cudf_velox::CudfConfig::kCudfEnabled, false)
+        .config(cudf_velox::CudfConfig::kCudfAllowCpuFallback, allowCpuFallback)
+        .countResults(task);
+
+    EXPECT_FALSE(wasCudfFilterProjectUsed(task));
+    EXPECT_TRUE(wasDefaultFilterProjectUsed(task));
+    EXPECT_EQ(task->taskStats().operatorStats().count("CudfFromVelox"), 0);
+  }
+}
+
 // Test CUDF disabled should always use regular aggregation
 TEST_F(ToCudfSelectionTest, cudfDisabledUsesRegularAggregation) {
   auto vectors = makeVectors(rowType_, 10, 100);
