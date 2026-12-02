@@ -21,6 +21,7 @@
 #include "velox/experimental/cudf/expression/sparksql/DateAddFunction.h"
 #include "velox/experimental/cudf/expression/sparksql/HashFunction.h"
 #include "velox/experimental/cudf/expression/sparksql/SubStringFunction.h"
+#include "velox/experimental/cudf/functions/GpuFunctionRegistry.h"
 
 #include "velox/expression/FunctionSignature.h"
 
@@ -153,6 +154,7 @@ void registerSparkFunctions(const std::string& prefix) {
       });
 
   registerSparkArrayAccessFunctions(prefix);
+  gpu_sfi::registerSparkGpuFunctions(prefix);
 }
 
 } // namespace facebook::velox::cudf_velox

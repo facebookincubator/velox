@@ -140,25 +140,79 @@ velox_add_cudf_test(
   TIMEOUT 3000
 )
 
-# Decimal arithmetic on the device. gpu_shadows/ must precede the Velox root,
-# and --diag-error=20011 fails the build on host-only calls from device code.
+# Decimal arithmetic on the device, compiled against the GPU shadows.
 velox_add_cudf_test(
   NAME velox_cudf_decimal_arithmetic_device_test
   SOURCES DecimalArithmeticDeviceTest.cu
   LIBS cudf::cudf Folly::folly
 )
-set_target_properties(velox_cudf_decimal_arithmetic_device_test PROPERTIES CUDA_STANDARD 20)
-target_include_directories(
-  velox_cudf_decimal_arithmetic_device_test
-  BEFORE
-  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../functions/gpu_shadows
+velox_cudf_use_gpu_shadows(velox_cudf_decimal_arithmetic_device_test)
+
+# Host-only checks of the GpuExec type resolver, GpuTimestamp and the
+# custom-type view.
+velox_add_cudf_test(
+  NAME velox_cudf_gpu_types_test
+  SOURCES GpuTypesTest.cpp
+  LIBS Folly::folly fmt::fmt velox_type velox_type_tz
 )
-target_compile_options(
-  velox_cudf_decimal_arithmetic_device_test
-  PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
-    $<$<COMPILE_LANGUAGE:CUDA>:--diag-error=20011>
+
+# Runs the BitUtil.h shadow's countBits on the GPU.
+velox_add_cudf_test(NAME velox_cudf_gpu_bit_util_test SOURCES GpuBitUtilTest.cu LIBS Folly::folly)
+velox_cudf_use_gpu_shadows(velox_cudf_gpu_bit_util_test)
+
+# Compile-only test that nvcc, with gpu_shadows/ ahead of the Velox source
+# root, accepts each mechanism a Velox simple function needs on the device: the
+# gpu_shadows/ headers and the VELOX_GPU_COMPATIBLE annotations. It does not
+# check results.
+add_library(velox_cudf_gpu_shadow_compile_test OBJECT GpuShadowCompileTest.cu)
+# Whole-program device compilation, so that a call to a __device__ function
+# declared but defined nowhere fails to compile. Separable compilation would
+# defer it to a device link, which an object library never gets.
+set_target_properties(velox_cudf_gpu_shadow_compile_test PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
+velox_cudf_use_gpu_shadows(velox_cudf_gpu_shadow_compile_test)
+target_link_libraries(velox_cudf_gpu_shadow_compile_test PRIVATE Folly::folly fmt::fmt)
+
+# Test-only GPU simple functions over types the production registrations do
+# not cover yet, compiled as velox_cudf_gpu_simple_functions is: against the GPU
+# shadows, without separable compilation.
+add_library(velox_cudf_gpu_test_functions GpuTestFunctions.cu)
+velox_add_test_headers(velox_cudf_gpu_test_functions GpuTestFunctions.h)
+set_target_properties(
+  velox_cudf_gpu_test_functions
+  PROPERTIES CUDA_SEPARABLE_COMPILATION OFF POSITION_INDEPENDENT_CODE ON
 )
+velox_cudf_use_gpu_shadows(velox_cudf_gpu_test_functions)
+target_link_libraries(
+  velox_cudf_gpu_test_functions
+  PRIVATE cudf::cudf velox_cudf_gpu_function_bridge
+)
+
+# GPU SFI registry, on the host: the launchers are stand-ins that are never
+# invoked. Resolving a call through GpuSfiExpression reaches the expression
+# stack, hence the default test libraries.
+velox_add_cudf_test(
+  NAME velox_cudf_gpu_function_registry_test
+  SOURCES GpuFunctionRegistryTest.cpp
+  LIBS
+    velox_cudf_gpu_test_functions
+    velox_cudf_gpu_function_bridge
+    velox_function_registry
+    ${CUDF_TEST_DEFAULT_LIBS}
+    velox_functions_prestosql
+)
+
+# GPU SFI semantics, on the device. Compiled against the GPU shadows like the
+# registrations, so it instantiates the same functions.
+velox_add_cudf_test(
+  NAME velox_cudf_gpu_function_semantics_test
+  SOURCES StreamDelay.cu GpuFunctionSemanticsTest.cu
+  LIBS cudf::cudf fmt::fmt
+)
+set_target_properties(
+  velox_cudf_gpu_function_semantics_test
+  PROPERTIES CUDA_SEPARABLE_COMPILATION OFF
+)
+velox_cudf_use_gpu_shadows(velox_cudf_gpu_function_semantics_test)
 
 velox_add_cudf_test(
   NAME velox_cudf_enforce_single_row_test
