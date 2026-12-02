@@ -24,6 +24,7 @@ velox_add_library(
 velox_link_libraries(velox_spark_query_config velox_config_property velox_core)
 
 add_subdirectory(specialforms)
+add_subdirectory(types)
 velox_add_library(
   velox_functions_spark_impl
   ArrayGetFunction.cpp
