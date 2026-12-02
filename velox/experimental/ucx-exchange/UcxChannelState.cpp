@@ -20,6 +20,7 @@
 
 #include "folly/container/F14Map.h"
 #include "velox/common/EnumDefine.h"
+#include "velox/common/base/Exceptions.h"
 
 namespace facebook::velox::ucx_exchange {
 
@@ -108,67 +109,119 @@ DestinationDecision decideDestination(
     DestinationState current,
     DestinationEvent event,
     const ChannelOutcome& candidate) {
-  const bool unpublished = current == DestinationState::kUnpublished;
-  const bool open = current == DestinationState::kOpen;
-  const bool ended = current == DestinationState::kEnded;
-
+  // Every pair is named. A late event happens in normal races and leaves the
+  // state as it is. An impossible pair is a bug: Debug builds throw, and
+  // Release builds keep the state, since the decisions run under locks and on
+  // the Communicator thread.
   switch (event) {
     case DestinationEvent::kPublished:
-      if (unpublished) {
-        return {DestinationState::kOpen};
+      switch (current) {
+        case DestinationState::kUnpublished:
+          return {DestinationState::kOpen};
+        case DestinationState::kOpen:
+        case DestinationState::kEnded:
+          VELOX_DCHECK(
+              false,
+              "Impossible UCX exchange destination event: state {}, event {}",
+              current,
+              event);
+          return {current};
+        case DestinationState::kReleased:
+          // The consumer closed before the destination was published.
+          return {current};
       }
       break;
     case DestinationEvent::kEndMarkerTaken:
-      if (open) {
-        return {DestinationState::kEnded, ChannelOutcome::clean()};
+      switch (current) {
+        case DestinationState::kOpen:
+          return {DestinationState::kEnded, ChannelOutcome::clean()};
+        case DestinationState::kUnpublished:
+        case DestinationState::kEnded:
+        case DestinationState::kReleased:
+          VELOX_DCHECK(
+              false,
+              "Impossible UCX exchange destination event: state {}, event {}",
+              current,
+              event);
+          return {current};
       }
       break;
     case DestinationEvent::kRemoved:
-      if (unpublished || open) {
-        return {
-            DestinationState::kEnded,
-            candidate,
-            /*freeChunks=*/true};
+      switch (current) {
+        case DestinationState::kUnpublished:
+        case DestinationState::kOpen:
+          return {
+              DestinationState::kEnded,
+              candidate,
+              /*freeChunks=*/true};
+        case DestinationState::kEnded:
+          // The server took the end marker first: the clean end stands.
+          return {current};
+        case DestinationState::kReleased:
+          // The consumer closed first.
+          return {current};
       }
       break;
     case DestinationEvent::kResultsDeleted:
-      if (unpublished) {
-        return {
-            DestinationState::kReleased,
-            candidate,
-            /*freeChunks=*/true};
-      }
-      if (open) {
-        return {
-            DestinationState::kEnded,
-            candidate,
-            /*freeChunks=*/true};
-      }
-      if (ended) {
-        return {
-            DestinationState::kReleased,
-            std::nullopt,
-            /*freeChunks=*/true};
+      switch (current) {
+        case DestinationState::kUnpublished:
+          return {
+              DestinationState::kReleased,
+              candidate,
+              /*freeChunks=*/true};
+        case DestinationState::kOpen:
+          return {
+              DestinationState::kEnded,
+              candidate,
+              /*freeChunks=*/true};
+        case DestinationState::kEnded:
+          return {
+              DestinationState::kReleased,
+              std::nullopt,
+              /*freeChunks=*/true};
+        case DestinationState::kReleased:
+          // A second deletion, or one after the consumer closed.
+          return {current};
       }
       break;
     case DestinationEvent::kConsumerGone:
-      if (unpublished || open || ended) {
-        return {
-            DestinationState::kReleased,
-            std::nullopt,
-            /*freeChunks=*/true};
+      switch (current) {
+        case DestinationState::kUnpublished:
+        case DestinationState::kOpen:
+        case DestinationState::kEnded:
+          return {
+              DestinationState::kReleased,
+              std::nullopt,
+              /*freeChunks=*/true};
+        case DestinationState::kReleased:
+          // A close message after the endpoint closed.
+          return {current};
       }
       break;
     case DestinationEvent::kSendFailed:
-      if (open || ended) {
-        return {
-            DestinationState::kReleased,
-            std::nullopt,
-            /*freeChunks=*/true,
-            /*failTask=*/true};
+      switch (current) {
+        case DestinationState::kUnpublished:
+          // A server that failed while the output queue was still Pending
+          // reports it before the destination is published.
+          return {current};
+        case DestinationState::kOpen:
+        case DestinationState::kEnded:
+          return {
+              DestinationState::kReleased,
+              std::nullopt,
+              /*freeChunks=*/true,
+              /*failTask=*/true};
+        case DestinationState::kReleased:
+          // The destination was released while its last send was pending.
+          return {current};
       }
       break;
   }
+  VELOX_DCHECK(
+      false,
+      "Unknown UCX exchange destination state or event: state {}, event {}",
+      current,
+      event);
   return {current};
 }
 
@@ -176,33 +229,52 @@ SourceDecision decideSource(
     SourceState current,
     SourceEvent event,
     const ChannelOutcome& outcome) {
-  const bool registered = current == SourceState::kRegistered;
-  const bool open = current == SourceState::kOpen;
-  const bool ended = current == SourceState::kEnded;
-
+  // Every pair is named. On the consumer side each pair that is not a
+  // transition is a late event and leaves the state as it is.
   switch (event) {
     case SourceEvent::kResponseAccepted:
-      if (registered) {
-        return {SourceState::kOpen};
+      switch (current) {
+        case SourceState::kRegistered:
+          return {SourceState::kOpen};
+        case SourceState::kOpen:
+        case SourceState::kEnded:
+        case SourceState::kReleased:
+          // A second response, or one after the source ended or closed.
+          return {current};
       }
       break;
     case SourceEvent::kEnded:
-      if (registered || open) {
-        return {SourceState::kEnded, outcome};
+      switch (current) {
+        case SourceState::kRegistered:
+        case SourceState::kOpen:
+          return {SourceState::kEnded, outcome};
+        case SourceState::kEnded:
+        case SourceState::kReleased:
+          // A second end, or an error after the client closed.
+          return {current};
       }
       break;
     case SourceEvent::kClientClosed:
-      if (registered || open) {
-        return {
-            SourceState::kReleased,
-            std::nullopt,
-            /*tellServer=*/true};
-      }
-      if (ended) {
-        return {SourceState::kReleased};
+      switch (current) {
+        case SourceState::kRegistered:
+        case SourceState::kOpen:
+          return {
+              SourceState::kReleased,
+              std::nullopt,
+              /*tellServer=*/true};
+        case SourceState::kEnded:
+          return {SourceState::kReleased};
+        case SourceState::kReleased:
+          // A second close.
+          return {current};
       }
       break;
   }
+  VELOX_DCHECK(
+      false,
+      "Unknown UCX exchange source state or event: state {}, event {}",
+      current,
+      event);
   return {current};
 }
 

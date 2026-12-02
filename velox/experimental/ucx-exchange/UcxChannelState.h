@@ -106,10 +106,11 @@ struct DestinationDecision {
   bool failTask{false};
 };
 
-/// Applies 'event' to a destination in state 'current'. A pair that the outcome
-/// table does not list leaves the state unchanged with no outcome, so the first
-/// decision wins. 'candidate' is the outcome that kRemoved and kResultsDeleted
-/// propose; the other events ignore it.
+/// Applies 'event' to a destination in state 'current'. A late event, one that
+/// happens in normal races, leaves the state unchanged with no outcome, so the
+/// first decision wins. An impossible pair fails VELOX_DCHECK in Debug builds
+/// and is a late event in Release builds. 'candidate' is the outcome that
+/// kRemoved and kResultsDeleted propose; the other events ignore it.
 DestinationDecision decideDestination(
     DestinationState current,
     DestinationEvent event,
@@ -154,10 +155,10 @@ struct SourceDecision {
   bool tellServer{false};
 };
 
-/// Applies 'event' to a source in state 'current'. A pair that the outcome
-/// table does not list leaves the state unchanged with no outcome, so the first
-/// decision wins. 'outcome' is the outcome that kEnded reports; the other
-/// events ignore it.
+/// Applies 'event' to a source in state 'current'. A pair that is not a
+/// transition is a late event: it leaves the state unchanged with no outcome,
+/// so the first decision wins. 'outcome' is the outcome that kEnded reports;
+/// the other events ignore it.
 SourceDecision decideSource(
     SourceState current,
     SourceEvent event,

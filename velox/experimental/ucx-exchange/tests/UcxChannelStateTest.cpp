@@ -18,21 +18,17 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
+
+#include "velox/common/base/Exceptions.h"
+#include "velox/common/base/tests/GTestUtils.h"
 
 namespace facebook::velox::ucx_exchange {
 namespace {
-
-constexpr DestinationEvent kAllDestinationEvents[] = {
-    DestinationEvent::kPublished,
-    DestinationEvent::kEndMarkerTaken,
-    DestinationEvent::kRemoved,
-    DestinationEvent::kResultsDeleted,
-    DestinationEvent::kConsumerGone,
-    DestinationEvent::kSendFailed,
-};
 
 TEST(UcxChannelStateTest, publishOpensUnpublished) {
   const auto decision = decideDestination(
@@ -169,15 +165,180 @@ TEST(UcxChannelStateTest, sendFailedFailsTask) {
   }
 }
 
-TEST(UcxChannelStateTest, releasedIgnoresEveryEvent) {
-  for (const auto event : kAllDestinationEvents) {
-    SCOPED_TRACE(fmt::format("event {}", event));
-    const auto decision = decideDestination(
-        DestinationState::kReleased, event, ChannelOutcome::producerError("x"));
-    EXPECT_EQ(decision.next, DestinationState::kReleased);
-    EXPECT_FALSE(decision.outcome.has_value());
-    EXPECT_FALSE(decision.freeChunks);
-    EXPECT_FALSE(decision.failTask);
+TEST(UcxChannelStateTest, everyPairMatchesTheTable) {
+  using S = DestinationState;
+  using E = DestinationEvent;
+  enum class Result {
+    // The state is kept: a late event.
+    kNoChange,
+    // The state is kept, but only because Release builds ignore the check.
+    kImpossible,
+    // The event decides no outcome.
+    kNext,
+    // The event decides the outcome 'candidate' proposes.
+    kCandidate,
+    // The event decides a clean outcome.
+    kClean,
+  };
+  struct Row {
+    S state;
+    E event;
+    Result result;
+    S next;
+    bool freeChunks;
+    bool failTask;
+  };
+  constexpr auto kNone = Result::kNoChange;
+  constexpr auto kImpossible = Result::kImpossible;
+  const std::vector<Row> table = {
+      {S::kUnpublished, E::kPublished, Result::kNext, S::kOpen, false, false},
+      {S::kOpen, E::kPublished, kImpossible, S::kOpen, false, false},
+      {S::kEnded, E::kPublished, kImpossible, S::kEnded, false, false},
+      {S::kReleased, E::kPublished, kNone, S::kReleased, false, false},
+
+      {S::kUnpublished,
+       E::kEndMarkerTaken,
+       kImpossible,
+       S::kUnpublished,
+       false,
+       false},
+      {S::kOpen, E::kEndMarkerTaken, Result::kClean, S::kEnded, false, false},
+      {S::kEnded, E::kEndMarkerTaken, kImpossible, S::kEnded, false, false},
+      {S::kReleased,
+       E::kEndMarkerTaken,
+       kImpossible,
+       S::kReleased,
+       false,
+       false},
+
+      {S::kUnpublished,
+       E::kRemoved,
+       Result::kCandidate,
+       S::kEnded,
+       true,
+       false},
+      {S::kOpen, E::kRemoved, Result::kCandidate, S::kEnded, true, false},
+      {S::kEnded, E::kRemoved, kNone, S::kEnded, false, false},
+      {S::kReleased, E::kRemoved, kNone, S::kReleased, false, false},
+
+      {S::kUnpublished,
+       E::kResultsDeleted,
+       Result::kCandidate,
+       S::kReleased,
+       true,
+       false},
+      {S::kOpen,
+       E::kResultsDeleted,
+       Result::kCandidate,
+       S::kEnded,
+       true,
+       false},
+      {S::kEnded, E::kResultsDeleted, Result::kNext, S::kReleased, true, false},
+      {S::kReleased, E::kResultsDeleted, kNone, S::kReleased, false, false},
+
+      {S::kUnpublished,
+       E::kConsumerGone,
+       Result::kNext,
+       S::kReleased,
+       true,
+       false},
+      {S::kOpen, E::kConsumerGone, Result::kNext, S::kReleased, true, false},
+      {S::kEnded, E::kConsumerGone, Result::kNext, S::kReleased, true, false},
+      {S::kReleased, E::kConsumerGone, kNone, S::kReleased, false, false},
+
+      {S::kUnpublished, E::kSendFailed, kNone, S::kUnpublished, false, false},
+      {S::kOpen, E::kSendFailed, Result::kNext, S::kReleased, true, true},
+      {S::kEnded, E::kSendFailed, Result::kNext, S::kReleased, true, true},
+      {S::kReleased, E::kSendFailed, kNone, S::kReleased, false, false},
+  };
+  std::set<std::pair<S, E>> destinationPairs;
+  for (const auto& row : table) {
+    destinationPairs.emplace(row.state, row.event);
+  }
+  ASSERT_EQ(destinationPairs.size(), 24);
+
+  const auto candidate = ChannelOutcome::producerError("candidate");
+  for (const auto& row : table) {
+    SCOPED_TRACE(fmt::format("state {}, event {}", row.state, row.event));
+    const auto check = [&] {
+      const auto decision = decideDestination(row.state, row.event, candidate);
+      EXPECT_EQ(decision.next, row.next);
+      EXPECT_EQ(decision.freeChunks, row.freeChunks);
+      EXPECT_EQ(decision.failTask, row.failTask);
+      switch (row.result) {
+        case Result::kNoChange:
+        case Result::kImpossible:
+        case Result::kNext:
+          EXPECT_FALSE(decision.outcome.has_value());
+          break;
+        case Result::kCandidate:
+          EXPECT_EQ(decision.outcome, candidate);
+          break;
+        case Result::kClean:
+          EXPECT_EQ(decision.outcome, ChannelOutcome::clean());
+          break;
+      }
+    };
+    if (row.result == Result::kImpossible) {
+#ifndef NDEBUG
+      VELOX_ASSERT_THROW(
+          decideDestination(row.state, row.event, candidate),
+          fmt::format(
+              "Impossible UCX exchange destination event: state {}, event {}",
+              row.state,
+              row.event));
+#else
+      check();
+#endif
+    } else {
+      check();
+    }
+  }
+}
+
+TEST(UcxChannelStateTest, everySourcePairMatchesTheTable) {
+  using S = SourceState;
+  using E = SourceEvent;
+  struct Row {
+    S state;
+    E event;
+    S next;
+    bool decidesOutcome;
+    bool tellServer;
+  };
+  const std::vector<Row> table = {
+      {S::kRegistered, E::kResponseAccepted, S::kOpen, false, false},
+      {S::kOpen, E::kResponseAccepted, S::kOpen, false, false},
+      {S::kEnded, E::kResponseAccepted, S::kEnded, false, false},
+      {S::kReleased, E::kResponseAccepted, S::kReleased, false, false},
+
+      {S::kRegistered, E::kEnded, S::kEnded, true, false},
+      {S::kOpen, E::kEnded, S::kEnded, true, false},
+      {S::kEnded, E::kEnded, S::kEnded, false, false},
+      {S::kReleased, E::kEnded, S::kReleased, false, false},
+
+      {S::kRegistered, E::kClientClosed, S::kReleased, false, true},
+      {S::kOpen, E::kClientClosed, S::kReleased, false, true},
+      {S::kEnded, E::kClientClosed, S::kReleased, false, false},
+      {S::kReleased, E::kClientClosed, S::kReleased, false, false},
+  };
+  std::set<std::pair<S, E>> sourcePairs;
+  for (const auto& row : table) {
+    sourcePairs.emplace(row.state, row.event);
+  }
+  ASSERT_EQ(sourcePairs.size(), 12);
+
+  const auto reported = ChannelOutcome::transportError("reported");
+  for (const auto& row : table) {
+    SCOPED_TRACE(fmt::format("state {}, event {}", row.state, row.event));
+    const auto decision = decideSource(row.state, row.event, reported);
+    EXPECT_EQ(decision.next, row.next);
+    EXPECT_EQ(decision.tellServer, row.tellServer);
+    if (row.decidesOutcome) {
+      EXPECT_EQ(decision.outcome, reported);
+    } else {
+      EXPECT_FALSE(decision.outcome.has_value());
+    }
   }
 }
 

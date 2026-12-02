@@ -22,7 +22,7 @@ namespace facebook::velox::ucx_exchange {
 /// core::TransportKind::kUcx: the output queue manager paired with the
 /// UcxPartitionedOutput builder, and the UcxExchangeClient paired with the
 /// UcxExchange builder. Pairing an operator builder with its manager or client
-/// in one entry is what guarantees the two halves cannot diverge. Idempotent:
+/// in one entry is what guarantees the two sides cannot diverge. Idempotent:
 /// a second call replaces the existing entries.
 ///
 /// This is process-level capability only. Which nodes speak UCX is a pure plan
