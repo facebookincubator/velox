@@ -200,6 +200,11 @@ Memory Management
      - The number of times a query level memory pool is aborted as a result of
        a memory arbitration process. The memory pool aborted will eventually
        result in a cancelling the original query.
+   * - arbitrator_abort_skipped_count
+     - Count
+     - The number of times the memory arbitrator skipped aborting a query
+       memory pool because a running reclaim of it held its reclaim lock past
+       the max wait time. The arbitrator then aborts another query memory pool.
    * - arbitrator_failures_count
      - Count
      - The number of times a memory arbitration request failed. This may occur

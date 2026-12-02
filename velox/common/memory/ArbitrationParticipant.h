@@ -247,9 +247,14 @@ class ArbitrationParticipant
       uint64_t maxWaitTimeNs,
       MemoryReclaimer::Stats& stats) noexcept;
 
-  /// Invoked to abort the query memory pool and returns the reclaimed bytes
-  /// after abort.
-  uint64_t abort(const std::exception_ptr& error) noexcept;
+  /// Invoked to abort the query memory pool with the error returned by
+  /// 'makeErrorFn', and returns the reclaimed bytes after abort. If the reclaim
+  /// lock is not acquired within 'maxWaitTimeNs', as a reclaim of this
+  /// participant is running, returns std::nullopt without calling 'makeErrorFn'
+  /// or aborting.
+  std::optional<uint64_t> abort(
+      const std::function<std::exception_ptr()>& makeErrorFn,
+      uint64_t maxWaitTimeNs) noexcept;
 
   /// Returns true if the query memory pool has been aborted.
   bool aborted() const {

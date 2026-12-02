@@ -345,10 +345,18 @@ uint64_t ArbitrationParticipant::shrinkLocked(bool reclaimAll) {
   return reclaimedBytes;
 }
 
-uint64_t ArbitrationParticipant::abort(
-    const std::exception_ptr& error) noexcept {
-  std::lock_guard<std::timed_mutex> l(reclaimMutex_);
-  return abortLocked(error);
+std::optional<uint64_t> ArbitrationParticipant::abort(
+    const std::function<std::exception_ptr()>& makeErrorFn,
+    uint64_t maxWaitTimeNs) noexcept {
+  const auto reclaimLock =
+      ArbitrationTimedLock::tryLock(reclaimMutex_, maxWaitTimeNs);
+  if (!reclaimLock.owns_lock()) {
+    VELOX_MEM_LOG(WARNING) << "Skipped abort of memory pool " << pool_->name()
+                           << ": reclaim lock not acquired within "
+                           << succinctNanos(maxWaitTimeNs);
+    return std::nullopt;
+  }
+  return abortLocked(makeErrorFn());
 }
 
 uint64_t ArbitrationParticipant::abortLocked(

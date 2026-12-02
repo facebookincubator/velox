@@ -240,6 +240,19 @@ class SharedArbitrator : public memory::MemoryArbitrator {
     static double globalArbitrationAbortTimeRatio(
         const std::unordered_map<std::string, std::string>& configs);
 
+    /// The max time one abort by global arbitration waits for queries whose
+    /// memory reclaim is running. A query is aborted only with its reclaim lock
+    /// held, and a running reclaim holds that lock while it spills. Global
+    /// arbitration skips such a query and tries the next one. Once it has
+    /// waited this long in total, it tries the rest without waiting. It is only
+    /// in effect when 'global-arbitration-enabled' is true.
+    static constexpr std::string_view kGlobalArbitrationAbortWaitTime{
+        "global-arbitration-abort-wait-time"};
+    static constexpr std::string_view kDefaultGlobalArbitrationAbortWaitTime{
+        "150s"};
+    static uint64_t globalArbitrationAbortWaitTimeNs(
+        const std::unordered_map<std::string, std::string>& configs);
+
     /// If true, global arbitration will not reclaim memory by spilling, but
     /// only by aborting. This flag is only effective if
     /// 'global-arbitration-enabled' is true
@@ -489,7 +502,16 @@ class SharedArbitrator : public memory::MemoryArbitrator {
   // zero if there is no eligible participant to abort. If 'force' is true,
   // it picks up the youngest participant which has largest participant id to
   // abort if there is no eligible one.
-  uint64_t reclaimUsedMemoryByAbort(bool force);
+  //
+  // A victim whose reclaim lock is not acquired in time is not aborted, as a
+  // reclaim of it is running. The function adds it to 'skippedParticipants',
+  // which it skips, and tries the next victim. It waits for the reclaim locks
+  // of all the victims it tries at most 'maxWaitTimeNs' in total, and tries the
+  // victims after that without waiting.
+  uint64_t reclaimUsedMemoryByAbort(
+      bool force,
+      uint64_t maxWaitTimeNs,
+      std::unordered_set<uint64_t>& skippedParticipants);
 
   // Sorts and groups 'candidates' for spilling. The sort firstly groups
   // candidates first based on 'globalArbitrationSpillCapacityLimits_', larger
@@ -509,8 +531,11 @@ class SharedArbitrator : public memory::MemoryArbitrator {
   // Finds the participant victim to abort to free used memory based on the
   // participant's memory capacity and age. The function returns std::nullopt if
   // there is no eligible candidate. If 'force' is true, it picks up the
-  // youngest participant to abort if there is no eligible one.
-  std::optional<ArbitrationCandidate> findAbortCandidate(bool force);
+  // youngest participant to abort if there is no eligible one. Skips the
+  // participants in 'skippedParticipants'.
+  std::optional<ArbitrationCandidate> findAbortCandidate(
+      bool force,
+      const std::unordered_set<uint64_t>& skippedParticipants);
 
   // Invoked to use free capacity from arbitrator to grow participant's
   // capacity.
@@ -558,10 +583,13 @@ class SharedArbitrator : public memory::MemoryArbitrator {
       const ScopedArbitrationParticipant& participant,
       bool reclaimAll);
 
-  // Invoked to abort 'participant' with 'error'.
-  uint64_t abort(
+  // Invoked to abort 'participant' with the error returned by 'makeErrorFn'.
+  // Returns std::nullopt without aborting if the reclaim lock of 'participant'
+  // is not acquired within 'maxWaitTimeNs'.
+  std::optional<uint64_t> abort(
       const ScopedArbitrationParticipant& participant,
-      const std::exception_ptr& error);
+      const std::function<std::exception_ptr()>& makeErrorFn,
+      uint64_t maxWaitTimeNs);
 
   // Allocates capacity for a given participant with 'requestBytes'. The
   // arbitrator might allocate up to 'maxAllocateBytes'. If there is not enough
@@ -639,6 +667,7 @@ class SharedArbitrator : public memory::MemoryArbitrator {
   const bool globalArbitrationEnabled_;
   const uint32_t globalArbitrationMemoryReclaimPct_;
   const double globalArbitrationAbortTimeRatio_;
+  const uint64_t globalArbitrationAbortWaitTimeNs_;
   const bool globalArbitrationWithoutSpill_;
 
   // The executor used to reclaim memory from multiple participants in parallel

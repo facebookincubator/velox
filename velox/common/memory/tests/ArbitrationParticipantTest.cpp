@@ -407,6 +407,16 @@ class ArbitrationParticipantTest : public testing::Test {
       std::make_unique<folly::CPUThreadPoolExecutor>(4);
 };
 
+// Aborts 'participant' with 'error', and returns the reclaimed bytes. Waits for
+// the reclaim lock of 'participant' longer than any test runs.
+static uint64_t abortParticipant(
+    const ScopedArbitrationParticipant& participant,
+    const std::exception_ptr& error) {
+  return participant
+      ->abort([&]() { return error; }, /*maxWaitTimeNs=*/1'000'000'000'000)
+      .value();
+}
+
 static ArbitrationParticipant::Config arbitrationConfig(
     uint64_t minCapacity = kMemoryPoolReservedCapacity,
     uint64_t fastExponentialGrowthCapacityLimit =
@@ -1338,7 +1348,7 @@ TEST_F(ArbitrationParticipantTest, abort) {
       VELOX_FAIL(abortReason);
     } catch (const VeloxRuntimeError&) {
       ASSERT_EQ(
-          scopedParticipant->abort(std::current_exception()),
+          abortParticipant(scopedParticipant, std::current_exception()),
           testData.expectedReclaimCapacity);
     }
     ASSERT_TRUE(task->pool()->aborted());
@@ -1353,7 +1363,8 @@ TEST_F(ArbitrationParticipantTest, abort) {
     try {
       VELOX_FAIL(abortReason);
     } catch (const VeloxRuntimeError&) {
-      ASSERT_EQ(scopedParticipant->abort(std::current_exception()), 0);
+      ASSERT_EQ(
+          abortParticipant(scopedParticipant, std::current_exception()), 0);
     }
     ASSERT_EQ(scopedParticipant->stats().numShrinks, prevNumShrunks + 1);
     ASSERT_EQ(scopedParticipant->stats().numReclaims, prevNumReclaims);
@@ -1433,7 +1444,9 @@ DEBUG_ONLY_TEST_F(ArbitrationParticipantTest, reclaimLock) {
     try {
       VELOX_FAIL(abortReason);
     } catch (const VeloxRuntimeError&) {
-      ASSERT_EQ(scopedParticipant->abort(std::current_exception()), 32 * MB);
+      ASSERT_EQ(
+          abortParticipant(scopedParticipant, std::current_exception()),
+          32 * MB);
     }
     abortCompletedFlag = true;
     abortCompletedWait.notifyAll();
@@ -1536,6 +1549,67 @@ DEBUG_ONLY_TEST_F(ArbitrationParticipantTest, reclaimLockTimeout) {
   ASSERT_FALSE(task->pool()->aborted());
   ASSERT_EQ(scopedParticipant->stats().numReclaims, 1);
 }
+
+// Verifies that an abort that does not acquire the reclaim lock within its max
+// wait time returns without building the error or aborting, and that a later
+// abort succeeds once the running reclaim releases the lock.
+DEBUG_ONLY_TEST_F(ArbitrationParticipantTest, abortLockTimeout) {
+  auto task = createTask(kMemoryCapacity);
+  const auto config = arbitrationConfig();
+  auto participant = ArbitrationParticipant::create(10, task->pool(), &config);
+  task->allocate(32 * MB);
+  auto scopedParticipant = participant->lock().value();
+
+  std::atomic_bool holderStarted{false};
+  folly::EventCount holderStartWait;
+  std::atomic_bool holderResumeFlag{false};
+  folly::EventCount holderResume;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::memory::ArbitrationParticipant::reclaim",
+      std::function<void(ArbitrationParticipant*)>(
+          ([&](ArbitrationParticipant* /*unused*/) {
+            if (holderStarted.exchange(true)) {
+              return;
+            }
+            holderStartWait.notifyAll();
+            holderResume.await([&]() { return holderResumeFlag.load(); });
+          })));
+
+  std::thread holderThread([&]() {
+    memory::MemoryReclaimer::Stats stats;
+    scopedParticipant->reclaim(MB, /*maxWaitTimeNs=*/1'000'000'000'000, stats);
+  });
+  holderStartWait.await([&]() { return holderStarted.load(); });
+
+  std::atomic_int numMakeErrors{0};
+  const auto makeErrorFn = [&]() {
+    ++numMakeErrors;
+    try {
+      VELOX_FAIL("test abort");
+    } catch (const VeloxRuntimeError&) {
+      return std::current_exception();
+    }
+  };
+  ASSERT_EQ(
+      scopedParticipant->abort(makeErrorFn, /*maxWaitTimeNs=*/0), std::nullopt);
+  ASSERT_EQ(
+      scopedParticipant->abort(makeErrorFn, /*maxWaitTimeNs=*/100'000'000),
+      std::nullopt);
+  ASSERT_EQ(numMakeErrors, 0);
+  ASSERT_FALSE(scopedParticipant->aborted());
+  ASSERT_FALSE(task->pool()->aborted());
+
+  holderResumeFlag = true;
+  holderResume.notifyAll();
+  holderThread.join();
+  ASSERT_TRUE(
+      scopedParticipant->abort(makeErrorFn, /*maxWaitTimeNs=*/1'000'000'000'000)
+          .has_value());
+  ASSERT_EQ(numMakeErrors, 1);
+  ASSERT_TRUE(scopedParticipant->aborted());
+  ASSERT_TRUE(task->pool()->aborted());
+  VELOX_ASSERT_THROW(std::rethrow_exception(task->abortError()), "test abort");
+}
 #endif
 
 // This test verifies the aborted returns true until the participant has been
@@ -1564,7 +1638,8 @@ DEBUG_ONLY_TEST_F(ArbitrationParticipantTest, abortedCheck) {
     try {
       VELOX_FAIL(abortReason);
     } catch (const VeloxRuntimeError&) {
-      ASSERT_EQ(scopedParticipant->abort(std::current_exception()), MB);
+      ASSERT_EQ(
+          abortParticipant(scopedParticipant, std::current_exception()), MB);
     }
   });
   std::thread abortThread2([&]() {
@@ -1573,7 +1648,8 @@ DEBUG_ONLY_TEST_F(ArbitrationParticipantTest, abortedCheck) {
     try {
       VELOX_FAIL(abortReason);
     } catch (const VeloxRuntimeError&) {
-      ASSERT_EQ(scopedParticipant->abort(std::current_exception()), 0);
+      ASSERT_EQ(
+          abortParticipant(scopedParticipant, std::current_exception()), 0);
     }
   });
   ASSERT_FALSE(scopedParticipant->aborted());
@@ -1637,7 +1713,8 @@ DEBUG_ONLY_TEST_F(ArbitrationParticipantTest, concurrentAbort) {
     try {
       VELOX_FAIL("test abort 2");
     } catch (const VeloxRuntimeError&) {
-      EXPECT_EQ(scopedParticipant->abort(std::current_exception()), 0);
+      EXPECT_EQ(
+          abortParticipant(scopedParticipant, std::current_exception()), 0);
     }
     secondAbortCompleted = true;
   });
@@ -1792,7 +1869,8 @@ TEST_F(ArbitrationParticipantTest, arbitrationOperation) {
     try {
       VELOX_FAIL("abort op");
     } catch (const VeloxRuntimeError&) {
-      ASSERT_EQ(scopedParticipant->abort(std::current_exception()), 0);
+      ASSERT_EQ(
+          abortParticipant(scopedParticipant, std::current_exception()), 0);
     }
     ASSERT_TRUE(abortOp.aborted());
 

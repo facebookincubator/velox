@@ -203,6 +203,17 @@ double SharedArbitrator::ExtraConfig::globalArbitrationAbortTimeRatio(
       kDefaultGlobalArbitrationAbortTimeRatio);
 }
 
+uint64_t SharedArbitrator::ExtraConfig::globalArbitrationAbortWaitTimeNs(
+    const std::unordered_map<std::string, std::string>& configs) {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             config::toDuration(
+                 getConfig<std::string>(
+                     configs,
+                     kGlobalArbitrationAbortWaitTime,
+                     std::string(kDefaultGlobalArbitrationAbortWaitTime))))
+      .count();
+}
+
 SharedArbitrator::SharedArbitrator(const Config& config)
     : MemoryArbitrator(config),
       capacity_(config.capacity),
@@ -229,6 +240,8 @@ SharedArbitrator::SharedArbitrator(const Config& config)
           ExtraConfig::globalArbitrationMemoryReclaimPct(config.extraConfigs)),
       globalArbitrationAbortTimeRatio_(
           ExtraConfig::globalArbitrationAbortTimeRatio(config.extraConfigs)),
+      globalArbitrationAbortWaitTimeNs_(
+          ExtraConfig::globalArbitrationAbortWaitTimeNs(config.extraConfigs)),
       globalArbitrationWithoutSpill_(
           ExtraConfig::globalArbitrationWithoutSpill(config.extraConfigs)),
       freeReservedCapacity_(reservedCapacity_),
@@ -271,6 +284,8 @@ SharedArbitrator::SharedArbitrator(const Config& config)
                         << globalArbitrationMemoryReclaimPct_
                         << ", global arbitration abort time ratio "
                         << globalArbitrationAbortTimeRatio_
+                        << ", global arbitration abort wait time "
+                        << succinctNanos(globalArbitrationAbortWaitTimeNs_)
                         << ", global arbitration skip spill "
                         << globalArbitrationWithoutSpill_;
   }
@@ -639,8 +654,12 @@ SharedArbitrator::sortAndGroupAbortCandidates(
 }
 
 std::optional<ArbitrationCandidate> SharedArbitrator::findAbortCandidate(
-    bool force) {
+    bool force,
+    const std::unordered_set<uint64_t>& skippedParticipants) {
   auto candidates = getCandidates();
+  std::erase_if(candidates, [&](const ArbitrationCandidate& candidate) {
+    return skippedParticipants.contains(candidate.participant->id());
+  });
 
   // Account in attempting global arbitration capacity for fair selection, to
   // avoid unfairness caused by small participant requesting large grow.
@@ -793,9 +812,12 @@ uint64_t SharedArbitrator::shrinkCapacity(
   totalReclaimedCapacity += reclaimUnusedCapacity();
 
   if ((totalReclaimedCapacity < targetBytes) && allowAbort) {
+    // Does not wait for a running reclaim of a victim, so that an external
+    // shrink, such as a memory pushback, is never blocked by a slow spill.
+    std::unordered_set<uint64_t> abortSkippedParticipants;
     for (;;) {
-      const uint64_t reclaimedCapacity =
-          reclaimUsedMemoryByAbort(/*force=*/false);
+      const uint64_t reclaimedCapacity = reclaimUsedMemoryByAbort(
+          /*force=*/false, /*maxWaitTimeNs=*/0, abortSkippedParticipants);
       if (reclaimedCapacity == 0) {
         break;
       }
@@ -1058,6 +1080,7 @@ void SharedArbitrator::runGlobalArbitration() {
   uint64_t reclaimedBytes{0};
   std::unordered_set<uint64_t> reclaimedParticipants;
   std::unordered_set<uint64_t> failedParticipants;
+  std::unordered_set<uint64_t> abortSkippedParticipants;
   bool allParticipantsReclaimed{false};
 
   TestValue::adjust(
@@ -1081,7 +1104,13 @@ void SharedArbitrator::runGlobalArbitration() {
           allParticipantsReclaimed,
           reclaimedBytes);
       if (shouldReclaimByAbort) {
-        reclaimedBytes = reclaimUsedMemoryByAbort(/*force=*/true);
+        // Waits a bounded time for a running reclaim of a victim, so that
+        // global arbitration aborts the next victim instead of blocking on a
+        // slow or stuck spill.
+        reclaimedBytes = reclaimUsedMemoryByAbort(
+            /*force=*/true,
+            globalArbitrationAbortWaitTimeNs_,
+            abortSkippedParticipants);
       } else {
         reclaimedBytes = reclaimUsedMemoryBySpill(
             targetBytes,
@@ -1352,31 +1381,47 @@ uint64_t SharedArbitrator::reclaimUsedMemoryBySpill(
   return reclaimedBytes;
 }
 
-uint64_t SharedArbitrator::reclaimUsedMemoryByAbort(bool force) {
+uint64_t SharedArbitrator::reclaimUsedMemoryByAbort(
+    bool force,
+    uint64_t maxWaitTimeNs,
+    std::unordered_set<uint64_t>& skippedParticipants) {
   TestValue::adjust(
       "facebook::velox::memory::SharedArbitrator::reclaimUsedMemoryByAbort",
       this);
-  const auto victimOpt = findAbortCandidate(force);
-  if (!victimOpt.has_value()) {
-    return 0;
-  }
-  const auto& victim = victimOpt.value();
+  const folly::stop_watch<std::chrono::nanoseconds> abortWatch;
+  for (;;) {
+    const auto victimOpt = findAbortCandidate(force, skippedParticipants);
+    if (!victimOpt.has_value()) {
+      return 0;
+    }
+    const auto& victim = victimOpt.value();
 
-  // NOTE: we expect the aborted query will terminate and free up resource soon
-  // after abort operation.
-  const auto currentCapacity = victim.participant->pool()->capacity();
-  try {
-    VELOX_MEM_POOL_ABORTED(
-        "Memory pool aborted to reclaim used memory, current capacity {}, "
-        "requesting capacity from global arbitration {} memory pool "
-        "stats:\n{}\n{}",
-        succinctBytes(currentCapacity),
-        succinctBytes(victim.participant->globalArbitrationGrowCapacity()),
-        victim.participant->pool()->toString(),
-        victim.participant->pool()->treeMemoryUsage());
-  } catch (VeloxRuntimeError&) {
-    abort(victim.participant, std::current_exception());
-    return currentCapacity;
+    // NOTE: we expect the aborted query will terminate and free up resource
+    // soon after abort operation.
+    const auto currentCapacity = victim.participant->pool()->capacity();
+    const auto makeErrorFn = [&]() {
+      try {
+        VELOX_MEM_POOL_ABORTED(
+            "Memory pool aborted to reclaim used memory, current capacity {}, "
+            "requesting capacity from global arbitration {} memory pool "
+            "stats:\n{}\n{}",
+            succinctBytes(currentCapacity),
+            succinctBytes(victim.participant->globalArbitrationGrowCapacity()),
+            victim.participant->pool()->toString(),
+            victim.participant->pool()->treeMemoryUsage());
+      } catch (const VeloxRuntimeError&) {
+        return std::current_exception();
+      }
+    };
+    const uint64_t elapsedNs = abortWatch.elapsed().count();
+    const uint64_t remainingWaitTimeNs =
+        elapsedNs < maxWaitTimeNs ? maxWaitTimeNs - elapsedNs : 0;
+    if (abort(victim.participant, makeErrorFn, remainingWaitTimeNs)
+            .has_value()) {
+      return currentCapacity;
+    }
+    RECORD_METRIC_VALUE(kMetricArbitratorAbortSkippedCount);
+    skippedParticipants.insert(victim.participant->id());
   }
 }
 
@@ -1448,19 +1493,23 @@ void SharedArbitrator::updateMemoryReclaimStats(
       kMetricQueryMemoryReclaimedBytes, reclaimedBytes);
 }
 
-uint64_t SharedArbitrator::abort(
+std::optional<uint64_t> SharedArbitrator::abort(
     const ScopedArbitrationParticipant& participant,
-    const std::exception_ptr& error) {
+    const std::function<std::exception_ptr()>& makeErrorFn,
+    uint64_t maxWaitTimeNs) {
+  const auto freedBytes = participant->abort(makeErrorFn, maxWaitTimeNs);
+  if (!freedBytes.has_value()) {
+    return std::nullopt;
+  }
   RECORD_METRIC_VALUE(kMetricArbitratorAbortedCount);
   ++numAborted_;
-  const uint64_t freedBytes = participant->abort(error);
   // NOTE: no matter memory pool abort throws or not, it should have been
   // marked as aborted to prevent any new memory arbitration triggered from
   // the aborted memory pool.
   VELOX_CHECK(participant->aborted());
-  reclaimedUsedBytes_ += freedBytes;
+  reclaimedUsedBytes_ += freedBytes.value();
   removeGlobalArbitrationWaiter(participant->id());
-  freeCapacity(freedBytes);
+  freeCapacity(freedBytes.value());
   return freedBytes;
 }
 
