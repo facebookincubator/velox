@@ -382,6 +382,9 @@ std::optional<std::string> unsupportedFiltersReason(
 // property. An absent property means the process-wide CudfConfig default. A
 // connector sees only its catalog's session properties, never the query
 // config, which is why this can disagree with CudfDriverAdapter.
+// TODO: Default to the query's cudf.enabled instead of the process-wide value
+// once ConnectorQueryCtx exposes the session QueryConfig
+// (facebookincubator/velox#19476).
 bool cudfIsEnabledForCatalog(const ConnectorQueryCtx& connectorQueryCtx) {
   if (!cudfIsRegistered()) {
     return false;

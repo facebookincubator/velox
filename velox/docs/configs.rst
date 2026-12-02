@@ -1682,7 +1682,9 @@ Note: These configurations are experimental and subject to change.
        * the query config, which the cuDF driver adapter reads, and
        * the connector session properties of each catalog the query reads,
          which is where the cuDF connectors read it. A catalog without an
-         entry falls back to this process-wide value.
+         entry falls back to this process-wide value. This copy is needed
+         only until connectors can read the query config; a catalog without
+         an entry will then follow the query.
 
        If the two resolve to different values for a catalog:
 
