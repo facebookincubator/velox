@@ -39,10 +39,10 @@ std::unique_ptr<cudf::column> rowIndexSequence(
     rmm::device_async_resource_ref mr) {
   return cudf::sequence(
       numRows,
-      cudf::numeric_scalar<cudf::size_type>(0, true, stream, mr),
-      cudf::numeric_scalar<cudf::size_type>(1, true, stream, mr),
+      cudf::numeric_scalar<cudf::size_type>(0, true, stream, withTempMr(mr)),
+      cudf::numeric_scalar<cudf::size_type>(1, true, stream, withTempMr(mr)),
       stream,
-      mr);
+      withTempMr(mr));
 }
 
 std::unique_ptr<cudf::column> matchedRowFlags(
@@ -51,15 +51,18 @@ std::unique_ptr<cudf::column> matchedRowFlags(
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) {
   auto rowIndices = rowIndexSequence(numRows, stream, get_temp_mr());
-  return cudf::contains(matchedIndices, rowIndices->view(), stream, mr);
+  return cudf::contains(
+      matchedIndices, rowIndices->view(), stream, withTempMr(mr));
 }
 
 std::unique_ptr<cudf::column> makeAllFalseColumn(
     cudf::size_type numRows,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) {
-  auto falseScalar = cudf::numeric_scalar<bool>(false, true, stream, mr);
-  return cudf::make_column_from_scalar(falseScalar, numRows, stream, mr);
+  auto falseScalar =
+      cudf::numeric_scalar<bool>(false, true, stream, withTempMr(mr));
+  return cudf::make_column_from_scalar(
+      falseScalar, numRows, stream, withTempMr(mr));
 }
 
 std::unique_ptr<cudf::column> getMaskedIndices(
@@ -71,9 +74,9 @@ std::unique_ptr<cudf::column> getMaskedIndices(
 
   auto indicesTable = maskType == MaskType::kMatched
       ? cudf::apply_retention_mask(
-            cudf::table_view{{seq->view()}}, mask, stream, mr)
+            cudf::table_view{{seq->view()}}, mask, stream, withTempMr(mr))
       : cudf::apply_deletion_mask(
-            cudf::table_view{{seq->view()}}, mask, stream, mr);
+            cudf::table_view{{seq->view()}}, mask, stream, withTempMr(mr));
 
   return std::move(indicesTable->release().front());
 }
@@ -122,7 +125,7 @@ void CudfJoinMatchTracker::orFlags(
       cudf::binary_operator::BITWISE_OR,
       cudf::data_type{cudf::type_id::BOOL8},
       stream,
-      mr);
+      withTempMr(mr));
   // binary_operation is async on `stream`; the old column destructs via
   // cudaFreeAsync on its allocation stream (not `stream`), so the free
   // can race the kernel. Drain `stream` before the move-assign.
@@ -220,7 +223,7 @@ filterJoinIndices(
       cudf::join_kind::INNER_JOIN,
       std::nullopt,
       stream,
-      get_temp_mr());
+      tempMrs());
 }
 
 RowVectorPtr makeJoinOutput(

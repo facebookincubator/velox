@@ -17,6 +17,7 @@
 #include "velox/expression/SimpleFunctionRegistry.h"
 #include "velox/expression/SpecialFormRegistry.h"
 #include "velox/functions/sparksql/Size.h"
+#include "velox/functions/sparksql/SubfieldFilterParser.h"
 
 namespace facebook::velox::functions::sparksql {
 
@@ -50,6 +51,8 @@ void registerFunctions(const std::string& prefix) {
   registerSpecialFormGeneralFunctions(prefix);
   registerStringFunctions(prefix);
   registerUrlFunctions(prefix);
+  exec::ExprToSubfieldFilterParser::registerParser(
+      std::make_shared<SubfieldFilterParser>(prefix));
 }
 
 std::vector<std::string> listFunctionNames() {

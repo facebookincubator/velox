@@ -428,9 +428,15 @@ CudfNestedLoopJoinProbe::crossJoinConditionalIndices(
   auto probeRange = rowIndexSequence(numProbeRows, stream, mr);
   auto buildRange = rowIndexSequence(numBuildRows, stream, mr);
   auto probeIndicesTable = cudf::repeat(
-      cudf::table_view{{probeRange->view()}}, numBuildRows, stream, mr);
+      cudf::table_view{{probeRange->view()}},
+      numBuildRows,
+      stream,
+      withTempMr(mr));
   auto buildIndicesTable = cudf::tile(
-      cudf::table_view{{buildRange->view()}}, numProbeRows, stream, mr);
+      cudf::table_view{{buildRange->view()}},
+      numProbeRows,
+      stream,
+      withTempMr(mr));
   auto probeIndices = std::move(probeIndicesTable->release()[0]);
   auto buildIndices = std::move(buildIndicesTable->release()[0]);
 
@@ -439,13 +445,13 @@ CudfNestedLoopJoinProbe::crossJoinConditionalIndices(
       probeIndices->view(),
       cudf::out_of_bounds_policy::DONT_CHECK,
       stream,
-      cudf::memory_resources{mr, get_temp_mr()});
+      withTempMr(mr));
   auto gatheredBuild = cudf::gather(
       buildView,
       buildIndices->view(),
       cudf::out_of_bounds_policy::DONT_CHECK,
       stream,
-      cudf::memory_resources{mr, get_temp_mr()});
+      withTempMr(mr));
 
   std::vector<cudf::column_view> combinedViews;
   auto gatheredProbeView = gatheredProbe->view();
@@ -467,13 +473,13 @@ CudfNestedLoopJoinProbe::crossJoinConditionalIndices(
   auto mask = asView(filterColumn);
 
   auto filteredProbeIndices = cudf::apply_retention_mask(
-      cudf::table_view{{probeIndices->view()}}, mask, stream, mr);
+      cudf::table_view{{probeIndices->view()}}, mask, stream, withTempMr(mr));
   auto probeIndicesCols = filteredProbeIndices->release();
 
   std::unique_ptr<cudf::column> filteredBuildIndicesCol;
   if (needBuildIndices) {
     auto filteredBuildIndices = cudf::apply_retention_mask(
-        cudf::table_view{{buildIndices->view()}}, mask, stream, mr);
+        cudf::table_view{{buildIndices->view()}}, mask, stream, withTempMr(mr));
     filteredBuildIndicesCol = std::move(filteredBuildIndices->release()[0]);
   }
   return {std::move(probeIndicesCols[0]), std::move(filteredBuildIndicesCol)};
@@ -488,16 +494,15 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::crossJoinZeroColumnBuild(
   // cudf::cross_join's row order). The output is exactly the probe output
   // columns in order, so the repeated table is the result.
   auto repeatCounts = cudf::make_column_from_scalar(
-      cudf::numeric_scalar<cudf::size_type>(
-          buildRows, true, stream, get_temp_mr()),
+      cudf::numeric_scalar<cudf::size_type>(buildRows, true, stream, tempMrs()),
       probeView.num_rows(),
       stream,
-      get_temp_mr());
+      tempMrs());
   return cudf::repeat(
       probeView.select(outputLayout_.probeColumnIndices()),
       repeatCounts->view(),
       stream,
-      get_output_mr());
+      withTempMr(get_output_mr()));
 }
 
 std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::joinWithBuildBatch(
@@ -551,7 +556,7 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::joinWithBuildBatch(
               tree_.back(),
               std::nullopt,
               stream,
-              get_temp_mr());
+              tempMrs());
 
       VELOX_CHECK_LE(
           static_cast<int64_t>(leftIndicesBuffer->size()),
@@ -610,8 +615,8 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::joinWithBuildBatch(
     return crossJoinZeroColumnBuild(probeTableView, buildRows, stream);
   }
 
-  auto crossResult =
-      cudf::cross_join(probeTableView, buildView, stream, get_output_mr());
+  auto crossResult = cudf::cross_join(
+      probeTableView, buildView, stream, withTempMr(get_output_mr()));
 
   // Cross join matches every row, so no per-row matched flags are needed:
   // probeMatchedFlags_ is only consumed via emitProbeMismatchRows, which is
@@ -642,7 +647,7 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::emitProbeMismatchRows(
       auto probeGatherView =
           probeTableView.select(outputLayout_.probeColumnIndices());
       unmatchedProbe = std::make_unique<cudf::table>(
-          probeGatherView, stream, get_output_mr());
+          probeGatherView, stream, withTempMr(get_output_mr()));
     }
   } else {
     auto matchedMask = probeMatchedFlags_->view();
@@ -650,12 +655,12 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::emitProbeMismatchRows(
       auto probeGatherView =
           probeTableView.select(outputLayout_.probeColumnIndices());
       unmatchedProbe = cudf::apply_deletion_mask(
-          probeGatherView, matchedMask, stream, get_output_mr());
+          probeGatherView, matchedMask, stream, withTempMr(get_output_mr()));
       numUnmatched = static_cast<cudf::size_type>(unmatchedProbe->num_rows());
     } else {
       // No probe columns in output — count unmatched rows from the mask.
       auto countTable = cudf::apply_deletion_mask(
-          cudf::table_view{{matchedMask}}, matchedMask, stream, get_temp_mr());
+          cudf::table_view{{matchedMask}}, matchedMask, stream, tempMrs());
       numUnmatched = static_cast<cudf::size_type>(countTable->num_rows());
     }
   }
@@ -700,12 +705,12 @@ RowVectorPtr CudfNestedLoopJoinProbe::emitBuildMismatchRows(
     auto buildGatherView =
         buildTable->view().select(outputLayout_.buildColumnIndices());
     unmatchedBuild = cudf::apply_deletion_mask(
-        buildGatherView, matchedMask, stream, get_output_mr());
+        buildGatherView, matchedMask, stream, withTempMr(get_output_mr()));
     numUnmatched = static_cast<cudf::size_type>(unmatchedBuild->num_rows());
   } else {
     // No build columns in output — count unmatched rows from the mask.
     auto countTable = cudf::apply_deletion_mask(
-        cudf::table_view{{matchedMask}}, matchedMask, stream, get_temp_mr());
+        cudf::table_view{{matchedMask}}, matchedMask, stream, tempMrs());
     numUnmatched = static_cast<cudf::size_type>(countTable->num_rows());
   }
 
@@ -778,9 +783,9 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
       // No filter + non-empty build: all probe rows match (true).
       // Empty build: no probe rows match (false).
       auto scalar =
-          cudf::numeric_scalar<bool>(!buildEmpty_, true, stream, get_temp_mr());
+          cudf::numeric_scalar<bool>(!buildEmpty_, true, stream, tempMrs());
       matchFlags = cudf::make_column_from_scalar(
-          scalar, numProbeRows, stream, get_temp_mr());
+          scalar, numProbeRows, stream, tempMrs());
     } else {
       // Filtered: compute matched probe indices against the single build table.
       matchFlags = makeAllFalseColumn(numProbeRows, stream, get_temp_mr());
@@ -818,7 +823,7 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
             tree_.back(),
             {},
             stream,
-            get_temp_mr());
+            tempMrs());
         matchedIndicesSize =
             static_cast<cudf::size_type>(matchedIndicesBuffer->size());
         matchedIndicesView = indicesView(*matchedIndicesBuffer);
@@ -850,21 +855,21 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
             cudf::binary_operator::BITWISE_OR,
             cudf::data_type{cudf::type_id::BOOL8},
             stream,
-            get_temp_mr());
+            tempMrs());
       }
     }
 
     // Copy match flags into output memory resource since they go into the
     // output table passed downstream.
     auto outputMatchFlags = std::make_unique<cudf::column>(
-        matchFlags->view(), stream, get_output_mr());
+        matchFlags->view(), stream, withTempMr(get_output_mr()));
 
     // Assemble output: probe columns at their mapped positions + match column
     // at the last position.
     auto probeGatherView =
         probeTableView.select(outputLayout_.probeColumnIndices());
-    auto gatheredProbe =
-        std::make_unique<cudf::table>(probeGatherView, stream, get_output_mr());
+    auto gatheredProbe = std::make_unique<cudf::table>(
+        probeGatherView, stream, withTempMr(get_output_mr()));
     auto probeCols = gatheredProbe->release();
 
     auto numOutputColumns = outputType_->size();

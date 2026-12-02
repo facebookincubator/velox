@@ -48,45 +48,15 @@ class NullableEncodingView final : public TypedEncodingView<T> {
       velox::memory::MemoryPool* pool,
       const Encoding::Options& options)
       : TypedEncodingView<T>{data, pool, options} {
-    NIMBLE_CHECK_LT(
-        this->rowCount_,
-        std::numeric_limits<uint32_t>::max(),
-        "Nullable row count exceeds offset capacity");
-    NIMBLE_CHECK_LE(
-        this->dataOffset_,
-        data.size(),
-        "Nullable encoding prefix exceeds payload bounds");
-    const char* position = data.data() + this->dataOffset_;
-    NIMBLE_CHECK_LE(
-        sizeof(uint32_t),
-        static_cast<size_t>(data.data() + data.size() - position),
-        "Nullable encoding is missing its value-stream length");
-    const auto nonNullBytes = encoding::readUint32(position);
-    NIMBLE_CHECK_LE(
-        nonNullBytes,
-        static_cast<size_t>(data.data() + data.size() - position),
-        "Nullable value encoding exceeds payload bounds");
-    const std::string_view nonNullValues{position, nonNullBytes};
-    position += nonNullBytes;
-    const std::string_view nulls{
-        position, static_cast<size_t>(data.data() + data.size() - position)};
-
-    nonNullValues_ =
-        createTypedEncodingView<T>(nonNullValues, this->pool_, this->options_);
-    NIMBLE_CHECK_LE(
-        numNonNullRows(),
-        this->rowCount_,
-        "Nullable value stream has more rows than its null stream");
-    if (options.cacheEncodingView) {
-      initializeCached(nulls);
-    } else {
-      initializeUncached(nulls);
-    }
+    bind(data);
   }
 
+  /// Passes `addStringBuffer` to the single read of the child that returns
+  /// every non-null value, as the read of ranges below does.
   uint32_t read(
       std::span<const uint32_t> indices,
       const std::function<void(uint32_t)>& setNull,
+      const std::function<void(velox::BufferPtr)>& addStringBuffer,
       void* output) const final {
     NIMBLE_CHECK_LE(indices.size(), std::numeric_limits<uint32_t>::max());
     const auto numIndices = static_cast<uint32_t>(indices.size());
@@ -100,7 +70,7 @@ class NullableEncodingView final : public TypedEncodingView<T> {
     }
     if (numNonNullRows() == this->rowCount_) {
       // The compact child holds every row.
-      nonNullValues_->readAt(indices, typedOutput);
+      nonNullValues_->read(indices, setNull, addStringBuffer, typedOutput);
       return numIndices;
     }
     std::optional<NullsWindow> nullsWindow;
@@ -149,9 +119,11 @@ class NullableEncodingView final : public TypedEncodingView<T> {
       return 0;
     }
     if (nonNullIndices.size() == numIndices) {
-      nonNullValues_->readAt(
+      nonNullValues_->read(
           std::span<const uint32_t>{
               nonNullIndices.data(), nonNullIndices.size()},
+          setNull,
+          addStringBuffer,
           typedOutput);
       return static_cast<uint32_t>(nonNullIndices.size());
     }
@@ -159,8 +131,10 @@ class NullableEncodingView final : public TypedEncodingView<T> {
     ScopedVector<physicalType> values{
         0, this->pool_, this->options_.bufferPool};
     values.resize(nonNullIndices.size());
-    nonNullValues_->readAt(
+    nonNullValues_->read(
         std::span<const uint32_t>{nonNullIndices.data(), nonNullIndices.size()},
+        setNull,
+        addStringBuffer,
         values.data());
     for (size_t i{0}; i < values.size(); ++i) {
       typedOutput[outputIndices[i]] = values[i];
@@ -168,9 +142,13 @@ class NullableEncodingView final : public TypedEncodingView<T> {
     return static_cast<uint32_t>(nonNullIndices.size());
   }
 
+  /// Passes `addStringBuffer` to the single read of the child that returns
+  /// every non-null value, which passes the buffers of the strings. Null rows
+  /// hold empty values.
   uint32_t read(
       std::span<const RowRange> ranges,
       const std::function<void(uint32_t)>& setNull,
+      const std::function<void(velox::BufferPtr)>& addStringBuffer,
       void* output) const final {
     const auto numRows = this->checkReadRanges(ranges);
     auto* typedOutput = static_cast<physicalType*>(output);
@@ -183,7 +161,7 @@ class NullableEncodingView final : public TypedEncodingView<T> {
     }
     if (numNonNullRows() == this->rowCount_) {
       // The compact child holds every row.
-      nonNullValues_->read(ranges, setNull, typedOutput);
+      nonNullValues_->read(ranges, setNull, addStringBuffer, typedOutput);
       return numRows;
     }
 
@@ -228,14 +206,16 @@ class NullableEncodingView final : public TypedEncodingView<T> {
       return 0;
     }
     if (runs.numRows() == numRows) {
-      nonNullValues_->read(runs.ranges(), setNull, typedOutput);
+      nonNullValues_->read(
+          runs.ranges(), setNull, addStringBuffer, typedOutput);
       return numRows;
     }
 
     ScopedVector<physicalType> values{
         0, this->pool_, this->options_.bufferPool};
     values.resize(runs.numRows());
-    nonNullValues_->read(runs.ranges(), setNull, values.data());
+    nonNullValues_->read(
+        runs.ranges(), setNull, addStringBuffer, values.data());
     scatterRuns(values.data(), runs, typedOutput);
     return runs.numRows();
   }
@@ -456,29 +436,65 @@ class NullableEncodingView final : public TypedEncodingView<T> {
     const NullsView view_;
   };
 
-  // Reads the null flag of every row once and keeps the flags and the number of
-  // non-null rows before each row, so that reads need no stream access.
-  void initializeCached(std::string_view nulls) {
-    const auto nullsView =
-        createTypedEncodingView<bool>(nulls, this->pool_, this->options_);
-    NIMBLE_CHECK_EQ(
-        nullsView->rowCount(),
-        this->rowCount_,
-        "Nullable null stream row count must match its parent");
-    cached_ = CachedNulls::create(
-        *nullsView, numNonNullRows(), this->pool_, this->options_.bufferPool);
+  bool rebindImpl(std::string_view data) final {
+    bind(data);
+    return true;
   }
 
-  // Keeps the null stream as a view, so that a read derives the flags and the
-  // non-null rows before them for its own rows and keeps nothing.
-  void initializeUncached(std::string_view nulls) {
-    nullsView_ =
-        createTypedEncodingView<bool>(nulls, this->pool_, this->options_);
+  // Splits 'data', the encoding that the view is created over or rebound to,
+  // into its value and null streams, binds a view to each, and reads the null
+  // flags with cacheEncodingView.
+  void bind(std::string_view data) {
+    NIMBLE_CHECK_LT(
+        this->rowCount_,
+        std::numeric_limits<uint32_t>::max(),
+        "Nullable row count exceeds offset capacity");
+    NIMBLE_CHECK_LE(
+        this->dataOffset_,
+        data.size(),
+        "Nullable encoding prefix exceeds payload bounds");
+    const char* position = data.data() + this->dataOffset_;
+    NIMBLE_CHECK_LE(
+        sizeof(uint32_t),
+        static_cast<size_t>(data.data() + data.size() - position),
+        "Nullable encoding is missing its value-stream length");
+    const auto nonNullBytes = encoding::readUint32(position);
+    NIMBLE_CHECK_LE(
+        nonNullBytes,
+        static_cast<size_t>(data.data() + data.size() - position),
+        "Nullable value encoding exceeds payload bounds");
+    const std::string_view nonNullValues{position, nonNullBytes};
+    position += nonNullBytes;
+    const std::string_view nulls{
+        position, static_cast<size_t>(data.data() + data.size() - position)};
+
+    nonNullValues_ = rebindTypedEncodingView<T>(
+        std::move(nonNullValues_), nonNullValues, this->pool_, this->options_);
+    NIMBLE_CHECK_LE(
+        numNonNullRows(),
+        this->rowCount_,
+        "Nullable value stream has more rows than its null stream");
+    nullsView_ = rebindTypedEncodingView<bool>(
+        std::move(nullsView_), nulls, this->pool_, this->options_);
     NIMBLE_CHECK_NOT_NULL(nullsView_);
     NIMBLE_CHECK_EQ(
         nullsView_->rowCount(),
         this->rowCount_,
         "Nullable null stream row count must match its parent");
+    if (this->options_.cacheEncodingView) {
+      // Reads the null flag of every row once and keeps the flags and the
+      // number of non-null rows before each row, so that reads need no stream
+      // access.
+      cached_ = CachedNulls::create(
+          *nullsView_,
+          numNonNullRows(),
+          this->pool_,
+          this->options_.bufferPool);
+    } else {
+      // A read derives the flags and the non-null rows before them for its
+      // own rows from the null stream and keeps nothing.
+      cached_.reset();
+    }
   }
 
   // Returns whether the view holds the flags and the non-null rows before each
@@ -713,8 +729,9 @@ class NullableEncodingView final : public TypedEncodingView<T> {
   // Holds the flag and the preceding non-null rows of every row. Set only with
   // cacheEncodingView, so a view without it holds only the two child views.
   std::unique_ptr<const CachedNulls> cached_;
-  // Reads flags and counts non-null rows of single reads. Set only without
-  // cacheEncodingView.
+  // Reads flags and counts non-null rows of single reads without
+  // cacheEncodingView. With it, only builds cached_, and stays to be rebound
+  // with the view.
   std::unique_ptr<TypedEncodingView<bool>> nullsView_;
 };
 

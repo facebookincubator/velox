@@ -169,13 +169,13 @@ CudfJoinOutputLayout::gatherOutputColumns(
       probeIndices,
       oobPolicy,
       stream,
-      cudf::memory_resources{get_output_mr(), get_temp_mr()});
+      withTempMr(get_output_mr()));
   auto buildResult = cudf::gather(
       buildView.select(buildColumnIndices_),
       buildIndices,
       oobPolicy,
       stream,
-      cudf::memory_resources{get_output_mr(), get_temp_mr()});
+      withTempMr(get_output_mr()));
 
   std::vector<std::unique_ptr<cudf::column>> outCols(numOutputColumns);
   auto probeCols = probeResult->release();
