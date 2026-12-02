@@ -87,6 +87,26 @@ int levelBitWidth(int32_t maxLevel) {
 }
 } // namespace
 
+int128_t PageReader::decodeByteArrayDecimal(std::string_view value) {
+  VELOX_CHECK_GT(value.size(), 0, "Parquet decimal byte array is empty");
+  VELOX_CHECK_LE(
+      value.size(),
+      sizeof(int128_t),
+      "Parquet decimal byte array exceeds int128 width: {}",
+      value.size());
+
+  uint128_t unscaledValue{0};
+  for (const auto byte : value) {
+    unscaledValue = (unscaledValue << 8) | static_cast<uint8_t>(byte);
+  }
+
+  if (value.size() < sizeof(int128_t) &&
+      (static_cast<uint8_t>(value.front()) & 0x80)) {
+    unscaledValue |= (~uint128_t{0}) << (value.size() * 8);
+  }
+  return std::bit_cast<int128_t>(unscaledValue);
+}
+
 void PageReader::seekToPage(int64_t row) {
   defineDecoder_.reset();
   repeatDecoder_.reset();

@@ -583,6 +583,29 @@ TEST_F(ParquetTableScanTest, countStar) {
   assertQuery(plan, {split}, "SELECT 20");
 }
 
+TEST_F(ParquetTableScanTest, plainByteArrayLongDecimal) {
+  // Both decimal columns use PLAIN BYTE_ARRAY pages.
+  const auto filePath = getExampleFilePath("decimal_byte_array_plain.parquet");
+  constexpr int128_t kTagId{64};
+  constexpr int128_t kUpdateTime{10'000'000'000'000'000'000ULL};
+
+  const auto decimalType = DECIMAL(20, 0);
+  const auto rowType = ROW({"tag_id", "update_time"}, decimalType);
+  common::SubfieldFilters filters;
+  filters.emplace(
+      common::Subfield("tag_id"), common::Filter::equalHugeint(kTagId));
+  auto plan = PlanBuilder()
+                  .startTableScan()
+                  .outputType(rowType)
+                  .subfieldFiltersMap(filters)
+                  .endTableScan()
+                  .project({"update_time"})
+                  .planNode();
+  auto expected = makeRowVector(
+      {"update_time"}, {makeFlatVector<int128_t>({kUpdateTime}, decimalType)});
+  AssertQueryBuilder(plan).split(makeSplit(filePath)).assertResults(expected);
+}
+
 TEST_F(ParquetTableScanTest, decimalSubfieldFilter) {
   // decimal.parquet holds two columns (a: DECIMAL(5, 2), b: DECIMAL(20, 5)) and
   // 20 rows (10 rows per group). Data is in plain uncompressed format:
