@@ -102,6 +102,27 @@ velox_add_cudf_test(
   LIBS ${CUDF_TEST_DEFAULT_LIBS}
 )
 
+# bits::countBits and bits::forEachWord on the device. gpu_shadows/ must precede
+# the Velox root, and --diag-error=20011 fails the build on host-only calls from
+# device code.
+velox_add_cudf_test(
+  NAME velox_cudf_bit_util_device_test
+  SOURCES BitUtilDeviceTest.cu
+  LIBS cudf::cudf Folly::folly
+)
+set_target_properties(velox_cudf_bit_util_device_test PROPERTIES CUDA_STANDARD 20)
+target_include_directories(
+  velox_cudf_bit_util_device_test
+  BEFORE
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../functions/gpu_shadows
+)
+target_compile_options(
+  velox_cudf_bit_util_device_test
+  PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+    $<$<COMPILE_LANGUAGE:CUDA>:--diag-error=20011>
+)
+
 velox_add_cudf_test(
   NAME velox_cudf_config_test
   SOURCES Main.cpp ConfigTest.cpp
