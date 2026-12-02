@@ -579,8 +579,8 @@ jobs:
           ctest --output-on-failure
 
   faiss-gpu:
-    # Builds only the FAISS GPU vector index tests, which faiss-gpu-tests runs
-    # on a GPU. The adapters build stays without FAISS GPU and Nimble.
+    # Builds FAISS GPU with cuVS, which the adapters build leaves out, and its
+    # tests, which faiss-gpu-tests runs on a GPU.
     name: Linux release with FAISS GPU
     if: ${{ inputs.is-full-mode && ! inputs.use-clang && !github.event.repository.fork }}
     runs-on: 32-core-ubuntu
@@ -666,7 +666,7 @@ jobs:
           ccache -sz
           make release \
             EXTRA_CMAKE_FLAGS="${EXTRA_CMAKE_FLAGS[*]}" \
-            TARGETS="velox_vector_index_gpu_test velox_exec_VectorSearchJoinGpuTest nimble_vector_index_gpu_test"
+            TARGETS="velox_vector_index_gpu_test velox_exec_VectorSearchJoinGpuTest"
           ccache -s
 
       - name: Package FAISS GPU Tests
@@ -675,7 +675,6 @@ jobs:
           tests=(
             _build/release/velox/common/vectorindex/tests/velox_vector_index_gpu_test
             _build/release/velox/exec/tests/velox_exec_VectorSearchJoinGpuTest
-            _build/release/velox/dwio/nimble/index/tests/nimble_vector_index_gpu_test
           )
           mkdir -p "$GPU_TEST_DIR/lib"
           cp "${tests[@]}" "$GPU_TEST_DIR/"
@@ -722,7 +721,7 @@ jobs:
           cd faiss-gpu-tests
           export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           status=0
-          for test in velox_vector_index_gpu_test velox_exec_VectorSearchJoinGpuTest nimble_vector_index_gpu_test; do
+          for test in velox_vector_index_gpu_test velox_exec_VectorSearchJoinGpuTest; do
             echo "::group::$test"
             ./"$test" || status=1
             echo "::endgroup::"

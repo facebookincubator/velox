@@ -25,7 +25,6 @@
 #include "velox/experimental/cudf/expression/prestosql/DateAddFunction.h"
 #include "velox/experimental/cudf/expression/prestosql/DatePlusIntervalFunction.h"
 #include "velox/experimental/cudf/expression/prestosql/UnixtimeFunctions.h"
-#include "velox/experimental/cudf/expression/prestosql/VectorDistanceFunctions.h"
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/expression/FunctionSignature.h"
@@ -297,7 +296,6 @@ void registerPrestoFunctions(const std::string& prefix) {
   // Presto's rules.
   setPrestoCastEnabled(true);
   registerPrestoArrayAccessFunctions(prefix);
-  prestosql::registerVectorDistanceFunctions(prefix);
 
   registerCudfFunction(
       prefix + "array_join",
