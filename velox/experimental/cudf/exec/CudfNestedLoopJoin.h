@@ -39,8 +39,6 @@
 
 namespace facebook::velox::cudf_velox {
 
-class CudaEvent;
-
 /// Concatenates the build-side input of all build drivers into a single cuDF
 /// table and transfers it to probe operators via CudfNestedLoopJoinBridge.
 ///
@@ -252,9 +250,6 @@ class CudfNestedLoopJoinProbe : public CudfOperatorBase {
   // noMoreInput() to ensure GPU-side ordering before the cross-peer
   // buildMatchedFlags_ merge (right/full join only).
   std::optional<cuda::stream_ref> lastProbeStream_;
-
-  // Copied from the bridge in isBlocked(). See CudfJoinBuildResult.
-  std::shared_ptr<CudaEvent> buildReadyEvent_;
 
   // Streams that read buildData_/buildPrecomputed_/scalars_/tree_/
   // filterEvaluator_/buildMatchedFlags_ in doGetOutput(). doClose() host-waits

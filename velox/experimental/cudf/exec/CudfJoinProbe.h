@@ -126,43 +126,68 @@ class CudfJoinMatchTracker {
   std::unique_ptr<cudf::column> flags_;
 };
 
-/// Makes stream wait on buildReadyEvent, if set, before stream reads build-side
-/// data. Every probe stream must wait, not only the first one, or its reads
-/// could start before the build data is ready. See
-/// CudfJoinBuildResult::buildReadyEvent.
-void waitForBuildReady(
-    const std::shared_ptr<CudaEvent>& buildReadyEvent,
-    cuda::stream_ref stream);
-
 /// Tracks the streams on which a probe driver reads build-side data or its own
 /// device state, so that it can host-wait for those reads before releasing
-/// that data.
+/// that data. Also makes each of those streams wait until the build data is
+/// ready.
 class CudfJoinReadTracker {
  public:
-  /// Registers a stream that is about to read the tracked data. Must be called
-  /// before submitting those reads so that creating the stream's completion
-  /// event cannot fail once work is in flight.
-  void registerStream(cuda::stream_ref stream);
+  /// Records the completion of a stream's reads when destroyed.
+  class Read {
+   public:
+    Read(const Read&) = delete;
+    Read& operator=(const Read&) = delete;
 
-  /// Records the stream's completion event after this operator's last read on
-  /// it has been submitted. Re-recording on a reused stream is sufficient
-  /// because stream ordering makes the latest recording cover earlier batches.
-  void recordCompletion(cuda::stream_ref stream) noexcept;
+    ~Read() {
+      tracker_.recordCompletion(stream_);
+    }
 
-  /// Host-waits for every registered stream's reads, then clears the tracker
-  /// so later calls do not wait again.
+   private:
+    friend class CudfJoinReadTracker;
+
+    Read(CudfJoinReadTracker& tracker, cuda::stream_ref stream)
+        : tracker_(tracker), stream_(stream) {}
+
+    CudfJoinReadTracker& tracker_;
+    cuda::stream_ref stream_;
+  };
+
+  /// Sets the event the build recorded once its data was ready. See
+  /// CudfJoinBuildResult::buildReadyEvent.
+  void setBuildReadyEvent(std::shared_ptr<CudaEvent> buildReadyEvent);
+
+  /// Makes stream wait until the build data is ready. Every stream that reads
+  /// build-side data must wait, not only the first one.
+  void waitForBuildReady(cuda::stream_ref stream) const;
+
+  /// Starts reads on stream: registers it, makes it wait until the build data
+  /// is ready and returns a guard that records the stream's completion once
+  /// the reads have been submitted. Call before submitting the reads, so that
+  /// creating the completion event cannot fail once work is in flight.
+  /// Re-recording on a reused stream is sufficient because stream ordering
+  /// makes the latest recording cover earlier batches.
+  [[nodiscard]] Read beginRead(cuda::stream_ref stream);
+
+  /// Host-waits for every stream's reads, then clears the tracker, including
+  /// the build-ready event, so later calls do not wait again.
   void waitForCompletion();
 
  private:
   struct ReadStream {
     cuda::stream_ref stream;
     std::unique_ptr<CudaEvent> completion;
-    /// Registered but not yet recorded. Only stays true if recording failed,
-    /// in which case cleanup falls back to synchronizing the whole stream.
+    // Registered but not yet recorded. Stays true if the build-ready wait or
+    // the recording failed, in which case cleanup synchronizes the stream.
     bool pending{false};
   };
 
   ReadStream* findReadStream(cuda::stream_ref stream);
+
+  void registerStream(cuda::stream_ref stream);
+
+  void recordCompletion(cuda::stream_ref stream) noexcept;
+
+  std::shared_ptr<CudaEvent> buildReadyEvent_;
 
   /// One reusable completion event per stream this probe instance has read
   /// shared or operator-owned state on. Streams are tracked independently so

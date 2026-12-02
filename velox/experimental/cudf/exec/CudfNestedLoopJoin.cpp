@@ -343,7 +343,7 @@ exec::BlockingReason CudfNestedLoopJoinProbe::isBlocked(
   }
 
   buildData_ = std::move(buildResult->payload);
-  buildReadyEvent_ = std::move(buildResult->buildReadyEvent);
+  readTracker_.setBuildReadyEvent(std::move(buildResult->buildReadyEvent));
 
   if (buildData_->rowCount == 0) {
     buildEmpty_ = true;
@@ -369,7 +369,7 @@ exec::BlockingReason CudfNestedLoopJoinProbe::isBlocked(
   // since the build table is fixed for the lifetime of this probe operator).
   if (hasFilter_ && !rightPrecomputeInstructions_.empty() && !buildEmpty_) {
     auto precomputeStream = cudfGlobalStreamPool().get_stream();
-    waitForBuildReady(buildReadyEvent_, precomputeStream);
+    readTracker_.waitForBuildReady(precomputeStream);
     auto buildColumnViews = tableViewToColumnViews(buildData_->table->view());
     buildPrecomputed_ = precomputeSubexpressions(
         buildColumnViews,
@@ -735,13 +735,7 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
         !buildMismatchEmitted_) {
       buildMismatchEmitted_ = true;
       auto stream = cudfGlobalStreamPool().get_stream();
-      readTracker_.registerStream(stream);
-      SCOPE_EXIT {
-        readTracker_.recordCompletion(stream);
-      };
-      // Fresh pool stream - must wait for the build-ready event before
-      // emitBuildMismatchRows() reads buildData_.
-      waitForBuildReady(buildReadyEvent_, stream);
+      auto readGuard = readTracker_.beginRead(stream);
       return emitBuildMismatchRows(stream);
     }
     if (noMoreInput_) {
@@ -754,15 +748,10 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
   auto cudfInput = std::dynamic_pointer_cast<CudfVector>(input_);
   VELOX_CHECK_NOT_NULL(cudfInput);
   auto stream = cudfInput->stream();
-  readTracker_.registerStream(stream);
-  SCOPE_EXIT {
-    readTracker_.recordCompletion(stream);
-  };
+  // Covers the rest of doGetOutput(): the LeftSemiProject path below and
+  // joinWithBuildBatch() further down both read buildData_ on this stream.
+  auto readGuard = readTracker_.beginRead(stream);
   lastProbeStream_ = stream;
-  // Wait once here for the rest of doGetOutput(): the LeftSemiProject path
-  // below and joinWithBuildBatch() further down both read buildData_ on
-  // this same stream.
-  waitForBuildReady(buildReadyEvent_, stream);
 
   // LeftSemiProject: emit all probe rows with a boolean match column.
   if (joinType_ == core::JoinType::kLeftSemiProject) {

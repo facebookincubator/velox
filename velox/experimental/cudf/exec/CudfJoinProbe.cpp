@@ -133,14 +133,6 @@ void CudfJoinMatchTracker::orFlags(
   flags_ = std::move(updatedFlags);
 }
 
-void waitForBuildReady(
-    const std::shared_ptr<CudaEvent>& buildReadyEvent,
-    cuda::stream_ref stream) {
-  if (buildReadyEvent != nullptr) {
-    buildReadyEvent->waitOn(stream);
-  }
-}
-
 CudfJoinReadTracker::ReadStream* CudfJoinReadTracker::findReadStream(
     cuda::stream_ref stream) {
   auto it = std::find_if(
@@ -174,6 +166,24 @@ void CudfJoinReadTracker::recordCompletion(cuda::stream_ref stream) noexcept {
   }
 }
 
+void CudfJoinReadTracker::setBuildReadyEvent(
+    std::shared_ptr<CudaEvent> buildReadyEvent) {
+  buildReadyEvent_ = std::move(buildReadyEvent);
+}
+
+void CudfJoinReadTracker::waitForBuildReady(cuda::stream_ref stream) const {
+  if (buildReadyEvent_ != nullptr) {
+    buildReadyEvent_->waitOn(stream);
+  }
+}
+
+CudfJoinReadTracker::Read CudfJoinReadTracker::beginRead(
+    cuda::stream_ref stream) {
+  registerStream(stream);
+  waitForBuildReady(stream);
+  return Read(*this, stream);
+}
+
 void CudfJoinReadTracker::waitForCompletion() {
   for (auto& readStream : readStreams_) {
     if (readStream.pending) {
@@ -183,6 +193,7 @@ void CudfJoinReadTracker::waitForCompletion() {
     }
   }
   readStreams_.clear();
+  buildReadyEvent_.reset();
 }
 
 void joinProbeStreams(

@@ -42,7 +42,6 @@
 
 namespace facebook::velox::cudf_velox {
 
-class CudaEvent;
 class CudfExpression;
 
 /**
@@ -171,9 +170,6 @@ class CudfHashJoinProbe : public CudfOperatorBase {
   // probe input from the sources have been processed. It prevents the exchange
   // hanging problem at the producer side caused by the early query finish.
   bool skipInput_{false};
-
-  /** @brief Event recorded after build-side CUDA work is ready for probes */
-  std::shared_ptr<CudaEvent> buildReadyEvent_;
 
   // Streaming right join state
   // Per-build-table flags indicating whether a build row has had at least one

@@ -1586,10 +1586,7 @@ RowVectorPtr CudfHashJoinProbe::doGetOutput() {
         !finished_ && isLastDriver_) {
       auto& rightTables = hashObject_.value().tables;
       auto stream = cudfGlobalStreamPool().get_stream();
-      readTracker_.registerStream(stream);
-      SCOPE_EXIT {
-        readTracker_.recordCompletion(stream);
-      };
+      auto readGuard = readTracker_.beginRead(stream);
       std::vector<std::unique_ptr<cudf::table>> toConcat;
       vector_size_t unmatchedRows = 0;
       for (size_t i = 0; i < rightTables.size(); ++i) {
@@ -1657,11 +1654,7 @@ RowVectorPtr CudfHashJoinProbe::doGetOutput() {
   auto cudfInput = std::dynamic_pointer_cast<CudfVector>(input_);
   VELOX_CHECK_NOT_NULL(cudfInput);
   auto stream = cudfInput->stream();
-  readTracker_.registerStream(stream);
-  SCOPE_EXIT {
-    readTracker_.recordCompletion(stream);
-  };
-  waitForBuildReady(buildReadyEvent_, stream);
+  auto readGuard = readTracker_.beginRead(stream);
   // Use getTableView() to avoid expensive materialization for packed_table.
   // cudfInput is staying alive until the table view is no longer needed.
   auto leftTableView = cudfInput->getTableView();
@@ -1783,7 +1776,7 @@ exec::BlockingReason CudfHashJoinProbe::isBlocked(ContinueFuture* future) {
     return exec::BlockingReason::kWaitForJoinBuild;
   }
   hashObject_ = std::move(buildResult->payload);
-  buildReadyEvent_ = std::move(buildResult->buildReadyEvent);
+  readTracker_.setBuildReadyEvent(std::move(buildResult->buildReadyEvent));
 
   // Lazy initialize matched flags only when build side is done
   if (joinNode_->isRightJoin() || joinNode_->isFullJoin()) {
@@ -1791,7 +1784,7 @@ exec::BlockingReason CudfHashJoinProbe::isBlocked(ContinueFuture* future) {
     rightMatchedFlags_.clear();
     rightMatchedFlags_.reserve(rightTablesInit.size());
     auto initStream = cudfGlobalStreamPool().get_stream();
-    waitForBuildReady(buildReadyEvent_, initStream);
+    readTracker_.waitForBuildReady(initStream);
     for (auto& rt : rightTablesInit) {
       rightMatchedFlags_.emplace_back(
           rt->num_rows(), initStream, get_temp_mr());
@@ -1808,7 +1801,7 @@ exec::BlockingReason CudfHashJoinProbe::isBlocked(ContinueFuture* future) {
     cachedExtendedRightViews_.reserve(rightTablesInit.size());
 
     auto initStream = cudfGlobalStreamPool().get_stream();
-    waitForBuildReady(buildReadyEvent_, initStream);
+    readTracker_.waitForBuildReady(initStream);
     for (auto& rt : rightTablesInit) {
       auto rightTableView = rt->view();
       auto rightColumnViews = tableViewToColumnViews(rightTableView);
@@ -1877,7 +1870,6 @@ bool CudfHashJoinProbe::isFinished() {
   if (isFinished) {
     readTracker_.waitForCompletion();
     hashObject_.reset();
-    buildReadyEvent_.reset();
   }
   return isFinished;
 }
