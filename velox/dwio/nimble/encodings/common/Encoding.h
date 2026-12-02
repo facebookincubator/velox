@@ -28,8 +28,10 @@
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/common/EncodingType.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <type_traits>
 #include <vector>
@@ -78,6 +80,21 @@ namespace facebook::nimble {
 class DecodedStringBuffers;
 class EncodingBufferPool;
 class SharedDictionaryAlphabet;
+
+/// Writer-provided input for shared dictionary value-stream encoding.
+/// E.g. the values ["b", "c", "a"] against the dictionary ["a", "b"] are
+/// {.indices = [1, 0], .inDictionary = [true, false, true]}, and the writer
+/// stores "c" inline as an exception.
+struct SharedDictionaryEncodingInput {
+  /// One dictionary index for each non-null input value the dictionary
+  /// holds, in value order. That is every value, unless inDictionary is
+  /// non-empty.
+  std::span<const uint32_t> indices;
+  /// One flag per non-null input value, true for a value the dictionary
+  /// holds. Empty when the dictionary holds every value. A pruned dictionary
+  /// misses the rest, and the encoding stores them as exceptions.
+  std::span<const bool> inDictionary{};
+};
 
 template <typename T, typename Filter, typename ExtractValues, bool kIsDense>
 using DecoderVisitor =
