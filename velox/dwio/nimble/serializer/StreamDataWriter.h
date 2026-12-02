@@ -38,14 +38,17 @@
 #include "velox/dwio/nimble/common/Zigzag.h"
 #include "velox/dwio/nimble/compression/Compression.h"
 #include "velox/dwio/nimble/compression/CompressionPolicy.h"
+#include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
+#include "velox/dwio/nimble/encodings/selection/EncodingSelection.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/serializer/Options.h"
 #include "velox/dwio/nimble/serializer/SerializationHeader.h"
 #include "velox/dwio/nimble/writer/StreamData.h"
 
 namespace facebook::nimble::serde {
+
 namespace detail {
 
 /// Encode typed values using a given encoding selection policy factory.
@@ -349,6 +352,90 @@ std::string_view encodeTyped(
       options.compressionOptions);
 }
 
+/// Encodes the values `data` holds, of C++ type T, as SharedDictionary with
+/// `dictionaryIndices` into a dictionary the reader supplies. A value the
+/// dictionary lacks is stored inline as an exception.
+template <typename T>
+std::string_view encodeSharedDictionaryTyped(
+    const SerializerOptions& options,
+    std::string_view data,
+    const SharedDictionaryEncodingInput& dictionaryIndices,
+    nimble::Buffer& encodingBuffer,
+    const Encoding::Options& encodingOptions) {
+  const std::span<const T> values{
+      reinterpret_cast<const T*>(data.data()), data.size() / sizeof(T)};
+  const auto& inDictionary = dictionaryIndices.inDictionary;
+  Vector<T> exceptions{&encodingBuffer.getMemoryPool()};
+  if (inDictionary.empty()) {
+    NIMBLE_CHECK_EQ(
+        values.size(),
+        dictionaryIndices.indices.size(),
+        "Shared dictionary index count differs from value count");
+  } else {
+    NIMBLE_CHECK_EQ(
+        values.size(),
+        inDictionary.size(),
+        "Shared dictionary in-dictionary flag count differs from value count");
+    for (size_t i = 0; i < values.size(); ++i) {
+      if (!inDictionary[i]) {
+        exceptions.push_back(values[i]);
+      }
+    }
+  }
+  return SharedDictionaryEncoding<T>::encode(
+      dictionaryIndices.indices,
+      inDictionary,
+      std::span<const T>{exceptions.data(), exceptions.size()},
+      options.encodingSelectionPolicyCreator,
+      encodingBuffer,
+      encodingOptions);
+}
+
+/// Dispatches encodeSharedDictionaryTyped() on `scalarKind`: integers and
+/// strings, the types a shared dictionary holds.
+inline std::string_view encodeSharedDictionaryScalar(
+    const SerializerOptions& options,
+    ScalarKind scalarKind,
+    std::string_view data,
+    const SharedDictionaryEncodingInput& dictionaryIndices,
+    nimble::Buffer& encodingBuffer,
+    const Encoding::Options& encodingOptions) {
+  switch (scalarKind) {
+    case ScalarKind::Int8:
+      return encodeSharedDictionaryTyped<int8_t>(
+          options, data, dictionaryIndices, encodingBuffer, encodingOptions);
+    case ScalarKind::UInt8:
+      return encodeSharedDictionaryTyped<uint8_t>(
+          options, data, dictionaryIndices, encodingBuffer, encodingOptions);
+    case ScalarKind::Int16:
+      return encodeSharedDictionaryTyped<int16_t>(
+          options, data, dictionaryIndices, encodingBuffer, encodingOptions);
+    case ScalarKind::UInt16:
+      return encodeSharedDictionaryTyped<uint16_t>(
+          options, data, dictionaryIndices, encodingBuffer, encodingOptions);
+    case ScalarKind::Int32:
+      return encodeSharedDictionaryTyped<int32_t>(
+          options, data, dictionaryIndices, encodingBuffer, encodingOptions);
+    case ScalarKind::UInt32:
+      return encodeSharedDictionaryTyped<uint32_t>(
+          options, data, dictionaryIndices, encodingBuffer, encodingOptions);
+    case ScalarKind::Int64:
+      return encodeSharedDictionaryTyped<int64_t>(
+          options, data, dictionaryIndices, encodingBuffer, encodingOptions);
+    case ScalarKind::UInt64:
+      return encodeSharedDictionaryTyped<uint64_t>(
+          options, data, dictionaryIndices, encodingBuffer, encodingOptions);
+    case ScalarKind::String:
+      [[fallthrough]];
+    case ScalarKind::Binary:
+      return encodeSharedDictionaryTyped<std::string_view>(
+          options, data, dictionaryIndices, encodingBuffer, encodingOptions);
+    default:
+      NIMBLE_USER_FAIL(
+          "A shared dictionary holds integers or strings, not {}", scalarKind);
+  }
+}
+
 /// Dispatch to typed nimble encoding based on ScalarKind.
 template <typename Buffer>
 std::string_view encodeScalar(
@@ -542,13 +629,24 @@ class StreamDataWriter {
   /// @param streamEncodingLayouts Optional encoding layouts for replaying
   ///        captured encodings. When provided, looks up EncodingLayout by
   ///        stream offset and uses ReplayedEncodingSelectionPolicy.
+  /// @param sharedDictionaryIndicesMap Optional streams to encode as
+  ///        SharedDictionary, by stream offset: one index per value of the
+  ///        stream into a file or external dictionary that the reader
+  ///        supplies (Encoding::Options::sharedDictionaryAlphabet). E.g.
+  ///        {3: {.indices = [1, 0, 1]}} writes stream 3's values "b", "a",
+  ///        "b" as indices into the dictionary ["a", "b"]. A value the
+  ///        dictionary lacks, flagged false in inDictionary, is stored inline
+  ///        as an exception. Such a stream may hold no nulls. The indices
+  ///        and flags must stay valid until the stream is written.
   StreamDataWriter(
       const SerializerOptions& options,
       T& buffer,
       uint32_t rowCount,
       velox::memory::MemoryPool* pool,
       const std::unordered_map<uint32_t, const EncodingLayout*>*
-          streamEncodingLayouts);
+          streamEncodingLayouts,
+      const std::unordered_map<uint32_t, SharedDictionaryEncodingInput>*
+          sharedDictionaryIndicesMap = nullptr);
 
   /// Write data for a single stream.
   void writeData(const nimble::StreamData& streamData);
@@ -581,6 +679,10 @@ class StreamDataWriter {
   // encodings. Only set when options_.encodingLayoutTree is specified.
   const std::unordered_map<uint32_t, const EncodingLayout*>* const
       streamEncodingLayouts_;
+  // Optional map from stream offset to the shared dictionary indices of its
+  // values; see the constructor.
+  const std::unordered_map<uint32_t, SharedDictionaryEncodingInput>* const
+      sharedDictionaryIndicesMap_;
 
   // --- Mutable members ---
   // Final serialized output. Encoded stream bytes and stream metadata are
@@ -603,11 +705,14 @@ StreamDataWriter<T>::StreamDataWriter(
     uint32_t rowCount,
     velox::memory::MemoryPool* pool,
     const std::unordered_map<uint32_t, const EncodingLayout*>*
-        streamEncodingLayouts)
+        streamEncodingLayouts,
+    const std::unordered_map<uint32_t, SharedDictionaryEncodingInput>*
+        sharedDictionaryIndicesMap)
     : options_{options},
       pool_{pool},
       streamEncodingBuffer_{std::make_unique<nimble::Buffer>(*pool)},
       streamEncodingLayouts_{streamEncodingLayouts},
+      sharedDictionaryIndicesMap_{sharedDictionaryIndicesMap},
       outputBuffer_{buffer},
       requiredBarrier_{!options_.hybridFlatMapColumns.empty()} {
   NIMBLE_CHECK_NOT_NULL(pool, "Memory pool cannot be null");
@@ -685,8 +790,27 @@ void StreamDataWriter<T>::encodeStream(
     }
   }
 
+  const SharedDictionaryEncodingInput* sharedDictionaryIndices = nullptr;
+  if (sharedDictionaryIndicesMap_ != nullptr) {
+    auto it = sharedDictionaryIndicesMap_->find(streamOffset);
+    if (it != sharedDictionaryIndicesMap_->end()) {
+      sharedDictionaryIndices = &it->second;
+    }
+  }
+
   std::string_view encoded;
-  if (!facebook::nimble::StreamData::hasNullValues(nonNulls)) {
+  if (sharedDictionaryIndices != nullptr) {
+    NIMBLE_USER_CHECK(
+        !facebook::nimble::StreamData::hasNullValues(nonNulls),
+        "A shared dictionary stream may hold no nulls");
+    encoded = detail::encodeSharedDictionaryScalar(
+        options_,
+        scalarKind,
+        data,
+        *sharedDictionaryIndices,
+        *streamEncodingBuffer_,
+        options_.encodingOptions);
+  } else if (!facebook::nimble::StreamData::hasNullValues(nonNulls)) {
     encoded = detail::encodeScalar<T>(
         options_,
         scalarKind,

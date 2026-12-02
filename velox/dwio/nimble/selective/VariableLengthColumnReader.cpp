@@ -367,6 +367,31 @@ bool ListColumnReader::estimateMaterializedSize(
       formatData(), children(), byteSize, rowCount);
 }
 
+bool ListColumnReader::rebind(velox::dwio::common::FormatParams& params) {
+  if (child_ != nullptr) {
+    // The Nimble readers are built, and so rebound, with NimbleParams.
+    auto& nimbleParams = static_cast<NimbleParams&>(params);
+    auto childParams = nimbleParams.makeChildParams(
+        nimbleParams.nimbleType()->asArray().elements());
+    if (!rebindColumnReader(*child_, childParams)) {
+      return false;
+    }
+  }
+
+  // Rebinds the lengths, which cannot fail, after the elements, since a rebind
+  // that fails must enqueue no stream.
+  formatData().as<NimbleData>().rebindNullsDecoder();
+  resetReadState();
+  return true;
+}
+
+void ListColumnReader::unbind() {
+  formatData().as<NimbleData>().unbindNullsDecoder();
+  if (child_ != nullptr) {
+    child_->unbind();
+  }
+}
+
 namespace {
 
 /// Returns true if the MAP extraction type needs the key child reader.
@@ -1118,6 +1143,396 @@ void DeduplicatedArrayColumnReader::getValues(
         nullsInReadRange_ ? nullsInReadRange_->as<uint64_t>() : nullptr;
     deduplicatedReadHelper_.populateSelectedIndices(nulls, rows, indices);
   }
+}
+
+namespace {
+
+// Returns 'result' as an ArrayVector of 'size' rows of 'type'. Reuses it when
+// it is an ArrayVector that nothing else holds.
+velox::ArrayVector* prepareArrayResult(
+    velox::VectorPtr& result,
+    const velox::TypePtr& type,
+    velox::vector_size_t size,
+    velox::memory::MemoryPool* pool) {
+  if (result == nullptr ||
+      result->encoding() != velox::VectorEncoding::Simple::ARRAY ||
+      result.use_count() != 1) {
+    result = velox::BaseVector::create(type, size, pool);
+  } else {
+    result->resetDataDependentFlags(nullptr);
+    result->resize(size);
+  }
+  return result->asUnchecked<velox::ArrayVector>();
+}
+
+} // namespace
+
+SlidingWindowArrayColumnReader::SlidingWindowArrayColumnReader(
+    const velox::TypePtr& requestedType,
+    const std::shared_ptr<const velox::dwio::common::TypeWithId>& fileType,
+    NimbleParams& params,
+    velox::common::ScanSpec& scanSpec)
+    : SelectiveListColumnReader{requestedType, fileType, params, scanSpec},
+      lengthsDecoder_{formatData().as<NimbleData>().makeLengthDecoder()} {
+  auto& childType = requestedType_->childAt(0);
+  auto& childFileType = fileType_->childAt(0);
+
+  // The elements reader needs a scan spec. A projected column has one:
+  // ScanSpec::addAllChildFields() or subfield pruning adds the elements field.
+  // A column that is only filtered, for example by a pushed-down IS NULL, has
+  // no children, so this adds the elements field. The elements reader always
+  // keeps its values, since getValues() and the tail take them.
+  if (scanSpec_->children().empty()) {
+    scanSpec.getOrCreateChild(
+        velox::common::Subfield(
+            velox::common::ScanSpec::kArrayElementsFieldName));
+  }
+  scanSpec_->children()[0]->setProjectOut(true);
+
+  // For kSize extraction only the lengths are needed, so skip creating the
+  // elements reader and registering its streams. A delta update needs the
+  // whole arrays.
+  if (scanSpec.extractionType() ==
+          velox::common::ScanSpec::ExtractionType::kSize &&
+      !scanSpec.deltaUpdate()) {
+    return;
+  }
+
+  auto childParams = params.makeChildParams(
+      params.nimbleType()->asSlidingWindowArray().elements());
+  child_ = buildColumnReader(
+      childType,
+      childFileType,
+      childParams,
+      *scanSpec_->children()[0],
+      /*isRoot=*/false);
+  children_ = {child_.get()};
+}
+
+void SlidingWindowArrayColumnReader::readLengths(
+    int32_t* lengths,
+    int32_t numLengths,
+    const uint64_t* nulls) {
+  // The lengths stream holds one entry per non-null row.
+  lengthsDecoder_->nextIndices(lengths, numLengths, nulls);
+}
+
+uint64_t SlidingWindowArrayColumnReader::skip(uint64_t numValues) {
+  commitTail();
+  const auto numNonNulls = formatData_->skipNulls(numValues);
+  lengthsDecoder_->skip(static_cast<int64_t>(numNonNulls));
+  return numNonNulls;
+}
+
+void SlidingWindowArrayColumnReader::read(
+    int64_t offset,
+    const velox::RowSet& rows,
+    const uint64_t* incomingNulls) {
+  commitTail();
+  SelectiveListColumnReader::read(offset, rows, incomingNulls);
+}
+
+void SlidingWindowArrayColumnReader::makeNestedRowSet(
+    const velox::RowSet& rows,
+    int32_t maxRow) {
+  nestedRows_ = {};
+  elementSegments_.clear();
+  if (readsNullsOnly()) {
+    // Nulls-only read (IS NULL): the selected rows are all null, so
+    // getValues() emits null arrays without any length or element.
+    return;
+  }
+  const auto numRows = maxRow + 1;
+  ensureAllLengthsBuffer(numRows);
+  const auto* nulls =
+      nullsInReadRange_ ? nullsInReadRange_->as<uint64_t>() : nullptr;
+  readLengths(allLengths_, numRows, nulls);
+
+  // Size extraction has no elements reader and needs only the lengths.
+  if (child_ == nullptr) {
+    return;
+  }
+
+  // Merges the windows of the selected rows into segments. Window starts never
+  // decrease, so each window starts in the last segment or after it.
+  const auto* rowStarts =
+      formatData().as<NimbleData>().getPreloadedValues()->as<uint32_t>();
+  uint64_t lastRowStart{currentTailStart_};
+  for (const auto row : rows) {
+    if (nulls != nullptr && velox::bits::isBitNull(nulls, row)) {
+      continue;
+    }
+    const auto length = prunedLengthAt(row);
+    if (length == 0) {
+      continue;
+    }
+    const uint64_t rowStart = rowStarts[row];
+    NIMBLE_CHECK_FILE_GE(
+        rowStart,
+        lastRowStart,
+        "Sliding window array offsets must not decrease");
+    lastRowStart = rowStart;
+    const uint64_t rowEnd = rowStart + length;
+    if (elementSegments_.empty() || rowStart > elementSegments_.back().end) {
+      // The loop below sets 'childValuesIndex' once all segments are known.
+      elementSegments_.push_back(
+          {.start = rowStart, .end = rowEnd, .childValuesIndex = 0});
+    } else {
+      elementSegments_.back().end =
+          std::max(elementSegments_.back().end, rowEnd);
+    }
+  }
+  if (elementSegments_.empty()) {
+    return;
+  }
+
+  // Bounds the span from the first selected window to the end of the last
+  // segment. The positions in 'nestedRows_' lie within it. The output elements
+  // of getValues() and the next tail lie within it or within the current tail,
+  // which an earlier read bounded.
+  NIMBLE_CHECK_LE(
+      elementSegments_.back().end - elementSegments_.front().start,
+      static_cast<uint64_t>(std::numeric_limits<velox::vector_size_t>::max()),
+      "Selected array elements exceed the Velox vector row limit");
+  nextTailStart_ = lastRowStart;
+  nextTailEnd_ = std::max(currentTailEnd_, elementSegments_.back().end);
+  nextTailLoaded_ = false;
+
+  // The current tail holds the elements before 'currentTailEnd_', and the
+  // elements reader reads the rest from the first one a window needs. It skips
+  // the elements before that, which later rows never need: they start at or
+  // after the last selected row.
+  std::optional<uint64_t> readStart;
+  velox::vector_size_t numChildRows{0};
+  for (auto& segment : elementSegments_) {
+    if (segment.end <= currentTailEnd_) {
+      continue;
+    }
+    const auto start = std::max(segment.start, currentTailEnd_);
+    if (!readStart.has_value()) {
+      readStart = start;
+    }
+    segment.childValuesIndex = numChildRows;
+    numChildRows += static_cast<velox::vector_size_t>(segment.end - start);
+  }
+  if (!readStart.has_value()) {
+    return;
+  }
+  child_->seekTo(static_cast<int64_t>(*readStart), /*readsNullsOnly=*/false);
+  nestedRowsHolder_.resize(numChildRows);
+  for (const auto& segment : elementSegments_) {
+    if (segment.end <= currentTailEnd_) {
+      continue;
+    }
+    const auto start = std::max(segment.start, currentTailEnd_);
+    std::iota(
+        nestedRowsHolder_.data() + segment.childValuesIndex,
+        nestedRowsHolder_.data() + segment.childValuesIndex +
+            (segment.end - start),
+        static_cast<velox::vector_size_t>(start - *readStart));
+  }
+  nestedRows_ = nestedRowsHolder_;
+
+  // SelectiveListColumnReader::read() starts by seeking the elements reader to
+  // 'childTargetReadOffset_'. Setting it to where this read leaves the reader
+  // makes that seek a no-op. A lower value would seek backward, which fails. A
+  // higher one would skip elements that a later row can still start in. The
+  // next makeNestedRowSet() seeks to the first element a window needs.
+  childTargetReadOffset_ = static_cast<int64_t>(nextTailEnd_);
+}
+
+void SlidingWindowArrayColumnReader::getValues(
+    const velox::RowSet& rows,
+    velox::VectorPtr* result) {
+  NIMBLE_DCHECK_NOT_NULL(result);
+
+  // Size extraction has no elements reader and returns the lengths.
+  if (child_ == nullptr) {
+    getExtractionSizeValues(rows, result);
+    return;
+  }
+  const auto numRows = static_cast<velox::vector_size_t>(rows.size());
+  if (readsNullsOnly()) {
+    // The selected rows are all null (IS NULL), so no element is needed.
+    *result = velox::BaseVector::create(requestedType_, numRows, pool_);
+    if (!rows.empty()) {
+      setComplexNulls(rows, *result);
+    }
+    return;
+  }
+
+  const auto* nulls =
+      nullsInReadRange_ ? nullsInReadRange_->as<uint64_t>() : nullptr;
+  const auto* rowStarts =
+      formatData().as<NimbleData>().getPreloadedValues()->as<uint32_t>();
+
+  // The output elements take the current tail from the first selected window
+  // on, followed by the values the elements reader read, which begin at
+  // 'currentTailEnd_' when a window runs on from the current tail.
+  uint64_t firstRowStart{currentTailEnd_};
+  for (const auto row : rows) {
+    if ((nulls == nullptr || !velox::bits::isBitNull(nulls, row)) &&
+        prunedLengthAt(row) > 0) {
+      firstRowStart = rowStarts[row];
+      break;
+    }
+  }
+  const auto numElementsFromCurrentTail = firstRowStart < currentTailEnd_
+      ? static_cast<velox::vector_size_t>(currentTailEnd_ - firstRowStart)
+      : 0;
+
+  auto* resultArray =
+      prepareArrayResult(*result, requestedType_, numRows, pool_);
+  velox::VectorPtr childValues;
+  if (!nestedRows_.empty()) {
+    NIMBLE_CHECK_EQ(
+        nestedRows_.size(),
+        nestedRowsHolder_.size(),
+        "The segments index every element the elements reader read");
+    if (numElementsFromCurrentTail == 0) {
+      // Lets the elements reader reuse the output elements.
+      childValues = std::move(resultArray->elements());
+    }
+    prepareStructResult(requestedType_->childAt(0), &childValues);
+    child_->getValues(nestedRows_, &childValues);
+  }
+  if (numElementsFromCurrentTail == 0 && childValues != nullptr) {
+    resultArray->setElements(childValues);
+  } else {
+    const auto numElementsFromChild =
+        childValues == nullptr ? 0 : childValues->size();
+    auto elements = velox::BaseVector::create(
+        requestedType_->childAt(0),
+        numElementsFromCurrentTail + numElementsFromChild,
+        pool_);
+    if (numElementsFromCurrentTail > 0) {
+      elements->copy(
+          currentTailElements_.get(),
+          /*targetIndex=*/0,
+          static_cast<velox::vector_size_t>(firstRowStart - currentTailStart_),
+          numElementsFromCurrentTail);
+    }
+    if (numElementsFromChild > 0) {
+      elements->copy(
+          childValues.get(),
+          numElementsFromCurrentTail,
+          /*sourceIndex=*/0,
+          numElementsFromChild);
+    }
+    resultArray->setElements(std::move(elements));
+  }
+
+  auto* rawOffsets =
+      resultArray->mutableOffsets(numRows)->asMutable<velox::vector_size_t>();
+  auto* rawSizes =
+      resultArray->mutableSizes(numRows)->asMutable<velox::vector_size_t>();
+  size_t segmentIndex{0};
+  for (velox::vector_size_t i = 0; i < numRows; ++i) {
+    const auto row = rows[i];
+    rawOffsets[i] = 0;
+    rawSizes[i] = 0;
+    if (nulls != nullptr && velox::bits::isBitNull(nulls, row)) {
+      anyNulls_ = true;
+      continue;
+    }
+    const auto length = prunedLengthAt(row);
+    if (length == 0) {
+      continue;
+    }
+    rawSizes[i] = length;
+    const uint64_t rowStart = rowStarts[row];
+    if (rowStart < currentTailEnd_) {
+      rawOffsets[i] =
+          static_cast<velox::vector_size_t>(rowStart - firstRowStart);
+      continue;
+    }
+    while (elementSegments_[segmentIndex].end <= rowStart) {
+      ++segmentIndex;
+    }
+    const auto& segment = elementSegments_[segmentIndex];
+    rawOffsets[i] = numElementsFromCurrentTail + segment.childValuesIndex +
+        static_cast<velox::vector_size_t>(
+                        rowStart - std::max(segment.start, currentTailEnd_));
+  }
+  numValues_ = numRows;
+  if (!rows.empty()) {
+    setComplexNulls(rows, *result);
+  }
+  if (nextTailStart_.has_value() && !nextTailLoaded_) {
+    loadNextTail(childValues);
+  }
+}
+
+void SlidingWindowArrayColumnReader::loadNextTail(
+    const velox::VectorPtr& childValues) {
+  const auto start = *nextTailStart_;
+  const auto numTailElements =
+      static_cast<velox::vector_size_t>(nextTailEnd_ - start);
+  const auto numElementsFromCurrentTail = start < currentTailEnd_
+      ? static_cast<velox::vector_size_t>(currentTailEnd_ - start)
+      : 0;
+  const auto numElementsFromChild =
+      numTailElements - numElementsFromCurrentTail;
+
+  // Copies the elements rather than holding the output, whose buffers the
+  // elements reader can reuse.
+  ensureNextTailElements(numTailElements);
+  if (numElementsFromCurrentTail > 0) {
+    nextTailElements_->copy(
+        currentTailElements_.get(),
+        /*targetIndex=*/0,
+        static_cast<velox::vector_size_t>(start - currentTailStart_),
+        numElementsFromCurrentTail);
+  }
+  if (numElementsFromChild > 0) {
+    // The tail ends at the last element read, so the elements it takes from
+    // the read are the last ones of 'childValues'.
+    nextTailElements_->copy(
+        childValues.get(),
+        numElementsFromCurrentTail,
+        childValues->size() - numElementsFromChild,
+        numElementsFromChild);
+  }
+  nextTailLoaded_ = true;
+}
+
+void SlidingWindowArrayColumnReader::ensureNextTailElements(
+    velox::vector_size_t numTailElements) {
+  if (nextTailElements_ == nullptr) {
+    nextTailElements_ = velox::BaseVector::create(
+        requestedType_->childAt(0), numTailElements, pool_);
+    return;
+  }
+  velox::BaseVector::prepareForReuse(nextTailElements_, numTailElements);
+}
+
+void SlidingWindowArrayColumnReader::commitTail() {
+  if (!nextTailStart_.has_value()) {
+    return;
+  }
+  if (!nextTailLoaded_) {
+    // getValues() did not run for the last read, and the elements reader
+    // still holds the values it read.
+    velox::VectorPtr childValues;
+    if (!nestedRows_.empty()) {
+      prepareStructResult(requestedType_->childAt(0), &childValues);
+      child_->getValues(nestedRows_, &childValues);
+    }
+    loadNextTail(childValues);
+  }
+  std::swap(currentTailElements_, nextTailElements_);
+  currentTailStart_ = *nextTailStart_;
+  currentTailEnd_ = nextTailEnd_;
+  nextTailStart_.reset();
+}
+
+bool SlidingWindowArrayColumnReader::estimateMaterializedSize(
+    size_t& byteSize,
+    size_t& rowCount) const {
+  // Counts each stored element once. Rows that overlap share their elements in
+  // the output.
+  return estimateMaterializedSizeImpl(
+      formatData(), children(), byteSize, rowCount);
 }
 
 DeduplicatedMapColumnReader::DeduplicatedMapColumnReader(

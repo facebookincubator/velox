@@ -21,6 +21,7 @@
 #include "velox/exec/Operator.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -149,6 +150,15 @@ class OperatorAdapterRegistry {
   OperatorAdapterRegistry() = default;
   std::vector<std::unique_ptr<OperatorAdapter>> adapters_;
 };
+
+/// Returns why the data source the connector creates for 'op' does not read
+/// on the GPU, or std::nullopt if it is a cuDF data source. 'op' is the
+/// TableScan of 'tableScanNode'. Asks the same question the connector asks,
+/// with the ConnectorQueryCtx 'op' creates for it, so that the answer is the
+/// connector's.
+std::optional<std::string> tableScanCannotReadReason(
+    const exec::Operator* op,
+    const core::TableScanNode& tableScanNode);
 
 /// Register all operator adapters.
 ///

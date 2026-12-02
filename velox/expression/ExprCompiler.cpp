@@ -15,6 +15,7 @@
  */
 
 #include "velox/expression/ExprCompiler.h"
+#include "velox/core/ExprCompilationContext.h"
 #include "velox/expression/ConstantExpr.h"
 #include "velox/expression/ExprConstants.h"
 #include "velox/expression/ExprOptimizer.h"
@@ -540,6 +541,8 @@ std::vector<std::shared_ptr<Expr>> compileExpressions(
     core::ExecCtx* execCtx,
     ExprSet* exprSet,
     bool enableConstantFolding) {
+  const core::ExprCompilationContext::Scope compilationContextScope(
+      {.driverUniqueId = execCtx->driverUniqueId()});
   Scope scope({}, nullptr, exprSet);
   std::vector<std::shared_ptr<Expr>> exprs;
   exprs.reserve(sources.size());

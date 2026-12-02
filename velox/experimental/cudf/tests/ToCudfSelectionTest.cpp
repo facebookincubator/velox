@@ -998,36 +998,70 @@ TEST_F(ToCudfSelectionTest, unsupportedAggregationFunctionsFallsBack) {
   ASSERT_TRUE(wasDefaultHashAggregationUsed(task));
 }
 
-// Test complex grouping key expressions should fall back
-TEST_F(ToCudfSelectionTest, complexGroupingKeyExpressionsFallsBack) {
-  // Use a deterministic input vector.
-  // Input: c0=[1,2,1,2], c2=[100,200,300,400]
-  // After grouping by to_big_endian_64(c0):
-  // - Group 1 (c0=1): sum(c2) = 100 + 300 = 400
-  // - Group 2 (c0=2): sum(c2) = 200 + 400 = 600
+// An aggregation reads the columns that the Project below it computes. The
+// Project falls back because cuDF implements neither to_big_endian_64 nor
+// from_big_endian_64; the aggregation still runs on cuDF.
+TEST_F(ToCudfSelectionTest, aggregationOverUnsupportedProjectionUsesCudf) {
   auto input = makeRowVector({
       makeFlatVector<int64_t>({1, 2, 1, 2}), // c0
       makeFlatVector<int16_t>({10, 20, 30, 40}), // c1
       makeFlatVector<int32_t>({100, 200, 300, 400}), // c2
   });
+  auto projected = [&]() {
+    return PlanBuilder().values(input).project(
+        {"c0",
+         "c2",
+         "to_big_endian_64(c0) AS complex_key",
+         "from_big_endian_64(to_big_endian_64(c0)) AS round_trip_c0"});
+  };
+  auto expectMixedPlacement = [&](const std::shared_ptr<Task>& task) {
+    EXPECT_TRUE(wasCudfAggregationUsed(task));
+    EXPECT_FALSE(wasDefaultHashAggregationUsed(task));
+    EXPECT_TRUE(wasDefaultFilterProjectUsed(task));
+  };
 
-  auto plan =
-      PlanBuilder()
-          .values(input)
-          .project({"c0", "c1", "c2", "to_big_endian_64(c0) AS complex_key"})
-          .aggregation(
-              {"complex_key"},
-              {"sum(c2)"},
-              {},
-              core::AggregationNode::Step::kSingle,
-              false)
-          .planNode();
-
-  std::shared_ptr<Task> task;
-  AssertQueryBuilder(plan).config("cudf.enabled", true).countResults(task);
-
-  ASSERT_FALSE(wasCudfAggregationUsed(task));
-  ASSERT_TRUE(wasDefaultHashAggregationUsed(task));
+  {
+    SCOPED_TRACE("Grouping key");
+    auto plan = projected()
+                    .singleAggregation({"complex_key"}, {"sum(c2)"})
+                    .project({"a0"})
+                    .planNode();
+    expectMixedPlacement(AssertQueryBuilder(plan)
+                             .config("cudf.enabled", true)
+                             .assertResults(makeRowVector(
+                                 {makeFlatVector<int64_t>({400, 600})})));
+  }
+  {
+    SCOPED_TRACE("Input of a grouped aggregate");
+    auto plan = projected()
+                    .singleAggregation({"c0"}, {"sum(round_trip_c0)"})
+                    .planNode();
+    expectMixedPlacement(AssertQueryBuilder(plan)
+                             .config("cudf.enabled", true)
+                             .assertResults(makeRowVector(
+                                 {makeFlatVector<int64_t>({1, 2}),
+                                  makeFlatVector<int64_t>({2, 4})})));
+  }
+  {
+    SCOPED_TRACE("Input of a global aggregate");
+    auto plan =
+        projected().singleAggregation({}, {"sum(round_trip_c0)"}).planNode();
+    expectMixedPlacement(
+        AssertQueryBuilder(plan)
+            .config("cudf.enabled", true)
+            .assertResults(makeRowVector({makeFlatVector<int64_t>({6})})));
+  }
+  {
+    SCOPED_TRACE("Key of an aggregation without aggregates");
+    auto plan = projected().singleAggregation({"complex_key"}, {}).planNode();
+    std::shared_ptr<Task> task;
+    EXPECT_EQ(
+        AssertQueryBuilder(plan)
+            .config("cudf.enabled", true)
+            .countResults(task),
+        2);
+    expectMixedPlacement(task);
+  }
 }
 
 // Test supported aggregation input expressions should use CUDF
@@ -1333,6 +1367,29 @@ TEST_F(ToCudfSelectionTest, countNullAggregationUsesGpu) {
 
   ASSERT_TRUE(wasCudfAggregationUsed(task));
   ASSERT_FALSE(wasDefaultHashAggregationUsed(task));
+}
+
+// A query that turns cuDF off runs entirely on CPU operators even though cuDF
+// is registered in this process. kCudfAllowCpuFallback governs what happens
+// when a GPU conversion fails, not whether the query asked for one, so turning
+// it off must not bring GPU execution back.
+TEST_F(ToCudfSelectionTest, queryDisabledKeepsCpuOperators) {
+  auto input = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
+  auto plan =
+      PlanBuilder().values({input}).project({"c0 + 1 AS result"}).planNode();
+
+  for (const bool allowCpuFallback : {true, false}) {
+    SCOPED_TRACE(fmt::format("allow_cpu_fallback: {}", allowCpuFallback));
+    std::shared_ptr<Task> task;
+    AssertQueryBuilder(plan)
+        .config(cudf_velox::CudfConfig::kCudfEnabled, false)
+        .config(cudf_velox::CudfConfig::kCudfAllowCpuFallback, allowCpuFallback)
+        .countResults(task);
+
+    EXPECT_FALSE(wasCudfFilterProjectUsed(task));
+    EXPECT_TRUE(wasDefaultFilterProjectUsed(task));
+    EXPECT_EQ(task->taskStats().operatorStats().count("CudfFromVelox"), 0);
+  }
 }
 
 // Test CUDF disabled should always use regular aggregation

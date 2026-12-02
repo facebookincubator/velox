@@ -15,6 +15,7 @@
  */
 
 #include "velox/experimental/cudf/CudfNoDefaults.h"
+#include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/expression/AstExpressionUtils.h"
 #include "velox/experimental/cudf/expression/CommonFunctions.h"
 #include "velox/experimental/cudf/expression/DateTruncFunction.h"
@@ -24,6 +25,7 @@
 #include "velox/experimental/cudf/expression/prestosql/ArrayJoinFunction.h"
 #include "velox/experimental/cudf/expression/prestosql/DateAddFunction.h"
 #include "velox/experimental/cudf/expression/prestosql/DatePlusIntervalFunction.h"
+#include "velox/experimental/cudf/expression/prestosql/SplitFunction.h"
 #include "velox/experimental/cudf/expression/prestosql/UnixtimeFunctions.h"
 
 #include "velox/common/base/Exceptions.h"
@@ -37,9 +39,12 @@
 #include <cudf/strings/find.hpp>
 #include <cudf/strings/slice.hpp>
 #include <cudf/strings/strings_column_view.hpp>
+#include <cudf/strings/strip.hpp>
 
 #include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
 
 namespace facebook::velox::cudf_velox {
 namespace {
@@ -123,7 +128,8 @@ class SubstrFunction : public CudfFunction {
     const auto end =
         hasEnd_ ? std::optional<cudf::size_type>{end_} : std::nullopt;
     const auto step = std::optional<cudf::size_type>{1};
-    return cudf::strings::slice_strings(inputCol, start, end, step, stream, mr);
+    return cudf::strings::slice_strings(
+        inputCol, start, end, step, stream, withTempMr(mr));
   }
 
  private:
@@ -180,12 +186,11 @@ class StrposFunction : public CudfFunction {
     // determines the output row count even when the string argument is
     // constant.
     const auto outputRowCount = asView(inputColumns[0]).size();
-    const auto tempMr = get_temp_mr();
     const auto makeAllNullPositions = [&]() {
       const auto nullPosition =
-          cudf::numeric_scalar<int64_t>(0, false, stream, tempMr);
+          cudf::numeric_scalar<int64_t>(0, false, stream, tempMrs());
       return cudf::make_column_from_scalar(
-          nullPosition, outputRowCount, stream, mr);
+          nullPosition, outputRowCount, stream, withTempMr(mr));
     };
 
     // strpos(NULL, x) and strpos(x, NULL) are NULL for every row;
@@ -201,9 +206,9 @@ class StrposFunction : public CudfFunction {
     cudf::column_view stringColumn;
     if (stringIsConstant_) {
       // A null constant string returned the all-null result above.
-      cudf::string_scalar stringScalar(string_, true, stream, tempMr);
+      cudf::string_scalar stringScalar(string_, true, stream, tempMrs());
       stringHolder = cudf::make_column_from_scalar(
-          stringScalar, outputRowCount, stream, tempMr);
+          stringScalar, outputRowCount, stream, tempMrs());
       stringColumn = stringHolder->view();
     } else {
       stringColumn = asView(inputColumns[nextInput++]);
@@ -214,9 +219,9 @@ class StrposFunction : public CudfFunction {
     // in either operand propagate to a null result, matching Velox.
     std::unique_ptr<cudf::column> found;
     if (targetIsConstant_) {
-      cudf::string_scalar targetScalar(target_, true, stream, tempMr);
-      found =
-          cudf::strings::find(stringsView, targetScalar, 0, -1, stream, tempMr);
+      cudf::string_scalar targetScalar(target_, true, stream, tempMrs());
+      found = cudf::strings::find(
+          stringsView, targetScalar, 0, -1, stream, tempMrs());
     } else {
       const cudf::strings_column_view targetView(
           asView(inputColumns[nextInput]));
@@ -233,27 +238,28 @@ class StrposFunction : public CudfFunction {
       // host-side data pointer, so it needs no device synchronization.
       if (targetView.chars_begin(stream) == nullptr) {
         const auto firstPosition =
-            cudf::numeric_scalar<int64_t>(1, true, stream, tempMr);
+            cudf::numeric_scalar<int64_t>(1, true, stream, tempMrs());
         auto positions = cudf::make_column_from_scalar(
-            firstPosition, outputRowCount, stream, mr);
+            firstPosition, outputRowCount, stream, withTempMr(mr));
         mergeNullSourceNullsIntoResult(
             *positions, {stringColumn, targetView.parent()}, stream, mr);
         return positions;
       }
-      found = cudf::strings::find(stringsView, targetView, 0, stream, tempMr);
+      found =
+          cudf::strings::find(stringsView, targetView, 0, stream, tempMrs());
     }
 
     // Shift to Presto's 1-based position (not-found -1 becomes 0) and widen to
     // bigint in a single kernel. Adding a valid scalar preserves nulls, so null
     // rows stay null.
-    const auto one = cudf::numeric_scalar<int32_t>(1, true, stream, tempMr);
+    const auto one = cudf::numeric_scalar<int32_t>(1, true, stream, tempMrs());
     return cudf::binary_operation(
         found->view(),
         one,
         cudf::binary_operator::ADD,
         cudf::data_type{cudf::type_id::INT64},
         stream,
-        mr);
+        withTempMr(mr));
   }
 
  private:
@@ -269,6 +275,45 @@ class StrposFunction : public CudfFunction {
   // *IsConstant_ flag is set and the value is not null.
   std::string string_;
   std::string target_;
+};
+
+// Lists the code points Presto trims as whitespace
+// (stringImpl::isUnicodeWhiteSpace()).
+constexpr std::string_view kPrestoWhitespace{
+    "\t\n\v\f\r\x1c\x1d\x1e\x1f \u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+    "\u2006\u2008\u2009\u200a\u2028\u2029\u205f\u3000"};
+
+// Assumes valid UTF-8. cuDF reads a stray continuation byte as part of the
+// preceding character, so rtrim('x \x80') returns 'x' where Presto returns
+// 'x \x80'.
+// TODO: Match Presto on invalid UTF-8 by porting stringImpl's byte-level
+// whitespace checks (https://github.com/facebookincubator/velox/issues/20475).
+class TrimFunction : public CudfFunction {
+ public:
+  explicit TrimFunction(cudf::strings::side_type side) : side_(side) {
+    // Built once rather than per batch; the sync lets eval() use it on any
+    // stream.
+    auto stream = getDefaultStreamForCurrentThread();
+    whitespace_ = std::make_unique<cudf::string_scalar>(
+        kPrestoWhitespace, true, stream, tempMrs());
+    stream.sync();
+  }
+
+  ColumnOrView eval(
+      std::vector<ColumnOrView>& inputColumns,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr) const override {
+    return cudf::strings::strip(
+        cudf::strings_column_view(asView(inputColumns[0])),
+        side_,
+        *whitespace_,
+        stream,
+        withTempMr(mr));
+  }
+
+ private:
+  cudf::strings::side_type side_;
+  std::unique_ptr<cudf::string_scalar> whitespace_;
 };
 
 } // namespace
@@ -333,6 +378,61 @@ void registerPrestoFunctions(const std::string& prefix) {
            .constantArgumentType("bigint")
            .constantArgumentType("bigint")
            .build()});
+
+  for (const auto& [name, side] :
+       {std::pair{"trim", cudf::strings::side_type::BOTH},
+        std::pair{"ltrim", cudf::strings::side_type::LEFT},
+        std::pair{"rtrim", cudf::strings::side_type::RIGHT}}) {
+    registerCudfFunction(
+        prefix + name,
+        [side](
+            const std::string&,
+            const core::TypedExprPtr&,
+            memory::MemoryPool*,
+            const core::QueryConfig&) {
+          return std::make_shared<TrimFunction>(side);
+        },
+        {FunctionSignatureBuilder()
+             .returnType("varchar")
+             .argumentType("varchar")
+             .build()},
+        true,
+        // FunctionExpression does not pass a constant input to eval().
+        [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
+          return !expr->inputs()[0]->isConstantKind();
+        });
+  }
+
+  // Presto only: Spark's split takes a regular expression.
+  registerCudfFunction(
+      prefix + "split",
+      [](const std::string&,
+         const core::TypedExprPtr& expr,
+         memory::MemoryPool* pool,
+         const core::QueryConfig&) {
+        return std::make_shared<prestosql::SplitFunction>(expr, pool);
+      },
+      {FunctionSignatureBuilder()
+           .returnType("array(varchar)")
+           .argumentType("varchar")
+           .constantArgumentType("varchar")
+           .build(),
+       FunctionSignatureBuilder()
+           .returnType("array(varchar)")
+           .argumentType("varchar")
+           .constantArgumentType("varchar")
+           .constantArgumentType("integer")
+           .build(),
+       FunctionSignatureBuilder()
+           .returnType("array(varchar)")
+           .argumentType("varchar")
+           .constantArgumentType("varchar")
+           .constantArgumentType("bigint")
+           .build()},
+      true,
+      [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
+        return prestosql::SplitFunction::canEvaluate(expr);
+      });
 
   registerCudfFunction(
       prefix + "strpos",

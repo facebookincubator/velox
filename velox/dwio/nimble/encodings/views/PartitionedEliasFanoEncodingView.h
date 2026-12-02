@@ -35,11 +35,24 @@ class PartitionedEliasFanoEncodingView final : public TypedEncodingView<T> {
       velox::memory::MemoryPool* pool,
       const Encoding::Options& options)
       : TypedEncodingView<T>{data, pool, options},
+        useVarintRowCount_{options.useVarintRowCount},
+        bufferPool_{options.bufferPool},
         encoding_{*pool, data, {}, options} {
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::PartitionedEliasFano);
   }
 
  private:
+  // Rebinds the encoding, which reads 'data' with the options that it was
+  // created with. A binding whose options read the prefix otherwise or take
+  // buffers from another pool gets a new view instead.
+  bool rebindImpl(std::string_view data) final {
+    if (this->options_.useVarintRowCount != useVarintRowCount_ ||
+        this->options_.bufferPool != bufferPool_) {
+      return false;
+    }
+    return encoding_.rebind(data, /*stringBufferFactory=*/{});
+  }
+
   T readTypedAt(uint32_t index) const final {
     return encoding_.valueAt(index);
   }
@@ -62,6 +75,10 @@ class PartitionedEliasFanoEncodingView final : public TypedEncodingView<T> {
     return row;
   }
 
+  // Row count format and buffer pool of the options that 'encoding_' reads
+  // with.
+  const bool useVarintRowCount_;
+  velox::BufferPool* const bufferPool_;
   // Owns the parsed partition directory and one Elias-Fano list per group.
   PartitionedEliasFanoEncoding<T> encoding_;
 };
