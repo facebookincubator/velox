@@ -53,6 +53,8 @@ enum class StepKind : int8_t {
   kOperand,
   kNullCheck,
   kEndNullCheck,
+  kTryBegin,
+  kSwitch,
   kValues,
   kTableScan,
   kFilter,
@@ -237,16 +239,86 @@ struct EndNullCheck : public KernelStep {
   int32_t label;
 };
 
+/// Starts the code of the expression under a TRY. The Compute of the TRY
+/// result ends it: an error in between jumps to the end and makes the result
+/// null.
+struct TryBegin : public KernelStep {
+  StepKind kind() const override {
+    return StepKind::kTryBegin;
+  }
+
+  void generateMain(CompileState& state, int32_t syncLabel) override;
+
+  std::string toString() const override {
+    return deferError ? "deferError" : "try";
+  }
+
+  int32_t label{0};
+
+  // True if this begins a shared subexpression whose errors are kept in
+  // 'result', see AbstractOperand::isDeferError.
+  bool deferError{false};
+  AbstractOperand* result{nullptr};
+};
+
+/// A part of the code of a conditional, see AbstractOperand::conditional. The
+/// Compute of the result ends the conditional.
+struct SwitchStep : public KernelStep {
+  enum class Part {
+    // Starts the conditional.
+    kBegin,
+    // Skips to the next clause if 'operand', the condition of clause
+    // 'clause', is null or false.
+    kCondition,
+    // Sets the result to 'operand', or to null if 'operand' is nullptr, and
+    // skips to the end. Then starts the next clause unless 'isElse'.
+    kValue,
+    // Decides the result of and, or or coalesce from 'operand', the input
+    // 'clause', and skips to the end if decided. 'isElse' is set for the
+    // last input.
+    kInput,
+  };
+
+  StepKind kind() const override {
+    return StepKind::kSwitch;
+  }
+
+  void visitReferences(
+      std::function<void(AbstractOperand*)> visitor) const override {
+    if (operand) {
+      visitor(operand);
+    }
+  }
+
+  void generateMain(CompileState& state, int32_t syncLabel) override;
+
+  std::string toString() const override {
+    return "switch";
+  }
+
+  // Generates a kInput step.
+  void generateInput(CompileState& state);
+
+  Part part{Part::kBegin};
+  int32_t label{0};
+  int32_t clause{0};
+  bool isElse{false};
+  AbstractOperand* result{nullptr};
+  AbstractOperand* operand{nullptr};
+};
+
 struct Compute : public KernelStep {
   StepKind kind() const override {
     return StepKind::kOperand;
   }
 
   std::optional<int32_t> continueLabel() const override {
-    return operand->retriable
+    return operand->retriable && continueInstruction
         ? std::optional<int32_t>(continueInstruction->continueIdx())
         : std::nullopt;
   }
+
+  std::string preContinueCode(CompileState& state) override;
 
   void visitReferences(
       std::function<void(AbstractOperand*)> visitor) const override;
@@ -256,7 +328,17 @@ struct Compute : public KernelStep {
 
   void generateMain(CompileState& state, int32_t syncLabel) override;
 
+  std::unique_ptr<AbstractInstruction> addInstruction(
+      CompileState& state) override;
+
   std::string toString() const override;
+
+  // Adds the parallel kernel for rows given up on to the module. If
+  // 'deferErrors' is true, errors mark the row instead of failing the query.
+  void generateParallel(
+      CompileState& state,
+      const FunctionMetadata& metadata,
+      bool deferErrors);
 
   AbstractOperand* operand;
   AbstractInstruction* continueInstruction{nullptr};
@@ -460,8 +542,9 @@ struct AggregateProbe : public KernelStep {
     // If no grouping, we have one word plus one byte of shared memory
     // per warp and a pad of 4 to align at 8. This is after the
     // regular WaveShared struct.
+    // A sum of BIGINT that checks for overflow has two words per warp.
     int32_t reduceSpace =
-        keys.empty() ? 4 + (kBlockSize / 32) * (1 + sizeof(int64_t)) : 0;
+        keys.empty() ? 4 + (kBlockSize / 32) * (1 + 2 * sizeof(int64_t)) : 0;
     return sizeof(WaveShared) + reduceSpace;
   }
 
@@ -694,6 +777,10 @@ struct KernelBox {
 
   // Only set for the first box in if the kernle has more boxes.
   std::unordered_map<int32_t, int32_t> kernelEntryPoints_;
+
+  // Continue label shared by the retriable calls of the level. Only set for
+  // the first box. -1 if none.
+  int32_t varlenLabel{-1};
 };
 
 // Position of a definition or use of data in a pipeline grid.
@@ -841,6 +928,10 @@ struct Segment {
   // from subsequent places for optimization, e.g. dedupping. Does not include
   // intermediates inside conditional branches.
   std::vector<AbstractOperand*> definedIntermediate;
+
+  // Subexpressions shared by many of 'topLevelDefined', in the order of
+  // computing them before the expressions that use them.
+  std::vector<AbstractOperand*> shared;
 
   // Aggregation, read aggregation, join, ... References planned operands via
   // AbstractOperand.
@@ -1027,13 +1118,150 @@ class CompileState {
     return nextSyncLabel_;
   }
 
+  std::string literalText(const AbstractOperand& op);
+
+  /// The box being generated.
+  const KernelBox& currentBox() const {
+    return *currentBox_;
+  }
+
+  /// Code run for 'box' when continuing a level with retriable calls.
+  std::string varlenPreContinueCode(const KernelBox& box);
+
+  int32_t nextContinueLabel() {
+    return ++nextContinueLabel_;
+  }
+
+  /// Adds the text of a parallel kernel to the module being generated,
+  /// preceded by 'definition' of the function it calls unless already added.
+  /// Returns the index of its entry point.
+  int32_t addParallelKernel(
+      const std::string& definition,
+      const std::string& text,
+      const std::string& name);
+
   void newSyncLabel() {
     ++nextSyncLabel_;
   }
 
-  std::optional<int32_t> tryErrorLabel() const {
-    return tryErrorLabel_;
+  /// Label to jump to on an error inside the innermost TRY of the code being
+  /// generated, nullopt outside of TRY.
+  /// Label of the end of the null check around the code being generated,
+  /// nullopt outside of a null check. A function inside that returns null
+  /// jumps there, which skips the rest of the arguments, as in Velox.
+  std::optional<int32_t> nullCheckLabel() const {
+    return nullCheckLabel_;
   }
+
+  /// Starts or ends a null check. Clears the state of deferred errors.
+  void setNullCheckLabel(std::optional<int32_t> label) {
+    nullCheckLabel_ = label;
+    regionDefersErrors_ = false;
+    poisoned_.clear();
+  }
+
+  /// Returns the error sink argument for a call, see setError(): a TRY's,
+  /// the null check's pending error, or nullptr to fail at once.
+  std::string errorSink();
+
+  /// True if a call in the current null check defers its errors.
+  bool regionDefersErrors() const {
+    return regionDefersErrors_;
+  }
+
+  /// True if 'op' may be poisoned: computed in the current null check from a
+  /// call that failed. Its register null flag then means poisoned. A null
+  /// does not reach there, a null jumps to the end of the check.
+  bool mayBePoisoned(const AbstractOperand* op) const {
+    return poisoned_.count(op) > 0;
+  }
+
+  void addMayBePoisoned(const AbstractOperand* op) {
+    poisoned_.insert(op);
+  }
+
+  int32_t nextPoisonLabel() {
+    return ++poisonLabelCounter_;
+  }
+
+  // The innermost TRY, unless a region that keeps errors is inside it.
+  std::optional<int32_t> tryErrorLabel() const {
+    return tryLabels_.empty() || deferInsideTry()
+        ? std::nullopt
+        : std::optional<int32_t>(tryLabels_.back());
+  }
+
+  void pushTryLabel(int32_t label) {
+    tryLabels_.push_back(label);
+  }
+
+  void popTryLabel() {
+    tryLabels_.pop_back();
+  }
+
+  // Starts the code of the conditional 'label'. The operands loaded into
+  // registers inside a branch are not in registers after it.
+  void pushSwitch(int32_t label);
+
+  // Label of the innermost conditional.
+  int32_t switchLabel() const {
+    return switches_.back().label;
+  }
+
+  // Ends a branch of the innermost conditional: the operands loaded since
+  // pushSwitch() are no longer in registers.
+  void endSwitchBranch();
+
+  void popSwitch();
+
+  /// Label and result ordinal of the innermost shared subexpression whose
+  /// errors are kept, see AbstractOperand::isDeferError.
+  struct DeferError {
+    int32_t label;
+    int32_t ordinal;
+    // Number of enclosing TRYs.
+    size_t tryDepth;
+  };
+
+  // True if the innermost region that keeps errors is inside the innermost
+  // TRY.
+  bool deferInsideTry() const {
+    return !deferErrors_.empty() &&
+        deferErrors_.back().tryDepth == tryLabels_.size();
+  }
+
+  std::optional<DeferError> deferError() const {
+    return deferErrors_.empty()
+        ? std::nullopt
+        : std::optional<DeferError>(deferErrors_.back());
+  }
+
+  void pushDeferError(int32_t label, int32_t ordinal) {
+    deferErrors_.push_back({label, ordinal, tryLabels_.size()});
+  }
+
+  void popDeferError() {
+    deferErrors_.pop_back();
+  }
+
+  /// True if 'op' has a variable perr<ordinal> with the error code of the
+  /// row in the kernel being generated, see AbstractOperand::isDeferError.
+  bool hasErrorVariable(const AbstractOperand* op) const {
+    return errorVariables_.count(op) > 0;
+  }
+
+  void addErrorVariable(const AbstractOperand* op) {
+    errorVariables_.insert(op);
+  }
+
+  /// Returns the code that handles the error code in the error variable of
+  /// 'input' of the call being generated: inside TRY the result is null,
+  /// inside a null check the error is deferred and poisons the result,
+  /// which jumps to 'poisonLabel', inside a shared subexpression the error is
+  /// kept, else the query fails.
+  std::string inputErrorCheck(
+      const AbstractOperand& input,
+      int32_t poisonLabel);
 
   template <typename T>
   const T* inputPlanNode(int32_t nodeIndex) {
@@ -1108,11 +1336,28 @@ class CompileState {
       const core::FieldAccessTypedExpr& field,
       Scope* scope);
 
-  AbstractOperand* switchOperand(
-      const exec::SwitchExpr& switchExpr,
+  // Returns an operand that keeps the error of 'op' in a row for its users
+  // instead of failing the query.
+  AbstractOperand* keepErrors(AbstractOperand* op);
+
+  // Returns the operand of the conditional 'expr' of 'kind'. The inputs after
+  // the first, or after the first clause, do not share subexpressions with
+  // each other.
+  AbstractOperand* conditionalOperand(
+      const exec::Expr& expr,
+      ConditionalKind kind,
       Scope* scope);
 
   AbstractOperand* exprToOperand(const exec::Expr& expr, Scope* scope);
+
+  // Returns the operand for TRY of the only input of 'tryExpr'. Returns the
+  // operand of the input if nothing under it can raise an error.
+  AbstractOperand* tryOperand(const exec::Expr& tryExpr, Scope* scope);
+
+  // Fills Segment::shared of the last segment for the subexpressions shared
+  // by many of 'exprs'. A shared subexpression that may fail gets an
+  // isDeferError operand, which replaces it in the expressions that use it.
+  void shareSubexpressions(std::vector<AbstractOperand*>& exprs);
 
   // Returns the operand for a chain of struct field accesses and map
   // element_at with constant keys, e.g. s.a.b or element_at(m, 12), on a
@@ -1145,10 +1390,32 @@ class CompileState {
       int32_t& nodeIndex,
       RowTypePtr& outputType);
 
-  std::string literalText(const AbstractOperand& op);
-
   void
   placeExpr(PipelineCandidate& candidate, AbstractOperand* op, bool mayDelay);
+
+  // Starts a new kernel if the current box has a retriable call. Called
+  // before adding a step that is not an expression.
+  void endRetriableBox(PipelineCandidate& candidate);
+
+  // Places the members of 'ops' that contain retriable calls.
+  void placeRetriable(
+      PipelineCandidate& candidate,
+      const std::vector<AbstractOperand*>& ops);
+
+  // Places 'ops', in parallel kernel boxes if worthwhile.
+  void placeExprs(
+      PipelineCandidate& candidate,
+      const std::vector<AbstractOperand*>& ops,
+      bool mayDelay);
+
+  // If the independent unplaced members of 'ops' are expensive enough,
+  // places their shared subexpressions in the current box and the members
+  // in a new level of parallel kernel boxes, followed by a new kernel.
+  // Returns the members placed.
+  std::vector<AbstractOperand*> placeParallel(
+      PipelineCandidate& candidate,
+      const std::vector<AbstractOperand*>& ops,
+      bool mayDelay);
 
   // True if there is a sink after 'segmentIdx'.
   bool hasSink(int32_t sigmentIdx);
@@ -1156,6 +1423,20 @@ class CompileState {
   void placeAggregation(PipelineCandidate& candidate, Segment& segment);
 
   NullCheck* addNullCheck(PipelineCandidate& candidate, AbstractOperand* op);
+
+  // Places the TRY 'op': a TryBegin, the expression under it and the Compute
+  // of the TRY result, in the current box.
+  void placeTry(PipelineCandidate& candidate, AbstractOperand* op);
+
+  // Places the conditional 'op': the operands it shares with other
+  // expressions, then the conditions and values of its clauses between
+  // SwitchSteps and the Compute of the result.
+  void placeConditional(PipelineCandidate& candidate, AbstractOperand* op);
+
+  // Places the unplaced TRYs under 'op' before the null check of 'op', so
+  // that the check sees the nulls they make. A TRY does not propagate the
+  // nulls of the expression under it, so it cannot be inside the check.
+  void placeTriesUnder(PipelineCandidate& candidate, AbstractOperand* op);
 
   void markOutputStored(PipelineCandidate& candidate, Segment& segment);
 
@@ -1265,7 +1546,34 @@ class CompileState {
   //  Text of the kernel being generated.
   std::stringstream generated_;
   bool insideNullPropagating_{false};
-  std::optional<int32_t> tryErrorLabel_;
+  // Labels of the TRYs around the code being generated, innermost last.
+  std::vector<int32_t> tryLabels_;
+
+  // The conditionals around the code being generated, innermost last, with
+  // the operands in registers at their start.
+  struct SwitchState {
+    int32_t label{0};
+    folly::F14FastSet<AbstractOperand*> registers;
+  };
+  std::vector<SwitchState> switches_;
+
+  // See deferError().
+  std::vector<DeferError> deferErrors_;
+
+  // See hasErrorVariable().
+  folly::F14FastSet<const AbstractOperand*> errorVariables_;
+
+  // See nullCheckLabel().
+  std::optional<int32_t> nullCheckLabel_;
+
+  // See regionDefersErrors().
+  bool regionDefersErrors_{false};
+
+  // See mayBePoisoned().
+  folly::F14FastSet<const AbstractOperand*> poisoned_;
+
+  // Counter for labels of poisoned results in generated code.
+  int32_t poisonLabelCounter_{0};
   int32_t labelCounter_{0};
   int32_t nextSyncLabel_{0};
 
@@ -1310,6 +1618,9 @@ class CompileState {
 
   int32_t stepIdx_;
 
+  // Recursion depth of placeExpr().
+  int32_t placeDepth_{0};
+
   // Candidates being considered for a pipeline.
   std::vector<PipelineCandidate> candidates_;
 
@@ -1341,6 +1652,13 @@ class CompileState {
   // Names of __global__ in the compiled module being generated.
   std::vector<std::string> kernelEntryPoints_;
 
+  // Text of parallel kernels for variable length functions in the module
+  // being generated.
+  std::stringstream parallelKernels_;
+
+  // Function definitions in 'parallelKernels_'.
+  folly::F14FastSet<std::string> parallelDefinitions_;
+
   // Maps from the continue idx of the instruction to the kernel entry
   // point of the kernel that manages the resource associated with the
   // instruction. For example, serial of the AbstractAggregation maps
@@ -1357,6 +1675,13 @@ class CompileState {
 };
 
 void registerWaveFunctions();
+
+/// Registers functions over strings, arrays and maps.
+void registerVarlenFunctions();
+
+/// Number of levels of parallel kernel boxes planned in the process. For
+/// tests.
+int64_t numParallelKernelLevels();
 
 const std::string cudaTypeName(const Type& type);
 

@@ -109,8 +109,10 @@ constexpr uint8_t kNotNull = 255;
 /// Indicates a null value introduced by wrap in 'indices'.
 constexpr int32_t kNullIndex = -1;
 
+struct VarlenAllocator;
+
 struct Operand {
-  static constexpr int32_t kPointersInOperand = 4;
+  static constexpr int32_t kPointersInOperand = 8;
 
   int32_t indexMask;
 
@@ -128,6 +130,106 @@ struct Operand {
   // stream. Different thread blocks may or may not have indices for
   // a given operand.
   int32_t** indices;
+
+  // For ARRAY and MAP: the number of elements of each row. 'base' has the
+  // offset of the first element of each row.
+  int32_t* sizes;
+
+  // For ARRAY and MAP, optional. If non-nullptr and childOverride[row] is
+  // non-nullptr, the elements of 'row' are in childOverride[row] instead of
+  // 'children'. For a map, childOverride[row] is the keys operand followed
+  // by the values operand. Used for results allocated in several
+  // installments and for results that reference the elements of an input.
+  Operand** childOverride;
+
+  // For ARRAY, MAP and ROW: the element operand, the key and value operands
+  // or the field operands. Children are never wrapped.
+  Operand* children;
+
+  // Allocation and retry state of a variable length result. nullptr if the
+  // operand is not the result of an allocating function.
+  VarlenAllocator* varlen;
+};
+
+/// Work of one thread block of a parallel kernel for rows that a variable
+/// length function gave up on.
+struct VarlenDispatch {
+  // Index of the first row in VarlenParallelParams::rows.
+  int32_t first;
+  // Number of rows. 1 for a block per row, up to kBlockSize / 32 for a warp
+  // per row.
+  int32_t count;
+  // 0 for a warp per row, 1 for a block per row.
+  int32_t blockPerRow;
+  int32_t pad;
+};
+
+/// Parameters of a parallel kernel for rows given up on.
+struct VarlenParallelParams {
+  // The operands of the Program whose kernel gave up.
+  Operand** operands;
+  // Result rows to compute.
+  const int32_t* rows;
+  // One entry per thread block.
+  const VarlenDispatch* dispatch;
+};
+
+/// Per row state of a variable length result in VarlenAllocator::rowState.
+enum class VarlenRowState : uint8_t {
+  // Not computed in this batch.
+  kNone = 0,
+  // Result written.
+  kDone = 1,
+  // Allocation failed. The row is retried after adding space.
+  kNoSpace = 2,
+  // Input too large for one thread. The row is computed by a parallel
+  // kernel.
+  kGiveUp = 3,
+  // Result written by the parallel kernel for a row that gave up. The rest
+  // of the row's kernel box still has to run.
+  kGiveUpDone = 4,
+  // The parallel kernel raised a deferred error for the row, inside TRY or a
+  // null propagating expression. The row's kernel box runs again and makes
+  // the TRY null or defers the error.
+  kGiveUpError = 5,
+};
+
+/// Allocation state for the results of a variable length function. Lives in
+/// unified memory owned by the result WaveVector. Allocation is in units of
+/// elements for arrays and maps and bytes for strings.
+struct VarlenAllocator {
+  // Element operand(s) of the current installment for array/map results. For
+  // a map, the keys operand followed by the values operand.
+  Operand* installment;
+  // Start of the current installment for string results.
+  char* bytes;
+  int64_t capacity;
+  unsigned long long fill;
+  // Units requested by rows that did not fit.
+  unsigned long long unitsNeeded;
+  // Work of the rows that gave up.
+  unsigned long long giveUpElements;
+  // Units that fit but are unused because another level of the row did not
+  // fit.
+  unsigned long long unitsWasted;
+  int32_t numNoSpace;
+  int32_t numGiveUp;
+  // Rows that gave up, 'numGiveUp' first entries are valid. Capacity is the
+  // vector size.
+  int32_t* giveUpRows;
+  // Work of each row in 'giveUpRows': elements times the cost of an element.
+  int32_t* giveUpWork;
+  // VarlenRowState per row.
+  uint8_t* rowState;
+  // Allocator of the elements of the elements, e.g. of the inner arrays of
+  // an array of arrays that allocates both levels. nullptr if none.
+  VarlenAllocator* next;
+  // Error raised by a parallel kernel for rows given up on, see errorKey().
+  // 0 if none.
+  unsigned long long giveUpError;
+  // Message code of the first deferred error of a parallel kernel, for rows
+  // marked kGiveUpError. 0 if none.
+  int32_t deferredError;
 };
 
 /// Per-lane error code.
@@ -156,8 +258,9 @@ struct BlockStatus {
   ErrorCode errors[kBlockSize];
 };
 
-/// User error status returned from kernels. Represents one error from
-/// an arbitrary kernel thread with an error.
+/// User error status returned from kernels. Errors are ordered by
+/// errorKey() in WaveCore.cuh, which puts the lowest row first, so that the
+/// reported error does not depend on the timing of threads.
 struct KernelError {
   static constexpr uintptr_t kNoParam = 0;
   static constexpr uintptr_t kStringParam = 1UL << 60;
@@ -168,7 +271,8 @@ struct KernelError {
   /// message is compleemented by 'number' (kInt64Param) or
   /// 'ptr'kStringParam) (k. If kNoParam the string is the only error
   /// info.
-  int32_t messageEnum{0};
+  /// Error of the lowest row with an error, see errorKey(). 0 if none.
+  unsigned long long errorKey{0};
   int64_t extra;
 };
 

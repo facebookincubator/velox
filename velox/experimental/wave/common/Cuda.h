@@ -38,6 +38,7 @@ struct Device {
   int32_t minor;
   int32_t globalMB;
   int32_t numSM;
+  int32_t maxThreadsPerSM;
   int32_t sharedMemPerSM;
   int32_t L2Size;
   int32_t persistingL2MaxSize;
@@ -62,6 +63,10 @@ void* allocateHostMapped(size_t size, void** deviceAddress);
 
 /// Frees memory from allocateHostMapped.
 void freeHostMapped(void* hostAddress);
+
+/// Returns the end of the device allocation that contains 'address', or
+/// nullptr if 'address' is not in a device allocation.
+const char* deviceAllocationEnd(const void* address);
 
 class Stream {
  public:

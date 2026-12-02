@@ -300,6 +300,7 @@ WaveDriver::WaveDriver(
     std::shared_ptr<GpuArena> arena,
     std::vector<std::unique_ptr<WaveOperator>> waveOperators,
     std::vector<OperandId> resultOrder,
+    std::vector<std::pair<int32_t, Variant>> constantResults,
     std::shared_ptr<WaveRuntimeObjects> runtime)
     : exec::SourceOperator(
           driverCtx,
@@ -310,6 +311,7 @@ WaveDriver::WaveDriver(
       barrier_(WaveBarrier::get(driverCtx->task->taskId(), 0, operatorId)),
       arena_(std::move(arena)),
       resultOrder_(std::move(resultOrder)),
+      constantResults_(std::move(constantResults)),
       runtime_(std::move(runtime)),
       subfields_(runtime_->subfields),
       operands_(runtime_->operands),
@@ -487,7 +489,8 @@ void moveTo(
 }
 
 void interpretError(const KernelError* error) {
-  auto string = waveRegistry().message(error->messageEnum);
+  auto string = waveRegistry().message(
+      static_cast<int32_t>(error->errorKey & 0xffffffff));
   VELOX_USER_FAIL(string);
 }
 } // namespace
@@ -583,7 +586,15 @@ void WaveDriver::runOperators(
   // transfer, then in parallel state after first kernel launch.
   ++stream.stats().numWaves;
   stream.setState(WaveStream::State::kHost);
+  // Kernels of the wave run unless a variable length call fails.
+  stream.clearRetryPending();
   for (auto i = from; i < pipeline.operators.size(); ++i) {
+    // Only generated kernels skip themselves after a failed variable length
+    // call earlier in the wave. Operators that queue other kernels are
+    // sources, which come first.
+    VELOX_CHECK(
+        i == from || !pipeline.operators[i]->isSource(),
+        "A source must be the first operator of a wave");
     pipeline.operators[i]->schedule(stream, numRows);
   }
   stream.resultToHost();
@@ -687,7 +698,14 @@ Advance WaveDriver::advance(int pipelineIdx) {
         arrived->throwIfError(interpretError);
         TR(pipeline.running[i], "arrived");
         moveTo(pipeline.running, i, pipeline.arrived);
-        if (pipeline.makesHostResult) {
+        bool anyRetry = false;
+        for (auto& pipelineOp : pipeline.operators) {
+          anyRetry |= pipelineOp->needsRetry(*arrived);
+        }
+        if (anyRetry) {
+          // The results are complete after the retry.
+          --i;
+        } else if (pipeline.makesHostResult) {
           result_ = makeResult(*arrived, lastSet);
           if (result_ && result_->size() != 0) {
             totalWaitLoops += waitLoops;
@@ -738,11 +756,32 @@ RowVectorPtr WaveDriver::makeResult(
   // e.g. a scan whose struct fields are projected without a kernel.
   auto& rowType = outputType_;
   auto operatorId = last.operatorId();
-  std::vector<VectorPtr> children(rowType->size());
+  std::vector<bool> isConstant(resultOrder_.size(), false);
+  for (const auto& [index, value] : constantResults_) {
+    isConstant[index] = true;
+  }
+  std::vector<OperandId> computed;
+  for (auto i = 0; i < resultOrder_.size(); ++i) {
+    if (!isConstant[i]) {
+      computed.push_back(resultOrder_[i]);
+    }
+  }
+  std::vector<VectorPtr> computedChildren(computed.size());
   int32_t numRows = stream.getOutput(
-      operatorId, *operatorCtx_->pool(), resultOrder_, children.data());
+      operatorId, *operatorCtx_->pool(), computed, computedChildren.data());
   if (last.isSink()) {
     return nullptr;
+  }
+  std::vector<VectorPtr> children(rowType->size());
+  int32_t computedIdx = 0;
+  for (auto i = 0; i < resultOrder_.size(); ++i) {
+    if (!isConstant[i]) {
+      children[i] = std::move(computedChildren[computedIdx++]);
+    }
+  }
+  for (const auto& [index, value] : constantResults_) {
+    children[index] = BaseVector::createConstant(
+        rowType->childAt(index), value, numRows, operatorCtx_->pool());
   }
   auto result = std::make_shared<RowVector>(
       operatorCtx_->pool(),

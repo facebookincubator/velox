@@ -25,6 +25,7 @@ add_library(
   ExprKernel.cu
   Instruction.cpp
   RegisterFunctions.cpp
+  VarlenFunctions.cpp
   WaveRegistry.cpp
   ToWave.cpp
   SimpleAggregate.cpp

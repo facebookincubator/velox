@@ -37,6 +37,22 @@ T addBytes(U* p, int32_t bytes) {
   return reinterpret_cast<T>(reinterpret_cast<uintptr_t>(p) + bytes);
 }
 
+/// Kind of conditional whose result an AbstractOperand is. The inputs after
+/// the first are computed only for the rows that the inputs before them leave
+/// undecided.
+enum class ConditionalKind : int8_t {
+  kNone,
+  // if or switch: 'inputs' has the condition and value of each clause, then
+  // the else value if any.
+  kSwitch,
+  // and, or: the first false (true) input decides the row. An error in an
+  // input is kept and stands unless a later input decides the row.
+  kAnd,
+  kOr,
+  // coalesce: the first non-null input.
+  kCoalesce,
+};
+
 /// Represents an input/output of an instruction or WaveOperator on host. The
 /// device-side Operator is made at launch time based on this.
 struct AbstractOperand {
@@ -108,6 +124,40 @@ struct AbstractOperand {
 
   // True if this may need retry, e.g. like string concat that allocates.
   bool retriable{false};
+
+  // True if the function computing this allocates variable length results.
+  // The result vector gets a VarlenAllocator.
+  bool varlenAllocates{false};
+
+  // True if the function computing this may give up on inputs too large for
+  // one thread and leave these for a parallel kernel.
+  bool varlenMayGiveUp{false};
+
+  // Expected allocation units (bytes for strings, elements for arrays) per
+  // row, for sizing the first allocation.
+  int32_t varlenUnitsPerRow{0};
+
+  // Number of levels the function allocates, see WaveVector::prepareVarlen.
+  int32_t varlenLevels{1};
+
+  // True for the result of TRY. 'inputs' has the expression under TRY. An
+  // error in that expression makes the row null instead of failing the query.
+  bool isTry{false};
+
+  // Set for the result of a conditional. Only the rows that reach an input
+  // compute it.
+  ConditionalKind conditional{ConditionalKind::kNone};
+
+  // For a conditional, the operands under it that are shared with other
+  // expressions. They are computed for all rows, before the conditional.
+  std::vector<AbstractOperand*> conditionalShared;
+
+  // True for a subexpression shared by many expressions, computed before
+  // them. 'inputs' has the subexpression. An error in it is kept as the
+  // row's error code instead of failing the query. Each expression that uses
+  // it then fails, turns the error into a null under TRY, or drops it if
+  // another argument of a function that propagates nulls is null.
+  bool isDeferError{false};
 
   // True of a column whose first access is conditional, e.g. behind a filter or
   // join.
@@ -223,7 +273,13 @@ struct AdvanceResult {
 
 /// Opcodes for abstract instructions that have a host side representation and
 /// status.
-enum class OpCode { kAggregate, kReadAggregate, kHashBuild, kHashJoinExpand };
+enum class OpCode {
+  kAggregate,
+  kReadAggregate,
+  kHashBuild,
+  kHashJoinExpand,
+  kVarlen,
+};
 
 class Program;
 
@@ -513,6 +569,81 @@ struct AbstractHashJoinExpand : public AbstractOperator {
   InstructionStatus status;
   int32_t continueLabel;
 };
+
+/// A call of a variable length function that may run out of space for its
+/// results or give up on rows too large for one thread. After a launch,
+/// canAdvance() runs the parallel kernel for rows given up on, adds space
+/// for rows that did not fit and asks for a retry of the kernel level.
+struct AbstractVarlen : public AbstractInstruction {
+  AbstractVarlen(
+      int32_t serial,
+      AbstractOperand* result,
+      std::vector<AbstractOperand*> inputs,
+      int32_t continueLabel)
+      : AbstractInstruction(OpCode::kVarlen, serial),
+        result(result),
+        inputs(std::move(inputs)),
+        continueLabel(continueLabel) {}
+
+  AdvanceResult canAdvance(
+      WaveStream& stream,
+      LaunchControl* control,
+      OperatorState* state,
+      int32_t instructionIdx) const override;
+
+  int32_t continueIdx() const override {
+    return continueLabel;
+  }
+
+  /// True if the last launch left rows that did not fit or were given up
+  /// on.
+  bool needsRetry(WaveStream& stream) const;
+
+  std::string toString() const override;
+
+  AbstractOperand* result;
+  std::vector<AbstractOperand*> inputs;
+
+  // Label for continuing the kernel level. All AbstractVarlens of a level
+  // share it.
+  int32_t continueLabel;
+
+  // Index of the entry point of the parallel kernel for rows given up on in
+  // the Program's kernel. -1 if none.
+  int32_t parallelEntryPoint{-1};
+
+  // The kernel box (branch of a multibox kernel) of the call.
+  int32_t branchIdx{0};
+};
+
+/// Registers the message of the error code 'key' raised by kernels. Throws
+/// if 'key' has a different message.
+void registerKernelMessage(int32_t key, std::string message);
+
+/// Returns the message of the kernel error code 'key'.
+std::string kernelMessage(int32_t key);
+
+/// Number of retries of kernels with variable length calls in the process.
+/// For tests.
+int64_t numVarlenRetries();
+
+/// Units (bytes for strings, elements for arrays) allocated by variable
+/// length calls in the process, not counting attempts that did not fit. For
+/// tests.
+int64_t numVarlenUnitsAllocated();
+
+/// Installments added to variable length results by all retries and
+/// batches. For tests.
+int64_t numVarlenInstallments();
+
+/// Rows given up on that got a thread block or a warp in the process. For
+/// tests.
+int64_t numVarlenBlockPerRowRows();
+int64_t numVarlenWarpPerRowRows();
+
+/// Number of parallel kernels run for rows given up on in the process. For
+/// tests.
+int64_t numVarlenGiveUpKernels();
 
 /// Serializes 'row' to characters interpretable on device.
 std::string rowTypeString(const RowTypePtr& row);

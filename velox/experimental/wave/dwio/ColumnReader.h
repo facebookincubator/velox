@@ -335,6 +335,11 @@ class ReadStream : public Executable {
   // map, level by level.
   void readNested(Stream* stream);
 
+  // Updates the device operands of the arrays and maps among the outputs
+  // with their element vectors, which readNested() makes after makeControl()
+  // filled the operands. Expressions that read elements need them.
+  void refreshNestedOperands(Stream& stream);
+
   // Adds the ops for 'op' and the columns below it to 'programs_'. Appends
   // the ops of arrays and maps to 'arrays'.
   void addNestedOps(NestedOp op, std::vector<NestedOp>& arrays);

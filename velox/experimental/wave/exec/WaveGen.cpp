@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <bit>
 #include "velox/experimental/wave/exec/AggregateGen.h"
 #include "velox/experimental/wave/exec/Project.h"
 #include "velox/experimental/wave/exec/TableScan.h"
@@ -22,6 +23,12 @@
 
 DECLARE_bool(wave_print_time);
 DECLARE_bool(cuda_G);
+
+DEFINE_int32(
+    wave_thread_max_elements,
+    256,
+    "A variable length function gives up on a row with more elements (bytes "
+    "for strings) and leaves it to a parallel kernel");
 
 namespace facebook::velox::wave {
 
@@ -32,11 +39,38 @@ thread_local PipelineCandidate* CompileState::currentCandidate_;
 thread_local KernelBox* CompileState::currentBox_;
 
 const std::string cudaTypeName(const Type& type) {
-  switch (type.kind()) {
-    case TypeKind::BIGINT:
-      return "int64_t ";
+  switch (type.kind()) { // NOLINT(clang-diagnostic-switch-enum)
     case TypeKind::BOOLEAN:
-      return "bool ";
+      return "bool";
+    case TypeKind::TINYINT:
+      return "int8_t";
+    case TypeKind::SMALLINT:
+      return "int16_t";
+    case TypeKind::INTEGER:
+      return "int32_t";
+    case TypeKind::BIGINT:
+      return "int64_t";
+    case TypeKind::REAL:
+      return "float";
+    case TypeKind::DOUBLE:
+      return "double";
+    case TypeKind::VARCHAR:
+    case TypeKind::VARBINARY:
+      return "StringView";
+    case TypeKind::ARRAY:
+      return fmt::format("ArrayView<{}>", cudaTypeName(*type.childAt(0)));
+    case TypeKind::MAP:
+      return fmt::format(
+          "MapView<{}, {}>",
+          cudaTypeName(*type.childAt(0)),
+          cudaTypeName(*type.childAt(1)));
+    case TypeKind::ROW: {
+      std::string fields;
+      for (auto i = 0; i < type.size(); ++i) {
+        fields += (i == 0 ? "" : ", ") + cudaTypeName(*type.childAt(i));
+      }
+      return fmt::format("RowView<{}>", fields);
+    }
     default:
       VELOX_UNSUPPORTED("No gen for type {}", type.toString());
   }
@@ -143,6 +177,7 @@ bool CompileState::hasMoreReferences(AbstractOperand* op, int32_t pc) {
 }
 
 void CompileState::clearInRegister() {
+  errorVariables_.clear();
   for (auto& op : operands_) {
     op->inRegister = false;
     op->registerNullBit = AbstractOperand::kNoNullBit;
@@ -168,6 +203,9 @@ void NullCheck::generateMain(CompileState& state, int32_t /*syncLable*/) {
   std::vector<AbstractOperand*> lastUse;
   bool isFirst = true;
   state.setInsideNullPropagating(true);
+  state.setNullCheckLabel(label);
+  state.declareNamed(fmt::format("int32_t pendingError{};", label));
+  state.generated() << fmt::format("pendingError{} = 0;\n", label);
 
   for (auto* op : operands) {
     if (!op->inRegister && state.hasMoreReferences(op, endIdx + 1)) {
@@ -199,10 +237,12 @@ void NullCheck::generateMain(CompileState& state, int32_t /*syncLable*/) {
   for (auto* op : lastUse) {
     if (op->inRegister) {
       auto ord = state.ordinal(*op);
+      // A row with an error is not null, see inputErrorCheck().
       state.generated() << fmt::format(
-          "if (isRegisterNull(nulls{}, {})) {{goto end{};}}\n",
+          "if (isRegisterNull(nulls{}, {}){}) {{goto end{};}}\n",
           ord / 32,
           ord & 31,
+          state.hasErrorVariable(op) ? fmt::format(" && perr{} == 0", ord) : "",
           label);
       continue;
     }
@@ -232,6 +272,38 @@ std::string NullCheck::toString() const {
 
 void EndNullCheck::generateMain(CompileState& state, int32_t /*syncLable*/) {
   auto ord = state.ordinal(*result);
+  if (auto tryLabel = state.tryErrorLabel();
+      state.regionDefersErrors() && tryLabel) {
+    // Nothing in the expression was null, so a deferred error stands.
+    state.generated() << fmt::format(
+        "if (pendingError{} != 0) {{ goto tryNull{}; }}\n",
+        label,
+        tryLabel.value());
+  } else if (auto defer = state.deferError();
+             state.regionDefersErrors() && defer) {
+    // Nothing in the expression was null, so a deferred error stands. It is
+    // kept for the users of the shared subexpression.
+    state.generated() << fmt::format(
+        "if (pendingError{} != 0) {{\n"
+        "  if (perr{} == 0) {{ perr{} = pendingError{}; }}\n"
+        "  goto deferErr{};\n"
+        "}}\n",
+        label,
+        defer->ordinal,
+        defer->ordinal,
+        label,
+        defer->label);
+  } else if (state.regionDefersErrors()) {
+    // Nothing in the expression was null, so a deferred error stands.
+    state.generated() << fmt::format(
+        "if (pendingError{} != 0) {{\n"
+        "  setError(shared, laneStatus, nullptr, pendingError{});\n"
+        "  goto sync{};\n"
+        "}}\n",
+        label,
+        label,
+        state.nextSyncLabel());
+  }
   state.generated() << fmt::format("goto skip{};\n", label)
                     << fmt::format("end{}: \n", label);
   auto flags = state.flags(*result);
@@ -243,29 +315,60 @@ void EndNullCheck::generateMain(CompileState& state, int32_t /*syncLable*/) {
   }
   state.generated() << fmt::format("skip{}: ;\n", label);
   state.setInsideNullPropagating(false);
+  state.setNullCheckLabel(std::nullopt);
 }
 
 std::string CompileState::literalText(const AbstractOperand& op) {
   auto& constant = op.constant;
   switch (op.type->kind()) {
-    case TypeKind::BIGINT:
-      return fmt::format(
-          "{}LL", constant->as<SimpleVector<int64_t>>()->valueAt(0));
+    case TypeKind::BIGINT: {
+      const auto value = constant->as<SimpleVector<int64_t>>()->valueAt(0);
+      // The minimum has no literal: its negation does not fit.
+      if (value == std::numeric_limits<int64_t>::min()) {
+        return "(-9223372036854775807LL - 1)";
+      }
+      return fmt::format("{}LL", value);
+    }
     case TypeKind::INTEGER:
       return fmt::format(
-          "{} ", constant->as<SimpleVector<int32_t>>()->valueAt(0));
+          "int32_t({})", constant->as<SimpleVector<int32_t>>()->valueAt(0));
     case TypeKind::SMALLINT:
       return fmt::format(
-          "{} ", constant->as<SimpleVector<int16_t>>()->valueAt(0));
+          "int16_t({})", constant->as<SimpleVector<int16_t>>()->valueAt(0));
     case TypeKind::TINYINT:
       return fmt::format(
-          "{} ", constant->as<SimpleVector<int8_t>>()->valueAt(0));
+          "int8_t({})",
+          static_cast<int32_t>(
+              constant->as<SimpleVector<int8_t>>()->valueAt(0)));
     case TypeKind::REAL:
+      // The bits, so that the value is exact, also NaN and infinity.
       return fmt::format(
-          "{} ", constant->as<SimpleVector<float>>()->valueAt(0));
+          "__int_as_float({})",
+          std::bit_cast<int32_t>(
+              constant->as<SimpleVector<float>>()->valueAt(0)));
     case TypeKind::DOUBLE:
       return fmt::format(
-          "{} ", constant->as<SimpleVector<double>>()->valueAt(0));
+          "__longlong_as_double({}LL)",
+          std::bit_cast<int64_t>(
+              constant->as<SimpleVector<double>>()->valueAt(0)));
+    case TypeKind::BOOLEAN:
+      return constant->as<SimpleVector<bool>>()->valueAt(0) ? "true" : "false";
+    case TypeKind::VARCHAR:
+    case TypeKind::VARBINARY: {
+      auto string = constant->as<SimpleVector<velox::StringView>>()->valueAt(0);
+      auto name = fmt::format("wlit{}", op.id);
+      if (namedDeclares_.count(name) == 0) {
+        namedDeclares_.insert(name);
+        // In unified memory: a result may point to the literal, and the host
+        // reads results in place, see WaveVector::copyToVelox().
+        inlines_ << "__managed__ char " << name << "[] = {";
+        for (auto i = 0; i < string.size(); ++i) {
+          inlines_ << static_cast<int32_t>(string.data()[i]) << ",";
+        }
+        inlines_ << "0};\n";
+      }
+      return fmt::format("makeStringView({}, {})", name, string.size());
+    }
     default:
       VELOX_NYI("Unsupported type");
   }
@@ -285,21 +388,419 @@ void CompileState::generateOperand(const AbstractOperand& op) {
     bool mayWrap = this->mayWrap(flags.wrappedAt);
     generated_ << fmt::format(
         "nonNullOperand<{}, {}>(operands, {}, blockBase)",
-        cudaTypeName(*op.type),
         mayWrap,
+        cudaTypeName(*op.type),
         ordinal(op));
   }
 }
 
+std::string CompileState::errorSink() {
+  if (nullCheckLabel_.has_value()) {
+    regionDefersErrors_ = true;
+    return fmt::format("&pendingError{}", nullCheckLabel_.value());
+  }
+  if (!tryLabels_.empty() && !deferInsideTry()) {
+    declareNamed("int32_t tryError;");
+    return "&tryError";
+  }
+  if (!deferErrors_.empty()) {
+    return fmt::format("&perr{}", deferErrors_.back().ordinal);
+  }
+  return "nullptr";
+}
+
+std::string CompileState::inputErrorCheck(
+    const AbstractOperand& input,
+    int32_t poisonLabel) {
+  const auto inputOrd = ordinal(input);
+  if (nullCheckLabel_.has_value()) {
+    regionDefersErrors_ = true;
+    return fmt::format(
+        "if (perr{} != 0) {{\n"
+        "  if (pendingError{} == 0) {{ pendingError{} = perr{}; }}\n"
+        "  goto poison{};\n"
+        "}}\n",
+        inputOrd,
+        nullCheckLabel_.value(),
+        nullCheckLabel_.value(),
+        inputOrd,
+        poisonLabel);
+  }
+  if (!tryLabels_.empty() && !deferInsideTry()) {
+    return fmt::format(
+        "if (perr{} != 0) {{ goto tryNull{}; }}\n",
+        inputOrd,
+        tryLabels_.back());
+  }
+  if (!deferErrors_.empty()) {
+    auto& defer = deferErrors_.back();
+    return fmt::format(
+        "if (perr{} != 0) {{\n"
+        "  if (perr{} == 0) {{ perr{} = perr{}; }}\n"
+        "  goto deferErr{};\n"
+        "}}\n",
+        inputOrd,
+        defer.ordinal,
+        defer.ordinal,
+        inputOrd,
+        defer.label);
+  }
+  return fmt::format(
+      "if (perr{} != 0) {{\n"
+      "  setError(shared, laneStatus, nullptr, perr{});\n"
+      "  goto sync{};\n"
+      "}}\n",
+      inputOrd,
+      inputOrd,
+      nextSyncLabel());
+}
+
+void CompileState::pushSwitch(int32_t label) {
+  auto& registers = switches_.emplace_back(SwitchState{label, {}}).registers;
+  for (auto& op : operands_) {
+    if (op->inRegister) {
+      registers.insert(op.get());
+    }
+  }
+}
+
+void CompileState::endSwitchBranch() {
+  auto& registers = switches_.back().registers;
+  for (auto& op : operands_) {
+    if (op->inRegister && !registers.contains(op.get())) {
+      op->inRegister = false;
+    }
+  }
+}
+
+void CompileState::popSwitch() {
+  endSwitchBranch();
+  switches_.pop_back();
+}
+
+void SwitchStep::generateMain(CompileState& state, int32_t /*syncLabel*/) {
+  auto& out = state.generated();
+  switch (part) {
+    case Part::kBegin: {
+      const auto ord = state.declareVariable(*result);
+      state.pushSwitch(label);
+      if (result->conditional == ConditionalKind::kAnd ||
+          result->conditional == ConditionalKind::kOr) {
+        state.declareNamed(fmt::format("int32_t perr{};", ord));
+        state.declareNamed(fmt::format("bool anyNull{};", ord));
+        out << fmt::format("perr{} = 0;\nanyNull{} = false;\n", ord, ord);
+      }
+      return;
+    }
+    case Part::kInput:
+      generateInput(state);
+      return;
+    case Part::kCondition: {
+      state.ensureOperand(operand);
+      if (state.hasErrorVariable(operand)) {
+        out << state.inputErrorCheck(*operand, 0);
+      }
+      out << fmt::format(
+          "if ({} || !{}) {{ goto switchNext{}_{}; }}\n",
+          state.isNull(operand),
+          state.operandValue(operand),
+          label,
+          clause);
+      return;
+    }
+    case Part::kValue: {
+      const auto ord = state.ordinal(*result);
+      if (operand == nullptr || operand->literalNull) {
+        out << fmt::format(
+            "setRegisterNull(nulls{}, {}, true);\n", ord / 32, ord & 31);
+      } else {
+        state.ensureOperand(operand);
+        if (state.hasErrorVariable(operand)) {
+          out << state.inputErrorCheck(*operand, 0);
+        }
+        out << fmt::format(
+            "if ({}) {{\n"
+            "  setRegisterNull(nulls{}, {}, true);\n"
+            "}} else {{\n"
+            "  r{} = {};\n"
+            "}}\n",
+            state.isNull(operand),
+            ord / 32,
+            ord & 31,
+            ord,
+            state.operandValue(operand));
+      }
+      if (!isElse) {
+        out << fmt::format(
+            "goto switchEnd{};\nswitchNext{}_{}: ;\n", label, label, clause);
+        state.endSwitchBranch();
+      }
+      return;
+    }
+  }
+}
+
+void SwitchStep::generateInput(CompileState& state) {
+  auto& out = state.generated();
+  const auto ord = state.ordinal(*result);
+  auto setNull = [&]() {
+    return fmt::format(
+        "setRegisterNull(nulls{}, {}, true);", ord / 32, ord & 31);
+  };
+  if (operand->literalNull) {
+    if (isElse && result->conditional == ConditionalKind::kCoalesce) {
+      out << setNull() << "\n";
+    }
+  } else {
+    state.ensureOperand(operand);
+  }
+  if (result->conditional == ConditionalKind::kCoalesce) {
+    if (operand->literalNull) {
+      return;
+    }
+    if (state.hasErrorVariable(operand)) {
+      out << state.inputErrorCheck(*operand, 0);
+    }
+    if (isElse) {
+      out << fmt::format(
+          "if ({}) {{ {} }} else {{ r{} = {}; }}\n",
+          state.isNull(operand),
+          setNull(),
+          ord,
+          state.operandValue(operand));
+      return;
+    }
+    out << fmt::format(
+        "if (!{}) {{ r{} = {}; goto switchEnd{}; }}\n",
+        state.isNull(operand),
+        ord,
+        state.operandValue(operand),
+        label);
+    return;
+  }
+  // and, or: an input with the deciding value decides the row also if an
+  // earlier input had an error or was null.
+  const bool isAnd = result->conditional == ConditionalKind::kAnd;
+  if (operand->literalNull) {
+    out << fmt::format("anyNull{} = true;\n", ord);
+  } else {
+    if (state.hasErrorVariable(operand)) {
+      const auto inputOrd = state.ordinal(*operand);
+      out << fmt::format(
+          "if (perr{} != 0) {{\n"
+          "  if (perr{} == 0) {{ perr{} = perr{}; }}\n"
+          "}} else ",
+          inputOrd,
+          ord,
+          ord,
+          inputOrd);
+    }
+    out << fmt::format(
+        "if ({}) {{\n"
+        "  anyNull{} = true;\n"
+        "}} else if ({}{}) {{\n"
+        "  r{} = {};\n"
+        "  goto switchEnd{};\n"
+        "}}\n",
+        state.isNull(operand),
+        ord,
+        isAnd ? "!" : "",
+        state.operandValue(operand),
+        ord,
+        isAnd ? "false" : "true",
+        label);
+  }
+  if (!isElse) {
+    return;
+  }
+  out << state.inputErrorCheck(*result, 0)
+      << fmt::format(
+             "if (anyNull{}) {{ {} }} else {{ r{} = {}; }}\n",
+             ord,
+             setNull(),
+             ord,
+             isAnd ? "true" : "false");
+}
+
+void TryBegin::generateMain(CompileState& state, int32_t /*syncLabel*/) {
+  if (deferError) {
+    auto ord = state.declareVariable(*result);
+    state.declareNamed(fmt::format("int32_t perr{};", ord));
+    state.generated() << fmt::format("perr{} = 0;\n", ord);
+    state.pushDeferError(label, ord);
+    return;
+  }
+  state.pushTryLabel(label);
+}
+
+namespace {
+// Ends the code of a TRY: the result is the value of the expression under
+// the TRY, or null for a lane that jumped to the error label.
+void generateTryEnd(CompileState& state, AbstractOperand& result) {
+  auto label = state.tryErrorLabel().value();
+  state.popTryLabel();
+  VELOX_CHECK(!result.inputs.empty());
+  auto* input = result.inputs[0];
+  state.ensureOperand(input);
+  auto ord = state.declareVariable(result);
+  auto inputOrd = state.ordinal(*input);
+  auto& out = state.generated();
+  out << fmt::format(
+             "if ({}) {{\n"
+             "  setRegisterNull(nulls{}, {}, true);\n"
+             "}} else {{\n"
+             "  r{} = r{};\n"
+             "}}\n"
+             "goto tryEnd{};\n",
+             state.isNull(input),
+             ord / 32,
+             ord & 31,
+             ord,
+             inputOrd,
+             label)
+      << fmt::format(
+             "tryNull{}:\n"
+             "laneStatus = ErrorCode::kOk;\n"
+             "setRegisterNull(nulls{}, {}, true);\n"
+             "tryEnd{}: ;\n",
+             label,
+             ord / 32,
+             ord & 31,
+             label);
+  result.inRegister = true;
+  if (state.flags(result).needStore) {
+    result.isStored = true;
+    out << fmt::format(
+        "if (isRegisterNull(nulls{}, {})) {{ setNull(operands, {}, blockBase, "
+        "true); }} else {{ storeResult<{}>(operands, {}, blockBase, r{}); }}\n",
+        ord / 32,
+        ord & 31,
+        ord,
+        cudaTypeName(*result.type),
+        ord,
+        ord);
+  }
+}
+// Ends the code of a shared subexpression whose errors are kept: the result
+// is the value of the subexpression, or for a row with an error, null with
+// the error code in perr<ordinal>.
+void generateDeferErrorEnd(CompileState& state, AbstractOperand& result) {
+  auto defer = state.deferError().value();
+  state.popDeferError();
+  VELOX_CHECK(!result.inputs.empty());
+  auto* input = result.inputs[0];
+  state.ensureOperand(input);
+  auto ord = state.declareVariable(result);
+  VELOX_CHECK_EQ(ord, defer.ordinal);
+  auto inputOrd = state.ordinal(*input);
+  auto& out = state.generated();
+  out << fmt::format(
+             "if ({}) {{\n"
+             "  setRegisterNull(nulls{}, {}, true);\n"
+             "}} else {{\n"
+             "  r{} = r{};\n"
+             "}}\n"
+             "goto deferEnd{};\n",
+             state.isNull(input),
+             ord / 32,
+             ord & 31,
+             ord,
+             inputOrd,
+             defer.label)
+      << fmt::format(
+             "deferErr{}:\n"
+             "laneStatus = ErrorCode::kOk;\n"
+             "setRegisterNull(nulls{}, {}, true);\n"
+             "deferEnd{}: ;\n",
+             defer.label,
+             ord / 32,
+             ord & 31,
+             defer.label);
+  result.inRegister = true;
+  state.addErrorVariable(&result);
+  auto& flags = state.flags(result);
+  if (flags.needStore) {
+    result.isStored = true;
+    // A use in another kernel does not see the error, so it fails the query.
+    // A use in this kernel, e.g. by a function that may give up and has its
+    // inputs stored for the kernel of rows given up on, sees the error and
+    // does not run for the row.
+    if (!flags.lastUse.empty() &&
+        flags.lastUse.kernelSeq != flags.definedIn.kernelSeq) {
+      out << fmt::format(
+          "if (perr{} != 0) {{\n"
+          "  setError(shared, laneStatus, nullptr, perr{});\n"
+          "  goto sync{};\n"
+          "}}\n",
+          ord,
+          ord,
+          state.nextSyncLabel());
+    }
+    out << fmt::format(
+        "if (isRegisterNull(nulls{}, {})) {{ setNull(operands, {}, blockBase, "
+        "true); }} else {{ storeResult<{}>(operands, {}, blockBase, r{}); }}\n",
+        ord / 32,
+        ord & 31,
+        ord,
+        cudaTypeName(*result.type),
+        ord,
+        ord);
+  }
+}
+} // namespace
+
+namespace {
+// Ends the code of a conditional. The SwitchSteps before have set the result.
+void generateSwitchEnd(CompileState& state, AbstractOperand& result) {
+  auto ord = state.ordinal(result);
+  auto& out = state.generated();
+  const auto label = state.switchLabel();
+  out << fmt::format("switchEnd{}: ;\n", label);
+  state.popSwitch();
+  result.inRegister = true;
+  if (state.flags(result).needStore) {
+    result.isStored = true;
+    out << fmt::format(
+        "if (isRegisterNull(nulls{}, {})) {{ setNull(operands, {}, blockBase, "
+        "true); }} else {{ storeResult<{}>(operands, {}, blockBase, r{}); }}\n",
+        ord / 32,
+        ord & 31,
+        ord,
+        cudaTypeName(*result.type),
+        ord,
+        ord);
+  }
+}
+} // namespace
+
 void Compute::generateMain(CompileState& state, int32_t /*syncLable*/) {
+  if (operand->conditional != ConditionalKind::kNone) {
+    generateSwitchEnd(state, *operand);
+    return;
+  }
+  if (operand->isTry) {
+    generateTryEnd(state, *operand);
+    return;
+  }
+  if (operand->isDeferError) {
+    generateDeferErrorEnd(state, *operand);
+    return;
+  }
   VELOX_CHECK_NOT_NULL(operand->expr);
   auto& flags = state.flags(*operand);
   auto ord = state.declareVariable(*operand);
   auto md = state.functionReferenced(operand);
-  state.generated() << fmt::format("r{} = {}(", ord, operand->expr->name());
+  auto& out = state.generated();
+  const bool varlen = md.allocates || md.mayGiveUp;
+  const auto typeName = cudaTypeName(*operand->type);
   int32_t grid = 0;
   int32_t block = 0;
-  auto tryLabel = state.tryErrorLabel();
+  // Inside a null check, also under TRY, an error is deferred: a null
+  // argument of the null-propagating call cancels it, as in Velox. An error
+  // that stands at the end of the null check goes to the TRY.
+  const auto nullCheckLabel = state.nullCheckLabel();
+  const auto tryLabel =
+      nullCheckLabel.has_value() ? std::nullopt : state.tryErrorLabel();
   if (continueInstruction) {
     auto* status = continueInstruction->mutableInstructionStatus();
     if (status) {
@@ -307,41 +808,351 @@ void Compute::generateMain(CompileState& state, int32_t /*syncLable*/) {
       block = status->blockState;
     }
   }
-  if (md.maySetShared || md.maySetStatus) {
-    state.generated() << fmt::format(
-                             "shared, laneStatus, {}, {}, {}",
-                             tryLabel.has_value(),
-                             grid,
-                             block)
-                      << (!operand->inputs.empty() ? "," : "");
+  if (md.mayReturnNull) {
+    state.declareNamed(fmt::format("bool notNull{};", ord));
   }
-  for (auto i = 0; i < operand->inputs.size(); ++i) {
-    state.generateOperand(*operand->inputs[i]);
-    if (i < operand->inputs.size() - 1) {
-      state.generated() << ", ";
+  // Inside a null check, an error is deferred and poisons the result: calls
+  // that depend on it do not run, as in Velox, which takes the row out of
+  // their evaluation. Calls that do not depend on it still run, and a null
+  // from one of them cancels the error.
+  const bool defers = nullCheckLabel.has_value() && md.maySetStatus;
+  // Outside of TRY and null checks, inside a shared subexpression whose
+  // errors are kept.
+  const auto deferError = tryLabel.has_value() || nullCheckLabel.has_value()
+      ? std::nullopt
+      : state.deferError();
+  const bool deferErrors =
+      tryLabel.has_value() || defers || deferError.has_value();
+  bool hasInputErrors = false;
+  for (auto* input : operand->inputs) {
+    hasInputErrors = hasInputErrors || state.hasErrorVariable(input);
+  }
+  std::string poisonedInputs;
+  for (auto* input : operand->inputs) {
+    if (state.mayBePoisoned(input)) {
+      auto inputOrd = state.ordinal(*input);
+      poisonedInputs += fmt::format(
+          "{}isRegisterNull(nulls{}, {})",
+          poisonedInputs.empty() ? "" : " || ",
+          inputOrd / 32,
+          inputOrd & 31);
     }
   }
-  state.generated() << ");\n";
+  const bool usesPoison = defers || !poisonedInputs.empty() ||
+      (hasInputErrors && !tryLabel.has_value() && nullCheckLabel.has_value());
+  const int32_t poisonLabel = usesPoison ? state.nextPoisonLabel() : 0;
+  if (!poisonedInputs.empty()) {
+    out << fmt::format(
+        "if ({}) {{ goto poison{}; }}\n", poisonedInputs, poisonLabel);
+  }
+  for (auto* input : operand->inputs) {
+    if (state.hasErrorVariable(input)) {
+      out << state.inputErrorCheck(*input, poisonLabel);
+    }
+  }
+  if (varlen) {
+    state.declareNamed("VarlenContext varlenContext;");
+    // On a retry launch, rows computed by an earlier launch or by a parallel
+    // kernel load the result.
+    if (tryLabel.has_value() && md.mayGiveUp) {
+      out << fmt::format(
+          "if (shared->isContinue && varlenRowError(operands, {}, blockBase)) "
+          "{{\n"
+          "  laneStatus = ErrorCode::kError;\n"
+          "  goto tryNull{};\n"
+          "}}\n",
+          ord,
+          tryLabel.value());
+    } else if (deferError.has_value() && md.mayGiveUp) {
+      out << fmt::format(
+          "if (shared->isContinue && varlenRowError(operands, {}, blockBase)) "
+          "{{\n"
+          "  if (perr{} == 0) {{\n"
+          "    perr{} = operands[{}]->varlen->deferredError;\n"
+          "  }}\n"
+          "  goto deferErr{};\n"
+          "}}\n",
+          ord,
+          deferError->ordinal,
+          deferError->ordinal,
+          ord,
+          deferError->label);
+    } else if (defers && md.mayGiveUp) {
+      out << fmt::format(
+          "if (shared->isContinue && varlenRowError(operands, {}, blockBase)) "
+          "{{\n"
+          "  if (pendingError{} == 0) {{\n"
+          "    pendingError{} = operands[{}]->varlen->deferredError;\n"
+          "  }}\n"
+          "  goto poison{};\n"
+          "}}\n",
+          ord,
+          nullCheckLabel.value(),
+          nullCheckLabel.value(),
+          ord,
+          poisonLabel);
+    }
+    out << fmt::format(
+        "if (shared->isContinue && varlenRowDone(operands, {}, blockBase)) {{\n",
+        ord);
+    if (md.mayReturnNull) {
+      out << fmt::format(
+          "  notNull{} = valueOrNull<false>(operands, {}, blockBase, r{});\n",
+          ord,
+          ord,
+          ord);
+    } else {
+      out << fmt::format(
+          "  r{} = nonNullOperand<false, {}>(operands, {}, blockBase);\n",
+          ord,
+          typeName,
+          ord);
+    }
+    out << fmt::format(
+               "  setVarlenRowState(operands, {}, blockBase, "
+               "VarlenRowState::kDone);\n",
+               ord)
+        << "} else {\n"
+        << fmt::format(
+               "varlenContext = VarlenContext{{operands[{}], blockBase + "
+               "static_cast<int32_t>(threadIdx.x), {}, &laneStatus, {}}};\n",
+               ord,
+               FLAGS_wave_thread_max_elements,
+               deferErrors);
+  }
+  if (md.mayReturnNull) {
+    out << fmt::format("notNull{} = {}(", ord, operand->expr->name());
+  } else {
+    out << fmt::format("r{} = {}(", ord, operand->expr->name());
+  }
+  bool first = true;
+  auto separator = [&]() {
+    if (!first) {
+      out << ", ";
+    }
+    first = false;
+  };
+  if (varlen) {
+    separator();
+    out << "varlenContext";
+  }
+  if (md.maySetShared || md.maySetStatus) {
+    separator();
+    out << fmt::format(
+        "shared, laneStatus, {}, {}, {}", state.errorSink(), grid, block);
+  }
+  for (auto* input : operand->inputs) {
+    separator();
+    state.generateOperand(*input);
+  }
+  if (md.mayReturnNull) {
+    separator();
+    out << "r" << ord;
+  }
+  out << ");\n";
   operand->inRegister = true;
-  if (md.maySetStatus) {
-    if (tryLabel.has_value()) {
-      state.generated() << fmt::format(
+  if (defers) {
+    out << fmt::format(
+        "  if (laneStatus == ErrorCode::kError) {{\n"
+        "    laneStatus = ErrorCode::kOk;\n"
+        "    goto poison{};\n"
+        "  }}\n",
+        poisonLabel);
+  }
+  if (md.maySetStatus || varlen) {
+    if (tryLabel.has_value() && !varlen) {
+      out << fmt::format(
           "  if (laneStatus != ErrorCode::kOk) {{ goto tryNull{};}}\n",
           tryLabel.value());
+    } else if (deferError.has_value() && !varlen) {
+      out << fmt::format(
+          "  if (laneStatus != ErrorCode::kOk) {{ goto deferErr{};}}\n",
+          deferError->label);
+    } else if (varlen) {
+      if (tryLabel.has_value()) {
+        out << fmt::format(
+            "  if (laneStatus == ErrorCode::kError) {{ goto tryNull{}; }}\n",
+            tryLabel.value());
+      } else if (deferError.has_value()) {
+        out << fmt::format(
+            "  if (laneStatus == ErrorCode::kError) {{ goto deferErr{}; }}\n",
+            deferError->label);
+      }
+      out << fmt::format(
+          "  if (laneStatus != ErrorCode::kOk) {{\n"
+          "    if (laneStatus == ErrorCode::kInsufficientMemory) {{\n"
+          "      setRetryPending(shared);\n"
+          "    }}\n"
+          "    goto sync{};\n"
+          "  }}\n",
+          state.nextSyncLabel());
     } else {
-      state.generated() << fmt::format(
+      out << fmt::format(
           "  if (laneStatus != ErrorCode::kOk) {{ goto sync{}; }}\n",
           state.nextSyncLabel());
     }
   }
-  if (flags.needStore) {
-    operand->isStored = true;
-    state.generated() << fmt::format(
-        "flatResult<{}>(operands, {}, blockBase) = r{};\n",
-        cudaTypeName(*operand->type),
-        ord,
+  if (varlen) {
+    out << fmt::format(
+        "setVarlenRowState(operands, {}, blockBase, VarlenRowState::kDone);\n"
+        "}}\n",
         ord);
   }
+  if (md.mayReturnNull) {
+    out << fmt::format(
+        "if (!notNull{}) {{ setRegisterNull(nulls{}, {}, true); }}\n",
+        ord,
+        ord / 32,
+        ord & 31);
+  }
+  if (flags.needStore) {
+    operand->isStored = true;
+    if (md.mayReturnNull) {
+      out << fmt::format(
+          "if (notNull{}) {{ storeResult<{}>(operands, {}, blockBase, r{}); }}"
+          " else {{ setNull(operands, {}, blockBase, true); }}\n",
+          ord,
+          typeName,
+          ord,
+          ord,
+          ord);
+    } else {
+      out << fmt::format(
+          "storeResult<{}>(operands, {}, blockBase, r{});\n",
+          typeName,
+          ord,
+          ord);
+    }
+  }
+  if (md.mayReturnNull && state.nullCheckLabel().has_value()) {
+    out << fmt::format(
+        "if (!notNull{}) {{ goto end{}; }}\n",
+        ord,
+        state.nullCheckLabel().value());
+  }
+  if (usesPoison) {
+    out << fmt::format(
+        "goto poisonDone{};\n"
+        "poison{}:\n"
+        "setRegisterNull(nulls{}, {}, true);\n"
+        "poisonDone{}: ;\n",
+        poisonLabel,
+        poisonLabel,
+        ord / 32,
+        ord & 31,
+        poisonLabel);
+    state.addMayBePoisoned(operand);
+  }
+  if (md.mayGiveUp) {
+    generateParallel(state, md, deferErrors);
+  }
+}
+
+void Compute::generateParallel(
+    CompileState& state,
+    const FunctionMetadata& metadata,
+    bool deferErrors) {
+  VELOX_CHECK(
+      !metadata.parallelText.empty(),
+      "Function that may give up has no parallel variant: {}",
+      operand->expr->name());
+  auto* instruction = dynamic_cast<AbstractVarlen*>(continueInstruction);
+  VELOX_CHECK_NOT_NULL(instruction);
+  std::vector<TypePtr> types;
+  for (auto& input : operand->expr->inputs()) {
+    types.push_back(input->type());
+  }
+  FunctionKey key(operand->expr->name(), types);
+  auto definition = waveRegistry().makeParallelDefinition(key, operand->type);
+  auto ord = state.ordinal(*operand);
+  auto name = fmt::format("wvarlen{}", instruction->serial);
+  const auto typeName = cudaTypeName(*operand->type);
+  std::stringstream text;
+  text << "template <typename Group>\n"
+       << "__device__ void " << name
+       << "_row(Group& group, Operand** operands, int32_t row) {\n"
+       << "  ErrorCode status = ErrorCode::kOk;\n"
+       << fmt::format(
+              "  VarlenContext context{{operands[{}], row, 0x7fffffff, "
+              "&status, {}}};\n",
+              ord,
+              deferErrors)
+       << "  " << typeName << " result;\n"
+       << "  bool notNull = " << operand->expr->name()
+       << "_group(group, context, result";
+  for (auto* input : operand->inputs) {
+    text << ", ";
+    if (input->constant) {
+      text << state.literalText(*input);
+    } else {
+      text << fmt::format(
+          "loadRow<{}>(operands, {}, row)",
+          cudaTypeName(*input->type),
+          state.ordinal(*input));
+    }
+  }
+  text << ");\n"
+       << "  if (group.rank() == 0 && status == ErrorCode::kOk) {\n"
+       << fmt::format("    auto* op = operands[{}];\n", ord)
+       << "    if (notNull) {\n"
+       << "      if (op->nulls) { op->nulls[row] = kNotNull; }\n"
+       << "      StoreAt<" << typeName << ">::put(op, row, result);\n"
+       << "    } else {\n"
+       << "      op->nulls[row] = kNull;\n"
+       << "    }\n"
+       << "    op->varlen->rowState[row] =\n"
+       << "        static_cast<uint8_t>(VarlenRowState::kGiveUpDone);\n"
+       << "  } else if (group.rank() == 0 && status == ErrorCode::kError) {\n"
+       << fmt::format("    operands[{}]->varlen->rowState[row] =\n", ord)
+       << "        static_cast<uint8_t>(VarlenRowState::kGiveUpError);\n"
+       << "  }\n"
+       << "}\n\n"
+       << "void __global__ __launch_bounds__(1024) " << name
+       << "(VarlenParallelParams params) {\n"
+       << "  __shared__ int64_t groupScratch[32];\n"
+       << "  auto& work = params.dispatch[blockIdx.x];\n"
+       << "  Operand** operands = params.operands;\n"
+       << "  if (work.blockPerRow) {\n"
+       << "    BlockGroup group{groupScratch};\n"
+       << "    " << name << "_row(group, operands, params.rows[work.first]);\n"
+       << "  } else {\n"
+       << "    int32_t warp = threadIdx.x / 32;\n"
+       << "    if (warp < work.count) {\n"
+       << "      WarpGroup group;\n"
+       << "      " << name
+       << "_row(group, operands, params.rows[work.first + warp]);\n"
+       << "    }\n"
+       << "  }\n"
+       << "}\n";
+  instruction->parallelEntryPoint =
+      state.addParallelKernel(definition, text.str(), name);
+}
+
+std::string Compute::preContinueCode(CompileState& state) {
+  return state.varlenPreContinueCode(state.currentBox());
+}
+
+std::unique_ptr<AbstractInstruction> Compute::addInstruction(
+    CompileState& state) {
+  if (!operand->retriable) {
+    return nullptr;
+  }
+  auto instruction = std::make_unique<AbstractVarlen>(
+      state.nextSerial(), operand, operand->inputs, state.nextContinueLabel());
+  continueInstruction = instruction.get();
+  return instruction;
+}
+
+int32_t CompileState::addParallelKernel(
+    const std::string& definition,
+    const std::string& text,
+    const std::string& name) {
+  if (parallelDefinitions_.insert(definition).second) {
+    parallelKernels_ << definition << "\n";
+  }
+  parallelKernels_ << text << "\n";
+  kernelEntryPoints_.push_back(fmt::format("facebook::velox::wave::{}", name));
+  return static_cast<int32_t>(kernelEntryPoints_.size() - 1);
 }
 
 std::string Compute::toString() const {
@@ -368,9 +1179,10 @@ void CompileState::ensureOperand(AbstractOperand* op) {
     auto ord = declareVariable(*op);
     if (op->notNull) {
       generated_ << fmt::format(
-          "  r{} = nonNullOperand<{}>(operands, {}, blockBase);\n",
-          mayWrap,
+          "  r{} = nonNullOperand<{}, {}>(operands, {}, blockBase);\n",
           ord,
+          mayWrap,
+          cudaTypeName(*op->type),
           ord);
     } else {
       generated_ << fmt::format(
@@ -436,7 +1248,7 @@ std::string CompileState::generateIsTrue(const AbstractOperand& op) {
     } else {
       declareNamed(fmt::format("bool flag{};\n", ord));
       generated_ << fmt::format(
-          "if (!valueOrNull<{}, bool>(operands, {}, blockBase, flags{})) {{ flags{} = false; }};\n",
+          "if (!valueOrNull<{}, bool>(operands, {}, blockBase, flag{})) {{ flag{} = false; }};\n",
           mayWrap ? "true" : "false",
           ord,
           ord,
@@ -742,7 +1554,6 @@ ProgramKey CompileState::makeLevelText(
   auto& level = selectedPipelines_[pipelineIdx_].steps[kernelSeq_];
   lastPlacedWrap_ = findLastWrap(*currentCandidate_, kernelSeq);
 
-  VELOX_CHECK_EQ(1, level.size(), "Only one program per level supported");
   std::stringstream head;
   auto kernelName = fmt::format("wavegen{}_{}", startNodeId_, ++kernelCounter_);
   kernelEntryPoints_ = {fmt::format("facebook::velox::wave::{}", kernelName)};
@@ -753,20 +1564,55 @@ ProgramKey CompileState::makeLevelText(
   for (auto i = 0; i < numRegs; i += 32) {
     generated_ << fmt::format("  nulls{} = ~0;\n", i / 32);
   }
+  // Retriable calls in the level share one continue label. A retry launch
+  // runs the retried rows through their box again.
+  const int32_t varlenLabel = level[0].varlenLabel;
+  if (varlenLabel >= 0) {
+    declareNamed("bool keepOk;");
+    generated_ << "  keepOk = false;\n";
+  }
 
+  const bool multiBox = level.size() > 1;
   for (branchIdx_ = 0; branchIdx_ < level.size(); ++branchIdx_) {
     auto& box = level[branchIdx_];
     currentBox_ = &box;
     clearInRegister();
     bool anyRetry = false;
     bool needActiveCheck = true;
-    generated_ << "if (!shared->isContinue) {\n"
-               << checkLaneStatus() << "  }\n";
+    if (multiBox) {
+      generated_ << fmt::format(
+          "if (shared->programIdx == {}) {{\n", branchIdx_);
+    }
+    generated_ << "if (!shared->isContinue) {\n" << checkLaneStatus();
+    // Results of an earlier batch must not look computed on a retry.
+    for (auto* step : box.steps) {
+      if (step->kind() == StepKind::kOperand) {
+        auto* op = step->as<Compute>().operand;
+        if (op->varlenAllocates || op->varlenMayGiveUp) {
+          generated_ << fmt::format(
+              "  setVarlenRowState(operands, {}, blockBase, "
+              "VarlenRowState::kNone);\n",
+              ordinal(*op));
+        }
+      }
+    }
+    generated_ << "  }\n";
+    auto varlenContinue = fmt::format("continue{}_{}", varlenLabel, branchIdx_);
+    if (varlenLabel >= 0) {
+      anyRetry = true;
+      generated_ << "if (shared->isContinue) {\n"
+                 << checkLaneStatus() << "switch(shared->startLabel) {\n"
+                 << fmt::format(
+                        "case {}: {} goto {};\n",
+                        varlenLabel,
+                        varlenPreContinueCode(box),
+                        varlenContinue);
+    }
 
     for (stepIdx_ = 0; stepIdx_ < box.steps.size(); ++stepIdx_) {
       auto* step = box.steps[stepIdx_];
       auto label = step->continueLabel();
-      if (label.has_value()) {
+      if (label.has_value() && label.value() != varlenLabel) {
         if (!anyRetry) {
           anyRetry = true;
           generated_ << "if (shared->isContinue) {\n"
@@ -780,13 +1626,19 @@ ProgramKey CompileState::makeLevelText(
       }
     }
     if (anyRetry) {
-      generated_ << "    case 0xffff: return;\n}\n}\n";
+      generated_ << fmt::format("    case {}: return;\n}}\n}}\n", kSkipBranch);
+    }
+    if (varlenLabel >= 0) {
+      // Retriable calls are only in boxes without barriers, so the box
+      // starts here.
+      generated_ << " " << varlenContinue << ":\n";
     }
     for (stepIdx_ = 0; stepIdx_ < box.steps.size(); ++stepIdx_) {
       if (needActiveCheck) {
         for (auto next = stepIdx_; next < box.steps.size(); ++next) {
           auto label = box.steps[next]->continueLabel();
-          if (label.has_value() && box.steps[next]->autoContinueLabel()) {
+          if (label.has_value() && box.steps[next]->autoContinueLabel() &&
+              label.value() != varlenLabel) {
             generated_ << fmt::format(" continue{}:\n", label.value());
           }
           if (box.steps[next]->isBarrier()) {
@@ -808,14 +1660,25 @@ ProgramKey CompileState::makeLevelText(
       }
       step->generateMain(*this, syncLabel);
     }
+    if (multiBox) {
+      generated_ << "}\n";
+    }
   }
   generated_ << fmt::format("sync{}: ;\n", nextSyncLabel_);
-  generated_ << " PROGRAM_EPILOGUE();\n}\n}\n";
+  if (varlenLabel >= 0) {
+    generated_ << "  if (keepOk) { laneStatus = ErrorCode::kOk; }\n";
+  }
+  // Boxes of a multibox kernel see the same rows. A box records only the
+  // lanes it turns off so that it does not overwrite another box's status.
+  generated_
+      << (multiBox ? " PROGRAM_EPILOGUE_MULTI();\n}\n}\n"
+                   : " PROGRAM_EPILOGUE();\n}\n}\n");
   head
       << "#include \"velox/experimental/wave/exec/WaveCore.cuh\"\n"
       << includeText_.str() << std::endl
       << "namespace facebook::velox::wave {\n"
       << inlines_.str() << std::endl
+      << parallelKernels_.str() << std::endl
       << fmt::format(
              "void __global__ __launch_bounds__(1024) {}(KernelParams params) {{\n",
              kernelName);
@@ -830,6 +1693,8 @@ ProgramKey CompileState::makeLevelText(
   generated_ = std::stringstream();
   declarations_ = std::stringstream();
   inlines_ = std::stringstream();
+  parallelKernels_ = std::stringstream();
+  parallelDefinitions_.clear();
   includeText_ = std::stringstream();
   includes_.clear();
   namedDeclares_.clear();
@@ -847,7 +1712,10 @@ ProgramKey CompileState::makeLevelText(
 
   spec.code = head.str();
   spec.entryPoints = std::move(kernelEntryPoints_);
-  spec.filePath = fmt::format("/tmp/{}.cu", kernelName);
+  // The kernel name is per CompileState. The sequence number keeps files of
+  // different queries apart.
+  static std::atomic<int32_t> debugFileCounter{0};
+  spec.filePath = fmt::format("/tmp/{}_{}.cu", kernelName, ++debugFileCounter);
   // Write the geneerated code to a file for debugger.
   writeDebugFile(spec);
 
@@ -910,8 +1778,63 @@ void CompileState::fillExtraWrap(OperandSet& extraWrap) {
   }
 }
 
+namespace {
+// Makes the retriable calls of 'level' share the continue label of the
+// first.
+void shareVarlenLabel(std::vector<KernelBox>& level) {
+  int32_t label = -1;
+  for (auto& box : level) {
+    for (auto& instruction : box.instructions) {
+      if (instruction->opCode != OpCode::kVarlen) {
+        continue;
+      }
+      auto& varlen = instruction->as<AbstractVarlen>();
+      if (label < 0) {
+        label = varlen.continueLabel;
+      }
+      varlen.continueLabel = label;
+    }
+  }
+  VELOX_CHECK(!level.empty());
+  level[0].varlenLabel = label;
+}
+} // namespace
+
+std::string CompileState::varlenPreContinueCode(const KernelBox& box) {
+  // The host marks the lanes that any box turned off with kContinue, see
+  // Program::canAdvance(). A box runs again only for the lanes that one of
+  // its own retriable calls turned off; the row states of the calls tell
+  // which. Other lanes keep their status and skip the box. The boxes of a
+  // level share the lane status: a lane that another box has already turned
+  // off again in this launch reads kInsufficientMemory and is still a lane
+  // to retry.
+  std::string retry;
+  for (auto* step : box.steps) {
+    if (step->kind() != StepKind::kOperand) {
+      continue;
+    }
+    auto* op = step->as<Compute>().operand;
+    if (op->varlenAllocates || op->varlenMayGiveUp) {
+      retry += fmt::format(
+          "{}varlenRowRetry(operands, {}, blockBase)",
+          retry.empty() ? "" : " || ",
+          ordinal(*op));
+    }
+  }
+  if (retry.empty()) {
+    retry = "false";
+  }
+  return fmt::format(
+      "keepOk = laneStatus == ErrorCode::kOk ||\n"
+      "        laneStatus == ErrorCode::kContinue;\n"
+      "    laneStatus = (laneStatus == ErrorCode::kContinue ||\n"
+      "        laneStatus == ErrorCode::kInsufficientMemory) && ({})\n"
+      "      ? ErrorCode::kOk : ErrorCode::kInactive;\n"
+      "    keepOk = keepOk && laneStatus != ErrorCode::kOk;\n",
+      retry);
+}
+
 void CompileState::makeLevel(std::vector<KernelBox>& level) {
-  VELOX_CHECK_EQ(1, level.size(), "Only one program per level supported");
   int32_t kernelEntryPointCounter = 1;
   for (branchIdx_ = 0; branchIdx_ < level.size(); ++branchIdx_) {
     currentBox_ = &level[branchIdx_];
@@ -926,14 +1849,17 @@ void CompileState::makeLevel(std::vector<KernelBox>& level) {
         if (status) {
           allStatuses_.push_back(status);
         }
+        if (instruction->opCode == OpCode::kVarlen) {
+          instruction->as<AbstractVarlen>().branchIdx = branchIdx_;
+        }
         auto opInst = dynamic_cast<AbstractOperator*>(instruction);
         if (opInst) {
           if (auto* agg = dynamic_cast<AbstractAggregation*>(opInst)) {
-            currentBox_->kernelEntryPoints_[agg->continueIdx()] =
+            level[0].kernelEntryPoints_[agg->continueIdx()] =
                 kernelEntryPointCounter++;
           }
           if (auto* build = dynamic_cast<AbstractHashBuild*>(opInst)) {
-            currentBox_->kernelEntryPoints_[build->continueIdx()] =
+            level[0].kernelEntryPoints_[build->continueIdx()] =
                 kernelEntryPointCounter++;
           }
           AbstractState* state = opInst->state;
@@ -942,6 +1868,7 @@ void CompileState::makeLevel(std::vector<KernelBox>& level) {
       }
     }
   }
+  shareVarlenLabel(level);
 }
 
 void CompileState::makeLevelKernel(std::vector<KernelBox>& level) {
