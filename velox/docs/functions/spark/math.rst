@@ -102,7 +102,8 @@ Mathematical Functions
 .. spark:function:: checked_divide(x, y) -> [same as x]
 
     Returns the results of dividing x by y. The types of x and y must be the same.
-    Division by zero results in an error. Corresponds to Spark's operator ``/`` with ``failOnError`` as true.
+    Division by zero results in an error with the error code ``SPARK:DIVIDE_BY_ZERO``.
+    Corresponds to Spark's operator ``/`` with ``failOnError`` as true.
 
 .. spark:function:: checked_multiply(x, y) -> [same as x]
    :noindex:
