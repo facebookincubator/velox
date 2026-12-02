@@ -52,6 +52,38 @@ DICT_BENCH(LowCardinality1024, makeLowCardinality<uint32_t>(1024));
 
 #undef DICT_BENCH
 
+// Encodes with a sorted alphabet. Random values are nearly all distinct, so
+// their alphabet is as long as the input. Increasing values, such as
+// timestamps, have an alphabet that is sorted already in first-occurrence
+// order.
+#define DICT_SORTED_ALPHABET_BENCH(Type, Pattern, DataExpr)        \
+  BENCHMARK(Dict_EncodeSortedAlphabet_##Type##_##Pattern, iters) { \
+    Vector<Type> data{benchmarkPool().get()};                      \
+    BENCHMARK_SUSPEND {                                            \
+      data = DataExpr;                                             \
+    }                                                              \
+    encodeBenchmark<DictionaryEncoding<Type>>(                     \
+        EncodingType::Dictionary,                                  \
+        data,                                                      \
+        iters,                                                     \
+        Encoding::Options{.sortDictionaryAlphabet = true});        \
+  }
+
+DICT_SORTED_ALPHABET_BENCH(uint32_t, Random, makeRandom<uint32_t>());
+DICT_SORTED_ALPHABET_BENCH(
+    uint32_t,
+    LowCardinality1024,
+    makeLowCardinality<uint32_t>(1024));
+DICT_SORTED_ALPHABET_BENCH(uint32_t, Increasing, makeIncreasing<uint32_t>());
+DICT_SORTED_ALPHABET_BENCH(uint64_t, Random, makeRandom<uint64_t>());
+DICT_SORTED_ALPHABET_BENCH(
+    uint64_t,
+    LowCardinality1024,
+    makeLowCardinality<uint64_t>(1024));
+DICT_SORTED_ALPHABET_BENCH(uint64_t, Increasing, makeIncreasing<uint64_t>());
+
+#undef DICT_SORTED_ALPHABET_BENCH
+
 int main() {
   facebook::velox::memory::MemoryManager::initialize({});
   folly::runBenchmarks();
