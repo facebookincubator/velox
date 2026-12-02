@@ -794,8 +794,9 @@ FOLLY_ALWAYS_INLINE bool initcapUtf8Impl(
 
 } // namespace detail
 
-/// Converts the first character of each word to uppercase and all other
-/// characters in the word to lowercase. Words are separated by whitespace.
+/// Converts the first character of each word to uppercase, or to titlecase when
+/// fullCaseMapping is true, and all other characters in the word to lowercase.
+/// Words are separated by whitespace.
 /// @tparam strictSpace If true, only ASCII space is considered as word
 /// separators. If false, other ASCII or Unicode whitespace characters are also
 /// considered as word separators.
