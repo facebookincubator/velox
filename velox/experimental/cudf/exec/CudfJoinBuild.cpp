@@ -77,8 +77,6 @@ RowVectorPtr CudfJoinBuild::doGetOutput() {
   return nullptr;
 }
 
-// Only the last driver to arrive gets past allPeersArrived(). It moves the
-// inputs of every peer into its own, releases the peers and then builds.
 void CudfJoinBuild::doNoMoreInput() {
   Operator::noMoreInput();
 
