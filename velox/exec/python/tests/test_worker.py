@@ -416,6 +416,9 @@ RESULT_CASES: list[tuple[pa.DataType, object, object]] = [
     (pa.float32(), float("inf"), float("inf")),
     (pa.string(), "abc", "abc"),
     (pa.large_string(), "abc", "abc"),
+    (pa.string(), 7, "7"),
+    (pa.string(), -(2**70), str(-(2**70))),
+    (pa.list_(pa.string()), [1, "x"], ["1", "x"]),
     (pa.binary(), bytearray(b"ab"), b"ab"),
     (pa.binary(), b"ab", b"ab"),
     (pa.string_view(), "longer than twelve bytes", "longer than twelve bytes"),
@@ -446,7 +449,8 @@ RESULT_ERROR_CASES: list[tuple[pa.DataType, object, str]] = [
     # Python types pyarrow would accept.
     (pa.float64(), True, "must be DOUBLE: bool True"),
     (pa.int32(), 1.5, "must be INTEGER: float 1.5"),
-    (pa.string(), 7, "must be VARCHAR: int 7"),
+    (pa.string(), 1.5, "must be VARCHAR: float 1.5"),
+    (pa.string(), True, "must be VARCHAR: bool True"),
     (pa.string(), b"a", "must be VARCHAR: bytes b'a'"),
     (pa.binary(), "a", "must be VARBINARY: str 'a'"),
     (
