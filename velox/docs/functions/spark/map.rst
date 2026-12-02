@@ -11,7 +11,8 @@ Map Functions
     Returns a map created using the given key/value pairs. If there is duplicate key, by default that
     key's value comes from last value for that key in the arguments.
     If configuration `throw_exception_on_duplicate_map_keys` is set true,
-    throws exception for duplicate keys. Keys are not allowed to be null. ::
+    throws exception for duplicate keys. Keys are not allowed to be null. Keys can't be or contain
+    maps. ::
 
         SELECT map(1, 2, 3, 4); -- {1 -> 2, 3 -> 4}
         SELECT map(1, 2, 3, 4, 1, 5); -- {1 -> 5, 3 -> 4} (LAST_WIN behavior)
@@ -48,8 +49,8 @@ Map Functions
 
     Creates a map by pairing up the given key and value arrays. Returns NULL if either array is
     NULL. Throws if a top-level key is NULL, or if the two arrays have different lengths. Array and
-    row keys may contain nested NULL values. When a key is repeated, the behavior depends on the
-    ``throw_exception_on_duplicate_map_keys`` configuration
+    row keys may contain nested NULL values. Keys can't be or contain maps. When a key is repeated,
+    the behavior depends on the ``throw_exception_on_duplicate_map_keys`` configuration
     property: if true, throws; otherwise the last value wins and the key keeps the position of its
     first occurrence. ::
 
@@ -59,7 +60,7 @@ Map Functions
 .. spark:function:: map_from_entries(array(struct(K,V))) -> map(K,V)
 
     Returns a map created from the given array of entries. Throws exception if duplicate key or NULL
-    key is found. Returns NULL if NULL entry exists. ::
+    key is found. Returns NULL if NULL entry exists. Keys can't be or contain maps. ::
 
         SELECT map_from_entries(array(struct(1, 'a'), struct(2, 'null'))); -- {1 -> 'a', 2 -> 'null'}
         SELECT map_from_entries(array(struct(1, 'a'), null)); -- {null}

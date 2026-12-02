@@ -43,6 +43,9 @@ velox_link_libraries(velox_functions_lib_date_time_formatter velox_type_tz)
 velox_add_library(
   velox_functions_lib
   ArrayContains.cpp
+  ArrayDistinct.cpp
+  ArrayIntersectExcept.cpp
+  ArrayPosition.cpp
   ArrayShuffle.cpp
   ArraySort.cpp
   CheckDuplicateKeys.cpp
@@ -62,6 +65,9 @@ velox_add_library(
   HEADERS
   ApproxMostFrequentStreamSummary.h
   ArrayContains.h
+  ArrayDistinct.h
+  ArrayIntersectExcept.h
+  ArrayPosition.h
   ArrayRemove.h
   ArrayRemoveNullFunction.h
   ArrayShuffle.h

@@ -39,7 +39,8 @@ Array Functions
 
     Returns true if the array contains the value. Returns NULL if the array or the value is NULL,
     or if no element matches and the array has a NULL element. Returns false otherwise.
-    NULL values nested in elements of complex types are compared as values, i.e. NULL equals NULL. ::
+    NULL values nested in elements of complex types are compared as values, i.e. NULL equals NULL.
+    Elements can't be or contain maps. ::
 
         SELECT array_contains(array(1, 2, 3), 2); -- true
         SELECT array_contains(array(1, NULL, 3), 2); -- NULL
@@ -47,7 +48,7 @@ Array Functions
 
 .. spark:function:: array_distinct(array(E)) -> array(E)
 
-    Remove duplicate values from the input array. ::
+    Remove duplicate values from the input array. Elements can't be or contain maps. ::
 
         SELECT array_distinct(ARRAY [1, 2, 3]); -- [1, 2, 3]
         SELECT array_distinct(ARRAY [1, 2, 1]); -- [1, 2]
@@ -55,7 +56,8 @@ Array Functions
 
 .. spark:function:: array_except(array(E) x, array(E) y) -> array(E)
 
-    Returns an array of the elements in array ``x`` but not in array ``y``, without duplicates. ::
+    Returns an array of the elements in array ``x`` but not in array ``y``, without duplicates.
+    Elements can't be or contain maps. ::
 
         SELECT array_except(ARRAY [1, 2, 3], ARRAY [4, 5, 6]); -- [1, 2, 3]
         SELECT array_except(ARRAY [1, 2, 3], ARRAY [1, 2]); -- [3]
@@ -86,7 +88,8 @@ Array Functions
 
 .. spark:function:: array_intersect(array(E), array(E1)) -> array(E2)
 
-    Returns an array of the elements in the intersection of array1 and array2, without duplicates. ::
+    Returns an array of the elements in the intersection of array1 and array2, without duplicates.
+    Elements can't be or contain maps. ::
 
         SELECT array_intersect(array(1, 2, 3), array(1, 3, 5)); -- [1,3]
 
@@ -131,7 +134,8 @@ Array Functions
 
 .. spark:function:: array_position(x, element) -> bigint
 
-    Returns the position (1-based) of the first occurrence of the ``element`` in array ``x`` (or 0 if not found). ::
+    Returns the position (1-based) of the first occurrence of the ``element`` in array ``x`` (or 0 if not found).
+    Elements can't be or contain maps. ::
 
         SELECT array_position(array(1, 2, 3), 2); -- 2
         SELECT array_position(array(1, 2, 3), 4); -- 0
@@ -153,7 +157,8 @@ Array Functions
     Remove all elements that equal ``element`` from array ``x``. Returns NULL as result if ``element`` is NULL.
     If array ``x`` is empty array, returns empty array. If all elements in array ``x`` are NULL but ``element`` is not NULL,
     returns array ``x``.
-    NULL values nested in elements of complex types are compared as values, i.e. NULL equals NULL. ::
+    NULL values nested in elements of complex types are compared as values, i.e. NULL equals NULL.
+    Elements can't be or contain maps. ::
 
         SELECT array_remove(array(1, 2, 3), 3); -- [1, 2]
         SELECT array_remove(array(2, 1, NULL), 1); -- [2, NULL]
@@ -209,7 +214,8 @@ Array Functions
 
 .. spark:function:: array_union(array(E) x, array(E) y) -> array(E)
 
-    Returns an array of the elements in the union of ``x`` and ``y``, without duplicates. ::
+    Returns an array of the elements in the union of ``x`` and ``y``, without duplicates.
+    Elements can't be or contain maps. ::
 
         SELECT array_union(array(1, 2, 3), array(1, 3, 5)); -- [1, 2, 3, 5]
         SELECT array_union(array(1, 3, 5), array(1, 2, 3)); -- [1, 3, 5, 2]
