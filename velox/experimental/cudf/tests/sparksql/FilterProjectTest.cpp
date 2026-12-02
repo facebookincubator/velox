@@ -197,6 +197,15 @@ TEST_F(CudfFilterProjectTest, isNull) {
   }
 }
 
+// Spark rounds an integral value to a negative scale, where Presto's round
+// returns it unchanged.
+TEST_F(CudfFilterProjectTest, roundIntegralToNegativeScale) {
+  auto input = makeRowVector({makeFlatVector<int32_t>({4123, -4123})});
+  velox::test::assertEqualVectors(
+      makeFlatVector<int32_t>({4000, -4000}),
+      evaluate(makeTypedExpr("round(c0, -3)", input->rowType()), input));
+}
+
 // The GPU cast from VARCHAR follows Presto's rules, so a Spark session keeps
 // such casts on the CPU.
 TEST_F(CudfFilterProjectTest, castFromVarcharStaysOnCpu) {
