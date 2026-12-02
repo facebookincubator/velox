@@ -873,10 +873,18 @@ void SharedDictionaryEncoding<T>::readWithVisitor(
     V& visitor,
     ReadWithVisitorParams& params) {
   if (inDictionaryEncoding_ != nullptr) {
-    // TODO: Support visitor reads of streams with misses.
-    NIMBLE_NOT_IMPLEMENTED(
-        "Reading a shared dictionary encoding with exceptions through a "
-        "visitor is not supported yet.");
+    // Rows interleave dictionary values and exceptions, so each row is
+    // decoded on its own, as MainlyConstant does on its slow path.
+    detail::readWithVisitorSlow(
+        visitor,
+        params,
+        [&](auto numRows) { skip(numRows); },
+        [&] {
+          physicalType value;
+          materialize(1, &value);
+          return value;
+        });
+    return;
   }
   if constexpr (sizeof(T) < sizeof(uint32_t)) {
     // Nested index decoders may use the reader values buffer before the hook
@@ -902,8 +910,12 @@ void SharedDictionaryEncoding<T>::readWithVisitor(
   indicesVisitor.setRowIndex(startRowIndex);
   callReadWithVisitor(*indicesEncoding_, indicesVisitor, params);
   detail::readWithVisitorSlow(visitor, params, nullptr, [&] {
-    return alphabet_->template physicalValueAt<T>(
-        indices[visitor.rowIndex() - startRowIndex]);
+    const auto index = indices[visitor.rowIndex() - startRowIndex];
+    NIMBLE_CHECK_FILE_LT(
+        index,
+        alphabet_->entryCount(),
+        "Shared dictionary index exceeds alphabet size.");
+    return alphabet_->template physicalValueAt<T>(index);
   });
 }
 
