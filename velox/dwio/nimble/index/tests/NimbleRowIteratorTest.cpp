@@ -168,6 +168,19 @@ void decodeTwoEntriesPerRow(
   NIMBLE_CHECK(!keyCursor.hasNext(), "The stripe has a key for each row");
 }
 
+// Expects every read of 'iterator' to fail with a user error.
+void expectNoEntry(NimbleIterator& iterator) {
+  EXPECT_FALSE(iterator.valid());
+  NIMBLE_ASSERT_USER_THROW(
+      iterator.hasNext(), "Iterator is not positioned on a row");
+  NIMBLE_ASSERT_USER_THROW(
+      iterator.nextRow(), "Iterator is not positioned on a row");
+  NIMBLE_ASSERT_USER_THROW(
+      iterator.key(), "Iterator is not positioned on a row");
+  NIMBLE_ASSERT_USER_THROW(
+      iterator.value(), "Iterator is not positioned on a row");
+}
+
 } // namespace
 
 TEST_P(NimbleRowIteratorTest, rowIteratorLoadsEachStripeOnce) {
@@ -475,6 +488,24 @@ TEST_P(NimbleRowIteratorTest, rowIteratorResetSkipsPrefetchedDecoding) {
   EXPECT_EQ(iterator->stats().numMaterializedRows, kRowsPerStripe);
 }
 
+TEST_P(NimbleRowIteratorTest, setVerifyStreamChecksumsRequiresAReset) {
+  writeResumeKeyTestData(/*rowsPerBatch=*/4, /*numBatches=*/3);
+
+  std::vector<Subfield> projectedSubfields;
+  projectedSubfields.emplace_back("value");
+  const auto iterator =
+      createRowIterator(projectedSubfields, NimbleIterator::Options{});
+  iterator->seekToFirst();
+  NIMBLE_ASSERT_USER_THROW(
+      iterator->setVerifyStreamChecksums(true),
+      "Stream checksum verification must not change during a scan");
+
+  iterator->reset();
+  iterator->setVerifyStreamChecksums(true);
+  iterator->seekToFirst();
+  EXPECT_TRUE(iterator->valid());
+}
+
 TEST_P(NimbleRowIteratorTest, entryIteratorMovesOverTheEntriesOfEveryRow) {
   constexpr int32_t kRowsPerStripe{4};
   constexpr int32_t kNumStripes{3};
@@ -557,15 +588,27 @@ TEST_P(NimbleRowIteratorTest, entryIteratorStartsAtTheSelectedRows) {
   EXPECT_FALSE(iterator->valid());
 }
 
-// The row iterator keeps the decoded rows of a stripe after the decoder
-// converted them, to decode the next stripe into them, and frees them on
-// reset().
-TEST_P(NimbleRowIteratorTest, rowIteratorFreesTheDecodedRowsOnReset) {
-  writeResumeKeyTestData(/*rowsPerBatch=*/4, /*numBatches=*/3);
+// A get iterator keeps the output of its last get across reset(), so that a
+// caller that resets it after each get, as a cached Get iterator does, does
+// not create and free the output for every get. The kept output holds no
+// string buffers, so an idle iterator holds none of the strings that it
+// decoded.
+TEST_P(NimbleRowIteratorTest, rowIteratorKeepsTheOutputOfTheLastGetOnReset) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", VARCHAR()}});
+  const auto valueOf = [](int64_t key) {
+    return "a value too long to inline " + std::to_string(key);
+  };
+  writeData(
+      {vectorMaker_->rowVector(
+          {"key", "value"},
+          {vectorMaker_->flatVector<int64_t>({0, 1, 2}),
+           vectorMaker_->flatVector<std::string>(
+               {valueOf(0), valueOf(1), valueOf(2)})})},
+      {"key"});
 
   std::vector<Subfield> projectedSubfields;
   projectedSubfields.emplace_back("value");
-  std::vector<std::weak_ptr<velox::RowVector>> decodedRows;
+  std::vector<std::weak_ptr<velox::RowVector>> outputs;
   const auto decodeRows = compactRowDecoder();
   const auto iterator = createEntryIterator(
       projectedSubfields,
@@ -575,22 +618,45 @@ TEST_P(NimbleRowIteratorTest, rowIteratorFreesTheDecodedRowsOnReset) {
           folly::IOBufQueue& valueStorage,
           std::vector<std::string_view>& keys,
           std::vector<std::string_view>& values) {
-        decodedRows.emplace_back(rows);
+        outputs.emplace_back(rows);
         decodeRows(rows, keyCursor, keyStorage, valueStorage, keys, values);
       },
       NimbleIterator::Options{.forGet = true});
-  iterator->seekToFirst();
+  const auto expectGet = [&](int64_t key) {
+    iterator->seek(makePointLookup(rowType, {"key"}, key));
+    ASSERT_TRUE(iterator->valid());
+    const auto actual = velox::row::CompactRow::deserialize(
+        {iterator->value()}, ROW("value", VARCHAR()), leafPool_.get());
+    expectVectorRows(
+        actual,
+        vectorMaker_->rowVector(
+            {"value"},
+            {vectorMaker_->flatVector<std::string>({valueOf(key)})}));
+  };
+  const auto stringBuffersOf = [](const velox::RowVectorPtr& rows) {
+    return rows->childAt(0)->asFlatVector<velox::StringView>()->stringBuffers();
+  };
 
-  const auto actual = velox::row::CompactRow::deserialize(
-      {iterator->value()}, ROW("value", INTEGER()), leafPool_.get());
-  ASSERT_EQ(decodedRows.size(), 1);
-  EXPECT_FALSE(decodedRows[0].expired());
+  expectGet(1);
+  ASSERT_EQ(outputs.size(), 1);
+  {
+    // Weak references only, so that the materializer can reuse the output.
+    const auto output = outputs[0].lock();
+    ASSERT_NE(output, nullptr);
+    EXPECT_EQ(output->size(), 1);
+    EXPECT_FALSE(stringBuffersOf(output).empty());
+  }
+
   iterator->reset();
-  EXPECT_TRUE(decodedRows[0].expired());
-  expectVectorRows(
-      actual,
-      vectorMaker_->rowVector(
-          {"value"}, {vectorMaker_->flatVector<int32_t>({0})}));
+  {
+    const auto output = outputs[0].lock();
+    ASSERT_NE(output, nullptr);
+    EXPECT_TRUE(stringBuffersOf(output).empty());
+  }
+
+  expectGet(2);
+  ASSERT_EQ(outputs.size(), 2);
+  EXPECT_EQ(outputs[1].lock(), outputs[0].lock());
 }
 
 // The row iterator gives the decoder empty storages for every stripe, so that
@@ -696,6 +762,81 @@ TEST_P(NimbleRowIteratorTest, entryIteratorKeepsRowsThatTheStorageOwns) {
   }
 }
 
+// With zeroCopyStrings, a scan decodes the strings that lie in the loaded
+// streams as views over the loaded bytes instead of copies.
+TEST_P(NimbleRowIteratorTest, rowIteratorReturnsZeroCopyStrings) {
+  constexpr int32_t kRowsPerStripe{50};
+  constexpr int32_t kNumStripes{2};
+  std::vector<std::string> names;
+  std::vector<RowVectorPtr> batches;
+  for (int32_t stripe{0}; stripe < kNumStripes; ++stripe) {
+    std::vector<int64_t> keys(kRowsPerStripe);
+    std::vector<std::string> stripeNames(kRowsPerStripe);
+    for (int32_t row{0}; row < kRowsPerStripe; ++row) {
+      keys[row] = stripe * kRowsPerStripe + row;
+      stripeNames[row] =
+          fmt::format("a name too long to inline {:04}", keys[row]);
+      names.push_back(stripeNames[row]);
+    }
+    batches.emplace_back(vectorMaker_->rowVector(
+        {"key", "name"},
+        {vectorMaker_->flatVector<int64_t>(keys),
+         vectorMaker_->flatVector<std::string>(stripeNames)}));
+  }
+  // Uncompressed Trivial strings lie in their stream as they are.
+  WriterOptions writerOptions;
+  writerOptions.encodingSelectionPolicyCreator =
+      [encodingFactory = ManualEncodingSelectionPolicyFactory{
+           {{EncodingType::Trivial, 1.0f}},
+           /*compressionOptions=*/std::nullopt}](DataType dataType) {
+        return encodingFactory.createPolicy(dataType);
+      };
+  writerOptions.clusterIndexConfig = makeClusterIndexConfig({"key"});
+  writerOptions.flushPolicyFactory = [] {
+    return std::make_unique<LambdaFlushPolicy>(
+        /*shouldFlush=*/[](const StripeProgress& /*progress*/) {
+          return true;
+        });
+  };
+  writeBatches(batches, std::move(writerOptions));
+
+  std::vector<Subfield> projectedSubfields;
+  projectedSubfields.emplace_back("name");
+  for (const bool zeroCopyStrings : {false, true}) {
+    SCOPED_TRACE(fmt::format("zeroCopyStrings={}", zeroCopyStrings));
+    bool holdsViews{false};
+    auto iterator = createEntryIterator(
+        projectedSubfields,
+        [&holdsViews](
+            const velox::RowVectorPtr& rows,
+            nimble::index::KeyCursor& keyCursor,
+            folly::IOBufQueue& keyStorage,
+            folly::IOBufQueue& valueStorage,
+            std::vector<std::string_view>& keys,
+            std::vector<std::string_view>& values) {
+          const auto* rowNames = rows->childAt(0)->asFlatVector<StringView>();
+          for (const auto& buffer : rowNames->stringBuffers()) {
+            holdsViews |= buffer->isView();
+          }
+          for (velox::vector_size_t row{0}; row < rows->size(); ++row) {
+            appendBytes(keyCursor.next(), keyStorage, keys);
+            const auto name = rowNames->valueAt(row);
+            appendBytes(name, valueStorage, values);
+          }
+        },
+        NimbleIterator::Options{.zeroCopyStrings = zeroCopyStrings});
+    iterator->seekToFirst();
+    for (const auto& name : names) {
+      ASSERT_TRUE(iterator->valid());
+      EXPECT_EQ(iterator->value(), name);
+      iterator->nextRow();
+    }
+    EXPECT_FALSE(iterator->valid());
+    EXPECT_EQ(holdsViews, zeroCopyStrings);
+    iterator->reset();
+  }
+}
+
 TEST_P(NimbleRowIteratorTest, entryIteratorReportsWhetherAnEntryFollows) {
   constexpr int32_t kRowsPerStripe{4};
   constexpr int32_t kNumStripes{3};
@@ -779,29 +920,101 @@ TEST_P(NimbleRowIteratorTest, hasNextDoesNotLoadTheNextStripe) {
   EXPECT_EQ(iterator.stats().numReadStripes, 1);
 }
 
-TEST_P(NimbleRowIteratorTest, hasNextRequiresAnEntry) {
+// Reading an iterator that is not on an entry is the caller's mistake, so
+// hasNext(), next(), key() and value() fail with a user error.
+TEST_P(NimbleRowIteratorTest, readingRequiresAnEntry) {
   writeResumeKeyTestData(/*rowsPerBatch=*/4, /*numBatches=*/1);
 
   const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
   std::vector<Subfield> projectedSubfields;
   projectedSubfields.emplace_back("value");
-  TestNimbleIterator iterator{
-      createRowIterator(projectedSubfields, NimbleIterator::Options{})};
-  const std::string kMessage{"Iterator is not positioned on a row"};
+  const auto iterator =
+      createRowIterator(projectedSubfields, NimbleIterator::Options{});
 
-  // The iterator has not sought yet.
-  NIMBLE_ASSERT_THROW(iterator.hasNext(), kMessage);
-
-  // A key without rows leaves the iterator invalid.
-  iterator.seek(makePointLookup(rowType, {"key"}, 1'000));
-  NIMBLE_ASSERT_THROW(iterator.hasNext(), kMessage);
-
-  // The iterator moved past the last entry.
-  iterator.seekToFirst();
-  while (iterator.valid()) {
-    iterator.next();
+  {
+    SCOPED_TRACE("The iterator has not sought yet.");
+    expectNoEntry(*iterator);
   }
-  NIMBLE_ASSERT_THROW(iterator.hasNext(), kMessage);
+
+  {
+    SCOPED_TRACE("A key without rows leaves the iterator invalid.");
+    iterator->seek(makePointLookup(rowType, {"key"}, 1'000));
+    expectNoEntry(*iterator);
+  }
+
+  {
+    SCOPED_TRACE("The iterator moved past the last entry.");
+    iterator->seekToFirst();
+    while (iterator->valid()) {
+      iterator->nextRow();
+    }
+    expectNoEntry(*iterator);
+  }
+}
+
+// A reset leaves the iterator without an entry, also with stripes prefetched or
+// kept for later lookups.
+TEST_P(NimbleRowIteratorTest, readingAfterResetRequiresAnEntry) {
+  writeResumeKeyTestData(/*rowsPerBatch=*/4, /*numBatches=*/3);
+
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  const auto rangeBounds = makeRangeLookup(rowType, {"key"}, 1, 12);
+  const auto firstKey = makePointLookup(rowType, {"key"}, 1).lowerKey;
+  ASSERT_TRUE(firstKey.has_value());
+  std::vector<Subfield> projectedSubfields;
+  projectedSubfields.emplace_back("value");
+  for (const auto& [prefetch, forGet] : std::vector<std::pair<bool, bool>>{
+           {false, false}, {true, false}, {false, true}}) {
+    SCOPED_TRACE(fmt::format("prefetch={}, forGet={}", prefetch, forGet));
+    auto executor = std::make_unique<folly::CPUThreadPoolExecutor>(2);
+    const auto iterator = createRowIterator(
+        projectedSubfields,
+        NimbleIterator::Options{
+            .prefetchExecutor = prefetch ? folly::getKeepAliveToken(*executor)
+                                         : folly::Executor::KeepAlive<>{},
+            .maxPrefetchStripes = 4,
+            .forGet = forGet,
+        });
+    iterator->seek(rangeBounds);
+    iterator->value();
+    ASSERT_TRUE(iterator->valid());
+
+    iterator->reset();
+    expectNoEntry(*iterator);
+
+    iterator->seek(rangeBounds);
+    ASSERT_TRUE(iterator->valid());
+    EXPECT_EQ(iterator->key(), *firstKey);
+  }
+}
+
+// A range that ends before the end of the file leaves the iterator without an
+// entry, though the stripe of its last entry holds more rows.
+TEST_P(NimbleRowIteratorTest, readingPastTheEndOfARangeRequiresAnEntry) {
+  writeResumeKeyTestData(/*rowsPerBatch=*/4, /*numBatches=*/3);
+
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  std::vector<Subfield> projectedSubfields;
+  projectedSubfields.emplace_back("value");
+  for (const bool forGet : {false, true}) {
+    SCOPED_TRACE(forGet);
+    const auto iterator = createRowIterator(
+        projectedSubfields, NimbleIterator::Options{.forGet = forGet});
+    // The ranges end inside a stripe and at the end of a stripe, and the last
+    // one selects a single row.
+    for (const auto& [lowerKey, upperKey] :
+         std::vector<std::pair<int64_t, int64_t>>{{2, 6}, {2, 4}, {6, 7}}) {
+      SCOPED_TRACE(fmt::format("[{}, {})", lowerKey, upperKey));
+      iterator->seek(makeRangeLookup(rowType, {"key"}, lowerKey, upperKey));
+      int64_t numEntries{0};
+      for (; iterator->valid(); iterator->nextRow()) {
+        iterator->value();
+        ++numEntries;
+      }
+      ASSERT_EQ(numEntries, upperKey - lowerKey);
+      expectNoEntry(*iterator);
+    }
+  }
 }
 
 TEST_P(NimbleRowIteratorTest, entryIteratorFailsAtAStripeThatFailsToDecode) {
@@ -1169,8 +1382,11 @@ TEST_P(NimbleRowIteratorTest, rowIteratorReusesTheOutputOfTheLastDecode) {
   EXPECT_EQ(outputs[5].lock(), outputs[4].lock());
   EXPECT_EQ(outputs[6].lock(), outputs[4].lock());
 
+  // A get after reset() reuses the output too.
   iterator->reset();
-  EXPECT_TRUE(outputs[6].expired());
+  expectGet(2);
+  ASSERT_EQ(outputs.size(), 8);
+  EXPECT_EQ(outputs[7].lock(), outputs[4].lock());
 
   // A scan releases decoded rows after KV conversion.
   outputs.clear();
@@ -1204,6 +1420,68 @@ TEST_P(NimbleRowIteratorTest, rowIteratorReusesTheOutputOfTheLastDecode) {
   EXPECT_TRUE(outputs[2].expired());
   scanIterator->reset();
   EXPECT_TRUE(outputs[2].expired());
+}
+
+// A get iterator binds a stripe without cached encoding views, and binds it
+// again with them only when a later get reads the held stripe, so that a stripe
+// that one get reads builds no cached structures. Without cacheEncodingView, no
+// binding caches them.
+DEBUG_ONLY_TEST_P(
+    NimbleRowIteratorTest,
+    getIteratorCachesEncodingViewsOfStripesReadAgain) {
+  writeResumeKeyTestData(/*rowsPerBatch=*/4, /*numBatches=*/3);
+
+  const bool wasEnabled = velox::common::testutil::TestValue::enabled();
+  velox::common::testutil::TestValue::enable();
+  auto restoreTestValue = folly::makeGuard([&] {
+    if (!wasEnabled) {
+      velox::common::testutil::TestValue::disable();
+    }
+  });
+  std::vector<bool> bindings;
+  SCOPED_TESTVALUE_SET(
+      "facebook::nimble::StripeMaterializer::bindStreams",
+      std::function<void(bool*)>([&](bool* cacheEncodingView) {
+        bindings.emplace_back(*cacheEncodingView);
+      }));
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  std::vector<Subfield> projectedSubfields;
+  projectedSubfields.emplace_back("value");
+  const auto iterator = createRowIterator(
+      projectedSubfields, NimbleIterator::Options{.forGet = true});
+  const auto expectGet = [&](int64_t key) {
+    iterator->seek(makePointLookup(rowType, {"key"}, key));
+    ASSERT_TRUE(iterator->valid());
+    const auto actual = velox::row::CompactRow::deserialize(
+        {iterator->value()}, ROW("value", INTEGER()), leafPool_.get());
+    expectVectorRows(
+        actual,
+        vectorMaker_->rowVector(
+            {"value"},
+            {vectorMaker_->flatVector<int32_t>(
+                {static_cast<int32_t>(key * 10)})}));
+  };
+  const bool cached = currentTestParam().cacheEncodingView;
+
+  // The first get of a stripe binds it without cached views.
+  expectGet(1);
+  EXPECT_EQ(bindings, std::vector<bool>({false}));
+  // The second get of the held stripe binds it again with them, and the gets
+  // after it read the stripe as it is.
+  expectGet(2);
+  expectGet(0);
+  EXPECT_EQ(
+      bindings,
+      cached ? std::vector<bool>({false, true}) : std::vector<bool>({false}));
+  // A get of another stripe binds that stripe without them.
+  bindings.clear();
+  expectGet(5);
+  EXPECT_EQ(bindings, std::vector<bool>({false}));
+  // reset() releases the stripe, so the next get binds it without them.
+  bindings.clear();
+  iterator->reset();
+  expectGet(6);
+  EXPECT_EQ(bindings, std::vector<bool>({false}));
 }
 
 // The kept stripe holds memory until the iterator resets, so that an idle

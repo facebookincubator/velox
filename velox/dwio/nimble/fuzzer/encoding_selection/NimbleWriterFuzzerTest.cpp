@@ -75,6 +75,23 @@ TEST(NimbleWriterFuzzerTest, cappingJsonShape) {
   EXPECT_TRUE(sawPresent921);
 }
 
+TEST(NimbleWriterFuzzerTest, mainlyIntegerCoverage) {
+  auto rootPool = velox::memory::memoryManager()->addRootPool(
+      "mainlyIntegerCoverage", velox::memory::kMaxMemory);
+
+  // Generates a VARCHAR column alongside nested and numeric columns.
+  NimbleWriterFuzzerOptions options;
+  options.seed = 3'446'572'489'176'476'695ULL;
+  NimbleWriterFuzzer fuzzer(options, *rootPool);
+  fuzzer.run();
+
+  EXPECT_GT(
+      fuzzer.pairCoverage()
+          .at({DataType::String, EncodingType::MainlyInteger})
+          .numChunksApplied,
+      0U);
+}
+
 TEST(NimbleWriterFuzzerTest, chunkStatsCoverageBreakdownsAddUp) {
   auto rootPool = velox::memory::memoryManager()->addRootPool(
       "chunkStatsCoverageBreakdownsAddUp", velox::memory::kMaxMemory);

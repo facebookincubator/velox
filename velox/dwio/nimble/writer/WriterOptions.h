@@ -18,6 +18,7 @@
 #include "folly/container/F14Map.h"
 #include "folly/container/F14Set.h"
 #include "velox/dwio/nimble/common/Buffer.h"
+#include "velox/dwio/nimble/common/HybridFlatMap.h"
 #include "velox/dwio/nimble/common/MetricsLogger.h"
 #include "velox/dwio/nimble/common/NimbleConfig.h"
 #include "velox/dwio/nimble/common/SharedDictionaryConfig.h"
@@ -271,6 +272,21 @@ struct WriterOptions {
   /// without consulting the Nimble team (oncall: dwios).
   folly::F14FastSet<std::string> slidingWindowArrayColumns{};
 
+  /// Top-level MAP columns written as Hybrid FlatMaps, each grouping its keys
+  /// as its HybridFlatMap says. Each grouping lists its groups in ascending
+  /// group ID order, ending with Default, which may be the only group and then
+  /// holds every key. A stripe stores one key-major batch of each such column,
+  /// so a stripe must hold the rows of one write. Without a
+  /// bufferPolicyFactory, call flush() after each write(). With one, each
+  /// BufferRange it emits must hold one input. StripeRawSizeBufferPolicy can
+  /// put several inputs in one range.
+  /// Top-level null rows are rejected unless ignoreTopLevelNulls is set. A
+  /// column listed here cannot also be in flatMapColumns or be targeted by a
+  /// shared dictionary. dictionaryArrayColumns, slidingWindowArrayColumns and
+  /// deduplicatedMapColumns apply to the arrays and maps in its values.
+  /// Experimental: Hybrid FlatMap files are not production-ready yet.
+  folly::F14FastMap<std::string, HybridFlatMap> hybridFlatMapColumns{};
+
   /// The metric logger would come populated with access descriptor information,
   /// application generated query id or specific sampling configs.
   std::shared_ptr<MetricsLogger> metricsLogger{};
@@ -292,20 +308,12 @@ struct WriterOptions {
   /// encodings, based on history data.
   std::optional<EncodingLayoutTree> encodingLayoutTree{};
 
-  /// Velox subfield paths whose stored VARCHAR value streams prefer FSST.
-  /// Paths identify fields in the input schema and are resolved to the matching
-  /// stored data streams during construction; nested ROW fields use '.', while
-  /// ARRAY elements and MAP values use '[*]'. Targeting a cluster-index key is
-  /// rejected; non-key paths are resolved against the stored schema. A chunk
-  /// that misses FSST's compression target safely falls back to Trivial. FSST
-  /// and its fallback use the writer's normal encoding compression policy.
-  /// Targeting the same value stream with shared dictionary encoding is
-  /// rejected. Field names containing Velox subfield separators such as '.'
-  /// are not addressable as literal names through this interface.
-  std::vector<std::string> fsstEncodingSubfields{};
-
-  /// INTEGER, BIGINT, REAL and DOUBLE value streams pinned to SubIntSplit.
-  /// Paths use the same syntax as fsstEncodingSubfields. Cluster-index keys,
+  /// Velox subfield paths whose INTEGER, BIGINT, REAL and DOUBLE value streams
+  /// are pinned to SubIntSplit. Paths identify fields in the input schema and
+  /// are resolved to the matching stored data streams during construction;
+  /// nested ROW fields use '.', while ARRAY elements and MAP values use '[*]'.
+  /// Field names containing Velox subfield separators such as '.' are not
+  /// addressable as literal names through this interface. Cluster-index keys,
   /// duplicate targets and shared dictionary collisions are rejected.
   /// Explicit encodingLayoutTree entries take precedence.
   std::vector<std::string> subIntSplitEncodingSubfields{};

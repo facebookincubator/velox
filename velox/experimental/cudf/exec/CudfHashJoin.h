@@ -293,6 +293,29 @@ class CudfHashJoinProbe : public CudfOperatorBase {
   };
 
   /**
+   * @brief Appends the probe-side columns that the AST filter reads but cannot
+   * compute itself.
+   * @param probeView Probe-side table view
+   * @param precomputed Receives the appended columns; must outlive the result
+   * @param stream CUDA stream for operations
+   * @return probeView with the precomputed columns appended, or probeView
+   * itself when the join has no AST filter or the filter needs none
+   */
+  cudf::table_view extendProbeTable(
+      cudf::table_view probeView,
+      std::vector<ColumnOrView>& precomputed,
+      cuda::stream_ref stream) const;
+
+  /**
+   * @brief Returns build batch batchIndex with its cached precomputed filter
+   * columns appended, or buildView when the join has no AST filter or the
+   * filter needs none.
+   */
+  cudf::table_view extendedBuildTable(
+      size_t batchIndex,
+      cudf::table_view buildView) const;
+
+  /**
    * @brief Performs inner join between probe table and all build tables.
    * @param leftTable Probe-side table to join
    * @param stream CUDA stream for operations
