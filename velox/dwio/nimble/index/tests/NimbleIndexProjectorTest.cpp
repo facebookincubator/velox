@@ -24,6 +24,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <set>
 #include <string_view>
 #include <vector>
 
@@ -315,10 +316,12 @@ TEST_P(NimbleIndexProjectorTest, projectorLooksUpAKeyCursor) {
   auto projector = createProjector(projectedSubfields);
 
   // The key cursor of a key range reads the keys of its rows, which span the
-  // three stripes, and returns the selections of lookup(bounds).
+  // three stripes.
   std::unique_ptr<index::KeyCursor> keyCursor;
   const auto bounds = makeRangeLookup(rowType, {"key"}, 2, 10);
-  EXPECT_EQ(projector->lookup(bounds, keyCursor), projector->lookup(bounds));
+  EXPECT_EQ(
+      projector->lookup(bounds, /*keyChunk=*/std::nullopt, keyCursor),
+      projector->lookup(bounds));
   ASSERT_NE(keyCursor, nullptr);
   for (int64_t key{2}; key < 10; ++key) {
     SCOPED_TRACE(key);
@@ -328,9 +331,11 @@ TEST_P(NimbleIndexProjectorTest, projectorLooksUpAKeyCursor) {
   EXPECT_FALSE(keyCursor->hasNext());
 
   // The key cursor of a key reads its row.
-  const auto selections = projector->lookup(encodeKey(5), keyCursor);
   EXPECT_THAT(
-      selections,
+      projector->lookup(
+          makePointLookup(rowType, {"key"}, 5),
+          /*keyChunk=*/std::nullopt,
+          keyCursor),
       ::testing::ElementsAre(
           ::testing::AllOf(
               ::testing::Field(&StripeSelection::stripeIndex, 1),
@@ -340,15 +345,64 @@ TEST_P(NimbleIndexProjectorTest, projectorLooksUpAKeyCursor) {
   EXPECT_FALSE(keyCursor->hasNext());
 
   // A miss clears the key cursor.
-  EXPECT_THAT(
-      projector->lookup(makeRangeLookup(rowType, {"key"}, 20, 30), keyCursor),
-      ::testing::IsEmpty());
-  EXPECT_EQ(keyCursor, nullptr);
-  keyCursor = projector->clusterIndex().keyCursor(RowRange{0, 1});
-  EXPECT_THAT(
-      projector->lookup(encodeKey(20), keyCursor), ::testing::IsEmpty());
-  EXPECT_EQ(keyCursor, nullptr);
+  for (const auto& missBounds :
+       {makeRangeLookup(rowType, {"key"}, 20, 30),
+        makePointLookup(rowType, {"key"}, 20)}) {
+    SCOPED_TRACE(missBounds.toString());
+    keyCursor = projector->clusterIndex().keyCursor(RowRange{0, 1});
+    EXPECT_THAT(
+        projector->lookup(missBounds, /*keyChunk=*/std::nullopt, keyCursor),
+        ::testing::IsEmpty());
+    EXPECT_EQ(keyCursor, nullptr);
+  }
   EXPECT_EQ(projector->stats().numReadStripes, 0);
+}
+
+TEST_P(NimbleIndexProjectorTest, projectionUsesRequestValidator) {
+  // Requires an index type without exposing the constraint to the projector.
+  class IndexTypeRangeRequest final : public index::IndexLookup::LookupRequest {
+   public:
+    // Creates a range request that requires the selected index type.
+    IndexTypeRangeRequest(
+        velox::serializer::EncodedKeyBounds bounds,
+        index::IndexType indexType)
+        : LookupRequest{std::vector<velox::serializer::EncodedKeyBounds>{std::move(bounds)}, nullptr},
+          indexType_{indexType} {}
+
+    // Rejects indexes that do not meet the request's requirement.
+    void validateFor(const index::IndexLookup& index) const override {
+      NIMBLE_USER_CHECK_EQ(
+          index.type(),
+          indexType_,
+          "Lookup request requires a different index type");
+    }
+
+   private:
+    // Index type required by this request.
+    const index::IndexType indexType_;
+  };
+
+  writeResumeKeyTestData(/*rowsPerBatch=*/4, /*numBatches=*/3);
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+  auto projector = createProjector(subfields);
+  const auto bounds = makeRangeLookup(rowType, {"key"}, 2, 10);
+
+  const IndexTypeRangeRequest incompatible{bounds, index::IndexType::Hash};
+  NIMBLE_ASSERT_USER_THROW(
+      projector->projectStreams(incompatible, {}),
+      "Lookup request requires a different index type");
+  NIMBLE_ASSERT_USER_THROW(
+      projectRows(*projector, incompatible, {}),
+      "Lookup request requires a different index type");
+  EXPECT_EQ(dataIoStats_->read().count(), 0);
+
+  const IndexTypeRangeRequest request{bounds, index::IndexType::Cluster};
+  const auto streams = projector->projectStreams(request, {});
+  ASSERT_EQ(streams.responses.size(), 1);
+  EXPECT_EQ(streams.responses[0].slices.size(), 3);
+  EXPECT_EQ(projectRows(*projector, request, {}).values->size(), 8);
 }
 
 TEST_P(NimbleIndexProjectorTest, collectsNoTimingsWhenDisabled) {
@@ -361,9 +415,8 @@ TEST_P(NimbleIndexProjectorTest, collectsNoTimingsWhenDisabled) {
     auto projector = createProjector(projectedSubfields);
     projector->setTimingEnabled(timingEnabled);
     const auto bounds = makeRangeLookup(rowType, {"key"}, 2, 10);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
-    projector->projectStreams(request, {});
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+    projector->projectStreams(*request, {});
     projector->lookup(bounds);
     projector->loadStripeStreams(/*stripeOffset=*/0, /*numStripes=*/1);
 
@@ -390,7 +443,8 @@ TEST_P(NimbleIndexProjectorTest, projectorLoadsContiguousStripeStreams) {
 
   std::vector<Subfield> projectedSubfields;
   projectedSubfields.emplace_back("value");
-  auto projector = createProjector(projectedSubfields);
+  auto projector =
+      createProjector(projectedSubfields, /*coLoadKeyStreams=*/false);
   const auto schema = projector->projectedNimbleType();
   const Encoding::Options encodingOptions{
       .useVarintRowCount = projector->properties().compactRowCountEncoding(),
@@ -424,6 +478,7 @@ TEST_P(NimbleIndexProjectorTest, projectorLoadsContiguousStripeStreams) {
   ASSERT_NE(stripes.front().dataHandle, nullptr);
   EXPECT_EQ(stripes.front().dataHandle, stripes.back().dataHandle);
   EXPECT_EQ(projector->stats().numReadStripes, 2);
+  EXPECT_EQ(projector->stats().numLoadedStripes, 2);
   EXPECT_EQ(projector->stats().numReadRows, 2 * kRowsPerStripe);
   EXPECT_GT(projector->stats().numPlannedBytes, 0);
   EXPECT_EQ(dataIoStats_->read().count(), 1);
@@ -447,7 +502,11 @@ TEST_P(NimbleIndexProjectorTest, projectorLoadsContiguousStripeStreams) {
   for (const auto& stripe : stripes) {
     SCOPED_TRACE(fmt::format("stripeIndex={}", stripe.selection.stripeIndex));
     StreamReader reader(schema, leafPool_.get(), /*options=*/{});
-    reader.setStreams(stripe.streams, encodingOptions);
+    reader.setStreams(
+        stripe.streams,
+        /*streamBufferHolders=*/{},
+        /*alphabets=*/{},
+        encodingOptions);
     velox::VectorPtr actual;
     folly::coro::blockingWait(reader.co_next(kRowsPerStripe, actual));
     const auto expected = vectorMaker_->rowVector(
@@ -515,9 +574,9 @@ TEST_P(NimbleIndexProjectorTest, basicColumnProjection) {
 
   // Point lookup for key=50 (row index 5).
   auto pointBounds = makePointLookup(rowType, {"key"}, 50);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {pointBounds};
-  auto result = projector->projectStreams(request, {});
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan({pointBounds});
+  auto result = projector->projectStreams(*request, {});
 
   ASSERT_EQ(result.responses.size(), 1);
   const auto& response = result.responses[0];
@@ -591,14 +650,13 @@ TEST_P(NimbleIndexProjectorTest, projectsFlatRowsWithEncodingViews) {
   subfields.emplace_back("nullable_value");
   auto projector = createProjector(subfields);
 
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({
       makePointLookup(rowType, {"key"}, 150),
       makePointLookup(rowType, {"key"}, 5),
       makePointLookup(rowType, {"key"}, 999),
       makePointLookup(rowType, {"key"}, 120),
-  };
-  auto result = projectRows(*projector, request, {});
+  });
+  auto result = projectRows(*projector, *request, {});
 
   ASSERT_NE(result.values, nullptr);
   auto expected = vectorMaker_->rowVector(
@@ -618,6 +676,75 @@ TEST_P(NimbleIndexProjectorTest, projectsFlatRowsWithEncodingViews) {
   EXPECT_EQ(responseOffsets, std::vector<vector_size_t>({0, 1, 2, 2}));
   EXPECT_EQ(responseSizes, std::vector<vector_size_t>({1, 1, 0, 1}));
   EXPECT_EQ(projector->stats().numProjectedRows, 3);
+}
+
+TEST_P(NimbleIndexProjectorTest, projectsNeighborRequestsOfOneStripe) {
+  constexpr int kNumRows{200};
+  std::vector<int64_t> keys(kNumRows);
+  std::vector<int32_t> values(kNumRows);
+  std::vector<std::vector<int64_t>> ids(kNumRows);
+  for (int row{0}; row < kNumRows; ++row) {
+    keys[row] = row;
+    values[row] = row * 10;
+    ids[row] = std::vector<int64_t>(row % 3, row);
+  }
+  writeData(
+      {vectorMaker_->rowVector(
+          {"key", "value", "ids"},
+          {vectorMaker_->flatVector<int64_t>(keys),
+           vectorMaker_->flatVector<int32_t>(values),
+           vectorMaker_->arrayVector<int64_t>(ids)})},
+      {"key"},
+      /*flatMapColumns=*/{},
+      /*stripeSize=*/1 << 20);
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+  subfields.emplace_back("ids");
+  auto projector = createProjector(subfields);
+  // Requests whose rows follow each other in the stripe and in the output,
+  // then a repeated row, a row before the previous one, a range, a missing
+  // key and a row after a gap.
+  const std::vector<int64_t> pointKeys{10, 11, 12, 12, 11};
+  std::vector<velox::serializer::EncodedKeyBounds> lookups;
+  lookups.reserve(pointKeys.size() + 3);
+  for (const auto key : pointKeys) {
+    lookups.push_back(makePointLookup(rowType, {"key"}, key));
+  }
+  lookups.push_back(makeRangeLookup(rowType, {"key"}, 20, 24));
+  lookups.push_back(makePointLookup(rowType, {"key"}, 999));
+  lookups.push_back(makePointLookup(rowType, {"key"}, 40));
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan(std::move(lookups));
+  const auto result = projectRows(*projector, *request, {});
+
+  const std::vector<int64_t> expectedKeys{
+      10, 11, 12, 12, 11, 20, 21, 22, 23, 40};
+  std::vector<int32_t> expectedValues;
+  std::vector<std::vector<int64_t>> expectedIds;
+  expectedValues.reserve(expectedKeys.size());
+  expectedIds.reserve(expectedKeys.size());
+  for (const auto key : expectedKeys) {
+    expectedValues.push_back(static_cast<int32_t>(key * 10));
+    expectedIds.push_back(ids[key]);
+  }
+  velox::test::assertEqualVectors(
+      vectorMaker_->rowVector(
+          {"value", "ids"},
+          {vectorMaker_->flatVector<int32_t>(expectedValues),
+           vectorMaker_->arrayVector<int64_t>(expectedIds)}),
+      result.values);
+  std::vector<vector_size_t> responseOffsets;
+  std::vector<vector_size_t> responseSizes;
+  for (const auto& response : result.responses) {
+    responseOffsets.push_back(response.offset);
+    responseSizes.push_back(response.size);
+  }
+  EXPECT_EQ(
+      responseOffsets, std::vector<vector_size_t>({0, 1, 2, 3, 4, 5, 9, 9}));
+  EXPECT_EQ(
+      responseSizes, std::vector<vector_size_t>({1, 1, 1, 1, 1, 4, 0, 1}));
 }
 
 TEST_P(NimbleIndexProjectorTest, projectsRowsWithCachedEncodingViews) {
@@ -655,11 +782,10 @@ TEST_P(NimbleIndexProjectorTest, projectsRowsWithCachedEncodingViews) {
   subfields.emplace_back("nullable_value");
   auto projector = createProjector(subfields);
 
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({
       makeRangeLookup(rowType, {"key"}, 3, 8),
       makePointLookup(rowType, {"key"}, 150),
-  };
+  });
   const auto expected = vectorMaker_->rowVector(
       {"value", "nullable_value"},
       {vectorMaker_->flatVector<int32_t>({30, 40, 50, 60, 70, 1'500}),
@@ -676,9 +802,63 @@ TEST_P(NimbleIndexProjectorTest, projectsRowsWithCachedEncodingViews) {
   for (const bool cacheEncodingView : {false, true, false}) {
     SCOPED_TRACE(fmt::format("cacheEncodingView={}", cacheEncodingView));
     const auto result = projectRows(
-        *projector, request, {.cacheEncodingView = cacheEncodingView});
+        *projector, *request, {.cacheEncodingView = cacheEncodingView});
     ASSERT_NE(result.values, nullptr);
     velox::test::assertEqualVectors(expected, result.values);
+  }
+}
+
+// With zeroCopyStrings, a read of every row of a stripe returns the strings
+// that lie in its loaded streams as views over the loaded bytes instead of
+// copies, and the result keeps those bytes alive after the projector is gone.
+TEST_P(NimbleIndexProjectorTest, projectsRowsWithZeroCopyStrings) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"name", VARCHAR()}});
+  constexpr int kNumRows{100};
+  std::vector<int64_t> keys(kNumRows);
+  std::vector<std::string> names(kNumRows);
+  for (int row{0}; row < kNumRows; ++row) {
+    keys[row] = row;
+    names[row] = fmt::format("a name too long to inline {:04}", row);
+  }
+  // Uncompressed Trivial strings lie in their stream as they are.
+  WriterOptions writerOptions;
+  writerOptions.encodingSelectionPolicyCreator =
+      [encodingFactory = ManualEncodingSelectionPolicyFactory{
+           {{EncodingType::Trivial, 1.0f}},
+           /*compressionOptions=*/std::nullopt}](DataType dataType) {
+        return encodingFactory.createPolicy(dataType);
+      };
+  writerOptions.clusterIndexConfig = makeClusterIndexConfig({"key"});
+  writeBatches(
+      {vectorMaker_->rowVector(
+          {"key", "name"},
+          {vectorMaker_->flatVector<int64_t>(keys),
+           vectorMaker_->flatVector<std::string>(names)})},
+      std::move(writerOptions));
+
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("name");
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(rowType, {"key"}, 0, kNumRows)});
+  const auto expected = vectorMaker_->rowVector(
+      {"name"}, {vectorMaker_->flatVector<std::string>(names)});
+  for (const bool zeroCopyStrings : {false, true}) {
+    SCOPED_TRACE(fmt::format("zeroCopyStrings={}", zeroCopyStrings));
+    auto projector = createProjector(subfields);
+    const auto result =
+        projectRows(*projector, *request, {.zeroCopyStrings = zeroCopyStrings});
+    projector.reset();
+    ASSERT_NE(result.values, nullptr);
+    velox::test::assertEqualVectors(expected, result.values);
+    const auto& stringBuffers = result.values->childAt(0)
+                                    ->asFlatVector<velox::StringView>()
+                                    ->stringBuffers();
+    EXPECT_EQ(
+        std::any_of(
+            stringBuffers.begin(),
+            stringBuffers.end(),
+            [](const auto& buffer) { return buffer->isView(); }),
+        zeroCopyStrings);
   }
 }
 
@@ -717,12 +897,11 @@ TEST_P(NimbleIndexProjectorTest, projectsFileWithStripeKeyStreams) {
   auto projector = createProjector(subfields);
 
   // A key in the second stripe, and a range across the first two stripes.
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({
       makePointLookup(rowType, {"key"}, 150),
       makeRangeLookup(rowType, {"key"}, 95, 105),
-  };
-  const auto rows = projectRows(*projector, request, {});
+  });
+  const auto rows = projectRows(*projector, *request, {});
   std::vector<int32_t> expectedValues{1'500};
   for (int key = 95; key < 105; ++key) {
     expectedValues.push_back(key * 10);
@@ -733,9 +912,9 @@ TEST_P(NimbleIndexProjectorTest, projectsFileWithStripeKeyStreams) {
       rows.values);
 
   // The serialized slices decode with the projected schema.
-  NimbleIndexProjector::Request pointRequest;
-  pointRequest.keyBounds = {makePointLookup(rowType, {"key"}, 150)};
-  const auto streams = projector->projectStreams(pointRequest, {});
+  const auto pointRequest = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 150)});
+  const auto streams = projector->projectStreams(*pointRequest, {});
   ASSERT_EQ(streams.responses.size(), 1);
   ASSERT_EQ(streams.responses[0].slices.size(), 1);
   const auto coalesced = coalesceChunkSlice(streams.responses[0].slices[0]);
@@ -752,6 +931,1369 @@ TEST_P(NimbleIndexProjectorTest, projectsFileWithStripeKeyStreams) {
       vectorMaker_->rowVector(
           {"value"}, {vectorMaker_->flatVector<int32_t>({1'500})}),
       deserialized);
+}
+
+namespace {
+
+// A file of makeEvenKeyFile(), one stripe per batch.
+struct EvenKeyFile {
+  std::vector<RowVectorPtr> batches;
+  // First row of each stripe, then the number of rows of the file. Row r holds
+  // key 2 * r.
+  std::vector<int64_t> stripeStartRows;
+
+  int64_t firstKey(size_t stripe) const {
+    return 2 * stripeStartRows.at(stripe);
+  }
+
+  int64_t lastKey(size_t stripe) const {
+    return 2 * (stripeStartRows.at(stripe + 1) - 1);
+  }
+};
+
+// Returns a file of a batch of 'numRowsPerBatch[i]' rows for each i, whose keys
+// are the even numbers from 0 up, so that an odd key falls in a stripe or
+// between two without being in the file. The values are random, so that the
+// stripes hold different projected bytes.
+EvenKeyFile makeEvenKeyFile(
+    velox::test::VectorMaker& vectorMaker,
+    const std::vector<vector_size_t>& numRowsPerBatch,
+    folly::detail::DefaultGenerator& random) {
+  EvenKeyFile file;
+  file.stripeStartRows.push_back(0);
+  for (const auto numRows : numRowsPerBatch) {
+    const auto firstKey = 2 * file.stripeStartRows.back();
+    file.batches.push_back(vectorMaker.rowVector(
+        {"key", "value"},
+        {vectorMaker.flatVector<int64_t>(
+             numRows, [firstKey](auto row) { return firstKey + 2 * row; }),
+         vectorMaker.flatVector<int32_t>(numRows, [&random](auto /*row*/) {
+           return static_cast<int32_t>(folly::Random::rand32(random));
+         })}));
+    file.stripeStartRows.push_back(file.stripeStartRows.back() + numRows);
+  }
+  return file;
+}
+
+// Describes the limits of 'options' for a trace.
+std::string limitsString(const NimbleIndexProjector::Options& options) {
+  return fmt::format(
+      "maxRows {}, maxBytes {}, maxRowsPerRequest {}, needResumeKey {}",
+      options.maxRows,
+      options.maxBytes,
+      options.maxRowsPerRequest,
+      options.needResumeKey);
+}
+
+} // namespace
+
+// Runs the tests of co-loads, which read the key streams that only a file
+// storing its key chunks in stripes has.
+class NimbleIndexProjectorCoLoadTest : public NimbleIndexProjectorTest {
+ public:
+  // Returns NimbleIndexProjectorTestBase::getTestParams() with keyStreamLayout
+  // set to kStripe.
+  static std::vector<TestParam> getTestParams() {
+    auto params = NimbleIndexProjectorTestBase::getTestParams();
+    for (auto& param : params) {
+      param.keyStreamLayout = index::KeyStreamLayout::kStripe;
+    }
+    return params;
+  }
+
+ protected:
+  // Projects 'request' under 'options' with a co-load from a fresh reader,
+  // whose index has its partition loaded and no key chunk decoded, and checks
+  // the co-load against a projection that reads the key chunks first. A
+  // co-load picks its stripes from metadata before the lookup, so a co-load
+  // that stops picking stripes before planning stops would return fewer rows,
+  // or fail on a stripe that it did not load. The co-load must return the same
+  // rows, response offsets and sizes and resume keys, read rows of the same
+  // stripes, make one data read when it loads stripes, and read no index bytes,
+  // as it takes the resume keys from the key streams that it read. It hands a
+  // request that planning does not reach its lower key back also when the
+  // request selects no row, where the projection that reads the key chunks
+  // first hands back none.
+  void expectCoLoadMatchesKeyChunksFirst(
+      const std::vector<Subfield>& subfields,
+      const index::IndexLookup::LookupRequest& request,
+      NimbleIndexProjector::Options options) {
+    resetReaders();
+    // Loads the index partition with a co-load, which decodes the key chunks
+    // that it reads in place and keeps none.
+    projectRows(*createProjector(subfields), request, {});
+
+    auto projector = createProjector(subfields, /*coLoadKeyStreams=*/true);
+    const auto indexBytesBefore = indexBytesRead();
+    const auto dataReadsBefore = dataIoStats_->read().count();
+    const auto rows = projectRows(*projector, request, options);
+    const auto stats = projector->stats();
+    EXPECT_EQ(
+        dataIoStats_->read().count() - dataReadsBefore,
+        stats.numLoadedStripes > 0 ? 1 : 0);
+    EXPECT_EQ(indexBytesRead(), indexBytesBefore);
+
+    auto expectedProjector =
+        createProjector(subfields, /*coLoadKeyStreams=*/false);
+    const auto expected = projectRows(*expectedProjector, request, options);
+    velox::test::assertEqualVectors(expected.values, rows.values);
+    ASSERT_EQ(rows.responses.size(), expected.responses.size());
+    for (size_t i = 0; i < rows.responses.size(); ++i) {
+      SCOPED_TRACE(fmt::format("request {}", i));
+      const auto& response = rows.responses[i];
+      const auto& expectedResponse = expected.responses[i];
+      EXPECT_EQ(response.offset, expectedResponse.offset);
+      EXPECT_EQ(response.size, expectedResponse.size);
+      if (expectedResponse.size == 0 &&
+          !expectedResponse.resumeKey.has_value() &&
+          response.resumeKey.has_value()) {
+        EXPECT_EQ(
+            response.resumeKey,
+            request.rangeBound(static_cast<uint32_t>(i)).lowerKey);
+      } else {
+        EXPECT_EQ(response.resumeKey, expectedResponse.resumeKey);
+      }
+    }
+    EXPECT_EQ(stats.numReadStripes, expectedProjector->stats().numReadStripes);
+    EXPECT_GE(stats.numLoadedStripes, stats.numReadStripes);
+  }
+};
+
+// A file that stores its key chunks in stripes lets a projection read the key
+// streams that resolve its key bounds in the same load as the stripe streams.
+// Without the co-load, it reads the key chunks from the index first. A co-load
+// reads no index bytes and still makes one data read.
+TEST_P(NimbleIndexProjectorCoLoadTest, coLoadsKeyStreamsWithStripeStreams) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  writeStripeKeyStreamData(
+      makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/3),
+      /*enableStreamChecksums=*/false);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+
+  for (const bool coLoadKeyStreams : {false, true}) {
+    SCOPED_TRACE(fmt::format("coLoadKeyStreams={}", coLoadKeyStreams));
+    // Drops the previous tablet, whose index keeps the key chunks it decoded.
+    resetReaders();
+    auto projector = createProjector(subfields, coLoadKeyStreams);
+    const NimbleIndexProjector::Options options;
+
+    // Loads the index partition, which covers all three stripes, so the
+    // projection below reads no index metadata.
+    auto firstStripeRequest = index::IndexLookup::LookupRequest::rangeScan(
+        {makePointLookup(rowType, {"key"}, 10)});
+    projectRows(*projector, *firstStripeRequest, options);
+
+    const auto indexBytesBefore = indexBytesRead();
+    const auto dataReadsBefore = dataIoStats_->read().count();
+    auto request = index::IndexLookup::LookupRequest::rangeScan(
+        {makePointLookup(rowType, {"key"}, 300)});
+    const auto rows = projectRows(*projector, *request, options);
+    velox::test::assertEqualVectors(
+        vectorMaker_->rowVector(
+            {"value"}, {vectorMaker_->flatVector<int32_t>({3'000})}),
+        rows.values);
+    EXPECT_EQ(dataIoStats_->read().count() - dataReadsBefore, 1);
+    const auto indexBytes = indexBytesRead() - indexBytesBefore;
+    if (!coLoadKeyStreams) {
+      EXPECT_GT(indexBytes, 0);
+      EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 0);
+    } else {
+      EXPECT_EQ(indexBytes, 0);
+      EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 2);
+    }
+    // Each projection loads only the stripe of its key, with or without a
+    // co-load.
+    EXPECT_EQ(projector->stats().numReadStripes, 2);
+    EXPECT_EQ(projector->stats().numLoadedStripes, 2);
+  }
+}
+
+TEST_P(NimbleIndexProjectorCoLoadTest, rowWindowPrecedesStripePlanning) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  writeStripeKeyStreamData(
+      makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/3),
+      /*enableStreamChecksums=*/false);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(rowType, {"key"}, 0, 600)},
+      std::make_shared<index::IndexLookup::LookupOptions>(RowRange{200, 205}));
+  const auto expected = vectorMaker_->rowVector(
+      {"value"}, {vectorMaker_->flatVector<int32_t>(evenKeyValues(400, 410))});
+  for (const bool coLoadKeyStreams : {false, true}) {
+    auto projector = createProjector(subfields, coLoadKeyStreams);
+    const auto rows = projectRows(*projector, *request, {.maxRows = 1});
+    velox::test::assertEqualVectors(expected, rows.values);
+    ASSERT_EQ(rows.responses.size(), 1);
+    EXPECT_EQ(rows.responses[0].size, 5);
+    EXPECT_EQ(projector->stats().numReadStripes, 1);
+    EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 0);
+  }
+}
+
+// A co-load reads the stripes a key bound can fall in before it knows whether
+// the key is in the file. A key missing from inside a stripe costs that
+// stripe, also ahead of a stripe that the projection reads rows from. A key
+// past the last key of the file costs nothing.
+TEST_P(NimbleIndexProjectorCoLoadTest, coLoadReadsStripesOfMissingKeys) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  writeStripeKeyStreamData(
+      makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/3),
+      /*enableStreamChecksums=*/false);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+  auto projector = createProjector(subfields);
+
+  // Key 301 falls in the second stripe, which holds keys 200 to 398. Key 1'000
+  // is past the last key, 598.
+  auto request = index::IndexLookup::LookupRequest::rangeScan({
+      makePointLookup(rowType, {"key"}, 301),
+      makePointLookup(rowType, {"key"}, 1'000),
+  });
+  {
+    const auto result = projector->projectStreams(*request, {});
+    ASSERT_EQ(result.responses.size(), 2);
+    EXPECT_THAT(result.responses[0].slices, ::testing::IsEmpty());
+    EXPECT_THAT(result.responses[1].slices, ::testing::IsEmpty());
+    EXPECT_EQ(dataIoStats_->read().count(), 1);
+    EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 1);
+    EXPECT_EQ(projector->stats().numReadStripes, 0);
+    EXPECT_EQ(projector->stats().numLoadedStripes, 1);
+  }
+
+  request = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 1'000)});
+  {
+    const auto result = projector->projectStreams(*request, {});
+    ASSERT_EQ(result.responses.size(), 1);
+    EXPECT_THAT(result.responses[0].slices, ::testing::IsEmpty());
+    EXPECT_EQ(dataIoStats_->read().count(), 1);
+    EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 1);
+    EXPECT_EQ(projector->stats().numReadStripes, 0);
+    EXPECT_EQ(projector->stats().numLoadedStripes, 1);
+  }
+
+  // Key 11 falls in the first stripe and is missing, and key 300 is in the
+  // second stripe. The co-load reads both stripes, and the projection reads
+  // the rows of key 300 from the second.
+  request = index::IndexLookup::LookupRequest::rangeScan({
+      makePointLookup(rowType, {"key"}, 11),
+      makePointLookup(rowType, {"key"}, 300),
+  });
+  {
+    const auto rows = projectRows(*projector, *request, {});
+    velox::test::assertEqualVectors(
+        vectorMaker_->rowVector(
+            {"value"}, {vectorMaker_->flatVector<int32_t>({3'000})}),
+        rows.values);
+    std::vector<vector_size_t> responseSizes;
+    responseSizes.reserve(rows.responses.size());
+    for (const auto& response : rows.responses) {
+      responseSizes.push_back(response.size);
+    }
+    EXPECT_THAT(responseSizes, ::testing::ElementsAre(0, 1));
+    EXPECT_EQ(dataIoStats_->read().count(), 2);
+    EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 2);
+    EXPECT_EQ(projector->stats().numReadStripes, 1);
+    EXPECT_EQ(projector->stats().numLoadedStripes, 3);
+  }
+}
+
+// A co-load reads the stripes of the bounds of the requests with their key
+// streams, and serves the rows of ranges across stripes and of ranges open at
+// either end from the same load.
+TEST_P(NimbleIndexProjectorCoLoadTest, coLoadResolvesRangesAcrossStripes) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  writeStripeKeyStreamData(
+      makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/3),
+      /*enableStreamChecksums=*/false);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+
+  // Keys 190 to 408 span the three stripes. Keys from 500 are in the last
+  // stripe, and keys before 10 in the first.
+  auto keysFrom500 = makePointLookup(rowType, {"key"}, 500);
+  keysFrom500.upperKey.reset();
+  auto keysBefore10 = makeRangeLookup(rowType, {"key"}, 0, 10);
+  keysBefore10.lowerKey.reset();
+  auto request = index::IndexLookup::LookupRequest::rangeScan({
+      makeRangeLookup(rowType, {"key"}, 190, 410),
+      makePointLookup(rowType, {"key"}, 300),
+      keysFrom500,
+      keysBefore10,
+  });
+  std::vector<int32_t> expectedValues;
+  for (const auto& values :
+       {evenKeyValues(190, 410),
+        evenKeyValues(300, 301),
+        evenKeyValues(500, 600),
+        evenKeyValues(0, 10)}) {
+    expectedValues.insert(expectedValues.end(), values.begin(), values.end());
+  }
+  const auto expected = vectorMaker_->rowVector(
+      {"value"}, {vectorMaker_->flatVector<int32_t>(expectedValues)});
+
+  auto projector = createProjector(subfields);
+  const auto rows = projectRows(*projector, *request, {});
+  velox::test::assertEqualVectors(expected, rows.values);
+  std::vector<vector_size_t> responseSizes;
+  responseSizes.reserve(rows.responses.size());
+  for (const auto& response : rows.responses) {
+    responseSizes.push_back(response.size);
+  }
+  EXPECT_THAT(responseSizes, ::testing::ElementsAre(110, 1, 50, 5));
+  EXPECT_EQ(dataIoStats_->read().count(), 1);
+  EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 1);
+  EXPECT_EQ(projector->stats().numReadStripes, 3);
+  EXPECT_EQ(projector->stats().numLoadedStripes, 3);
+}
+
+// A range whose bounds are in the first and the last stripe selects every row
+// of the stripe between them, which holds no key chunk that the lookup
+// decodes. The co-load reads that stripe, with its key stream like every
+// stripe it reads, in the same load as the stripes of the bounds.
+TEST_P(NimbleIndexProjectorCoLoadTest, coLoadReadsStripesBetweenBounds) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  writeStripeKeyStreamData(
+      makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/3),
+      /*enableStreamChecksums=*/false);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+  auto projector = createProjector(subfields);
+
+  auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(rowType, {"key"}, 190, 410)});
+  const auto rows = projectRows(*projector, *request, {});
+  velox::test::assertEqualVectors(
+      vectorMaker_->rowVector(
+          {"value"},
+          {vectorMaker_->flatVector<int32_t>(evenKeyValues(190, 410))}),
+      rows.values);
+  EXPECT_EQ(dataIoStats_->read().count(), 1);
+  EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 1);
+  EXPECT_EQ(projector->stats().numReadStripes, 3);
+  EXPECT_EQ(projector->stats().numLoadedStripes, 3);
+
+  // maxRows stops a projection at a stripe boundary, so under maxRows 1 the
+  // projection reads the rows of the range in the first stripe only. The
+  // co-load still reads the stripe between the bounds, as the first stripe may
+  // hold no row of the range, and the last stripe, right after where the
+  // limits stop the projection, for its key stream.
+  auto limitedProjector = createProjector(subfields);
+  const auto limitedRows =
+      projectRows(*limitedProjector, *request, {.maxRows = 1});
+  velox::test::assertEqualVectors(
+      vectorMaker_->rowVector(
+          {"value"},
+          {vectorMaker_->flatVector<int32_t>(evenKeyValues(190, 200))}),
+      limitedRows.values);
+  EXPECT_EQ(limitedProjector->stats().numKeyStreamCoLoads, 1);
+  EXPECT_EQ(limitedProjector->stats().numReadStripes, 1);
+  EXPECT_EQ(limitedProjector->stats().numLoadedStripes, 3);
+}
+
+// Bounds out of order select no rows, and a co-load reads neither their key
+// chunks nor the stripes between them.
+TEST_P(NimbleIndexProjectorCoLoadTest, coLoadSkipsReversedRanges) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  writeStripeKeyStreamData(
+      makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/3),
+      /*enableStreamChecksums=*/false);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+  auto projector = createProjector(subfields);
+
+  // The reversed range has its bounds in the third and the first stripe, and
+  // key 300 is in the second.
+  auto request = index::IndexLookup::LookupRequest::rangeScan({
+      makeRangeLookup(rowType, {"key"}, 410, 190),
+      makePointLookup(rowType, {"key"}, 300),
+  });
+  const auto rows = projectRows(*projector, *request, {});
+  velox::test::assertEqualVectors(
+      vectorMaker_->rowVector(
+          {"value"}, {vectorMaker_->flatVector<int32_t>({3'000})}),
+      rows.values);
+  std::vector<vector_size_t> responseSizes;
+  responseSizes.reserve(rows.responses.size());
+  for (const auto& response : rows.responses) {
+    responseSizes.push_back(response.size);
+  }
+  EXPECT_THAT(responseSizes, ::testing::ElementsAre(0, 1));
+  EXPECT_EQ(dataIoStats_->read().count(), 1);
+  EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 1);
+  EXPECT_EQ(projector->stats().numReadStripes, 1);
+  EXPECT_EQ(projector->stats().numLoadedStripes, 1);
+}
+
+// Under maxRows, maxBytes and maxRowsPerRequest, a co-load picks the stripes
+// to read from stripe metadata, cuts the rows after the lookup, and returns the
+// rows and resume keys of a projection that reads the key chunks first, in one
+// data read. It reads no index bytes either, as it takes the resume keys from
+// the key streams that it read.
+TEST_P(NimbleIndexProjectorCoLoadTest, coLoadAppliesLimits) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  writeStripeKeyStreamData(
+      makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/3),
+      /*enableStreamChecksums=*/false);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+
+  // Stripe s holds keys 200 * s to 200 * s + 198. Keys from 250 reach the end
+  // of the file, and keys before 1'000 cover it.
+  auto keysFrom250 = makePointLookup(rowType, {"key"}, 250);
+  keysFrom250.upperKey.reset();
+  auto keysBefore1000 = makeRangeLookup(rowType, {"key"}, 0, 1'000);
+  keysBefore1000.lowerKey.reset();
+  struct TestRequest {
+    std::string name;
+    std::vector<velox::serializer::EncodedKeyBounds> keyBounds;
+  };
+  const std::vector<TestRequest> testRequests{
+      {"a range across the stripes",
+       {makeRangeLookup(rowType, {"key"}, 190, 410)}},
+      {"ranges, a key and a missing key",
+       {makeRangeLookup(rowType, {"key"}, 100, 250),
+        makePointLookup(rowType, {"key"}, 301),
+        makeRangeLookup(rowType, {"key"}, 150, 450),
+        makePointLookup(rowType, {"key"}, 300)}},
+      {"open ranges", {keysFrom250, keysBefore1000}},
+  };
+  struct TestSetting {
+    NimbleIndexProjector::Options options;
+    std::string name;
+
+    std::string debugString() const {
+      return name;
+    }
+  };
+  const std::vector<TestSetting> testSettings{
+      {{.maxRows = 1}, "maxRows 1"},
+      {{.maxRows = 60}, "maxRows 60"},
+      {{.maxRows = 150, .needResumeKey = true}, "maxRows 150, resume keys"},
+      {{.maxBytes = 1}, "maxBytes 1"},
+      {{.maxBytes = 1 << 20}, "maxBytes 1MB"},
+      {{.maxRowsPerRequest = 1, .needResumeKey = true},
+       "maxRowsPerRequest 1, resume keys"},
+      {{.maxRowsPerRequest = 30, .needResumeKey = true},
+       "maxRowsPerRequest 30, resume keys"},
+      {{.maxRowsPerRequest = 120}, "maxRowsPerRequest 120"},
+      {{.maxRows = 100, .maxRowsPerRequest = 40, .needResumeKey = true},
+       "maxRows 100, maxRowsPerRequest 40, resume keys"},
+      {{.maxBytes = 1, .maxRowsPerRequest = 10},
+       "maxBytes 1, maxRowsPerRequest 10"},
+  };
+  for (const auto& testRequest : testRequests) {
+    auto request =
+        index::IndexLookup::LookupRequest::rangeScan(testRequest.keyBounds);
+    for (const auto& testSetting : testSettings) {
+      SCOPED_TRACE(
+          fmt::format("{}, {}", testRequest.name, testSetting.debugString()));
+      const auto options = testSetting.options;
+      auto expectedProjector =
+          createProjector(subfields, /*coLoadKeyStreams=*/false);
+      const auto expected = projectRows(*expectedProjector, *request, options);
+      // Without a co-load, the projection loads only the stripes that it reads
+      // rows from.
+      const auto expectedStats = expectedProjector->stats();
+      EXPECT_EQ(expectedStats.numLoadedStripes, expectedStats.numReadStripes);
+
+      auto projector = createProjector(subfields, /*coLoadKeyStreams=*/true);
+      const auto indexBytesBefore = indexBytesRead();
+      const auto dataReadsBefore = dataIoStats_->read().count();
+      const auto rows = projectRows(*projector, *request, options);
+      velox::test::assertEqualVectors(expected.values, rows.values);
+      ASSERT_EQ(rows.responses.size(), expected.responses.size());
+      for (size_t i = 0; i < rows.responses.size(); ++i) {
+        SCOPED_TRACE(fmt::format("request {}", i));
+        EXPECT_EQ(rows.responses[i].offset, expected.responses[i].offset);
+        EXPECT_EQ(rows.responses[i].size, expected.responses[i].size);
+        EXPECT_EQ(rows.responses[i].resumeKey, expected.responses[i].resumeKey);
+      }
+      EXPECT_EQ(dataIoStats_->read().count() - dataReadsBefore, 1);
+      EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 1);
+      // A co-load reads rows of the same stripes, and loads at least those.
+      const auto stats = projector->stats();
+      EXPECT_EQ(stats.numReadStripes, expectedStats.numReadStripes);
+      EXPECT_GE(stats.numLoadedStripes, stats.numReadStripes);
+      EXPECT_EQ(indexBytesRead(), indexBytesBefore);
+    }
+  }
+}
+
+// Sweeps maxRows and maxRowsPerRequest over every value up to the rows that a
+// projection without limits takes, and maxBytes in 32 steps up to the bytes
+// that it plans, so that the limits stop planning at and around the edge of
+// every stripe. The stripes hold different numbers of rows, down to one and
+// two. A co-load picks the same stripes with or without resume keys, so each
+// projection asks for them, which checks the rows as well. Checks each co-load
+// as expectCoLoadMatchesKeyChunksFirst() describes.
+TEST_P(
+    NimbleIndexProjectorCoLoadTest,
+    coLoadMatchesKeyChunksFirstUnderEveryLimit) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  folly::detail::DefaultGenerator random{0};
+  const auto file =
+      makeEvenKeyFile(*vectorMaker_, {10, 1, 15, 2, 20, 8}, random);
+  writeStripeKeyStreamData(file.batches, /*enableStreamChecksums=*/false);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+
+  auto keysFromFourthStripe =
+      makePointLookup(rowType, {"key"}, file.firstKey(3));
+  keysFromFourthStripe.upperKey.reset();
+  auto keysBeforeEndOfThirdStripe =
+      makeRangeLookup(rowType, {"key"}, 0, file.lastKey(2));
+  keysBeforeEndOfThirdStripe.lowerKey.reset();
+  struct TestRequest {
+    std::string name;
+    std::vector<velox::serializer::EncodedKeyBounds> keyBounds;
+  };
+  // The second request has a range from the last key of the first stripe up to
+  // the first key of the fourth, the key of the one-row stripe, a key missing
+  // between the last two stripes, a key missing inside the third stripe, a
+  // range from inside the third stripe up to the first key of the last, and
+  // ranges open at either end. A range up to the first key of a stripe selects
+  // no row of the stripe of its upper bound.
+  const std::vector<TestRequest> testRequests{
+      {"a range from the middle of the first stripe to the middle of the last",
+       {makeRangeLookup(
+           rowType, {"key"}, file.firstKey(0) + 10, file.firstKey(5) + 8)}},
+      {"ranges, keys, missing keys and open ranges",
+       {makeRangeLookup(rowType, {"key"}, file.lastKey(0), file.firstKey(3)),
+        makePointLookup(rowType, {"key"}, file.firstKey(1)),
+        makePointLookup(rowType, {"key"}, file.lastKey(4) + 1),
+        makePointLookup(rowType, {"key"}, file.firstKey(2) + 11),
+        makeRangeLookup(
+            rowType, {"key"}, file.firstKey(2) + 10, file.firstKey(5)),
+        keysFromFourthStripe,
+        keysBeforeEndOfThirdStripe}},
+  };
+  for (const auto& testRequest : testRequests) {
+    auto request =
+        index::IndexLookup::LookupRequest::rangeScan(testRequest.keyBounds);
+    uint64_t numRows{0};
+    uint64_t maxRequestRows{0};
+    uint64_t plannedBytes{0};
+    // The projector must not outlive the reader that
+    // expectCoLoadMatchesKeyChunksFirst() resets.
+    {
+      auto projector = createProjector(subfields, /*coLoadKeyStreams=*/false);
+      const auto rows = projectRows(*projector, *request, {});
+      numRows = rows.values->size();
+      for (const auto& response : rows.responses) {
+        maxRequestRows = std::max<uint64_t>(maxRequestRows, response.size);
+      }
+      plannedBytes = projector->stats().numPlannedBytes;
+    }
+
+    std::vector<NimbleIndexProjector::Options> testOptions;
+    for (uint64_t maxRows = 1; maxRows <= numRows + 1; ++maxRows) {
+      testOptions.push_back({.maxRows = maxRows, .needResumeKey = true});
+    }
+    for (uint64_t maxRowsPerRequest = 1;
+         maxRowsPerRequest <= maxRequestRows + 1;
+         ++maxRowsPerRequest) {
+      testOptions.push_back(
+          {.maxRowsPerRequest = maxRowsPerRequest, .needResumeKey = true});
+    }
+    for (uint64_t step = 1; step <= 32; ++step) {
+      testOptions.push_back(
+          {.maxBytes = std::max<uint64_t>(1, plannedBytes * step / 32),
+           .needResumeKey = true});
+    }
+    for (const auto& options : testOptions) {
+      SCOPED_TRACE(
+          fmt::format("{}, {}", testRequest.name, limitsString(options)));
+      expectCoLoadMatchesKeyChunksFirst(subfields, *request, options);
+    }
+  }
+}
+
+// Projects random requests from random files under random limits, and checks
+// each co-load as expectCoLoadMatchesKeyChunksFirst() describes. The files have
+// 1 to 8 stripes of 1 to 60 rows. A request mixes keys and ranges whose
+// bounds are often at the edges of stripes, missing or not, and ranges across
+// stripes, open at either end or reversed. The limits reach up to past what a
+// projection without limits takes. The seed is random, and a failure traces
+// it.
+TEST_P(
+    NimbleIndexProjectorCoLoadTest,
+    coLoadMatchesKeyChunksFirstUnderRandomLimits) {
+  constexpr int kNumFiles{20};
+  constexpr int kNumProjectionsPerFile{10};
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+
+  const auto seed = folly::Random::rand32();
+  LOG(INFO) << "coLoadMatchesKeyChunksFirstUnderRandomLimits seed: " << seed;
+  folly::detail::DefaultGenerator random{seed};
+  // Returns a random number in [min, max].
+  const auto randomIn = [&random](int64_t min, int64_t max) {
+    return min +
+        static_cast<int64_t>(folly::Random::rand64(
+            static_cast<uint64_t>(max - min + 1), random));
+  };
+
+  for (int fileIndex = 0; fileIndex < kNumFiles; ++fileIndex) {
+    std::vector<vector_size_t> numRowsPerStripe(randomIn(1, 8));
+    std::string stripeRowsString;
+    for (auto& numRows : numRowsPerStripe) {
+      numRows = static_cast<vector_size_t>(randomIn(1, 60));
+      stripeRowsString += fmt::format(" {}", numRows);
+    }
+    const auto file = makeEvenKeyFile(*vectorMaker_, numRowsPerStripe, random);
+    writeStripeKeyStreamData(file.batches, /*enableStreamChecksums=*/false);
+    // Every test file has the same file id, so drop what the cache holds of
+    // the previous file.
+    dataCache()->clear();
+
+    // The first and the last key of each stripe, and the missing keys next to
+    // them, where a bound decides whether a co-load reads a stripe.
+    std::vector<int64_t> edgeKeys;
+    for (size_t stripe = 0; stripe < numRowsPerStripe.size(); ++stripe) {
+      edgeKeys.insert(
+          edgeKeys.end(),
+          {file.firstKey(stripe) - 1,
+           file.firstKey(stripe),
+           file.lastKey(stripe),
+           file.lastKey(stripe) + 1});
+    }
+    const auto maxKey = file.lastKey(numRowsPerStripe.size() - 1);
+    const auto randomKey = [&]() {
+      if (folly::Random::oneIn(2, random)) {
+        return edgeKeys[randomIn(0, static_cast<int64_t>(edgeKeys.size()) - 1)];
+      }
+      return randomIn(-2, maxKey + 2);
+    };
+
+    for (int projection = 0; projection < kNumProjectionsPerFile;
+         ++projection) {
+      std::vector<velox::serializer::EncodedKeyBounds> bounds;
+      std::string keyBoundsString;
+      const auto numKeyBounds = randomIn(1, 6);
+      for (int64_t i = 0; i < numKeyBounds; ++i) {
+        if (folly::Random::oneIn(3, random)) {
+          const auto key = randomKey();
+          bounds.push_back(makePointLookup(rowType, {"key"}, key));
+          keyBoundsString += fmt::format(" {}", key);
+          continue;
+        }
+        auto lowerKey = randomKey();
+        auto upperKey = folly::Random::oneIn(2, random)
+            ? lowerKey + randomIn(0, 10)
+            : randomKey();
+        if (lowerKey > upperKey) {
+          std::swap(lowerKey, upperKey);
+        }
+        // Reverses one range in ten.
+        if (folly::Random::oneIn(10, random)) {
+          std::swap(lowerKey, upperKey);
+        }
+        // A lookup needs at least one bound of a range.
+        auto keyBounds = makeRangeLookup(rowType, {"key"}, lowerKey, upperKey);
+        if (folly::Random::oneIn(8, random)) {
+          keyBounds.lowerKey.reset();
+        } else if (folly::Random::oneIn(8, random)) {
+          keyBounds.upperKey.reset();
+        }
+        keyBoundsString += fmt::format(
+            " [{}, {})",
+            keyBounds.lowerKey.has_value() ? std::to_string(lowerKey) : "-inf",
+            keyBounds.upperKey.has_value() ? std::to_string(upperKey) : "inf");
+        bounds.push_back(std::move(keyBounds));
+      }
+
+      auto request =
+          index::IndexLookup::LookupRequest::rangeScan(std::move(bounds));
+      int64_t numRows{0};
+      int64_t maxRequestRows{0};
+      int64_t plannedBytes{0};
+      // The projector must not outlive the reader that
+      // expectCoLoadMatchesKeyChunksFirst() resets.
+      {
+        auto projector = createProjector(subfields, /*coLoadKeyStreams=*/false);
+        const auto rows = projectRows(*projector, *request, {});
+        numRows = rows.values->size();
+        for (const auto& response : rows.responses) {
+          maxRequestRows = std::max<int64_t>(maxRequestRows, response.size);
+        }
+        plannedBytes = static_cast<int64_t>(projector->stats().numPlannedBytes);
+      }
+      NimbleIndexProjector::Options options;
+      if (folly::Random::oneIn(2, random)) {
+        options.maxRows = static_cast<uint64_t>(randomIn(1, numRows + 1));
+      }
+      if (folly::Random::oneIn(3, random)) {
+        options.maxBytes = static_cast<uint64_t>(randomIn(1, plannedBytes + 1));
+      }
+      if (folly::Random::oneIn(2, random)) {
+        options.maxRowsPerRequest =
+            static_cast<uint64_t>(randomIn(1, maxRequestRows + 1));
+      }
+      options.needResumeKey = folly::Random::oneIn(2, random);
+      SCOPED_TRACE(
+          fmt::format(
+              "seed {}, file {}, stripe rows{}, projection {}, key bounds{}, {}",
+              seed,
+              fileIndex,
+              stripeRowsString,
+              projection,
+              keyBoundsString,
+              limitsString(options)));
+      expectCoLoadMatchesKeyChunksFirst(subfields, *request, options);
+    }
+  }
+}
+
+// Under limits, a co-load counts the rows of a request only over the stripes
+// the request covers. A key counted again past its stripe would make the
+// co-load stop picking stripes before the projection does.
+TEST_P(NimbleIndexProjectorCoLoadTest, coLoadCountsRequestsOverTheirStripes) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  writeStripeKeyStreamData(
+      makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/4),
+      /*enableStreamChecksums=*/false);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+
+  // Key 10 is in the first stripe. Keys 190 to 698 run from the last five rows
+  // of the first stripe through the fourth stripe, which holds the upper bound.
+  // The projection reaches 150 rows in the third stripe. Counting key 10 over
+  // the second stripe as well would stop the co-load there.
+  auto request = index::IndexLookup::LookupRequest::rangeScan({
+      makePointLookup(rowType, {"key"}, 10),
+      makeRangeLookup(rowType, {"key"}, 190, 700),
+  });
+  NimbleIndexProjector::Options options{.maxRows = 150};
+  auto expectedProjector =
+      createProjector(subfields, /*coLoadKeyStreams=*/false);
+  const auto expected = projectRows(*expectedProjector, *request, options);
+  EXPECT_EQ(expectedProjector->stats().numReadStripes, 3);
+
+  auto projector = createProjector(subfields, /*coLoadKeyStreams=*/true);
+  const auto rows = projectRows(*projector, *request, options);
+  velox::test::assertEqualVectors(expected.values, rows.values);
+  EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 1);
+  EXPECT_EQ(projector->stats().numReadStripes, 3);
+  // Also the fourth stripe, right after where the limits stop the projection,
+  // for its key stream. It holds the upper bound.
+  EXPECT_EQ(projector->stats().numLoadedStripes, 4);
+}
+
+// Under maxRowsPerRequest, a co-load counts the rows of a request only up to
+// the cap. Counting past it would make the co-load stop picking stripes before
+// the projection does.
+TEST_P(NimbleIndexProjectorCoLoadTest, coLoadCountsRowsUpToRequestCap) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  writeStripeKeyStreamData(
+      makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/5),
+      /*enableStreamChecksums=*/false);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+
+  // Keys 190 to 898 run from the last five rows of the first stripe through
+  // the fifth stripe, which holds the upper bounds, and keys 390 to 898 from
+  // the last five rows of the second stripe. Under a cap of 60 rows per
+  // request, the projection takes 5 and 55 rows of the first range from the
+  // first two stripes, and 5 and 55 rows of the second from the second and the
+  // third stripe, where it reaches 100 rows.
+  auto request = index::IndexLookup::LookupRequest::rangeScan({
+      makeRangeLookup(rowType, {"key"}, 190, 900),
+      makeRangeLookup(rowType, {"key"}, 390, 900),
+  });
+  NimbleIndexProjector::Options options{
+      .maxRows = 100,
+      .maxRowsPerRequest = 60,
+  };
+  auto expectedProjector =
+      createProjector(subfields, /*coLoadKeyStreams=*/false);
+  const auto expected = projectRows(*expectedProjector, *request, options);
+  EXPECT_EQ(expectedProjector->stats().numReadStripes, 3);
+
+  auto projector = createProjector(subfields, /*coLoadKeyStreams=*/true);
+  const auto rows = projectRows(*projector, *request, options);
+  velox::test::assertEqualVectors(expected.values, rows.values);
+  EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 1);
+  EXPECT_EQ(projector->stats().numReadStripes, 3);
+  // Also the fourth stripe, right after where the limits stop the projection,
+  // for its key stream. The co-load reads nothing of the fifth, which holds
+  // the upper bounds.
+  EXPECT_EQ(projector->stats().numLoadedStripes, 4);
+}
+
+// Under maxRowsPerRequest, a co-load counts no bytes of a stripe that a request
+// asks for in full once the request may have reached the cap. The request may
+// take all its rows in its first stripe, so the projection may skip the
+// stripes after it, and counting their bytes would make the co-load stop
+// picking stripes before the projection does.
+TEST_P(
+    NimbleIndexProjectorCoLoadTest,
+    coLoadCountsNoBytesOfStripesPastRequestCap) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+
+  // Five stripes of even keys from 0 up: 0 to 198, 200 to 2198, 2200 to 2398,
+  // 2400 to 2598 and 2600 to 2798. The second stripe holds ten times the rows
+  // of each other one, and the values are random, so that it holds more
+  // projected bytes than three other stripes.
+  std::mt19937 random{0};
+  std::vector<RowVectorPtr> batches;
+  int64_t firstKey{0};
+  for (const vector_size_t numRows : {100, 1'000, 100, 100, 100}) {
+    batches.push_back(vectorMaker_->rowVector(
+        {"key", "value"},
+        {vectorMaker_->flatVector<int64_t>(
+             numRows, [firstKey](auto row) { return firstKey + 2 * row; }),
+         vectorMaker_->flatVector<int32_t>(numRows, [&random](auto /*row*/) {
+           return static_cast<int32_t>(random());
+         })}));
+    firstKey += 2 * numRows;
+  }
+  writeStripeKeyStreamData(batches, /*enableStreamChecksums=*/false);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+
+  // Keys 190 to 2298 run from the last five rows of the first stripe through
+  // half of the third stripe, and keys 2398 to 2698 from the last row of the
+  // third stripe through half of the fifth. Under a cap of 5 rows per request,
+  // the projection takes the 5 rows of the first range from the first stripe,
+  // skips the second stripe, and takes key 2398 from the third stripe and 4
+  // rows from the fourth.
+  auto request = index::IndexLookup::LookupRequest::rangeScan({
+      makeRangeLookup(rowType, {"key"}, 190, 2300),
+      makeRangeLookup(rowType, {"key"}, 2398, 2700),
+  });
+  NimbleIndexProjector::Options options{.maxRowsPerRequest = 5};
+  uint64_t plannedBytes{0};
+  {
+    auto projector = createProjector(subfields, /*coLoadKeyStreams=*/false);
+    projectRows(*projector, *request, options);
+    ASSERT_EQ(projector->stats().numReadStripes, 3);
+    plannedBytes = projector->stats().numPlannedBytes;
+  }
+
+  // The second stripe alone holds at least the projected bytes that the
+  // projection plans, so counting them would stop the co-load at the second
+  // stripe and leave out the fourth.
+  {
+    auto secondStripeRequest = index::IndexLookup::LookupRequest::rangeScan(
+        {makeRangeLookup(rowType, {"key"}, 200, 2200)});
+    auto projector = createProjector(subfields, /*coLoadKeyStreams=*/false);
+    projectRows(*projector, *secondStripeRequest, {});
+    ASSERT_EQ(projector->stats().numReadStripes, 1);
+    ASSERT_GE(projector->stats().numPlannedBytes, plannedBytes);
+  }
+
+  options.maxBytes = plannedBytes;
+  auto expectedProjector =
+      createProjector(subfields, /*coLoadKeyStreams=*/false);
+  const auto expected = projectRows(*expectedProjector, *request, options);
+  EXPECT_EQ(expectedProjector->stats().numReadStripes, 3);
+
+  auto projector = createProjector(subfields, /*coLoadKeyStreams=*/true);
+  const auto rows = projectRows(*projector, *request, options);
+  velox::test::assertEqualVectors(expected.values, rows.values);
+  EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 1);
+  EXPECT_EQ(projector->stats().numReadStripes, 3);
+  // All five: the projection may plan the second and the fourth stripe, and
+  // the second range may resume at the first key of the fifth.
+  EXPECT_EQ(projector->stats().numLoadedStripes, 5);
+}
+
+// Under maxRowsPerRequest, a co-load skips the stripes after the one where
+// every request that covers them has surely reached the cap, and reads that
+// next stripe, where a request may resume, for its key stream. The projection
+// takes no more rows from such a request, so it plans none of those stripes.
+TEST_P(NimbleIndexProjectorCoLoadTest, coLoadSkipsStripesPastRequestCap) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  writeStripeKeyStreamData(
+      makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/5),
+      /*enableStreamChecksums=*/false);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+
+  // Keys 190 to 898 run from the last five rows of the first stripe through
+  // the fifth stripe, which holds the upper bound. Under a cap of 1 row per
+  // request, the projection takes key 190 from the first stripe. The co-load
+  // counts no row of the first stripe, which holds the lower bound, and 1 row
+  // of the second, so it reads the third stripe for its key stream and skips
+  // the fourth and the fifth.
+  auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(rowType, {"key"}, 190, 900)});
+  NimbleIndexProjector::Options options{.maxRowsPerRequest = 1};
+  auto expectedProjector =
+      createProjector(subfields, /*coLoadKeyStreams=*/false);
+  const auto expected = projectRows(*expectedProjector, *request, options);
+  EXPECT_EQ(expectedProjector->stats().numReadStripes, 1);
+
+  auto projector = createProjector(subfields, /*coLoadKeyStreams=*/true);
+  const auto rows = projectRows(*projector, *request, options);
+  velox::test::assertEqualVectors(expected.values, rows.values);
+  EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 1);
+  EXPECT_EQ(projector->stats().numReadStripes, 1);
+  // The first two stripes, and the third for its key stream.
+  EXPECT_EQ(projector->stats().numLoadedStripes, 3);
+}
+
+// A co-load skips a stripe that only requests at their caps cover, also right
+// after where the limits stop the projection. No request resumes in that
+// stripe, so the projection decodes no key of it.
+TEST_P(
+    NimbleIndexProjectorCoLoadTest,
+    coLoadDecodesNoKeyOfSkippedStripeAfterLimits) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  writeStripeKeyStreamData(
+      makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/4),
+      /*enableStreamChecksums=*/false);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+
+  // Keys from 0 cover the four stripes, and key 450 is in the third. The range
+  // has no upper key, so its rows run through the fourth stripe, which the
+  // co-load skips: with an upper key in that stripe, they would end at its
+  // first row. Under a cap of 10 rows per request, the projection takes keys 0
+  // to 18 of the range from the first stripe, and key 450 from the third,
+  // where maxRows 11 stops it. The range resumes at key 20, in the first
+  // stripe. The co-load counts the range at its cap in the second stripe,
+  // reads the third, and skips the fourth, which only the range covers.
+  auto keysFrom0 = makeRangeLookup(rowType, {"key"}, 0, 800);
+  keysFrom0.upperKey.reset();
+  auto request = index::IndexLookup::LookupRequest::rangeScan({
+      keysFrom0,
+      makePointLookup(rowType, {"key"}, 450),
+  });
+  NimbleIndexProjector::Options options{
+      .maxRows = 11,
+      .maxRowsPerRequest = 10,
+      .needResumeKey = true,
+  };
+  auto projector = createProjector(subfields);
+  const auto rows = projectRows(*projector, *request, options);
+  EXPECT_EQ(projector->stats().numReadStripes, 2);
+  EXPECT_EQ(projector->stats().numLoadedStripes, 3);
+  ASSERT_EQ(rows.responses.size(), 2);
+  EXPECT_EQ(rows.responses[0].size, 10);
+  EXPECT_EQ(
+      rows.responses[0].resumeKey,
+      makePointLookup(rowType, {"key"}, 20).lowerKey);
+  EXPECT_EQ(rows.responses[1].size, 1);
+  EXPECT_FALSE(rows.responses[1].resumeKey.has_value());
+
+  // A projection that reads the key chunks first returns the same rows.
+  auto expectedProjector =
+      createProjector(subfields, /*coLoadKeyStreams=*/false);
+  const auto expected = projectRows(*expectedProjector, *request, options);
+  velox::test::assertEqualVectors(expected.values, rows.values);
+}
+
+// Under maxRows, a co-load reads the stripe right after where the limits stop
+// the projection, for its key stream, which holds the first key that a
+// request continuing past there resumes at, and nothing after it. A request
+// that the projection does not reach resumes at its lower key, so the co-load
+// reads none of its stripes either. It reads no index bytes, as it takes the
+// resume keys from the key streams that it read.
+TEST_P(
+    NimbleIndexProjectorCoLoadTest,
+    coLoadReadsKeyStreamOfStripeAfterLimits) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  writeStripeKeyStreamData(
+      makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/5),
+      /*enableStreamChecksums=*/false);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+
+  // Keys 198 to 988 run from the last row of the first stripe through the
+  // fifth stripe, which holds the upper bounds, and keys 810 to 988 are in the
+  // fifth stripe. Under maxRows 102, the projection takes key 198 from the
+  // first stripe and the rows of the second and the third stripe, where it
+  // reaches the limit. The first range resumes at key 600, the first key of
+  // the fourth stripe, and the second, which the projection does not reach, at
+  // its lower key.
+  auto request = index::IndexLookup::LookupRequest::rangeScan({
+      makeRangeLookup(rowType, {"key"}, 198, 990),
+      makeRangeLookup(rowType, {"key"}, 810, 990),
+  });
+
+  // Loads the index partition with a co-load, which decodes the key chunks
+  // that it reads in place and keeps none, so that the co-load below reads no
+  // index metadata and finds no key chunk decoded.
+  projectRows(*createProjector(subfields), *request, {});
+
+  NimbleIndexProjector::Options options{
+      .maxRows = 102,
+      .needResumeKey = true,
+  };
+  auto projector = createProjector(subfields);
+  const auto indexBytesBefore = indexBytesRead();
+  const auto dataReadsBefore = dataIoStats_->read().count();
+  const auto rows = projectRows(*projector, *request, options);
+  EXPECT_EQ(dataIoStats_->read().count() - dataReadsBefore, 1);
+  EXPECT_EQ(indexBytesRead(), indexBytesBefore);
+  EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 1);
+  EXPECT_EQ(projector->stats().numReadStripes, 3);
+  // Also the fourth stripe, for its key stream, and nothing of the fifth.
+  EXPECT_EQ(projector->stats().numLoadedStripes, 4);
+  ASSERT_EQ(rows.responses.size(), 2);
+  EXPECT_EQ(
+      rows.responses[0].resumeKey,
+      makePointLookup(rowType, {"key"}, 600).lowerKey);
+  EXPECT_EQ(rows.responses[1].resumeKey, request->rangeBound(1).lowerKey);
+
+  // A projection that reads the key chunks first returns the same rows and
+  // resume keys.
+  auto expectedProjector =
+      createProjector(subfields, /*coLoadKeyStreams=*/false);
+  const auto expected = projectRows(*expectedProjector, *request, options);
+  EXPECT_EQ(expectedProjector->stats().numReadStripes, 3);
+  velox::test::assertEqualVectors(expected.values, rows.values);
+  ASSERT_EQ(expected.responses.size(), 2);
+  for (size_t i = 0; i < rows.responses.size(); ++i) {
+    SCOPED_TRACE(fmt::format("request {}", i));
+    EXPECT_EQ(rows.responses[i].size, expected.responses[i].size);
+    EXPECT_EQ(rows.responses[i].resumeKey, expected.responses[i].resumeKey);
+  }
+}
+
+// A co-load does not look up a request that the projection does not reach, so
+// it hands the request back its lower key to resume at, even when that key is
+// missing from the file. A projection that reads the key chunks first finds the
+// key missing and hands back no resume key. Resumed, the request is reached,
+// and the co-load finds the key missing too.
+TEST_P(
+    NimbleIndexProjectorCoLoadTest,
+    coLoadResumesUnloadedRequestFromLowerKey) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  writeStripeKeyStreamData(
+      makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/5),
+      /*enableStreamChecksums=*/false);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+
+  // Keys 198 to 988 run from the last row of the first stripe through the
+  // fifth stripe, and key 811 falls in the fifth stripe without being in the
+  // file. Under maxRows 102, the projection stops at the third stripe, and the
+  // range resumes at key 600, the first key of the fourth stripe.
+  auto request = index::IndexLookup::LookupRequest::rangeScan({
+      makeRangeLookup(rowType, {"key"}, 198, 990),
+      makePointLookup(rowType, {"key"}, 811),
+  });
+  for (const bool coLoadKeyStreams : {false, true}) {
+    SCOPED_TRACE(fmt::format("coLoadKeyStreams={}", coLoadKeyStreams));
+    auto projector = createProjector(subfields, coLoadKeyStreams);
+    const auto rows = projectRows(
+        *projector, *request, {.maxRows = 102, .needResumeKey = true});
+    ASSERT_EQ(rows.responses.size(), 2);
+    EXPECT_EQ(
+        rows.responses[0].resumeKey,
+        makePointLookup(rowType, {"key"}, 600).lowerKey);
+    EXPECT_EQ(rows.responses[1].size, 0);
+    if (coLoadKeyStreams) {
+      EXPECT_EQ(rows.responses[1].resumeKey, request->rangeBound(1).lowerKey);
+    } else {
+      EXPECT_FALSE(rows.responses[1].resumeKey.has_value());
+    }
+  }
+
+  auto resumedRequest = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 811)});
+  auto projector = createProjector(subfields);
+  const auto rows =
+      projectRows(*projector, *resumedRequest, {.needResumeKey = true});
+  ASSERT_EQ(rows.responses.size(), 1);
+  EXPECT_EQ(rows.responses[0].size, 0);
+  EXPECT_FALSE(rows.responses[0].resumeKey.has_value());
+  EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 1);
+}
+
+// A request without a lower key starts at the first row. A co-load that leaves
+// out the stripe of its upper key seeks no key in that stripe, so the rows end
+// at the first row of that stripe, as every row before it is below the upper
+// key. Planning stops before that stripe.
+TEST_P(NimbleIndexProjectorCoLoadTest, coLoadLooksUpRangeWithoutLowerKey) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  writeStripeKeyStreamData(
+      makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/5),
+      /*enableStreamChecksums=*/false);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+
+  // Keys before 990 run from the first row through the fifth stripe, which
+  // holds the upper bound. Under maxRows 102, the co-load stops picking at the
+  // third stripe and reads the fourth for its key stream. The projection
+  // takes the rows of the first two stripes and resumes at key 400, the first
+  // key of the third stripe.
+  auto keysBefore990 = makeRangeLookup(rowType, {"key"}, 0, 990);
+  keysBefore990.lowerKey.reset();
+  auto request = index::IndexLookup::LookupRequest::rangeScan({keysBefore990});
+
+  // Loads the index partition with a co-load, which decodes the key chunks
+  // that it reads in place and keeps none, so that the co-load below reads no
+  // index metadata and finds no key chunk decoded.
+  projectRows(*createProjector(subfields), *request, {});
+
+  NimbleIndexProjector::Options options{
+      .maxRows = 102,
+      .needResumeKey = true,
+  };
+  auto projector = createProjector(subfields);
+  const auto indexBytesBefore = indexBytesRead();
+  const auto rows = projectRows(*projector, *request, options);
+  EXPECT_EQ(indexBytesRead(), indexBytesBefore);
+  EXPECT_EQ(projector->stats().numReadStripes, 2);
+  EXPECT_EQ(projector->stats().numLoadedStripes, 4);
+  velox::test::assertEqualVectors(
+      vectorMaker_->rowVector(
+          {"value"},
+          {vectorMaker_->flatVector<int32_t>(evenKeyValues(0, 400))}),
+      rows.values);
+  ASSERT_EQ(rows.responses.size(), 1);
+  EXPECT_EQ(
+      rows.responses[0].resumeKey,
+      makePointLookup(rowType, {"key"}, 400).lowerKey);
+
+  // A projection that reads the key chunks first returns the same rows and
+  // resume key.
+  auto expectedProjector =
+      createProjector(subfields, /*coLoadKeyStreams=*/false);
+  const auto expected = projectRows(*expectedProjector, *request, options);
+  velox::test::assertEqualVectors(expected.values, rows.values);
+  ASSERT_EQ(expected.responses.size(), 1);
+  EXPECT_EQ(expected.responses[0].resumeKey, rows.responses[0].resumeKey);
+}
+
+// Under maxRowsPerRequest, a co-load reads the stripe right after the one where
+// a request may reach the cap, for its key stream, as the request may reach it
+// exactly at the end of that stripe and resume at the first key of the next.
+// The first stripe of the request below projects nothing, so the request
+// takes no rows from it, and reaches the cap at the end of the second stripe.
+TEST_P(
+    NimbleIndexProjectorCoLoadTest,
+    coLoadReadsKeyStreamOfStripeAfterRequestCap) {
+  writeData(
+      {singleFeatureBatch(0, StringView("b")),
+       singleFeatureBatch(kFeatureRowsPerBatch, StringView("a")),
+       singleFeatureBatch(2 * kFeatureRowsPerBatch, StringView("a")),
+       singleFeatureBatch(3 * kFeatureRowsPerBatch, StringView("a"))},
+      {"key"},
+      {{"features", {}}},
+      /*stripeSize=*/1);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("features[\"a\"]");
+
+  // Stripe s holds keys 4 * s to 4 * s + 3, and only the first stripe lacks
+  // "a". Keys 0 to 13 run from the first stripe to the fourth, which holds the
+  // upper bound. Under a cap of 4 rows per request, the projection takes the 4
+  // rows of the second stripe and resumes at key 8, the first key of the third
+  // stripe. The co-load counts no row of the first stripe and 4 of the second,
+  // so it reads the third stripe for its key stream and nothing of the fourth.
+  const auto rowType = singleFeatureRowType();
+  auto request = index::IndexLookup::LookupRequest::rangeScan({makeRangeLookup(
+      rowType,
+      {"key"},
+      /*lowerKey=*/0,
+      /*upperKey=*/3 * kFeatureRowsPerBatch + 2)});
+
+  // Loads the index partition with a co-load, which decodes the key chunks
+  // that it reads in place and keeps none, so that the co-load below reads no
+  // index metadata and finds no key chunk decoded.
+  createProjector(subfields)->projectStreams(*request, {});
+
+  NimbleIndexProjector::Options options{
+      .maxRowsPerRequest = kFeatureRowsPerBatch,
+      .needResumeKey = true,
+  };
+  auto projector = createProjector(subfields);
+  const auto indexBytesBefore = indexBytesRead();
+  const auto result = projector->projectStreams(*request, options);
+  EXPECT_EQ(indexBytesRead(), indexBytesBefore);
+  EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 1);
+  EXPECT_EQ(projector->stats().numReadStripes, 1);
+  // The first two stripes, and the third for its key stream.
+  EXPECT_EQ(projector->stats().numLoadedStripes, 3);
+  ASSERT_EQ(result.responses.size(), 1);
+  ASSERT_EQ(result.responses[0].slices.size(), 1);
+  EXPECT_EQ(
+      readEmbeddedRowRange(result.responses[0].slices[0]),
+      RowRange(0, kFeatureRowsPerBatch));
+  EXPECT_EQ(
+      result.responses[0].resumeKey,
+      makePointLookup(rowType, {"key"}, 2 * kFeatureRowsPerBatch).lowerKey);
+
+  // A projection that reads the key chunks first returns the same rows and
+  // resume key.
+  auto expectedProjector =
+      createProjector(subfields, /*coLoadKeyStreams=*/false);
+  const auto expected = expectedProjector->projectStreams(*request, options);
+  ASSERT_EQ(expected.responses.size(), 1);
+  ASSERT_EQ(expected.responses[0].slices.size(), 1);
+  EXPECT_EQ(
+      readEmbeddedRowRange(expected.responses[0].slices[0]),
+      RowRange(0, kFeatureRowsPerBatch));
+  EXPECT_EQ(expected.responses[0].resumeKey, result.responses[0].resumeKey);
+}
+
+// A projection co-loads the key streams only from a file that stores its key
+// chunks in stripes. From a file that stores them outside stripes, it reads
+// the key chunks first.
+TEST_P(NimbleIndexProjectorTest, coLoadNeedsStripeKeyStreams) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  writeData(makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/3), {"key"});
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+  auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(rowType, {"key"}, 190, 210)});
+
+  auto projector = createProjector(subfields);
+  const auto rows = projectRows(*projector, *request, {});
+  velox::test::assertEqualVectors(
+      vectorMaker_->rowVector(
+          {"value"},
+          {vectorMaker_->flatVector<int32_t>(evenKeyValues(190, 210))}),
+      rows.values);
+  EXPECT_EQ(
+      projector->stats().numKeyStreamCoLoads,
+      GetParam().keyStreamLayout == index::KeyStreamLayout::kStripe ? 1 : 0);
+}
+
+// The stripes that a key can lie in come from index metadata alone. A lookup
+// given the key chunk that a stripe load read with the stripe resolves the key
+// in it, and so does its key cursor, without reading the index. The index then
+// caches the chunk, so a later lookup in that stripe without the key chunk
+// reads no index either, and a lookup in another stripe reads its chunk through
+// the index.
+TEST_P(NimbleIndexProjectorTest, lookupResolvesKeysInGivenKeyChunk) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  writeStripeKeyStreamData(
+      makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/3),
+      /*enableStreamChecksums=*/false);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+  auto projector = createProjector(subfields);
+  ASSERT_TRUE(projector->coLoadKeyStreams());
+  // Loads the index partition, which covers all three stripes.
+  projector->clusterIndex().seek(makePointLookup(rowType, {"key"}, 10));
+  const auto indexBytesBefore = indexBytesRead();
+
+  // Key 300 is row 50 of the second stripe.
+  const auto bounds = makePointLookup(rowType, {"key"}, 300);
+  EXPECT_EQ(projector->lookupStripes(bounds), nimble::StripeRange(1, 2));
+  EXPECT_EQ(indexBytesRead(), indexBytesBefore);
+  const auto stripes =
+      projector->loadStripeStreams(/*stripeOffset=*/1, /*numStripes=*/1);
+  ASSERT_EQ(stripes.size(), 1);
+  ASSERT_TRUE(stripes[0].keyChunk.has_value());
+  EXPECT_EQ(dataIoStats_->read().count(), 1);
+  EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 1);
+
+  std::unique_ptr<index::KeyCursor> keyCursor;
+  const auto selections =
+      projector->lookup(bounds, stripes[0].keyChunk, keyCursor);
+  ASSERT_EQ(selections.size(), 1);
+  EXPECT_EQ(selections[0].stripeIndex, 1);
+  EXPECT_EQ(selections[0].rowRange, RowRange(50, 51));
+  ASSERT_NE(keyCursor, nullptr);
+  ASSERT_TRUE(keyCursor->hasNext());
+  EXPECT_EQ(keyCursor->next(), bounds.lowerKey.value());
+  EXPECT_FALSE(keyCursor->hasNext());
+  EXPECT_EQ(indexBytesRead(), indexBytesBefore);
+  EXPECT_EQ(dataIoStats_->read().count(), 1);
+
+  EXPECT_EQ(
+      projector->lookup(bounds, /*keyChunk=*/std::nullopt, keyCursor),
+      selections);
+  EXPECT_EQ(indexBytesRead(), indexBytesBefore);
+
+  // Key 500 is row 50 of the third stripe.
+  const auto thirdStripeSelections = projector->lookup(
+      makePointLookup(rowType, {"key"}, 500),
+      /*keyChunk=*/std::nullopt,
+      keyCursor);
+  ASSERT_EQ(thirdStripeSelections.size(), 1);
+  EXPECT_EQ(thirdStripeSelections[0].stripeIndex, 2);
+  EXPECT_GT(indexBytesRead(), indexBytesBefore);
+}
+
+// A stripe load can read the key stream of each stripe with its streams, so
+// that the keys of its rows decode without reading the index. A file that
+// stores its key chunks outside stripes has no key streams to read.
+TEST_P(NimbleIndexProjectorTest, loadStripeStreamsReadsKeyStreams) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  const auto batches = makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/3);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+
+  {
+    writeStripeKeyStreamData(batches, /*enableStreamChecksums=*/false);
+    auto projector = createProjector(subfields);
+    const auto stripes =
+        projector->loadStripeStreams(/*stripeOffset=*/0, /*numStripes=*/3);
+    ASSERT_EQ(stripes.size(), 3);
+    EXPECT_EQ(dataIoStats_->read().count(), 1);
+    EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 1);
+
+    const auto& clusterIndex = projector->clusterIndex();
+    // Loads the index metadata of the stripe group, which covers all three
+    // stripes, without reading a key chunk.
+    clusterIndex.lookupStripes(*index::IndexLookup::LookupRequest::pointLookup(
+        {makePointLookup(rowType, {"key"}, 10).lowerKey.value()}));
+    for (const auto& stripe : stripes) {
+      SCOPED_TRACE(stripe.selection.stripeIndex);
+      ASSERT_TRUE(stripe.keyChunk.has_value());
+      EXPECT_EQ(stripe.keyChunk->stripe, stripe.selection.stripeIndex);
+      EXPECT_EQ(
+          stripe.keyChunk->data,
+          stripeKeyStream(
+              clusterIndex.keyStreamId(), stripe.selection.stripeIndex));
+      ASSERT_NE(stripe.dataHandle, nullptr);
+      EXPECT_EQ(stripe.keyChunk->dataHandle, stripe.dataHandle);
+
+      const auto indexBytesBefore = indexBytesRead();
+      const auto keyCursor = clusterIndex.keyCursor(
+          RowRange{
+              stripe.selection.startRow,
+              stripe.selection.startRow + stripe.selection.numRows},
+          stripe.keyChunk);
+      for (int64_t row{0}; row < stripe.selection.numRows; ++row) {
+        const auto key = (stripe.selection.startRow + row) * 2;
+        ASSERT_TRUE(keyCursor->hasNext());
+        EXPECT_EQ(
+            keyCursor->next(),
+            makePointLookup(rowType, {"key"}, key).lowerKey.value());
+      }
+      EXPECT_EQ(indexBytesRead(), indexBytesBefore);
+    }
+  }
+
+  {
+    SCOPED_TRACE("projector without a co-load");
+    auto projector = createProjector(subfields, /*coLoadKeyStreams=*/false);
+    EXPECT_FALSE(projector->coLoadKeyStreams());
+    const auto stripes =
+        projector->loadStripeStreams(/*stripeOffset=*/0, /*numStripes=*/3);
+    ASSERT_EQ(stripes.size(), 3);
+    for (const auto& stripe : stripes) {
+      SCOPED_TRACE(stripe.selection.stripeIndex);
+      EXPECT_FALSE(stripe.keyChunk.has_value());
+    }
+    EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 0);
+  }
+
+  {
+    SCOPED_TRACE("writeData() key stream layout");
+    // writeData() stores the key chunks as the test parameter sets.
+    writeData(batches, {"key"});
+    const bool stripeKeyLayout =
+        GetParam().keyStreamLayout == index::KeyStreamLayout::kStripe;
+    auto projector = createProjector(subfields);
+    EXPECT_EQ(projector->coLoadKeyStreams(), stripeKeyLayout);
+    const auto stripes =
+        projector->loadStripeStreams(/*stripeOffset=*/0, /*numStripes=*/1);
+    ASSERT_EQ(stripes.size(), 1);
+    EXPECT_EQ(stripes[0].keyChunk.has_value(), stripeKeyLayout);
+    EXPECT_EQ(projector->stats().numKeyStreamCoLoads, stripeKeyLayout ? 1 : 0);
+  }
 }
 
 TEST_P(NimbleIndexProjectorTest, projectsRowsWithCachedData) {
@@ -777,18 +2319,18 @@ TEST_P(NimbleIndexProjectorTest, projectsRowsWithCachedData) {
       /*setMetadataIoStats=*/true,
       /*setIndexIoStats=*/true,
       /*cacheData=*/true);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {makeRangeLookup(rowType, {"key"}, 10, 20)};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(rowType, {"key"}, 10, 20)});
   const auto expected = vectorMaker_->rowVector(
       {"value"}, {vectorMaker_->flatVector<int32_t>(10, [](auto row) {
         return (row + 10) * 10;
       })});
 
-  const auto first = projectRows(*projector, request, {});
+  const auto first = projectRows(*projector, *request, {});
   velox::test::assertEqualVectors(expected, first.values);
   const auto ramHitsAfterFirstRead = dataIoStats_->ramHit().count();
 
-  const auto second = projectRows(*projector, request, {});
+  const auto second = projectRows(*projector, *request, {});
   velox::test::assertEqualVectors(expected, second.values);
   EXPECT_GT(dataIoStats_->ramHit().count(), ramHitsAfterFirstRead);
 }
@@ -817,8 +2359,8 @@ TEST_P(NimbleIndexProjectorTest, blockCacheParameterControlsCaching) {
       {"value"}, {vectorMaker_->flatVector<int32_t>(10, [](auto row) {
         return (row + 10) * 10;
       })});
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {makeRangeLookup(rowType, {"key"}, 10, 20)};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(rowType, {"key"}, 10, 20)});
 
   // Shared reader options with IO stats and no cacheData flag; the projector's
   // behavior is driven by the BlockCache argument alone.
@@ -841,11 +2383,12 @@ TEST_P(NimbleIndexProjectorTest, blockCacheParameterControlsCaching) {
         *tabletReaderCache_,
         fileHandle,
         subfields,
+        /*readFlatMapFieldAsStruct=*/{},
         /*blockCache=*/nullptr,
         readerOptions);
-    const auto first = projectRows(*projector, request, {});
+    const auto first = projectRows(*projector, *request, {});
     velox::test::assertEqualVectors(expected, first.values);
-    const auto second = projectRows(*projector, request, {});
+    const auto second = projectRows(*projector, *request, {});
     velox::test::assertEqualVectors(expected, second.values);
     EXPECT_EQ(dataIoStats_->ramHit().count(), 0);
   }
@@ -854,11 +2397,16 @@ TEST_P(NimbleIndexProjectorTest, blockCacheParameterControlsCaching) {
   {
     auto* blockCache = getBlockCache(velox::checkedNotNull(dataCache()));
     auto projector = NimbleIndexProjector::create(
-        *tabletReaderCache_, fileHandle, subfields, blockCache, readerOptions);
-    const auto first = projectRows(*projector, request, {});
+        *tabletReaderCache_,
+        fileHandle,
+        subfields,
+        /*readFlatMapFieldAsStruct=*/{},
+        blockCache,
+        readerOptions);
+    const auto first = projectRows(*projector, *request, {});
     velox::test::assertEqualVectors(expected, first.values);
     const auto ramHitsAfterFirstRead = dataIoStats_->ramHit().count();
-    const auto second = projectRows(*projector, request, {});
+    const auto second = projectRows(*projector, *request, {});
     velox::test::assertEqualVectors(expected, second.values);
     EXPECT_GT(dataIoStats_->ramHit().count(), ramHitsAfterFirstRead);
   }
@@ -926,8 +2474,8 @@ TEST_P(NimbleIndexProjectorTest, projectsRowsWithCachedDataAndStreamChecksums) {
         /*cacheData=*/true,
         /*verifyStreamChecksums=*/true);
   };
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {makeRangeLookup(rowType, {"key"}, 10, 20)};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(rowType, {"key"}, 10, 20)});
   const auto expected = vectorMaker_->rowVector(
       {"key", "value"},
       {vectorMaker_->flatVector<int64_t>(10, [](auto row) { return row + 10; }),
@@ -935,10 +2483,10 @@ TEST_P(NimbleIndexProjectorTest, projectsRowsWithCachedDataAndStreamChecksums) {
            10, [](auto row) { return (row + 10) * 10; })});
 
   auto projector = createCachedVerifyingProjector();
-  const auto first = projectRows(*projector, request, {});
+  const auto first = projectRows(*projector, *request, {});
   velox::test::assertEqualVectors(expected, first.values);
   const auto ramHitsAfterFirstRead = dataIoStats_->ramHit().count();
-  const auto second = projectRows(*projector, request, {});
+  const auto second = projectRows(*projector, *request, {});
   velox::test::assertEqualVectors(expected, second.values);
   EXPECT_GT(dataIoStats_->ramHit().count(), ramHitsAfterFirstRead);
 
@@ -949,7 +2497,7 @@ TEST_P(NimbleIndexProjectorTest, projectsRowsWithCachedDataAndStreamChecksums) {
   for (int attempt = 0; attempt < 2; ++attempt) {
     SCOPED_TRACE(fmt::format("attempt={}", attempt));
     NIMBLE_ASSERT_THROW(
-        projectRows(*corruptedProjector, request, {}),
+        projectRows(*corruptedProjector, *request, {}),
         "Stream checksum mismatch");
   }
 }
@@ -975,13 +2523,12 @@ TEST_P(NimbleIndexProjectorTest, projectsNestedRowsWithFieldReader) {
   std::vector<Subfield> subfields;
   subfields.emplace_back("profile");
   auto projector = createProjector(subfields);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({
       makePointLookup(rowType, {"key"}, 7),
       makePointLookup(rowType, {"key"}, 2),
-  };
+  });
 
-  auto result = projectRows(*projector, request, {});
+  auto result = projectRows(*projector, *request, {});
 
   auto expectedProfiles = vectorMaker_->rowVector(
       {"age", "score"},
@@ -1014,11 +2561,10 @@ TEST_P(NimbleIndexProjectorTest, projectsStructSelectedWithItsField) {
   subfields.emplace_back("profile.score");
   subfields.emplace_back("profile");
   auto projector = createProjector(subfields);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({
       makePointLookup(rowType, {"key"}, 7),
       makePointLookup(rowType, {"key"}, 2),
-  };
+  });
   auto expected = vectorMaker_->rowVector(
       {"profile"},
       {vectorMaker_->rowVector(
@@ -1027,9 +2573,9 @@ TEST_P(NimbleIndexProjectorTest, projectsStructSelectedWithItsField) {
            vectorMaker_->flatVector<int64_t>({7'000, 2'000})})});
 
   velox::test::assertEqualVectors(
-      expected, projectRows(*projector, request, {}).values);
+      expected, projectRows(*projector, *request, {}).values);
 
-  const auto streams = projector->projectStreams(request, {});
+  const auto streams = projector->projectStreams(*request, {});
   ASSERT_EQ(streams.responses.size(), 2);
   for (vector_size_t i = 0; i < 2; ++i) {
     SCOPED_TRACE(fmt::format("request {}", i));
@@ -1081,9 +2627,9 @@ TEST_P(NimbleIndexProjectorTest, resultSlicesAreManaged) {
 
   // Range scan over all keys hits every stripe.
   auto rangeBounds = makeRangeLookup(rowType, {"key"}, 0, numRows * 10);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {rangeBounds};
-  auto result = projector->projectStreams(request, {});
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan({rangeBounds});
+  auto result = projector->projectStreams(*request, {});
 
   ASSERT_EQ(result.responses.size(), 1);
   const auto& response = result.responses[0];
@@ -1250,14 +2796,14 @@ class NimbleIndexProjectorMetadataLoadTest : public NimbleIndexProjectorTest {
 TEST_P(NimbleIndexProjectorMetadataLoadTest, stripesOfAGroupShareOneLoad) {
   ASSERT_NO_FATAL_FAILURE(
       writeGroupedStripes(/*numStripes=*/6, /*stripesPerGroup=*/3));
-  NimbleIndexProjector::Request request;
   {
-    request.keyBounds = {stripeKeys(/*firstStripe=*/0, /*numStripes=*/3)};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan(
+        {stripeKeys(/*firstStripe=*/0, /*numStripes=*/3)});
     auto projector = createValueProjector();
     NimbleIndexProjector::SerializedResult result;
     EXPECT_EQ(
         countMetadataReads(
-            [&] { result = projector->projectStreams(request, {}); }),
+            [&] { result = projector->projectStreams(*request, {}); }),
         std::make_pair(uint64_t{1}, stripeGroupBytes({0})));
     ASSERT_EQ(result.responses.size(), 1);
     ASSERT_EQ(result.responses[0].slices.size(), 3);
@@ -1280,16 +2826,17 @@ TEST_P(NimbleIndexProjectorMetadataLoadTest, stripesOfAGroupShareOneLoad) {
     // so the next projection loads it again.
     EXPECT_EQ(
         countMetadataReads([&] {
-          projector->projectStreams(request, {});
+          projector->projectStreams(*request, {});
         }).first,
         GetParam().pinMetadata ? 0 : 1);
   }
   {
     resetReaders();
-    request.keyBounds = {stripeKeys(/*firstStripe=*/0, /*numStripes=*/6)};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan(
+        {stripeKeys(/*firstStripe=*/0, /*numStripes=*/6)});
     auto projector = createValueProjector();
     EXPECT_EQ(
-        countMetadataReads([&] { projector->projectStreams(request, {}); }),
+        countMetadataReads([&] { projector->projectStreams(*request, {}); }),
         std::make_pair(uint64_t{2}, stripeGroupBytes({0, 1})));
   }
 }
@@ -1297,8 +2844,8 @@ TEST_P(NimbleIndexProjectorMetadataLoadTest, stripesOfAGroupShareOneLoad) {
 TEST_P(NimbleIndexProjectorMetadataLoadTest, windowLoadsGroupsWithinBudget) {
   ASSERT_NO_FATAL_FAILURE(
       writeGroupedStripes(/*numStripes=*/5, /*stripesPerGroup=*/1));
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {stripeKeys(/*firstStripe=*/0, /*numStripes=*/5)};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {stripeKeys(/*firstStripe=*/0, /*numStripes=*/5)});
   const auto allGroupBytes = stripeGroupBytes({0, 1, 2, 3, 4});
 
   // The groups are equal in size, so one byte less than the size of two fits
@@ -1324,7 +2871,7 @@ TEST_P(NimbleIndexProjectorMetadataLoadTest, windowLoadsGroupsWithinBudget) {
     EXPECT_EQ(
         countMetadataReads([&] {
           result = projector->projectStreams(
-              request, {.maxStripeGroupMetadataBytesPerLoad = budget});
+              *request, {.maxStripeGroupMetadataBytesPerLoad = budget});
         }),
         std::make_pair(expectedLoads, allGroupBytes));
     ASSERT_EQ(result.responses.size(), 1);
@@ -1346,8 +2893,8 @@ TEST_P(NimbleIndexProjectorMetadataLoadTest, windowEndsAtFirstGroupOverBudget) {
   const auto budget = groupSize(1) + groupSize(2);
   ASSERT_GT(groupSize(0) + groupSize(1), budget);
   ASSERT_LE(groupSize(0) + groupSize(2), budget);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {stripeKeys(/*firstStripe=*/0, /*numStripes=*/5)};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {stripeKeys(/*firstStripe=*/0, /*numStripes=*/5)});
 
   // The loads are {0} and {1, 2}. A first load of {0, 2} would release group 2
   // when planning reaches group 1, so unpinned metadata would read it twice.
@@ -1356,7 +2903,7 @@ TEST_P(NimbleIndexProjectorMetadataLoadTest, windowEndsAtFirstGroupOverBudget) {
   EXPECT_EQ(
       countMetadataReads([&] {
         result = projector->projectStreams(
-            request, {.maxStripeGroupMetadataBytesPerLoad = budget});
+            *request, {.maxStripeGroupMetadataBytesPerLoad = budget});
       }),
       std::make_pair(uint64_t{2}, stripeGroupBytes({0, 1, 2})));
   ASSERT_EQ(result.responses.size(), 1);
@@ -1366,8 +2913,8 @@ TEST_P(NimbleIndexProjectorMetadataLoadTest, windowEndsAtFirstGroupOverBudget) {
 TEST_P(NimbleIndexProjectorMetadataLoadTest, cachedGroupsCountTowardBudget) {
   ASSERT_NO_FATAL_FAILURE(
       writeGroupedStripes(/*numStripes=*/5, /*stripesPerGroup=*/1));
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {stripeKeys(/*firstStripe=*/0, /*numStripes=*/5)};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {stripeKeys(/*firstStripe=*/0, /*numStripes=*/5)});
   auto projector = createValueProjector();
 
   // Holding stripe 1 keeps group 1 cached through the projection.
@@ -1380,7 +2927,7 @@ TEST_P(NimbleIndexProjectorMetadataLoadTest, cachedGroupsCountTowardBudget) {
   EXPECT_EQ(
       countMetadataReads([&] {
         result = projector->projectStreams(
-            request, {.maxStripeGroupMetadataBytesPerLoad = budget});
+            *request, {.maxStripeGroupMetadataBytesPerLoad = budget});
       }),
       std::make_pair(uint64_t{3}, stripeGroupBytes({0, 2, 3, 4})));
   ASSERT_EQ(result.responses.size(), 1);
@@ -1392,8 +2939,8 @@ TEST_P(
     windowReadsAheadOfRowAndByteLimits) {
   ASSERT_NO_FATAL_FAILURE(
       writeGroupedStripes(/*numStripes=*/6, /*stripesPerGroup=*/1));
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {stripeKeys(/*firstStripe=*/0, /*numStripes=*/6)};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {stripeKeys(/*firstStripe=*/0, /*numStripes=*/6)});
 
   // Each limit leaves stripe 0 the only stripe planning locates, but a window
   // also reads the next groups that hold resolved stripes.
@@ -1409,7 +2956,7 @@ TEST_P(
         NimbleIndexProjector::SerializedResult result;
         EXPECT_EQ(
             countMetadataReads(
-                [&] { result = projector->projectStreams(request, options); }),
+                [&] { result = projector->projectStreams(*request, options); }),
             std::make_pair(uint64_t{1}, stripeGroupBytes(expectedGroups)));
         ASSERT_EQ(result.responses.size(), 1);
         EXPECT_EQ(result.responses[0].slices.size(), 1);
@@ -1451,16 +2998,14 @@ TEST_P(
     windowSkipsGroupsWithoutResolvedStripes) {
   ASSERT_NO_FATAL_FAILURE(
       writeGroupedStripes(/*numStripes=*/8, /*stripesPerGroup=*/2));
-  NimbleIndexProjector::Request request;
-
   // The requests come out of key order. Planning still visits stripes 0, 1, 6
   // and 7 in ascending order, which a load of several groups requires. They
   // live in groups 0 and 3, so a budget that fits two groups loads both at
   // once.
-  request.keyBounds = {
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({
       stripeKeys(/*firstStripe=*/6, /*numStripes=*/2),
       stripeKeys(/*firstStripe=*/0, /*numStripes=*/2),
-  };
+  });
   for (const auto& [budget, expectedLoads] :
        std::vector<std::pair<uint64_t, uint64_t>>{
            {0, 2},
@@ -1473,7 +3018,7 @@ TEST_P(
     EXPECT_EQ(
         countMetadataReads([&] {
           result = projector->projectStreams(
-              request, {.maxStripeGroupMetadataBytesPerLoad = budget});
+              *request, {.maxStripeGroupMetadataBytesPerLoad = budget});
         }),
         std::make_pair(expectedLoads, stripeGroupBytes({0, 3})));
     ASSERT_EQ(result.responses.size(), 2);
@@ -1485,15 +3030,13 @@ TEST_P(
 TEST_P(NimbleIndexProjectorMetadataLoadTest, laterRequestStartsNewWindow) {
   ASSERT_NO_FATAL_FAILURE(
       writeGroupedStripes(/*numStripes=*/8, /*stripesPerGroup=*/1));
-  NimbleIndexProjector::Request request;
-
   // The row cap stops the first request inside stripe 0 although its range
   // covers every stripe. The second request needs stripe 6, which neither
   // window here reaches from stripe 0.
-  request.keyBounds = {
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({
       stripeKeys(/*firstStripe=*/0, /*numStripes=*/8),
       stripeKeys(/*firstStripe=*/6, /*numStripes=*/1),
-  };
+  });
   for (const auto& [budget, expectedGroups] :
        std::vector<std::pair<uint64_t, std::vector<uint32_t>>>{
            {0, {0, 6}},
@@ -1506,7 +3049,7 @@ TEST_P(NimbleIndexProjectorMetadataLoadTest, laterRequestStartsNewWindow) {
     EXPECT_EQ(
         countMetadataReads([&] {
           result = projector->projectStreams(
-              request,
+              *request,
               {
                   .maxRowsPerRequest = kRowsPerStripe / 2,
                   .maxStripeGroupMetadataBytesPerLoad = budget,
@@ -1524,22 +3067,20 @@ TEST_P(
     windowServesStripePastSkippedGroups) {
   ASSERT_NO_FATAL_FAILURE(
       writeGroupedStripes(/*numStripes=*/8, /*stripesPerGroup=*/1));
-  NimbleIndexProjector::Request request;
-
   // The row cap stops the first request inside stripe 0, so planning skips
   // stripes 1 and 2. The second request's stripe 3 is still in the window that
   // stripe 0 loaded, so it needs no load of its own.
-  request.keyBounds = {
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({
       stripeKeys(/*firstStripe=*/0, /*numStripes=*/4),
       stripeKeys(/*firstStripe=*/3, /*numStripes=*/1),
-  };
+  });
   const auto budget = budgetForStripeGroups(4);
   auto projector = createValueProjector();
   NimbleIndexProjector::SerializedResult result;
   EXPECT_EQ(
       countMetadataReads([&] {
         result = projector->projectStreams(
-            request,
+            *request,
             {
                 .maxRowsPerRequest = kRowsPerStripe / 2,
                 .maxStripeGroupMetadataBytesPerLoad = budget,
@@ -1574,12 +3115,12 @@ TEST_P(
       StripeGroup::EncodingLayout::kRaw,
       /*metadataFlushThreshold=*/1);
   ASSERT_EQ(openSinkTablet()->stripeGroupsMetadata().size(), 4);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {makeRangeLookup(
-      singleFeatureRowType(),
-      {"key"},
-      /*lowerKey=*/0,
-      /*upperKey=*/4 * kFeatureRowsPerBatch)};
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan({makeRangeLookup(
+          singleFeatureRowType(),
+          {"key"},
+          /*lowerKey=*/0,
+          /*upperKey=*/4 * kFeatureRowsPerBatch)});
   std::vector<Subfield> subfields;
   subfields.emplace_back("features[\"a\"]");
   const auto allGroupBytes = stripeGroupBytes({0, 1, 2, 3});
@@ -1595,7 +3136,7 @@ TEST_P(
     EXPECT_EQ(
         countMetadataReads([&] {
           result = projector->projectStreams(
-              request, {.maxStripeGroupMetadataBytesPerLoad = budget});
+              *request, {.maxStripeGroupMetadataBytesPerLoad = budget});
         }),
         std::make_pair(expectedLoads, allGroupBytes));
     ASSERT_EQ(result.responses.size(), 1);
@@ -1606,17 +3147,17 @@ TEST_P(
 TEST_P(NimbleIndexProjectorMetadataLoadTest, missingKeysLoadNoMetadata) {
   ASSERT_NO_FATAL_FAILURE(
       writeGroupedStripes(/*numStripes=*/4, /*stripesPerGroup=*/1));
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {makeRangeLookup(
-      keyValueRowType(),
-      {"key"},
-      /*lowerKey=*/100 * kRowsPerStripe,
-      /*upperKey=*/200 * kRowsPerStripe)};
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan({makeRangeLookup(
+          keyValueRowType(),
+          {"key"},
+          /*lowerKey=*/100 * kRowsPerStripe,
+          /*upperKey=*/200 * kRowsPerStripe)});
   auto projector = createValueProjector();
   NimbleIndexProjector::SerializedResult result;
   EXPECT_EQ(
       countMetadataReads(
-          [&] { result = projector->projectStreams(request, {}); }),
+          [&] { result = projector->projectStreams(*request, {}); }),
       std::make_pair(uint64_t{0}, uint64_t{0}));
   ASSERT_EQ(result.responses.size(), 1);
   EXPECT_THAT(result.responses[0].slices, ::testing::IsEmpty());
@@ -1625,8 +3166,8 @@ TEST_P(NimbleIndexProjectorMetadataLoadTest, missingKeysLoadNoMetadata) {
 TEST_P(NimbleIndexProjectorMetadataLoadTest, projectRowsLoadsInWindows) {
   ASSERT_NO_FATAL_FAILURE(
       writeGroupedStripes(/*numStripes=*/5, /*stripesPerGroup=*/1));
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {stripeKeys(/*firstStripe=*/0, /*numStripes=*/5)};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {stripeKeys(/*firstStripe=*/0, /*numStripes=*/5)});
   const NimbleIndexProjector::Options options{
       .maxStripeGroupMetadataBytesPerLoad = budgetForStripeGroups(2),
   };
@@ -1634,7 +3175,7 @@ TEST_P(NimbleIndexProjectorMetadataLoadTest, projectRowsLoadsInWindows) {
   NimbleIndexProjector::RowProjectionResult result;
   EXPECT_EQ(
       countMetadataReads(
-          [&] { result = projectRows(*projector, request, options); }),
+          [&] { result = projectRows(*projector, *request, options); }),
       std::make_pair(uint64_t{3}, stripeGroupBytes({0, 1, 2, 3, 4})));
 
   // Stripes located through a held group decode their own rows.
@@ -1645,6 +3186,181 @@ TEST_P(NimbleIndexProjectorMetadataLoadTest, projectRowsLoadsInWindows) {
           {vectorMaker_->flatVector<int32_t>(
               5 * kRowsPerStripe, [](auto row) { return row; })}),
       result.values);
+}
+
+// Runs the metadata-load tests of co-loads, which only a file storing its key
+// chunks in stripes has. Each test projects once before the projection it
+// measures. The first projection loads the index partitions, whose key stream
+// lookups load stripe groups of their own, so the measured one counts only the
+// loads of the projector. Pinned metadata keeps every group that the first
+// projection loads, so the measured one loads none.
+class NimbleIndexProjectorCoLoadMetadataTest
+    : public NimbleIndexProjectorMetadataLoadTest {};
+
+// A co-load without limits reads every stripe of its requests. It loads their
+// stripe groups within the budget, one load at a time, as planning does.
+// Planning then takes the stream locations from the co-load and loads none.
+TEST_P(NimbleIndexProjectorCoLoadMetadataTest, coLoadLoadsGroupsWithinBudget) {
+  ASSERT_NO_FATAL_FAILURE(
+      writeGroupedStripes(/*numStripes=*/5, /*stripesPerGroup=*/1));
+  auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {stripeKeys(/*firstStripe=*/0, /*numStripes=*/5)});
+  for (const auto& [budget, expectedLoads] :
+       std::vector<std::pair<uint64_t, uint64_t>>{
+           {0, 5},
+           {budgetForStripeGroups(2), 3},
+           {std::numeric_limits<uint64_t>::max(), 1},
+       }) {
+    SCOPED_TRACE(fmt::format("maxStripeGroupMetadataBytesPerLoad={}", budget));
+    resetReaders();
+    auto projector = createValueProjector();
+    const NimbleIndexProjector::Options options{
+        .maxStripeGroupMetadataBytesPerLoad = budget,
+    };
+    projector->projectStreams(*request, options);
+
+    NimbleIndexProjector::SerializedResult result;
+    EXPECT_EQ(
+        countMetadataReads(
+            [&] { result = projector->projectStreams(*request, options); }),
+        GetParam().pinMetadata
+            ? std::make_pair(uint64_t{0}, uint64_t{0})
+            : std::make_pair(expectedLoads, stripeGroupBytes({0, 1, 2, 3, 4})));
+    ASSERT_EQ(result.responses.size(), 1);
+    EXPECT_EQ(result.responses[0].slices.size(), 5);
+    EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 2);
+  }
+}
+
+// Under limits, a co-load picks stripes and loads their stripe groups within
+// the budget as it passes them in order. The upper key of each request is the
+// first key of the stripe after its rows, so the stripes of the requests are
+// [0, 4), [3, 5) and [4, 5): a request's stripes run to the stripe of its
+// upper key, or to the last stripe when that key is past the last key.
+// maxRows = 1 stops the pick at stripe 1, the first stripe whose rows a
+// request selects for sure, so the co-load reads stripes 0 and 1 and the key
+// stream alone of stripe 2, and nothing of the stripes of the other two
+// requests, which the projection does not reach.
+TEST_P(
+    NimbleIndexProjectorCoLoadMetadataTest,
+    coLoadUnderLimitsLoadsGroupsWithinBudget) {
+  ASSERT_NO_FATAL_FAILURE(
+      writeGroupedStripes(/*numStripes=*/5, /*stripesPerGroup=*/1));
+  auto request = index::IndexLookup::LookupRequest::rangeScan({
+      stripeKeys(/*firstStripe=*/0, /*numStripes=*/3),
+      stripeKeys(/*firstStripe=*/3, /*numStripes=*/1),
+      stripeKeys(/*firstStripe=*/4, /*numStripes=*/1),
+  });
+  struct TestCase {
+    uint64_t budget;
+    uint64_t numLoads;
+    std::vector<uint32_t> stripeGroups;
+
+    std::string debugString() const {
+      return fmt::format("maxStripeGroupMetadataBytesPerLoad={}", budget);
+    }
+  };
+  for (const auto& testCase : std::vector<TestCase>{
+           // Groups 0, 1 and 2 one at a time.
+           {.budget = 0, .numLoads = 3, .stripeGroups = {0, 1, 2}},
+           // Groups 0 and 1 together, then groups 2 and 3 together, as a load
+           // takes in the requested stripes after stripe 2 up to the budget.
+           {.budget = budgetForStripeGroups(2),
+            .numLoads = 2,
+            .stripeGroups = {0, 1, 2, 3}},
+           // Every group from group 0.
+           {.budget = std::numeric_limits<uint64_t>::max(),
+            .numLoads = 1,
+            .stripeGroups = {0, 1, 2, 3, 4}},
+       }) {
+    SCOPED_TRACE(testCase.debugString());
+    resetReaders();
+    auto projector = createValueProjector();
+    const NimbleIndexProjector::Options options{
+        .maxRows = 1,
+        .maxStripeGroupMetadataBytesPerLoad = testCase.budget,
+    };
+    projector->projectStreams(*request, options);
+
+    EXPECT_EQ(
+        countMetadataReads(
+            [&] { projector->projectStreams(*request, options); }),
+        GetParam().pinMetadata
+            ? std::make_pair(uint64_t{0}, uint64_t{0})
+            : std::make_pair(
+                  testCase.numLoads, stripeGroupBytes(testCase.stripeGroups)));
+    // Each projection co-loads stripes 0 and 1, and stripe 2 for its key
+    // stream, and reads rows of stripe 0.
+    EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 2);
+    EXPECT_EQ(projector->stats().numLoadedStripes, 6);
+    EXPECT_EQ(projector->stats().numReadStripes, 2);
+  }
+}
+
+// Under limits, a co-load locates the streams of each stripe that planning can
+// reach, and records them also for a stripe that holds no projected stream,
+// of which it reads only the key stream. Alternating the feature key leaves
+// stripes 1 and 3 projecting nothing, and the stripes of the request are
+// [0, 4), so the co-load reads all four. Planning drops stripes 1 and 3
+// without locating their streams again.
+TEST_P(
+    NimbleIndexProjectorCoLoadMetadataTest,
+    coLoadRecordsStripesWithoutProjectedStreams) {
+  writeData(
+      {singleFeatureBatch(0, StringView("a")),
+       singleFeatureBatch(kFeatureRowsPerBatch, StringView("b")),
+       singleFeatureBatch(2 * kFeatureRowsPerBatch, StringView("a")),
+       singleFeatureBatch(3 * kFeatureRowsPerBatch, StringView("b"))},
+      {"key"},
+      {{"features", {}}},
+      /*stripeSize=*/1,
+      /*enableStreamDeduplication=*/true,
+      /*compactRowCountEncoding=*/false,
+      /*chunkCompressionType=*/CompressionType::Uncompressed,
+      /*skipConstantFlatMapInMapStreams=*/false,
+      /*enableChunking=*/true,
+      /*enableStreamChecksums=*/false,
+      StripeGroup::EncodingLayout::kRaw,
+      /*metadataFlushThreshold=*/1);
+  ASSERT_EQ(openSinkTablet()->stripeGroupsMetadata().size(), 4);
+  auto request = index::IndexLookup::LookupRequest::rangeScan({makeRangeLookup(
+      singleFeatureRowType(),
+      {"key"},
+      /*lowerKey=*/0,
+      /*upperKey=*/4 * kFeatureRowsPerBatch)});
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("features[\"a\"]");
+  const auto allGroupBytes = stripeGroupBytes({0, 1, 2, 3});
+  for (const auto& [budget, expectedLoads] :
+       std::vector<std::pair<uint64_t, uint64_t>>{
+           {0, 4},
+           {budgetForStripeGroups(2), 2},
+       }) {
+    SCOPED_TRACE(fmt::format("maxStripeGroupMetadataBytesPerLoad={}", budget));
+    resetReaders();
+    auto projector = createProjector(subfields);
+    // The request does not reach the row limit, so the co-load picks all its
+    // stripes.
+    const NimbleIndexProjector::Options options{
+        .maxRows = 4 * kFeatureRowsPerBatch,
+        .maxStripeGroupMetadataBytesPerLoad = budget,
+    };
+    projector->projectStreams(*request, options);
+
+    NimbleIndexProjector::SerializedResult result;
+    EXPECT_EQ(
+        countMetadataReads(
+            [&] { result = projector->projectStreams(*request, options); }),
+        GetParam().pinMetadata ? std::make_pair(uint64_t{0}, uint64_t{0})
+                               : std::make_pair(expectedLoads, allGroupBytes));
+    ASSERT_EQ(result.responses.size(), 1);
+    EXPECT_EQ(result.responses[0].slices.size(), 2);
+    // Each projection co-loads stripes 0 to 3 and reads rows of stripes 0
+    // and 2.
+    EXPECT_EQ(projector->stats().numKeyStreamCoLoads, 2);
+    EXPECT_EQ(projector->stats().numLoadedStripes, 8);
+    EXPECT_EQ(projector->stats().numReadStripes, 4);
+  }
 }
 
 TEST_P(NimbleIndexProjectorTest, loadsStripesWithAbsentProjectedStreams) {
@@ -1658,7 +3374,8 @@ TEST_P(NimbleIndexProjectorTest, loadsStripesWithAbsentProjectedStreams) {
       /*stripeSize=*/1);
   std::vector<Subfield> subfields;
   subfields.emplace_back("features[\"a\"]");
-  auto projector = createProjector(subfields);
+  // Without a co-load, a stripe without projected streams reads nothing.
+  auto projector = createProjector(subfields, /*coLoadKeyStreams=*/false);
 
   const auto stripes = projector->loadStripeStreams(0, 4);
   ASSERT_THAT(stripes, ::testing::SizeIs(4));
@@ -1697,7 +3414,8 @@ TEST_P(NimbleIndexProjectorTest, loadsBatchWithOnlyAbsentProjectedStreams) {
       /*stripeSize=*/1);
   std::vector<Subfield> subfields;
   subfields.emplace_back("features[\"a\"]");
-  auto projector = createProjector(subfields);
+  // Without a co-load, a stripe without projected streams reads nothing.
+  auto projector = createProjector(subfields, /*coLoadKeyStreams=*/false);
 
   const auto stripes = projector->loadStripeStreams(1, 2);
   ASSERT_THAT(stripes, ::testing::SizeIs(2));
@@ -1742,10 +3460,9 @@ TEST_P(NimbleIndexProjectorTest, stripeProjectingNoStreams) {
 
   // Spans every stripe, so the ones without "a" are still planned.
   auto bounds = makeRangeLookup(rowType, {"key"}, 0, 4 * kFeatureRowsPerBatch);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
 
-  auto result = projector->projectStreams(request, {});
+  auto result = projector->projectStreams(*request, {});
   ASSERT_EQ(result.responses.size(), 1);
   // Only the two stripes carrying "a" contribute; the others hold no projected
   // data, so they produce no slice.
@@ -1782,17 +3499,16 @@ TEST_P(NimbleIndexProjectorTest, emptyStripeCountsAsReachedUnderTruncation) {
   // Request 0 covers only the "b" stripe, so it is reached but gets no data.
   // Request 1 covers both "a" stripes; the first of them trips maxRows, so the
   // plan truncates with the second still unprocessed.
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {
-      makeRangeLookup(rowType, {"key"}, 0, kFeatureRowsPerBatch),
-      makeRangeLookup(
-          rowType, {"key"}, kFeatureRowsPerBatch, 3 * kFeatureRowsPerBatch)};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(rowType, {"key"}, 0, kFeatureRowsPerBatch),
+       makeRangeLookup(
+           rowType, {"key"}, kFeatureRowsPerBatch, 3 * kFeatureRowsPerBatch)});
 
   NimbleIndexProjector::Options options;
   options.needResumeKey = true;
   options.maxRows = kFeatureRowsPerBatch;
 
-  auto result = projector->projectStreams(request, options);
+  auto result = projector->projectStreams(*request, options);
   ASSERT_EQ(result.responses.size(), 2);
 
   // Request 0: reached, nothing to read, and — the point of the test — not
@@ -1825,8 +3541,7 @@ TEST_P(NimbleIndexProjectorTest, emptyStripeDoesNotConsumeRowBudget) {
   auto projector = createProjector(subfields);
 
   auto bounds = makeRangeLookup(rowType, {"key"}, 0, 2 * kFeatureRowsPerBatch);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
 
   // Budget for exactly one stripe. Spending it on the stripe that projects
   // nothing would leave the "a" stripe pruned and the response empty.
@@ -1834,7 +3549,7 @@ TEST_P(NimbleIndexProjectorTest, emptyStripeDoesNotConsumeRowBudget) {
   options.maxRowsPerRequest = kFeatureRowsPerBatch;
   options.needResumeKey = true;
 
-  auto result = projector->projectStreams(request, options);
+  auto result = projector->projectStreams(*request, options);
   ASSERT_EQ(result.responses.size(), 1);
   ASSERT_EQ(result.responses[0].slices.size(), 1);
   EXPECT_EQ(
@@ -1869,9 +3584,8 @@ TEST_P(NimbleIndexProjectorTest, emptyResult) {
 
   // Lookup key=1000, which doesn't exist (beyond max).
   auto bounds = makePointLookup(rowType, {"key"}, 1000);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds};
-  auto result = projector->projectStreams(request, {});
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+  auto result = projector->projectStreams(*request, {});
 
   ASSERT_EQ(result.responses.size(), 1);
   EXPECT_TRUE(result.responses[0].slices.empty());
@@ -1914,9 +3628,9 @@ TEST_P(NimbleIndexProjectorTest, multipleRequests) {
   auto bounds1 = makePointLookup(rowType, {"key"}, 50);
   auto bounds2 = makePointLookup(rowType, {"key"}, 95);
 
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds0, bounds1, bounds2};
-  auto result = projector->projectStreams(request, {});
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan({bounds0, bounds1, bounds2});
+  auto result = projector->projectStreams(*request, {});
 
   ASSERT_EQ(result.responses.size(), 3);
   uint64_t totalBytes = 0;
@@ -1963,9 +3677,9 @@ TEST_P(NimbleIndexProjectorTest, overlappingRequestsShareBody) {
   auto bounds0 = makeRangeLookup(rowType, {"key"}, 10, 40); // 30 rows
   auto bounds1 = makeRangeLookup(rowType, {"key"}, 25, 70); // 45 rows
 
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds0, bounds1};
-  auto result = projector->projectStreams(request, {});
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan({bounds0, bounds1});
+  auto result = projector->projectStreams(*request, {});
 
   ASSERT_EQ(result.responses.size(), 2);
   ASSERT_EQ(result.responses[0].slices.size(), 1);
@@ -2059,11 +3773,11 @@ TEST_P(NimbleIndexProjectorTest, slicesStripeBasedOnOverfetchRatio) {
           ::testing::Message()
           << "maxOverfetchRowsRatio=" << testCase.maxOverfetchRowsRatio);
       auto projector = createProjector(subfields);
-      NimbleIndexProjector::Request request;
-      request.keyBounds = {makeRangeLookup(rowType, {"key"}, 50, 150)};
+      const auto request = index::IndexLookup::LookupRequest::rangeScan(
+          {makeRangeLookup(rowType, {"key"}, 50, 150)});
       NimbleIndexProjector::Options options;
       options.maxOverfetchRowsRatio = testCase.maxOverfetchRowsRatio;
-      auto result = projector->projectStreams(request, options);
+      auto result = projector->projectStreams(*request, options);
 
       ASSERT_EQ(result.responses.size(), 1);
       ASSERT_EQ(result.responses[0].slices.size(), 1);
@@ -2094,11 +3808,11 @@ TEST_P(NimbleIndexProjectorTest, slicesPartialStripesAroundFullStripe) {
   subfields.emplace_back("value");
   auto projector = createProjector(subfields);
 
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {makeRangeLookup(rowType, {"key"}, 10, 290)};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(rowType, {"key"}, 10, 290)});
   NimbleIndexProjector::Options options;
   options.maxOverfetchRowsRatio = 0.0;
-  auto result = projector->projectStreams(request, options);
+  auto result = projector->projectStreams(*request, options);
 
   ASSERT_EQ(result.responses.size(), 1);
   ASSERT_EQ(result.responses[0].slices.size(), 3);
@@ -2122,6 +3836,108 @@ TEST_P(NimbleIndexProjectorTest, slicesPartialStripesAroundFullStripe) {
   const auto& stats = projector->stats();
   EXPECT_EQ(stats.numReadStripes, 3);
   EXPECT_EQ(stats.numSlicedStripes, 2);
+}
+
+// One deserialize() over every slice of a lookup, as a Sequence Storage client
+// decodes a response: full-stripe slices keep chunk headers, partial ones are
+// sliced, and each stripe picks its own encodings. With rebindEncodings the
+// decoders rebind from slice to slice.
+TEST_P(NimbleIndexProjectorTest, decodesSlicesWithRebindEncodings) {
+  constexpr int kRowsPerBatch = 1'000;
+  constexpr int kNumBatches = 6;
+  auto rowType = ROW({
+      {"key", BIGINT()},
+      {"value", INTEGER()},
+      {"label", VARCHAR()},
+      {"ids", ARRAY(BIGINT())},
+  });
+  std::vector<RowVectorPtr> batches;
+  for (int b = 0; b < kNumBatches; ++b) {
+    std::vector<int64_t> keys(kRowsPerBatch);
+    std::vector<std::optional<int32_t>> values(kRowsPerBatch);
+    std::vector<std::optional<std::string>> labels(kRowsPerBatch);
+    std::vector<std::vector<int64_t>> ids(kRowsPerBatch);
+    for (int i = 0; i < kRowsPerBatch; ++i) {
+      keys[i] = b * kRowsPerBatch + i;
+      // Constant, long runs, all distinct and mostly null stripes.
+      const int64_t value = b % 4 == 0 ? 7
+          : b % 4 == 1                 ? i / 250
+                                       : keys[i] * 1'000'003 - 50'000;
+      if (b % 4 != 3 || i % 7 == 0) {
+        values[i] = static_cast<int32_t>(value);
+        labels[i] = fmt::format("label-{}", value);
+      }
+      ids[i].assign(b % 2 == 0 ? 2 : i % 4, value);
+    }
+    batches.emplace_back(vectorMaker_->rowVector(
+        {"key", "value", "label", "ids"},
+        {vectorMaker_->flatVector<int64_t>(keys),
+         vectorMaker_->flatVectorNullable<int32_t>(values),
+         vectorMaker_->flatVectorNullable<std::string>(labels),
+         vectorMaker_->arrayVector<int64_t>(ids)}));
+  }
+  // stripeSize=1 forces each batch into its own stripe.
+  writeData(batches, {"key"}, {}, /*stripeSize=*/1);
+
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+  subfields.emplace_back("label");
+  subfields.emplace_back("ids");
+  auto projector = createProjector(subfields);
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({
+      makeRangeLookup(rowType, {"key"}, 100, 2'900),
+      makeRangeLookup(rowType, {"key"}, 1'600, 1'700),
+      makeRangeLookup(rowType, {"key"}, 1'100, 1'400),
+      makeRangeLookup(rowType, {"key"}, 5'350, 5'900),
+      makeRangeLookup(rowType, {"key"}, 3'050, 4'990),
+      makeRangeLookup(rowType, {"key"}, 0, 1),
+      makeRangeLookup(rowType, {"key"}, 2'000, 4'000),
+  });
+  NimbleIndexProjector::Options options;
+  options.maxOverfetchRowsRatio = 0.0;
+  auto result = projector->projectStreams(*request, options);
+
+  std::vector<folly::IOBuf> chunks;
+  for (const auto& response : result.responses) {
+    for (const auto& slice : response.slices) {
+      chunks.push_back(coalesceChunkSlice(slice));
+    }
+  }
+  ASSERT_GT(chunks.size(), kNumBatches);
+  std::vector<std::string_view> views;
+  views.reserve(chunks.size());
+  for (const auto& chunk : chunks) {
+    views.emplace_back(
+        reinterpret_cast<const char*>(chunk.data()), chunk.length());
+  }
+
+  const auto decode = [&](Deserializer& deserializer) {
+    VectorPtr output;
+    std::vector<uint32_t> rowCounts;
+    deserializer.deserialize(views, output, rowCounts);
+    return std::make_pair(output, rowCounts);
+  };
+  Deserializer reference(
+      projector->projectedNimbleType(), leafPool_.get(), DeserializerOptions{});
+  const auto [expected, expectedRowCounts] = decode(reference);
+  ASSERT_GT(expected->size(), 0);
+
+  Deserializer rebinding(
+      projector->projectedNimbleType(),
+      leafPool_.get(),
+      DeserializerOptions{.rebindEncodings = true});
+  // The second call rebinds the encodings the first call left.
+  for (int call = 0; call < 2; ++call) {
+    SCOPED_TRACE(fmt::format("call {}", call));
+    const auto [actual, actualRowCounts] = decode(rebinding);
+    EXPECT_EQ(actualRowCounts, expectedRowCounts);
+    ASSERT_EQ(actual->size(), expected->size());
+    for (vector_size_t row = 0; row < expected->size(); ++row) {
+      ASSERT_TRUE(actual->equalValueAt(expected.get(), row, row))
+          << "row " << row << ": " << actual->toString(row) << " vs "
+          << expected->toString(row);
+    }
+  }
 }
 
 TEST_P(NimbleIndexProjectorTest, slicedRequestsShareShiftedBody) {
@@ -2182,8 +3998,7 @@ TEST_P(NimbleIndexProjectorTest, slicedRequestsShareShiftedBody) {
         << testCase.secondRequest.startRow << ", "
         << testCase.secondRequest.endRow << ")");
     auto projector = createProjector(subfields);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({
         makeRangeLookup(
             rowType,
             {"key"},
@@ -2194,10 +4009,10 @@ TEST_P(NimbleIndexProjectorTest, slicedRequestsShareShiftedBody) {
             {"key"},
             testCase.secondRequest.startRow,
             testCase.secondRequest.endRow),
-    };
+    });
     NimbleIndexProjector::Options options;
     options.maxOverfetchRowsRatio = 0.0;
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
 
     ASSERT_EQ(result.responses.size(), 2);
     ASSERT_EQ(result.responses[0].slices.size(), 1);
@@ -2295,12 +4110,11 @@ TEST_P(NimbleIndexProjectorTest, projectsFlatMapWithoutConstantInMapStream) {
   for (const bool sliceStripe : {false, true}) {
     SCOPED_TRACE(fmt::format("sliceStripe={}", sliceStripe));
     auto projector = createProjector(subfields);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {
-        makeRangeLookup(rowType, {"key"}, kRequestStart, kRequestEnd)};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan(
+        {makeRangeLookup(rowType, {"key"}, kRequestStart, kRequestEnd)});
     NimbleIndexProjector::Options options;
     options.maxOverfetchRowsRatio = sliceStripe ? 0.0 : 1.0;
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
 
     ASSERT_EQ(result.responses.size(), 1);
     ASSERT_EQ(result.responses[0].slices.size(), 1);
@@ -2361,16 +4175,281 @@ TEST_P(NimbleIndexProjectorTest, projectRowsKeepsNullFlatMapValues) {
         // The chunked writer keeps constant FlatMap in-map streams.
         /*enableChunking=*/!skipConstantInMapStreams);
     auto projector = createProjector(subfields);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {makeRangeLookup(rowType, {"key"}, 2, 10)};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan(
+        {makeRangeLookup(rowType, {"key"}, 2, 10)});
 
-    const auto result = projectRows(*projector, request, {});
+    const auto result = projectRows(*projector, *request, {});
 
     ASSERT_EQ(result.responses.size(), 1);
     const auto& response = result.responses[0];
     velox::test::assertEqualVectors(
         expected, result.values->slice(response.offset, response.size));
   }
+}
+
+// A projector created with readFlatMapFieldAsStruct returns those FlatMaps as
+// structs of the keys that the projection selects, sorted by name, with null
+// where a row or the file lacks a key, on every call. A projector created
+// without them returns maps.
+TEST_P(NimbleIndexProjectorTest, projectRowsReadsFlatMapsAsStructs) {
+  constexpr vector_size_t kRowsPerStripe{4};
+  const auto rowType =
+      ROW({{"key", BIGINT()}, {"features", MAP(VARCHAR(), BIGINT())}});
+  using MapEntries = std::vector<std::pair<StringView, std::optional<int64_t>>>;
+  // Each stripe holds four rows. Key "a" is in the first and last stripes, and
+  // key "b" in the last two. Row 9 holds a null map.
+  const std::vector<std::vector<std::optional<MapEntries>>> stripeMaps{
+      {MapEntries{{"a", 0}},
+       MapEntries{{"a", std::nullopt}},
+       MapEntries{{"a", 2}},
+       MapEntries{{"a", std::nullopt}}},
+      {MapEntries{{"b", 40}},
+       MapEntries{},
+       MapEntries{{"b", 60}},
+       MapEntries{{"b", 70}}},
+      {MapEntries{{"a", 8}, {"b", 80}},
+       std::nullopt,
+       MapEntries{{"a", 10}},
+       MapEntries{{"a", std::nullopt}, {"b", 110}}},
+  };
+  std::vector<RowVectorPtr> batches;
+  std::vector<std::optional<MapEntries>> allMaps;
+  for (size_t stripe = 0; stripe < stripeMaps.size(); ++stripe) {
+    const auto keyBase = static_cast<int64_t>(stripe * kRowsPerStripe);
+    batches.push_back(vectorMaker_->rowVector(
+        {"key", "features"},
+        {vectorMaker_->flatVector<int64_t>(
+             kRowsPerStripe, [&](auto row) { return keyBase + row; }),
+         vectorMaker_->mapVector<StringView, int64_t>(stripeMaps[stripe])}));
+    allMaps.insert(
+        allMaps.end(), stripeMaps[stripe].begin(), stripeMaps[stripe].end());
+  }
+  writeData(batches, {"key"}, {{"features", {}}}, /*stripeSize=*/1);
+  const auto maps = vectorMaker_->mapVector<StringView, int64_t>(allMaps);
+
+  // Requests the keys out of order, and "c", which the file lacks.
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("features[\"c\"]");
+  subfields.emplace_back("features[\"b\"]");
+  subfields.emplace_back("features[\"a\"]");
+  auto mapProjector = createProjector(subfields);
+  dwio::common::ReaderOptions readerOptions(leafPool_.get());
+  configureReaderOptions(
+      readerOptions,
+      /*setDataIoStats=*/true,
+      /*setMetadataIoStats=*/true,
+      /*setIndexIoStats=*/true,
+      /*cacheData=*/false,
+      /*verifyStreamChecksums=*/false);
+  ensureTabletReaderCache();
+  auto structProjector = NimbleIndexProjector::create(
+      *tabletReaderCache_,
+      makeFileHandle(),
+      subfields,
+      /*readFlatMapFieldAsStruct=*/{"features"},
+      /*blockCache=*/nullptr,
+      readerOptions);
+  // Rows 1 to 5 span the first two stripes, and rows 7 to 10 the last two.
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(rowType, {"key"}, 1, 6),
+       makeRangeLookup(rowType, {"key"}, 7, 11)});
+  // The first row and the number of rows of each request.
+  const std::array<std::pair<vector_size_t, vector_size_t>, 2> requestRows{
+      {{1, 5}, {7, 4}}};
+  // Returns the structs of 'size' maps from row 'offset': the value of each
+  // key, or null where a map lacks the key, and null for a null map.
+  const auto makeStructs = [&](vector_size_t offset, vector_size_t size) {
+    std::vector<VectorPtr> fields;
+    for (const auto* key : {"a", "b"}) {
+      std::vector<std::optional<int64_t>> values(size);
+      for (vector_size_t row = 0; row < size; ++row) {
+        const auto& map = allMaps[offset + row];
+        if (!map.has_value()) {
+          continue;
+        }
+        for (const auto& [mapKey, value] : map.value()) {
+          if (mapKey == StringView(key)) {
+            values[row] = value;
+          }
+        }
+      }
+      fields.push_back(vectorMaker_->flatVectorNullable<int64_t>(values));
+    }
+    fields.push_back(vectorMaker_->flatVectorNullable<int64_t>(
+        std::vector<std::optional<int64_t>>(size)));
+    auto structs = vectorMaker_->rowVector({"a", "b", "c"}, fields);
+    for (vector_size_t row = 0; row < size; ++row) {
+      if (!allMaps[offset + row].has_value()) {
+        structs->setNull(row, true);
+      }
+    }
+    return structs;
+  };
+  const auto structType =
+      ROW("features", ROW({"a", "b", "c"}, BIGINT()))->toString();
+  const auto mapType = ROW("features", MAP(VARCHAR(), BIGINT()))->toString();
+
+  // Reads with the struct projector again after the map projector, which
+  // reuses the struct projector's stream reader.
+  for (const bool asStruct : {true, false, true}) {
+    SCOPED_TRACE(fmt::format("asStruct={}", asStruct));
+    auto& projector = asStruct ? *structProjector : *mapProjector;
+
+    const auto result = projectRows(projector, *request, {});
+
+    EXPECT_EQ(
+        result.values->type()->toString(), asStruct ? structType : mapType);
+    ASSERT_EQ(result.responses.size(), requestRows.size());
+    for (size_t i = 0; i < requestRows.size(); ++i) {
+      SCOPED_TRACE(fmt::format("request={}", i));
+      const auto [offset, size] = requestRows[i];
+      const auto& response = result.responses[i];
+      ASSERT_EQ(response.size, size);
+      velox::test::assertEqualVectors(
+          vectorMaker_->rowVector(
+              {"features"},
+              {asStruct ? VectorPtr{makeStructs(offset, size)}
+                        : maps->slice(offset, size)}),
+          result.values->slice(response.offset, response.size));
+    }
+  }
+}
+
+// Repeated reads through one projector must not accumulate retained output:
+// node values reset between reads, so pool usage stays flat instead of
+// growing with every call.
+TEST_P(NimbleIndexProjectorTest, projectRowsReleasesRetainedNodeValues) {
+  constexpr vector_size_t kNumRows{12};
+  const auto rowType =
+      ROW({{"key", BIGINT()}, {"features", MAP(BIGINT(), ARRAY(BIGINT()))}});
+  // Two trait keys with a few events per row, the array-valued flat-map
+  // shape whose nested elements accumulate without the reset.
+  std::vector<int64_t> keys;
+  std::vector<std::vector<int64_t>> elements;
+  for (vector_size_t row = 0; row < kNumRows; ++row) {
+    keys.push_back(7);
+    elements.push_back({row, row + 100});
+    if (row % 3 == 0) {
+      keys.push_back(9);
+      elements.push_back({row * 10});
+    }
+  }
+  std::vector<velox::vector_size_t> offsets{0};
+  for (vector_size_t row = 0; row < kNumRows; ++row) {
+    offsets.push_back(offsets.back() + (row % 3 == 0 ? 2 : 1));
+  }
+  const auto features = vectorMaker_->mapVector(
+      offsets,
+      vectorMaker_->flatVector<int64_t>(keys),
+      vectorMaker_->arrayVector<int64_t>(elements));
+  const auto batch = vectorMaker_->rowVector(
+      {"key", "features"},
+      {vectorMaker_->flatVector<int64_t>(
+           kNumRows, [](auto row) { return static_cast<int64_t>(row); }),
+       features});
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("features[7]");
+  subfields.emplace_back("features[9]");
+  const auto expected =
+      vectorMaker_->rowVector({"features"}, {features->slice(2, 8)});
+  writeData(
+      {batch},
+      {"key"},
+      {{"features", {}}},
+      /*stripeSize=*/1 << 20);
+  auto projector = createProjector(subfields);
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(rowType, {"key"}, 2, 10)});
+  const auto first = projectRows(*projector, *request, {});
+  ASSERT_EQ(first.responses.size(), 1);
+  velox::test::assertEqualVectors(
+      expected,
+      first.values->slice(first.responses[0].offset, first.responses[0].size));
+  const auto bytesAfterFirst = leafPool_->usedBytes();
+  constexpr int kRepeatReads{8};
+  for (int read = 0; read < kRepeatReads; ++read) {
+    const auto repeated = projectRows(*projector, *request, {});
+    ASSERT_EQ(repeated.responses.size(), 1);
+    velox::test::assertEqualVectors(
+        expected,
+        repeated.values->slice(
+            repeated.responses[0].offset, repeated.responses[0].size));
+  }
+  EXPECT_EQ(leafPool_->usedBytes(), bytesAfterFirst);
+}
+
+// Point lookups of neighboring rows return the array values of every flat map
+// key in the right map entries, including null and empty arrays and keys
+// missing from some rows.
+TEST_P(NimbleIndexProjectorTest, projectRowsReadsFlatMapArrayValues) {
+  constexpr vector_size_t kNumRows{16};
+  constexpr int32_t kNumKeys{4};
+  const auto rowType =
+      ROW({{"key", BIGINT()}, {"features", MAP(INTEGER(), ARRAY(BIGINT()))}});
+  // Key k is missing from the rows where (row + k) % 3 is 0, holds an array
+  // of (row + k) % 4 values elsewhere, and is null in row 5 for key 2.
+  std::vector<vector_size_t> offsets;
+  std::vector<int32_t> mapKeys;
+  std::vector<std::optional<std::vector<std::optional<int64_t>>>> mapValues;
+  for (vector_size_t row = 0; row < kNumRows; ++row) {
+    offsets.push_back(static_cast<vector_size_t>(mapKeys.size()));
+    for (int32_t key = 1; key <= kNumKeys; ++key) {
+      if ((row + key) % 3 == 0) {
+        continue;
+      }
+      mapKeys.push_back(key);
+      if (row == 5 && key == 2) {
+        mapValues.emplace_back(std::nullopt);
+        continue;
+      }
+      const int32_t numValues = (row + key) % 4;
+      std::vector<std::optional<int64_t>> values;
+      values.reserve(numValues);
+      for (int32_t i = 0; i < numValues; ++i) {
+        values.emplace_back(row * 100 + key * 10 + i);
+      }
+      mapValues.emplace_back(std::move(values));
+    }
+  }
+  const auto features = vectorMaker_->mapVector(
+      offsets,
+      vectorMaker_->flatVector<int32_t>(mapKeys),
+      vectorMaker_->arrayVectorNullable<int64_t>(mapValues));
+  const auto batch = vectorMaker_->rowVector(
+      {"key", "features"},
+      {vectorMaker_->flatVector<int64_t>(
+           kNumRows, [](auto row) { return static_cast<int64_t>(row); }),
+       features});
+  writeData({batch}, {"key"}, {{"features", {}}}, /*stripeSize=*/1 << 20);
+  std::vector<Subfield> subfields;
+  subfields.reserve(kNumKeys);
+  for (int32_t key = 1; key <= kNumKeys; ++key) {
+    subfields.emplace_back(fmt::format("features[{}]", key));
+  }
+  auto projector = createProjector(subfields);
+
+  const std::vector<int64_t> pointKeys{3, 4, 5, 4, 9};
+  std::vector<velox::serializer::EncodedKeyBounds> lookups;
+  lookups.reserve(pointKeys.size() + 1);
+  for (const auto key : pointKeys) {
+    lookups.push_back(makePointLookup(rowType, {"key"}, key));
+  }
+  lookups.push_back(makeRangeLookup(rowType, {"key"}, 10, 14));
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan(std::move(lookups));
+  const auto result = projectRows(*projector, *request, {});
+
+  const std::vector<vector_size_t> expectedRows{3, 4, 5, 4, 9, 10, 11, 12, 13};
+  auto expectedFeatures = BaseVector::create(
+      features->type(),
+      static_cast<vector_size_t>(expectedRows.size()),
+      leafPool_.get());
+  for (size_t i = 0; i < expectedRows.size(); ++i) {
+    expectedFeatures->copy(
+        features.get(), static_cast<vector_size_t>(i), expectedRows[i], 1);
+  }
+  velox::test::assertEqualVectors(
+      vectorMaker_->rowVector({"features"}, {expectedFeatures}), result.values);
 }
 
 TEST_P(NimbleIndexProjectorTest, preservesStreamRowCountEncoding) {
@@ -2406,12 +4485,11 @@ TEST_P(NimbleIndexProjectorTest, preservesStreamRowCountEncoding) {
     for (const bool sliceStripe : {false, true}) {
       SCOPED_TRACE(fmt::format("sliceStripe={}", sliceStripe));
       auto projector = createProjector(subfields);
-      NimbleIndexProjector::Request request;
-      request.keyBounds = {
-          makeRangeLookup(rowType, {"key"}, kRequestStart, kRequestEnd)};
+      const auto request = index::IndexLookup::LookupRequest::rangeScan(
+          {makeRangeLookup(rowType, {"key"}, kRequestStart, kRequestEnd)});
       NimbleIndexProjector::Options options;
       options.maxOverfetchRowsRatio = sliceStripe ? 0.0 : 1.0;
-      auto result = projector->projectStreams(request, options);
+      auto result = projector->projectStreams(*request, options);
 
       ASSERT_EQ(result.responses.size(), 1);
       ASSERT_EQ(result.responses[0].slices.size(), 1);
@@ -2615,14 +4693,17 @@ TEST_P(NimbleIndexProjectorTest, fuzzesFlatMapPartialStripeProjection) {
         subfields.emplace_back("features[\"sparse\"]");
         subfields.emplace_back("payload");
         auto projector = createProjector(subfields);
-        NimbleIndexProjector::Request request;
+        std::vector<velox::serializer::EncodedKeyBounds> keyBounds;
+        keyBounds.reserve(requestRanges.size());
         for (const auto& requestRange : requestRanges) {
-          request.keyBounds.push_back(makeRangeLookup(
+          keyBounds.push_back(makeRangeLookup(
               rowType, {"key"}, requestRange.startRow, requestRange.endRow));
         }
+        const auto request =
+            index::IndexLookup::LookupRequest::rangeScan(std::move(keyBounds));
         NimbleIndexProjector::Options options;
         options.maxOverfetchRowsRatio = 0.0;
-        auto result = projector->projectStreams(request, options);
+        auto result = projector->projectStreams(*request, options);
 
         ASSERT_EQ(result.responses.size(), requestRanges.size());
         const RowRange packRange{
@@ -2744,12 +4825,19 @@ TEST_P(NimbleIndexProjectorTest, deduplicatedProjectedStreamsReadOnce) {
        vectorMaker_->flatVector<int32_t>(values),
        vectorMaker_->flatVector<int32_t>(values)});
 
-  writeData(
-      {batch},
-      {"key"},
-      {},
-      /*stripeSize=*/1 << 20,
-      /*enableStreamDeduplication=*/true);
+  // Keep encoded bytes deterministic so the writer can alias these streams.
+  WriterOptions writerOptions;
+  writerOptions.encodingSelectionPolicyCreator =
+      [encodingFactory = ManualEncodingSelectionPolicyFactory{
+           {{EncodingType::FixedBitWidth, 1.0f}},
+           /*compressionOptions=*/std::nullopt}](DataType dataType) {
+        return encodingFactory.createPolicy(dataType);
+      };
+  writerOptions.clusterIndexConfig = makeClusterIndexConfig({"key"});
+  writerOptions.enableStreamDeduplication = true;
+  writeBatches({batch}, std::move(writerOptions));
+
+  ASSERT_GT(countDeduplicatedStreams(), 0);
 
   std::vector<Subfield> subfields;
   subfields.emplace_back("dup_a");
@@ -2757,9 +4845,8 @@ TEST_P(NimbleIndexProjectorTest, deduplicatedProjectedStreamsReadOnce) {
   auto projector = createProjector(subfields);
 
   auto bounds = makeRangeLookup(rowType, {"key"}, 0, numRows);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds};
-  auto result = projector->projectStreams(request, {});
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+  auto result = projector->projectStreams(*request, {});
 
   ASSERT_EQ(result.responses.size(), 1);
   ASSERT_EQ(result.responses[0].slices.size(), 1);
@@ -2816,9 +4903,8 @@ TEST_P(NimbleIndexProjectorTest, projectedNullableDataDeserializes) {
   auto projector = createProjector(subfields);
 
   auto bounds = makeRangeLookup(rowType, {"key"}, 10, 30);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds};
-  auto result = projector->projectStreams(request, {});
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+  auto result = projector->projectStreams(*request, {});
 
   ASSERT_EQ(result.responses.size(), 1);
   ASSERT_EQ(result.responses[0].slices.size(), 1);
@@ -2887,18 +4973,18 @@ TEST_P(NimbleIndexProjectorTest, projectedTabletTimestampsDeserialize) {
              {150, 151},
              {123, 260}}) {
       SCOPED_TRACE(fmt::format("keys [{}, {})", startKey, endKey));
-      NimbleIndexProjector::Request request;
-      request.keyBounds = {makeRangeLookup(rowType, {"key"}, startKey, endKey)};
+      const auto request = index::IndexLookup::LookupRequest::rangeScan(
+          {makeRangeLookup(rowType, {"key"}, startKey, endKey)});
       const auto expected =
           makeRows(startKey, static_cast<vector_size_t>(endKey - startKey));
 
-      const auto rows = projectRows(*projector, request, options);
+      const auto rows = projectRows(*projector, *request, options);
       ASSERT_EQ(rows.responses.size(), 1);
       expectVectorRows(
           rows.values->slice(rows.responses[0].offset, rows.responses[0].size),
           expected);
 
-      const auto streams = projector->projectStreams(request, options);
+      const auto streams = projector->projectStreams(*request, options);
       ASSERT_EQ(streams.responses.size(), 1);
       std::vector<folly::IOBuf> owned;
       std::vector<std::string_view> serializedBatches;
@@ -2980,18 +5066,18 @@ TEST_P(NimbleIndexProjectorTest, projectedTabletNullFlatMapsDeserialize) {
          std::vector<std::pair<int64_t, int64_t>>{
              {15, 16}, {130, 140}, {5, 37}, {0, kNumBatches * kRowsPerBatch}}) {
       SCOPED_TRACE(fmt::format("keys [{}, {})", startKey, endKey));
-      NimbleIndexProjector::Request request;
-      request.keyBounds = {makeRangeLookup(rowType, {"key"}, startKey, endKey)};
+      const auto request = index::IndexLookup::LookupRequest::rangeScan(
+          {makeRangeLookup(rowType, {"key"}, startKey, endKey)});
       const auto expected =
           makeRows(startKey, static_cast<vector_size_t>(endKey - startKey));
 
-      const auto rows = projectRows(*projector, request, options);
+      const auto rows = projectRows(*projector, *request, options);
       ASSERT_EQ(rows.responses.size(), 1);
       expectVectorRows(
           rows.values->slice(rows.responses[0].offset, rows.responses[0].size),
           expected);
 
-      const auto streams = projector->projectStreams(request, options);
+      const auto streams = projector->projectStreams(*request, options);
       ASSERT_EQ(streams.responses.size(), 1);
       std::vector<folly::IOBuf> owned;
       std::vector<std::string_view> serializedBatches;
@@ -3057,6 +5143,7 @@ TEST_P(NimbleIndexProjectorTest, projectedDedupStreamsDeserialize) {
       });
   WriterOptions options;
   options.clusterIndexConfig = makeClusterIndexConfig({"key"});
+  options.clusterIndexKeyStreamLayout = GetParam().keyStreamLayout;
   options.dictionaryArrayColumns = {"tags", "features"};
   options.deduplicatedMapColumns = {"scores"};
   options.flatMapColumns.emplace("features", std::set<std::string>{});
@@ -3087,14 +5174,13 @@ TEST_P(NimbleIndexProjectorTest, projectedDedupStreamsDeserialize) {
       projectedRow.childAt(2)->asFlatMap().childAt(0)->kind(),
       Kind::ArrayWithOffsets);
 
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {
-      makeRangeLookup(ROW({"key"}, {BIGINT()}), {"key"}, 2, 6)};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(ROW({"key"}, {BIGINT()}), {"key"}, 2, 6)});
   // The stream slicer cannot slice these kinds, so every slice holds a whole
   // stripe and its header selects the requested rows.
   NimbleIndexProjector::Options projectOptions;
   projectOptions.maxOverfetchRowsRatio = 1.0;
-  const auto result = projector->projectStreams(request, projectOptions);
+  const auto result = projector->projectStreams(*request, projectOptions);
   ASSERT_EQ(result.responses.size(), 1);
   const auto& slices = result.responses[0].slices;
   ASSERT_EQ(slices.size(), 2);
@@ -3119,6 +5205,193 @@ TEST_P(NimbleIndexProjectorTest, projectedDedupStreamsDeserialize) {
       });
   expectVectorRows(
       deserializeProjectedBatches(*projector, serializedBatches), expected);
+}
+
+TEST_P(
+    NimbleIndexProjectorTest,
+    projectedSlidingWindowArrayStreamsDeserialize) {
+  // A column in slidingWindowArrayColumns stores each array as a window over
+  // the elements of its stripe: a per-row offsets stream holds where the
+  // window starts. The rows below slide the window of the row before, and
+  // features holds such arrays under its flat-map keys.
+  auto batch = vectorMaker_->rowVector(
+      {"key", "events", "features"},
+      {
+          vectorMaker_->flatVector<int64_t>({0, 1, 2, 3, 4, 5, 6, 7}),
+          vectorMaker_->arrayVectorNullable<int64_t>({
+              std::vector<std::optional<int64_t>>{1, 2, 3},
+              std::vector<std::optional<int64_t>>{2, 3, 4},
+              std::vector<std::optional<int64_t>>{3, 4},
+              std::vector<std::optional<int64_t>>{3, 4, 5, 6},
+              std::nullopt,
+              std::vector<std::optional<int64_t>>{},
+              std::vector<std::optional<int64_t>>{7, 8},
+              std::vector<std::optional<int64_t>>{8, 9},
+          }),
+          vectorMaker_->mapVector(
+              {0, 2, 4, 6, 8, 10, 12, 14},
+              vectorMaker_->flatVector<int32_t>(
+                  {1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2}),
+              vectorMaker_->arrayVector<int64_t>({
+                  {10, 11},
+                  {20},
+                  {11, 12},
+                  {20, 21},
+                  {12, 13},
+                  {21},
+                  {13},
+                  {21, 22},
+                  {14, 15},
+                  {22},
+                  {15, 16},
+                  {22, 23},
+                  {16},
+                  {23},
+                  {16, 17},
+                  {23, 24},
+              })),
+      });
+  WriterOptions options;
+  options.clusterIndexConfig = makeClusterIndexConfig({"key"});
+  options.clusterIndexKeyStreamLayout = GetParam().keyStreamLayout;
+  options.slidingWindowArrayColumns = {"events", "features"};
+  options.flatMapColumns.emplace("features", std::set<std::string>{});
+  // Ends a stripe after every two-row batch. Each stripe numbers its elements
+  // from 0, so the lookup below reads two stripes whose window starts must not
+  // be mixed up.
+  options.flushPolicyFactory = [] {
+    return std::make_unique<LambdaFlushPolicy>(
+        /*shouldFlush=*/[](const StripeProgress&) { return true; });
+  };
+  std::vector<RowVectorPtr> batches;
+  for (vector_size_t row = 0; row < batch->size(); row += 2) {
+    batches.push_back(
+        std::dynamic_pointer_cast<RowVector>(batch->slice(row, 2)));
+  }
+  writeBatches(batches, std::move(options));
+
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("events");
+  subfields.emplace_back("features[1]");
+  subfields.emplace_back("features[2]");
+  auto projector = createProjector(subfields);
+  const auto& projectedRow = projector->projectedNimbleType()->asRow();
+  ASSERT_EQ(projectedRow.childAt(0)->kind(), Kind::SlidingWindowArray);
+  ASSERT_EQ(
+      projectedRow.childAt(1)->asFlatMap().childAt(0)->kind(),
+      Kind::SlidingWindowArray);
+
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(ROW({"key"}, {BIGINT()}), {"key"}, 2, 6)});
+  // The stream slicer cannot slice this kind, so every slice holds a whole
+  // stripe and its header selects the requested rows.
+  NimbleIndexProjector::Options projectOptions;
+  projectOptions.maxOverfetchRowsRatio = 1.0;
+  const auto result = projector->projectStreams(*request, projectOptions);
+  ASSERT_EQ(result.responses.size(), 1);
+  const auto& slices = result.responses[0].slices;
+  ASSERT_EQ(slices.size(), 2);
+  std::vector<folly::IOBuf> owned;
+  std::vector<std::string_view> serializedBatches;
+  owned.reserve(slices.size());
+  for (const auto& slice : slices) {
+    // The projector asks for each stripe to be decoded on its own.
+    EXPECT_TRUE(readEmbeddedTabletChunkHeader(slice).requiredBarrier);
+    owned.push_back(coalesceChunkSlice(slice));
+    serializedBatches.emplace_back(
+        reinterpret_cast<const char*>(owned.back().data()),
+        owned.back().length());
+  }
+
+  const auto expected = vectorMaker_->rowVector(
+      {"events", "features"},
+      {
+          batch->childAt(1)->slice(2, 4),
+          batch->childAt(2)->slice(2, 4),
+      });
+  expectVectorRows(
+      deserializeProjectedBatches(*projector, serializedBatches), expected);
+}
+
+TEST_P(NimbleIndexProjectorTest, projectsSlidingWindowArrayRows) {
+  // Decoded lookups read SlidingWindowArray columns through StreamReader. The
+  // lookups below read three stripes into one output, so the rows of each
+  // stripe go after those of the stripes before it. features holds such
+  // arrays under its flat-map keys, and row 4 has no key 2.
+  auto batch = vectorMaker_->rowVector(
+      {"key", "events", "features"},
+      {
+          vectorMaker_->flatVector<int64_t>({0, 1, 2, 3, 4, 5}),
+          vectorMaker_->arrayVectorNullable<int64_t>({
+              std::vector<std::optional<int64_t>>{1, 2, 3},
+              std::vector<std::optional<int64_t>>{2, 3, 4},
+              std::nullopt,
+              std::vector<std::optional<int64_t>>{},
+              std::vector<std::optional<int64_t>>{5, 6},
+              std::vector<std::optional<int64_t>>{6, 7},
+          }),
+          vectorMaker_->mapVector(
+              {0, 2, 4, 6, 8, 9},
+              vectorMaker_->flatVector<int32_t>(
+                  {1, 2, 1, 2, 1, 2, 1, 2, 1, 1, 2}),
+              vectorMaker_->arrayVector<int64_t>({
+                  {10, 11},
+                  {20},
+                  {11, 12},
+                  {20, 21},
+                  {12},
+                  {21},
+                  {12, 13},
+                  {22},
+                  {14},
+                  {14, 15},
+                  {22, 23},
+              })),
+      });
+  WriterOptions options;
+  options.clusterIndexConfig = makeClusterIndexConfig({"key"});
+  options.clusterIndexKeyStreamLayout = GetParam().keyStreamLayout;
+  options.slidingWindowArrayColumns = {"events", "features"};
+  options.flatMapColumns.emplace("features", std::set<std::string>{});
+  // Ends a stripe after every two-row batch.
+  options.flushPolicyFactory = [] {
+    return std::make_unique<LambdaFlushPolicy>(
+        /*shouldFlush=*/[](const StripeProgress&) { return true; });
+  };
+  std::vector<RowVectorPtr> batches;
+  for (vector_size_t row = 0; row < batch->size(); row += 2) {
+    batches.push_back(
+        std::dynamic_pointer_cast<RowVector>(batch->slice(row, 2)));
+  }
+  writeBatches(batches, std::move(options));
+
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("events");
+  subfields.emplace_back("features[1]");
+  subfields.emplace_back("features[2]");
+  auto projector = createProjector(subfields);
+  const auto& projectedRow = projector->projectedNimbleType()->asRow();
+  ASSERT_EQ(projectedRow.childAt(0)->kind(), Kind::SlidingWindowArray);
+  ASSERT_EQ(
+      projectedRow.childAt(1)->asFlatMap().childAt(0)->kind(),
+      Kind::SlidingWindowArray);
+  const auto keyType = ROW({"key"}, {BIGINT()});
+  // Key 1 is in the first stripe, and keys 3 to 5 span the last two.
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({
+      makePointLookup(keyType, {"key"}, 1),
+      makeRangeLookup(keyType, {"key"}, 3, 6),
+  });
+
+  const auto result = projectRows(*projector, *request, {});
+
+  const auto projected = vectorMaker_->rowVector(
+      {"events", "features"}, {batch->childAt(1), batch->childAt(2)});
+  auto expected = BaseVector::create(projected->type(), 4, leafPool_.get());
+  expected->copy(
+      projected.get(), /*targetIndex=*/0, /*sourceIndex=*/1, /*count=*/1);
+  expected->copy(
+      projected.get(), /*targetIndex=*/1, /*sourceIndex=*/3, /*count=*/3);
+  expectVectorRows(result.values, expected);
 }
 
 TEST_P(NimbleIndexProjectorTest, projectedTabletNullBarrierFlag) {
@@ -3212,9 +5485,9 @@ TEST_P(NimbleIndexProjectorTest, projectedTabletNullBarrierFlag) {
         subfields.emplace_back(std::string{subfield});
         auto projector = createProjector(subfields);
         auto bounds = makeRangeLookup(rowType, {"key"}, 0, kRows);
-        NimbleIndexProjector::Request request;
-        request.keyBounds = {bounds};
-        auto result = projector->projectStreams(request, {});
+        const auto request =
+            index::IndexLookup::LookupRequest::rangeScan({bounds});
+        auto result = projector->projectStreams(*request, {});
 
         ASSERT_EQ(result.responses.size(), 1);
         ASSERT_EQ(result.responses[0].slices.size(), 1);
@@ -3341,9 +5614,9 @@ TEST_P(
     tabletWriter->writeStripe(kRowsPerBatch, std::move(streams));
   }
 
-  const auto schema =
-      SchemaReader::getSchema(serializer.schemaBuilder().schemaNodes());
-  SchemaSerializer schemaSerializer;
+  const auto schema = SchemaReader::getSchema(
+      serializer.schemaBuilder().schemaNodes(), leafPool_.get());
+  SchemaSerializer schemaSerializer{leafPool_.get()};
   tabletWriter->writeOptionalSection(
       std::string{kSchemaSection}, schemaSerializer.serialize(*schema));
   tabletWriter->writeOptionalSection(
@@ -3369,11 +5642,11 @@ TEST_P(
   EXPECT_EQ(
       projectedMap.groupAt(0).groupKeys, (std::vector<std::string>{"1", "2"}));
 
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {makeRangeLookup(rowType, {"key"}, 1, 3)};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(rowType, {"key"}, 1, 3)});
   NimbleIndexProjector::Options options;
   options.maxOverfetchRowsRatio = 0;
-  auto result = projector->projectStreams(request, options);
+  auto result = projector->projectStreams(*request, options);
 
   ASSERT_EQ(result.responses.size(), 1);
   ASSERT_EQ(result.responses[0].slices.size(), batches.size());
@@ -3423,7 +5696,7 @@ TEST_P(
     EXPECT_EQ(absentMap.groupAt(0).groupId, HybridFlatMap::kDefaultGroupId);
     EXPECT_TRUE(absentMap.groupAt(0).groupKeys.empty());
 
-    auto absentResult = absentProjector->projectStreams(request, options);
+    auto absentResult = absentProjector->projectStreams(*request, options);
     ASSERT_EQ(absentResult.responses.size(), 1);
     ASSERT_EQ(absentResult.responses[0].slices.size(), batches.size());
     std::vector<folly::IOBuf> absentOwned;
@@ -3458,7 +5731,7 @@ TEST_P(
     std::vector<Subfield> absentOnlySubfields;
     absentOnlySubfields.emplace_back("features[42]");
     auto absentOnlyResult =
-        createProjector(absentOnlySubfields)->projectStreams(request, options);
+        createProjector(absentOnlySubfields)->projectStreams(*request, options);
     ASSERT_EQ(absentOnlyResult.responses.size(), 1);
     EXPECT_TRUE(absentOnlyResult.responses[0].slices.empty());
   }
@@ -3505,9 +5778,8 @@ TEST_P(
   subfields.emplace_back("nested.score");
   auto projector = createProjector(subfields);
   auto bounds = makeRangeLookup(rowType, {"key"}, 0, 15);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds};
-  auto result = projector->projectStreams(request, {});
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+  auto result = projector->projectStreams(*request, {});
 
   ASSERT_EQ(result.responses.size(), 1);
   ASSERT_EQ(result.responses[0].slices.size(), 3);
@@ -3581,9 +5853,8 @@ TEST_P(
   subfields.emplace_back("kept");
   auto projector = createProjector(subfields);
   auto bounds = makeRangeLookup(rowType, {"key"}, 0, kRows);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds};
-  auto result = projector->projectStreams(request, {});
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+  auto result = projector->projectStreams(*request, {});
 
   ASSERT_EQ(result.responses.size(), 1);
   ASSERT_EQ(result.responses[0].slices.size(), 1);
@@ -3991,9 +6262,8 @@ TEST_P(NimbleIndexProjectorTest, projectedComplexNullFuzzer) {
 
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, kRows);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
-    auto result = projector->projectStreams(request, {});
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+    auto result = projector->projectStreams(*request, {});
 
     ASSERT_EQ(result.responses.size(), 1);
     ASSERT_EQ(result.responses[0].slices.size(), kNumBatches);
@@ -4072,9 +6342,9 @@ TEST_P(NimbleIndexProjectorTest, projectedComplexNullFuzzer) {
     subfields.emplace_back("value");                                           \
     auto projector = createProjector(subfields);                               \
     auto bounds = makeRangeLookup(rowType, {"key"}, (lowerKey_), (upperKey_)); \
-    NimbleIndexProjector::Request request;                                     \
-    request.keyBounds = {bounds};                                              \
-    auto result = projector->projectStreams(request, {});                      \
+    const auto request =                                                       \
+        index::IndexLookup::LookupRequest::rangeScan({bounds});                \
+    auto result = projector->projectStreams(*request, {});                     \
     ASSERT_EQ(result.responses[0].slices.size(), 1);                           \
     const auto expectedOffset = static_cast<size_t>(lowerKey_);                \
     const auto expectedEnd = static_cast<size_t>(upperKey_);                   \
@@ -4146,9 +6416,8 @@ TEST_P(NimbleIndexProjectorTest, deserializerRowRangeOnBarrierWindowedSlice) {
   subfields.emplace_back("s");
   auto projector = createProjector(subfields);
   auto bounds = makeRangeLookup(rowType, {"key"}, kWindowStart, kWindowEnd);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds};
-  auto result = projector->projectStreams(request, {});
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+  auto result = projector->projectStreams(*request, {});
   ASSERT_EQ(result.responses[0].slices.size(), 1);
   const auto& slice = result.responses[0].slices[0];
   const auto header = readEmbeddedTabletChunkHeader(slice);
@@ -4255,9 +6524,8 @@ TEST_P(NimbleIndexProjectorTest, deserializerMultiBatchWithRowRange) {
   auto projector = createProjector(subfields);
 
   auto bounds = makeRangeLookup(rowType, {"key"}, 10, 40);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds};
-  auto result = projector->projectStreams(request, {});
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+  auto result = projector->projectStreams(*request, {});
   ASSERT_EQ(result.responses[0].slices.size(), 1);
 
   auto coalesced = result.responses[0].slices[0].cloneCoalescedAsValue();
@@ -4310,14 +6578,13 @@ TEST_P(NimbleIndexProjectorTest, deserializerMultiBatchMixedRanges) {
 
   // One projector call with four independent range requests; each produces
   // its own chunk slice (one per request × stripe intersection).
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({
       makeRangeLookup(rowType, {"key"}, 0, 20),
       makeRangeLookup(rowType, {"key"}, 30, 50),
       makeRangeLookup(rowType, {"key"}, 80, 100),
       makeRangeLookup(rowType, {"key"}, 0, 100),
-  };
-  auto result = projector->projectStreams(request, {});
+  });
+  auto result = projector->projectStreams(*request, {});
   ASSERT_EQ(result.responses.size(), 4);
 
   // Coalesce each response's chunk slice into a contiguous buffer the
@@ -4395,9 +6662,8 @@ TEST_P(NimbleIndexProjectorTest, deserializerMultiBatchMixedVersions) {
 
   // kTablet batch: range [10, 40) = 30 rows.
   auto bounds = makeRangeLookup(rowType, {"key"}, 10, 40);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds};
-  auto result = projector->projectStreams(request, {});
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+  auto result = projector->projectStreams(*request, {});
   ASSERT_EQ(result.responses[0].slices.size(), 1u);
   auto tabletOwned = result.responses[0].slices[0].cloneCoalescedAsValue();
 
@@ -4478,21 +6744,23 @@ TEST_P(NimbleIndexProjectorTest, stats) {
   std::vector<Subfield> subs;
   subs.emplace_back("value");
 
-  // Empty request should throw.
+  // Point lookup request should throw.
   {
     auto proj = createProjector(subs);
-    NimbleIndexProjector::Request request;
-    NIMBLE_ASSERT_THROW(
-        proj->projectStreams(request, {}), "keyBounds must not be empty");
+    auto bounds = makePointLookup(rowType, {"key"}, 15);
+    const auto request = index::IndexLookup::LookupRequest::pointLookup(
+        {bounds.lowerKey.value()});
+    NIMBLE_ASSERT_USER_THROW(
+        proj->projectStreams(*request, {}),
+        "Projection requires a range-scan request");
   }
 
   // Single point lookup: key=15 is in stripe 1 (rows 10..19).
   {
     auto proj = createProjector(subs);
     auto bounds = makePointLookup(rowType, {"key"}, 15);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
-    proj->projectStreams(request, {});
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+    proj->projectStreams(*request, {});
 
     EXPECT_EQ(proj->stats().numReadStripes, 1);
     EXPECT_EQ(proj->stats().numReadRows, rowsPerBatch);
@@ -4515,9 +6783,9 @@ TEST_P(NimbleIndexProjectorTest, stats) {
     auto proj = createProjector(subs);
     auto bounds0 = makePointLookup(rowType, {"key"}, 0);
     auto bounds1 = makePointLookup(rowType, {"key"}, numRows - 1);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds0, bounds1};
-    proj->projectStreams(request, {});
+    const auto request =
+        index::IndexLookup::LookupRequest::rangeScan({bounds0, bounds1});
+    proj->projectStreams(*request, {});
 
     EXPECT_EQ(proj->stats().numReadStripes, 2);
     EXPECT_EQ(
@@ -4532,9 +6800,8 @@ TEST_P(NimbleIndexProjectorTest, stats) {
   {
     auto proj = createProjector(subs);
     auto bounds = makePointLookup(rowType, {"key"}, numRows + 1'000);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
-    proj->projectStreams(request, {});
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+    proj->projectStreams(*request, {});
 
     EXPECT_EQ(proj->stats().numReadStripes, 0);
     EXPECT_EQ(proj->stats().numReadRows, 0);
@@ -4555,15 +6822,16 @@ DEBUG_ONLY_TEST_P(NimbleIndexProjectorTest, statsDuringProjection) {
     }
   });
 
-  // The cluster index reads its key chunk through a DirectDataInput too. One
-  // projection up front decodes it in the cached tablet that every projector
-  // below shares, so the stripe load is the only allocation the hook sees.
+  // Without a co-load, the cluster index reads its key chunk through a
+  // DirectDataInput too. One projection up front decodes it in the cached
+  // tablet that every projector below shares, so the stripe load is the only
+  // allocation the hook sees.
   {
     std::vector<Subfield> subfields;
     subfields.emplace_back("value");
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {makeRangeLookup(rowType, {"key"}, 0, kNumRows)};
-    createProjector(subfields)->projectStreams(request, {});
+    const auto request = index::IndexLookup::LookupRequest::rangeScan(
+        {makeRangeLookup(rowType, {"key"}, 0, kNumRows)});
+    createProjector(subfields)->projectStreams(*request, {});
   }
 
   for (const std::string_view method :
@@ -4572,8 +6840,8 @@ DEBUG_ONLY_TEST_P(NimbleIndexProjectorTest, statsDuringProjection) {
     std::vector<Subfield> subfields;
     subfields.emplace_back("value");
     auto projector = createProjector(subfields);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {makeRangeLookup(rowType, {"key"}, 0, kNumRows)};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan(
+        {makeRangeLookup(rowType, {"key"}, 0, kNumRows)});
     std::promise<void> loadStarted;
     auto loading = loadStarted.get_future();
     std::promise<void> continueLoad;
@@ -4606,9 +6874,9 @@ DEBUG_ONLY_TEST_P(NimbleIndexProjectorTest, statsDuringProjection) {
         }));
     projectionTask = std::async(std::launch::async, [&] {
       if (method == "projectStreams") {
-        projector->projectStreams(request, {});
+        projector->projectStreams(*request, {});
       } else if (method == "co_projectRows") {
-        folly::coro::blockingWait(projector->co_projectRows(request, {}));
+        folly::coro::blockingWait(projector->co_projectRows(*request, {}));
       } else {
         projector->loadStripeStreams(0, 1);
       }
@@ -4625,8 +6893,18 @@ DEBUG_ONLY_TEST_P(NimbleIndexProjectorTest, statsDuringProjection) {
     ASSERT_EQ(
         statsTask.wait_for(std::chrono::seconds{5}), std::future_status::ready);
     const auto partialStats = statsTask.get();
+    // A projection of a file that stores its key chunks in stripes co-loads
+    // the stripe streams with the key streams, after picking the stripes to
+    // load, which counts as preparing, and before planning them.
+    const bool coLoad =
+        GetParam().keyStreamLayout == index::KeyStreamLayout::kStripe &&
+        method != "loadStripeStreams";
     EXPECT_EQ(partialStats.numReadStripes, 0);
-    EXPECT_GT(partialStats.numPlannedBytes, 0);
+    if (coLoad) {
+      EXPECT_EQ(partialStats.numPlannedBytes, 0);
+    } else {
+      EXPECT_GT(partialStats.numPlannedBytes, 0);
+    }
     EXPECT_EQ(partialStats.prepareTiming.count, 1);
     EXPECT_EQ(partialStats.scanTiming.count, 0);
     release();
@@ -4635,7 +6913,7 @@ DEBUG_ONLY_TEST_P(NimbleIndexProjectorTest, statsDuringProjection) {
     EXPECT_EQ(stats.numReadStripes, 1);
     EXPECT_EQ(stats.numReadRows, kNumRows);
     EXPECT_EQ(stats.numProjectedRows, kNumRows);
-    EXPECT_EQ(stats.prepareTiming.count, 1);
+    EXPECT_EQ(stats.prepareTiming.count, coLoad ? 2 : 1);
     EXPECT_EQ(stats.scanTiming.count, 1);
     EXPECT_EQ(stats.projectionTiming.count, 1);
   }
@@ -4730,9 +7008,9 @@ TEST_P(NimbleIndexProjectorTest, localReadModeStats) {
         subfields, makeFileHandle(dataReadFile, fileName));
     const auto fileBytesBeforeProject = dataReadFile->bytesRead();
 
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {makeRangeLookup(rowType, {"key"}, 0, numRows)};
-    auto result = projector->projectStreams(request, {});
+    const auto request = index::IndexLookup::LookupRequest::rangeScan(
+        {makeRangeLookup(rowType, {"key"}, 0, numRows)});
+    auto result = projector->projectStreams(*request, {});
 
     ASSERT_EQ(result.responses.size(), 1);
     ASSERT_EQ(result.responses[0].slices.size(), numBatches);
@@ -4805,18 +7083,22 @@ TEST_P(NimbleIndexProjectorTest, localReadModeStats) {
 TEST_P(NimbleIndexProjectorTest, statsToString) {
   NimbleIndexProjector::Stats stats;
   stats.numReadStripes = 3;
+  stats.numLoadedStripes = 5;
   stats.numSlicedStripes = 1;
   stats.numReadRows = 1'000;
   stats.numProjectedRows = 800;
   stats.numOutputBytes = 8'192;
   stats.numPlannedBytes = 16'384;
   stats.numMaxBytesTruncations = 2;
+  stats.numKeyStreamCoLoads = 4;
+  stats.numReusedFlatMapKeyNodes = 6;
   EXPECT_EQ(
       stats.toString(),
-      "Stats(numReadStripes=3, numSlicedStripes=1, "
+      "Stats(numReadStripes=3, numLoadedStripes=5, numSlicedStripes=1, "
       "slicedStripePct=33.33%, numReadRows=1000, numProjectedRows=800, "
       "numOutputBytes=8.00KB, numPlannedBytes=16.00KB, "
       "numMaxBytesTruncations=2, "
+      "numKeyStreamCoLoads=4, numReusedFlatMapKeyNodes=6, "
       "lookupTiming=[count: 0, wallTime: 0ns, cpuTime: 0ns], "
       "prepareTiming=[count: 0, wallTime: 0ns, cpuTime: 0ns], "
       "scanTiming=[count: 0, wallTime: 0ns, cpuTime: 0ns], "
@@ -4865,9 +7147,9 @@ TEST_P(NimbleIndexProjectorTest, flatMapProjection) {
 
   // Point lookup for key=50 (row index 5).
   auto pointBounds = makePointLookup(rowType, {"key"}, 50);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {pointBounds};
-  auto result = projector->projectStreams(request, {});
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan({pointBounds});
+  auto result = projector->projectStreams(*request, {});
 
   ASSERT_EQ(result.responses.size(), 1);
   const auto& response = result.responses[0];
@@ -4965,9 +7247,8 @@ TEST_P(NimbleIndexProjectorTest, flatMapProjectionWithNarrowRowRange) {
 
   // Range [50, 100) → rows 5..9 (5 rows).
   auto bounds = makeRangeLookup(rowType, {"key"}, 50, 100);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds};
-  auto result = projector->projectStreams(request, {});
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+  auto result = projector->projectStreams(*request, {});
   ASSERT_EQ(result.responses.size(), 1);
   ASSERT_EQ(result.responses[0].slices.size(), 1u);
 
@@ -5104,9 +7385,8 @@ TEST_P(NimbleIndexProjectorTest, flatMapProjectionWithInterleavedMissingKeys) {
 
   auto bounds = makeRangeLookup(
       rowType, {"key"}, 0, static_cast<int64_t>(expectedRows.size()));
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds};
-  auto result = projector->projectStreams(request, {});
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+  auto result = projector->projectStreams(*request, {});
 
   ASSERT_EQ(result.responses.size(), 1);
   ASSERT_EQ(result.responses[0].slices.size(), keysByBatch.size());
@@ -5240,9 +7520,9 @@ TEST_P(NimbleIndexProjectorTest, flatMapKeyProjectionSchemaComparison) {
 
   // Verify schema decodes the projected data correctly.
   auto pointBounds = makePointLookup(rowType, {"key"}, 50);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {pointBounds};
-  auto result = projector->projectStreams(request, {});
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan({pointBounds});
+  auto result = projector->projectStreams(*request, {});
 
   ASSERT_EQ(result.responses.size(), 1);
   ASSERT_FALSE(result.responses[0].slices.empty());
@@ -5298,9 +7578,9 @@ TEST_P(NimbleIndexProjectorTest, flatMapIntKeyProjection) {
 
   // Point lookup for key=50 (row index 5).
   auto pointBounds = makePointLookup(rowType, {"key"}, 50);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {pointBounds};
-  auto result = projector->projectStreams(request, {});
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan({pointBounds});
+  auto result = projector->projectStreams(*request, {});
 
   ASSERT_EQ(result.responses.size(), 1);
   const auto& response = result.responses[0];
@@ -5415,9 +7695,9 @@ TEST_P(NimbleIndexProjectorTest, flatMapMissingKeys) {
     // present in the decoded MapVector entries (gap-fill renders their inMap
     // as all-false, producing no key entry).
     auto pointBounds = makePointLookup(rowType, {"key"}, 50);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {pointBounds};
-    auto result = projector->projectStreams(request, {});
+    const auto request =
+        index::IndexLookup::LookupRequest::rangeScan({pointBounds});
+    auto result = projector->projectStreams(*request, {});
     ASSERT_EQ(result.responses.size(), 1);
     ASSERT_FALSE(result.responses[0].slices.empty());
 
@@ -5515,9 +7795,8 @@ TEST_P(NimbleIndexProjectorTest, flatMapMissingKeyDeserializesAsNullField) {
   auto projector = createProjector(subfields);
 
   auto bounds = makeRangeLookup(rowType, {"key"}, 10, 20);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds};
-  auto result = projector->projectStreams(request, {});
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+  auto result = projector->projectStreams(*request, {});
 
   ASSERT_EQ(result.responses.size(), 1);
   ASSERT_EQ(result.responses[0].slices.size(), 1);
@@ -5605,6 +7884,7 @@ TEST_P(NimbleIndexProjectorTest, featureReorderingStorageReads) {
             .withEnforceKeyOrder(true)
             .withNoDuplicateKey(true)
             .build();
+    options.clusterIndexKeyStreamLayout = GetParam().keyStreamLayout;
 
     if (enableReordering) {
       // Ordinal 1 = "features" column (after "key").
@@ -5649,6 +7929,7 @@ TEST_P(NimbleIndexProjectorTest, featureReorderingStorageReads) {
         *tabletReaderCache_,
         fileHandle,
         subfields,
+        /*readFlatMapFieldAsStruct=*/{},
         /*blockCache=*/nullptr,
         readerOptions);
   };
@@ -5739,9 +8020,8 @@ TEST_P(NimbleIndexProjectorTest, featureReorderingStorageReads) {
 
     // Point lookup for key in the middle.
     auto bounds = makePointLookup(rowType, {"key"}, numRows / 2);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
-    auto result = projector->projectStreams(request, {});
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+    auto result = projector->projectStreams(*request, {});
 
     ASSERT_EQ(result.responses.size(), 1);
     ASSERT_FALSE(result.responses[0].slices.empty());
@@ -5794,9 +8074,8 @@ TEST_P(NimbleIndexProjectorTest, readGapTracking) {
     auto projector = createProjector(subfields);
 
     auto bounds = makePointLookup(rowType, {"key"}, numRows / 2);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
-    projector->projectStreams(request, {});
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+    projector->projectStreams(*request, {});
 
     EXPECT_GT(dataIoStats_->readGap().count(), 0)
         << "Projecting non-adjacent columns should produce gaps";
@@ -5804,7 +8083,10 @@ TEST_P(NimbleIndexProjectorTest, readGapTracking) {
   }
 
   // Project all value columns. All-true root null streams are omitted, so the
-  // projected value streams are physically contiguous.
+  // projected value streams are physically contiguous. A file that stores its
+  // key chunks in stripes has each stripe's key stream first, which the stream
+  // of the key column separates from the value streams, and the co-load reads
+  // it with them.
   {
     std::vector<Subfield> subfields;
     subfields.emplace_back("a");
@@ -5815,12 +8097,13 @@ TEST_P(NimbleIndexProjectorTest, readGapTracking) {
     auto projector = createProjector(subfields);
 
     auto bounds = makePointLookup(rowType, {"key"}, numRows / 2);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
-    projector->projectStreams(request, {});
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+    projector->projectStreams(*request, {});
 
-    EXPECT_EQ(dataIoStats_->readGap().count(), 0)
-        << "Projecting all value columns should not produce gaps";
+    EXPECT_EQ(
+        dataIoStats_->readGap().count(),
+        GetParam().keyStreamLayout == index::KeyStreamLayout::kStripe ? 1 : 0)
+        << "Projecting all value columns should produce no gap between them";
   }
 }
 
@@ -5837,12 +8120,11 @@ TEST_P(NimbleIndexProjectorTest, resumeKeyOnTruncation) {
   // at stripe boundaries and each stripe has 100 rows, the first stripe
   // (100 rows) exceeds the limit but is fully included.
   auto bounds = makeRangeLookup(rowType, {"key"}, 0, 500);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
   NimbleIndexProjector::Options options;
   options.maxRows = 50;
   options.needResumeKey = true;
-  auto result = projector->projectStreams(request, options);
+  auto result = projector->projectStreams(*request, options);
 
   ASSERT_EQ(result.responses.size(), 1);
   const auto& response = result.responses[0];
@@ -5882,9 +8164,8 @@ TEST_P(NimbleIndexProjectorTest, resumeKeyNotSetWithoutTruncation) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 50);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
-    auto result = projector->projectStreams(request, {});
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+    auto result = projector->projectStreams(*request, {});
     ASSERT_EQ(result.responses.size(), 1);
     EXPECT_FALSE(result.responses[0].resumeKey.has_value());
   }
@@ -5893,11 +8174,10 @@ TEST_P(NimbleIndexProjectorTest, resumeKeyNotSetWithoutTruncation) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 50);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxRows = 10000;
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
     ASSERT_EQ(result.responses.size(), 1);
     EXPECT_FALSE(result.responses[0].resumeKey.has_value());
   }
@@ -5906,11 +8186,10 @@ TEST_P(NimbleIndexProjectorTest, resumeKeyNotSetWithoutTruncation) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makePointLookup(rowType, {"key"}, 50);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxRows = 10;
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
     ASSERT_EQ(result.responses.size(), 1);
     EXPECT_FALSE(result.responses[0].resumeKey.has_value());
   }
@@ -5928,12 +8207,11 @@ TEST_P(NimbleIndexProjectorTest, softLimitAtStripeBoundary) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 500);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxRows = 99;
     options.needResumeKey = true;
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
 
     ASSERT_EQ(result.responses.size(), 1);
     uint64_t totalRows = 0;
@@ -5948,12 +8226,11 @@ TEST_P(NimbleIndexProjectorTest, softLimitAtStripeBoundary) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 500);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxRows = 100;
     options.needResumeKey = true;
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
 
     ASSERT_EQ(result.responses.size(), 1);
     uint64_t totalRows = 0;
@@ -5969,12 +8246,11 @@ TEST_P(NimbleIndexProjectorTest, softLimitAtStripeBoundary) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 500);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxRows = 101;
     options.needResumeKey = true;
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
 
     ASSERT_EQ(result.responses.size(), 1);
     uint64_t totalRows = 0;
@@ -6007,12 +8283,12 @@ TEST_P(NimbleIndexProjectorTest, resumeKeyPagination) {
 
   while (true) {
     auto projector = createProjector(subfields);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {currentBounds};
+    const auto request =
+        index::IndexLookup::LookupRequest::rangeScan({currentBounds});
     NimbleIndexProjector::Options options;
     options.maxRows = maxRows;
     options.needResumeKey = true;
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
 
     ASSERT_EQ(result.responses.size(), 1);
     const auto& response = result.responses[0];
@@ -6055,12 +8331,12 @@ TEST_P(NimbleIndexProjectorTest, maxRowsTotalAcrossRequests) {
   auto bounds0 = makeRangeLookup(rowType, {"key"}, 0, 500);
   auto bounds1 = makeRangeLookup(rowType, {"key"}, 900, 1000);
 
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds0, bounds1};
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan({bounds0, bounds1});
   NimbleIndexProjector::Options options;
   options.maxRows = 50;
   options.needResumeKey = true;
-  auto result = projector->projectStreams(request, options);
+  auto result = projector->projectStreams(*request, options);
 
   ASSERT_EQ(result.responses.size(), 2);
 
@@ -6100,12 +8376,12 @@ TEST_P(NimbleIndexProjectorTest, noResumeKeyWhenRequestFullySatisfied) {
   auto bounds0 = makeRangeLookup(rowType, {"key"}, 0, 100);
   auto bounds1 = makeRangeLookup(rowType, {"key"}, 0, 500);
 
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds0, bounds1};
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan({bounds0, bounds1});
   NimbleIndexProjector::Options options;
   options.maxRows = 100;
   options.needResumeKey = true;
-  auto result = projector->projectStreams(request, options);
+  auto result = projector->projectStreams(*request, options);
 
   ASSERT_EQ(result.responses.size(), 2);
 
@@ -6135,11 +8411,10 @@ TEST_P(NimbleIndexProjectorTest, maxRowsExceedsTotal) {
 
   // maxRows larger than total matching rows — no truncation.
   auto bounds = makeRangeLookup(rowType, {"key"}, 0, 300);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
   NimbleIndexProjector::Options options;
   options.maxRows = 10000;
-  auto result = projector->projectStreams(request, options);
+  auto result = projector->projectStreams(*request, options);
 
   ASSERT_EQ(result.responses.size(), 1);
   uint64_t totalRows = 0;
@@ -6159,11 +8434,10 @@ TEST_P(NimbleIndexProjectorTest, maxRowsZeroMeansUnlimited) {
   auto projector = createProjector(subfields);
 
   auto bounds = makeRangeLookup(rowType, {"key"}, 0, 1000);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
   NimbleIndexProjector::Options options;
   options.maxRows = 0;
-  auto result = projector->projectStreams(request, options);
+  auto result = projector->projectStreams(*request, options);
 
   ASSERT_EQ(result.responses.size(), 1);
   uint64_t totalRows = 0;
@@ -6185,12 +8459,11 @@ TEST_P(NimbleIndexProjectorTest, maxRowsSingleRowStripes) {
 
   // maxRows=3: should process exactly 3 stripes (3 rows).
   auto bounds = makeRangeLookup(rowType, {"key"}, 0, 10);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
   NimbleIndexProjector::Options options;
   options.maxRows = 3;
   options.needResumeKey = true;
-  auto result = projector->projectStreams(request, options);
+  auto result = projector->projectStreams(*request, options);
 
   ASSERT_EQ(result.responses.size(), 1);
   uint64_t totalRows = 0;
@@ -6212,11 +8485,10 @@ TEST_P(NimbleIndexProjectorTest, maxRowsPerRequestClipping) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 500);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxRowsPerRequest = 200;
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
 
     ASSERT_EQ(result.responses.size(), 1);
     EXPECT_FALSE(result.responses[0].resumeKey.has_value());
@@ -6227,11 +8499,10 @@ TEST_P(NimbleIndexProjectorTest, maxRowsPerRequestClipping) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 500);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxRowsPerRequest = 150;
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
 
     ASSERT_EQ(result.responses.size(), 1);
     const auto& response = result.responses[0];
@@ -6257,11 +8528,11 @@ TEST_P(NimbleIndexProjectorTest, maxRowsPerRequestIndependentPruning) {
   auto bounds0 = makeRangeLookup(rowType, {"key"}, 0, 500);
   auto bounds1 = makeRangeLookup(rowType, {"key"}, 200, 800);
 
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds0, bounds1};
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan({bounds0, bounds1});
   NimbleIndexProjector::Options options;
   options.maxRowsPerRequest = 100;
-  auto result = projector->projectStreams(request, options);
+  auto result = projector->projectStreams(*request, options);
 
   ASSERT_EQ(result.responses.size(), 2);
 
@@ -6298,9 +8569,8 @@ TEST_P(NimbleIndexProjectorTest, maxBytesTruncation) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 100);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
-    auto result = projector->projectStreams(request, {});
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+    auto result = projector->projectStreams(*request, {});
     ASSERT_EQ(result.responses[0].slices.size(), 1);
     bytesPerStripe = projector->stats().numOutputBytes;
     ASSERT_GT(bytesPerStripe, 0);
@@ -6310,13 +8580,12 @@ TEST_P(NimbleIndexProjectorTest, maxBytesTruncation) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 500);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxBytes = bytesPerStripe * 2;
     options.needResumeKey = true;
 
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
     ASSERT_EQ(result.responses.size(), 1);
     const auto& response = result.responses[0];
 
@@ -6341,9 +8610,8 @@ TEST_P(NimbleIndexProjectorTest, maxBytesNoTruncation) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 100, 300);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
-    auto result = projector->projectStreams(request, {});
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+    auto result = projector->projectStreams(*request, {});
     ASSERT_EQ(result.responses.size(), 1);
     EXPECT_FALSE(result.responses[0].resumeKey.has_value());
   }
@@ -6352,11 +8620,10 @@ TEST_P(NimbleIndexProjectorTest, maxBytesNoTruncation) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 100, 300);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxBytes = std::numeric_limits<uint64_t>::max();
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
     ASSERT_EQ(result.responses.size(), 1);
     EXPECT_FALSE(result.responses[0].resumeKey.has_value());
   }
@@ -6374,9 +8641,9 @@ TEST_P(NimbleIndexProjectorTest, plannedBytesAndMaxBytesTruncations) {
                            int64_t upperKey,
                            const NimbleIndexProjector::Options& options) {
     auto projector = createProjector(subfields);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {makeRangeLookup(rowType, {"key"}, lowerKey, upperKey)};
-    projector->projectStreams(request, options);
+    const auto request = index::IndexLookup::LookupRequest::rangeScan(
+        {makeRangeLookup(rowType, {"key"}, lowerKey, upperKey)});
+    projector->projectStreams(*request, options);
     return projector->stats();
   };
 
@@ -6434,9 +8701,8 @@ TEST_P(NimbleIndexProjectorTest, maxBytesPagination) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 100);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
-    auto result = projector->projectStreams(request, {});
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+    auto result = projector->projectStreams(*request, {});
     ASSERT_EQ(result.responses[0].slices.size(), 1);
     bytesPerStripe = projector->stats().numOutputBytes;
   }
@@ -6452,13 +8718,13 @@ TEST_P(NimbleIndexProjectorTest, maxBytesPagination) {
     while (iterations < maxIterations) {
       ++iterations;
       auto projector = createProjector(subfields);
-      NimbleIndexProjector::Request request;
-      request.keyBounds = {currentBounds};
+      const auto request =
+          index::IndexLookup::LookupRequest::rangeScan({currentBounds});
       NimbleIndexProjector::Options options;
       options.maxBytes = maxBytes;
       options.needResumeKey = true;
 
-      auto result = projector->projectStreams(request, options);
+      auto result = projector->projectStreams(*request, options);
       EXPECT_EQ(result.responses.size(), 1);
       totalReadRows += projector->stats().numProjectedRows;
 
@@ -6494,9 +8760,8 @@ TEST_P(NimbleIndexProjectorTest, maxBytesAndMaxRowsInteraction) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 100);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
-    auto result = projector->projectStreams(request, {});
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+    auto result = projector->projectStreams(*request, {});
     ASSERT_EQ(result.responses[0].slices.size(), 1);
     bytesPerStripe = projector->stats().numOutputBytes;
   }
@@ -6507,14 +8772,13 @@ TEST_P(NimbleIndexProjectorTest, maxBytesAndMaxRowsInteraction) {
   // Case 1: Global row limit is tighter (50 rows < 3 stripes of bytes).
   {
     auto projector = createProjector(subfields);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxRows = 50;
     options.maxBytes = bytesPerStripe * 3;
     options.needResumeKey = true;
 
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
     ASSERT_EQ(result.responses.size(), 1);
     ASSERT_TRUE(result.responses[0].resumeKey.has_value());
     EXPECT_EQ(projector->stats().numReadStripes, 1);
@@ -6526,14 +8790,13 @@ TEST_P(NimbleIndexProjectorTest, maxBytesAndMaxRowsInteraction) {
   // one extra stripe beyond the serialized-byte budget.
   {
     auto projector = createProjector(subfields);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxRows = 500;
     options.maxBytes = bytesPerStripe;
     options.needResumeKey = true;
 
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
     ASSERT_EQ(result.responses.size(), 1);
     ASSERT_TRUE(result.responses[0].resumeKey.has_value());
     EXPECT_LE(projector->stats().numReadStripes, 2);
@@ -6553,13 +8816,12 @@ TEST_P(NimbleIndexProjectorTest, maxRowsPerRequestAndGlobalMaxRows) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 500);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxRowsPerRequest = 100;
     options.maxRows = 500;
 
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
     ASSERT_EQ(result.responses.size(), 1);
     EXPECT_FALSE(result.responses[0].resumeKey.has_value());
     EXPECT_EQ(projector->stats().numProjectedRows, 100);
@@ -6571,14 +8833,13 @@ TEST_P(NimbleIndexProjectorTest, maxRowsPerRequestAndGlobalMaxRows) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 500);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxRowsPerRequest = 300;
     options.maxRows = 50;
     options.needResumeKey = true;
 
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
     ASSERT_EQ(result.responses.size(), 1);
     EXPECT_TRUE(result.responses[0].resumeKey.has_value());
     EXPECT_EQ(projector->stats().numReadStripes, 1);
@@ -6590,13 +8851,12 @@ TEST_P(NimbleIndexProjectorTest, maxRowsPerRequestAndGlobalMaxRows) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 500);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxRowsPerRequest = 50;
     options.maxRows = 500;
 
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
     ASSERT_EQ(result.responses.size(), 1);
     EXPECT_FALSE(result.responses[0].resumeKey.has_value());
     EXPECT_EQ(projector->stats().numProjectedRows, 50);
@@ -6616,12 +8876,12 @@ TEST_P(NimbleIndexProjectorTest, maxRowsPerRequestStripeAlignedSetsResumeKeys) {
 
   // maxRowsPerRequest=100 lands exactly on the stripe boundary; needResumeKey
   // makes each request resume from the next stripe that still contains it.
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds0, bounds1};
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan({bounds0, bounds1});
   NimbleIndexProjector::Options options;
   options.maxRowsPerRequest = 100;
   options.needResumeKey = true;
-  auto result = projector->projectStreams(request, options);
+  auto result = projector->projectStreams(*request, options);
 
   ASSERT_EQ(result.responses.size(), 2);
   EXPECT_EQ(projector->stats().numReadStripes, 2);
@@ -6650,12 +8910,12 @@ TEST_P(NimbleIndexProjectorTest, maxRowsPerRequestResumeKeyWithStripeGap) {
   auto bounds0 = makeRangeLookup(rowType, {"key"}, 300, 550);
   auto bounds1 = makeRangeLookup(rowType, {"key"}, 900, 1000);
 
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds0, bounds1};
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan({bounds0, bounds1});
   NimbleIndexProjector::Options options;
   options.maxRowsPerRequest = 100;
   options.needResumeKey = true;
-  auto result = projector->projectStreams(request, options);
+  auto result = projector->projectStreams(*request, options);
 
   ASSERT_EQ(result.responses.size(), 2);
   // Only the two stripes each request was capped in get planned; stripes 4-5
@@ -6683,10 +8943,10 @@ TEST_P(NimbleIndexProjectorTest, maxRowsPerRequestResumeKeyWithStripeGap) {
   // returned -- key 400 -- not the start of the stripe that shares request 0's
   // resolved stripe index. Resuming returns the remaining 150 rows.
   auto resumed = createProjector(subfields);
-  NimbleIndexProjector::Request resumeRequest;
-  resumeRequest.keyBounds = {velox::serializer::EncodedKeyBounds{
-      .lowerKey = capped.resumeKey.value(), .upperKey = bounds0.upperKey}};
-  auto resumeResult = resumed->projectStreams(resumeRequest, {});
+  const auto resumeRequest = index::IndexLookup::LookupRequest::rangeScan(
+      {velox::serializer::EncodedKeyBounds{
+          .lowerKey = capped.resumeKey.value(), .upperKey = bounds0.upperKey}});
+  auto resumeResult = resumed->projectStreams(*resumeRequest, {});
 
   ASSERT_EQ(resumeResult.responses.size(), 1);
   uint64_t resumedRows = 0;
@@ -6712,13 +8972,13 @@ TEST_P(NimbleIndexProjectorTest, truncationResumeKeyWithStripeGap) {
   auto bounds1 = makeRangeLookup(rowType, {"key"}, 500, 900);
 
   auto projector = createProjector(subfields);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds0, bounds1};
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan({bounds0, bounds1});
   NimbleIndexProjector::Options options;
   // Soft limit: stripe 0 (100 rows) is under it, stripe 5 crosses it.
   options.maxRows = 150;
   options.needResumeKey = true;
-  auto result = projector->projectStreams(request, options);
+  auto result = projector->projectStreams(*request, options);
 
   ASSERT_EQ(result.responses.size(), 2);
   EXPECT_EQ(projector->stats().numReadStripes, 2);
@@ -6741,12 +9001,13 @@ TEST_P(NimbleIndexProjectorTest, truncationResumeKeyWithStripeGap) {
   // Resuming from that key returns exactly the rows the gap-aware lookup said
   // were left: stripes 6-8, keys 600-899.
   auto resumed = createProjector(subfields);
-  NimbleIndexProjector::Request resumeRequest;
-  resumeRequest.keyBounds = {velox::serializer::EncodedKeyBounds{
-      .lowerKey = truncated.resumeKey.value(), .upperKey = bounds1.upperKey}};
+  const auto resumeRequest = index::IndexLookup::LookupRequest::rangeScan(
+      {velox::serializer::EncodedKeyBounds{
+          .lowerKey = truncated.resumeKey.value(),
+          .upperKey = bounds1.upperKey}});
   NimbleIndexProjector::Options resumeOptions;
   resumeOptions.needResumeKey = true;
-  auto resumeResult = resumed->projectStreams(resumeRequest, resumeOptions);
+  auto resumeResult = resumed->projectStreams(*resumeRequest, resumeOptions);
 
   ASSERT_EQ(resumeResult.responses.size(), 1);
   uint64_t resumedRows = 0;
@@ -6775,13 +9036,13 @@ TEST_P(
   // carries no ranges.
   const auto bounds0 = makeRangeLookup(rowType, {"key"}, 0, 100);
   const auto bounds1 = makeRangeLookup(rowType, {"key"}, 500, 900);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds0, bounds1};
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan({bounds0, bounds1});
   NimbleIndexProjector::Options options;
   // Stripe 0 alone reaches the soft limit, so planning stops before request 1.
   options.maxRows = 100;
   options.needResumeKey = true;
-  const auto result = projector->projectStreams(request, options);
+  const auto result = projector->projectStreams(*request, options);
 
   ASSERT_EQ(result.responses.size(), 2);
   EXPECT_FALSE(result.responses[0].resumeKey.has_value());
@@ -6807,13 +9068,13 @@ TEST_P(
   // Request 0 covers stripe 0 and request 1 covers stripe 1.
   const auto bounds0 = makeRangeLookup(rowType, {"key"}, 0, 100);
   const auto bounds1 = makeRangeLookup(rowType, {"key"}, 100, 200);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds0, bounds1};
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan({bounds0, bounds1});
   NimbleIndexProjector::Options options;
   // Stripe 0 alone reaches the soft limit, so planning stops before request 1.
   options.maxRows = 100;
   options.needResumeKey = true;
-  const auto result = projector->projectStreams(request, options);
+  const auto result = projector->projectStreams(*request, options);
 
   ASSERT_EQ(result.responses.size(), 2);
   EXPECT_FALSE(result.responses[0].resumeKey.has_value());
@@ -6845,15 +9106,14 @@ TEST_P(
 
   // Request 0 spans stripes 0-1 and is cut after stripe 0. Request 1 lies past
   // the last key.
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({
       makeRangeLookup(rowType, {"key"}, 0, 200),
       makeRangeLookup(rowType, {"key"}, 2'000, 2'100),
-  };
+  });
   NimbleIndexProjector::Options options;
   options.maxRows = 100;
   options.needResumeKey = true;
-  const auto result = projector->projectStreams(request, options);
+  const auto result = projector->projectStreams(*request, options);
 
   ASSERT_EQ(result.responses.size(), 2);
   EXPECT_TRUE(result.responses[0].resumeKey.has_value());
@@ -6874,11 +9134,10 @@ TEST_P(NimbleIndexProjectorTest, needResumeKeyGatesResumeKey) {
   // neither the response nor the last slice carries a resume key.
   {
     auto projector = createProjector(subfields);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxRows = 50;
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
     ASSERT_EQ(result.responses.size(), 1);
     const auto& response = result.responses[0];
     ASSERT_FALSE(response.slices.empty());
@@ -6889,12 +9148,11 @@ TEST_P(NimbleIndexProjectorTest, needResumeKeyGatesResumeKey) {
   // Same truncation with needResumeKey set -> resume key present.
   {
     auto projector = createProjector(subfields);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxRows = 50;
     options.needResumeKey = true;
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
     ASSERT_EQ(result.responses.size(), 1);
     EXPECT_TRUE(result.responses[0].resumeKey.has_value());
   }
@@ -6903,11 +9161,10 @@ TEST_P(NimbleIndexProjectorTest, needResumeKeyGatesResumeKey) {
   // request is returned capped with no resume key.
   {
     auto projector = createProjector(subfields);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxRowsPerRequest = 150;
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
     ASSERT_EQ(result.responses.size(), 1);
     EXPECT_FALSE(result.responses[0].resumeKey.has_value());
     EXPECT_EQ(projector->stats().numProjectedRows, 150);
@@ -6916,12 +9173,11 @@ TEST_P(NimbleIndexProjectorTest, needResumeKeyGatesResumeKey) {
   // Same per-request cap with needResumeKey set -> resume key present.
   {
     auto projector = createProjector(subfields);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxRowsPerRequest = 150;
     options.needResumeKey = true;
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
     ASSERT_EQ(result.responses.size(), 1);
     EXPECT_TRUE(result.responses[0].resumeKey.has_value());
     EXPECT_EQ(projector->stats().numProjectedRows, 150);
@@ -6941,12 +9197,11 @@ TEST_P(NimbleIndexProjectorTest, limitsTruncateButEmitNoResumeKeyWhenDisabled) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 500);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxRows = 50;
     options.needResumeKey = false;
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
 
     ASSERT_EQ(result.responses.size(), 1);
     const auto& response = result.responses[0];
@@ -6966,12 +9221,11 @@ TEST_P(NimbleIndexProjectorTest, limitsTruncateButEmitNoResumeKeyWhenDisabled) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 500);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxRowsPerRequest = 150;
     options.needResumeKey = false;
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
 
     ASSERT_EQ(result.responses.size(), 1);
     const auto& response = result.responses[0];
@@ -6988,21 +9242,20 @@ TEST_P(NimbleIndexProjectorTest, limitsTruncateButEmitNoResumeKeyWhenDisabled) {
     {
       auto probe = createProjector(subfields);
       auto bounds = makeRangeLookup(rowType, {"key"}, 0, 100);
-      NimbleIndexProjector::Request request;
-      request.keyBounds = {bounds};
-      auto result = probe->projectStreams(request, {});
+      const auto request =
+          index::IndexLookup::LookupRequest::rangeScan({bounds});
+      auto result = probe->projectStreams(*request, {});
       bytesPerStripe = probe->stats().numOutputBytes;
       ASSERT_GT(bytesPerStripe, 0);
     }
 
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 500);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxBytes = bytesPerStripe * 2;
     options.needResumeKey = false;
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
 
     ASSERT_EQ(result.responses.size(), 1);
     const auto& response = result.responses[0];
@@ -7031,12 +9284,12 @@ TEST_P(NimbleIndexProjectorTest, maxRowsPerRequestResumeKeyPagination) {
   while (pages < 100) {
     ++pages;
     auto projector = createProjector(subfields);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {currentBounds};
+    const auto request =
+        index::IndexLookup::LookupRequest::rangeScan({currentBounds});
     NimbleIndexProjector::Options options;
     options.maxRowsPerRequest = 150;
     options.needResumeKey = true;
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
     ASSERT_EQ(result.responses.size(), 1);
     const auto& response = result.responses[0];
 
@@ -7074,11 +9327,11 @@ TEST_P(
   auto bounds0 = makeRangeLookup(rowType, {"key"}, 0, 300);
   auto bounds1 = makeRangeLookup(rowType, {"key"}, 0, 300);
 
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds0, bounds1};
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan({bounds0, bounds1});
   NimbleIndexProjector::Options options;
   options.maxRowsPerRequest = 150;
-  auto result = projector->projectStreams(request, options);
+  auto result = projector->projectStreams(*request, options);
 
   ASSERT_EQ(result.responses.size(), 2);
   for (int i = 0; i < 2; ++i) {
@@ -7108,11 +9361,10 @@ TEST_P(NimbleIndexProjectorTest, maxRowsPerRequestSingleRow) {
   // maxRowsPerRequest=1: each request gets exactly 1 row, clipped from the
   // first row of the first matching stripe.
   auto bounds = makeRangeLookup(rowType, {"key"}, 0, 500);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
   NimbleIndexProjector::Options options;
   options.maxRowsPerRequest = 1;
-  auto result = projector->projectStreams(request, options);
+  auto result = projector->projectStreams(*request, options);
 
   ASSERT_EQ(result.responses.size(), 1);
   const auto& response = result.responses[0];
@@ -7140,12 +9392,12 @@ TEST_P(NimbleIndexProjectorTest, maxRowsLargeScale) {
     while (pages < 100) {
       ++pages;
       auto projector = createProjector(subfields);
-      NimbleIndexProjector::Request request;
-      request.keyBounds = {currentBounds};
+      const auto request =
+          index::IndexLookup::LookupRequest::rangeScan({currentBounds});
       NimbleIndexProjector::Options options;
       options.maxRows = maxRows;
       options.needResumeKey = true;
-      auto result = projector->projectStreams(request, options);
+      auto result = projector->projectStreams(*request, options);
       EXPECT_EQ(result.responses.size(), 1);
       totalReadRows += projector->stats().numProjectedRows;
       if (!result.responses[0].resumeKey.has_value()) {
@@ -7183,12 +9435,12 @@ TEST_P(NimbleIndexProjectorTest, maxRowsMultiRequestMixedSatisfaction) {
   auto bounds2 = makeRangeLookup(rowType, {"key"}, 0, 500);
   auto bounds3 = makeRangeLookup(rowType, {"key"}, 950, 1000);
 
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds0, bounds1, bounds2, bounds3};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {bounds0, bounds1, bounds2, bounds3});
   NimbleIndexProjector::Options options;
   options.maxRows = 100;
   options.needResumeKey = true;
-  auto result = projector->projectStreams(request, options);
+  auto result = projector->projectStreams(*request, options);
 
   ASSERT_EQ(result.responses.size(), 4);
 
@@ -7223,9 +9475,8 @@ TEST_P(NimbleIndexProjectorTest, maxBytesAndMaxRowsPerRequestInteraction) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 100);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
-    auto result = projector->projectStreams(request, {});
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+    auto result = projector->projectStreams(*request, {});
     ASSERT_EQ(result.responses[0].slices.size(), 1);
     bytesPerStripe = projector->stats().numOutputBytes;
   }
@@ -7235,13 +9486,12 @@ TEST_P(NimbleIndexProjectorTest, maxBytesAndMaxRowsPerRequestInteraction) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 500);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxRowsPerRequest = 150;
     options.maxBytes = bytesPerStripe * 5;
 
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
     ASSERT_EQ(result.responses.size(), 1);
     EXPECT_FALSE(result.responses[0].resumeKey.has_value());
     EXPECT_EQ(projector->stats().numProjectedRows, 150);
@@ -7252,14 +9502,13 @@ TEST_P(NimbleIndexProjectorTest, maxBytesAndMaxRowsPerRequestInteraction) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 500);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
     NimbleIndexProjector::Options options;
     options.maxRowsPerRequest = 300;
     options.maxBytes = bytesPerStripe;
     options.needResumeKey = true;
 
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
     ASSERT_EQ(result.responses.size(), 1);
     EXPECT_TRUE(result.responses[0].resumeKey.has_value());
     EXPECT_LE(projector->stats().numReadStripes, 2);
@@ -7280,9 +9529,8 @@ TEST_P(NimbleIndexProjectorTest, maxBytesLargeScale) {
   {
     auto projector = createProjector(subfields);
     auto bounds = makeRangeLookup(rowType, {"key"}, 0, 200);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {bounds};
-    auto result = projector->projectStreams(request, {});
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+    auto result = projector->projectStreams(*request, {});
     ASSERT_EQ(result.responses[0].slices.size(), 1);
     bytesPerStripe = projector->stats().numOutputBytes;
   }
@@ -7294,12 +9542,12 @@ TEST_P(NimbleIndexProjectorTest, maxBytesLargeScale) {
   while (pages < 100) {
     ++pages;
     auto projector = createProjector(subfields);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {currentBounds};
+    const auto request =
+        index::IndexLookup::LookupRequest::rangeScan({currentBounds});
     NimbleIndexProjector::Options options;
     options.maxBytes = bytesPerStripe * 3;
     options.needResumeKey = true;
-    auto result = projector->projectStreams(request, options);
+    auto result = projector->projectStreams(*request, options);
     EXPECT_EQ(result.responses.size(), 1);
     totalReadRows += projector->stats().numProjectedRows;
     if (!result.responses[0].resumeKey.has_value()) {
@@ -7351,6 +9599,7 @@ TEST_P(NimbleIndexProjectorTest, requiresIoStats) {
     NIMBLE_ASSERT_THROW(
         createProjector(
             subfields,
+            /*coLoadKeyStreams=*/true,
             /*setDataIoStats=*/testCase.setDataIoStats,
             /*setMetadataIoStats=*/testCase.setMetadataIoStats,
             /*setIndexIoStats=*/testCase.setIndexIoStats),
@@ -7492,7 +9741,7 @@ class NimbleIndexProjectorChecksumTest
 
   ProjectionSummary project(
       NimbleIndexProjector& projector,
-      const NimbleIndexProjector::Request& request,
+      const index::IndexLookup::LookupRequest& request,
       const NimbleIndexProjector::Options& options) {
     ProjectionSummary summary;
     if (GetParam().output == ProjectionOutput::kStreams) {
@@ -7517,7 +9766,7 @@ class NimbleIndexProjectorChecksumTest
   // key bound must select rows of a single stripe.
   std::vector<VectorPtr> projectValues(
       NimbleIndexProjector& projector,
-      const NimbleIndexProjector::Request& request) {
+      const index::IndexLookup::LookupRequest& request) {
     std::vector<VectorPtr> values;
     if (GetParam().output == ProjectionOutput::kStreams) {
       auto result = projector.projectStreams(request, {});
@@ -7549,7 +9798,7 @@ class NimbleIndexProjectorChecksumTest
 
   ProjectedOutput projectOutput(
       NimbleIndexProjector& projector,
-      const NimbleIndexProjector::Request& request) {
+      const index::IndexLookup::LookupRequest& request) {
     ProjectedOutput output;
     if (GetParam().output == ProjectionOutput::kStreams) {
       auto result = projector.projectStreams(request, {});
@@ -7615,9 +9864,9 @@ TEST_P(NimbleIndexProjectorChecksumTest, streamChecksumVerificationPasses) {
   auto projector = createVerifyingProjector(subfields);
 
   auto rowType = ROW({"key", "value"}, {BIGINT(), INTEGER()});
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {makePointLookup(rowType, {"key"}, 50)};
-  auto result = project(*projector, request, {});
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 50)});
+  auto result = project(*projector, *request, {});
 
   ASSERT_EQ(result.responseHasData.size(), 1);
   EXPECT_TRUE(result.responseHasData[0]);
@@ -7646,10 +9895,138 @@ TEST_P(NimbleIndexProjectorChecksumTest, streamChecksumDetectsCorruptedStream) {
   auto projector = createVerifyingProjector(subfields);
 
   auto rowType = ROW({"key", "value"}, {BIGINT(), INTEGER()});
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {makePointLookup(rowType, {"key"}, 50)};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 50)});
   NIMBLE_ASSERT_THROW(
-      project(*projector, request, {}), "Stream checksum mismatch");
+      project(*projector, *request, {}), "Stream checksum mismatch");
+}
+
+// A projection that co-loads stripe key streams verifies them like the streams
+// it projects, so flipping a byte of a key stream fails it.
+TEST_P(
+    NimbleIndexProjectorChecksumTest,
+    streamChecksumDetectsCorruptedStripeKeyStream) {
+  writeStripeKeyStreamData(
+      makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/3),
+      /*enableStreamChecksums=*/true);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 10)});
+  const NimbleIndexProjector::Options options{};
+  EXPECT_THAT(
+      project(*createVerifyingProjector(subfields), *request, options)
+          .responseHasData,
+      ::testing::ElementsAre(true));
+
+  // The key stream is stream 0 of each stripe.
+  {
+    const auto tablet = openSinkTablet();
+    const auto stripe = tablet->stripeIdentifier(0);
+    std::vector<TabletReader::StreamMetadata> locations(
+        tablet->streamCount(stripe));
+    tablet->streamLocations(stripe, locations);
+    ASSERT_GT(locations[0].size, 0);
+    const auto byteOffset =
+        tablet->stripeOffset(0) + locations[0].offset + locations[0].size / 2;
+    sinkData_[byteOffset] = static_cast<char>(sinkData_[byteOffset] ^ 0xFF);
+  }
+  resetReaders();
+  NIMBLE_ASSERT_FILE_THROW(
+      project(*createVerifyingProjector(subfields), *request, options),
+      "stripe 0, cluster index key stream");
+}
+
+// A co-load reads and verifies the key stream of each stripe that it reads. A
+// range with its bounds in the first and the last stripe reads the stripe
+// between them with its key stream, so a corrupted key stream there fails the
+// range, as it fails the lookup of a key in that stripe. A lookup that reads
+// no row of that stripe does not read it.
+TEST_P(
+    NimbleIndexProjectorChecksumTest,
+    coLoadVerifiesKeyStreamsOfStripesBetweenBounds) {
+  writeStripeKeyStreamData(
+      makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/3),
+      /*enableStreamChecksums=*/true);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  // Stripe 1 holds keys 200 to 398, and its key stream is its stream 0.
+  {
+    const auto tablet = openSinkTablet();
+    const auto stripe = tablet->stripeIdentifier(1);
+    std::vector<TabletReader::StreamMetadata> locations(
+        tablet->streamCount(stripe));
+    tablet->streamLocations(stripe, locations);
+    ASSERT_GT(locations[0].size, 0);
+    const auto byteOffset =
+        tablet->stripeOffset(1) + locations[0].offset + locations[0].size / 2;
+    sinkData_[byteOffset] = static_cast<char>(sinkData_[byteOffset] ^ 0xFF);
+  }
+  resetReaders();
+
+  const NimbleIndexProjector::Options options{};
+  auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(rowType, {"key"}, 190, 410)});
+  NIMBLE_ASSERT_FILE_THROW(
+      project(*createVerifyingProjector(subfields), *request, options),
+      "stripe 1, cluster index key stream");
+  request = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 300)});
+  NIMBLE_ASSERT_FILE_THROW(
+      project(*createVerifyingProjector(subfields), *request, options),
+      "stripe 1, cluster index key stream");
+  request = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 100)});
+  EXPECT_THAT(
+      project(*createVerifyingProjector(subfields), *request, options)
+          .responseHasData,
+      ::testing::ElementsAre(true));
+}
+
+// A co-load names a corrupted projected stream by the stripe it is in, not by
+// the position of the stripe in the co-load.
+TEST_P(
+    NimbleIndexProjectorChecksumTest,
+    coLoadNamesStripeOfCorruptedProjectedStream) {
+  writeStripeKeyStreamData(
+      makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/3),
+      /*enableStreamChecksums=*/true);
+  // Stripe 1 holds keys 200 to 398. Flips a byte of each of its column streams
+  // and leaves its key stream, stream 0, intact. Streams that the writer
+  // deduplicated share one region, which is flipped once.
+  {
+    const auto tablet = openSinkTablet();
+    const auto stripe = tablet->stripeIdentifier(1);
+    std::vector<TabletReader::StreamMetadata> locations(
+        tablet->streamCount(stripe));
+    tablet->streamLocations(stripe, locations);
+    std::set<uint64_t> flippedOffsets;
+    for (size_t streamId = 1; streamId < locations.size(); ++streamId) {
+      const auto& location = locations[streamId];
+      if (location.size == 0) {
+        continue;
+      }
+      const auto byteOffset =
+          tablet->stripeOffset(1) + location.offset + location.size / 2;
+      if (flippedOffsets.insert(byteOffset).second) {
+        sinkData_[byteOffset] = static_cast<char>(sinkData_[byteOffset] ^ 0xFF);
+      }
+    }
+    ASSERT_FALSE(flippedOffsets.empty());
+  }
+  resetReaders();
+
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  // The co-load reads only stripe 1, at its first position.
+  auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 300)});
+  NIMBLE_ASSERT_FILE_THROW(
+      project(*createVerifyingProjector(subfields), *request, {}),
+      ": stripe 1, stream ");
 }
 
 // A trailer is checked as part of its stream: flipping a byte of it, with the
@@ -7675,14 +10052,14 @@ TEST_P(
   std::vector<Subfield> subfields;
   subfields.emplace_back("value");
   auto rowType = ROW({"key", "value"}, {BIGINT(), INTEGER()});
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {makePointLookup(rowType, {"key"}, 50)};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 50)});
   NIMBLE_ASSERT_THROW(
-      project(*createVerifyingProjector(subfields), request, {}),
+      project(*createVerifyingProjector(subfields), *request, {}),
       "Stream checksum mismatch");
 
   // A projector that does not verify ignores the trailers.
-  const auto values = projectValues(*createProjector(subfields), request);
+  const auto values = projectValues(*createProjector(subfields), *request);
   ASSERT_EQ(values.size(), 1);
   velox::test::assertEqualVectors(
       vectorMaker_->rowVector(
@@ -7715,10 +10092,10 @@ TEST_P(
   std::vector<Subfield> subfields;
   subfields.emplace_back("value");
   auto rowType = ROW({"key", "value"}, {BIGINT(), INTEGER()});
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {makePointLookup(rowType, {"key"}, 50)};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 50)});
   const auto expectUnverified = [&](NimbleIndexProjector& projector) {
-    const auto values = projectValues(projector, request);
+    const auto values = projectValues(projector, *request);
     ASSERT_EQ(values.size(), 1);
     velox::test::assertEqualVectors(
         vectorMaker_->rowVector(
@@ -7730,7 +10107,7 @@ TEST_P(
   expectUnverified(*projector);
   projector->setVerifyStreamChecksums(true);
   NIMBLE_ASSERT_THROW(
-      project(*projector, request, {}), "Stream checksum mismatch");
+      project(*projector, *request, {}), "Stream checksum mismatch");
   projector->setVerifyStreamChecksums(false);
   expectUnverified(*projector);
 
@@ -7739,7 +10116,7 @@ TEST_P(
   expectUnverified(*verifyingProjector);
   verifyingProjector->setVerifyStreamChecksums(true);
   NIMBLE_ASSERT_THROW(
-      project(*verifyingProjector, request, {}), "Stream checksum mismatch");
+      project(*verifyingProjector, *request, {}), "Stream checksum mismatch");
 }
 
 // Toggles verification at random between point lookups and range scans on one
@@ -7787,24 +10164,23 @@ TEST_P(
             scan,
             firstRow));
     projector->setVerifyStreamChecksums(verify);
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {
-        scan ? makeRangeLookup(
-                   rowType,
-                   {"key"},
-                   firstRow * 10,
-                   (firstRow + numRows - 1) * 10 + 5)
-             : makePointLookup(rowType, {"key"}, firstRow * 10)};
+    const auto request = index::IndexLookup::LookupRequest::rangeScan(
+        {scan ? makeRangeLookup(
+                    rowType,
+                    {"key"},
+                    firstRow * 10,
+                    (firstRow + numRows - 1) * 10 + 5)
+              : makePointLookup(rowType, {"key"}, firstRow * 10)});
     if (verify) {
       NIMBLE_ASSERT_THROW(
-          project(*projector, request, {}), "Stream checksum mismatch");
+          project(*projector, *request, {}), "Stream checksum mismatch");
       continue;
     }
     std::vector<int32_t> expected(numRows);
     for (int row = 0; row < numRows; ++row) {
       expected[row] = (firstRow + row) * 100;
     }
-    const auto values = projectValues(*projector, request);
+    const auto values = projectValues(*projector, *request);
     ASSERT_EQ(values.size(), 1);
     velox::test::assertEqualVectors(
         vectorMaker_->rowVector(
@@ -7848,10 +10224,10 @@ TEST_P(
   std::vector<Subfield> subfields;
   subfields.emplace_back("value");
   auto rowType = ROW({"key", "value"}, {BIGINT(), INTEGER()});
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {makePointLookup(rowType, {"key"}, 50)};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 50)});
   const auto values =
-      projectValues(*createVerifyingProjector(subfields), request);
+      projectValues(*createVerifyingProjector(subfields), *request);
   ASSERT_EQ(values.size(), 1);
   velox::test::assertEqualVectors(
       vectorMaker_->rowVector(
@@ -7873,10 +10249,10 @@ TEST_P(
   auto projector = createVerifyingProjector(subfields);
 
   auto rowType = ROW({"key", "value"}, {BIGINT(), INTEGER()});
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {makePointLookup(rowType, {"key"}, 50)};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 50)});
 
-  auto result = project(*projector, request, {});
+  auto result = project(*projector, *request, {});
   ASSERT_EQ(result.responseHasData.size(), 1);
   EXPECT_TRUE(result.responseHasData[0]);
 }
@@ -7911,9 +10287,9 @@ TEST_P(
 
   auto projector = createProjector(subfields);
   auto rowType = ROW({"key", "value"}, {BIGINT(), INTEGER()});
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {makePointLookup(rowType, {"key"}, 50)};
-  auto result = project(*projector, request, {});
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 50)});
+  auto result = project(*projector, *request, {});
   ASSERT_EQ(result.responseHasData.size(), 1);
   EXPECT_TRUE(result.responseHasData[0]);
 }
@@ -7964,11 +10340,10 @@ TEST_P(
 
     // The first and last rows, in the first and last stripe groups.
     auto rowType = ROW({"key", "value"}, {BIGINT(), INTEGER()});
-    NimbleIndexProjector::Request request;
-    request.keyBounds = {
-        makePointLookup(rowType, {"key"}, 0),
-        makePointLookup(rowType, {"key"}, 39'990)};
-    const auto values = projectValues(*projector, request);
+    const auto request = index::IndexLookup::LookupRequest::rangeScan(
+        {makePointLookup(rowType, {"key"}, 0),
+         makePointLookup(rowType, {"key"}, 39'990)});
+    const auto values = projectValues(*projector, *request);
     ASSERT_EQ(values.size(), 2);
     velox::test::assertEqualVectors(
         vectorMaker_->rowVector(
@@ -8012,12 +10387,13 @@ TEST_P(
   const std::vector<int> rows{350, 5, 150};
   for (size_t call = 0; call < rows.size(); ++call) {
     SCOPED_TRACE(fmt::format("call={}", call));
-    NimbleIndexProjector::Request request;
+    std::vector<velox::serializer::EncodedKeyBounds> keyBounds;
     for (size_t i = 0; i <= call; ++i) {
-      request.keyBounds.push_back(
-          makePointLookup(rowType, {"key"}, rows[i] * 10));
+      keyBounds.push_back(makePointLookup(rowType, {"key"}, rows[i] * 10));
     }
-    const auto values = projectValues(*projector, request);
+    const auto request =
+        index::IndexLookup::LookupRequest::rangeScan(std::move(keyBounds));
+    const auto values = projectValues(*projector, *request);
     ASSERT_EQ(values.size(), call + 1);
     for (size_t i = 0; i <= call; ++i) {
       velox::test::assertEqualVectors(
@@ -8054,19 +10430,19 @@ TEST_P(
   subfields.emplace_back("value");
   auto projector = createVerifyingProjector(subfields);
   auto rowType = ROW({"key", "value"}, {BIGINT(), INTEGER()});
-  NimbleIndexProjector::Request firstStripeRequest;
-  firstStripeRequest.keyBounds = {makePointLookup(rowType, {"key"}, 50)};
-  NimbleIndexProjector::Request lastStripeRequest;
-  lastStripeRequest.keyBounds = {makePointLookup(rowType, {"key"}, 3'500)};
+  const auto firstStripeRequest = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 50)});
+  const auto lastStripeRequest = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 3'500)});
 
-  EXPECT_TRUE(project(*projector, firstStripeRequest, {}).responseHasData[0]);
+  EXPECT_TRUE(project(*projector, *firstStripeRequest, {}).responseHasData[0]);
 
   ASSERT_NO_FATAL_FAILURE(corruptProjectedStreams());
   // The error names the stripe the damaged stream is in.
   NIMBLE_ASSERT_FILE_THROW(
-      project(*projector, firstStripeRequest, {}), ": stripe 0, stream ");
+      project(*projector, *firstStripeRequest, {}), ": stripe 0, stream ");
 
-  auto result = project(*projector, lastStripeRequest, {});
+  auto result = project(*projector, *lastStripeRequest, {});
   ASSERT_EQ(result.responseHasData.size(), 1);
   EXPECT_TRUE(result.responseHasData[0]);
 }
@@ -8112,9 +10488,9 @@ TEST_P(
 
   auto rowType =
       ROW({"key", "valueA", "valueB"}, {BIGINT(), INTEGER(), INTEGER()});
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {makePointLookup(rowType, {"key"}, 50)};
-  auto result = project(*projector, request, {});
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 50)});
+  auto result = project(*projector, *request, {});
   ASSERT_EQ(result.responseHasData.size(), 1);
   EXPECT_TRUE(result.responseHasData[0]);
 }
@@ -8193,9 +10569,9 @@ TEST_P(NimbleIndexProjectorChecksumTest, streamChecksumsWithFlatMapColumns) {
   auto projector = createVerifyingProjector(subfields);
 
   auto rowType = ROW({"key", "features"}, {BIGINT(), MAP(VARCHAR(), BIGINT())});
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {makePointLookup(rowType, {"key"}, 500)};
-  auto result = project(*projector, request, {});
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 500)});
+  auto result = project(*projector, *request, {});
   ASSERT_EQ(result.responseHasData.size(), 1);
   EXPECT_TRUE(result.responseHasData[0]);
 
@@ -8203,7 +10579,7 @@ TEST_P(NimbleIndexProjectorChecksumTest, streamChecksumsWithFlatMapColumns) {
   ASSERT_NO_FATAL_FAILURE(corruptProjectedStreams());
   auto corruptedProjector = createVerifyingProjector(subfields);
   NIMBLE_ASSERT_THROW(
-      project(*corruptedProjector, request, {}), "Stream checksum mismatch");
+      project(*corruptedProjector, *request, {}), "Stream checksum mismatch");
 }
 
 // Checksums present but verification off: reads proceed and corruption goes
@@ -8229,9 +10605,9 @@ TEST_P(
   auto projector = createProjector(subfields);
 
   auto rowType = ROW({"key", "value"}, {BIGINT(), INTEGER()});
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {makePointLookup(rowType, {"key"}, 50)};
-  auto result = project(*projector, request, {});
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 50)});
+  auto result = project(*projector, *request, {});
   ASSERT_EQ(result.responseHasData.size(), 1);
   EXPECT_TRUE(result.responseHasData[0]);
 }
@@ -8246,11 +10622,10 @@ TEST_P(
   const auto batches = makeStreamChecksumBatches(
       *vectorMaker_, /*numBatches=*/16, /*rowsPerBatch=*/250);
   auto rowType = ROW({"key", "value"}, {BIGINT(), INTEGER()});
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {
-      makePointLookup(rowType, {"key"}, 10),
-      makeRangeLookup(rowType, {"key"}, 9'000, 21'000),
-      makePointLookup(rowType, {"key"}, 39'990)};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 10),
+       makeRangeLookup(rowType, {"key"}, 9'000, 21'000),
+       makePointLookup(rowType, {"key"}, 39'990)});
   std::vector<Subfield> subfields;
   subfields.emplace_back("value");
 
@@ -8283,10 +10658,11 @@ TEST_P(
             .has_value());
 
     const auto verified =
-        projectOutput(*createVerifyingProjector(subfields), request);
-    const auto unverified = projectOutput(*createProjector(subfields), request);
+        projectOutput(*createVerifyingProjector(subfields), *request);
+    const auto unverified =
+        projectOutput(*createProjector(subfields), *request);
     setFile(std::move(withoutChecksums));
-    const auto expected = projectOutput(*createProjector(subfields), request);
+    const auto expected = projectOutput(*createProjector(subfields), *request);
 
     if (GetParam().output == ProjectionOutput::kStreams) {
       ASSERT_EQ(expected.slices.size(), 3);
@@ -8458,11 +10834,11 @@ TEST_P(
 
   std::vector<Subfield> subfields;
   subfields.emplace_back("value");
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {makePointLookup(rowType, {"key"}, 500)};
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makePointLookup(rowType, {"key"}, 500)});
   const auto expected = vectorMaker_->rowVector(
       {"value"}, {vectorMaker_->flatVector<int32_t>({5'000})});
-  auto values = projectValues(*createVerifyingProjector(subfields), request);
+  auto values = projectValues(*createVerifyingProjector(subfields), *request);
   ASSERT_EQ(values.size(), 1);
   velox::test::assertEqualVectors(expected, values[0]);
 
@@ -8471,14 +10847,14 @@ TEST_P(
   for (const uint32_t fillerByte : {0U, kTrailerSize - 1}) {
     SCOPED_TRACE(fmt::format("fillerByte={}", fillerByte));
     flipTrailerBytes(fillerByte);
-    values = projectValues(*createVerifyingProjector(subfields), request);
+    values = projectValues(*createVerifyingProjector(subfields), *request);
     ASSERT_EQ(values.size(), 1);
     velox::test::assertEqualVectors(expected, values[0]);
   }
 
   flipTrailerBytes(/*byteInTrailer=*/kLeadingFillerSize);
   NIMBLE_ASSERT_THROW(
-      project(*createVerifyingProjector(subfields), request, {}),
+      project(*createVerifyingProjector(subfields), *request, {}),
       "Stream checksum mismatch");
 }
 
@@ -8497,7 +10873,20 @@ INSTANTIATE_TEST_SUITE_P(
 INSTANTIATE_TEST_CASE_P(
     AllCacheParams,
     NimbleIndexProjectorTest,
-    ::testing::ValuesIn(NimbleIndexProjectorTest::getTestParams()),
+    ::testing::ValuesIn(
+        NimbleIndexProjectorTest::getKeyStreamLayoutTestParams()),
+    [](const ::testing::TestParamInfo<TestParam>& info) {
+      return fmt::format(
+          "cacheMeta{}_pin{}_{}",
+          info.param.cacheMetadata ? "On" : "Off",
+          info.param.pinMetadata ? "On" : "Off",
+          index::toString(info.param.keyStreamLayout));
+    });
+
+INSTANTIATE_TEST_SUITE_P(
+    StripeKeyStreams,
+    NimbleIndexProjectorCoLoadTest,
+    ::testing::ValuesIn(NimbleIndexProjectorCoLoadTest::getTestParams()),
     [](const ::testing::TestParamInfo<TestParam>& info) {
       return fmt::format(
           "cacheMeta{}_pin{}",
@@ -8513,6 +10902,23 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Values(
         TestParam{.cacheMetadata = false, .pinMetadata = false},
         TestParam{.cacheMetadata = false, .pinMetadata = true}),
+    [](const ::testing::TestParamInfo<TestParam>& info) {
+      return fmt::format("pin{}", info.param.pinMetadata ? "On" : "Off");
+    });
+
+// Like MetadataPinning, on files that store their key chunks in stripes.
+INSTANTIATE_TEST_SUITE_P(
+    StripeKeyStreamMetadataPinning,
+    NimbleIndexProjectorCoLoadMetadataTest,
+    ::testing::Values(
+        TestParam{
+            .cacheMetadata = false,
+            .pinMetadata = false,
+            .keyStreamLayout = index::KeyStreamLayout::kStripe},
+        TestParam{
+            .cacheMetadata = false,
+            .pinMetadata = true,
+            .keyStreamLayout = index::KeyStreamLayout::kStripe}),
     [](const ::testing::TestParamInfo<TestParam>& info) {
       return fmt::format("pin{}", info.param.pinMetadata ? "On" : "Off");
     });

@@ -16,6 +16,7 @@
 
 #include <numeric>
 
+#include <folly/container/F14Set.h>
 #include <folly/hash/Hash.h>
 
 #include "velox/vector/FlatMapVector.h"
@@ -66,6 +67,9 @@ FlatMapVector::FlatMapVector(
       "Wrong number of map value vectors.");
   VELOX_CHECK_LE(
       inMaps_.size(), numDistinctKeys(), "Wrong number of in map buffers.");
+  for (const auto& inMap : inMaps_) {
+    VELOX_DCHECK_BUFFER_ALIGNED(inMap, bool);
+  }
 }
 
 void FlatMapVector::setDistinctKeys(VectorPtr distinctKeys, bool sortedKeys) {
@@ -360,6 +364,35 @@ vector_size_t FlatMapVector::sizeAt(vector_size_t index) const {
   return size;
 }
 
+void FlatMapVector::prepareForReuse() {
+  BaseVector::prepareForReuse();
+
+  bool keepKeys = distinctKeys_.use_count() == 1 && keyIndex_.use_count() == 1;
+  for (column_index_t channel = 0; keepKeys && channel < mapValues_.size();
+       ++channel) {
+    keepKeys = BaseVector::recursivelyReusable(mapValues_[channel]) &&
+        (channel >= inMaps_.size() || inMaps_[channel] == nullptr ||
+         inMaps_[channel]->isMutable());
+  }
+  if (!keepKeys) {
+    setDistinctKeys(BaseVector::create(keyType(), 0, pool_));
+    return;
+  }
+
+  inMaps_.resize(mapValues_.size());
+  for (column_index_t channel = 0; channel < mapValues_.size(); ++channel) {
+    auto& inMap = inMaps_[channel];
+    if (inMap == nullptr || inMap->capacity() < bits::nbytes(size())) {
+      inMap = AlignedBuffer::allocate<bool>(size(), pool_, false);
+    } else {
+      bits::fillBits(inMap->asMutable<uint64_t>(), 0, size(), false);
+    }
+    if (mapValues_[channel] != nullptr) {
+      BaseVector::prepareForReuse(mapValues_[channel], size());
+    }
+  }
+}
+
 void FlatMapVector::resize(vector_size_t newSize, bool setNotNull) {
   const auto oldSize = size();
   BaseVector::resize(newSize, setNotNull);
@@ -517,6 +550,99 @@ bool FlatMapVector::containsNullAt(vector_size_t index) const {
     }
   }
   return false;
+}
+
+namespace {
+
+uint64_t vectorSize(const BaseVector& vector, uint64_t* totalStringBufferSize) {
+  return totalStringBufferSize != nullptr
+      ? vector.retainedSize(*totalStringBufferSize)
+      : vector.estimateFlatSize();
+}
+
+uint64_t sizeOfIfNew(
+    const VectorPtr& vector,
+    folly::F14FastSet<const BaseVector*>& counted,
+    uint64_t* totalStringBufferSize) {
+  return counted.insert(vector.get()).second
+      ? vectorSize(*vector, totalStringBufferSize)
+      : 0;
+}
+
+uint64_t valueSize(
+    const VectorPtr& vector,
+    folly::F14FastSet<const BaseVector*>& counted,
+    uint64_t* totalStringBufferSize) {
+  if (vector->type()->isPrimitiveType()) {
+    return vectorSize(*vector, totalStringBufferSize);
+  }
+  const auto encoding = vector->encoding();
+  const uint64_t nullsSize = vector->nulls() ? vector->nulls()->capacity() : 0;
+  uint64_t size{0};
+  if (encoding == VectorEncoding::Simple::ARRAY) {
+    const auto* array = vector->asUnchecked<ArrayVector>();
+    size = nullsSize + array->offsets()->capacity() +
+        array->sizes()->capacity() +
+        sizeOfIfNew(array->elements(), counted, totalStringBufferSize);
+  } else if (encoding == VectorEncoding::Simple::MAP) {
+    const auto* map = vector->asUnchecked<MapVector>();
+    size = nullsSize + map->offsets()->capacity() + map->sizes()->capacity() +
+        sizeOfIfNew(map->mapKeys(), counted, totalStringBufferSize) +
+        sizeOfIfNew(map->mapValues(), counted, totalStringBufferSize);
+  } else if (encoding == VectorEncoding::Simple::ROW) {
+    size = nullsSize;
+    for (const auto& child : vector->asUnchecked<RowVector>()->children()) {
+      if (child) {
+        size += sizeOfIfNew(child, counted, totalStringBufferSize);
+      }
+    }
+  }
+  return size;
+}
+
+// Sums the sizes of the values of each key.
+uint64_t mapValuesSize(
+    const std::vector<VectorPtr>& mapValues,
+    uint64_t* totalStringBufferSize) {
+  folly::F14FastSet<const BaseVector*> counted;
+  uint64_t size{0};
+  for (const auto& values : mapValues) {
+    if (values) {
+      size += valueSize(values, counted, totalStringBufferSize);
+    }
+  }
+  return size;
+}
+
+} // namespace
+
+uint64_t FlatMapVector::retainedSizeImpl(
+    uint64_t& totalStringBufferSize) const {
+  auto size = BaseVector::retainedSizeImpl();
+  if (distinctKeys_) {
+    size += distinctKeys_->retainedSize(totalStringBufferSize);
+  }
+  size += mapValuesSize(mapValues_, &totalStringBufferSize);
+  for (const auto& inMap : inMaps_) {
+    if (inMap) {
+      size += inMap->capacity();
+    }
+  }
+  return size;
+}
+
+uint64_t FlatMapVector::estimateFlatSize() const {
+  auto size = BaseVector::retainedSizeImpl();
+  if (distinctKeys_) {
+    size += distinctKeys_->estimateFlatSize();
+  }
+  size += mapValuesSize(mapValues_, nullptr);
+  for (const auto& inMap : inMaps_) {
+    if (inMap) {
+      size += inMap->capacity();
+    }
+  }
+  return size;
 }
 
 uint64_t FlatMapVector::hashValueAt(vector_size_t index) const {

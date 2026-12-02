@@ -110,7 +110,7 @@ std::unique_ptr<cudf::column> castDecimalColumns(
   if (veloxType->isDecimal()) {
     auto const targetType = veloxToCudfDataType(veloxType);
     if (col->type() != targetType) {
-      return cudf::cast(col->view(), targetType, stream, mr);
+      return cudf::cast(col->view(), targetType, stream, withTempMr(mr));
     }
     return col;
   }
@@ -230,8 +230,9 @@ CudfSplitReader::CudfSplitReader(
   baseReaderOpts_.setDataIoStats(ioStatistics_);
   baseReaderOpts_.setMetadataIoStats(ioStatistics_);
 
-  // The cuDF path doesn't use connector::hive::configureReaderOptions() to
-  // apply configurations so load-quantum, max-coalesced-bytes and
+  // The cuDF path doesn't use
+  // connector::FileSplitReader::configureReaderOptions() to apply
+  // configurations so load-quantum, max-coalesced-bytes and
   // max-coalesced-distance-bytes are applied here so a tuned load-quantum
   // reaches CachedBufferedInput.
   const ::facebook::velox::connector::hive::HiveConfig hiveConfig(
@@ -482,7 +483,7 @@ void CudfSplitReader::startColumnChunkFetch() {
       columnChunkByteRanges,
       serializeIoRequests_,
       stream_,
-      {get_temp_mr(), get_temp_mr()});
+      tempMrs());
   nvtxRangePop();
 }
 
@@ -501,7 +502,7 @@ void CudfSplitReader::setupChunkingForCurrentPass(
       passState_->fetch.data,
       readerOptions_,
       stream_,
-      mr);
+      withTempMr(mr));
 
   passState_->isChunkingSetup = true;
 }
@@ -625,6 +626,7 @@ void CudfSplitReader::setupCudfDataSource() {
     auto fileProperties = split_->properties.value_or(FileProperties{});
     // The size can also come from the $file_size info column.
     fileProperties.fileSize = split_->fileSize();
+    fileProperties.cancellationToken = connectorQueryCtx_->cancellationToken();
     fileHandleCachePtr = fileHandleFactory_->generate(
         fileHandleKey, &fileProperties, ioStats_ ? ioStats_.get() : nullptr);
     VELOX_CHECK_NOT_NULL(fileHandleCachePtr.get());

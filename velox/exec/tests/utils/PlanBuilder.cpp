@@ -28,9 +28,11 @@
 #include "velox/exec/tests/utils/AggregationResolver.h"
 #include "velox/exec/tests/utils/FilterToExpression.h"
 #include "velox/expression/Expr.h"
+#include "velox/expression/ExprConstants.h"
 #include "velox/expression/ExprToSubfieldFilter.h"
 #include "velox/expression/SignatureBinder.h"
 #include "velox/expression/VectorReaders.h"
+#include "velox/expression/rpc/AsyncRPCFunctionRegistry.h"
 #include "velox/parse/Expressions.h"
 #include "velox/parse/TypeResolver.h"
 
@@ -199,58 +201,6 @@ PlanBuilder& PlanBuilder::tpcdsTableScan(
       .endTableScan();
 }
 
-namespace {
-
-// Analyzes 'expr' to determine if it can be expressed as a subfield filter.
-// Returns a pair of subfield and filter if so. Otherwise, throws.
-//
-// Supports all expressions supported by
-// exec::ExprToSubfieldFilterParser::leafCallToSubfieldFilter + negations and
-// disjunctions over same subfield.
-//
-//  Examples:
-//    a = 1
-//    a = 1 OR a > 10
-//    not (a = 1)
-std::pair<common::Subfield, std::unique_ptr<common::Filter>> toSubfieldFilter(
-    const core::TypedExprPtr& expr,
-    core::ExpressionEvaluator* evaluator) {
-  if (expr->isCallKind();
-      auto* call = expr->asUnchecked<core::CallTypedExpr>()) {
-    if (call->name() == "or") {
-      VELOX_CHECK_EQ(call->inputs().size(), 2);
-      auto left = toSubfieldFilter(call->inputs()[0], evaluator);
-      auto right = toSubfieldFilter(call->inputs()[1], evaluator);
-      VELOX_CHECK(left.first == right.first);
-      auto filter = exec::ExprToSubfieldFilterParser::makeOrFilter(
-          std::move(left.second), std::move(right.second));
-      VELOX_CHECK_NOT_NULL(filter);
-      return {std::move(left.first), std::move(filter)};
-    }
-
-    if (call->name() == "not") {
-      const auto& input = call->inputs()[0];
-      if (input->isCallKind();
-          auto* inner = input->asUnchecked<core::CallTypedExpr>()) {
-        if (auto result =
-                exec::ExprToSubfieldFilterParser::getInstance()
-                    ->leafCallToSubfieldFilter(*inner, evaluator, true)) {
-          return std::move(result).value();
-        }
-      }
-    } else {
-      if (auto result =
-              exec::ExprToSubfieldFilterParser::getInstance()
-                  ->leafCallToSubfieldFilter(*call, evaluator, false)) {
-        return std::move(result).value();
-      }
-    }
-  }
-  VELOX_UNSUPPORTED(
-      "Unsupported expression for range filter: {}", expr->toString());
-}
-} // namespace
-
 PlanBuilder::TableScanBuilder& PlanBuilder::TableScanBuilder::subfieldFilters(
     std::vector<std::string> subfieldFilters) {
   VELOX_CHECK(subfieldFiltersMap_.empty());
@@ -271,19 +221,28 @@ PlanBuilder::TableScanBuilder& PlanBuilder::TableScanBuilder::subfieldFilters(
     // Parse directly to subfieldFiltersMap_
     auto filterExpr = core::Expressions::inferTypes(
         untypedExpr, parseType, planBuilder_.pool_);
-    auto [subfield, subfieldFilter] = toSubfieldFilter(filterExpr, &evaluator);
-
-    auto it = columnAliases_.find(subfield.toString());
-    if (it != columnAliases_.end()) {
-      subfield = common::Subfield(it->second);
+    common::SubfieldFilters filters;
+    double sampleRate{1};
+    auto remaining = exec::ExprToSubfieldFilterParser::extractFilters(
+        filterExpr, &evaluator, filters, sampleRate);
+    if (remaining != nullptr || sampleRate != 1) {
+      VELOX_UNSUPPORTED(
+          "Unsupported expression for range filter: {}",
+          filterExpr->toString());
     }
-    VELOX_CHECK_EQ(
-        subfieldFiltersMap_.count(subfield),
-        0,
-        "Duplicate subfield: {}",
-        subfield.toString());
 
-    subfieldFiltersMap_[std::move(subfield)] = std::move(subfieldFilter);
+    for (auto& [subfield, subfieldFilter] : filters) {
+      auto alias = columnAliases_.find(subfield.toString());
+      auto name = alias != columnAliases_.end()
+          ? common::Subfield(alias->second)
+          : subfield.clone();
+      VELOX_CHECK_EQ(
+          subfieldFiltersMap_.count(name),
+          0,
+          "Duplicate subfield: {}",
+          name.toString());
+      subfieldFiltersMap_[std::move(name)] = std::move(subfieldFilter);
+    }
   }
   return *this;
 }
@@ -1361,6 +1320,13 @@ PlanBuilder& PlanBuilder::localMerge(
   return *this;
 }
 
+PlanBuilder& PlanBuilder::mixedUnion(std::vector<core::PlanNodePtr> sources) {
+  VELOX_CHECK_NULL(planNode_, "mixedUnion() must be the first call");
+  planNode_ = std::make_shared<core::MixedUnionNode>(
+      nextPlanNodeId(), std::move(sources));
+  return *this;
+}
+
 PlanBuilder& PlanBuilder::orderBy(
     const std::vector<std::string>& keys,
     bool isPartial) {
@@ -1376,7 +1342,7 @@ PlanBuilder& PlanBuilder::orderBy(
 
 PlanBuilder& PlanBuilder::topN(
     const std::vector<std::string>& keys,
-    int32_t count,
+    int64_t count,
     bool isPartial) {
   VELOX_CHECK_NOT_NULL(planNode_, "TopN cannot be the source node");
   auto [sortingKeys, sortingOrders] =
@@ -1511,6 +1477,194 @@ PlanBuilder& PlanBuilder::assignUniqueId(const std::string& idName) {
   planNode_ = std::make_shared<core::AssignUniqueIdNode>(
       nextPlanNodeId(), idName, planNode_);
   VELOX_CHECK(planNode_->supportsBarrier());
+  return *this;
+}
+
+namespace {
+TypePtr resolveRPCType(
+    const std::string& name,
+    const std::vector<TypePtr>& argTypes) {
+  const auto entry = exec::rpc::AsyncRPCFunctionRegistry::find(name);
+  VELOX_USER_CHECK(entry.has_value(), "RPC function doesn't exist: {}", name);
+  for (const auto& signature : entry->signatures) {
+    SignatureBinder binder(*signature, argTypes, TypeCoercer::defaults());
+    if (binder.tryBind()) {
+      return binder.tryResolveType(signature->returnType());
+    }
+  }
+  VELOX_USER_FAIL(
+      "RPC function signature is not supported: {}. Supported signatures: {}.",
+      toString(name, argTypes),
+      toString(entry->signatures));
+}
+} // namespace
+
+PlanBuilder& PlanBuilder::rpc(
+    std::string_view call,
+    velox::rpc::RPCStreamingMode streamingMode,
+    int32_t dispatchBatchSize,
+    std::string executionPhase) {
+  VELOX_CHECK_NOT_NULL(planNode_, "RPC cannot be the source node");
+  const auto untyped =
+      parse::DuckSqlExpressionsParser(options_).parseExpr(std::string(call));
+  const auto* callExpr = untyped->as<core::CallExpr>();
+  VELOX_USER_CHECK_NOT_NULL(callExpr, "RPC must be a function call: {}", call);
+
+  std::vector<core::TypedExprPtr> inputs;
+  std::vector<TypePtr> argTypes;
+  for (const auto& input : callExpr->inputs()) {
+    inputs.push_back(inferTypes(input));
+    argTypes.push_back(inputs.back()->type());
+  }
+  const auto resultColumn = callExpr->alias().value_or("__rpc_result");
+  VELOX_USER_CHECK(
+      !planNode_->outputType()->containsChild(resultColumn),
+      "RPC result column already exists in the input. Use an alias: {}",
+      resultColumn);
+  auto typedCall = std::make_shared<core::CallTypedExpr>(
+      resolveRPCType(callExpr->name(), argTypes),
+      std::move(inputs),
+      callExpr->name());
+  auto outputType =
+      planNode_->outputType()->unionWith({resultColumn}, {typedCall->type()});
+  planNode_ = std::make_shared<core::RPCNode>(
+      nextPlanNodeId(),
+      planNode_,
+      std::move(typedCall),
+      resultColumn,
+      std::move(outputType),
+      streamingMode,
+      dispatchBatchSize,
+      std::move(executionPhase));
+  return *this;
+}
+
+namespace {
+// Types 'expr', a call of a function in 'registry' with input columns of
+// 'inputType' or other such calls as arguments. Adds the pickled code of each
+// function called to 'called'.
+core::CallTypedExprPtr typePythonCall(
+    const core::ExprPtr& expr,
+    const RowTypePtr& inputType,
+    const folly::F14FastMap<std::string, PlanBuilder::PythonFunction>& registry,
+    folly::F14FastMap<std::string, core::PythonCallNode::Function>& called) {
+  const auto* call = expr->as<core::CallExpr>();
+  VELOX_USER_CHECK_NOT_NULL(
+      call, "Python call must be a function call: {}", expr->toString());
+  VELOX_USER_CHECK_NE(
+      call->name(),
+      expression::kTry,
+      "TRY must wrap a whole Python call, not an argument: {}",
+      expr->toString());
+  std::vector<core::TypedExprPtr> inputs;
+  for (const auto& input : call->inputs()) {
+    if (const auto* field = input->as<core::FieldAccessExpr>()) {
+      inputs.push_back(
+          std::make_shared<core::FieldAccessTypedExpr>(
+              inputType->findChild(field->name()), field->name()));
+    } else if (const auto* constant = input->as<core::ConstantExpr>()) {
+      inputs.push_back(
+          std::make_shared<core::ConstantTypedExpr>(
+              constant->type(), constant->value()));
+    } else {
+      inputs.push_back(typePythonCall(input, inputType, registry, called));
+    }
+  }
+  const auto function = registry.find(call->name());
+  VELOX_USER_CHECK(
+      function != registry.end(),
+      "Python function is not in the registry: {}",
+      call->name());
+  called.emplace(
+      call->name(),
+      core::PythonCallNode::Function{
+          .name = call->name(),
+          .pickledFunction = function->second.pickledFunction,
+          .deterministic = function->second.deterministic,
+      });
+  return std::make_shared<core::CallTypedExpr>(
+      function->second.resultType, std::move(inputs), call->name());
+}
+} // namespace
+
+PlanBuilder& PlanBuilder::setPythonEnvironment(
+    std::string environmentUri,
+    std::string pythonVersion) {
+  pythonEnvironmentUri_ = std::move(environmentUri);
+  pythonVersion_ = std::move(pythonVersion);
+  return *this;
+}
+
+PlanBuilder& PlanBuilder::pythonCall(
+    const folly::F14FastMap<std::string, PythonFunction>& registry,
+    const std::vector<std::string>& calls) {
+  VELOX_CHECK_NOT_NULL(planNode_, "Python calls cannot be the source node");
+  auto outputColumns = planNode_->outputType()->names();
+  for (size_t i = 0; i < calls.size(); ++i) {
+    outputColumns.push_back(
+        parse::DuckSqlExpressionsParser(options_)
+            .parseExpr(calls[i])
+            ->alias()
+            .value_or(fmt::format("p{}", i)));
+  }
+  return pythonCall(registry, calls, outputColumns);
+}
+
+PlanBuilder& PlanBuilder::pythonCall(
+    const folly::F14FastMap<std::string, PythonFunction>& registry,
+    const std::vector<std::string>& calls,
+    const std::vector<std::string>& outputColumns) {
+  VELOX_CHECK_NOT_NULL(planNode_, "Python calls cannot be the source node");
+  VELOX_CHECK(
+      !pythonEnvironmentUri_.empty(),
+      "setPythonEnvironment() must come before Python calls");
+  const auto& inputType = planNode_->outputType();
+  std::vector<std::string> names;
+  std::vector<core::CallTypedExprPtr> typedCalls;
+  folly::F14FastMap<std::string, TypePtr> callTypes;
+  folly::F14FastMap<std::string, core::PythonCallNode::Function> functions;
+  for (size_t i = 0; i < calls.size(); ++i) {
+    const auto untyped =
+        parse::DuckSqlExpressionsParser(options_).parseExpr(calls[i]);
+    names.push_back(untyped->alias().value_or(fmt::format("p{}", i)));
+    // TRY may wrap a whole call.
+    const auto* tryCall = untyped->as<core::CallExpr>();
+    if (tryCall != nullptr && tryCall->name() == expression::kTry) {
+      VELOX_USER_CHECK_EQ(
+          tryCall->inputs().size(),
+          1,
+          "try() must have one argument: {}",
+          calls[i]);
+      auto pythonCall =
+          typePythonCall(tryCall->inputs()[0], inputType, registry, functions);
+      auto type = pythonCall->type();
+      typedCalls.push_back(
+          std::make_shared<core::CallTypedExpr>(
+              std::move(type), expression::kTry, std::move(pythonCall)));
+    } else {
+      typedCalls.push_back(
+          typePythonCall(untyped, inputType, registry, functions));
+    }
+    callTypes.emplace(names.back(), typedCalls.back()->type());
+  }
+
+  std::vector<TypePtr> outputTypes;
+  for (const auto& column : outputColumns) {
+    const auto callType = callTypes.find(column);
+    outputTypes.push_back(
+        callType != callTypes.end() ? callType->second
+                                    : inputType->findChild(column));
+  }
+
+  planNode_ = std::make_shared<core::PythonCallNode>(
+      nextPlanNodeId(),
+      pythonEnvironmentUri_,
+      pythonVersion_,
+      std::move(functions),
+      std::move(names),
+      std::move(typedCalls),
+      ROW(std::vector<std::string>(outputColumns), std::move(outputTypes)),
+      planNode_);
   return *this;
 }
 
@@ -1900,15 +2054,40 @@ PlanBuilder& PlanBuilder::hashJoin(
     bool nullAware,
     bool nullAsValue) {
   VELOX_CHECK_NOT_NULL(planNode_, "HashJoin cannot be the source node");
+  core::TypedExprPtr filterExpr;
+  if (!filter.empty()) {
+    filterExpr = parseExpr(
+        filter,
+        concat(planNode_->outputType(), build->outputType()),
+        options_,
+        pool_);
+  }
+  return addHashJoin(
+      leftKeys,
+      rightKeys,
+      build,
+      filterExpr,
+      outputLayout,
+      joinType,
+      nullAware,
+      nullAsValue);
+}
+
+PlanBuilder& PlanBuilder::addHashJoin(
+    const std::vector<std::string>& leftKeys,
+    const std::vector<std::string>& rightKeys,
+    const core::PlanNodePtr& build,
+    const core::TypedExprPtr& filter,
+    const std::vector<std::string>& outputLayout,
+    core::JoinType joinType,
+    bool nullAware,
+    bool nullAsValue) {
+  VELOX_CHECK_NOT_NULL(planNode_, "HashJoin cannot be the source node");
   VELOX_CHECK_EQ(leftKeys.size(), rightKeys.size());
 
   auto leftType = planNode_->outputType();
   auto rightType = build->outputType();
   auto resultType = concat(leftType, rightType);
-  core::TypedExprPtr filterExpr;
-  if (!filter.empty()) {
-    filterExpr = parseExpr(filter, resultType, options_, pool_);
-  }
 
   RowTypePtr outputType;
   if (isLeftSemiProjectJoin(joinType) || isRightSemiProjectJoin(joinType)) {
@@ -1936,7 +2115,7 @@ PlanBuilder& PlanBuilder::hashJoin(
       nullAware,
       leftKeyFields,
       rightKeyFields,
-      std::move(filterExpr),
+      filter,
       std::move(planNode_),
       build,
       outputType,
@@ -1944,6 +2123,109 @@ PlanBuilder& PlanBuilder::hashJoin(
       nullAsValue);
   VELOX_CHECK(!planNode_->supportsBarrier());
   return *this;
+}
+
+namespace {
+
+// Adds the conjuncts of 'expr' to 'conjuncts'.
+void splitConjuncts(
+    const core::ExprPtr& expr,
+    std::vector<core::ExprPtr>& conjuncts) {
+  const auto* call = expr->as<core::CallExpr>();
+  if (call != nullptr && call->name() == "and") {
+    for (const auto& input : call->inputs()) {
+      splitConjuncts(input, conjuncts);
+    }
+    return;
+  }
+  conjuncts.push_back(expr);
+}
+
+std::optional<std::string> columnName(const core::ExprPtr& expr) {
+  const auto* field = expr->as<core::FieldAccessExpr>();
+  if (field != nullptr && field->isRootColumn()) {
+    return field->name();
+  }
+  return std::nullopt;
+}
+
+// Returns the left and right columns 'conjunct' equates, if it equates a left
+// column with a right column.
+std::optional<std::pair<std::string, std::string>> joinKey(
+    const core::ExprPtr& conjunct,
+    const std::string& equalsName,
+    const RowTypePtr& leftType,
+    const RowTypePtr& rightType) {
+  const auto* call = conjunct->as<core::CallExpr>();
+  if (call == nullptr || call->name() != equalsName) {
+    return std::nullopt;
+  }
+  auto first = columnName(call->inputAt(0));
+  auto second = columnName(call->inputAt(1));
+  if (!first.has_value() || !second.has_value()) {
+    return std::nullopt;
+  }
+  if (leftType->containsChild(*first) && rightType->containsChild(*second)) {
+    return std::make_pair(*first, *second);
+  }
+  if (leftType->containsChild(*second) && rightType->containsChild(*first)) {
+    return std::make_pair(*second, *first);
+  }
+  return std::nullopt;
+}
+
+} // namespace
+
+PlanBuilder& PlanBuilder::hashJoin(
+    const std::string& condition,
+    const core::PlanNodePtr& build,
+    const std::vector<std::string>& outputLayout,
+    core::JoinType joinType,
+    bool nullAware,
+    bool nullAsValue) {
+  VELOX_CHECK_NOT_NULL(planNode_, "HashJoin cannot be the source node");
+  const auto& leftType = planNode_->outputType();
+  const auto& rightType = build->outputType();
+
+  std::vector<core::ExprPtr> conjuncts;
+  splitConjuncts(
+      parse::DuckSqlExpressionsParser(options_).parseExpr(condition),
+      conjuncts);
+
+  const auto equalsName = options_.functionPrefix + "eq";
+  std::vector<std::string> leftKeys;
+  std::vector<std::string> rightKeys;
+  core::ExprPtr filter;
+  for (const auto& conjunct : conjuncts) {
+    if (auto key = joinKey(conjunct, equalsName, leftType, rightType)) {
+      leftKeys.push_back(std::move(key->first));
+      rightKeys.push_back(std::move(key->second));
+    } else if (filter == nullptr) {
+      filter = conjunct;
+    } else {
+      filter = std::make_shared<core::CallExpr>(
+          "and", std::vector<core::ExprPtr>{filter, conjunct}, std::nullopt);
+    }
+  }
+  VELOX_USER_CHECK(
+      !leftKeys.empty(),
+      "Hash join condition must equate a probe column with a build column: {}",
+      condition);
+
+  core::TypedExprPtr typedFilter;
+  if (filter != nullptr) {
+    typedFilter = core::Expressions::inferTypes(
+        filter, concat(leftType, rightType), pool_);
+  }
+  return addHashJoin(
+      leftKeys,
+      rightKeys,
+      build,
+      typedFilter,
+      outputLayout,
+      joinType,
+      nullAware,
+      nullAsValue);
 }
 
 PlanBuilder& PlanBuilder::mergeJoin(
