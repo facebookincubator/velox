@@ -1498,9 +1498,8 @@ struct ExtractJsonTypeImpl {
     const bool timestampUtc = writer.type()->equivalent(*TIMESTAMP_UTC());
     switch (type) {
       case simdjson::ondemand::json_type::string: {
-        std::string_view s;
-        SIMDJSON_ASSIGN_OR_RAISE(s, value.get_string());
-        const auto str = s;
+        std::string_view str;
+        SIMDJSON_ASSIGN_OR_RAISE(str, value.get_string());
         auto parsed = parseSparkTimestamp(
             StringView(str), sessionTimeZone, !timestampUtc);
         if (!timestampUtc && parsed.hasError() &&
@@ -1521,17 +1520,8 @@ struct ExtractJsonTypeImpl {
         if (timestampUtc) {
           writer.castTo<Timestamp>() = parsed.value().timestamp;
         } else {
-          auto parsedTimestamp = parsed.value();
-          const auto* zone = parsedTimestamp.timeZone
-              ? parsedTimestamp.timeZone
-              : (parsedTimestamp.offsetMillis ? nullptr : sessionTimeZone);
-          if (zone) {
-            toGMTWithGapCorrection(parsedTimestamp.timestamp, *zone);
-            writer.castTo<Timestamp>() = parsedTimestamp.timestamp;
-          } else {
-            writer.castTo<Timestamp>() = util::fromParsedTimestampWithTimeZone(
-                parsedTimestamp, sessionTimeZone);
-          }
+          writer.castTo<Timestamp>() =
+              fromParsedSparkTimestamp(parsed.value(), sessionTimeZone);
         }
         return simdjson::SUCCESS;
       }
@@ -1545,17 +1535,9 @@ struct ExtractJsonTypeImpl {
           return simdjson::INCORRECT_TYPE;
         }
         // Spark's signed 64-bit multiplication wraps on overflow.
-        const int64_t seconds = num.get_int64();
-        constexpr __int128_t kModulus = __int128_t{1} << 64;
-        __int128_t micros = (static_cast<__int128_t>(seconds) *
-                             Timestamp::kMicrosecondsInSecond) %
-            kModulus;
-        if (micros < std::numeric_limits<int64_t>::min()) {
-          micros += kModulus;
-        } else if (micros > std::numeric_limits<int64_t>::max()) {
-          micros -= kModulus;
-        }
-        const auto wrappedMicros = static_cast<int64_t>(micros);
+        const auto wrappedMicros = static_cast<int64_t>(
+            static_cast<uint64_t>(num.get_int64()) *
+            Timestamp::kMicrosecondsInSecond);
         auto wholeSeconds = wrappedMicros / Timestamp::kMicrosecondsInSecond;
         auto remainingMicros = wrappedMicros % Timestamp::kMicrosecondsInSecond;
         if (remainingMicros < 0) {

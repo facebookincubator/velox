@@ -16,8 +16,9 @@
 #include <folly/json.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/sparksql/TimestampUtils.h"
 #include "velox/functions/sparksql/tests/JsonTestUtil.h"
-#include "velox/functions/sparksql/tests/TimestampTestUtil.h"
+#include "velox/functions/sparksql/tests/TimestampParsingTestCases.h"
 
 using namespace facebook::velox::test;
 
@@ -1518,19 +1519,95 @@ TEST_F(FromJsonTest, timestampInDaylightSavingGap) {
   testFromJson(input, makeRowVector({"a"}, {expected}));
 }
 
+TEST_F(FromJsonTest, timestampTimeZoneResolution) {
+  for (const auto& testCase : kTimestampTimeZoneTestCases) {
+    SCOPED_TRACE(testCase.input);
+    SCOPED_TRACE(testCase.timeZone);
+    for (const auto explicitTimeZone : {false, true}) {
+      SCOPED_TRACE(explicitTimeZone);
+      setQueryTimeZone(
+          explicitTimeZone ? "America/New_York" : testCase.timeZone);
+      const auto value =
+          testCase.input + (explicitTimeZone ? " " + testCase.timeZone : "");
+      const auto input =
+          makeFlatVector<std::string>({"{\"a\":" + folly::toJson(value) + "}"});
+      assertEqualVectors(
+          makeNamedRowVector(
+              "a", makeFlatVector<Timestamp>({testCase.expectedTimestamp})),
+          evaluateFromJson(input, ROW({"a"}, {TIMESTAMP()})));
+
+      // JSON TIMESTAMP_UTC preserves local fields and rejects explicit zones.
+      const auto expectedTimestampUtc = explicitTimeZone
+          ? std::nullopt
+          : std::make_optional(testCase.expectedTimestampUtc);
+      assertEqualVectors(
+          makeNamedRowVector(
+              "a",
+              makeNullableFlatVector<Timestamp>(
+                  {expectedTimestampUtc}, TIMESTAMP_UTC())),
+          evaluateFromJson(input, ROW({"a"}, {TIMESTAMP_UTC()})));
+    }
+  }
+}
+
+TEST_F(FromJsonTest, timestampGmtFallback) {
+  setQueryTimeZone("America/Los_Angeles");
+  const auto* zone = tz::locateZone("America/Los_Angeles");
+  struct TestCase {
+    std::string input;
+    std::string cleanedInput;
+    std::optional<Timestamp> expected;
+  };
+  const std::vector<TestCase> cases = {
+      {"2021-07-01GMTT10:20:30",
+       "2021-07-01T10:20:30",
+       Timestamp(1'625'160'030, 0)},
+      {"2021-07-01T10:20:30GMTGMT+02:00",
+       "2021-07-01T10:20:30+02:00",
+       Timestamp(1'625'127'630, 0)},
+      {"2021-07-01GMTTbad", "2021-07-01Tbad", std::nullopt},
+  };
+  std::vector<std::string> input;
+  std::vector<std::optional<Timestamp>> expected;
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(testCase.input);
+    // Prove these inputs exercise the legacy fallback, not the normal parser.
+    ASSERT_TRUE(
+        parseSparkTimestamp(StringView(testCase.input), zone, true).hasError());
+    EXPECT_EQ(
+        parseSparkTimestamp(StringView(testCase.cleanedInput), zone, true)
+            .hasValue(),
+        testCase.expected.has_value());
+    input.push_back("{\"a\":" + folly::toJson(testCase.input) + "}");
+    expected.push_back(testCase.expected);
+  }
+  testFromJson(
+      makeFlatVector<std::string>(input),
+      makeNamedRowVector("a", makeNullableFlatVector<Timestamp>(expected)));
+  // TIMESTAMP_UTC does not apply the GMT fallback, even without a zone suffix.
+  testFromJson(
+      makeFlatVector<std::string>(input),
+      makeNamedRowVector(
+          "a",
+          makeNullableFlatVector<Timestamp>(
+              {std::nullopt, std::nullopt, std::nullopt}, TIMESTAMP_UTC())));
+}
+
 TEST_F(FromJsonTest, timestampIntegerOverflow) {
   auto expected = makeNullableFlatVector<Timestamp>(
       {Timestamp(9'223'372'036'854, 0),
        Timestamp(-9'223'372'036'855, 448'384'000),
        Timestamp(-9'223'372'036'854, 0),
        Timestamp(9'223'372'036'854, 551'616'000),
-       Timestamp(-1, 0)});
+       Timestamp(-1, 0),
+       Timestamp(0, 0)});
   auto input = makeFlatVector<std::string>(
       {R"({"a": 9223372036854})",
        R"({"a": 9223372036855})",
        R"({"a": -9223372036854})",
        R"({"a": -9223372036855})",
-       R"({"a": 9223372036854775807})"});
+       R"({"a": 9223372036854775807})",
+       R"({"a": -9223372036854775808})"});
   testFromJson(input, makeRowVector({"a"}, {expected}));
 }
 

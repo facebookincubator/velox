@@ -30,9 +30,17 @@ Expected<util::ParsedTimestampWithTimeZone> parseSparkTimestamp(
     const tz::TimeZone* sessionTimeZone,
     bool allowTimeOnly);
 
+/// Converts parsed local timestamp fields to UTC using Spark's timezone rules.
+/// An explicit timezone or offset takes precedence over the session timezone.
+/// Nonexistent local times shift forward by the DST gap length, and ambiguous
+/// local times resolve to the earlier occurrence.
+Timestamp fromParsedSparkTimestamp(
+    util::ParsedTimestampWithTimeZone parsed,
+    const tz::TimeZone* sessionTimeZone);
+
 /// Lenient conversion of local 'time' to the GMT time.
 /// If the 'time' is invalid (DST gap), it will be corrected by
-/// shifting forward to the nearest valid time.
+/// shifting forward by the gap length.
 void toGMTWithGapCorrection(Timestamp& time, const tz::TimeZone& zone);
 
 } // namespace facebook::velox::functions::sparksql

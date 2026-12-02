@@ -483,6 +483,26 @@ TEST(DateTimeUtilTest, sparkTimestampTimeZoneCaseSensitivity) {
                   .hasError());
 }
 
+TEST(DateTimeUtilTest, sparkInvalidTimeErrors) {
+  for (const auto* input : {
+           "1970-01-01T01Z",
+           "1970-01-01T10:20Z",
+           "2016-12-31T23:59:60Z",
+           "1970-01-01T00:00:000Z",
+           "1970-01-01T24:00:00",
+           "1970-01-01T10:60:00",
+           "1970-01-01T10:20:",
+       }) {
+    SCOPED_TRACE(input);
+    VELOX_ASSERT_THROW(
+        parseTimestamp(input, TimestampParseMode::kSparkCast),
+        "Unable to parse timestamp value:");
+    VELOX_ASSERT_THROW(
+        parseTimestampWithTimezone(input, TimestampParseMode::kSparkCast),
+        "Unable to parse timestamp value:");
+  }
+}
+
 TEST(DateTimeUtilTest, fromTimestampWithTimezoneString) {
   EXPECT_EQ(
       parseTimestampWithTimezone(

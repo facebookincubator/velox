@@ -34,9 +34,9 @@ JSON Functions
     an integer represents seconds since the epoch.
 
     TIMESTAMP strings share the Spark-compatible parser used by
-    ``CAST(... AS TIMESTAMP)``. Hour-only and minute-only forms such as
-    ``"1970-01-01T01"`` and ``"1970-01-01 10:20"`` are accepted. A time zone
-    suffix requires seconds, so ``"1970-01-01T01Z"`` and
+    ``CAST(... AS TIMESTAMP)``. Hour-only forms such as ``"1970-01-01T01"``
+    and forms without seconds such as ``"1970-01-01 10:20"`` are accepted.
+    A time zone suffix requires seconds, so ``"1970-01-01T01Z"`` and
     ``"1970-01-01 10:20Z"`` are invalid. Leap seconds are rejected.
     Time zone names are case-sensitive, including ``UTC``, ``Z``, ``Etc/UTC``,
     region IDs such as ``America/Los_Angeles``, and fixed-offset aliases such as
@@ -49,6 +49,11 @@ JSON Functions
     For time-only forms beginning with ``T``, ``T`` must be the first character:
     ``" T10:20:30"`` is invalid. Leading whitespace remains accepted for
     unprefixed time-only values such as ``" 10:20:30"``.
+
+    A TIMESTAMP string containing a local time in a daylight-saving gap is
+    shifted forward by the length of the gap, as with ``CAST(... AS TIMESTAMP)``.
+    For example, ``"2021-03-14 02:30:00 America/Los_Angeles"`` is interpreted
+    as ``2021-03-14 03:30:00`` in that time zone.
 
     TIMESTAMP_UTC strings require a date component and must not contain a time
     zone. Time-only strings and integer values are rejected for this type.

@@ -726,7 +726,7 @@ and ``'T'`` date-time separators must be followed immediately by a digit.
 For dated values, outer whitespace is trimmed, so a bare trailing
 separator such as ``"2015-03-18 "`` is handled as a date-only value.
 
-Hour-only values such as ``"1970-01-01T01"`` and minute-only values such as
+Hour-only values such as ``"1970-01-01T01"`` and values without seconds such as
 ``"1970-01-01 10:20"`` are accepted, with omitted components set to zero.
 A timezone suffix requires seconds: ``"1970-01-01T01Z"`` and
 ``"1970-01-01 10:20Z"`` are invalid. Leap seconds, such as
@@ -746,6 +746,11 @@ For time-only forms beginning with ``T``, ``T`` must be the first character:
 ``" T10:20:30"`` is invalid. Leading whitespace remains accepted for
 unprefixed time-only values such as ``" 10:20:30"``.
 The Spark ``from_json`` function uses the same timestamp parsing rules.
+
+A local timestamp in a daylight-saving gap is shifted forward by the length
+of the gap. For example, ``"2021-03-14 02:30:00 America/Los_Angeles"`` is
+interpreted as ``2021-03-14 03:30:00`` in that timezone. The Spark ``from_json``
+function applies the same adjustment.
 
 Casting from invalid strings returns NULL when ANSI mode is disabled and throws
 an error when ANSI mode is enabled.

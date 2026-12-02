@@ -68,8 +68,7 @@ Expected<Timestamp> SparkCastHooks::castStringToTimestamp(
     // timestamp fields as-is, not subject to session timezone adjustment.
     return conversionResult.value().timestamp;
   }
-  return util::fromParsedTimestampWithTimeZone(
-      conversionResult.value(), sessionTimezone);
+  return fromParsedSparkTimestamp(conversionResult.value(), sessionTimezone);
 }
 
 template <typename T>

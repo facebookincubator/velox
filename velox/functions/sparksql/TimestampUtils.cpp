@@ -61,6 +61,19 @@ Expected<util::ParsedTimestampWithTimeZone> parseSparkTimestamp(
   return parsed;
 }
 
+Timestamp fromParsedSparkTimestamp(
+    util::ParsedTimestampWithTimeZone parsed,
+    const tz::TimeZone* sessionTimeZone) {
+  const auto* zone = parsed.timeZone
+      ? parsed.timeZone
+      : (parsed.offsetMillis.has_value() ? nullptr : sessionTimeZone);
+  if (zone) {
+    toGMTWithGapCorrection(parsed.timestamp, *zone);
+    return parsed.timestamp;
+  }
+  return util::fromParsedTimestampWithTimeZone(parsed, sessionTimeZone);
+}
+
 void toGMTWithGapCorrection(Timestamp& time, const tz::TimeZone& zone) {
   time = Timestamp(
       zone.correct_nonexistent_time(std::chrono::seconds(time.getSeconds()))

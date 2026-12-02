@@ -661,6 +661,10 @@ bool tryParseTimestampString(
   size_t timePos = 0;
   if (!tryParseTimeString(
           buf + pos, len - pos, timePos, microsSinceMidnight, parseMode)) {
+    if (parseMode == TimestampParseMode::kSparkCast) {
+      // A malformed Spark time is not a timezone suffix on a bare date.
+      return false;
+    }
     // The rest of the string is not a valid time, but it could be relevant to
     // the caller (e.g. it could be a time zone), return the date we parsed
     // and let them decide what to do with the rest.
