@@ -124,17 +124,6 @@ void CudfNestedLoopJoinBuild::buildAndPublish(
     buildRowCount = table->num_rows();
   }
 
-  // Record the build-ready event now, immediately after the build table
-  // is materialized on `stream` - not lazily on the probe side - so it
-  // captures this exact completion point before `stream` can be recycled
-  // by cudfGlobalStreamPool() for unrelated work. Every probe operator
-  // instance/batch just waits on this same event before reading buildData_
-  // (see CudfNestedLoopJoinProbe::waitForBuildReady()). `stream` is also
-  // published in CudfJoinBuildResult below: buildData_'s eventual free is
-  // stream-ordered on `stream` (it was allocated here), so every probe read
-  // makes `stream` wait on its own completion first (see
-  // CudfNestedLoopJoinProbe::recordReadCompletion()), ensuring that free
-  // can't run before all such reads are done.
   auto buildReadyEvent = std::make_shared<CudaEvent>(cudaEventDisableTiming);
   buildReadyEvent->recordFrom(stream);
 

@@ -40,12 +40,13 @@ template <typename Payload>
 struct CudfJoinBuildResult {
   Payload payload;
   /// The stream the build ran on. The payload's device memory is freed in this
-  /// stream's order, so each probe makes this stream wait on its own reads
-  /// before the free can run (see the probes' recordReadCompletion()).
+  /// stream's order. The nested loop join probe makes this stream wait on each
+  /// of its reads (CudfNestedLoopJoinProbe::recordReadCompletion()); the hash
+  /// join probe instead waits on the host for its reads before releasing the
+  /// payload (CudfHashJoinProbe::waitForReadCompletion()).
   cuda::stream_ref buildStream;
-  /// Recorded on buildStream by the build as soon as the payload is ready, not
-  /// lazily by a probe, so it captures that point before cudfGlobalStreamPool()
-  /// can recycle the stream. Every probe stream waits on this one event.
+  /// Recorded on buildStream right after the payload is built, before the
+  /// pool can hand the stream to other work. Probe streams wait on it.
   std::shared_ptr<CudaEvent> buildReadyEvent;
 };
 
@@ -55,13 +56,10 @@ using CudfHashJoinBuildData = std::pair<
     std::vector<std::shared_ptr<cudf::table>>,
     std::vector<std::shared_ptr<cudf::hash_join>>>;
 
-/// The single concatenated build-side table. The nested loop join does not
-/// batch its build side because the cross-join output is probe_rows x
-/// build_rows however the build is split, so a build that exceeds
-/// cudf::size_type limits fails early.
+/// The single concatenated build-side table.
 struct CudfNestedLoopJoinBuildData {
   std::shared_ptr<cudf::table> table;
-  // cudf::table cannot represent the row count of a zero-column table.
+  /// cudf::table cannot represent the row count of a zero-column table.
   cudf::size_type rowCount;
 };
 

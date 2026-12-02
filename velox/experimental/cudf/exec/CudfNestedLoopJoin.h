@@ -267,17 +267,10 @@ class CudfNestedLoopJoinProbe : public CudfOperatorBase {
   // buildMatchedFlags_ merge (right/full join only).
   std::optional<cuda::stream_ref> lastProbeStream_;
 
-  // Build-ready event, fetched once from the bridge in isBlocked() -
-  // already created and recorded by the build side, so waitForBuildReady()
-  // just needs to wait on it for every probe stream. See
-  // CudfJoinBuildResult::buildReadyEvent.
+  // Copied from the bridge in isBlocked(). See CudfJoinBuildResult.
   std::shared_ptr<CudaEvent> buildReadyEvent_;
 
-  // The build side's own stream, fetched once from the bridge in
-  // isBlocked(). recordReadCompletion() makes this stream wait on every
-  // probe batch's completion, so buildData_'s eventual stream-ordered free
-  // (enqueued on this same stream) is correctly ordered after all reads -
-  // see CudfJoinBuildResult::buildStream.
+  // Copied from the bridge in isBlocked(). See CudfJoinBuildResult.
   std::optional<cuda::stream_ref> buildStream_;
   // Reused event for recordReadCompletion()'s record-then-wait pattern.
   // Safe to reuse across calls since each call finishes using the current

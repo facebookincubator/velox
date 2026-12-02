@@ -25,13 +25,13 @@
 
 namespace facebook::velox::cudf_velox {
 
-/// Shared lifecycle of the cuDF hash and nested loop join builds. Each build
-/// driver accumulates its non-empty input batches. In noMoreInput(), the last
-/// driver to arrive at the allPeersArrived() barrier moves the inputs of all
-/// peer drivers into its own, releases the peers and calls buildAndPublish().
-/// The other drivers wait at the barrier until they are released. getOutput()
-/// always returns nullptr. A driver is finished once noMoreInput() was called
-/// and it no longer waits at the barrier.
+/// Implements the build lifecycle shared by the cuDF hash and nested loop join
+/// builds. Each build driver accumulates its non-empty input batches. In
+/// noMoreInput(), the last driver to arrive at the allPeersArrived() barrier
+/// moves the inputs of all peer drivers into its own, releases the peers and
+/// calls buildAndPublish(). The other drivers wait at the barrier until they
+/// are released. getOutput() always returns nullptr. A driver is finished once
+/// noMoreInput() was called and it no longer waits at the barrier.
 class CudfJoinBuild : public CudfOperatorBase {
  public:
   bool needsInput() const final;
