@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
+#include "velox/experimental/cudf/exec/CudfJoinIndices.h"
 #include "velox/experimental/cudf/exec/CudfNestedLoopJoin.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
@@ -289,7 +290,7 @@ void CudfNestedLoopJoinProbe::doNoMoreInput() {
         probeStreams.push_back(probe->lastProbeStream_);
       }
     }
-    joinProbeStreams(probeStreams, stream);
+    CudfJoinMatchTracker::joinPeerStreams(probeStreams, stream);
 
     // Merge buildMatchedFlags_ from all peers via BITWISE_OR.
     for (const auto& peer : peerOperators) {
@@ -416,8 +417,8 @@ CudfNestedLoopJoinProbe::crossJoinConditionalIndices(
 
   // repeat() each probe index numBuildRows times, tile() the build range
   // numProbeRows times, matching cudf::cross_join's probe-major row order.
-  auto probeRange = rowIndexSequence(numProbeRows, stream, mr);
-  auto buildRange = rowIndexSequence(numBuildRows, stream, mr);
+  auto probeRange = CudfJoinIndices::sequence(numProbeRows, stream, mr);
+  auto buildRange = CudfJoinIndices::sequence(numBuildRows, stream, mr);
   auto probeIndicesTable = cudf::repeat(
       cudf::table_view{{probeRange->view()}},
       numBuildRows,
@@ -555,8 +556,8 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::joinWithBuildBatch(
           "Conditional join output exceeds cudf::size_type limit: {} rows",
           leftIndicesBuffer->size());
 
-      leftIndicesView = indicesView(*leftIndicesBuffer);
-      rightIndicesView = indicesView(*rightIndicesBuffer);
+      leftIndicesView = CudfJoinIndices::view(*leftIndicesBuffer);
+      rightIndicesView = CudfJoinIndices::view(*rightIndicesBuffer);
     } else {
       // Condition spans both sides with a non-AST sub-expression; evaluate
       // it generally against the full cross product instead of driving
@@ -575,7 +576,7 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::joinWithBuildBatch(
       // CudfNestedLoopJoinBuild::buildAndPublish), so joinWithBuildBatch runs
       // exactly once per probe input. probeMatchedFlags_ is the result of
       // this single contains() call; no cross-batch BITWISE_OR is needed.
-      probeMatchedFlags_ = matchedRowFlags(
+      probeMatchedFlags_ = CudfJoinMatchTracker::matchedFlags(
           leftIndicesView, probeTableView.num_rows(), stream, get_temp_mr());
     }
 
@@ -768,7 +769,8 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
           scalar, numProbeRows, stream, tempMrs());
     } else {
       // Filtered: compute matched probe indices against the single build table.
-      matchFlags = makeAllFalseColumn(numProbeRows, stream, get_temp_mr());
+      matchFlags = CudfJoinMatchTracker::allFalseFlags(
+          numProbeRows, stream, get_temp_mr());
 
       // Owning storage for whichever path below produces the matched probe
       // indices; matchedIndicesView aliases into one of these two.
@@ -806,7 +808,7 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
             tempMrs());
         matchedIndicesSize =
             static_cast<cudf::size_type>(matchedIndicesBuffer->size());
-        matchedIndicesView = indicesView(*matchedIndicesBuffer);
+        matchedIndicesView = CudfJoinIndices::view(*matchedIndicesBuffer);
       } else {
         // Condition spans both sides with a non-AST sub-expression; a probe
         // row "matches" (for the semi-join match flag) if it appears at all
@@ -826,7 +828,7 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
       if (matchedIndicesSize > 0) {
         // Build a sequence [0..numProbeRows) and check which indices
         // appear in the semi-join result.
-        auto matchedInBatch = matchedRowFlags(
+        auto matchedInBatch = CudfJoinMatchTracker::matchedFlags(
             matchedIndicesView, numProbeRows, stream, get_temp_mr());
 
         matchFlags = cudf::binary_operation(
@@ -861,7 +863,7 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
     input_.reset();
 
     auto size = static_cast<vector_size_t>(result->num_rows());
-    return makeJoinOutput(
+    return CudfJoinOutputLayout::makeOutput(
         operatorCtx_->pool(), outputType_, size, std::move(result), stream);
   }
 
@@ -878,7 +880,7 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
           stream);
       if (result->num_rows() > 0) {
         auto size = static_cast<vector_size_t>(result->num_rows());
-        return makeJoinOutput(
+        return CudfJoinOutputLayout::makeOutput(
             operatorCtx_->pool(), outputType_, size, std::move(result), stream);
       }
       // Join produced no matched rows; fall through to mismatch emission.
@@ -891,7 +893,7 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
     probeMatchedFlags_.reset();
     if (mismatchResult && mismatchResult->num_rows() > 0) {
       auto size = static_cast<vector_size_t>(mismatchResult->num_rows());
-      return makeJoinOutput(
+      return CudfJoinOutputLayout::makeOutput(
           operatorCtx_->pool(),
           outputType_,
           size,
@@ -914,7 +916,7 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
           static_cast<cudf::size_type>(cudfInput->size()),
           buildData_->rowCount);
       input_.reset();
-      return makeJoinOutput(
+      return CudfJoinOutputLayout::makeOutput(
           operatorCtx_->pool(),
           outputType_,
           outputRows,
@@ -930,7 +932,7 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
     if (result->num_rows() > 0) {
       input_.reset();
       auto size = static_cast<vector_size_t>(result->num_rows());
-      return makeJoinOutput(
+      return CudfJoinOutputLayout::makeOutput(
           operatorCtx_->pool(), outputType_, size, std::move(result), stream);
     }
   }
@@ -943,7 +945,7 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
     probeMatchedFlags_.reset();
     if (mismatchResult && mismatchResult->num_rows() > 0) {
       auto size = static_cast<vector_size_t>(mismatchResult->num_rows());
-      return makeJoinOutput(
+      return CudfJoinOutputLayout::makeOutput(
           operatorCtx_->pool(),
           outputType_,
           size,

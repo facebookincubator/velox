@@ -19,6 +19,7 @@
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
+#include "velox/experimental/cudf/vector/CudfVector.h"
 
 #include "velox/common/base/Exceptions.h"
 
@@ -197,6 +198,19 @@ void CudfJoinOutputLayout::fillNullBuildColumns(
     cudf::size_type numRows,
     cuda::stream_ref stream) const {
   fillNullColumns(buildProjections_, buildType_, outCols, numRows, stream);
+}
+
+RowVectorPtr CudfJoinOutputLayout::makeOutput(
+    memory::MemoryPool* pool,
+    const RowTypePtr& outputType,
+    vector_size_t size,
+    std::unique_ptr<cudf::table> table,
+    cuda::stream_ref stream) {
+  if (size == 0) {
+    return nullptr;
+  }
+  return std::make_shared<CudfVector>(
+      pool, outputType, size, std::move(table), stream);
 }
 
 cudf::table_view makeExtendedTableView(

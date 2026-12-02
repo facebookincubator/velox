@@ -27,7 +27,9 @@ add_library(
   CudfHashJoin.cpp
   CudfJoin.cpp
   CudfJoinBuild.cpp
-  CudfJoinProbe.cpp
+  CudfJoinIndices.cpp
+  CudfJoinMatchTracker.cpp
+  CudfJoinReadTracker.cpp
   CudfLimit.cpp
   CudfLocalMerge.cpp
   CudfLocalPartition.cpp
