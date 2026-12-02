@@ -979,6 +979,11 @@ if(VELOX_ENABLE_NIMBLE)
   # third dependency, FSST, is vendored under velox/external/fsst instead.
   velox_set_source(flatbuffers)
   velox_resolve_dependency(flatbuffers)
+  # With cuDF enabled, its CPM download satisfies find_package(flatbuffers), so
+  # neither FindFlatBuffers.cmake nor flatbuffers.cmake sets the include dir.
+  if(NOT FLATBUFFERS_INCLUDE_DIR AND CPM_PACKAGE_flatbuffers_SOURCE_DIR)
+    set(FLATBUFFERS_INCLUDE_DIR "${CPM_PACKAGE_flatbuffers_SOURCE_DIR}/include")
+  endif()
   # build_flatbuffers() only ships with FlatBuffers 22.9.4 and later, and a
   # bundled build does not put the package's own modules on CMAKE_MODULE_PATH at
   # all, so CMake/third-party/BuildFlatBuffers.cmake is used unconditionally to
