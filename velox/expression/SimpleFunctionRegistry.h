@@ -144,6 +144,11 @@ class SimpleFunctionRegistry {
       return type_;
     }
 
+    /// Returns the signature that matched the argument types.
+    const FunctionSignature& signature() const {
+      return *functionEntry_.getMetadata().signature();
+    }
+
     std::string helpMessage(const std::string& name) const {
       return functionEntry_.getMetadata().helpMessage(name);
     }

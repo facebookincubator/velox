@@ -36,8 +36,8 @@ class RandTest : public SparkFunctionBaseTest {
 
   std::optional<double> randWithNullSeed(int32_t partitionIndex = 0) {
     setSparkPartitionId(partitionIndex);
-    std::optional<int32_t> seed = std::nullopt;
-    return evaluateOnce<double>("rand(c0)", seed);
+    return evaluateOnce<double>(
+        "rand(cast(null as integer))", makeRowVector(ROW({}), 1));
   }
 
   std::optional<double> randWithNoSeed() {

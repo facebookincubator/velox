@@ -34,9 +34,6 @@ struct ArrayInsert {
       const arg_type<int32_t>* /*pos*/,
       const arg_type<Generic<T1>>* /*item*/,
       const arg_type<bool>* legacyNegativeIndex) {
-    if (legacyNegativeIndex == nullptr) {
-      VELOX_USER_FAIL("Constant legacyNegativeIndex is expected.");
-    }
     legacyNegativeIndex_ = *legacyNegativeIndex;
   }
 

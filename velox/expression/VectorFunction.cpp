@@ -193,6 +193,28 @@ std::shared_ptr<VectorFunction> getVectorFunction(
   return functionWithMetadata->first;
 }
 
+void checkConstantArguments(
+    std::string_view name,
+    const FunctionSignature& signature,
+    const std::vector<TypePtr>& inputTypes,
+    const std::vector<VectorPtr>& constantInputs) {
+  if (!signature.hasConstantArgument()) {
+    return;
+  }
+
+  const auto& constantArguments = signature.constantArguments();
+  for (size_t i = 0; i < inputTypes.size(); ++i) {
+    const auto index = std::min(i, constantArguments.size() - 1);
+    if (!constantArguments[index] || signature.isLambdaArgumentAt(index)) {
+      continue;
+    }
+    if (i >= constantInputs.size() || constantInputs[i] == nullptr) {
+      VELOX_USER_FAIL(
+          "Argument must be constant: {}, position {}", name, i + 1);
+    }
+  }
+}
+
 std::optional<
     std::pair<std::shared_ptr<VectorFunction>, VectorFunctionMetadata>>
 getVectorFunctionWithMetadata(
@@ -215,6 +237,8 @@ getVectorFunctionWithMetadata(
           exec::SignatureBinder binder(
               *signature, inputTypes, TypeCoercer::defaults());
           if (binder.tryBind()) {
+            checkConstantArguments(
+                name, *signature, inputTypes, constantInputs);
             auto inputArgs = toVectorFunctionArgs(inputTypes, constantInputs);
 
             return {

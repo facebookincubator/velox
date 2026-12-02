@@ -36,7 +36,6 @@ struct UuidFunction {
       const std::vector<TypePtr>& /*inputTypes*/,
       const core::QueryConfig& config,
       const int64_t* seed) {
-    VELOX_CHECK_NOT_NULL(seed, "seed argument must be constant");
     const int32_t partitionId = SparkQueryConfig{config}.partitionId();
     generator_.seed((*seed) + partitionId);
   }

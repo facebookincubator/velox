@@ -23,14 +23,6 @@ namespace {
 
 using ::re2::RE2;
 
-void ensureRegexIsConstant(
-    const char* functionName,
-    const VectorPtr& patternVector) {
-  if (!patternVector || !patternVector->isConstantEncoding()) {
-    VELOX_USER_FAIL("{} requires a constant pattern.", functionName);
-  }
-}
-
 // REGEXP_REPLACE(string, pattern, overwrite) → string
 // REGEXP_REPLACE(string, pattern, overwrite, position) → string
 //
@@ -194,26 +186,57 @@ struct RegexpReplaceFunction {
 } // namespace
 
 // These functions delegate to the RE2-based implementations in
-// common/RegexFunctions.h, but check to ensure that syntax that has different
-// semantics between Spark (which uses java.util.regex) and RE2 throws an
-// error.
+// velox/functions/lib/Re2Functions.h.
 std::shared_ptr<exec::VectorFunction> makeRLike(
     const std::string& name,
     const std::vector<exec::VectorFunctionArg>& inputArgs,
     const core::QueryConfig& config) {
-  // Return any errors from re2Search() first.
-  auto result = makeRe2Search(name, inputArgs, config);
-  ensureRegexIsConstant("RLIKE", inputArgs[1].constantValue);
-  return result;
+  return makeRe2Search(name, inputArgs, config);
+}
+
+std::vector<std::shared_ptr<exec::FunctionSignature>> rlikeSignatures() {
+  // varchar|unknown, constant varchar|unknown -> boolean
+  std::vector<std::shared_ptr<exec::FunctionSignature>> signatures;
+  for (const auto* input : {"varchar", "unknown"}) {
+    for (const auto* pattern : {"varchar", "unknown"}) {
+      signatures.push_back(
+          exec::FunctionSignatureBuilder()
+              .returnType("boolean")
+              .argumentType(input)
+              .constantArgumentType(pattern)
+              .build());
+    }
+  }
+  return signatures;
 }
 
 std::shared_ptr<exec::VectorFunction> makeRegexExtract(
     const std::string& name,
     const std::vector<exec::VectorFunctionArg>& inputArgs,
     const core::QueryConfig& config) {
-  auto result = makeRe2Extract(name, inputArgs, config, /*emptyNoMatch=*/true);
-  ensureRegexIsConstant("REGEXP_EXTRACT", inputArgs[1].constantValue);
-  return result;
+  return makeRe2Extract(name, inputArgs, config, /*emptyNoMatch=*/true);
+}
+
+std::vector<std::shared_ptr<exec::FunctionSignature>>
+regexpExtractSignatures() {
+  // varchar, constant varchar -> varchar
+  // varchar, constant varchar, integer|bigint -> varchar
+  std::vector<std::shared_ptr<exec::FunctionSignature>> signatures{
+      exec::FunctionSignatureBuilder()
+          .returnType("varchar")
+          .argumentType("varchar")
+          .constantArgumentType("varchar")
+          .build()};
+  for (const auto* groupId : {"bigint", "integer"}) {
+    signatures.push_back(
+        exec::FunctionSignatureBuilder()
+            .returnType("varchar")
+            .argumentType("varchar")
+            .constantArgumentType("varchar")
+            .argumentType(groupId)
+            .build());
+  }
+  return signatures;
 }
 
 void registerRegexpReplace(const std::string& prefix) {

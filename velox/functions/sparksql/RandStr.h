@@ -48,9 +48,6 @@ struct RandStrFunction {
       const core::QueryConfig& config,
       const TLen* length,
       const TSeed* seed) {
-    VELOX_USER_CHECK_NOT_NULL(
-        length, "length argument must be a constant value");
-    VELOX_USER_CHECK_NOT_NULL(seed, "seed argument must be a constant value");
     VELOX_USER_CHECK_GE(
         static_cast<int64_t>(*length), 0, "length must be non-negative");
     length_ = static_cast<int32_t>(*length);

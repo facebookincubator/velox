@@ -63,9 +63,6 @@ struct EmptyApproxSetWithMaxErrorFunction {
       const std::vector<TypePtr>& /*inputTypes*/,
       const core::QueryConfig& /*config*/,
       const double* maxStandardError) {
-    VELOX_USER_CHECK_NOT_NULL(
-        maxStandardError,
-        "empty_approx_set function requires constant value for maxStandardError argument");
     common::hll::checkMaxStandardError(*maxStandardError);
     serialized_ = common::hll::SparseHlls::serializeEmpty(
         common::hll::toIndexBitLength(*maxStandardError));
