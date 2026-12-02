@@ -100,8 +100,6 @@ class CudfNestedLoopJoinBuild : public CudfJoinBuild {
 /// Multiple probe operators can run concurrently on different batches.
 class CudfNestedLoopJoinProbe : public CudfOperatorBase {
  public:
-  using build_data_type = CudfNestedLoopJoinBuildData;
-
   CudfNestedLoopJoinProbe(
       int32_t operatorId,
       exec::DriverCtx* driverCtx,
@@ -203,7 +201,7 @@ class CudfNestedLoopJoinProbe : public CudfOperatorBase {
 
   std::shared_ptr<const core::NestedLoopJoinNode> joinNode_;
   core::JoinType joinType_;
-  std::optional<build_data_type> buildData_;
+  std::optional<CudfNestedLoopJoinBuildData> buildData_;
 
   // Filter condition AST (for conditional_inner_join when filter exists).
   bool hasFilter_{false};

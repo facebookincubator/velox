@@ -80,8 +80,6 @@ class CudfHashJoinBuild : public CudfJoinBuild {
  */
 class CudfHashJoinProbe : public CudfOperatorBase {
  public:
-  using hash_type = CudfHashJoinBuildData;
-
   CudfHashJoinProbe(
       int32_t operatorId,
       exec::DriverCtx* driverCtx,
@@ -145,7 +143,7 @@ class CudfHashJoinProbe : public CudfOperatorBase {
 
   std::shared_ptr<const core::HashJoinNode> joinNode_;
   /** @brief Hash tables and join objects received from build operator */
-  std::optional<hash_type> hashObject_;
+  std::optional<CudfHashJoinBuildData> hashObject_;
 
   // Filter related members
   /** @brief Whether to use AST-based filtering (false if filter spans both
