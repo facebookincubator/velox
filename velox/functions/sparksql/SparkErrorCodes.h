@@ -25,9 +25,13 @@ namespace facebook::velox::functions::sparksql::spark_error_code {
 
 inline constexpr std::string_view kArithmeticOverflow =
     "SPARK:ARITHMETIC_OVERFLOW";
+inline constexpr std::string_view kCollectionSizeLimitExceededFunction =
+    "SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION";
 inline constexpr std::string_view kDivideByZero = "SPARK:DIVIDE_BY_ZERO";
 inline constexpr std::string_view kIntervalArithmeticOverflowWithoutSuggestion =
     "SPARK:INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION";
+inline constexpr std::string_view kInvalidIndexOfZero =
+    "SPARK:INVALID_INDEX_OF_ZERO";
 inline constexpr std::string_view kRemainderByZero = "SPARK:REMAINDER_BY_ZERO";
 
 } // namespace facebook::velox::functions::sparksql::spark_error_code

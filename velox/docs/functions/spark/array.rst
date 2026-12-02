@@ -62,10 +62,13 @@ Array Functions
 .. spark:function:: array_insert(array(E), pos, E, legacyNegativeIndex) -> array(E)
 
     Places new element into index ``pos`` of the input ``array``. Returns NULL if the input ``array`` or
-    ``pos`` is NULL. Array indices are 1-based and exception is thrown when ``pos`` is 0. The maximum
-    negative index is -1. When ``legacyNegativeIndex`` is true, -1 points to the last but one position.
-    Otherwise, -1 points to the last position. Index above array size appends the array or prepends the
-    array if index is negative, with 'null' elements. ::
+    ``pos`` is NULL. Array indices are 1-based and exception is thrown when ``pos`` is 0, with the error
+    code ``SPARK:INVALID_INDEX_OF_ZERO``. The maximum negative index is -1. When ``legacyNegativeIndex``
+    is true, -1 points to the last but one position. Otherwise, -1 points to the last position. Index
+    above array size appends the array or prepends the array if index is negative, with 'null' elements.
+    Throws an error when the result array has more than 10000 elements. The error code is
+    ``SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION`` when the size is also above Spark's limit of
+    2147483632 elements. ::
 
         SELECT array_insert(NULL, 1, 0, false); -- NULL
         SELECT array_insert(NULL, 1, 0, true); -- NULL
@@ -223,7 +226,8 @@ Array Functions
 
     Concatenates the arrays ``array1``, ``array2``, ..., ``arrayN``. All parameters have the same type.
     This function provides the same functionality as the SQL-standard concatenation operator (``||``).
-    Fails if the result array size exceeds INT_MAX - 15. ::
+    Fails if the result array size exceeds INT_MAX - 15, with the error code
+    ``SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION``. ::
 
         SELECT concat(array(1, 2, 3), array(4, 5), array(6)); -- [1, 2, 3, 4, 5, 6]
         SELECT concat(array(1, 2, 3), null); -- NULL
@@ -250,7 +254,9 @@ Array Functions
 .. spark:function:: flatten(array(array(E))) -> array(E)
 
     Transforms an array of arrays into a single array.
-    Returns NULL if the input is NULL or any of the nested arrays is NULL. ::
+    Returns NULL if the input is NULL or any of the nested arrays is NULL.
+    Fails if the result array size exceeds INT_MAX - 15, with the error code
+    ``SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION``. ::
 
         SELECT flatten(array(array(1, 2), array(3, 4))); -- [1, 2, 3, 4]
         SELECT flatten(array(array(1, 2), array(3, NULL))); -- [1, 2, 3, NULL]
