@@ -15,7 +15,6 @@
  */
 #pragma once
 
-#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -347,41 +346,26 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
 
     EncodingSelectionResult selectDictionary(std::span<const T> logicalValues) {
       writer_->selectDictionary();
-      auto& builder = writer_->builder();
-      mapping_ = builder.lookup(logicalValues);
-      // Temporary: the file writer does not store misses yet. See
-      // checkNoMisses().
-      checkNoMisses(builder, logicalValues);
-      NIMBLE_CHECK_EQ(
-          mapping_->indices().size(),
-          logicalValues.size(),
-          "Shared dictionary index count differs from value count.");
+      mapping_ = writer_->builder().lookup(logicalValues);
+      const auto inDictionary = mapping_->inDictionary();
+      if (inDictionary.empty()) {
+        NIMBLE_CHECK_EQ(
+            mapping_->indices().size(),
+            logicalValues.size(),
+            "Shared dictionary index count differs from value count.");
+      } else {
+        // A pruned External dictionary misses some values. The encoding
+        // stores them as exceptions.
+        NIMBLE_CHECK_EQ(
+            inDictionary.size(),
+            logicalValues.size(),
+            "Shared dictionary in-dictionary flag count differs from value "
+            "count.");
+      }
       return {
           .encodingType = EncodingType::SharedDictionary,
-          .sharedDictionaryInput =
-              SharedDictionaryEncodingInput{.indices = mapping_->indices()}};
-    }
-
-    // Temporary check. The file writer does not store misses yet: it passes
-    // only indices to SharedDictionaryEncoding, so a miss would have no
-    // stored value. This check keeps the old user error for a value missing
-    // from an External dictionary. It fails on the first value mapping_
-    // flags as a miss.
-    // TODO: Remove this check when the file writer supports pruned
-    // dictionaries (misses stored as exceptions).
-    void checkNoMisses(
-        const SharedDictionaryBuilder<T>& builder,
-        std::span<const T> logicalValues) const {
-      const auto inDictionary = mapping_->inDictionary();
-      const auto miss =
-          std::find(inDictionary.begin(), inDictionary.end(), false);
-      if (miss != inDictionary.end()) {
-        NIMBLE_USER_FAIL(
-            "{} shared dictionary {} does not contain value {}.",
-            builder.scope(),
-            builder.dictionaryId(),
-            logicalValues[miss - inDictionary.begin()]);
-      }
+          .sharedDictionaryInput = SharedDictionaryEncodingInput{
+              .indices = mapping_->indices(), .inDictionary = inDictionary}};
     }
 
     std::unique_ptr<EncodingSelectionPolicyBase> createImpl(
@@ -389,10 +373,21 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
         NestedEncodingIdentifier nestedEncodingIdentifier,
         DataType nestedDataType) final {
       if (parentEncodingType == EncodingType::SharedDictionary) {
-        NIMBLE_CHECK_EQ(
-            nestedEncodingIdentifier,
-            EncodingIdentifiers::SharedDictionary::Indices);
-        NIMBLE_CHECK_EQ(nestedDataType, DataType::Uint32);
+        switch (nestedEncodingIdentifier) {
+          case EncodingIdentifiers::SharedDictionary::Indices:
+            NIMBLE_CHECK_EQ(nestedDataType, DataType::Uint32);
+            break;
+          case EncodingIdentifiers::SharedDictionary::InDictionary:
+            NIMBLE_CHECK_EQ(nestedDataType, DataType::Bool);
+            break;
+          case EncodingIdentifiers::SharedDictionary::Exceptions:
+            NIMBLE_CHECK_EQ(nestedDataType, TypeTraits<T>::dataType);
+            break;
+          default:
+            NIMBLE_UNREACHABLE(
+                "Unknown shared dictionary nested encoding identifier {}.",
+                static_cast<int>(nestedEncodingIdentifier));
+        }
         return writer_->createNonSharedEncodingPolicy(nestedDataType);
       }
       if (parentEncodingType == EncodingType::Nullable) {
