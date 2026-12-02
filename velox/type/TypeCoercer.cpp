@@ -159,12 +159,17 @@ TypeCoercer::TypeCoercer(const std::vector<CoercionEntry>& rules) {
     // is supported (the minimum-width decimal -- see CoercionEntry doc).
     auto [it, inserted] = rules_.emplace(
         std::make_pair(entry.from->name(), entry.to->name()),
-        Coercion{.type = entry.to, .cost = entry.cost});
+        Rule{
+            .coercion = Coercion{.type = entry.to, .cost = entry.cost},
+            .widening = entry.widening});
     VELOX_CHECK(
         inserted,
         "Duplicate coercion rule {} -> {} in TypeCoercer rule set",
         entry.from->name(),
         entry.to->name());
+    if (entry.widening) {
+      wideningTargets_[entry.from->name()].push_back(entry.to);
+    }
   }
 
   unknownFallbackCost_ = maxUnknownCost + 1;
@@ -180,7 +185,8 @@ std::optional<Coercion> TypeCoercer::coerce(
     const TypePtr& fromType,
     const TypePtr& toType) const {
   if (fromType->size() == 0 && toType->size() == 0) {
-    if (auto coercion = coerceTypeBase(fromType, toType)) {
+    if (auto coercion =
+            coerceTypeBase(fromType, toType, /*wideningOnly=*/false)) {
       return coercion;
     }
   } else if (
@@ -210,12 +216,13 @@ std::optional<Coercion> TypeCoercer::coerce(
   if (it == rules_.end()) {
     return std::nullopt;
   }
-  return it->second;
+  return it->second.coercion;
 }
 
 std::optional<Coercion> TypeCoercer::coerceTypeBase(
     const TypePtr& fromType,
-    const TypePtr& toType) const {
+    const TypePtr& toType,
+    bool wideningOnly) const {
   if (fromType->name() == toType->name()) {
     return Coercion{.type = fromType, .cost = 0};
   }
@@ -223,19 +230,23 @@ std::optional<Coercion> TypeCoercer::coerceTypeBase(
   // Check this coercer's rule set first.
   auto it = rules_.find({fromType->name(), toType->name()});
   if (it != rules_.end()) {
-    if (toType->isDecimal() && it->second.type->isDecimal()) {
-      if (it->second.type->isShortDecimal()) {
-        if (!it->second.type->asShortDecimal().isCoercibleTo(*toType)) {
+    if (wideningOnly && !it->second.widening) {
+      return std::nullopt;
+    }
+    const auto& coercion = it->second.coercion;
+    if (toType->isDecimal() && coercion.type->isDecimal()) {
+      if (coercion.type->isShortDecimal()) {
+        if (!coercion.type->asShortDecimal().isCoercibleTo(*toType)) {
           return std::nullopt;
         }
       } else {
-        if (!it->second.type->asLongDecimal().isCoercibleTo(*toType)) {
+        if (!coercion.type->asLongDecimal().isCoercibleTo(*toType)) {
           return std::nullopt;
         }
       }
-      return Coercion{.type = toType, .cost = it->second.cost};
+      return Coercion{.type = toType, .cost = coercion.cost};
     }
-    return it->second;
+    return coercion;
   }
 
   // Fall back to CastRulesRegistry for custom-type coercions. Custom-type
@@ -284,6 +295,52 @@ TypePtr leastCommonSuperRowType(
 
 } // namespace
 
+TypePtr TypeCoercer::leastCommonSuperScalarType(
+    const TypePtr& a,
+    const TypePtr& b) const {
+  if (coerceTypeBase(a, b, /*wideningOnly=*/true)) {
+    return b;
+  }
+  if (coerceTypeBase(b, a, /*wideningOnly=*/true)) {
+    return a;
+  }
+  // Decimals unify only by precision and scale, never through a third type.
+  if (a->isDecimal() || b->isDecimal()) {
+    return nullptr;
+  }
+
+  std::vector<TypePtr> candidates;
+  for (const auto& type : {a, b}) {
+    if (auto it = wideningTargets_.find(type->name());
+        it != wideningTargets_.end()) {
+      candidates.insert(candidates.end(), it->second.begin(), it->second.end());
+    }
+  }
+
+  TypePtr best;
+  int32_t bestCost{0};
+  bool tied{false};
+  for (const auto& candidate : candidates) {
+    const auto fromA = coerceTypeBase(a, candidate, /*wideningOnly=*/true);
+    if (!fromA) {
+      continue;
+    }
+    const auto fromB = coerceTypeBase(b, candidate, /*wideningOnly=*/true);
+    if (!fromB) {
+      continue;
+    }
+    const auto cost = fromA->cost + fromB->cost;
+    if (best == nullptr || cost < bestCost) {
+      best = candidate;
+      bestCost = cost;
+      tied = false;
+    } else if (cost == bestCost && !best->equivalent(*candidate)) {
+      tied = true;
+    }
+  }
+  return tied ? nullptr : best;
+}
+
 TypePtr TypeCoercer::leastCommonSuperType(const TypePtr& a, const TypePtr& b)
     const {
   if (a->isUnknown()) {
@@ -305,15 +362,7 @@ TypePtr TypeCoercer::leastCommonSuperType(const TypePtr& a, const TypePtr& b)
       }
     }
 
-    if (coerceTypeBase(a, b)) {
-      return b;
-    }
-
-    if (coerceTypeBase(b, a)) {
-      return a;
-    }
-
-    return nullptr;
+    return leastCommonSuperScalarType(a, b);
   }
 
   if (a->name() != b->name()) {
