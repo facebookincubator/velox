@@ -87,6 +87,34 @@ void complexGatherCopy(
     const std::vector<const RowVector*>& sources,
     const std::vector<vector_size_t>& sourceIndices,
     column_index_t sourceChannel) {
+  if (target->encoding() == VectorEncoding::Simple::FLAT_MAP) {
+    std::vector<
+        std::pair<const BaseVector*, std::vector<BaseVector::CopyRange>>>
+        sourceRanges;
+    for (int i = 0; i < count; ++i) {
+      const auto* source = sources[i]->childAt(sourceChannel).get();
+      auto entry = std::find_if(
+          sourceRanges.rbegin(), sourceRanges.rend(), [&](const auto& ranges) {
+            return ranges.first == source;
+          });
+      auto& ranges = entry == sourceRanges.rend()
+          ? sourceRanges
+                .emplace_back(source, std::vector<BaseVector::CopyRange>{})
+                .second
+          : entry->second;
+      if (!ranges.empty() &&
+          ranges.back().sourceIndex + ranges.back().count == sourceIndices[i] &&
+          ranges.back().targetIndex + ranges.back().count == targetIndex + i) {
+        ++ranges.back().count;
+      } else {
+        ranges.push_back({sourceIndices[i], targetIndex + i, 1});
+      }
+    }
+    for (const auto& [source, ranges] : sourceRanges) {
+      target->copyRanges(source, ranges);
+    }
+    return;
+  }
   for (int i = 0; i < count; ++i) {
     target->copy(
         sources[i]->childAt(sourceChannel).get(),

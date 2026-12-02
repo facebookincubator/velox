@@ -37,6 +37,9 @@ class ContainerRowSerde {
       ByteOutputStream& out,
       const ContainerRowSerdeOptions& options);
 
+  /// Deserializes a value from 'in' into result[index]. A FlatMapVector result
+  /// must have no key present at 'index', since only the keys of the value are
+  /// added there.
   static void
   deserialize(ByteInputStream& in, vector_size_t index, BaseVector* result);
 

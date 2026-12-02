@@ -914,6 +914,20 @@ class RowContainer {
     return rowColumnsStats_[columnIndex].nullCount() > 0;
   }
 
+  /// Returns true if a FlatMapVector was ever stored in the column, even if
+  /// the container was cleared since.
+  bool hasFlatMaps(int32_t columnIndex) const {
+    return static_cast<size_t>(columnIndex) < flatMapColumns_.size() &&
+        flatMapColumns_[columnIndex];
+  }
+
+  /// Replaces 'result' with a FlatMapVector of the same type and size and no
+  /// keys if the column holds flat maps and 'result' is not a FlatMapVector
+  /// this caller owns alone. extractColumn() then keeps the maps flat: the
+  /// keys of the result are the union of the keys of the extracted rows, in
+  /// the order they are first seen.
+  void ensureFlatMapResult(int32_t columnIndex, VectorPtr& result) const;
+
   // Debugging and testing.
 
   /// Returns a summary of the container: key types, dependent types, number of
@@ -1254,6 +1268,16 @@ class RowContainer {
       int32_t resultOffset,
       const VectorPtr& result);
 
+  // Notes when 'decoded' stores a flat map into a MAP column.
+  void recordFlatMaps(const DecodedVector& decoded, int32_t columnIndex);
+
+  // Readies 'numRows' rows of a FlatMapVector from 'resultOffset' for
+  // extraction. Writing from the first row prepares the vector for reuse, which
+  // keeps its keys and buffers when nothing else holds them; otherwise the rows
+  // are cleared from the in-map bits of the keys already present.
+  static void
+  prepareFlatMapRows(int32_t resultOffset, int32_t numRows, BaseVector& result);
+
   static void extractString(
       StringView value,
       FlatVector<StringView>* values,
@@ -1347,6 +1371,10 @@ class RowContainer {
   // The stats of the keys and dependent columns, in the order of
   // 'layout_.types'.
   std::vector<RowColumnStats> rowColumnsStats_;
+
+  // Whether a FlatMapVector was ever stored in each column. Indices align with
+  // 'layout_.types'. Empty until the first flat map is stored.
+  std::vector<bool> flatMapColumns_;
 
   // The count of entries that have an extra normalized_key_t before the
   // start.
@@ -1799,7 +1827,10 @@ inline void RowContainer::extractColumnTypedInternal(
     int32_t resultOffset,
     const VectorPtr& result) {
   // Resize the result vector before all copies.
-  result->resize(numRows + resultOffset);
+  if (result->encoding() != VectorEncoding::Simple::FLAT_MAP ||
+      result->size() < numRows + resultOffset) {
+    result->resize(numRows + resultOffset);
+  }
 
   if constexpr (
       Kind == TypeKind::ROW || Kind == TypeKind::ARRAY ||
@@ -2048,6 +2079,9 @@ inline void RowContainer::extractComplexType(
   const auto offset = column.offset();
 
   VELOX_DCHECK_LE(numRows + resultOffset, result->size());
+  if (result->encoding() == VectorEncoding::Simple::FLAT_MAP) {
+    prepareFlatMapRows(resultOffset, numRows, *result);
+  }
   for (int i = 0; i < numRows; ++i) {
     const char* row;
     if constexpr (useRowNumbers) {

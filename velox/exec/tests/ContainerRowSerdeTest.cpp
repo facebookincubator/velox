@@ -22,6 +22,7 @@
 #include "velox/common/memory/HashStringAllocator.h"
 #include "velox/common/testutil/OptionalEmpty.h"
 #include "velox/type/tests/utils/CustomTypesForTesting.h"
+#include "velox/vector/FlatMapVector.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
@@ -313,6 +314,196 @@ TEST_F(ContainerRowSerdeTest, map) {
     auto deserialized = deserialize(position, data->type(), data->size());
     assertNotEqualVectors(
         data->mapKeys(), deserialized->as<MapVector>()->mapKeys());
+  }
+}
+
+TEST_F(ContainerRowSerdeTest, flatMap) {
+  const std::vector<std::string> json = {
+      "{3: 30, 1: 10, 2: null}",
+      "{4: 40}",
+      "{}",
+      "{1: 11}",
+  };
+  auto flatMap = makeFlatMapVectorFromJson<int32_t, int64_t>(json);
+  auto map = makeMapVectorFromJson<int32_t, int64_t>(json);
+
+  for (bool isKey : {false, true}) {
+    SCOPED_TRACE(fmt::format("isKey: {}", isKey));
+    const ContainerRowSerdeOptions options{.isKey = isKey};
+    auto result = std::make_shared<FlatMapVector>(
+        pool(),
+        map->type(),
+        nullptr,
+        0,
+        BaseVector::create(map->type()->asMap().keyType(), 0, pool()),
+        std::vector<VectorPtr>{},
+        std::vector<BufferPtr>{});
+    for (auto i = 0; i < flatMap->size(); ++i) {
+      ByteOutputStream flatMapOut(&allocator_);
+      auto flatMapPosition = allocator_.newWrite(flatMapOut);
+      ContainerRowSerde::serialize(*flatMap, i, flatMapOut, options);
+      allocator_.finishWrite(flatMapOut, 0);
+
+      ByteOutputStream mapOut(&allocator_);
+      auto mapPosition = allocator_.newWrite(mapOut);
+      ContainerRowSerde::serialize(*map, i, mapOut, options);
+      allocator_.finishWrite(mapOut, 0);
+
+      if (isKey) {
+        HashStringAllocator::InputStream left(flatMapPosition.header);
+        HashStringAllocator::InputStream right(mapPosition.header);
+        EXPECT_EQ(
+            ContainerRowSerde::compare(
+                left, right, map->type().get(), CompareFlags{}),
+            0);
+        HashStringAllocator::InputStream flatMapIn(flatMapPosition.header);
+        HashStringAllocator::InputStream mapIn(mapPosition.header);
+        EXPECT_EQ(
+            ContainerRowSerde::hash(flatMapIn, map->type().get()),
+            ContainerRowSerde::hash(mapIn, map->type().get()));
+      }
+      HashStringAllocator::InputStream in(flatMapPosition.header);
+      ContainerRowSerde::deserialize(in, i, result.get());
+    }
+    test::assertEqualVectors(flatMap, result);
+    allocator_.clear();
+  }
+}
+
+TEST_F(ContainerRowSerdeTest, flatMapStringKeys) {
+  auto flatMap = makeFlatMapVector<std::string, int64_t>({
+      {{"a key longer than twelve bytes", 1}, {"b", std::nullopt}},
+      {{"b", 2}},
+  });
+  auto result = std::make_shared<FlatMapVector>(
+      pool(),
+      flatMap->type(),
+      nullptr,
+      0,
+      BaseVector::create(flatMap->type()->asMap().keyType(), 0, pool()),
+      std::vector<VectorPtr>{},
+      std::vector<BufferPtr>{});
+  const ContainerRowSerdeOptions options{.isKey = false};
+  for (auto i = 0; i < flatMap->size(); ++i) {
+    ByteOutputStream out(&allocator_);
+    auto position = allocator_.newWrite(out);
+    ContainerRowSerde::serialize(*flatMap, i, out, options);
+    allocator_.finishWrite(out, 0);
+    HashStringAllocator::InputStream in(position.header);
+    ContainerRowSerde::deserialize(in, i, result.get());
+  }
+  test::assertEqualVectors(flatMap, result);
+}
+
+#ifndef NDEBUG
+TEST_F(ContainerRowSerdeTest, flatMapOverwrite) {
+  auto flatMap = makeFlatMapVectorFromJson<int32_t, int64_t>({"{1: 10}"});
+  auto result = std::make_shared<FlatMapVector>(
+      pool(),
+      flatMap->type(),
+      nullptr,
+      0,
+      BaseVector::create(flatMap->type()->asMap().keyType(), 0, pool()),
+      std::vector<VectorPtr>{},
+      std::vector<BufferPtr>{});
+  auto position = serialize(flatMap, false);
+  {
+    HashStringAllocator::InputStream in(position.header);
+    ContainerRowSerde::deserialize(in, 0, result.get());
+  }
+  HashStringAllocator::InputStream in(position.header);
+  VELOX_ASSERT_THROW(
+      ContainerRowSerde::deserialize(in, 0, result.get()),
+      "Flat map row must have no keys before deserializing into it: 0");
+}
+#endif
+
+TEST_F(ContainerRowSerdeTest, flatMapNested) {
+  const std::vector<std::string> json = {
+      "{3: 30, 1: 10, 2: null}",
+      "{4: 40}",
+      "{}",
+      "{1: 11}",
+  };
+  auto flatMap = makeFlatMapVectorFromJson<int32_t, int64_t>(json);
+  auto map = makeMapVectorFromJson<int32_t, int64_t>(json);
+  const std::vector<std::pair<VectorPtr, VectorPtr>> testCases = {
+      {makeRowVector({flatMap}), makeRowVector({map})},
+      {makeArrayVector({0, 2}, flatMap), makeArrayVector({0, 2}, map)},
+  };
+
+  for (const auto& [nestedFlatMap, nestedMap] : testCases) {
+    for (bool isKey : {false, true}) {
+      SCOPED_TRACE(
+          fmt::format("{}, isKey: {}", nestedMap->type()->toString(), isKey));
+      const ContainerRowSerdeOptions options{.isKey = isKey};
+      auto result =
+          BaseVector::create(nestedMap->type(), nestedMap->size(), pool());
+      for (auto i = 0; i < nestedMap->size(); ++i) {
+        ByteOutputStream flatMapOut(&allocator_);
+        auto flatMapPosition = allocator_.newWrite(flatMapOut);
+        ContainerRowSerde::serialize(*nestedFlatMap, i, flatMapOut, options);
+        allocator_.finishWrite(flatMapOut, 0);
+
+        ByteOutputStream mapOut(&allocator_);
+        auto mapPosition = allocator_.newWrite(mapOut);
+        ContainerRowSerde::serialize(*nestedMap, i, mapOut, options);
+        allocator_.finishWrite(mapOut, 0);
+
+        HashStringAllocator::InputStream left(flatMapPosition.header);
+        HashStringAllocator::InputStream right(mapPosition.header);
+        EXPECT_EQ(
+            ContainerRowSerde::compare(
+                left, right, nestedMap->type().get(), CompareFlags{}),
+            0);
+        HashStringAllocator::InputStream flatMapIn(flatMapPosition.header);
+        HashStringAllocator::InputStream mapIn(mapPosition.header);
+        EXPECT_EQ(
+            ContainerRowSerde::hash(flatMapIn, nestedMap->type().get()),
+            ContainerRowSerde::hash(mapIn, nestedMap->type().get()));
+
+        HashStringAllocator::InputStream in(flatMapPosition.header);
+        ContainerRowSerde::deserialize(in, i, result.get());
+      }
+      test::assertEqualVectors(nestedMap, result);
+      allocator_.clear();
+    }
+  }
+}
+
+TEST_F(ContainerRowSerdeTest, flatMapKeyTypes) {
+  const std::vector<std::string> json = {
+      "{3: 30, 1: 10, 2: null}",
+      "{4: 40}",
+      "{}",
+      "{1: 11}",
+  };
+  const std::vector<VectorPtr> flatMaps = {
+      makeFlatMapVectorFromJson<int8_t, int64_t>(json),
+      makeFlatMapVectorFromJson<int16_t, int64_t>(json),
+      makeFlatMapVectorFromJson<double, int64_t>(json),
+  };
+  const ContainerRowSerdeOptions options{.isKey = false};
+  for (const auto& flatMap : flatMaps) {
+    SCOPED_TRACE(flatMap->type()->toString());
+    auto result = std::make_shared<FlatMapVector>(
+        pool(),
+        flatMap->type(),
+        nullptr,
+        0,
+        BaseVector::create(flatMap->type()->asMap().keyType(), 0, pool()),
+        std::vector<VectorPtr>{},
+        std::vector<BufferPtr>{});
+    for (auto i = 0; i < flatMap->size(); ++i) {
+      ByteOutputStream out(&allocator_);
+      auto position = allocator_.newWrite(out);
+      ContainerRowSerde::serialize(*flatMap, i, out, options);
+      allocator_.finishWrite(out, 0);
+      HashStringAllocator::InputStream in(position.header);
+      ContainerRowSerde::deserialize(in, i, result.get());
+    }
+    test::assertEqualVectors(flatMap, result);
+    allocator_.clear();
   }
 }
 

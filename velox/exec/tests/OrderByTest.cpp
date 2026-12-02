@@ -389,6 +389,38 @@ TEST_F(OrderByTest, varfields) {
   testSingleKey(vectors, "c2");
 }
 
+TEST_F(OrderByTest, flatMapPayload) {
+  const auto batches = makeFlatMapTestBatches(4, 100);
+  core::PlanNodeId orderById;
+  auto makePlan = [&](const std::vector<RowVectorPtr>& input) {
+    return PlanBuilder()
+        .values(input)
+        .orderBy({"c0 DESC"}, false)
+        .capturePlanNodeId(orderById)
+        .planNode();
+  };
+  const auto mapPlan = makePlan(batches.maps);
+  const auto flatMapPlan = makePlan(batches.flatMaps);
+
+  CursorParameters params;
+  {
+    SCOPED_TRACE("without spilling");
+    assertFlatMapResults(params, mapPlan, flatMapPlan, {1});
+  }
+  {
+    SCOPED_TRACE("with spilling");
+    auto spillDirectory = TempDirectoryPath::create();
+    TestScopedSpillInjection scopedSpillInjection(100);
+    params.spillDirectory = spillDirectory->getPath();
+    params.queryConfigs = {
+        {core::QueryConfig::kSpillEnabled, "true"},
+        {core::QueryConfig::kOrderBySpillEnabled, "true"},
+    };
+    auto task = assertFlatMapResults(params, mapPlan, flatMapPlan, {1});
+    ASSERT_GT(toPlanStats(task->taskStats()).at(orderById).spilledRows, 0);
+  }
+}
+
 TEST_F(OrderByTest, unknown) {
   vector_size_t size = 1'000;
   auto vector = makeRowVector({
