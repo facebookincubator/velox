@@ -62,7 +62,8 @@ int32_t countErrors(BlockStatus* status, int32_t numBlocks, ErrorCode error) {
 void restockAllocator(
     AggregateOperatorState& state,
     int32_t size,
-    HashPartitionAllocator* allocator) {
+    HashPartitionAllocator* allocator,
+    Stream& stream) {
   VELOX_CHECK_LT(0, size);
   // If we can get rows by raising the row limit we do this first.
   int32_t adjustedSize = size - allocator->raiseRowLimits(size);
@@ -82,6 +83,7 @@ void restockAllocator(
       size,
       size,
       allocator->rowSize);
+  clearFreeRowBits(newRange, stream);
   TR(fmt::format("Made range of {} rows", size / allocator->rowSize));
   if (allocator->ranges[0].empty()) {
     allocator->ranges[0] = std::move(newRange);
@@ -91,21 +93,21 @@ void restockAllocator(
 }
 
 void AggregateOperatorState::setSizesToSafe() {
-  GpuHashTableBase* hashTable =
-      reinterpret_cast<GpuHashTableBase*>(alignedHead + 1);
-  auto* allocators = reinterpret_cast<HashPartitionAllocator*>(hashTable + 1);
-  int32_t numPartitions = hashTable->partitionMask + 1;
-  int32_t rowSize = allocators[0].rowSize;
-  int32_t spaceInTable = hashTable->maxEntries - hashTable->numDistinct;
-  auto allowedPerPartition = spaceInTable / numPartitions;
-  for (auto i = 0; i < numPartitions; ++i) {
-    auto availableInAllocator = allocators[i].availableFixed() / rowSize;
+  auto* table = hostTable();
+  auto* allocators = hostAllocators();
+  const auto partitions = static_cast<int32_t>(table->partitionMask + 1);
+  int32_t bytesPerRow = allocators[0].rowSize;
+  const auto spaceInTable =
+      static_cast<int32_t>(table->maxEntries - table->numDistinct);
+  auto allowedPerPartition = spaceInTable / partitions;
+  for (auto i = 0; i < partitions; ++i) {
+    auto availableInAllocator = allocators[i].availableFixed() / bytesPerRow;
     if (availableInAllocator > allowedPerPartition) {
       TR(fmt::format(
           "Trim avail from {} to {} rows\n",
           availableInAllocator,
           allowedPerPartition));
-      allocators[i].trimRows(allowedPerPartition * rowSize);
+      allocators[i].trimRows(allowedPerPartition * bytesPerRow);
     }
   }
 }
@@ -124,14 +126,12 @@ void resupplyHashTable(
   auto deviceStream = WaveStream::streamFromReserve();
   auto stateId = agg->state->id;
   auto* state = stream.operatorState(stateId)->as<AggregateOperatorState>();
-  auto* head = state->alignedHead;
   auto numSlots = [](GpuHashTableBase* t) {
     return (t->sizeMask + 1) * GpuBucketMembers::kNumSlots;
   };
-  auto* hashTable = reinterpret_cast<GpuHashTableBase*>(head + 1);
-  deviceStream->prefetch(nullptr, state->alignedHead, state->alignedHeadSize);
-  deviceStream->wait();
-  VELOX_CHECK_EQ(head->debugActiveBlockCounter, 0);
+  state->headerToHost(*deviceStream);
+  VELOX_CHECK_EQ(state->hostHead()->debugActiveBlockCounter, 0);
+  auto* hashTable = state->hostTable();
   std::vector<WaveStream*> allStreams = {&stream};
   allStreams.insert(allStreams.end(), otherStreams.begin(), otherStreams.end());
   int32_t numFailed = 0;
@@ -172,13 +172,13 @@ void resupplyHashTable(
          numFailed,
          (void*)hashTable));
   for (auto i = 0; i < numPartitions; ++i) {
-    auto* allocator =
-        &reinterpret_cast<HashPartitionAllocator*>(hashTable + 1)[i];
+    auto* allocator = &state->hostAllocators()[i];
     // Many concurrent failed allocation attempts can leave the fill way past
     // limit. Reset fills to limits if over limit.
     allocator->clearOverflows();
     if (allocator->availableFixed() < increment) {
-      restockAllocator(*state, increment, allocator);
+      restockAllocator(
+          *state, static_cast<int32_t>(increment), allocator, *deviceStream);
     }
   }
   bool rehash = false;
@@ -187,23 +187,21 @@ void resupplyHashTable(
   // Rehash if close to max. We can have growth from variable length
   // accumulators so rehash is not always right.
   if (newTableSize > numSlots(hashTable)) {
-    oldBuckets = state->buffers[1];
+    oldBuckets = std::move(state->buckets);
     numOldBuckets = hashTable->sizeMask + 1;
-    state->buffers[1] = state->arena->allocate<GpuBucketMembers>(
+    state->buckets = state->arena->allocate<GpuBucketMembers>(
         newTableSize / GpuBucketMembers::kNumSlots);
-    deviceStream->memset(
-        state->buffers[1]->as<char>(), 0, state->buffers[1]->size());
+    deviceStream->memset(state->buckets->as<char>(), 0, state->buckets->size());
     hashTable->sizeMask = (newTableSize / GpuBucketMembers::kNumSlots) - 1;
-    hashTable->buckets = state->buffers[1]->as<GpuBucket>();
+    hashTable->buckets = state->buckets->as<GpuBucket>();
     hashTable->maxEntries = newTableSize * kLoadFactor;
     rehash = true;
   }
   state->setSizesToSafe();
-  deviceStream->prefetch(
-      getDevice(), state->alignedHead, state->alignedHeadSize);
+  state->headerToDevice(*deviceStream);
   if (rehash) {
     AggregationControl control;
-    control.head = head;
+    control.head = state->deviceHead;
     control.oldBuckets = oldBuckets->as<char>();
     control.numOldBuckets = numOldBuckets;
     auto* exe = stream.executableByInstruction(&inst);
@@ -215,7 +213,7 @@ void resupplyHashTable(
   }
   deviceStream->wait();
   if (rehash) {
-    TR(&stream, fmt::format("rehashed {}\n", (void*)hashTable));
+    TR(&stream, fmt::format("rehashed {}\n", (void*)state->hashTable));
   }
   WaveStream::releaseStream(std::move(deviceStream));
 }
@@ -312,10 +310,9 @@ int32_t makeResultRows(
 }
 
 void allocatorsToRanges(AggregateOperatorState* aggState) {
-  auto* hashTable =
-      reinterpret_cast<GpuHashTableBase*>(aggState->alignedHead + 1);
-  auto* allocators = reinterpret_cast<HashPartitionAllocator*>(hashTable + 1);
-  int32_t numPartitions = hashTable->partitionMask + 1;
+  auto* allocators = aggState->hostAllocators();
+  const auto numPartitions =
+      static_cast<int32_t>(aggState->hostTable()->partitionMask + 1);
   for (auto i = 0; i < numPartitions; ++i) {
     for (auto j = 0; j < 2; j++) {
       if (!allocators[i].ranges[j].empty()) {
@@ -343,10 +340,10 @@ AdvanceResult AbstractReadAggregation::canAdvance(
       return result;
     }
     auto deviceStream = WaveStream::streamFromReserve();
-    auto deviceAgg = aggState->alignedHead;
     // On first continue set up the device side row ranges.
     if (aggState->isNew) {
       aggState->isNew = false;
+      aggState->headerToHost(*deviceStream);
       allocatorsToRanges(aggState);
       aggState->rangeIdx = 0;
       aggState->rowIdx = 0;
@@ -355,18 +352,15 @@ AdvanceResult AbstractReadAggregation::canAdvance(
       aggState->bytes = b;
       aggState->resultRowPointers =
           aggState->arena->allocate<int64_t*>(maxReadStreams);
-      deviceAgg->numReadStreams = maxReadStreams;
-      deviceAgg->resultRowPointers =
-          aggState->resultRowPointers->as<uintptr_t*>();
+      auto* head = aggState->hostHead();
+      head->numReadStreams = maxReadStreams;
+      head->resultRowPointers = aggState->resultRowPointers->as<uintptr_t*>();
       aggState->resultRows.resize(maxReadStreams);
       deviceStream->memset(
           aggState->resultRowPointers->as<char>(),
           0,
           maxReadStreams * sizeof(void*));
-      aggState->alignedHead->resultRowPointers =
-          aggState->resultRowPointers->as<uintptr_t*>();
-      deviceStream->prefetch(
-          getDevice(), aggState->alignedHead, aggState->alignedHeadSize);
+      aggState->headerToDevice(*deviceStream);
       aggState->temp =
           getSmallTransferArena().allocate<int64_t*>(batchSize + 1);
     }
@@ -478,11 +472,9 @@ void resupplyJoinTable(
   auto deviceStream = WaveStream::streamFromReserve();
   auto stateId = build->state->id;
   auto* state = stream.operatorState(stateId)->as<HashTableHolder>();
-  auto* head = state->alignedHead;
-  auto* hashTable = reinterpret_cast<GpuHashTableBase*>(head + 1);
-  deviceStream->prefetch(nullptr, state->alignedHead, state->alignedHeadSize);
-  deviceStream->wait();
-  VELOX_CHECK_EQ(head->debugActiveBlockCounter, 0);
+  state->headerToHost(*deviceStream);
+  VELOX_CHECK_EQ(state->hostHead()->debugActiveBlockCounter, 0);
+  auto* hashTable = state->hostTable();
   std::vector<WaveStream*> allStreams = {&stream};
   allStreams.insert(allStreams.end(), otherStreams.begin(), otherStreams.end());
   int32_t numFailed = 0;
@@ -517,17 +509,20 @@ void resupplyJoinTable(
          "resupply: increment ={} numFailed={} ht={}\n",
          increment,
          numFailed,
-         (void*)hashTable));
+         (void*)state->hashTable));
   for (auto i = 0; i < numPartitions; ++i) {
-    auto* allocator =
-        &reinterpret_cast<HashPartitionAllocator*>(hashTable + 1)[i];
+    auto* allocator = &state->hostAllocators()[i];
     // Many concurrent failed allocation attempts can leave the fill way past
     // limit. Reset fills to limits if over limit.
     allocator->clearOverflows();
     if (allocator->availableFixed() < increment) {
-      restockAllocator(*state, increment, allocator);
+      restockAllocator(
+          *state, static_cast<int32_t>(increment), allocator, *deviceStream);
     }
   }
+  state->headerToDevice(*deviceStream);
+  deviceStream->wait();
+  WaveStream::releaseStream(std::move(deviceStream));
 }
 
 AdvanceResult AbstractHashBuild::canAdvance(
@@ -566,8 +561,8 @@ void AbstractHashBuild::pipelineFinished(WaveStream& stream, Program* program) {
   auto stateId = state->id;
   auto state = std::dynamic_pointer_cast<HashTableHolder>(
       stream.operatorStateShared(stateId));
-  auto* head = state->alignedHead;
-  auto* hashTable = head->table;
+  state->headerToHost(*deviceStream);
+  auto* hashTable = state->hostTable();
   allocatorsToRanges(state.get());
   int64_t numRows = 0;
   for (auto i = 0; i < state->ranges.size(); ++i) {
@@ -585,8 +580,7 @@ void AbstractHashBuild::pipelineFinished(WaveStream& stream, Program* program) {
   hashTable->maxEntries = newTableSize;
 
   state->setSizesToSafe();
-  deviceStream->prefetch(
-      getDevice(), state->alignedHead, state->alignedHeadSize);
+  state->headerToDevice(*deviceStream);
 
   auto entryPointIdx = program->entryPointIdxBySerial(serial);
 
@@ -607,7 +601,7 @@ void AbstractHashBuild::pipelineFinished(WaveStream& stream, Program* program) {
   std::vector<BuildArgs> buildArgs(state->ranges.size());
   for (auto i = 0; i < state->ranges.size(); ++i) {
     buildArgs[i] = BuildArgs(
-        hashTable,
+        state->hashTable,
         reinterpret_cast<void*>(
             state->ranges[i].base + state->ranges[i].firstRowOffset),
         allocatedRowBytes(state->ranges[i]) / state->rowSize);
@@ -626,7 +620,7 @@ void AbstractHashBuild::pipelineFinished(WaveStream& stream, Program* program) {
   }
 
   deviceStream->wait();
-  TR(&stream, fmt::format("Built {}\n", (void*)hashTable));
+  TR(&stream, fmt::format("Built {}\n", (void*)state->hashTable));
   WaveStream::releaseStream(std::move(deviceStream));
   joinBridge->setHashTable(std::move(state), false);
 }
