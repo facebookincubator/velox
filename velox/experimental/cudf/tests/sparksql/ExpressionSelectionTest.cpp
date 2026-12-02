@@ -309,11 +309,14 @@ TEST_F(CudfSparkExpressionSelectionTest, signatureGetSmallIntegralIndices) {
 }
 
 TEST_F(CudfSparkExpressionSelectionTest, signatureVarargsHashWithSeed) {
-  // canExprRunOnGpu reads this setting directly; no driver re-registration is
+  // canExprRunOnGpu reads these settings directly; no driver re-registration is
   // needed.
-  CudfConfig::getInstance().allowCpuFallback = true;
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  config.allowCpuFallback = true;
   SCOPE_EXIT {
-    CudfConfig::getInstance().allowCpuFallback = false;
+    config.allowCpuFallback = false;
+    config.timestampUnit = originalUnit;
   };
 
   auto multiCol = optimizeTypedExpr(
@@ -325,9 +328,10 @@ TEST_F(CudfSparkExpressionSelectionTest, signatureVarargsHashWithSeed) {
   ASSERT_TRUE(canExprRunOnGpu(multiCol, queryCtx_.get(), pool_.get()));
 
   // cuDF's Spark hash rejects non-microsecond timestamps at any nesting depth
-  // and arrays of rows. The default timestamp unit is nanoseconds. The GPU
-  // evaluator receives no column for a constant data argument.
-  auto unsupportedRowType = ROW({
+  // and arrays of rows. The GPU evaluator receives no column for a constant
+  // data argument.
+  config.timestampUnit = cudf::type_id::TIMESTAMP_NANOSECONDS;
+  auto inputType = ROW({
       {"a", BIGINT()},
       {"ts", TIMESTAMP()},
       {"row_ts", ROW({{"ts", TIMESTAMP()}})},
@@ -342,12 +346,21 @@ TEST_F(CudfSparkExpressionSelectionTest, signatureVarargsHashWithSeed) {
     SCOPED_TRACE(sql);
     auto expr = optimizeTypedExpr(
         sql,
-        unsupportedRowType,
+        inputType,
         queryCtx_.get(),
         execCtx_.get(),
         {.parseIntegerAsBigint = false, .functionPrefix = ""});
     ASSERT_FALSE(canExprRunOnGpu(expr, queryCtx_.get(), pool_.get()));
   }
+
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+  auto microsTs = optimizeTypedExpr(
+      "hash_with_seed(42, ts)",
+      inputType,
+      queryCtx_.get(),
+      execCtx_.get(),
+      {.parseIntegerAsBigint = false, .functionPrefix = ""});
+  ASSERT_TRUE(canExprRunOnGpu(microsTs, queryCtx_.get(), pool_.get()));
 
   // Single-column hash_with_seed is supported.
   auto singleCol = optimizeTypedExpr(
