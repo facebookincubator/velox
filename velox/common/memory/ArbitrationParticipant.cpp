@@ -280,9 +280,19 @@ uint64_t ArbitrationParticipant::reclaim(
   if (targetBytes == 0) {
     return 0;
   }
+  // Holds the reclaim lock through the abort below too, so that the abort never
+  // closes an operator that another reclaim of this participant is spilling.
+  const auto reclaimLock =
+      ArbitrationTimedLock::tryLock(reclaimMutex_, maxWaitTimeNs);
+  if (!reclaimLock.owns_lock()) {
+    VELOX_MEM_LOG(WARNING) << "Skipped reclaim from memory pool "
+                           << pool_->name()
+                           << ": reclaim lock not acquired within "
+                           << succinctNanos(maxWaitTimeNs);
+    return 0;
+  }
   uint64_t reclaimedCapacity{0};
   try {
-    ArbitrationTimedLock l(reclaimMutex_, maxWaitTimeNs);
     TestValue::adjust(
         "facebook::velox::memory::ArbitrationParticipant::reclaim", this);
     ++numReclaims_;
@@ -429,6 +439,12 @@ ArbitrationTimedLock::ArbitrationTimedLock(
 ArbitrationTimedLock::~ArbitrationTimedLock() {
   mutex_.unlock();
 }
+
+std::unique_lock<std::timed_mutex> ArbitrationTimedLock::tryLock(
+    std::timed_mutex& mutex,
+    uint64_t /* unused */) {
+  return std::unique_lock<std::timed_mutex>(mutex);
+}
 #else
 ArbitrationTimedLock::ArbitrationTimedLock(
     std::timed_mutex& mutex,
@@ -443,6 +459,13 @@ ArbitrationTimedLock::ArbitrationTimedLock(
 
 ArbitrationTimedLock::~ArbitrationTimedLock() {
   mutex_.unlock();
+}
+
+std::unique_lock<std::timed_mutex> ArbitrationTimedLock::tryLock(
+    std::timed_mutex& mutex,
+    uint64_t timeoutNs) {
+  return std::unique_lock<std::timed_mutex>(
+      mutex, std::chrono::nanoseconds(timeoutNs));
 }
 #endif
 } // namespace facebook::velox::memory

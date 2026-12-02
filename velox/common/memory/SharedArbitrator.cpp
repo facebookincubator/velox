@@ -1180,7 +1180,7 @@ bool SharedArbitrator::ensureCapacity(ArbitrationOperation& op) {
     return true;
   }
 
-  reclaim(
+  const uint64_t reclaimedBytes = reclaim(
       op.participant(),
       op.requestBytes(),
       op.timeoutNs(),
@@ -1193,7 +1193,16 @@ bool SharedArbitrator::ensureCapacity(ArbitrationOperation& op) {
   }
 
   shrink(op.participant(), /*reclaimAll=*/true);
-  return checkCapacityGrowth(op);
+  if (checkCapacityGrowth(op)) {
+    return true;
+  }
+  // A reclaim that freed nothing within the arbitration time, such as one that
+  // waited for the reclaim lock held by another reclaim of this query, fails
+  // the request with a retriable timeout rather than a capacity error.
+  if (reclaimedBytes == 0) {
+    checkIfTimeout(op);
+  }
+  return false;
 }
 
 void SharedArbitrator::checkedGrow(
