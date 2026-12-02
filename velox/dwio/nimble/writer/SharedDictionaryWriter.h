@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -346,7 +347,11 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
 
     EncodingSelectionResult selectDictionary(std::span<const T> logicalValues) {
       writer_->selectDictionary();
-      mapping_ = writer_->builder().lookup(logicalValues);
+      auto& builder = writer_->builder();
+      mapping_ = builder.lookup(logicalValues);
+      // Temporary: the file writer does not store misses yet. See
+      // checkNoMisses().
+      checkNoMisses(builder, logicalValues);
       NIMBLE_CHECK_EQ(
           mapping_->indices().size(),
           logicalValues.size(),
@@ -355,6 +360,28 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
           .encodingType = EncodingType::SharedDictionary,
           .sharedDictionaryInput =
               SharedDictionaryEncodingInput{.indices = mapping_->indices()}};
+    }
+
+    // Temporary check. The file writer does not store misses yet: it passes
+    // only indices to SharedDictionaryEncoding, so a miss would have no
+    // stored value. This check keeps the old user error for a value missing
+    // from an External dictionary. It fails on the first value mapping_
+    // flags as a miss.
+    // TODO: Remove this check when the file writer supports pruned
+    // dictionaries (misses stored as exceptions).
+    void checkNoMisses(
+        const SharedDictionaryBuilder<T>& builder,
+        std::span<const T> logicalValues) const {
+      const auto inDictionary = mapping_->inDictionary();
+      const auto miss =
+          std::find(inDictionary.begin(), inDictionary.end(), false);
+      if (miss != inDictionary.end()) {
+        NIMBLE_USER_FAIL(
+            "{} shared dictionary {} does not contain value {}.",
+            builder.scope(),
+            builder.dictionaryId(),
+            logicalValues[miss - inDictionary.begin()]);
+      }
     }
 
     std::unique_ptr<EncodingSelectionPolicyBase> createImpl(

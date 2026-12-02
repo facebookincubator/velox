@@ -37,6 +37,7 @@
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/NimbleException.h"
+#include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/NullableEncoding.h"
@@ -104,7 +105,12 @@ class SharedDictionaryEncodingTest : public ::testing::Test {
       const std::vector<uint32_t>& indices,
       const Encoding::Options& options = {}) {
     const auto encoded = SharedDictionaryEncoding<int32_t>::encode(
-        indices, createNestedPolicy, *buffer_, options);
+        indices,
+        /*inDictionary=*/{},
+        /*exceptions=*/{},
+        createNestedPolicy,
+        *buffer_,
+        options);
     return std::string{encoded};
   }
 
@@ -133,9 +139,9 @@ class SharedDictionaryEncodingTest : public ::testing::Test {
   }
 
   std::string_view sharedDictionaryIndices(std::string_view encoded) const {
-    const char* pos = encoded.data() +
-        EncodingPrefix::prefixSize(encoded, /*useVarint=*/false);
-    return {pos, static_cast<size_t>(encoded.data() + encoded.size() - pos)};
+    auto body = encoded.substr(
+        EncodingPrefix::prefixSize(encoded, /*useVarint=*/false));
+    return encoding::readLengthPrefixedBytes(body);
   }
 
   static std::unique_ptr<EncodingSelectionPolicyBase> createNestedPolicy(
@@ -1149,7 +1155,11 @@ TEST_F(SharedDictionaryEncodingTest, viewReadsRowsThroughAlphabet) {
 TEST_F(SharedDictionaryEncodingTest, viewReadsStringRows) {
   const std::vector<uint32_t> indices{3, 1, 1, 0, 2};
   const std::string encoded{SharedDictionaryEncoding<std::string_view>::encode(
-      indices, createNestedPolicy, *buffer_)};
+      indices,
+      /*inDictionary=*/{},
+      /*exceptions=*/{},
+      createNestedPolicy,
+      *buffer_)};
   const std::vector<std::string_view> alphabetValues{
       "apple", "banana", "", "cherry"};
   Encoding::Options options;
@@ -1218,7 +1228,11 @@ TEST_F(SharedDictionaryEncodingTest, viewPassesBuffersOfAlphabetStrings) {
   };
   const std::vector<uint32_t> indices{3, 1, 1, 0, 2};
   const std::string encoded{SharedDictionaryEncoding<std::string_view>::encode(
-      indices, createNestedPolicy, *buffer_)};
+      indices,
+      /*inDictionary=*/{},
+      /*exceptions=*/{},
+      createNestedPolicy,
+      *buffer_)};
   const std::vector<std::string_view> expectedRows{
       "banana bread with walnuts",
       "apple pie with cream",
@@ -1518,6 +1532,563 @@ TEST_F(SharedDictionaryEncodingTest, capturesIndicesLayout) {
 
   EXPECT_EQ(layout.encodingType(), EncodingType::SharedDictionary);
   EXPECT_EQ(layout.childrenCount(), 1);
+}
+
+// Builds the alphabet over 'entries' and the options to decode against it.
+template <typename T>
+Encoding::Options exceptionsOptions(
+    const std::vector<T>& entries,
+    velox::memory::MemoryPool* pool) {
+  return {
+      .sharedDictionaryAlphabet = test::createSharedDictionaryAlphabet<T>(
+          entries, /*candidateEncodings=*/{}, pool)};
+}
+
+// The children of a SharedDictionary encoding with a fixed-size prefix.
+struct Children {
+  std::string_view indices;
+  std::string_view inDictionary;
+  std::string_view exceptions;
+};
+
+Children splitChildren(std::string_view encoded) {
+  auto body = encoded.substr(EncodingPrefix::kFixedPrefixSize);
+  Children children;
+  children.indices = encoding::readLengthPrefixedBytes(body);
+  children.inDictionary = encoding::readLengthPrefixedBytes(body);
+  children.exceptions = body;
+  return children;
+}
+
+// Decodes every row of the numeric encoding 'encoded'.
+template <typename T>
+std::vector<T> decodeChild(
+    std::string_view encoded,
+    velox::memory::MemoryPool* pool) {
+  auto encoding = EncodingFactory{}.create(
+      *pool, encoded, [](uint32_t) -> void* { return nullptr; });
+  Vector<T> output{pool, encoding->rowCount()};
+  encoding->materialize(encoding->rowCount(), output.data());
+  return {output.begin(), output.end()};
+}
+
+// Decodes every row of the Bool encoding 'encoded', as 0 and 1.
+std::vector<int> decodeFlags(
+    std::string_view encoded,
+    velox::memory::MemoryPool* pool) {
+  auto encoding = EncodingFactory{}.create(
+      *pool, encoded, [](uint32_t) -> void* { return nullptr; });
+  Vector<bool> flags{pool, encoding->rowCount()};
+  encoding->materialize(encoding->rowCount(), flags.data());
+  return {flags.begin(), flags.end()};
+}
+
+// Encodes 'values' with the Trivial encoding.
+template <typename T>
+std::string encodeTrivial(std::span<const T> values, Buffer& buffer) {
+  ManualEncodingSelectionPolicyFactory factory{
+      {{EncodingType::Trivial, 1.0}}, std::nullopt};
+  return std::string{EncodingFactory::encode<T>(
+      typedPolicy<T>(factory.createPolicy(TypeTraits<T>::dataType)),
+      values,
+      buffer,
+      Encoding::Options{})};
+}
+
+// Assembles a SharedDictionary encoding of 'rowCount' Int32 rows from its
+// encoded children, so tests can make the children disagree.
+std::string assembleChildren(
+    uint32_t rowCount,
+    std::string_view indices,
+    std::string_view inDictionary,
+    std::string_view exceptions) {
+  std::string encoded(
+      EncodingPrefix::kFixedPrefixSize +
+          varint::varintSize(static_cast<uint32_t>(indices.size())) +
+          indices.size() +
+          varint::varintSize(static_cast<uint32_t>(inDictionary.size())) +
+          inDictionary.size() + exceptions.size(),
+      '\0');
+  char* pos = encoded.data();
+  EncodingPrefix::serialize(
+      EncodingType::SharedDictionary,
+      DataType::Int32,
+      rowCount,
+      /*useVarint=*/false,
+      pos);
+  encoding::writeVarintString(indices, pos);
+  encoding::writeVarintString(inDictionary, pos);
+  encoding::writeBytes(exceptions, pos);
+  return encoded;
+}
+
+// Encodes 'values' against 'entries' with exceptions and expects them to
+// decode back.
+template <typename T>
+void expectExceptionsRoundTrip(
+    const std::vector<T>& entries,
+    const std::vector<T>& values,
+    velox::memory::MemoryPool* pool) {
+  Buffer buffer{*pool};
+  const auto encoded =
+      test::encodeSharedDictionaryWithExceptions<T>(entries, values, buffer);
+  std::vector<velox::BufferPtr> stringBuffers;
+  auto encoding = EncodingFactory{exceptionsOptions(entries, pool)}.create(
+      *pool, encoded, [&](uint32_t size) {
+        return stringBuffers
+            .emplace_back(velox::AlignedBuffer::allocate<char>(size, pool))
+            ->asMutable<void>();
+      });
+  Vector<T> output{pool, values.size()};
+  encoding->materialize(static_cast<uint32_t>(values.size()), output.data());
+  EXPECT_EQ(std::vector<T>(output.begin(), output.end()), values);
+}
+
+TEST_F(SharedDictionaryEncodingTest, noMissesStoreOnlyIndices) {
+  const std::vector<int32_t> entries{7, 40};
+  const std::vector<int32_t> values{40, 7, 40};
+  const auto encoded = test::encodeSharedDictionaryWithExceptions<int32_t>(
+      entries, values, *buffer_);
+  const auto children = splitChildren(encoded);
+  EXPECT_THAT(
+      decodeChild<uint32_t>(children.indices, pool_.get()),
+      testing::ElementsAre(1, 0, 1));
+  EXPECT_TRUE(children.inDictionary.empty());
+  EXPECT_TRUE(children.exceptions.empty());
+  EXPECT_EQ(
+      materialize(encoded, exceptionsOptions(entries, pool_.get())), values);
+}
+
+TEST_F(SharedDictionaryEncodingTest, exceptionsRoundTrip) {
+  // The worked example of SharedDictionaryEncoding.
+  const std::vector<int32_t> entries{7, 40};
+  const std::vector<int32_t> values{40, 5, 7, 40};
+  const auto encoded = test::encodeSharedDictionaryWithExceptions<int32_t>(
+      entries, values, *buffer_);
+  EXPECT_EQ(
+      EncodingPrefix::encodingType(encoded), EncodingType::SharedDictionary);
+  EXPECT_EQ(EncodingPrefix::readRowCount(encoded, /*useVarint=*/false), 4);
+  const auto children = splitChildren(encoded);
+  EXPECT_THAT(
+      decodeChild<uint32_t>(children.indices, pool_.get()),
+      testing::ElementsAre(1, 0, 1));
+  EXPECT_THAT(
+      decodeFlags(children.inDictionary, pool_.get()),
+      testing::ElementsAre(1, 0, 1, 1));
+  EXPECT_THAT(
+      decodeChild<int32_t>(children.exceptions, pool_.get()),
+      testing::ElementsAre(5));
+
+  auto encoding =
+      createEncoding(encoded, exceptionsOptions(entries, pool_.get()));
+  EXPECT_EQ(encoding->rowCount(), 4);
+  EXPECT_EQ(encoding->dictionarySize(), 2);
+  Vector<int32_t> output{pool_.get(), values.size()};
+  encoding->materialize(static_cast<uint32_t>(values.size()), output.data());
+  EXPECT_EQ(
+      std::vector<int32_t>(output.begin(), output.end()),
+      (std::vector<int32_t>{40, 5, 7, 40}));
+}
+
+TEST_F(SharedDictionaryEncodingTest, exceptionsOnlyRoundTrip) {
+  // Every row is a miss, so the stream stores no indices.
+  const std::vector<int32_t> entries{7, 40};
+  const std::vector<int32_t> values{1, 2, 1};
+  const auto encoded = test::encodeSharedDictionaryWithExceptions<int32_t>(
+      entries, values, *buffer_);
+  const auto children = splitChildren(encoded);
+  EXPECT_TRUE(children.indices.empty());
+  EXPECT_FALSE(children.inDictionary.empty());
+  EXPECT_FALSE(children.exceptions.empty());
+
+  expectExceptionsRoundTrip(entries, values, pool_.get());
+}
+
+TEST_F(SharedDictionaryEncodingTest, exceptionsRoundTripEachIntegerType) {
+  auto verify = [this]<typename T>() {
+    SCOPED_TRACE(fmt::format("dataType={}", TypeTraits<T>::dataType));
+    const std::vector<T> entries{
+        std::numeric_limits<T>::max(), static_cast<T>(1)};
+    const std::vector<T> values{
+        static_cast<T>(1),
+        std::numeric_limits<T>::lowest(),
+        std::numeric_limits<T>::max(),
+        static_cast<T>(3),
+        static_cast<T>(1)};
+    expectExceptionsRoundTrip(entries, values, pool_.get());
+  };
+
+  verify.operator()<int8_t>();
+  verify.operator()<uint8_t>();
+  verify.operator()<int16_t>();
+  verify.operator()<uint16_t>();
+  verify.operator()<int32_t>();
+  verify.operator()<uint32_t>();
+  verify.operator()<int64_t>();
+  verify.operator()<uint64_t>();
+}
+
+TEST_F(SharedDictionaryEncodingTest, exceptionsRoundTripStrings) {
+  const std::vector<std::string_view> entries{"us", "ca"};
+  const std::vector<std::string_view> values{"ca", "mx", "us", "", "ca"};
+  expectExceptionsRoundTrip(entries, values, pool_.get());
+}
+
+TEST_F(SharedDictionaryEncodingTest, exceptionStringsOutliveEncoding) {
+  // Dictionary strings live in the alphabet and exception strings in buffers
+  // from the stringBufferFactory, so both stay readable once the encoding and
+  // the stream bytes are gone.
+  const std::vector<std::string_view> entries{"us", "ca"};
+  const std::vector<std::string_view> values{"ca", "mexico", "us"};
+  auto encoded = std::make_unique<std::string>(
+      test::encodeSharedDictionaryWithExceptions<std::string_view>(
+          entries, values, *buffer_));
+  const auto options = exceptionsOptions(entries, pool_.get());
+  Vector<std::string_view> output{pool_.get(), values.size()};
+  {
+    auto encoding = createEncoding(*encoded, options);
+    encoding->materialize(static_cast<uint32_t>(values.size()), output.data());
+  }
+  encoded.reset();
+  buffer_ = std::make_unique<Buffer>(*pool_);
+  EXPECT_EQ(
+      std::vector<std::string_view>(output.begin(), output.end()),
+      (std::vector<std::string_view>{"ca", "mexico", "us"}));
+}
+
+TEST_F(SharedDictionaryEncodingTest, exceptionsSkipAndMaterialize) {
+  const std::vector<int32_t> entries{10, 20, 30};
+  std::vector<int32_t> values;
+  values.reserve(100);
+  for (int32_t i = 0; i < 100; ++i) {
+    values.push_back(i % 7 == 0 ? 1'000 + i : entries[i % 3]);
+  }
+  const auto encoded = test::encodeSharedDictionaryWithExceptions<int32_t>(
+      entries, values, *buffer_);
+  auto encoding =
+      createEncoding(encoded, exceptionsOptions(entries, pool_.get()));
+
+  for (int pass = 0; pass < 2; ++pass) {
+    SCOPED_TRACE(fmt::format("pass={}", pass));
+    uint32_t row{0};
+    // Alternates skipping and reading runs of growing lengths.
+    for (uint32_t length = 1; row < values.size(); ++length) {
+      const auto numRows = std::min<uint32_t>(
+          length, static_cast<uint32_t>(values.size()) - row);
+      if (length % 2 == 1) {
+        encoding->skip(numRows);
+      } else {
+        Vector<int32_t> output{pool_.get(), numRows};
+        encoding->materialize(numRows, output.data());
+        EXPECT_EQ(
+            std::vector<int32_t>(output.begin(), output.end()),
+            std::vector<int32_t>(
+                values.begin() + row, values.begin() + row + numRows));
+      }
+      row += numRows;
+    }
+    encoding->reset();
+  }
+}
+
+TEST_F(SharedDictionaryEncodingTest, exceptionsDebugString) {
+  const std::vector<int32_t> entries{7, 40};
+  const std::vector<int32_t> values{40, 5};
+  const auto encoded = test::encodeSharedDictionaryWithExceptions<int32_t>(
+      entries, values, *buffer_);
+  const auto debugString =
+      createEncoding(encoded, exceptionsOptions(entries, pool_.get()))
+          ->debugString(0);
+  EXPECT_THAT(debugString, testing::HasSubstr("indices child:"));
+  EXPECT_THAT(debugString, testing::HasSubstr("inDictionary child:"));
+  EXPECT_THAT(debugString, testing::HasSubstr("exceptions child:"));
+}
+
+TEST_F(SharedDictionaryEncodingTest, exceptionsRejectCorruptChildren) {
+  const auto options = exceptionsOptions<int32_t>({7, 40}, pool_.get());
+  const std::array<uint32_t, 2> indices{0, 1};
+  const auto twoIndices = encodeTrivial<uint32_t>(indices, *buffer_);
+  const std::array<bool, 3> twoInDictionary{true, false, true};
+  const auto flags = encodeTrivial<bool>(twoInDictionary, *buffer_);
+  const std::array<int32_t, 1> exception{5};
+  const auto oneException = encodeTrivial<int32_t>(exception, *buffer_);
+  {
+    SCOPED_TRACE("well formed");
+    EXPECT_THAT(
+        materialize(
+            assembleChildren(3, twoIndices, flags, oneException), options),
+        testing::ElementsAre(7, 5, 40));
+  }
+  {
+    SCOPED_TRACE("flag rows differ from rows");
+    NIMBLE_ASSERT_FILE_THROW(
+        createEncoding(
+            assembleChildren(4, twoIndices, flags, oneException), options),
+        "Shared dictionary in-dictionary flag count differs from row count.");
+  }
+  {
+    SCOPED_TRACE("index and exception rows differ from rows");
+    const std::array<int32_t, 2> twoExceptions{5, 6};
+    NIMBLE_ASSERT_FILE_THROW(
+        createEncoding(
+            assembleChildren(
+                3,
+                twoIndices,
+                flags,
+                encodeTrivial<int32_t>(twoExceptions, *buffer_)),
+            options),
+        "Shared dictionary index and exception counts differ from row count.");
+  }
+  {
+    SCOPED_TRACE("more true flags than indices");
+    const std::array<bool, 3> allInDictionary{true, true, true};
+    const auto encoded = assembleChildren(
+        3,
+        twoIndices,
+        encodeTrivial<bool>(allInDictionary, *buffer_),
+        oneException);
+    auto encoding = createEncoding(encoded, options);
+    Vector<int32_t> output{pool_.get(), 3};
+    NIMBLE_ASSERT_FILE_THROW(
+        encoding->materialize(3, output.data()),
+        "Shared dictionary in-dictionary flags exceed the index count.");
+    encoding->reset();
+    NIMBLE_ASSERT_FILE_THROW(
+        encoding->skip(3),
+        "Shared dictionary in-dictionary flags exceed the index count.");
+  }
+  {
+    SCOPED_TRACE("more false flags than exceptions");
+    const std::array<bool, 3> oneInDictionary{false, false, true};
+    const auto encoded = assembleChildren(
+        3,
+        twoIndices,
+        encodeTrivial<bool>(oneInDictionary, *buffer_),
+        oneException);
+    auto encoding = createEncoding(encoded, options);
+    Vector<int32_t> output{pool_.get(), 3};
+    NIMBLE_ASSERT_FILE_THROW(
+        encoding->materialize(3, output.data()),
+        "Shared dictionary in-dictionary flags exceed the exception count.");
+  }
+  {
+    SCOPED_TRACE("flags of the wrong type");
+    const std::array<int32_t, 3> intFlags{1, 0, 1};
+    NIMBLE_ASSERT_FILE_THROW(
+        createEncoding(
+            assembleChildren(
+                3,
+                twoIndices,
+                encodeTrivial<int32_t>(intFlags, *buffer_),
+                oneException),
+            options),
+        "Shared dictionary in-dictionary flags have unexpected type.");
+  }
+  {
+    SCOPED_TRACE("indices of the wrong type");
+    const std::array<int32_t, 2> intIndices{0, 1};
+    NIMBLE_ASSERT_FILE_THROW(
+        createEncoding(
+            assembleChildren(
+                3,
+                encodeTrivial<int32_t>(intIndices, *buffer_),
+                flags,
+                oneException),
+            options),
+        "Shared dictionary indices have unexpected type.");
+  }
+  {
+    SCOPED_TRACE("exceptions of the wrong type");
+    const std::array<int64_t, 1> wideException{5};
+    NIMBLE_ASSERT_FILE_THROW(
+        createEncoding(
+            assembleChildren(
+                3,
+                twoIndices,
+                flags,
+                encodeTrivial<int64_t>(wideException, *buffer_)),
+            options),
+        "Shared dictionary exceptions have unexpected type.");
+  }
+  {
+    SCOPED_TRACE("exceptions without flags");
+    NIMBLE_ASSERT_FILE_THROW(
+        createEncoding(
+            assembleChildren(3, twoIndices, "", oneException), options),
+        "Shared dictionary stores in-dictionary flags exactly when it stores "
+        "exceptions.");
+  }
+  {
+    SCOPED_TRACE("flags without exceptions");
+    NIMBLE_ASSERT_FILE_THROW(
+        createEncoding(assembleChildren(3, twoIndices, flags, ""), options),
+        "Shared dictionary stores in-dictionary flags exactly when it stores "
+        "exceptions.");
+  }
+  {
+    SCOPED_TRACE("no children");
+    NIMBLE_ASSERT_FILE_THROW(
+        createEncoding(assembleChildren(3, "", "", ""), options),
+        "Shared dictionary encoding is missing its indices.");
+  }
+  {
+    SCOPED_TRACE("truncated");
+    const auto encoded = assembleChildren(3, twoIndices, flags, oneException);
+    const auto flagsSizeOffset =
+        EncodingPrefix::kFixedPrefixSize + 1 + twoIndices.size();
+    const std::vector<std::pair<size_t, std::string>> truncations{
+        {EncodingPrefix::kFixedPrefixSize, "Truncated uint32 varint."},
+        {EncodingPrefix::kFixedPrefixSize + 2,
+         "Truncated length-prefixed payload."},
+        {flagsSizeOffset, "Truncated uint32 varint."},
+        {flagsSizeOffset + 2, "Truncated length-prefixed payload."},
+    };
+    for (const auto& [size, message] : truncations) {
+      SCOPED_TRACE(fmt::format("size={}", size));
+      NIMBLE_ASSERT_THROW(
+          createEncoding(encoded.substr(0, size), options), message);
+    }
+  }
+}
+
+TEST_F(SharedDictionaryEncodingTest, indexOutsideAlphabetFails) {
+  const auto options = exceptionsOptions<int32_t>({7, 40}, pool_.get());
+  Vector<int32_t> output{pool_.get(), 3};
+  {
+    SCOPED_TRACE("without misses");
+    const auto encoded = encodeShared({1, 2, 0});
+    auto encoding = createEncoding(encoded, options);
+    NIMBLE_ASSERT_FILE_THROW(
+        encoding->materialize(3, output.data()),
+        "Shared dictionary index exceeds alphabet size.");
+  }
+  {
+    SCOPED_TRACE("with misses");
+    const std::array<uint32_t, 2> indices{0, 2};
+    const std::array<bool, 3> inDictionary{true, false, true};
+    const std::array<int32_t, 1> exception{5};
+    const auto encoded = assembleChildren(
+        3,
+        encodeTrivial<uint32_t>(indices, *buffer_),
+        encodeTrivial<bool>(inDictionary, *buffer_),
+        encodeTrivial<int32_t>(exception, *buffer_));
+    auto encoding = createEncoding(encoded, options);
+    NIMBLE_ASSERT_FILE_THROW(
+        encoding->materialize(3, output.data()),
+        "Shared dictionary index exceeds alphabet size.");
+  }
+}
+
+TEST_F(SharedDictionaryEncodingTest, exceptionsUnsupportedOperationsThrow) {
+  const std::vector<int32_t> entries{7, 40};
+  const std::vector<int32_t> values{40, 5, 7};
+  const std::string encoded{test::encodeSharedDictionaryWithExceptions<int32_t>(
+      entries, values, *buffer_)};
+  const auto options = exceptionsOptions(entries, pool_.get());
+  {
+    SCOPED_TRACE("materializeIndices");
+    auto encoding = createEncoding(encoded, options);
+    Vector<uint32_t> indices{pool_.get(), values.size()};
+    NIMBLE_ASSERT_THROW(
+        encoding->materializeIndices(values.size(), indices.data()),
+        "Materializing the indices of a shared dictionary encoding with "
+        "exceptions is not supported");
+  }
+  {
+    SCOPED_TRACE("slice");
+    NIMBLE_ASSERT_THROW(
+        SharedDictionaryEncoding<int32_t>::slice(
+            encoded, /*offset=*/1, /*length=*/1, *buffer_, options),
+        "Slicing a shared dictionary encoding with exceptions is not "
+        "supported yet.");
+  }
+  {
+    SCOPED_TRACE("view");
+    NIMBLE_ASSERT_THROW(
+        detail::createTypedEncodingView<int32_t>(encoded, pool_.get(), options),
+        "Shared dictionary encoding views do not support exceptions yet.");
+  }
+}
+
+TEST_F(SharedDictionaryEncodingTest, encodeRejectsMismatchedInputs) {
+  const std::vector<uint32_t> indices{0, 1};
+  const std::vector<int32_t> exceptions{5};
+  {
+    SCOPED_TRACE("flags without exceptions");
+    const std::array<bool, 2> inDictionary{true, true};
+    NIMBLE_ASSERT_THROW(
+        SharedDictionaryEncoding<int32_t>::encode(
+            indices,
+            inDictionary,
+            /*exceptions=*/{},
+            test::sharedDictionaryNestedPolicyCreator(),
+            *buffer_),
+        "Shared dictionary in-dictionary flags and exceptions must be passed "
+        "together.");
+  }
+  {
+    SCOPED_TRACE("flags not covering every row");
+    const std::array<bool, 3> inDictionary{true, false, true};
+    NIMBLE_ASSERT_THROW(
+        SharedDictionaryEncoding<int32_t>::encode(
+            std::span<const uint32_t>{indices.data(), 1},
+            inDictionary,
+            exceptions,
+            test::sharedDictionaryNestedPolicyCreator(),
+            *buffer_),
+        "Shared dictionary in-dictionary flags must cover every row.");
+  }
+  {
+    SCOPED_TRACE("true flags differing from indices");
+    const std::array<bool, 3> inDictionary{true, false, false};
+    NIMBLE_ASSERT_THROW(
+        SharedDictionaryEncoding<int32_t>::encode(
+            indices,
+            inDictionary,
+            exceptions,
+            test::sharedDictionaryNestedPolicyCreator(),
+            *buffer_),
+        "Shared dictionary in-dictionary flags must match the index count.");
+  }
+}
+
+TEST_F(SharedDictionaryEncodingTest, capturesExceptionsLayout) {
+  // Children follow EncodingIdentifiers::SharedDictionary: indices,
+  // inDictionary, exceptions.
+  const std::vector<int32_t> entries{7, 40};
+  {
+    SCOPED_TRACE("some rows in the dictionary");
+    const std::vector<int32_t> values{40, 5};
+    const auto layout = EncodingLayoutCapture::capture(
+        test::encodeSharedDictionaryWithExceptions<int32_t>(
+            entries, values, *buffer_),
+        Encoding::Options{});
+    EXPECT_EQ(layout.encodingType(), EncodingType::SharedDictionary);
+    ASSERT_EQ(layout.childrenCount(), 3);
+    EXPECT_EQ(
+        layout.child(EncodingIdentifiers::SharedDictionary::Indices)
+            ->encodingType(),
+        EncodingType::FixedBitWidth);
+    EXPECT_EQ(
+        layout.child(EncodingIdentifiers::SharedDictionary::InDictionary)
+            ->encodingType(),
+        EncodingType::Trivial);
+    EXPECT_EQ(
+        layout.child(EncodingIdentifiers::SharedDictionary::Exceptions)
+            ->encodingType(),
+        EncodingType::Trivial);
+  }
+  {
+    SCOPED_TRACE("no row in the dictionary");
+    const std::vector<int32_t> values{5};
+    const auto layout = EncodingLayoutCapture::capture(
+        test::encodeSharedDictionaryWithExceptions<int32_t>(
+            entries, values, *buffer_),
+        Encoding::Options{});
+    ASSERT_EQ(layout.childrenCount(), 3);
+    EXPECT_FALSE(layout.child(EncodingIdentifiers::SharedDictionary::Indices)
+                     .has_value());
+  }
 }
 
 } // namespace
