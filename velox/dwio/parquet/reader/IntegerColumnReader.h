@@ -75,7 +75,7 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
     const auto& logicalType = fileType.logicalType_;
     if (logicalType &&
         logicalType->getType() == thrift::LogicalType::Type::INTEGER &&
-        !*logicalType->INTEGER().value().isSigned()) {
+        !*logicalType->INTEGER()->isSigned()) {
       getUnsignedIntValues(rows, requestedType_, result);
     } else {
       getIntValues(rows, requestedType_, result);

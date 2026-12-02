@@ -752,4 +752,72 @@ TEST_F(EncodingUtilitiesTest, traverseEncodingsMainlyIntegerChildren) {
   }
 }
 
+TEST_F(EncodingUtilitiesTest, traverseEncodingsSharedDictionaryExceptions) {
+  nimble::Buffer buffer(*pool_);
+  const std::vector<int32_t> entries{7, 40};
+  const std::vector<int32_t> values{40, 5, 7};
+  const auto encoded =
+      facebook::nimble::test::encodeSharedDictionaryWithExceptions<int32_t>(
+          entries, values, buffer);
+
+  std::vector<std::tuple<EncodingType, uint32_t, uint32_t, std::string>>
+      traversed;
+  traverseEncodings(
+      encoded,
+      [&](EncodingType encodingType,
+          DataType /* dataType */,
+          uint32_t level,
+          uint32_t index,
+          std::string nestedEncodingName,
+          const std::unordered_map<EncodingPropertyType, EncodingProperty>&
+          /* properties */) {
+        if (level <= 1) {
+          traversed.emplace_back(
+              encodingType, level, index, std::move(nestedEncodingName));
+        }
+        return true;
+      });
+
+  const std::vector<std::tuple<EncodingType, uint32_t, uint32_t, std::string>>
+      expected{
+          {EncodingType::SharedDictionary, 0, 0, ""},
+          {EncodingType::FixedBitWidth, 1, 0, "Indices"},
+          {EncodingType::Trivial, 1, 1, "InDictionary"},
+          {EncodingType::Trivial, 1, 2, "Exceptions"},
+      };
+  EXPECT_EQ(traversed, expected);
+}
+
+TEST_F(EncodingUtilitiesTest, traverseEncodingsSharedDictionaryAllExceptions) {
+  nimble::Buffer buffer(*pool_);
+  const std::vector<int32_t> entries{7, 40};
+  const std::vector<int32_t> values{5, 6};
+  const auto encoded =
+      facebook::nimble::test::encodeSharedDictionaryWithExceptions<int32_t>(
+          entries, values, buffer);
+
+  std::vector<std::tuple<uint32_t, uint32_t, std::string>> traversed;
+  traverseEncodings(
+      encoded,
+      [&](EncodingType /* encodingType */,
+          DataType /* dataType */,
+          uint32_t level,
+          uint32_t index,
+          std::string nestedEncodingName,
+          const std::unordered_map<EncodingPropertyType, EncodingProperty>&
+          /* properties */) {
+        if (level <= 1) {
+          traversed.emplace_back(level, index, std::move(nestedEncodingName));
+        }
+        return true;
+      });
+
+  const std::vector<std::tuple<uint32_t, uint32_t, std::string>> expected{
+      {0, 0, ""},
+      {1, 1, "InDictionary"},
+      {1, 2, "Exceptions"},
+  };
+  EXPECT_EQ(traversed, expected);
+}
+
 } // namespace facebook::nimble::tools::test

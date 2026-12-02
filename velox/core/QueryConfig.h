@@ -1672,7 +1672,9 @@ class QueryConfig {
       "property is 0, the function's floor applies; it may be fractional, "
       "pacing discrete admissions using the learned service horizon. This "
       "value, or 50 if it is 0, applies when the function declares no floor. "
-      "Only used when "
+      "When rpc.ratelimiter.tighten_limit is true and this property is not "
+      "set, the floor is at most the ceiling times "
+      "rpc.ratelimiter.decrease_factor. Only used when "
       "rpc.ratelimiter.adaptive_enabled is true. "
       "Queries that resolve to the same policy share a backend's rate "
       "limiter, and each distinct policy gets its own.")
@@ -1715,7 +1717,8 @@ class QueryConfig {
       "limiter, and each distinct policy gets its own.")
 
   /// Whether rpc.ratelimiter.max_limit can only lower a function's ceiling
-  /// instead of replacing it.
+  /// instead of replacing it, with the floor at most one decrease step below
+  /// the ceiling.
   VELOX_QUERY_CONFIG(
       kRpcRateLimiterTightenLimit,
       rpcRateLimiterTightenLimit,
@@ -1724,8 +1727,11 @@ class QueryConfig {
       false,
       "When true, a positive rpc.ratelimiter.max_limit can only lower the "
       "function ceiling instead of replacing it: the smaller of the two "
-      "applies. Zero keeps its meaning, and the floor is unchanged. Ignored "
-      "when rpc.ratelimiter.hard_limit is non-negative. Default false.")
+      "applies. Zero keeps its meaning. Unless rpc.ratelimiter.min_limit is "
+      "set, the floor is at most the resulting ceiling times "
+      "rpc.ratelimiter.decrease_factor, so the first overload can still lower "
+      "a ceiling below the default floor. Ignored when "
+      "rpc.ratelimiter.hard_limit is non-negative. Default false.")
 
   /// Versioned hard ceiling for a backend's rate-limit capacity.
   VELOX_QUERY_CONFIG(

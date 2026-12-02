@@ -411,11 +411,11 @@ std::shared_ptr<const LogicalType> LogicalType::fromThrift(
       return EnumLogicalType::make();
     case Type::DECIMAL:
       return DecimalLogicalType::make(
-          *type.DECIMAL().value().precision(), *type.DECIMAL().value().scale());
+          *type.DECIMAL()->precision(), *type.DECIMAL()->scale());
     case Type::DATE:
       return DateLogicalType::make();
     case Type::TIME: {
-      auto thrift_unit = type.TIME().value().unit();
+      auto thrift_unit = type.TIME()->unit();
       const auto thriftUnitType = thrift_unit->getType();
       LogicalType::TimeUnit::Unit unit;
       if (thriftUnitType == TimeUnitType::MILLIS) {
@@ -427,11 +427,10 @@ std::shared_ptr<const LogicalType> LogicalType::fromThrift(
       } else {
         unit = LogicalType::TimeUnit::kUnknown;
       }
-      return TimeLogicalType::make(
-          *type.TIME().value().isAdjustedToUTC(), unit);
+      return TimeLogicalType::make(*type.TIME()->isAdjustedToUTC(), unit);
     }
     case Type::TIMESTAMP: {
-      auto thrift_unit = type.TIMESTAMP().value().unit();
+      auto thrift_unit = type.TIMESTAMP()->unit();
       const auto thriftUnitType = thrift_unit->getType();
       LogicalType::TimeUnit::Unit unit;
       if (thriftUnitType == TimeUnitType::MILLIS) {
@@ -444,7 +443,7 @@ std::shared_ptr<const LogicalType> LogicalType::fromThrift(
         unit = LogicalType::TimeUnit::kUnknown;
       }
       return TimestampLogicalType::make(
-          *type.TIMESTAMP().value().isAdjustedToUTC(), unit);
+          *type.TIMESTAMP()->isAdjustedToUTC(), unit);
     }
     // TODO(tpboudreau): activate the commented code after parquet.thrift
     // recognizes IntervalType as a LogicalType
@@ -452,8 +451,8 @@ std::shared_ptr<const LogicalType> LogicalType::fromThrift(
     //   return IntervalLogicalType::make();
     case Type::INTEGER:
       return IntLogicalType::make(
-          static_cast<int>(*type.INTEGER().value().bitWidth()),
-          *type.INTEGER().value().isSigned());
+          static_cast<int>(*type.INTEGER()->bitWidth()),
+          *type.INTEGER()->isSigned());
     case Type::UNKNOWN:
       return NullLogicalType::make();
     case Type::JSON:

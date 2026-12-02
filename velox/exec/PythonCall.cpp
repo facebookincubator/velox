@@ -390,8 +390,8 @@ void PythonCall::accountForWorker() {
       unpickleRecorded_ = true;
     }
   }
-  // The worker's memory and the batches and results buffered for it, which
-  // live outside any pool.
+  // The worker's memory and the results buffered from it, which live outside
+  // any pool.
   const auto workerBytes =
       worker_->processStats().peakMemoryBytes + worker_->bufferedBytes();
   if (workerBytes <= reservedWorkerBytes_) {
