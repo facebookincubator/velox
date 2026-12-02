@@ -151,7 +151,7 @@ struct CalendarIntervalT {
 
 using CalendarIntervalValue = CustomType<CalendarIntervalT>;
 
-/// Registers the Spark type and casts.
+/// Registers the Spark type, casts, and its UnsafeRow representation.
 void registerCalendarIntervalType();
 
 FOLLY_ALWAYS_INLINE std::shared_ptr<const CalendarIntervalType>

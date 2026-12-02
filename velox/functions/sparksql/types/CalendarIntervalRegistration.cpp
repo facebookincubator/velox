@@ -18,6 +18,7 @@
 #include <mutex>
 
 #include "velox/expression/CastExpr.h"
+#include "velox/row/UnsafeRowFast.h"
 #include "velox/type/CastRegistry.h"
 
 namespace facebook::velox {
@@ -74,6 +75,29 @@ class CalendarIntervalTypeFactory final : public CustomTypeFactory {
   }
 };
 
+class CalendarIntervalUnsafeRowSerde final : public row::UnsafeRowHugeintSerde {
+ public:
+  int32_t serializedSize(int128_t /*value*/) const override {
+    return 16;
+  }
+
+  int32_t serialize(int128_t value, char* buffer) const override {
+    const auto interval = CalendarInterval::unpack(value);
+    memcpy(buffer, &interval.months, sizeof(interval.months));
+    memcpy(buffer + 4, &interval.days, sizeof(interval.days));
+    memcpy(buffer + 8, &interval.microseconds, sizeof(interval.microseconds));
+    return 16;
+  }
+
+  int128_t deserialize(const char* buffer, int32_t size) const override {
+    VELOX_USER_CHECK_EQ(size, 16, "Invalid CalendarInterval UnsafeRow size");
+    CalendarInterval interval;
+    memcpy(&interval.months, buffer, sizeof(interval.months));
+    memcpy(&interval.days, buffer + 4, sizeof(interval.days));
+    memcpy(&interval.microseconds, buffer + 8, sizeof(interval.microseconds));
+    return interval.pack();
+  }
+};
 } // namespace
 
 void registerCalendarIntervalType() {
@@ -90,6 +114,9 @@ void registerCalendarIntervalType() {
   registerCastRules({
       {.fromType = "INTERVAL", .toType = "VARCHAR"},
   });
+  row::registerUnsafeRowHugeintSerde(
+      CALENDAR_INTERVAL(),
+      std::make_shared<const CalendarIntervalUnsafeRowSerde>());
 }
 
 } // namespace facebook::velox

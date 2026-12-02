@@ -26,6 +26,7 @@
 #include "velox/expression/Expr.h"
 #include "velox/expression/SpecialFormRegistry.h"
 #include "velox/expression/VectorReaders.h"
+#include "velox/row/UnsafeRowFast.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
 namespace facebook::velox {
@@ -37,6 +38,21 @@ class CalendarIntervalInteropTest : public testing::Test,
   static void SetUpTestSuite() {
     memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
     registerCalendarIntervalType();
+  }
+
+  void testUnsafeRow(const RowVectorPtr& input) {
+    row::UnsafeRowFast serializer(input);
+    std::vector<std::vector<char>> storage(input->size());
+    std::vector<char*> rows;
+    for (vector_size_t i = 0; i < input->size(); ++i) {
+      storage[i].resize(serializer.rowSize(i), 0);
+      EXPECT_EQ(serializer.serialize(i, storage[i].data()), storage[i].size());
+      rows.push_back(storage[i].data());
+    }
+    test::assertEqualVectors(
+        input,
+        row::UnsafeRowFast::deserialize(
+            rows, asRowType(input->type()), pool()));
   }
 };
 
@@ -154,6 +170,59 @@ TEST_F(CalendarIntervalInteropTest, registeredCast) {
       evaluateCast(dictionary, VARCHAR()));
   VELOX_ASSERT_THROW(
       evaluateCast(dictionary, BIGINT()), "Cannot cast INTERVAL to BIGINT");
+}
+
+TEST_F(CalendarIntervalInteropTest, unsafeRowNestedValues) {
+  auto values = makeNullableFlatVector<int128_t>(
+      {CalendarInterval(14, 5, 5'400'000'000).pack(),
+       CalendarInterval(0, 0, 0).pack(),
+       std::nullopt,
+       CalendarInterval(-3, -10, -7'200'000'000).pack(),
+       CalendarInterval(
+           std::numeric_limits<int32_t>::min(),
+           std::numeric_limits<int32_t>::max(),
+           std::numeric_limits<int64_t>::min())
+           .pack()},
+      CALENDAR_INTERVAL());
+  auto arrays = makeArrayVector({0, 2, 2, 3, 4}, values, {1});
+  auto maps = makeMapVector(
+      {0, 2, 2, 3, 4}, makeFlatVector<int32_t>({1, 2, 3, 4, 5}), values, {1});
+  auto structs = makeRowVector({values});
+  structs->setNull(2, true);
+  auto nested = makeArrayVector({0, 2, 2, 3, 4}, structs);
+  auto decimals = makeNullableFlatVector<int128_t>(
+      {123, -456, std::nullopt, 0, DecimalUtil::kLongDecimalMin},
+      DECIMAL(38, 0));
+  auto decimalArrays = makeArrayVector({0, 2, 2, 3, 4}, decimals);
+  testUnsafeRow(makeRowVector({values, arrays, maps, nested, decimalArrays}));
+  testUnsafeRow(makeRowVector({
+      BaseVector::wrapInDictionary(
+          nullptr, makeIndices(5, [](auto i) { return 4 - i; }), 5, values),
+  }));
+}
+
+TEST_F(CalendarIntervalInteropTest, unsafeRowWireLayout) {
+  auto input = makeRowVector({
+      makeFlatVector<int128_t>(
+          {CalendarInterval(-3, 5, -7'200'000'000).pack()},
+          CALENDAR_INTERVAL()),
+  });
+  row::UnsafeRowFast serializer(input);
+  EXPECT_FALSE(row::UnsafeRowFast::fixedRowSize(asRowType(input->type())));
+  std::vector<char> bytes(serializer.rowSize(0), 0);
+  ASSERT_EQ(serializer.serialize(0, bytes.data()), 32);
+  uint64_t sizeAndOffset;
+  memcpy(&sizeAndOffset, bytes.data() + 8, 8);
+  EXPECT_EQ(sizeAndOffset, (uint64_t{16} << 32) | 16);
+  int32_t months;
+  int32_t days;
+  int64_t micros;
+  memcpy(&months, bytes.data() + 16, 4);
+  memcpy(&days, bytes.data() + 20, 4);
+  memcpy(&micros, bytes.data() + 24, 8);
+  EXPECT_EQ(months, -3);
+  EXPECT_EQ(days, 5);
+  EXPECT_EQ(micros, -7'200'000'000);
 }
 
 } // namespace

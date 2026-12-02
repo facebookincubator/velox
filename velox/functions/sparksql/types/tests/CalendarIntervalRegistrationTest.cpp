@@ -18,6 +18,7 @@
 #include <folly/ScopeGuard.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/row/UnsafeRowFast.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
 namespace facebook::velox {
@@ -30,6 +31,25 @@ class CalendarIntervalRegistrationTest : public testing::Test,
     memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
   }
 };
+
+TEST_F(CalendarIntervalRegistrationTest, unsafeRowRequiresCodec) {
+  auto values = makeFlatVector<int128_t>(
+      {CalendarInterval(1, 2, 1'000'000).pack()}, CALENDAR_INTERVAL());
+  auto input = makeRowVector({values});
+  VELOX_ASSERT_THROW(
+      row::UnsafeRowFast::fixedRowSize(asRowType(input->type())),
+      "No UnsafeRow codec registered for INTERVAL");
+  VELOX_ASSERT_THROW(
+      row::UnsafeRowFast{input}, "No UnsafeRow codec registered for INTERVAL");
+  VELOX_ASSERT_THROW(
+      (row::UnsafeRowFast{makeRowVector({makeArrayVector({0}, values)})}),
+      "No UnsafeRow codec registered for INTERVAL");
+  std::vector<char> bytes(32, 0);
+  std::vector<char*> rows{bytes.data()};
+  VELOX_ASSERT_THROW(
+      row::UnsafeRowFast::deserialize(rows, asRowType(input->type()), pool()),
+      "No UnsafeRow codec registered for INTERVAL");
+}
 
 TEST_F(CalendarIntervalRegistrationTest, rejectsConflictingTypeFactory) {
   class ConflictingFactory final : public CustomTypeFactory {
@@ -58,6 +78,9 @@ TEST_F(CalendarIntervalRegistrationTest, rejectsConflictingTypeFactory) {
       "INTERVAL is already registered by a different custom type factory");
   EXPECT_EQ(getCustomType("INTERVAL", {}), BIGINT());
   EXPECT_EQ(getCustomTypeCastOperator("INTERVAL"), nullptr);
+  VELOX_ASSERT_THROW(
+      row::UnsafeRowFast::fixedRowSize(ROW({CALENDAR_INTERVAL()})),
+      "No UnsafeRow codec registered for INTERVAL");
 }
 
 } // namespace
