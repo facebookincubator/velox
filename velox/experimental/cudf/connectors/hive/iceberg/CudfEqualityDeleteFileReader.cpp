@@ -251,7 +251,7 @@ void CudfEqualityDeleteFileReader::applyDeletes(
     const std::vector<std::string>& inputColumnNames,
     cudf::mutable_column_view const& deleteMask,
     cuda::stream_ref stream,
-    std::optional<cudf::data_type> timestampType) {
+    cudf::data_type timestampType) {
   const auto numRows = table.num_rows();
   if (empty() or numRows == 0) {
     return;
@@ -265,21 +265,17 @@ void CudfEqualityDeleteFileReader::applyDeletes(
   // inner_join returns (probeIndices, buildindices); we only need the probe
   // side to know which data rows to delete.
   auto probeTable = table.select(equalityColumnIndices_);
+  // Match the keys at the session unit, as when the data is read at that
+  // unit, but keep the columns deferred timestamp filters use unrounded.
   std::vector<std::unique_ptr<cudf::column>> timestampKeys;
-  if (timestampType) {
-    // Match the keys at the session unit, as when the data is read at that
-    // unit, but keep the columns deferred timestamp filters use unrounded.
-    std::vector<cudf::column_view> keys(probeTable.begin(), probeTable.end());
-    for (auto& key : keys) {
-      if (cudf::is_timestamp(key.type()) &&
-          key.type().id() != cudf::type_id::TIMESTAMP_DAYS &&
-          key.type() != *timestampType) {
-        timestampKeys.push_back(
-            cudf::cast(key, *timestampType, stream, tempMrs()));
-        key = timestampKeys.back()->view();
-      }
+  for (auto& key : probeTable) {
+    if (cudf::is_timestamp(key.type()) &&
+        key.type().id() != cudf::type_id::TIMESTAMP_DAYS &&
+        key.type() != timestampType) {
+      timestampKeys.push_back(
+          cudf::cast(key, timestampType, stream, tempMrs()));
+      key = timestampKeys.back()->view();
     }
-    probeTable = cudf::table_view{keys};
   }
   const auto probeIndices =
       deleteHashJoin_->inner_join(probeTable, stream, tempMrs()).first;

@@ -228,6 +228,8 @@ CudfSplitReader::CudfSplitReader(
       connectorQueryCtx_(connectorQueryCtx),
       ioStatistics_(ioStatistics),
       ioStats_(ioStats),
+      sessionTimestampType_(cudfHiveConfig->timestampTypeSession(
+          connectorQueryCtx->sessionProperties())),
       cudfHiveConfig_(cudfHiveConfig),
       pool_(connectorQueryCtx->memoryPool()),
       baseReaderOpts_(pool_),
@@ -410,15 +412,13 @@ std::optional<CudfSplitReader::TableChunk> CudfSplitReader::next(
     return std::nullopt;
   }
 
-  // The virtual read includes Iceberg deletes and deferred subfield filters.
-  // Only surviving values are rounded, before Hive remaining filters run.
+  // Filters applied in readNextChunk() compare at the read units; callers see
+  // only the session unit.
   if (nativeTimestampType_) {
     auto columns = chunkOpt->table->release();
-    const auto target = cudfHiveConfig_->timestampTypeSession(
-        connectorQueryCtx_->sessionProperties());
     for (auto& column : columns) {
       column = castTimestampColumns(
-          std::move(column), target, stream_, get_output_mr());
+          std::move(column), sessionTimestampType_, stream_, get_output_mr());
     }
     chunkOpt->table = std::make_unique<cudf::table>(std::move(columns));
   }
@@ -754,8 +754,7 @@ void CudfSplitReader::setupReaderOptions() {
           .allow_mismatched_pq_schemas(
               cudfHiveConfig_->isAllowMismatchedCudfHiveSchemasSession(
                   sessionProperties))
-          .timestamp_type(nativeTimestampType_.value_or(
-              cudfHiveConfig_->timestampTypeSession(sessionProperties)))
+          .timestamp_type(nativeTimestampType_.value_or(sessionTimestampType_))
           // cuDF currently only folds ASCII letters, unlike the CPU reader's
           // UTF-8 folding, so non-ASCII names (rare case) that differ in case
           // do not match.

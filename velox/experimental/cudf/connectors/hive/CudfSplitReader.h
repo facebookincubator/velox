@@ -237,6 +237,9 @@ class CudfSplitReader : public NvtxHelper {
   // filtering, EMPTY for their native units.
   std::optional<cudf::data_type> nativeTimestampType_;
 
+  // The session's timestamp type, which callers see timestamps as.
+  const cudf::data_type sessionTimestampType_;
+
  private:
   // Stores row group indices for one Parquet source.
   using RowGroupIndices = std::vector<cudf::size_type>;

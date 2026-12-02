@@ -571,6 +571,12 @@ std::optional<int128_t> excludedTimestamp(
   return excluded;
 }
 
+// Nanoseconds per tick of timestamp type T.
+template <typename T>
+constexpr int128_t nanosPerTick() {
+  return int128_t{Timestamp::kNanosInSecond} * T::period::num / T::period::den;
+}
+
 template <typename T>
 const cudf::ast::expression& compareTimestampTicks(
     int128_t ticks,
@@ -607,8 +613,7 @@ const cudf::ast::expression& buildTimestampRangeExpr(
   using Op = cudf::ast::ast_operator;
   using Operation = cudf::ast::operation;
   using Rep = typename T::rep;
-  constexpr int128_t kNanosPerTick =
-      int128_t{Timestamp::kNanosInSecond} * T::period::num / T::period::den;
+  constexpr int128_t kNanosPerTick = nanosPerTick<T>();
 
   // Rounds 'nanos' down (up if 'roundUp') to ticks.
   const auto toTicks = [&](int128_t nanos, bool roundUp) {
@@ -658,6 +663,33 @@ const cudf::ast::expression& buildTimestampRangeExpr(
     return *upperExpr;
   }
   return tree.push(Operation{Op::EQUAL, columnRef, columnRef});
+}
+
+// Converts 'value <> excluded', with 'excluded' in nanoseconds, to a comparison
+// with a literal of timestamp type T.
+template <typename T>
+const cudf::ast::expression& buildTimestampNotEqualExpr(
+    int128_t excluded,
+    cudf::ast::tree& tree,
+    std::vector<std::unique_ptr<cudf::scalar>>& scalars,
+    const cudf::ast::column_reference& columnRef,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) {
+  using Op = cudf::ast::ast_operator;
+  using Operation = cudf::ast::operation;
+  using Rep = typename T::rep;
+  constexpr int128_t kNanosPerTick = nanosPerTick<T>();
+
+  const auto ticks = excluded / kNanosPerTick;
+  if (excluded % kNanosPerTick != 0 ||
+      ticks < std::numeric_limits<Rep>::min() ||
+      ticks > std::numeric_limits<Rep>::max()) {
+    // No non-null column value can equal the excluded timestamp.
+    auto const& isNull = tree.push(Operation{Op::IS_NULL, columnRef});
+    return tree.push(Operation{Op::NOT, isNull});
+  }
+  return compareTimestampTicks<T>(
+      ticks, Op::NOT_EQUAL, tree, scalars, columnRef, stream, mr);
 }
 
 cudf::ast::expression const& createAstFromSubfieldFilterImpl(
@@ -890,20 +922,8 @@ cudf::ast::expression const& createAstFromSubfieldFilterImpl(
             cudf::data_type{*timestampType},
             [&]<typename T>() -> const cudf::ast::expression& {
               if constexpr (cudf::is_timestamp<T>()) {
-                constexpr int128_t kNanosPerTick =
-                    int128_t{Timestamp::kNanosInSecond} * T::period::num /
-                    T::period::den;
-                const auto ticks = *excluded / kNanosPerTick;
-                if (*excluded % kNanosPerTick != 0 ||
-                    ticks < std::numeric_limits<typename T::rep>::min() ||
-                    ticks > std::numeric_limits<typename T::rep>::max()) {
-                  // No non-null column value can equal the excluded timestamp.
-                  auto const& isNull =
-                      tree.push(Operation{Op::IS_NULL, columnRef});
-                  return tree.push(Operation{Op::NOT, isNull});
-                }
-                return compareTimestampTicks<T>(
-                    ticks, Op::NOT_EQUAL, tree, scalars, columnRef, stream, mr);
+                return buildTimestampNotEqualExpr<T>(
+                    *excluded, tree, scalars, columnRef, stream, mr);
               }
               VELOX_UNREACHABLE();
             });
@@ -967,8 +987,11 @@ bool hasTimestampSubfieldFilter(
     const common::SubfieldFilters& subfieldFilters,
     const RowTypePtr& inputRowSchema) {
   for (const auto& [subfield, filter] : subfieldFilters) {
-    if (filter &&
-        (filter->kind() == common::FilterKind::kTimestampRange ||
+    if (!filter || subfield.path().empty() ||
+        subfield.path()[0]->kind() != common::SubfieldKind::kNestedField) {
+      continue;
+    }
+    if ((filter->kind() == common::FilterKind::kTimestampRange ||
          filter->kind() == common::FilterKind::kMultiRange) &&
         inputRowSchema->containsChild(subfield.baseName()) &&
         inputRowSchema->findChild(subfield.baseName())->isTimestamp()) {

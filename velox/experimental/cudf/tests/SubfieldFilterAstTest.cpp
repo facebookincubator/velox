@@ -1862,11 +1862,11 @@ TEST_F(SubfieldFilterAstTest, timestampMultiRangeNotRewritten) {
           unit,
           cudf::ast::ast_operator::EQUAL,
           0);
-      std::vector<std::unique_ptr<common::Filter>> unbounded;
-      unbounded.push_back(common::Filter::lessThan(Timestamp(-1, 0)));
-      unbounded.push_back(common::Filter::greaterThan(Timestamp(0, 0)));
+      std::vector<std::unique_ptr<common::Filter>> notBetween;
+      notBetween.push_back(common::Filter::lessThan(Timestamp(-1, 0)));
+      notBetween.push_back(common::Filter::greaterThan(Timestamp(0, 0)));
       assertTimestampFilterShape(
-          common::MultiRange(std::move(unbounded), nullAllowed),
+          common::MultiRange(std::move(notBetween), nullAllowed),
           unit,
           cudf::ast::ast_operator::NULL_LOGICAL_OR,
           std::nullopt);
@@ -1963,10 +1963,10 @@ TEST_F(SubfieldFilterAstTest, timestampRange) {
   // Without the reader's timestamp type there is no unit for the bounds.
   cudf::ast::tree tree;
   std::vector<std::unique_ptr<cudf::scalar>> scalars;
-  EXPECT_THROW(
+  VELOX_ASSERT_THROW(
       createAstFromSubfieldFilter(
           subfield, *common::Filter::equal(bound), tree, scalars, rowType),
-      VeloxException);
+      "TimestampRange filter needs the column's timestamp type");
 }
 
 } // namespace
