@@ -152,14 +152,17 @@ inline constexpr std::array<FullCaseMapping, 102> kFullCaseMappings{{
     {0xFB17, {0x0544, 0x053D}, {0x0544, 0x056D}}, // ﬗ
 }};
 
-/// Returns true if `codePoint` is in one of the three clusters that
-/// kFullCaseMappings covers: six code points below U+1E96, U+1E96 to U+1FFC,
-/// and U+FB00 to U+FB17. Most non-ASCII text, including CJK, is outside them,
-/// so it skips the binary search.
+/// Returns true if `codePoint` is in one of the clusters that kFullCaseMappings
+/// covers: six single code points, U+1E96 to U+1E9A, U+1F50 to U+1F56, U+1F80
+/// to U+1FFC, and U+FB00 to U+FB17. Most non-ASCII text, including CJK,
+/// Vietnamese and most polytonic Greek, is outside them, so it skips the binary
+/// search.
 constexpr bool inFullCaseMappingClusters(int32_t codePoint) {
   return codePoint == 0x00DF || codePoint == 0x0149 || codePoint == 0x01F0 ||
       codePoint == 0x0390 || codePoint == 0x03B0 || codePoint == 0x0587 ||
-      (codePoint >= 0x1E96 && codePoint <= 0x1FFC) ||
+      (codePoint >= 0x1E96 && codePoint <= 0x1E9A) ||
+      (codePoint >= 0x1F50 && codePoint <= 0x1F56) ||
+      (codePoint >= 0x1F80 && codePoint <= 0x1FFC) ||
       (codePoint >= 0xFB00 && codePoint <= 0xFB17);
 }
 

@@ -162,10 +162,8 @@ FOLLY_ALWAYS_INLINE size_t upperOrTitleUnicode(
           if (codePoint == 0) {
             break;
           }
-          assert(
-              outputIdx + utf8proc_codepoint_length(codePoint) <=
-                  outputLength &&
-              "access out of bound");
+          VELOX_DCHECK_LE(
+              outputIdx + utf8proc_codepoint_length(codePoint), outputLength);
           outputIdx += utf8proc_encode_char(
               codePoint, reinterpret_cast<unsigned char*>(&output[outputIdx]));
         }
@@ -177,10 +175,8 @@ FOLLY_ALWAYS_INLINE size_t upperOrTitleUnicode(
         ? utf8proc_totitle(nextCodePoint)
         : utf8proc_toupper(nextCodePoint);
 
-    assert(
-        (outputIdx + utf8proc_codepoint_length(mappedCodePoint)) <
-            outputLength &&
-        "access out of bound");
+    VELOX_DCHECK_LE(
+        outputIdx + utf8proc_codepoint_length(mappedCodePoint), outputLength);
 
     auto newSize = utf8proc_encode_char(
         mappedCodePoint, reinterpret_cast<unsigned char*>(&output[outputIdx]));
