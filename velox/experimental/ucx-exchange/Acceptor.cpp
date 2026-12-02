@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <limits>
+#include <string_view>
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
@@ -170,19 +172,19 @@ void rejectOtherVersion(
   sendRejection(epRef, channelId, HandshakeStatus::kVersionMismatch);
 }
 
-// Refuses a handshake of this worker's version whose 'size' is not that of a
-// handshake of the version, from the prefix alone: sends a response on the tag
-// of 'channelId' and logs the handshake. Creates no server and fails no task,
-// since the rest of the handshake cannot name the task reliably. The consumer
-// fails its query at once, rather than after its handshake timeout.
+// Refuses a malformed handshake of this worker's version, from the prefix
+// alone: sends a response on the tag of 'channelId' and logs 'problem'. Creates
+// no server and fails no task, since the rest of the handshake cannot name the
+// partition reliably. The consumer fails its query at once, rather than after
+// its handshake timeout.
 void rejectMalformedHandshake(
     const std::shared_ptr<EndpointRef>& epRef,
     uint32_t channelId,
-    size_t size) {
-  LOG(ERROR) << "Rejecting a UCX exchange handshake of protocol version "
-             << kProtocolVersion << " that must have " << sizeof(HandshakeMsg)
-             << " bytes: " << size << " bytes from " << epRef->getPeerIp()
-             << ", channel " << channelId;
+    std::string_view problem) {
+  LOG(ERROR) << "Rejecting a malformed UCX exchange handshake of protocol "
+                "version "
+             << kProtocolVersion << ": " << problem << ", from "
+             << epRef->getPeerIp() << ", channel " << channelId;
   sendRejection(epRef, channelId, HandshakeStatus::kMalformedHandshake);
 }
 
@@ -200,8 +202,8 @@ void rejectLegacyHandshake(
       communicator, epRef, key, getLegacyHandshakeResponseTag(key), response);
   std::string error = versionMismatchError(*epRef, /*peerVersion=*/0);
   LOG(ERROR) << error << ". Task: " << key.toString();
-  // Task::setError() terminates the task synchronously, which must not happen
-  // inside UCX progress.
+  // Leave the UCX callback first; the loop then posts Task::setError() to the
+  // task's executor.
   communicator->postToLoop([taskId = key.taskId, error = std::move(error)] {
     UcxOutputQueueManager::getInstanceRef()->failTask(taskId, error);
   });
@@ -268,7 +270,23 @@ void Acceptor::handleHandshake(
   // The prefix names the channel, but a handshake of another size cannot name
   // its partition reliably.
   if (size != sizeof(HandshakeMsg)) {
-    rejectMalformedHandshake(epRef, handshake.channelId, size);
+    rejectMalformedHandshake(
+        epRef,
+        handshake.channelId,
+        fmt::format(
+            "it must have {} bytes, has {}", sizeof(HandshakeMsg), size));
+    return;
+  }
+  // Destinations are int32 on the producer, as in the close message.
+  if (handshake.destination >
+      static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+    rejectMalformedHandshake(
+        epRef,
+        handshake.channelId,
+        fmt::format(
+            "its destination must not exceed {}, is {}",
+            std::numeric_limits<int32_t>::max(),
+            handshake.destination));
     return;
   }
   const PartitionKey key = makeKey(handshake.taskId, handshake.destination);

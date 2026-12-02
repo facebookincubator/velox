@@ -36,7 +36,8 @@ UcxExchangeQueue::SourceId UcxExchangeQueue::addSourceLocked() {
 
 UcxExchangeQueue::SourceId UcxExchangeQueue::addReleasedSourceLocked() {
   VELOX_CHECK(closed_, "A released source must be added after close");
-  sources_.push_back({SourceState::kReleased, std::nullopt});
+  sources_.push_back(
+      {SourceState::kReleased, std::nullopt, /*tellServer=*/true});
   return static_cast<SourceId>(sources_.size() - 1);
 }
 
@@ -131,6 +132,7 @@ std::vector<UcxExchangeQueue::SourceId> UcxExchangeQueue::close() {
           entry.state, SourceEvent::kClientClosed, ChannelOutcome::clean());
       entry.state = decision.next;
       if (decision.tellServer) {
+        entry.tellServer = true;
         toTell.push_back(id);
       }
     }
@@ -150,6 +152,13 @@ SourceState UcxExchangeQueue::sourceState(SourceId id) {
   std::lock_guard<std::mutex> l(mutex_);
   VELOX_CHECK_LT(static_cast<size_t>(id), sources_.size());
   return sources_[id].state;
+}
+
+bool UcxExchangeQueue::mustTellServer(SourceId id) {
+  std::lock_guard<std::mutex> l(mutex_);
+  // Reached on the Communicator thread, which must not throw.
+  VELOX_DCHECK_LT(static_cast<size_t>(id), sources_.size());
+  return sources_[id].tellServer;
 }
 
 bool UcxExchangeQueue::enqueueTable(

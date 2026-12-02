@@ -175,12 +175,21 @@ class UcxExchangeQueue {
   /// Returns the state of source 'id'.
   SourceState sourceState(SourceId id);
 
+  /// Returns true if source 'id' must tell its producer's server that the
+  /// consumer is gone: close() released it before it ended, or the client
+  /// added it after close(). Stays true after the source ends, so that a
+  /// source that fails after close() decided still tells the server.
+  bool mustTellServer(SourceId id);
+
  private:
   // The consumer's view of one source. decideSource() moves it.
   struct SourceEntry {
     SourceState state{SourceState::kRegistered};
     // How the source ended. Set when it moves to kEnded.
     std::optional<ChannelOutcome> outcome;
+    // True if the source must tell its producer's server that the consumer is
+    // gone. See mustTellServer().
+    bool tellServer{false};
   };
 
   // Publishes the depth of 'queue_' to 'size_'. Call with 'mutex_' held after

@@ -126,7 +126,7 @@ class IntraNodeTransferRegistry {
   /// completes their retrieval promises, and makes subsequent poll() calls for
   /// this taskId return an atEnd result with 'outcome' instead of nullopt,
   /// until clearCancelledTask() drops the record with the task's Removed
-  /// entry.
+  /// output queue.
   /// @param taskId The task to cancel
   /// @param outcome The outcome the removal decided. The first outcome recorded
   /// for a task wins, so that a later call cannot turn an error into a clean
@@ -141,9 +141,9 @@ class IntraNodeTransferRegistry {
   void cancelTransfer(const IntraNodeTransferKey& key);
 
   /// @brief Remove a task from the cancelled tasks.
-  /// UcxOutputQueueManager calls it when it drops the Removed entry of a task,
-  /// once the host destroyed that Task and no server is bound to it, and when
-  /// a task ID is initialized again.
+  /// UcxOutputQueueManager calls it when it drops the Removed output queue of a
+  /// task, once the host destroyed that Task and no server is bound to it, and
+  /// when a task ID is initialized again.
   /// @param taskId The task to clear from the cancelled tasks
   void clearCancelledTask(std::string_view taskId);
 

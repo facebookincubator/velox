@@ -63,13 +63,6 @@ namespace facebook::velox::ucx_exchange {
 // duration, through CudfRegistration.
 class UcxExchangeTaskTest : public UcxExchangeTestBase {
  protected:
-  // A Task can be destroyed on a driver thread after the case drops its
-  // references; its plan's vectors come from 'pool_'.
-  void TearDown() override {
-    exec::test::TaskMonitor::waitForAllTasksDeleted();
-    UcxExchangeTestBase::TearDown();
-  }
-
   // Fails a producer task after its consumer received a batch, and checks that
   // the consumer fails with the producer's reason. 'intraNode' selects
   // intra-node or remote transfer.

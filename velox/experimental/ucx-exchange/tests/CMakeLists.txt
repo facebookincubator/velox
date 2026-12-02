@@ -16,6 +16,7 @@ add_executable(
   ucx_exchange_test
   AcceptorTest.cpp
   CommunicatorStallTest.cpp
+  ExceptionMessageTest.cpp
   IntraNodeTransferRegistryTest.cpp
   UcxChannelStateTest.cpp
   UcxExchangeProtocolTest.cpp

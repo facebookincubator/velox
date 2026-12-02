@@ -110,7 +110,8 @@ struct DestinationDecision {
 /// happens in normal races, leaves the state unchanged with no outcome, so the
 /// first decision wins. An impossible pair fails VELOX_DCHECK in Debug builds
 /// and is a late event in Release builds. 'candidate' is the outcome that
-/// kRemoved and kResultsDeleted propose; the other events ignore it.
+/// kRemoved and kResultsDeleted propose, and that kSendFailed proposes for an
+/// Unpublished destination; the other events ignore it.
 DestinationDecision decideDestination(
     DestinationState current,
     DestinationEvent event,
@@ -175,7 +176,7 @@ std::string truncateProducerError(std::string error);
 
 /// How a server reads a send that did not complete with UCS_OK.
 enum class SendFailureCause : uint8_t {
-  /// The server cancelled the send itself.
+  /// The server closed or was released itself, so it expected the failure.
   kNone,
   /// The consumer's endpoint is gone.
   kConsumerGone,
@@ -186,13 +187,11 @@ enum class SendFailureCause : uint8_t {
 /// Classifies a failed send. UCXX completes every in-flight send with
 /// UCS_ERR_CANCELED, both when the endpoint is closed locally and when the peer
 /// fails, so the status cannot tell the causes apart.
-/// @param cancelledByServer True if the server closed or released itself, so it
-///        started the cancel.
+/// @param closedByServer True if the server closed or was released, so the
+///        failure is expected.
 /// @param endpointAlive True if the endpoint has not reported an error or a
 ///        close.
-SendFailureCause classifySendFailure(
-    bool cancelledByServer,
-    bool endpointAlive);
+SendFailureCause classifySendFailure(bool closedByServer, bool endpointAlive);
 
 } // namespace facebook::velox::ucx_exchange
 

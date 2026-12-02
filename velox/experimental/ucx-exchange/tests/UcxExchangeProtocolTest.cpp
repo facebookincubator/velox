@@ -96,9 +96,9 @@ TEST(UcxExchangeProtocolTest, handshakeResponseIsSixteenBytes) {
   EXPECT_EQ(offsetof(HandshakeResponse, protocolVersion), 8);
 }
 
-TEST(UcxExchangeProtocolTest, olderResponseReadsVersionZero) {
-  // An older server sends 8 bytes into the 16-byte buffer, which stays zero
-  // beyond them.
+TEST(UcxExchangeProtocolTest, shortResponseReadsVersionZero) {
+  // A response of 8 bytes, which no protocol version sends, leaves the 16-byte
+  // buffer zero beyond them.
   std::array<uint8_t, sizeof(HandshakeResponse)> bytes{};
   bytes[0] = 1;
 
@@ -261,6 +261,20 @@ TEST(UcxExchangeProtocolTest, endRoundTripsLongestProducerError) {
   const auto message =
       decodeProducerMessage(serialized.first.get(), serialized.second);
   EXPECT_EQ(std::get<ChannelOutcome>(message), outcome);
+}
+
+// A producer error without a message still fails its consumer with one.
+TEST(UcxExchangeProtocolTest, endWithEmptyProducerErrorDecodesAMessage) {
+  const auto serialized =
+      serializeEndMessage(ChannelOutcome::producerError(""));
+
+  const auto message =
+      decodeProducerMessage(serialized.first.get(), serialized.second);
+  ASSERT_TRUE(std::holds_alternative<ChannelOutcome>(message));
+  EXPECT_EQ(
+      std::get<ChannelOutcome>(message),
+      ChannelOutcome::producerError(
+          "Producer failed without an error message"));
 }
 
 TEST(UcxExchangeProtocolTest, endRejectsOversizedError) {

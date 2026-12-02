@@ -17,6 +17,7 @@
 
 #include "velox/common/base/Counters.h"
 #include "velox/common/base/StatsReporter.h"
+#include "velox/common/testutil/TestValue.h"
 
 namespace facebook::velox::ucx_exchange {
 
@@ -92,6 +93,9 @@ void UcxExchangeClient::close() {
 
   // Outside of mutex.
   for (auto& source : toClose) {
+    common::testutil::TestValue::adjust(
+        "facebook::velox::ucx_exchange::UcxExchangeClient::close",
+        source.get());
     source->close();
   }
 }

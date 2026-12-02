@@ -19,7 +19,6 @@
 #include <ucxx/api.h>
 #include <chrono>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <mutex>
 #include <random>
@@ -135,9 +134,17 @@ class Communicator {
   /// Runs 'action' on the Communicator thread, at the top of a later
   /// iteration of run(), outside every UCX callback. Safe to call from any
   /// thread, including from a UCX callback. Use it for work that must not run
-  /// inside UCX progress, such as Task::setError(), which terminates the task
-  /// synchronously.
+  /// inside UCX progress.
   void postToLoop(std::function<void()> action);
+
+  /// Fails 'element' with 'error' through onElementFailed(), so that its query
+  /// fails. Ends the worker process if that throws too: an element that is
+  /// neither ended nor failed would hang its query until the query's time
+  /// limit, since none of the query's tasks reports a failure to the
+  /// coordinator. Called on the Communicator thread.
+  static void failElement(
+      CommElement& element,
+      std::string_view error) noexcept;
 
   /// Returns a channel ID that no live source on this worker uses, for the
   /// tags of a new source's channel. IDs come from a 32-bit counter that skips
@@ -150,11 +157,13 @@ class Communicator {
   /// Safe to call from any thread.
   void releaseChannelId(uint32_t channelId);
 
-  /// Returns the URL of the coordinator.
+  /// Returns the URL of the coordinator, as given to initAndGet(). Not used in
+  /// production or by tests.
   [[nodiscard]] const std::string& getCoordinatorUrl();
 
-  /// @brief Get the listener's bound IP address.
-  /// Used for same-node detection in intra-node transfer optimization.
+  /// @brief Get the listener's bound IP address. Not used in production or by
+  /// tests: the Acceptor detects an intra-node transfer by comparing worker
+  /// IDs, see getWorkerId().
   /// @returns The IP address string from the UCXX listener, or empty if not
   /// initialized.
   [[nodiscard]] std::string getListenerIp() const;
@@ -266,12 +275,14 @@ class Communicator {
   void runPostedActions();
 
   // Posts 'closeReceive_', which matches the close message of every channel
-  // on this worker. Called by run() only.
+  // on this worker. A post that fails leaves 'closeReceive_' null, and
+  // handleCloseReceives() posts it again after a pause. Called by run() only.
   void postCloseReceive();
 
   // Hands each close message that 'closeReceive_' received to the output queue
   // of its task, and posts the receive again unless the Communicator is
-  // stopping. Called by run() only, outside every UCX callback.
+  // stopping, also when an earlier post failed. Called by run() only, outside
+  // every UCX callback.
   void handleCloseReceives();
 
   // Cancels 'closeReceive_' and progresses the worker until the receive
@@ -283,8 +294,10 @@ class Communicator {
   // Protects postedActions_.
   std::mutex postedActionsMutex_;
 
-  // Actions that postToLoop() added and run() has not run yet.
-  std::deque<std::function<void()>> postedActions_;
+  // Actions that postToLoop() added and run() has not run yet, in order. A
+  // vector, which unlike a std::deque allocates nothing while empty: run()
+  // swaps it out on every pass of the loop.
+  std::vector<std::function<void()>> postedActions_;
 
   // The buffer 'closeReceive_' receives into, of kMaxControlMessageSize bytes.
   // The request owns it too, as its callback data. Declared before
@@ -295,6 +308,10 @@ class Communicator {
   // Communicator thread.
   std::shared_ptr<ucxx::Request> closeReceive_;
 
+  // When handleCloseReceives() may post 'closeReceive_' again after a post
+  // failed. Used only on the Communicator thread.
+  std::chrono::steady_clock::time_point closeReceiveRetryTime_;
+
   // Protects nextChannelId_ and channelIdsInUse_.
   std::mutex channelIdMutex_;
 
@@ -303,11 +320,6 @@ class Communicator {
 
   // The channel IDs of the live sources on this worker.
   folly::F14FastSet<uint32_t> channelIdsInUse_;
-
-  // Heartbeat state for diagnostic logging.
-  std::chrono::steady_clock::time_point lastHeartbeat_{
-      std::chrono::steady_clock::now()};
-  uint64_t workItemsProcessed_{0};
 };
 
 } // namespace facebook::velox::ucx_exchange

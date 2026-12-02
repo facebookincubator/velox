@@ -19,16 +19,20 @@
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 #include <folly/Executor.h>
+#include <folly/synchronization/Baton.h>
 #include <folly/synchronization/EventCount.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <rmm/device_buffer.hpp>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -38,6 +42,7 @@
 #include "velox/exec/ExchangeTransportRegistry.h"
 #include "velox/exec/OutputTransportRegistry.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+#include "velox/exec/tests/utils/TaskMonitor.h"
 #include "velox/experimental/ucx-exchange/IntraNodeTransferRegistry.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeRegistration.h"
 #include "velox/experimental/ucx-exchange/tests/UcxTestHelpers.h"
@@ -85,6 +90,72 @@ testing::Matcher<const ReaderStep&> isProducerError(
               testing::Field("error", &ChannelOutcome::error, error))));
 }
 
+// Runs each added function on a thread of its own, once the test opens the
+// gate, and records that thread. Joins the threads on destruction.
+class RecordingExecutor : public folly::Executor {
+ public:
+  ~RecordingExecutor() override {
+    openGate();
+    for (auto& thread : threads_) {
+      thread.join();
+    }
+  }
+
+  void add(folly::Func function) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++numAdds_;
+    threads_.emplace_back([this, function = std::move(function)]() mutable {
+      gate_.wait();
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        runThreadIds_.push_back(std::this_thread::get_id());
+      }
+      function();
+    });
+  }
+
+  // Lets the added functions run. Safe to call more than once.
+  void openGate() {
+    if (!gateOpened_.exchange(true)) {
+      gate_.post();
+    }
+  }
+
+  int numAdds() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return numAdds_;
+  }
+
+  std::vector<std::thread::id> runThreadIds() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return runThreadIds_;
+  }
+
+ private:
+  std::mutex mutex_;
+  folly::Baton<> gate_;
+  std::atomic<bool> gateOpened_{false};
+  int numAdds_{0};
+  std::vector<std::thread> threads_;
+  std::vector<std::thread::id> runThreadIds_;
+};
+
+// Rejects every added function, as an executor with a full queue does.
+class RejectingExecutor : public folly::Executor {
+ public:
+  void add(folly::Func /*function*/) override {
+    ++numAdds_;
+    throw std::runtime_error("Injected executor rejection");
+  }
+
+  int numAdds() const {
+    return numAdds_;
+  }
+
+ private:
+  std::atomic<int> numAdds_{0};
+};
+
 // Returns a reader that stores its one step in 'step'.
 ReaderCallback storeStep(std::optional<ReaderStep>& step) {
   return [&step](ReaderStep received) {
@@ -105,6 +176,22 @@ class UcxOutputQueueManagerTest : public testing::Test {
   void SetUp() override {
     pool_ = facebook::velox::memory::memoryManager()->addLeafPool();
     queueManager_ = UcxOutputQueueManager::getInstanceRef();
+  }
+
+  // A finish posted to a task's executor may hold the last reference to the
+  // task, whose plan's vectors were allocated from pool_. Waits until every
+  // task is destroyed, which also covers a finish that is decided but not yet
+  // posted. Releases first a manager that the test made, with the tasks it
+  // holds.
+  void TearDown() override {
+    queueManager_.reset();
+    exec::test::TaskMonitor::waitForAllTasksDeleted();
+  }
+
+  // Waits until the posted finish of 'task' has run.
+  static bool waitForFinished(Task& task) {
+    return exec::test::TaskMonitor::waitForStateChange(
+        task, TaskState::kFinished, 3'000'000);
   }
 
   std::shared_ptr<Task> initializeTask(
@@ -149,20 +236,21 @@ class UcxOutputQueueManagerTest : public testing::Test {
     queueManager_->noMoreData(taskId);
   }
 
+  // Reads one step of 'destination', which must be ready and of
+  // 'expectedKind'. A chunk must carry data.
   void fetch(
       std::string_view taskId,
       int destination,
-      bool expectedEndMarker = false) {
-    bool receivedData = false;
-    queueManager_->getData(
-        taskId,
-        destination,
-        [destination, expectedEndMarker, &receivedData](ReaderStep step) {
-          ASSERT_EQ(expectedEndMarker, isCleanEnd(step))
-              << "for destination " << destination;
-          receivedData = true;
-        });
-    ASSERT_TRUE(receivedData) << "for destination " << destination;
+      ReaderStep::Kind expectedKind) {
+    std::optional<ReaderStep> step;
+    queueManager_->getData(taskId, destination, storeStep(step));
+    ASSERT_TRUE(step.has_value()) << "for destination " << destination;
+    ASSERT_EQ(step->kind, expectedKind)
+        << "for destination " << destination << ": "
+        << testing::PrintToString(*step);
+    if (expectedKind == ReaderStep::Kind::kChunk) {
+      EXPECT_NE(step->data, nullptr) << "for destination " << destination;
+    }
   }
 
   static bool isCleanEnd(const ReaderStep& step) {
@@ -234,15 +322,26 @@ class UcxOutputQueueManagerTest : public testing::Test {
       bool atEnd{false};
       folly::EventCount dataWait;
       auto dataWaitKey = dataWait.prepareWait();
+      bool stopped{false};
       queueManager_->getData(taskId, destination, [&](ReaderStep step) {
-        if (step.kind == ReaderStep::Kind::kEnd) {
-          atEnd = true;
-        } else {
-          received++;
+        switch (step.kind) {
+          case ReaderStep::Kind::kChunk:
+            received++;
+            break;
+          case ReaderStep::Kind::kEnd:
+            atEnd = true;
+            break;
+          case ReaderStep::Kind::kStop:
+            stopped = true;
+            break;
         }
         dataWait.notify();
       });
       dataWait.wait(dataWaitKey);
+      // Only deleteResults() below Releases the destination, so a stop before
+      // the end is wrong.
+      ASSERT_FALSE(stopped)
+          << "Destination stopped before its end: " << destination;
       if (atEnd) {
         break;
       }
@@ -414,7 +513,7 @@ TEST_F(UcxOutputQueueManagerTest, basicPartitioned) {
   EXPECT_FALSE(queueManager_->isFinished(taskId));
 
   for (int destination = 0; destination < 5; destination++) {
-    fetch(taskId, destination);
+    fetch(taskId, destination, ReaderStep::Kind::kChunk);
   }
 
   EXPECT_FALSE(queueManager_->isFinished(taskId));
@@ -424,7 +523,7 @@ TEST_F(UcxOutputQueueManagerTest, basicPartitioned) {
   }
 
   for (int destination = 0; destination < 3; destination++) {
-    fetch(taskId, destination);
+    fetch(taskId, destination, ReaderStep::Kind::kChunk);
   }
 
   // destinations 0-2 received 2 packed_columns each
@@ -454,7 +553,7 @@ TEST_F(UcxOutputQueueManagerTest, basicPartitioned) {
   EXPECT_TRUE(queueManager_->isFinished(taskId));
 
   queueManager_->removeTask(taskId);
-  EXPECT_TRUE(task->isFinished());
+  EXPECT_TRUE(waitForFinished(*task));
 }
 
 TEST_F(UcxOutputQueueManagerTest, invalidReaderDestinations) {
@@ -588,7 +687,7 @@ TEST_F(UcxOutputQueueManagerTest, lateTaskCreation) {
 
   queueManager_->deleteResults(taskId, destination);
   queueManager_->removeTask(taskId);
-  EXPECT_TRUE(task->isFinished());
+  EXPECT_TRUE(waitForFinished(*task));
 }
 
 TEST_F(UcxOutputQueueManagerTest, pendingReadersBeforeInitialization) {
@@ -655,7 +754,7 @@ TEST_F(UcxOutputQueueManagerTest, releasingLastReaderDropsPendingOutputQueue) {
       taskId, /*numDestinations=*/1, /*numDrivers=*/1, /*cleanup=*/false);
   enqueue(taskId, /*size=*/10);
   noMoreData(taskId);
-  fetch(taskId, 0);
+  fetch(taskId, 0, ReaderStep::Kind::kChunk);
   fetchEndMarker(taskId, 0);
   EXPECT_TRUE(queueManager_->isFinished(taskId));
   EXPECT_FALSE(fired);
@@ -907,7 +1006,7 @@ TEST_F(UcxOutputQueueManagerTest, boundReaderKeepsRemovedOutputQueue) {
 }
 
 namespace {
-// A manager that sweeps a Pending output queue 50 ms after its creation.
+// A manager that sweeps a Pending output queue 50 ms after it became idle.
 std::shared_ptr<UcxOutputQueueManager> makeShortTimeoutManager() {
   return std::make_shared<UcxOutputQueueManager>(std::chrono::milliseconds{50});
 }
@@ -924,7 +1023,7 @@ void leaveReleasedPendingOutputQueue(
 } // namespace
 
 // The sweep of initializeTask() drops a Pending output queue that no server
-// waits on and that was created more than the timeout ago.
+// waits on and that has been idle for more than the timeout.
 TEST_F(UcxOutputQueueManagerTest, sweepDropsStalePendingQueue) {
   const std::string taskId = "stalePendingQueue";
   queueManager_ = makeShortTimeoutManager();
@@ -984,6 +1083,109 @@ TEST_F(UcxOutputQueueManagerTest, sweepKeepsYoungPendingQueue) {
   EXPECT_TRUE(queueManager_->stats(taskId).has_value());
 }
 
+// The age of a Pending output queue counts from when its last server left or a
+// destination was Released, not from its creation: a server that waited longer
+// than the timeout and then saw its consumer close leaves a Released
+// destination that a late producer still finds.
+TEST_F(UcxOutputQueueManagerTest, sweepAgesPendingQueueFromLastRelease) {
+  const std::string taskId = "pendingQueueReleasedLate";
+  // The sleep must exceed the timeout, and the sweep below must run within it
+  // of the release, so that a stalled run cannot age the queue.
+  constexpr std::chrono::milliseconds kTimeout{1'000};
+  queueManager_ = std::make_shared<UcxOutputQueueManager>(kTimeout);
+  auto reader = queueManager_->bindReader(taskId, 0, /*onReleased=*/nullptr);
+  std::this_thread::sleep_for(kTimeout + std::chrono::milliseconds{200});
+  queueManager_->consumerGone(taskId, 0);
+  queueManager_->releaseReader(reader, 0);
+
+  auto other = initializeTask(
+      "sweepTriggerOfReleasedLate",
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      /*cleanup=*/false);
+  ASSERT_TRUE(queueManager_->stats(taskId).has_value());
+
+  auto task = initializeTask(
+      taskId, /*numDestinations=*/1, /*numDrivers=*/1, /*cleanup=*/false);
+  EXPECT_EQ(reader->destinationState(0), DestinationState::kReleased);
+  noMoreData(taskId);
+  EXPECT_TRUE(queueManager_->isFinished(taskId));
+  EXPECT_TRUE(waitForFinished(*task));
+  queueManager_->removeTask(taskId);
+}
+
+// A Pending output queue whose initialization failed is kept past the timeout
+// while its Task lives, so that its removal ties the Removed output queue to
+// the Task. Once the Task is gone, the sweep drops it.
+TEST_F(
+    UcxOutputQueueManagerTest,
+    sweepKeepsFailedInitializationWhileTaskLives) {
+  const std::string taskId = "staleFailedInitialization";
+  queueManager_ = makeShortTimeoutManager();
+  auto task = createSourceTask(taskId, pool_, UcxTestData::kTestRowType);
+  VELOX_ASSERT_THROW(
+      queueManager_->initializeTask(
+          task,
+          core::PartitionedOutputNode::Kind::kPartitioned,
+          /*numDestinations=*/-1,
+          /*numDrivers=*/1),
+      "Number of destinations must be non-negative");
+
+  std::this_thread::sleep_for(std::chrono::milliseconds{100});
+  auto other = initializeTask(
+      "sweepTriggerWhileTaskLives",
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      /*cleanup=*/false);
+  EXPECT_TRUE(queueManager_->stats(taskId).has_value());
+
+  std::weak_ptr<Task> weakTask = task;
+  task.reset();
+  ASSERT_TRUE(weakTask.expired());
+  auto another = initializeTask(
+      "sweepTriggerAfterTaskDestroyed",
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      /*cleanup=*/false);
+  EXPECT_EQ(queueManager_->stats(taskId), std::nullopt);
+}
+
+// A Pending output queue that recorded a server's failure is kept past the
+// timeout, so that its producer task fails when it initializes, however late.
+TEST_F(UcxOutputQueueManagerTest, sweepKeepsPendingOutputQueueWithFailure) {
+  const std::string taskId = "stalePendingQueueWithFailure";
+  queueManager_ =
+      std::make_shared<UcxOutputQueueManager>(std::chrono::milliseconds{1});
+  auto outputQueue =
+      queueManager_->bindReader(taskId, 0, /*onReleased=*/nullptr);
+  EXPECT_TRUE(
+      outputQueue->sendFailed(0, "Exchange server failed: Injected failure")
+          .has_value());
+  queueManager_->releaseReader(outputQueue, 0);
+  outputQueue.reset();
+
+  std::this_thread::sleep_for(std::chrono::milliseconds{10});
+  auto other = initializeTask(
+      "sweepTriggerOfPendingWithFailure",
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      /*cleanup=*/false);
+  EXPECT_TRUE(queueManager_->stats(taskId).has_value());
+
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager_->initializeTask(
+      task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+  ASSERT_TRUE(exec::test::TaskMonitor::waitForFailure(*task, 3'000'000));
+  EXPECT_THAT(
+      task->errorMessage(),
+      testing::AllOf(
+          testing::HasSubstr(
+              "Failed to send to consumer over UCX, task " + taskId),
+          testing::HasSubstr("Exchange server failed: Injected failure")));
+  queueManager_->removeTask(taskId);
+  IntraNodeTransferRegistry::getInstance()->clearCancelledTask(taskId);
+}
+
 // The producer task of a stale Pending output queue claims it: its Released
 // destination stays Released, so the producer finishes without its consumer.
 TEST_F(UcxOutputQueueManagerTest, initializeClaimsStalePendingQueue) {
@@ -1001,7 +1203,7 @@ TEST_F(UcxOutputQueueManagerTest, initializeClaimsStalePendingQueue) {
   EXPECT_EQ(reader->destinationState(0), DestinationState::kReleased);
   noMoreData(taskId);
   EXPECT_TRUE(queueManager_->isFinished(taskId));
-  EXPECT_EQ(task->state(), TaskState::kFinished);
+  EXPECT_TRUE(waitForFinished(*task));
   queueManager_->removeTask(taskId);
 }
 
@@ -1396,7 +1598,7 @@ TEST_F(
       core::PartitionedOutputNode::Kind::kBroadcast);
   enqueue(taskId, 0, 50);
   noMoreData(taskId);
-  fetch(taskId, 0);
+  fetch(taskId, 0, ReaderStep::Kind::kChunk);
   fetchEndMarker(taskId, 0);
 
   task->requestAbort().wait();
@@ -1804,7 +2006,7 @@ TEST_F(UcxOutputQueueManagerTest, releasingGoneConsumerDeletesItsResults) {
   EXPECT_EQ(queueManager_->stats(taskId)->bufferedPages, 1);
 
   noMoreData(taskId);
-  fetch(taskId, 1);
+  fetch(taskId, 1, ReaderStep::Kind::kChunk);
   fetchEndMarker(taskId, 1);
   EXPECT_TRUE(queueManager_->isFinished(taskId));
   queueManager_->removeTask(taskId);
@@ -1838,7 +2040,7 @@ TEST_F(UcxOutputQueueManagerTest, closeOfUnknownTaskCreatesPendingQueue) {
   EXPECT_EQ(outputQueue->destinationState(0), DestinationState::kReleased);
   noMoreData(taskId);
   EXPECT_TRUE(queueManager_->isFinished(taskId));
-  EXPECT_EQ(task->state(), TaskState::kFinished);
+  EXPECT_TRUE(waitForFinished(*task));
   queueManager_->removeTask(taskId);
 }
 
@@ -1878,7 +2080,7 @@ TEST_F(UcxOutputQueueManagerTest, reusedTaskIdClaimsReleasedDestination) {
   EXPECT_EQ(queueManager_->stats(taskId)->bufferedPages, 0);
   noMoreData(taskId);
   EXPECT_TRUE(queueManager_->isFinished(taskId));
-  EXPECT_EQ(newTask->state(), TaskState::kFinished);
+  EXPECT_TRUE(waitForFinished(*newTask));
   queueManager_->removeTask(taskId);
   registry->clearCancelledTask(taskId);
 }
@@ -1926,7 +2128,27 @@ TEST_F(
       taskId, /*numDestinations=*/1, /*numDrivers=*/1, /*cleanup=*/false);
   noMoreData(taskId);
   EXPECT_TRUE(queueManager_->isFinished(taskId));
-  EXPECT_EQ(task->state(), TaskState::kFinished);
+  EXPECT_TRUE(waitForFinished(*task));
+  queueManager_->removeTask(taskId);
+}
+
+// With every destination Released before the task initialized, a grouped
+// execution that lowers the driver count to the drivers already finished ends
+// the output in updateNumDrivers(), and that finishes the producer too.
+TEST_F(
+    UcxOutputQueueManagerTest,
+    loweredDriverCountFinishesProducerWithReleasedDestinations) {
+  const std::string taskId = "releasedBeforeInitLoweredDrivers";
+  queueManager_ = std::make_shared<UcxOutputQueueManager>();
+  queueManager_->consumerGone(taskId, 0);
+  queueManager_->consumerGone(taskId, 1);
+
+  auto task = initializeTask(
+      taskId, /*numDestinations=*/2, /*numDrivers=*/2, /*cleanup=*/false);
+  noMoreData(taskId);
+  EXPECT_TRUE(queueManager_->updateNumDrivers(taskId, 1));
+  EXPECT_TRUE(queueManager_->isFinished(taskId));
+  EXPECT_TRUE(waitForFinished(*task));
   queueManager_->removeTask(taskId);
 }
 
@@ -1959,6 +2181,51 @@ TEST_F(UcxOutputQueueManagerTest, releasedPendingOutputQueueHoldsNoReader) {
   IntraNodeTransferRegistry::getInstance()->clearCancelledTask(taskId);
 }
 
+// A server that fails while its output queue is Pending has no task to fail.
+// The output queue records the failure, and initializeTask() posts the task's
+// failure to its executor, outside every lock. Without it, the failed server's
+// consumer would wait for metadata until the query's time limit. The recorded
+// failure keeps the output from finishing, so that the posted failure is not
+// dropped.
+TEST_F(
+    UcxOutputQueueManagerTest,
+    serverFailureWhilePendingFailsTaskAtInitialization) {
+  const std::string taskId = "serverFailureWhilePending";
+  queueManager_ = std::make_shared<UcxOutputQueueManager>();
+  auto outputQueue =
+      queueManager_->bindReader(taskId, 0, /*onReleased=*/nullptr);
+  const auto error = outputQueue->sendFailed(
+      0, "Exchange server failed: Injected server failure");
+  EXPECT_THAT(
+      error,
+      testing::Optional(
+          testing::HasSubstr(
+              "Failed to send to consumer over UCX, task " + taskId)));
+  EXPECT_EQ(outputQueue->destinationState(0), DestinationState::kReleased);
+  queueManager_->releaseReader(outputQueue, 0);
+
+  RecordingExecutor executor;
+  auto task = makeProducerTaskWithExecutor(taskId, pool_.get(), &executor);
+  queueManager_->initializeTask(
+      task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+  EXPECT_EQ(executor.numAdds(), 1);
+  noMoreData(taskId);
+  EXPECT_FALSE(outputQueue->isFinished());
+
+  executor.openGate();
+  ASSERT_TRUE(exec::test::TaskMonitor::waitForFailure(*task, 3'000'000));
+  EXPECT_THAT(
+      task->errorMessage(),
+      testing::AllOf(
+          testing::HasSubstr(
+              "Failed to send to consumer over UCX, task " + taskId),
+          testing::HasSubstr(
+              "Exchange server failed: Injected server failure")));
+  EXPECT_FALSE(outputQueue->isFinished());
+  queueManager_->removeTask(taskId);
+  IntraNodeTransferRegistry::getInstance()->clearCancelledTask(taskId);
+}
+
 // A failed send releases the destination and returns the error for the caller
 // to fail the task with. The output queue calls no Task method itself.
 TEST_F(UcxOutputQueueManagerTest, sendFailedFailsProducerTask) {
@@ -1985,6 +2252,209 @@ TEST_F(UcxOutputQueueManagerTest, sendFailedFailsProducerTask) {
   task->setError(*error);
   EXPECT_EQ(task->state(), TaskState::kFailed);
   queueManager_->releaseReader(outputQueue, 0);
+  queueManager_->removeTask(taskId);
+}
+
+// A failed send frees its destination's chunks, so the removal that follows
+// finds no output left. It must still end the task's remaining consumers with
+// the send's error: an intra-node consumer that is still polling would
+// otherwise end cleanly without the freed rows.
+TEST_F(UcxOutputQueueManagerTest, removalAfterSendFailureReportsProducerError) {
+  const std::string taskId = "removalAfterSendFailure";
+  auto task = initializeTask(taskId, /*numDestinations=*/1, /*numDrivers=*/1);
+  auto outputQueue =
+      queueManager_->bindReader(taskId, 0, /*onReleased=*/nullptr);
+  enqueue(taskId, 0, 10);
+  noMoreData(taskId);
+
+  auto error = outputQueue->sendFailed(0, "Injected send failure");
+  ASSERT_TRUE(error.has_value());
+  task->setError(*error);
+  queueManager_->releaseReader(outputQueue, 0);
+  queueManager_->removeTask(taskId);
+
+  auto registry = IntraNodeTransferRegistry::getInstance();
+  const auto cancelled =
+      registry->poll({taskId, /*destination=*/0, /*sequenceNumber=*/0});
+  ASSERT_TRUE(cancelled.has_value());
+  EXPECT_TRUE(cancelled->atEnd);
+  EXPECT_EQ(cancelled->outcome.kind, OutcomeKind::kProducerError);
+  EXPECT_THAT(
+      cancelled->outcome.error,
+      testing::AllOf(
+          testing::HasSubstr(
+              "Producer task failed to send its output. Task: " + taskId),
+          testing::HasSubstr(
+              "Failed to send to consumer over UCX, task " + taskId +
+              ": Injected send failure")));
+  registry->clearCancelledTask(taskId);
+}
+
+// A send that fails before every driver has finished still makes removal end
+// the remaining consumers with the send's error, not with the task's: if the
+// executor rejected the posted setError(), the task's error does not name the
+// failed send.
+TEST_F(
+    UcxOutputQueueManagerTest,
+    removalBeforeAllDriversFinishReportsSendFailure) {
+  const std::string taskId = "removalBeforeAllDriversFinish";
+  auto task = initializeTask(taskId, /*numDestinations=*/2, /*numDrivers=*/2);
+  auto outputQueue =
+      queueManager_->bindReader(taskId, 0, /*onReleased=*/nullptr);
+  enqueue(taskId, 0, 10);
+  noMoreData(taskId);
+
+  auto error = outputQueue->sendFailed(0, "Injected send failure");
+  ASSERT_TRUE(error.has_value());
+  std::optional<ReaderStep> step;
+  queueManager_->getData(taskId, 1, storeStep(step));
+  EXPECT_FALSE(step.has_value());
+  queueManager_->releaseReader(outputQueue, 0);
+  queueManager_->removeTask(taskId);
+
+  const auto sendFailureError = testing::AllOf(
+      testing::HasSubstr(
+          "Producer task failed to send its output. Task: " + taskId),
+      testing::HasSubstr(
+          "Failed to send to consumer over UCX, task " + taskId +
+          ": Injected send failure"));
+  ASSERT_TRUE(step.has_value());
+  EXPECT_THAT(*step, isProducerError(sendFailureError));
+  auto registry = IntraNodeTransferRegistry::getInstance();
+  const auto cancelled =
+      registry->poll({taskId, /*destination=*/1, /*sequenceNumber=*/0});
+  ASSERT_TRUE(cancelled.has_value());
+  EXPECT_TRUE(cancelled->atEnd);
+  EXPECT_EQ(cancelled->outcome.kind, OutcomeKind::kProducerError);
+  EXPECT_THAT(cancelled->outcome.error, sendFailureError);
+  registry->clearCancelledTask(taskId);
+}
+
+// failTask() posts Task::setError() to the producer task's executor and
+// returns, so that the task's teardown does not run on the Communicator thread.
+TEST_F(UcxOutputQueueManagerTest, failTaskRunsOnTaskExecutor) {
+  const std::string taskId = "failTaskOnExecutor";
+  RecordingExecutor executor;
+  auto task = makeProducerTaskWithExecutor(taskId, pool_.get(), &executor);
+  queueManager_->removeTask(taskId);
+  queueManager_->initializeTask(
+      task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+
+  queueManager_->failTask(taskId, "Injected version mismatch");
+
+  // The executor holds the post, so nothing ran on this thread.
+  EXPECT_EQ(executor.numAdds(), 1);
+  EXPECT_EQ(task->state(), TaskState::kRunning);
+  EXPECT_THAT(executor.runThreadIds(), testing::IsEmpty());
+
+  executor.openGate();
+  ASSERT_TRUE(exec::test::TaskMonitor::waitForFailure(*task, 3'000'000));
+  EXPECT_EQ(task->state(), TaskState::kFailed);
+  EXPECT_THAT(
+      task->errorMessage(), testing::HasSubstr("Injected version mismatch"));
+  EXPECT_EQ(executor.numAdds(), 1);
+  const auto runThreadIds = executor.runThreadIds();
+  ASSERT_EQ(runThreadIds.size(), 1);
+  EXPECT_NE(runThreadIds[0], std::this_thread::get_id());
+  queueManager_->removeTask(taskId);
+}
+
+// A recorded send failure keeps the task from finishing while its posted
+// setError() waits on the executor: releasing the other destinations and the
+// last driver's end must not finish the task cleanly, which would drop the
+// failure and leave the failed destination's consumer waiting.
+TEST_F(UcxOutputQueueManagerTest, sendFailureKeepsTaskFromFinishing) {
+  const std::string taskId = "sendFailureKeepsTaskFromFinishing";
+  RecordingExecutor executor;
+  auto task = makeProducerTaskWithExecutor(taskId, pool_.get(), &executor);
+  queueManager_->removeTask(taskId);
+  queueManager_->initializeTask(
+      task, core::PartitionedOutputNode::Kind::kPartitioned, 2, 1);
+  auto outputQueue =
+      queueManager_->bindReader(taskId, 0, /*onReleased=*/nullptr);
+
+  auto error = outputQueue->sendFailed(0, "Injected send failure");
+  ASSERT_TRUE(error.has_value());
+  UcxOutputQueueManager::failTaskOnExecutor(task, *error);
+  ASSERT_EQ(executor.numAdds(), 1);
+
+  noMoreData(taskId);
+  fetchEndMarker(taskId, 1);
+  // No finish was posted.
+  EXPECT_EQ(executor.numAdds(), 1);
+  EXPECT_FALSE(queueManager_->isFinished(taskId));
+  EXPECT_EQ(task->state(), TaskState::kRunning);
+
+  executor.openGate();
+  ASSERT_TRUE(exec::test::TaskMonitor::waitForFailure(*task, 3'000'000));
+  EXPECT_EQ(task->state(), TaskState::kFailed);
+  EXPECT_THAT(
+      task->errorMessage(),
+      testing::HasSubstr("Failed to send to consumer over UCX"));
+  queueManager_->releaseReader(outputQueue, 0);
+  queueManager_->removeTask(taskId);
+}
+
+// An executor that rejects the post leaves the task running: failTask() runs
+// inside a UCX callback, which no exception may leave.
+TEST_F(UcxOutputQueueManagerTest, failTaskSurvivesRejectingExecutor) {
+  const std::string taskId = "failTaskRejected";
+  RejectingExecutor executor;
+  auto task = makeProducerTaskWithExecutor(taskId, pool_.get(), &executor);
+  queueManager_->removeTask(taskId);
+  queueManager_->initializeTask(
+      task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+
+  EXPECT_NO_THROW(queueManager_->failTask(taskId, "Injected version mismatch"));
+  EXPECT_EQ(executor.numAdds(), 1);
+  EXPECT_EQ(task->state(), TaskState::kRunning);
+  queueManager_->removeTask(taskId);
+}
+
+// A finished output posts Task::setAllOutputConsumed() to the producer task's
+// executor, so that the task's teardown, which it can run synchronously, does
+// not run on the thread that released the last destination, such as the
+// Communicator thread.
+TEST_F(UcxOutputQueueManagerTest, finishedOutputFinishesTaskOnExecutor) {
+  const std::string taskId = "finishTaskOnExecutor";
+  RecordingExecutor executor;
+  auto task = makeProducerTaskWithExecutor(taskId, pool_.get(), &executor);
+  queueManager_->removeTask(taskId);
+  queueManager_->initializeTask(
+      task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+
+  noMoreData(taskId);
+  fetchEndMarker(taskId, 0);
+  EXPECT_TRUE(queueManager_->isFinished(taskId));
+
+  // The executor holds the post, so nothing ran on this thread.
+  EXPECT_EQ(executor.numAdds(), 1);
+  EXPECT_EQ(task->state(), TaskState::kRunning);
+  EXPECT_THAT(executor.runThreadIds(), testing::IsEmpty());
+
+  executor.openGate();
+  ASSERT_TRUE(waitForFinished(*task));
+  EXPECT_EQ(executor.numAdds(), 1);
+  const auto runThreadIds = executor.runThreadIds();
+  ASSERT_EQ(runThreadIds.size(), 1);
+  EXPECT_NE(runThreadIds[0], std::this_thread::get_id());
+  queueManager_->removeTask(taskId);
+}
+
+// An executor that rejects the post leaves the finish to the calling thread: a
+// finished task that is never told would hold up its query.
+TEST_F(UcxOutputQueueManagerTest, finishedOutputSurvivesRejectingExecutor) {
+  const std::string taskId = "finishTaskRejected";
+  RejectingExecutor executor;
+  auto task = makeProducerTaskWithExecutor(taskId, pool_.get(), &executor);
+  queueManager_->removeTask(taskId);
+  queueManager_->initializeTask(
+      task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+
+  noMoreData(taskId);
+  EXPECT_NO_THROW(fetchEndMarker(taskId, 0));
+  EXPECT_EQ(executor.numAdds(), 1);
+  EXPECT_EQ(task->state(), TaskState::kFinished);
   queueManager_->removeTask(taskId);
 }
 
@@ -2168,7 +2638,7 @@ TEST_F(UcxOutputQueueManagerTest, broadcastBasic) {
 
   // All destinations should receive the data.
   for (int dest = 0; dest < numDestinations; ++dest) {
-    fetch(taskId, dest);
+    fetch(taskId, dest, ReaderStep::Kind::kChunk);
   }
 
   // Signal no more data.
@@ -2201,24 +2671,24 @@ TEST_F(UcxOutputQueueManagerTest, broadcastLateDestination) {
   enqueue(taskId, 0, size);
 
   // Fetch from existing destinations to verify data is there.
-  fetch(taskId, 0);
-  fetch(taskId, 1);
+  fetch(taskId, 0, ReaderStep::Kind::kChunk);
+  fetch(taskId, 1, ReaderStep::Kind::kChunk);
 
   // Now add a 3rd destination (late arrival). It should be backfilled.
   queueManager_->updateOutputBuffers(taskId, 3, false);
 
   // The new destination should have both batches.
-  fetch(taskId, 2);
-  fetch(taskId, 2);
+  fetch(taskId, 2, ReaderStep::Kind::kChunk);
+  fetch(taskId, 2, ReaderStep::Kind::kChunk);
 
   // Finalize destinations and data.
   queueManager_->updateOutputBuffers(taskId, 3, true);
   noMoreData(taskId);
 
   // Fetch remaining data + end markers.
-  fetch(taskId, 0);
+  fetch(taskId, 0, ReaderStep::Kind::kChunk);
   fetchEndMarker(taskId, 0);
-  fetch(taskId, 1);
+  fetch(taskId, 1, ReaderStep::Kind::kChunk);
   fetchEndMarker(taskId, 1);
   fetchEndMarker(taskId, 2);
 
@@ -2339,7 +2809,7 @@ TEST_F(UcxOutputQueueManagerTest, deleteUnpublishedReader) {
   queueManager_->getData(taskId, 1, storeStep(retry));
   EXPECT_THAT(retry, testing::Optional(discarded));
   noMoreData(taskId);
-  fetch(taskId, 0);
+  fetch(taskId, 0, ReaderStep::Kind::kChunk);
   fetchEndMarker(taskId, 0);
   EXPECT_TRUE(queueManager_->isFinished(taskId));
   queueManager_->removeTask(taskId);
@@ -2368,7 +2838,7 @@ TEST_F(
 
   queueManager_->updateOutputBuffers(taskId, 2, true);
   noMoreData(taskId);
-  fetch(taskId, 0);
+  fetch(taskId, 0, ReaderStep::Kind::kChunk);
   fetchEndMarker(taskId, 0);
   EXPECT_TRUE(queueManager_->isFinished(taskId));
   queueManager_->removeTask(taskId);
@@ -2393,7 +2863,7 @@ TEST_F(UcxOutputQueueManagerTest, deleteUnpublishedDestinationBeforeGetData) {
   EXPECT_EQ(queueManager_->stats(taskId)->bufferedBytes, 2 * pageBytes);
   noMoreData(taskId);
   for (int destination : {0, 1}) {
-    fetch(taskId, destination);
+    fetch(taskId, destination, ReaderStep::Kind::kChunk);
     fetchEndMarker(taskId, destination);
   }
   EXPECT_TRUE(queueManager_->isFinished(taskId));
@@ -2480,15 +2950,16 @@ TEST_F(UcxOutputQueueManagerTest, unpublishedReadersDoNotAmplifyBackpressure) {
   ContinueFuture future;
   EXPECT_FALSE(queueManager_->checkBlocked(taskId, &future));
   noMoreData(taskId);
-  fetch(taskId, 0);
+  fetch(taskId, 0, ReaderStep::Kind::kChunk);
   fetchEndMarker(taskId, 0);
   EXPECT_EQ(endCount, 0);
   EXPECT_EQ(queueManager_->stats(taskId)->bufferedBytes, 0);
+  EXPECT_FALSE(queueManager_->isFinished(taskId));
   EXPECT_FALSE(task->isFinished());
   queueManager_->updateOutputBuffers(taskId, 1, true);
   EXPECT_EQ(endCount, 3);
   EXPECT_TRUE(queueManager_->isFinished(taskId));
-  EXPECT_TRUE(task->isFinished());
+  EXPECT_TRUE(waitForFinished(*task));
   queueManager_->removeTask(taskId);
   EXPECT_EQ(endCount, 3);
 }
@@ -2511,11 +2982,11 @@ TEST_F(UcxOutputQueueManagerTest, broadcastEndMarkerToLateDestination) {
   queueManager_->updateOutputBuffers(taskId, 2, true);
 
   // Destination 0: data + end marker.
-  fetch(taskId, 0);
+  fetch(taskId, 0, ReaderStep::Kind::kChunk);
   fetchEndMarker(taskId, 0);
 
   // Destination 1 (late): backfilled data + end marker.
-  fetch(taskId, 1);
+  fetch(taskId, 1, ReaderStep::Kind::kChunk);
   fetchEndMarker(taskId, 1);
 
   EXPECT_TRUE(queueManager_->isFinished(taskId));

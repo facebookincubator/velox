@@ -154,6 +154,11 @@ ChannelOutcome decodeEnd(MessageReader& reader) {
         errorSize);
     return ChannelOutcome::clean();
   }
+  // The consumer fails its query with this text, which must not be empty.
+  if (error.empty()) {
+    return ChannelOutcome::producerError(
+        "Producer failed without an error message");
+  }
   return ChannelOutcome::producerError(std::move(error));
 }
 

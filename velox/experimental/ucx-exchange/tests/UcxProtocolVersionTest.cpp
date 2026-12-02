@@ -343,13 +343,16 @@ TEST_F(UcxProtocolVersionTest, otherVersionIsRejected) {
     EXPECT_EQ(response.status, HandshakeStatus::kVersionMismatch);
     EXPECT_EQ(response.protocolVersion, 1u);
 
-    // Actions posted to the loop run in order, so a failure that the
-    // rejection posted has run once this one has.
+    // A rejection that failed the task would post the failure to the loop,
+    // which posts setError() to the task's executor. Actions posted to the
+    // loop run in order, so once this one has run, such a failure is posted,
+    // and once the executor is idle, it has run.
     auto loopPassed = std::make_shared<std::promise<void>>();
     auto future = loopPassed->get_future();
     Communicator::getInstance()->postToLoop(
         [loopPassed] { loopPassed->set_value(); });
     ASSERT_EQ(future.wait_for(3s), std::future_status::ready);
+    ASSERT_TRUE(waitForTestExecutor(3s));
     EXPECT_EQ(task->state(), exec::TaskState::kRunning);
   }
 
@@ -422,17 +425,52 @@ TEST_F(UcxProtocolVersionTest, malformedHandshakeIsRejected) {
       EXPECT_EQ(response.protocolVersion, 1u);
     }
 
-    // Actions posted to the loop run in order, so a failure that a rejection
-    // posted has run once this one has.
+    // A rejection that failed the task would post the failure to the loop,
+    // which posts setError() to the task's executor. Actions posted to the
+    // loop run in order, so once this one has run, such a failure is posted,
+    // and once the executor is idle, it has run.
     auto loopPassed = std::make_shared<std::promise<void>>();
     auto future = loopPassed->get_future();
     Communicator::getInstance()->postToLoop(
         [loopPassed] { loopPassed->set_value(); });
     ASSERT_EQ(future.wait_for(3s), std::future_status::ready);
+    ASSERT_TRUE(waitForTestExecutor(3s));
     EXPECT_EQ(task->state(), exec::TaskState::kRunning);
   }
 
   expectOneChunkExchange();
+}
+
+// Destinations are int32 on the producer, so a handshake for a destination
+// above INT32_MAX is malformed: it is rejected on the tag of its channel ID and
+// creates no server.
+TEST_F(UcxProtocolVersionTest, handshakeForDestinationAboveInt32IsRejected) {
+  const auto taskId = getUniqueTaskPrefix() + "destinationAboveInt32";
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+  SCOPE_EXIT {
+    removeAndReleaseTask(task);
+  };
+  auto peer = FakeUcxPeer::connect("127.0.0.1", listenerPort());
+  auto handshake =
+      makeHandshake(taskId, kChannelId, sizeof(HandshakeMsg), kProtocolVersion);
+  const uint32_t destination{0x8000'0000};
+  std::memcpy(
+      handshake.data() + offsetof(HandshakeMsg, destination),
+      &destination,
+      sizeof(destination));
+  peer->sendAm(handshake.data(), handshake.size(), Communicator::kAmCallbackId);
+
+  const auto [status, bytes] = peer->receiveTag(
+      getHandshakeResponseTag(kChannelId), sizeof(HandshakeResponse), 3s);
+  ASSERT_EQ(status, UCS_OK);
+  std::array<uint8_t, sizeof(HandshakeResponse)> responseBytes{};
+  std::memcpy(responseBytes.data(), bytes.data(), responseBytes.size());
+  EXPECT_EQ(
+      decodeHandshakeResponse(responseBytes).status,
+      HandshakeStatus::kMalformedHandshake);
+  EXPECT_EQ(queueManager()->numBoundReaders(taskId), 0);
 }
 
 // A source whose producer rejects its handshake as malformed fails its consumer

@@ -19,6 +19,7 @@
 #include <cudf/io/types.hpp>
 #include <cudf/table/table.hpp>
 #include <rmm/exec_policy.hpp>
+#include "velox/experimental/ucx-exchange/ExceptionMessage.h"
 #include "velox/experimental/ucx-exchange/IntraNodeTransferRegistry.h"
 
 namespace facebook::velox::ucx_exchange {
@@ -41,6 +42,8 @@ void UcxOutputQueueManager::initializeTask(
     const std::string& /*transportOptions*/) {
   const std::string taskId = task->taskId();
   std::vector<UcxDataAvailable> notifications;
+  // The failure of a server that failed while the output queue was Pending.
+  std::optional<std::string> sendFailure;
   // Destroyed after the manager's lock is released.
   std::shared_ptr<UcxOutputQueue> replacedOutputQueue;
   std::vector<std::shared_ptr<UcxOutputQueue>> droppedOutputQueues;
@@ -73,7 +76,12 @@ void UcxOutputQueueManager::initializeTask(
       bool initialized{false};
       try {
         initialized = outputQueue->initialize(
-            task, numDestinations, numDrivers, kind, notifications);
+            task,
+            numDestinations,
+            numDrivers,
+            kind,
+            notifications,
+            sendFailure);
       } catch (...) {
         outputQueue->recordFailedInitialization(task);
         throw;
@@ -98,6 +106,12 @@ void UcxOutputQueueManager::initializeTask(
   }
   for (auto& notification : notifications) {
     notification.notify();
+  }
+  if (sendFailure.has_value()) {
+    LOG(ERROR) << "Failing UCX producer task " << taskId
+               << ", whose server failed before it initialized: "
+               << *sendFailure;
+    failTaskOnExecutor(std::move(task), std::move(*sendFailure));
   }
 }
 
@@ -208,6 +222,11 @@ void UcxOutputQueueManager::releaseReader(
   });
 }
 
+int32_t UcxOutputQueueManager::numBoundReaders(std::string_view taskId) {
+  auto queue = getQueueIfExists(taskId);
+  return queue != nullptr ? queue->numBoundReaders() : 0;
+}
+
 bool UcxOutputQueueManager::canUseIntraNode(std::string_view taskId) {
   auto queue = getQueueIfExists(taskId);
   return queue && queue->isInitialized() &&
@@ -225,7 +244,30 @@ void UcxOutputQueueManager::failTask(
                << ", which has no initialized output on this worker: " << error;
     return;
   }
-  task->setError(std::string(error));
+  failTaskOnExecutor(std::move(task), std::string(error));
+}
+
+/*static*/
+void UcxOutputQueueManager::failTaskOnExecutor(
+    std::shared_ptr<exec::Task> task,
+    std::string error) {
+  auto* executor = task->queryCtx()->executor();
+  if (executor == nullptr) {
+    // No fallback runs setError() on this thread, and a throw must not leave a
+    // UCX callback.
+    LOG(DFATAL) << "Cannot fail UCX producer task " << task->taskId()
+                << ", whose query has no executor: " << error;
+    return;
+  }
+  // Read before the post moves the task: a throw must not leave a UCX
+  // callback, and the failure is then only logged.
+  const auto taskId = task->taskId();
+  try {
+    executor->add([task = std::move(task), error]() { task->setError(error); });
+  } catch (const std::exception& e) {
+    LOG(ERROR) << "Cannot post the failure of UCX producer task " << taskId
+               << " to its executor: " << e.what() << ". Failure: " << error;
+  }
 }
 
 namespace {
@@ -236,15 +278,7 @@ std::string taskErrorMessage(const exec::Task& task) {
   if (error == nullptr) {
     return "";
   }
-  try {
-    std::rethrow_exception(error);
-  } catch (const VeloxException& e) {
-    return e.message();
-  } catch (const std::exception& e) {
-    return e.what();
-  } catch (...) {
-    return "<Unknown exception type>";
-  }
+  return exceptionMessage(error);
 }
 } // namespace
 

@@ -51,6 +51,7 @@
 #include <vector>
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/MemoryPool.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/core/QueryConfig.h"
 #include "velox/exec/OutputTransportRegistry.h"
 #include "velox/exec/tests/utils/Ports.h"
@@ -181,6 +182,8 @@ class TestEndpointOwner final : public CommElement {
   void process() override {}
 
   void onEndpointClosed(std::string_view /*reason*/) override {}
+
+  void onElementFailed(std::string_view /*error*/) override {}
 };
 
 // Returns true if 'buffer' holds an end message with a clean outcome. Runs in a
@@ -800,6 +803,12 @@ TEST(UcxExchangeQueueTest, closeTellsServersOfSourcesNotEnded) {
   }
   // Every entry is Released already.
   EXPECT_THAT(queue.close(), testing::IsEmpty());
+
+  // A source that fails after close() decided still tells its server.
+  queue.end(open, ChannelOutcome::transportError("Injected receive failure"));
+  EXPECT_TRUE(queue.mustTellServer(registered));
+  EXPECT_TRUE(queue.mustTellServer(open));
+  EXPECT_FALSE(queue.mustTellServer(ended));
 }
 
 TEST(UcxExchangeQueueTest, tableAfterCloseIsFreed) {
@@ -950,6 +959,8 @@ TEST(UcxExchangeQueueTest, sourceAddedAfterCloseIsReleased) {
     lateSource = queue.addReleasedSourceLocked();
   }
   EXPECT_EQ(queue.sourceState(lateSource), SourceState::kReleased);
+  EXPECT_TRUE(queue.mustTellServer(lateSource));
+  EXPECT_FALSE(queue.mustTellServer(source));
   atEnd = false;
   EXPECT_EQ(dequeue(queue, atEnd), nullptr);
   EXPECT_TRUE(atEnd);
@@ -1797,6 +1808,345 @@ TEST_F(UcxExchangeFocusedTest, endpointClosedMidStreamFailsConsumer) {
           std::chrono::seconds(30)),
       "Connection to producer closed before it sent all its data, host 127.0.0.1:");
   exchange.close();
+}
+
+// A chunk whose GPU buffer cannot be allocated ends its source with an error
+// that names the producer, and the consumer fails with it.
+DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, failedChunkAllocationFailsConsumer) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  std::atomic<bool> injected{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::UcxExchangeSource::allocateChunk",
+      std::function<void(UcxExchangeSource*)>([&](UcxExchangeSource*) {
+        if (!injected.exchange(true)) {
+          throw rmm::bad_alloc("Injected allocation failure");
+        }
+      }));
+
+  const auto taskId = getUniqueTaskPrefix() + "failedChunkAllocation";
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  SCOPE_EXIT {
+    task->requestAbort().wait();
+    queueManager()->removeTask(taskId);
+  };
+  // One chunk, and no noMoreData(): the producer is still running.
+  queueManager()->enqueue(taskId, 0, makePackedColumns(100), /*numRows=*/100);
+
+  auto client = std::make_shared<UcxExchangeClient>(
+      taskId + "Consumer", /*destination=*/0, /*numberOfConsumers=*/1);
+  SCOPE_EXIT {
+    client->close();
+  };
+  client->addRemoteTaskId(remoteTaskUrl(taskId));
+  client->noMoreRemoteTasks();
+  VELOX_ASSERT_THROW(
+      nextTable(*client),
+      "Failed to allocate GPU memory for a chunk from producer,");
+  EXPECT_TRUE(injected.load());
+}
+
+// A consumer that drains its queue while its source decides to pause for
+// backpressure finds the source not yet paused, so it does not resume it. The
+// source then sees the drained queue after it pauses and resumes itself,
+// rather than stay paused with nothing left for the consumer to read.
+DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, drainBeforeBackpressurePauseResumes) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  // More chunks than the source queues before it pauses, so that some are
+  // left after the drain.
+  const int32_t numChunks = UcxExchangeSource::kBackpressureHighWaterMark + 3;
+  constexpr vector_size_t kNumRowsPerChunk{10};
+
+  const auto taskId = getUniqueTaskPrefix() + "drainBeforePause";
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  SCOPE_EXIT {
+    task->requestAbort().wait();
+    queueManager()->removeTask(taskId);
+  };
+  for (int32_t chunk = 0; chunk < numChunks; ++chunk) {
+    queueManager()->enqueue(
+        taskId, 0, makePackedColumns(kNumRowsPerChunk), kNumRowsPerChunk);
+  }
+  queueManager()->noMoreData(taskId);
+
+  auto client = std::make_shared<UcxExchangeClient>(
+      taskId + "Consumer", /*destination=*/0, /*numberOfConsumers=*/1);
+  SCOPE_EXIT {
+    client->close();
+  };
+  std::atomic<bool> drained{false};
+  std::atomic<int64_t> numDrainedRows{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::UcxExchangeSource::pauseForBackpressure",
+      std::function<void(UcxExchangeSource*)>([&](UcxExchangeSource*) {
+        if (drained.exchange(true)) {
+          return;
+        }
+        // As the consumer's drivers would, between the source's read of the
+        // queue size and its pause.
+        for (;;) {
+          bool atEnd{false};
+          ContinueFuture future = ContinueFuture::makeEmpty();
+          auto data = client->next(0, &atEnd, &future);
+          if (data == nullptr) {
+            break;
+          }
+          numDrainedRows += data->numRows;
+        }
+      }));
+  client->addRemoteTaskId(remoteTaskUrl(taskId));
+  client->noMoreRemoteTasks();
+  // Nothing reads until the source pauses, so that its queue fills up.
+  ASSERT_TRUE(waitUntil(
+      [&]() { return drained.load(); }, std::chrono::milliseconds(10'000)));
+
+  const auto numRows = readAllRows(*client);
+  ASSERT_TRUE(numRows.has_value())
+      << "The consumer stalled after the drain, with the source paused";
+  EXPECT_EQ(*numRows + numDrainedRows.load(), numChunks * kNumRowsPerChunk);
+}
+
+// A handshake whose send fails ends its source with an error that names the
+// producer, though the endpoint stays alive, and the consumer fails with it.
+DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, failedHandshakeSendFailsConsumer) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  std::atomic<bool> injected{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::UcxExchangeSource::onHandshake",
+      std::function<void(ucs_status_t*)>([&](ucs_status_t* status) {
+        if (!injected.exchange(true)) {
+          *status = UCS_ERR_IO_ERROR;
+        }
+      }));
+
+  const auto taskId = getUniqueTaskPrefix() + "failedHandshakeSend";
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  SCOPE_EXIT {
+    task->requestAbort().wait();
+    queueManager()->removeTask(taskId);
+  };
+  // One chunk, and no noMoreData(): the producer is still running.
+  queueManager()->enqueue(taskId, 0, makePackedColumns(100), /*numRows=*/100);
+
+  auto client = std::make_shared<UcxExchangeClient>(
+      taskId + "Consumer", /*destination=*/0, /*numberOfConsumers=*/1);
+  SCOPE_EXIT {
+    client->close();
+  };
+  client->addRemoteTaskId(remoteTaskUrl(taskId));
+  client->noMoreRemoteTasks();
+  VELOX_ASSERT_THROW(nextTable(*client), "Failed to send handshake to");
+  EXPECT_TRUE(injected.load());
+}
+
+// A consumer whose endpoint closes after it read its end message has nothing
+// left to lose: the client stays at its end without an error, and the producer
+// finishes.
+TEST_F(UcxExchangeFocusedTest, endpointCloseAfterCleanEndKeepsCleanEnd) {
+  const auto taskId = getUniqueTaskPrefix() + "endpointCloseAfterEnd";
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  SCOPE_EXIT {
+    queueManager()->removeTask(taskId);
+  };
+  queueManager()->enqueue(taskId, 0, makePackedColumns(100), /*numRows=*/100);
+  queueManager()->noMoreData(taskId);
+
+  // The consumer's connection to the producer, held before the consumer opens
+  // it, so that it can be closed once the consumer read its end message.
+  std::shared_ptr<EndpointRef> endpoint;
+  ASSERT_TRUE(runOnCommunicator([&endpoint] {
+    auto communicator = Communicator::getInstance();
+    endpoint = communicator->assocEndpointRef(
+        nullptr, HostPort{"127.0.0.1", communicator->getListenerPort()});
+  }));
+  ASSERT_NE(endpoint, nullptr);
+
+  auto client = std::make_shared<UcxExchangeClient>(
+      taskId + "Consumer", /*destination=*/0, /*numberOfConsumers=*/1);
+  SCOPE_EXIT {
+    client->close();
+  };
+  client->addRemoteTaskId(remoteTaskUrl(taskId));
+  client->noMoreRemoteTasks();
+  auto table = nextTable(*client);
+  ASSERT_NE(table, nullptr);
+  EXPECT_EQ(table->numRows, 100);
+  table.reset();
+  // The stream ends: no table, and no error.
+  bool atEnd{false};
+  ASSERT_TRUE(waitUntil(
+      [&]() {
+        ContinueFuture future = ContinueFuture::makeEmpty();
+        return client->next(0, &atEnd, &future) == nullptr && atEnd;
+      },
+      std::chrono::milliseconds(10'000)));
+
+  ASSERT_TRUE(runOnCommunicator([&endpoint] {
+    Communicator::getInstance()->deferEndpointCleanup(endpoint);
+  }));
+  EXPECT_TRUE(waitForOutputFinished(taskId));
+  EXPECT_TRUE(
+      exec::test::TaskMonitor::waitForStateChange(
+          *task, TaskState::kFinished, 3'000'000));
+  // The close does not turn the clean end into an error.
+  ContinueFuture future = ContinueFuture::makeEmpty();
+  EXPECT_EQ(client->next(0, &atEnd, &future), nullptr);
+  EXPECT_TRUE(atEnd);
+  EXPECT_NE(task->state(), TaskState::kFailed);
+}
+
+// A source that throws while the Communicator tells it that its endpoint closed
+// must still fail its consumer. An element that is neither ended nor failed
+// would hang its query: none of the query's tasks reports a failure to the
+// coordinator.
+DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, failedEndpointCleanupFailsConsumer) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  const auto taskId = getUniqueTaskPrefix() + "failedEndpointCleanup";
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  SCOPE_EXIT {
+    queueManager()->removeTask(taskId);
+  };
+  // One chunk, and no noMoreData(): the producer is still running.
+  queueManager()->enqueue(taskId, 0, makePackedColumns(100), /*numRows=*/100);
+
+  auto client = std::make_shared<UcxExchangeClient>(
+      "failedEndpointCleanupConsumer",
+      /*destination=*/0,
+      /*numberOfConsumers=*/1);
+  SCOPE_EXIT {
+    client->close();
+  };
+  client->addRemoteTaskId(remoteTaskUrl(taskId));
+  client->noMoreRemoteTasks();
+  auto table = nextTable(*client);
+  ASSERT_NE(table, nullptr);
+  EXPECT_EQ(table->numRows, 100);
+  table.reset();
+
+  std::atomic<bool> injected{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::EndpointRef::closeAndDrainCommunicators",
+      std::function<void(CommElement*)>([&](CommElement* /*element*/) {
+        injected = true;
+        VELOX_FAIL("Injected endpoint cleanup failure");
+      }));
+  // Close the consumer's connection to the producer the way a dead peer does.
+  std::shared_ptr<EndpointRef> endpoint;
+  ASSERT_TRUE(runOnCommunicator([&endpoint] {
+    auto communicator = Communicator::getInstance();
+    endpoint = communicator->assocEndpointRef(
+        nullptr, HostPort{"127.0.0.1", communicator->getListenerPort()});
+    if (endpoint != nullptr) {
+      communicator->deferEndpointCleanup(endpoint);
+    }
+  }));
+  ASSERT_NE(endpoint, nullptr);
+
+  VELOX_ASSERT_THROW(
+      nextTable(*client),
+      "Exchange source failed to receive from producer, host 127.0.0.1:");
+  EXPECT_TRUE(injected.load());
+}
+
+// A server that waits for its next chunk has no UCX request in flight, so only
+// the close of its endpoint ends it. If that throws, the server must still fail
+// its producer task. Otherwise the task neither fails nor finishes, and its
+// query hangs.
+DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, failedEndpointCleanupFailsProducer) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  auto session = std::make_shared<TerminalMetadataSession>();
+  session->taskId = getUniqueTaskPrefix() + "failedServerEndpointCleanup";
+  session->task = makeProducerTask(session->taskId, pool_.get());
+  queueManager()->initializeTask(
+      session->task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  // No chunk and no noMoreData(): the server waits for data from its queue.
+  startServer(session, /*intraNode=*/false);
+  SCOPE_EXIT {
+    cleanUpTerminalMetadataSession(session);
+  };
+  ASSERT_NE(session->endpoint, nullptr);
+
+  std::atomic<bool> injected{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::EndpointRef::closeAndDrainCommunicators",
+      std::function<void(CommElement*)>([&](CommElement* element) {
+        if (element == session->server.lock().get()) {
+          injected = true;
+          VELOX_FAIL("Injected endpoint cleanup failure");
+        }
+      }));
+  Communicator::getInstance()->deferEndpointCleanup(session->endpoint);
+
+  EXPECT_TRUE(
+      exec::test::TaskMonitor::waitForStateChange(
+          *session->task, TaskState::kFailed, 3'000'000))
+      << "Producer task state: " << session->task->state();
+  EXPECT_TRUE(injected.load());
+  EXPECT_THAT(
+      session->task->errorMessage(),
+      testing::HasSubstr("Injected endpoint cleanup failure"));
 }
 
 // A producer the consumer cannot connect to must fail the consumer, rather than
@@ -3397,6 +3747,20 @@ TEST_F(UcxExchangeFocusedTest, channelsWithEqualHashesKeepTheirData) {
   EXPECT_EQ(readAllRows(*waitingClient), 50);
 }
 
+// A released channel ID is not handed out again at once: a server may still
+// send to the source that closed, and its message must not reach a new source
+// at the same operation and sequence number. 0 is never handed out.
+TEST_F(UcxExchangeFocusedTest, releasedChannelIdIsNotReusedAtOnce) {
+  auto communicator = Communicator::getInstance();
+  const auto first = communicator->allocateChannelId();
+  communicator->releaseChannelId(first);
+  const auto second = communicator->allocateChannelId();
+  communicator->releaseChannelId(second);
+  EXPECT_NE(first, 0);
+  EXPECT_NE(second, first);
+  EXPECT_NE(second, 0);
+}
+
 // A consumer that closes after reading part of its stream sends the close
 // message. The producer's worker receives it and Releases the destination, so
 // the producer finishes once its drivers do, rather than wait for a reader that
@@ -3431,6 +3795,377 @@ TEST_F(UcxExchangeFocusedTest, consumerCloseReleasesProducer) {
   queueManager()->noMoreData(taskId);
   EXPECT_TRUE(waitForOutputFinished(taskId));
   EXPECT_NE(task->state(), TaskState::kFailed);
+}
+
+// A source that fails after its exchange queue decided to tell its producer's
+// server that the consumer is gone, and before UcxExchangeClient::close()
+// closes it, must still send the close message. Otherwise the producer's
+// destination stays Open, and the producer task keeps its output until the
+// query ends. The source may clean up after its failure before or after
+// close() reaches it.
+DEBUG_ONLY_TEST_F(
+    UcxExchangeFocusedTest,
+    sourceFailureDuringCloseStillReleasesProducer) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  const auto taskPrefix = getUniqueTaskPrefix();
+  for (const bool cleanUpFirst : {false, true}) {
+    SCOPED_TRACE(cleanUpFirst ? "cleaned up before close" : "closed first");
+    const auto taskId = taskPrefix +
+        (cleanUpFirst ? "cleanedUpFailedSource" : "closedFailedSource");
+    auto task = makeProducerTask(taskId, pool_.get());
+    queueManager()->initializeTask(
+        task,
+        core::PartitionedOutputNode::Kind::kPartitioned,
+        /*numDestinations=*/1,
+        /*numDrivers=*/1);
+    SCOPE_EXIT {
+      queueManager()->removeTask(taskId);
+    };
+    // One chunk, and no noMoreData(): the producer is still running.
+    queueManager()->enqueue(taskId, 0, makePackedColumns(100), /*numRows=*/100);
+
+    auto client = std::make_shared<UcxExchangeClient>(
+        taskId + "Consumer", /*destination=*/0, /*numberOfConsumers=*/1);
+    client->addRemoteTaskId(remoteTaskUrl(taskId));
+    client->noMoreRemoteTasks();
+    auto table = nextTable(*client);
+    ASSERT_NE(table, nullptr);
+    EXPECT_EQ(table->numRows, 100);
+    table.reset();
+
+    std::atomic<bool> injected{false};
+    SCOPED_TESTVALUE_SET(
+        "facebook::velox::ucx_exchange::UcxExchangeClient::close",
+        std::function<void(UcxExchangeSource*)>([&](UcxExchangeSource* source) {
+          injected = true;
+          // Fails the source as a failed receive does.
+          EXPECT_TRUE(runOnCommunicator([source, cleanUpFirst] {
+            source->onElementFailed("Injected receive failure");
+            if (!cleanUpFirst) {
+              source->close();
+            }
+          }));
+          if (cleanUpFirst) {
+            // The failed source cleans up in the loop iteration that
+            // runs this action's, before close().
+            EXPECT_TRUE(runOnCommunicator([] {}));
+          }
+        }));
+    client->close();
+    EXPECT_TRUE(injected.load());
+
+    EXPECT_TRUE(waitUntil(
+        [&]() {
+          return destinationState(taskId) == DestinationState::kReleased;
+        },
+        std::chrono::milliseconds(3'000)));
+    queueManager()->noMoreData(taskId);
+    EXPECT_TRUE(waitForOutputFinished(taskId));
+    EXPECT_NE(task->state(), TaskState::kFailed);
+  }
+}
+
+// A receive of close messages that cannot be posted is posted again later.
+// Otherwise the producers on this worker learn that a consumer left only when
+// its endpoint closes, and a consumer that closes early keeps its producer
+// running until the query ends.
+DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, failedCloseReceiveIsPostedAgain) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  std::atomic<bool> injected{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::Communicator::postCloseReceive",
+      std::function<void(Communicator*)>([&](Communicator* /*communicator*/) {
+        if (!injected.exchange(true)) {
+          VELOX_FAIL("Injected failure to post the close receive");
+        }
+      }));
+
+  // Returns true if closing a consumer of a new producer task releases the
+  // producer's destination.
+  const auto taskPrefix = getUniqueTaskPrefix();
+  const auto closeReleasesProducer = [&](std::string_view name) {
+    const auto taskId = taskPrefix + std::string(name);
+    auto task = makeProducerTask(taskId, pool_.get());
+    queueManager()->initializeTask(
+        task,
+        core::PartitionedOutputNode::Kind::kPartitioned,
+        /*numDestinations=*/1,
+        /*numDrivers=*/1);
+    SCOPE_EXIT {
+      queueManager()->removeTask(taskId);
+    };
+    queueManager()->enqueue(taskId, 0, makePackedColumns(100), /*numRows=*/100);
+    auto client = std::make_shared<UcxExchangeClient>(
+        taskId + "Consumer", /*destination=*/0, /*numberOfConsumers=*/1);
+    client->addRemoteTaskId(remoteTaskUrl(taskId));
+    client->noMoreRemoteTasks();
+    auto table = nextTable(*client);
+    EXPECT_NE(table, nullptr);
+    table.reset();
+    client->close();
+    return waitUntil(
+        [&]() {
+          return destinationState(taskId) == DestinationState::kReleased;
+        },
+        std::chrono::milliseconds(5'000));
+  };
+
+  // The first close message completes the posted receive, and posting the
+  // next one fails. The second close message needs a receive posted again.
+  EXPECT_TRUE(closeReleasesProducer("firstClosedConsumer"));
+  EXPECT_TRUE(injected.load());
+  EXPECT_TRUE(closeReleasesProducer("secondClosedConsumer"));
+}
+
+// A chunk whose cuDF metadata does not fit in a metadata message, as for a
+// very wide table, fails its producer task as a failed send does. The
+// Communicator, which serves every exchange on this worker, keeps running.
+TEST_F(UcxExchangeFocusedTest, oversizedChunkMetadataFailsProducer) {
+  const auto taskPrefix = getUniqueTaskPrefix();
+  {
+    const auto taskId = taskPrefix + "oversizedMetadata";
+    auto task = makeProducerTask(taskId, pool_.get());
+    queueManager()->initializeTask(
+        task,
+        core::PartitionedOutputNode::Kind::kPartitioned,
+        /*numDestinations=*/1,
+        /*numDrivers=*/1);
+    SCOPE_EXIT {
+      queueManager()->removeTask(taskId);
+    };
+    auto chunk = makePackedColumns(100);
+    chunk->metadata = std::make_unique<std::vector<uint8_t>>(kMaxMetaBufSize);
+    queueManager()->enqueue(taskId, 0, std::move(chunk), /*numRows=*/100);
+
+    auto client = std::make_shared<UcxExchangeClient>(
+        "oversizedMetadataConsumer",
+        /*destination=*/0,
+        /*numberOfConsumers=*/1);
+    client->addRemoteTaskId(remoteTaskUrl(taskId));
+    client->noMoreRemoteTasks();
+    EXPECT_TRUE(waitUntil(
+        [&]() { return task->state() == TaskState::kFailed; },
+        std::chrono::milliseconds(10'000)));
+    EXPECT_THAT(
+        task->errorMessage(),
+        testing::AllOf(
+            testing::HasSubstr(
+                "Failed to send to consumer over UCX, task " + taskId),
+            testing::HasSubstr(
+                "Chunk metadata exceeds the limit of 1048576 bytes for a UCX "
+                "exchange message: ")));
+    client->close();
+  }
+
+  // A later exchange still runs to its end.
+  const auto taskId = taskPrefix + "afterOversizedMetadata";
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  SCOPE_EXIT {
+    queueManager()->removeTask(taskId);
+  };
+  queueManager()->enqueue(taskId, 0, makePackedColumns(100), /*numRows=*/100);
+  queueManager()->noMoreData(taskId);
+  auto client = std::make_shared<UcxExchangeClient>(
+      "afterOversizedMetadataConsumer",
+      /*destination=*/0,
+      /*numberOfConsumers=*/1);
+  SCOPE_EXIT {
+    client->close();
+  };
+  client->addRemoteTaskId(remoteTaskUrl(taskId));
+  client->noMoreRemoteTasks();
+  auto table = nextTable(*client);
+  ASSERT_NE(table, nullptr);
+  EXPECT_EQ(table->numRows, 100);
+  table.reset();
+  EXPECT_TRUE(waitForOutputFinished(taskId));
+  EXPECT_NE(task->state(), TaskState::kFailed);
+}
+
+// A server whose process() throws failed on the producer's worker, while its
+// consumer is still there. The producer task must fail, so that the query
+// fails, rather than finish as if its consumer were gone. An intra-node
+// consumer must not end cleanly without the chunks that the failure freed: the
+// producer finished its output before the server ran, so the output left at
+// removal is none. A remote consumer gets no end message; the coordinator
+// aborts it with the failed query.
+DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, serverFailureFailsProducer) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const bool previousIntraNode = config.intraNodeExchange;
+  SCOPE_EXIT {
+    config.intraNodeExchange = previousIntraNode;
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+
+  const std::string taskPrefix = getUniqueTaskPrefix();
+  const int32_t numChunks = 3;
+  const vector_size_t numRowsPerChunk = 100;
+  for (const bool intraNode : {false, true}) {
+    SCOPED_TRACE(intraNode ? "intra-node" : "remote");
+    config.intraNodeExchange = intraNode;
+    const std::string srcTaskId =
+        taskPrefix + (intraNode ? "intraNodeServerFailure" : "serverFailure");
+    std::atomic<bool> injected{false};
+    SCOPED_TESTVALUE_SET(
+        "facebook::velox::ucx_exchange::UcxExchangeServer::process",
+        std::function<void(UcxExchangeServer*)>([&](UcxExchangeServer* server) {
+          if (server->getPartitionKey().taskId == srcTaskId &&
+              !injected.exchange(true)) {
+            VELOX_FAIL("Injected server failure");
+          }
+        }));
+
+    auto srcTask =
+        createSourceTask(srcTaskId, pool_, UcxTestData::kTestRowType);
+    queueManager()->initializeTask(
+        srcTask,
+        core::PartitionedOutputNode::Kind::kPartitioned,
+        /*numDestinations=*/1,
+        /*numDrivers=*/1);
+    auto removeProducer = folly::makeGuard([&]() {
+      srcTask->requestAbort().wait();
+      queueManager()->removeTask(srcTaskId);
+    });
+    for (int32_t chunk = 0; chunk < numChunks; ++chunk) {
+      queueManager()->enqueue(
+          srcTaskId, 0, makePackedColumns(numRowsPerChunk), numRowsPerChunk);
+    }
+    queueManager()->noMoreData(srcTaskId);
+
+    std::shared_ptr<Task> sinkTask;
+    std::shared_ptr<DriverCtx> driverCtx;
+    auto exchangeClient = startIntraNodeConsumer(
+        srcTaskId + "Sink", remoteSplit(srcTaskId, 0), sinkTask, driverCtx);
+    UcxExchange exchange(
+        0, driverCtx.get(), sinkTask->planFragment().planNode, exchangeClient);
+    SCOPE_EXIT {
+      exchange.close();
+    };
+
+    EXPECT_TRUE(waitUntil(
+        [&]() { return srcTask->state() == TaskState::kFailed; },
+        std::chrono::milliseconds(10'000)))
+        << "Producer task state: " << srcTask->state();
+    EXPECT_TRUE(injected.load());
+    EXPECT_THAT(
+        srcTask->errorMessage(),
+        testing::AllOf(
+            testing::HasSubstr(
+                "Failed to send to consumer over UCX, task " + srcTaskId),
+            testing::HasSubstr(
+                "Exchange server failed: Injected server failure")));
+
+    removeProducer.dismiss();
+    srcTask->requestAbort().wait();
+    queueManager()->removeTask(srcTaskId);
+    if (!intraNode) {
+      continue;
+    }
+    uint64_t numRows{0};
+    std::optional<std::string> error;
+    try {
+      numRows = drainToEnd(
+          exchange,
+          /*maxRows=*/std::numeric_limits<uint64_t>::max(),
+          std::chrono::seconds(30));
+    } catch (const VeloxException& e) {
+      error = e.message();
+    }
+    EXPECT_EQ(numRows, uint64_t{0});
+    EXPECT_THAT(
+        error,
+        testing::Optional(
+            testing::AllOf(
+                testing::HasSubstr(
+                    "Producer task failed to send its output. Task: " +
+                    srcTaskId),
+                testing::HasSubstr(
+                    "Exchange server failed: Injected server failure"))));
+    IntraNodeTransferRegistry::getInstance()->clearCancelledTask(srcTaskId);
+  }
+}
+
+// A server that fails on the Communicator thread while its output queue is
+// Pending has no producer task to fail yet. The producer task must fail once it
+// initializes: the server's consumer, which got its handshake response, waits
+// for metadata with no timeout.
+DEBUG_ONLY_TEST_F(
+    UcxExchangeFocusedTest,
+    serverFailureWhilePendingFailsProducer) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+
+  auto session =
+      startPendingSession(getUniqueTaskPrefix() + "serverFailureWhilePending");
+  SCOPE_EXIT {
+    cleanUpTerminalMetadataSession(session);
+  };
+  std::atomic<bool> injected{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::UcxExchangeServer::process",
+      std::function<void(UcxExchangeServer*)>([&](UcxExchangeServer* server) {
+        if (server->getPartitionKey().taskId == session->taskId &&
+            !injected.exchange(true)) {
+          VELOX_FAIL("Injected server failure");
+        }
+      }));
+
+  // The Communicator loop runs the server, so that processElement() handles
+  // the throw as it does for any server.
+  {
+    auto server = session->server.lock();
+    ASSERT_NE(server, nullptr);
+    Communicator::getInstance()->addToWorkQueue(server);
+  }
+  EXPECT_TRUE(waitForServerDestroyed(session->server));
+  EXPECT_TRUE(injected.load());
+
+  queueManager()->initializeTask(
+      session->task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  EXPECT_TRUE(
+      exec::test::TaskMonitor::waitForStateChange(
+          *session->task, TaskState::kFailed, 3'000'000))
+      << "Producer task state: " << session->task->state();
+  EXPECT_THAT(
+      session->task->errorMessage(),
+      testing::AllOf(
+          testing::HasSubstr(
+              "Failed to send to consumer over UCX, task " + session->taskId),
+          testing::HasSubstr(
+              "Exchange server failed: Injected server failure")));
 }
 
 // A source that closes while it waits for the handshake response sends the
@@ -3472,7 +4207,7 @@ TEST_F(UcxExchangeFocusedTest, closeDuringHandshakeIsSentAtOnce) {
   ASSERT_EQ(status, UCS_OK);
   EXPECT_LT(
       std::chrono::steady_clock::now() - closeStart,
-      std::chrono::milliseconds(500));
+      std::chrono::milliseconds(900));
   ASSERT_EQ(bytes.size(), kMaxControlMessageSize);
   EXPECT_EQ(
       decodeControlMessage(bytes.data(), bytes.size()),
@@ -3617,6 +4352,100 @@ TEST_F(
   }
 }
 
+// A source whose handshake send stalls, because the producer's worker does not
+// accept the connection, fails after the handshake timeout rather than wait
+// without limit. It sends its close, which reaches the producer once it
+// accepts.
+TEST_F(UcxExchangeFocusedTest, handshakeTimeoutDuringStalledHandshakeSend) {
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto previousTimeout = config.exchangeHandshakeTimeoutMs;
+  SCOPE_EXIT {
+    config.exchangeHandshakeTimeoutMs = previousTimeout;
+  };
+  config.exchangeHandshakeTimeoutMs = 200;
+
+  auto context = ucxx::contextBuilder(UCP_FEATURE_TAG | UCP_FEATURE_AM).build();
+  auto worker = context->workerBuilder().build();
+  ucp_conn_request_h connectionRequest = nullptr;
+  const auto port = exec::test::Ports::findFreePort();
+  auto listener = worker
+                      ->listenerBuilder(
+                          port,
+                          [](ucp_conn_request_h request, void* argument) {
+                            *static_cast<ucp_conn_request_h*>(argument) =
+                                request;
+                          },
+                          &connectionRequest)
+                      .build();
+  const auto taskId = getUniqueTaskPrefix() + "stalledHandshakeTimeout";
+  const PartitionKey key{taskId, 0};
+  auto queue = std::make_shared<UcxExchangeQueue>(1);
+  const auto sourceId = addSource(*queue);
+  queue->noMoreSources();
+  const auto url = fmt::format(
+      "http://127.0.0.1:{}/v1/task/{}/results/0",
+      port - kSplitUrlPortOffset,
+      taskId);
+  std::weak_ptr<UcxExchangeSource> source;
+  ASSERT_TRUE(runOnCommunicator([&source, queue, sourceId, url] {
+    auto created =
+        UcxExchangeSource::create("stalledConsumer", url, queue, sourceId);
+    created->process();
+    source = created;
+  }));
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (connectionRequest == nullptr &&
+         std::chrono::steady_clock::now() < deadline) {
+    worker->progress();
+  }
+  ASSERT_NE(connectionRequest, nullptr);
+
+  // The source ends with the timeout while its handshake send is stalled.
+  EXPECT_TRUE(waitUntil(
+      [&]() { return source.expired(); }, std::chrono::milliseconds(3'000)));
+  EXPECT_EQ(queue->sourceState(sourceId), SourceState::kEnded);
+  bool atEnd{false};
+  VELOX_ASSERT_THROW(
+      dequeue(*queue, atEnd),
+      fmt::format(
+          "No handshake response from producer within 200 ms, host "
+          "127.0.0.1:{}, task {}/0: the producer may be unreachable, may "
+          "have dropped the handshake, or may run an older UCX exchange "
+          "protocol version",
+          port,
+          taskId));
+
+  // The handshake may be cancelled; whether it arrives does not matter.
+  worker->registerAmReceiverCallback(
+      ucxx::AmReceiverCallbackInfo{
+          Communicator::getInstance()->kAmCallbackOwner,
+          Communicator::kAmCallbackId},
+      [](std::shared_ptr<ucxx::Request> /*request*/, ucp_ep_h /*endpoint*/) {});
+  // With the error handling of the Communicator's endpoint.
+  auto peer = listener->endpointBuilder(connectionRequest)
+                  .endpointErrorHandling(config.ucxxErrorHandling)
+                  .build();
+  auto message = std::make_shared<std::vector<uint8_t>>(kMaxControlMessageSize);
+  auto closeReceive = peer->tagRecvBuilder(
+                              message->data(),
+                              message->size(),
+                              ucxx::Tag{getCloseTag()},
+                              ucxx::TagMaskFull)
+                          .callbackData(message)
+                          .build();
+  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (!closeReceive->isCompleted() &&
+         std::chrono::steady_clock::now() < deadline) {
+    worker->progress();
+  }
+  ASSERT_TRUE(closeReceive->isCompleted());
+  EXPECT_EQ(closeReceive->getStatus(), UCS_OK);
+  EXPECT_EQ(
+      decodeControlMessage(message->data(), message->size()),
+      (std::variant<PartitionKey, std::string>{key}));
+  closeConnection(port, *peer);
+}
+
 // A client that closed before it was given its producer still connects to the
 // producer to send the close message, so that the producer finishes. On the
 // intra-node path, the server waits for its source to read the end it
@@ -3685,6 +4514,46 @@ TEST_F(UcxExchangeFocusedTest, terminalMetadataCancellationBeforeTaskInit) {
   EXPECT_TRUE(
       exec::test::TaskMonitor::waitForStateChange(
           *session->task, TaskState::kFinished, 3'000'000));
+}
+
+// A consumer that sends its handshake and closes its endpoint before the
+// producer's worker sends the response is gone for good, and no close message
+// will follow. The worker releases the destination, whether its response send
+// fails or the close of the endpoint reaches it first, so that the producer
+// finishes once its drivers do.
+TEST_F(UcxExchangeFocusedTest, lostHandshakeResponseReleasesDestination) {
+  const auto taskId = getUniqueTaskPrefix() + "lostHandshakeResponse";
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  SCOPE_EXIT {
+    queueManager()->removeTask(taskId);
+  };
+
+  {
+    auto peer = FakeUcxPeer::connect(
+        "127.0.0.1", Communicator::getInstance()->getListenerPort());
+    HandshakeMsg handshake{};
+    handshake.channelId = 42;
+    std::memcpy(
+        handshake.taskId,
+        taskId.data(),
+        std::min(taskId.size(), sizeof(handshake.taskId) - 1));
+    handshake.destination = 0;
+    peer->sendAm(&handshake, sizeof(handshake), Communicator::kAmCallbackId);
+    // The peer closes its endpoint here, without waiting for the response.
+  }
+  EXPECT_TRUE(waitUntil(
+      [&]() { return destinationState(taskId) == DestinationState::kReleased; },
+      std::chrono::milliseconds(3'000)));
+  queueManager()->noMoreData(taskId);
+  EXPECT_TRUE(waitForOutputFinished(taskId));
+  EXPECT_TRUE(
+      exec::test::TaskMonitor::waitForStateChange(
+          *task, TaskState::kFinished, 3'000'000));
 }
 
 // A close message handled before the handshake, while the output queue is

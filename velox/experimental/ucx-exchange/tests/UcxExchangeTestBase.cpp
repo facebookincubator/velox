@@ -20,6 +20,7 @@
 #include "velox/common/memory/Memory.h"
 #include "velox/exec/Exchange.h"
 #include "velox/exec/tests/utils/Ports.h"
+#include "velox/exec/tests/utils/TaskMonitor.h"
 
 namespace facebook::velox::ucx_exchange {
 
@@ -87,6 +88,10 @@ void UcxExchangeTestBase::SetUp() {
   VLOG(0) << "creating pool";
   pool_ = facebook::velox::memory::memoryManager()->addLeafPool(
       "UcxTestMemoryPool");
+}
+
+void UcxExchangeTestBase::TearDown() {
+  exec::test::TaskMonitor::waitForAllTasksDeleted();
 }
 
 exec::Split UcxExchangeTestBase::remoteSplit(

@@ -103,15 +103,20 @@ class UcxExchangeSource
   /// rows it needs. UcxExchangeClient calls it only for a source whose server
   /// the exchange queue says to tell. Marks the source closed and requeues it;
   /// on the Communicator thread, process() then sends the close message at
-  /// once, also during the handshake, unless the source ended, and cleans up.
-  /// A source that has not connected yet connects to send only the close
-  /// message. Safe to call from any thread.
+  /// once, also during the handshake, and cleans up. A source that ended after
+  /// the exchange queue decided sends it too, also when it cleaned up before
+  /// this call. A source that has not connected yet connects to send only the
+  /// close message. Safe to call from any thread.
   void close();
 
   /// Ends the source with a transport error that names the endpoint's close
   /// 'reason'. The exchange queue ignores the error if the source ended or was
   /// released already. Called on the Communicator thread.
   void onEndpointClosed(std::string_view reason) override;
+
+  /// Ends the source with a transport error that names 'error', the failure of
+  /// its process() on this worker. Called on the Communicator thread.
+  void onElementFailed(std::string_view error) override;
 
   /// @brief Called by UcxExchangeClient::next() on the consumer (driver)
   /// thread to wake up this source after it went dormant due to backpressure.
@@ -259,9 +264,8 @@ class UcxExchangeSource
   // Removes the state associated with the source, called by the state-machine.
   void cleanUp();
 
-  // Runs process() for a closed source. Sends the close message unless the
-  // source ended, and cleans up; a source in Created connects first and sends
-  // no handshake.
+  // Runs process() for a closed source. Sends the close message, and cleans
+  // up; a source in Created connects first and sends no handshake.
   void processClosed();
 
   // Returns the completion callback of a request, which runs 'handler' on this
@@ -271,13 +275,20 @@ class UcxExchangeSource
       void (UcxExchangeSource::*handler)(ucs_status_t, std::shared_ptr<void>));
 
   // Ends the source with a transport error that names 'error', which a
-  // completion handler threw. Does not throw.
+  // completion handler threw. Ends the worker process if the source cannot
+  // end, since its query would hang.
   void failCompletion(std::string_view error) noexcept;
 
   // Sends the close message to the server. Does not wait for the send to
   // complete; the Communicator keeps the request, and with it the message,
-  // until it completes.
+  // until it completes. Sends nothing after cleanUp(), which drops the
+  // endpoint.
   void sendClose();
+
+  // Sends the close message if the exchange queue says that this source must
+  // tell its server, as for a source that ended after the consumer closed.
+  // Called in Done before cleanUp(), so that the message goes at most once.
+  void sendCloseIfOwed();
 
   // Reports the end of the source to the exchange queue, which keeps the first
   // end it is told, and moves to Done. Every end of the source goes through
@@ -329,10 +340,10 @@ class UcxExchangeSource
   // closed and is still in the handshake then ends.
   std::atomic<bool> handshakeDeadlineExpired_{false};
 
-  // True if the server detected that this source is on the same node.
+  // True if the server detected that this source runs in its process.
   // Set from the isIntraNodeTransfer flag in HandshakeResponse, which the
-  // server determines by comparing this source's listener address (sent in
-  // HandshakeMsg) with its own Communicator's listener address.
+  // producer's Acceptor sets if the worker ID sent in HandshakeMsg is its own
+  // Communicator's.
   // When true, intra-node transfer optimizations bypass UCXX transfers.
   bool isIntraNodeTransfer_{false};
 

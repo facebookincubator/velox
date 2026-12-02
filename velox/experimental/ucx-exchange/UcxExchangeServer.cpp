@@ -14,8 +14,10 @@
  * limitations under the License.
  */
 #include "velox/experimental/ucx-exchange/UcxExchangeServer.h"
+#include <fmt/format.h>
 #include <glog/logging.h>
 #include "cuda_runtime.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
 #include "velox/experimental/ucx-exchange/IntraNodeTransferRegistry.h"
@@ -147,13 +149,15 @@ void UcxExchangeServer::process() {
     close();
     return;
   }
+  common::testutil::TestValue::adjust(
+      "facebook::velox::ucx_exchange::UcxExchangeServer::process", this);
   switch (state_) {
     case ServerState::Created:
       setState(ServerState::ReadyToTransfer);
       communicator_->addToWorkQueue(getSelfPtr());
       break;
     case ServerState::ReadyToTransfer: {
-      // Fetch the data from UcxQueueManager and store it in the dataPtr_;
+      // Fetch the data from UcxOutputQueueManager and store it in the dataPtr_;
       setState(ServerState::WaitingForDataFromQueue);
       // Register the callback with the destination queue to get data. If the
       // task's output queue is still Pending, the callback is triggered once
@@ -252,6 +256,11 @@ void UcxExchangeServer::process() {
 void UcxExchangeServer::onEndpointClosed(std::string_view reason) {
   VLOG(1) << toString() << " " << reason;
   outputQueue_->consumerGone(partitionKey_.destination);
+  close();
+}
+
+void UcxExchangeServer::onElementFailed(std::string_view error) {
+  failProducer(fmt::format("Exchange server failed: {}", error));
   close();
 }
 
@@ -401,6 +410,23 @@ void UcxExchangeServer::sendData() {
           std::make_unique<std::vector<uint8_t>>(*dataPtr_->metadata);
       metadataMsg.dataSizeBytes = dataPtr_->gpu_data->size();
       metadataMsg.numRows = dataNumRows_;
+      const auto metadataSize = metadataMsg.getSerializedSize();
+      if (metadataSize > kMaxMetaBufSize) {
+        // The consumer's receive cannot hold the message. Fail the query, as
+        // for a failed send, with no lock held: no Task method may run under
+        // 'dataMutex_'.
+        dataPtr_.reset();
+        dataNumRows_ = 0;
+        lock.unlock();
+        failProducer(
+            fmt::format(
+                "Chunk metadata exceeds the limit of {} bytes for a UCX exchange message: {} bytes",
+                kMaxMetaBufSize,
+                metadataSize));
+        setState(ServerState::Done);
+        communicator_->addToWorkQueue(getSelfPtr());
+        return;
+      }
       serialized = metadataMsg.serialize();
     } else {
       VLOG(3) << "@" << partitionKey_.taskId << " Final exchange for "
@@ -535,7 +561,9 @@ void UcxExchangeServer::onSendsCompleted() {
   }
 
   if (dataContext_ == nullptr) {
-    // The consumer received the end message.
+    // UCX has taken the end message: a send completes once its buffer can be
+    // reused, not once the consumer has it. A consumer that does not get it
+    // fails through its endpoint.
     VLOG(3) << "@" << partitionKey_.taskId
             << " Finished transferring partition for task "
             << partitionKey_.toString();
@@ -587,17 +615,23 @@ void UcxExchangeServer::onSendFailed(ucs_status_t status) {
       outputQueue_->consumerGone(partitionKey_.destination);
       break;
     case SendFailureCause::kSendFailed:
-      if (auto error = outputQueue_->sendFailed(
-              partitionKey_.destination, ucs_status_string(status))) {
-        LOG(ERROR) << *error;
-        if (auto task = outputQueue_->task()) {
-          task->setError(*error);
-        }
-      }
+      failProducer(ucs_status_string(status));
       break;
   }
   setState(ServerState::Done);
   communicator_->addToWorkQueue(getSelfPtr());
+}
+
+void UcxExchangeServer::failProducer(std::string_view reason) {
+  if (auto error =
+          outputQueue_->sendFailed(partitionKey_.destination, reason)) {
+    LOG(ERROR) << *error;
+    // Null while the output queue is Pending: initializeTask() then fails the
+    // task with the recorded error.
+    if (auto task = outputQueue_->task()) {
+      UcxOutputQueueManager::failTaskOnExecutor(std::move(task), *error);
+    }
+  }
 }
 
 void UcxExchangeServer::onIntraNodeRetrieveComplete() {

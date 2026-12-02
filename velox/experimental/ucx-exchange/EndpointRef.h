@@ -66,8 +66,8 @@ class EndpointRef : public std::enable_shared_from_this<EndpointRef> {
   /// std::map
   bool operator<(EndpointRef const& other);
 
-  /// @brief Get the peer's IP address as seen from the connection.
-  /// Used for reliable intra-node detection.
+  /// @brief Get the peer's IP address as seen from the connection. Used in log
+  /// messages and in the version mismatch message.
   const std::string& getPeerIp() const {
     return peerIp_;
   }
@@ -75,8 +75,8 @@ class EndpointRef : public std::enable_shared_from_this<EndpointRef> {
   const std::shared_ptr<ucxx::Endpoint> endpoint_;
 
  private:
-  // The peer's actual IP address extracted from the connection request.
-  // Used for server-side intra-node detection instead of client-reported IPs.
+  // The peer's IP address, extracted from the connection request. Errors and
+  // logs name the peer with it.
   std::string peerIp_;
   void cleanup(); // cleans up expired communication elements.
 

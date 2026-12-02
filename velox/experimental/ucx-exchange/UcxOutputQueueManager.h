@@ -32,16 +32,17 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   /// exchange servers.
   static const std::shared_ptr<UcxOutputQueueManager>& getInstanceRef();
 
-  /// How long a Pending output queue that no server waits on lives before the
-  /// sweep of initializeTask() drops it.
+  /// How long a Pending output queue that no server waits on lives, after it
+  /// was created, its last server left or a destination was Released, before
+  /// the sweep of initializeTask() drops it.
   static constexpr std::chrono::milliseconds kPendingTimeout{60'000};
 
   // Public to match DefaultOutputBufferManager and support direct unit tests.
   // Production UcxPartitionedOutput operators require getInstanceRef().
   UcxOutputQueueManager() : UcxOutputQueueManager(kPendingTimeout) {}
 
-  /// Creates a manager whose sweep drops Pending output queues older than
-  /// 'pendingTimeout'. Tests shorten it.
+  /// Creates a manager whose sweep drops Pending output queues idle for longer
+  /// than 'pendingTimeout'. Tests shorten it.
   explicit UcxOutputQueueManager(std::chrono::milliseconds pendingTimeout)
       : pendingTimeout_(pendingTimeout) {}
 
@@ -57,7 +58,9 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   /// First sweeps the output queues of other tasks: drops each Removed one
   /// whose Task is gone and that has no bound server, together with the task's
   /// cancellation in IntraNodeTransferRegistry, and each Pending one that has
-  /// no bound server and is older than the pending timeout.
+  /// no bound server and has been idle for longer than the pending timeout
+  /// (see kPendingTimeout), unless its initialization failed and its Task
+  /// lives.
   /// @param task The task.
   /// @param kind The output mode (partitioned, broadcast, etc.)
   /// @param numDestinations The number of destinations (partitions) of this
@@ -110,7 +113,13 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   /// have been fetched and acknowledged.
   bool isFinished(std::string_view taskId);
 
-  /// @brief
+  /// Releases 'destination' without its consumer: a producer that discards its
+  /// output, as UcxPartitionedOutput does on rmm::bad_alloc, decides a
+  /// producer error for an Open or Unpublished destination, which its reader
+  /// gets; the server calls it once the send of the end message completed,
+  /// which leaves the Ended destination's clean end. Unlike
+  /// OutputBuffer::deleteResults(), it is not how a consumer that is done
+  /// leaves: that is consumerGone().
   void deleteResults(std::string_view taskId, int destination);
 
   /// @brief For tests: bindReader() followed by UcxOutputQueue::getData() for
@@ -142,11 +151,15 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
 
   /// Unbinds a reader. Erases a Pending output queue that has no bound reader
   /// left and no Released destination. A Pending output queue that must stay
-  /// is dropped by a later sweep, once it has no bound reader and is older than
-  /// the pending timeout. Does not throw.
+  /// is dropped by a later sweep, once it has no bound reader and has been idle
+  /// for longer than the pending timeout. Does not throw.
   void releaseReader(
       const std::shared_ptr<UcxOutputQueue>& outputQueue,
       int destination);
+
+  /// Returns the number of servers bound to the output queue of 'taskId', or 0
+  /// if the task has none. For tests.
+  int32_t numBoundReaders(std::string_view taskId);
 
   /// Returns true if the given task can use intra-node transfer.
   /// Returns false if the task is not yet initialized (a Pending output queue
@@ -156,10 +169,20 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   bool canUseIntraNode(std::string_view taskId);
 
   /// Fails the producer task 'taskId' with 'error' if its output queue is
-  /// Active on this worker; otherwise only logs 'error'. Calls Task::setError()
-  /// with no lock held. Task::setError() terminates the task synchronously, so
-  /// this must not be called inside a UCX callback.
+  /// Active on this worker; otherwise only logs 'error'. Calls
+  /// failTaskOnExecutor() with no lock held.
   void failTask(std::string_view taskId, std::string_view error);
+
+  /// Posts Task::setError(error) to the executor of the task's query and
+  /// returns, so that the task's teardown, which Task::setError() runs
+  /// synchronously, does not run on the caller's thread, such as the
+  /// Communicator thread. The posted function holds 'task'. A producer
+  /// task runs in parallel mode, so its query has an executor; without one this
+  /// only logs 'error', and so does an executor that rejects the post: this
+  /// must not throw inside a UCX callback.
+  static void failTaskOnExecutor(
+      std::shared_ptr<exec::Task> task,
+      std::string error);
 
   /// @brief Makes the task's output queue Removed, creating it if absent, so
   /// that a later reader finds the removal. Reads the task's final state and
@@ -197,8 +220,8 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
 
   // Erases from 'outputQueues' the Removed output queues whose Task is gone and
   // that have no bound server, and the Pending ones with no bound server that
-  // are older than 'pendingTimeout_', except the output queue of
-  // 'initializingTaskId'. Moves them to 'dropped' for the caller to destroy
+  // have been idle for longer than 'pendingTimeout_', except the output queue
+  // of 'initializingTaskId'. Moves them to 'dropped' for the caller to destroy
   // after the manager's lock is released. Requires the manager's lock; checks
   // the state lock-free first, so that live output queues are never locked.
   void sweepLocked(

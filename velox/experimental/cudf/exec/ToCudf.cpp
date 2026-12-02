@@ -527,8 +527,12 @@ void CudfConfig::initialize(
     exchangeLogLevel = folly::to<int32_t>(config[kUcxExchangeLogLevel]);
   }
   if (config.find(kExchangeHandshakeTimeoutMs) != config.end()) {
-    exchangeHandshakeTimeoutMs =
+    const auto timeoutMs =
         folly::to<int32_t>(config[kExchangeHandshakeTimeoutMs]);
+    // A timeout of 0 or less would fail every exchange at once.
+    VELOX_USER_CHECK_GT(
+        timeoutMs, 0, "cudf.exchange_handshake_timeout_ms must be positive");
+    exchangeHandshakeTimeoutMs = timeoutMs;
   }
   if (config.find(kUcxPartitionedOutputBatchRows) != config.end()) {
     partitionedOutputBatchRows =

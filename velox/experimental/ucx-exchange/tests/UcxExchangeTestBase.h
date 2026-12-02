@@ -107,6 +107,12 @@ class UcxExchangeTestBase : public testing::Test {
 
   void SetUp() override;
 
+  // Waits until every task is destroyed. A task can be destroyed on another
+  // thread after the case drops its references, such as a driver thread or the
+  // executor that runs its posted finish, and its plan's vectors come from
+  // 'pool_'.
+  void TearDown() override;
+
   // Returns a split that makes the UcxExchange fetch partition 'partitionId' of
   // task 'taskId' over this process's Communicator.
   exec::Split remoteSplit(std::string_view taskId, int partitionId);

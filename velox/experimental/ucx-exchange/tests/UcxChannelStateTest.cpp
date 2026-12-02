@@ -165,6 +165,20 @@ TEST(UcxChannelStateTest, sendFailedFailsTask) {
   }
 }
 
+// A server that fails while its output queue is Pending reports the failure
+// before its destination is published. The destination is Released with the
+// failure, which a later reader gets, and the producer task fails.
+TEST(UcxChannelStateTest, sendFailedReleasesUnpublishedWithError) {
+  const auto failure = ChannelOutcome::producerError(
+      "Failed to send to consumer over UCX, task t: Injected server failure");
+  const auto decision = decideDestination(
+      DestinationState::kUnpublished, DestinationEvent::kSendFailed, failure);
+  EXPECT_EQ(decision.next, DestinationState::kReleased);
+  EXPECT_EQ(decision.outcome, failure);
+  EXPECT_TRUE(decision.freeChunks);
+  EXPECT_TRUE(decision.failTask);
+}
+
 TEST(UcxChannelStateTest, everyPairMatchesTheTable) {
   using S = DestinationState;
   using E = DestinationEvent;
@@ -246,7 +260,12 @@ TEST(UcxChannelStateTest, everyPairMatchesTheTable) {
       {S::kEnded, E::kConsumerGone, Result::kNext, S::kReleased, true, false},
       {S::kReleased, E::kConsumerGone, kNone, S::kReleased, false, false},
 
-      {S::kUnpublished, E::kSendFailed, kNone, S::kUnpublished, false, false},
+      {S::kUnpublished,
+       E::kSendFailed,
+       Result::kCandidate,
+       S::kReleased,
+       true,
+       true},
       {S::kOpen, E::kSendFailed, Result::kNext, S::kReleased, true, true},
       {S::kEnded, E::kSendFailed, Result::kNext, S::kReleased, true, true},
       {S::kReleased, E::kSendFailed, kNone, S::kReleased, false, false},

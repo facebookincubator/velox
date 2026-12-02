@@ -77,18 +77,6 @@ void UcxDestinationQueue::enqueueBack(
   queue_.push_back(QueuedPage{std::move(data), numRows});
 }
 
-void UcxDestinationQueue::enqueueFront(
-    std::shared_ptr<cudf::packed_columns> data,
-    vector_size_t numRows) {
-  // ignore nullptr.
-  if (data == nullptr) {
-    return;
-  }
-
-  // insert at the front.
-  queue_.push_front(QueuedPage{std::move(data), numRows});
-}
-
 std::optional<ReaderStep> UcxDestinationQueue::getData(ReaderCallback notify) {
   if (queue_.empty()) {
     // delay notification.
@@ -174,6 +162,56 @@ bool hasEnded(DestinationState state) {
   return state == DestinationState::kEnded ||
       state == DestinationState::kReleased;
 }
+
+// Posts Task::setAllOutputConsumed() to the executor of the task's query, so
+// that the task's teardown, which it can run synchronously, does not run on the
+// thread that finished the output, such as the Communicator thread. The post
+// takes 'task', the caller's only reference: a removal that drops the output
+// queue's reference meanwhile then cannot leave ~Task to this thread. Without
+// an executor, or if the executor rejects the post, finishes the task on this
+// thread if 'mayFinishOnThisThread': a finished task that is never told holds
+// up its query until the coordinator's timeout. A caller that holds the task's
+// lock passes false, since setAllOutputConsumed() takes that lock.
+void finishTaskOnExecutor(
+    std::shared_ptr<exec::Task> task,
+    bool mayFinishOnThisThread) {
+  auto* executor = task->queryCtx()->executor();
+  if (executor == nullptr) {
+    if (!mayFinishOnThisThread) {
+      LOG(ERROR) << "UCX producer task " << task->taskId()
+                 << " has no executor, and its lock is held; it is not told "
+                    "that its output is consumed";
+      return;
+    }
+    LOG(WARNING) << "UCX producer task " << task->taskId()
+                 << " has no executor; finishing it on this thread";
+    task->setAllOutputConsumed();
+    return;
+  }
+  // Read before the post moves the task. A rejected post may destroy its
+  // function, and with it the task if no one else holds it; then no one waits
+  // for the finish.
+  const auto taskId = task->taskId();
+  std::weak_ptr<exec::Task> weakTask = task;
+  try {
+    executor->add([task = std::move(task)]() { task->setAllOutputConsumed(); });
+    return;
+  } catch (const std::exception& e) {
+    if (!mayFinishOnThisThread) {
+      LOG(ERROR) << "Cannot post the finish of UCX producer task " << taskId
+                 << " to its executor, and its lock is held; it is not told "
+                    "that its output is consumed: "
+                 << e.what();
+      return;
+    }
+    LOG(WARNING) << "Cannot post the finish of UCX producer task " << taskId
+                 << " to its executor; finishing it on this thread: "
+                 << e.what();
+  }
+  if (auto lockedTask = weakTask.lock()) {
+    lockedTask->setAllOutputConsumed();
+  }
+}
 } // namespace
 
 void UcxOutputQueue::Deferred::run() {
@@ -187,20 +225,21 @@ void UcxOutputQueue::Deferred::run() {
     promise.setValue();
   }
   if (finishedTask != nullptr) {
-    finishedTask->setAllOutputConsumed();
+    finishTaskOnExecutor(std::move(finishedTask), mayFinishOnThisThread);
   }
 }
 
 UcxOutputQueue::UcxOutputQueue(std::string taskId)
     : taskId_(std::move(taskId)),
-      createdAt_(std::chrono::steady_clock::now()) {}
+      idleSince_(std::chrono::steady_clock::now()) {}
 
 bool UcxOutputQueue::initialize(
     std::shared_ptr<exec::Task> task,
     int32_t numDestinations,
     uint32_t numDrivers,
     core::PartitionedOutputNode::Kind kind,
-    std::vector<UcxDataAvailable>& notifications) {
+    std::vector<UcxDataAvailable>& notifications,
+    std::optional<std::string>& sendFailure) {
   // Checked before any member changes, so that a failed initialization leaves
   // the output queue Pending for removeTask() to find.
   VELOX_CHECK_GE(
@@ -230,6 +269,8 @@ bool UcxOutputQueue::initialize(
     if (kind_ == core::PartitionedOutputNode::Kind::kPartitioned) {
       clearPendingReadersLocked(deferred);
     }
+    // A server failed while the output queue was Pending.
+    sendFailure = sendFailure_;
   }
   // The manager notifies outside its own lock. Publication releases no
   // destination and frees no chunk, so there is nothing else to defer.
@@ -253,6 +294,11 @@ void UcxOutputQueue::addBoundReader() {
   ++numBoundReaders_;
 }
 
+int32_t UcxOutputQueue::numBoundReaders() {
+  std::lock_guard<std::mutex> l(mutex_);
+  return numBoundReaders_;
+}
+
 bool UcxOutputQueue::removeBoundReader(int destination) {
   // Destroyed after the lock is released.
   std::function<void()> onReleased;
@@ -264,6 +310,9 @@ bool UcxOutputQueue::removeBoundReader(int destination) {
     return false;
   }
   --numBoundReaders_;
+  if (numBoundReaders_ == 0 && state_ == OutputQueueState::kPending) {
+    idleSince_ = std::chrono::steady_clock::now();
+  }
   // One server reads each destination, so the callback is that server's.
   if (auto it = onReleased_.find(destination); it != onReleased_.end()) {
     onReleased = std::move(it->second);
@@ -298,12 +347,19 @@ bool UcxOutputQueue::isDroppable() {
 bool UcxOutputQueue::isStalePending(
     std::chrono::steady_clock::time_point now,
     std::chrono::milliseconds timeout) {
-  // createdAt_ never changes, so a young output queue is not locked.
-  if (now - createdAt_ <= timeout) {
+  std::lock_guard<std::mutex> l(mutex_);
+  if (state_ != OutputQueueState::kPending || numBoundReaders_ != 0 ||
+      now - idleSince_ <= timeout) {
     return false;
   }
-  std::lock_guard<std::mutex> l(mutex_);
-  return state_ == OutputQueueState::kPending && numBoundReaders_ == 0;
+  // A recorded server failure fails the task once it initializes, however
+  // late.
+  if (sendFailure_.has_value()) {
+    return false;
+  }
+  // A failed initialization keeps the output queue while its Task lives, so
+  // that the removal of the Task finds it.
+  return !failedInitialization_ || removedTask_.expired();
 }
 
 DestinationDecision UcxOutputQueue::applyLocked(
@@ -341,6 +397,9 @@ DestinationDecision UcxOutputQueue::applyLocked(
     destination.queue.reset();
   }
   if (released) {
+    if (state_ == OutputQueueState::kPending) {
+      idleSince_ = std::chrono::steady_clock::now();
+    }
     if (auto it = onReleased_.find(index); it != onReleased_.end()) {
       deferred.onReleased.push_back(std::move(it->second));
       onReleased_.erase(it);
@@ -413,6 +472,16 @@ ChannelOutcome UcxOutputQueue::removalOutcomeLocked(
   if (state_ == OutputQueueState::kPending) {
     return ChannelOutcome::producerError(
         truncateProducerError(std::string{kProducerNotInitializedError}));
+  }
+  // A recorded send failure comes first: the task's error names it only once
+  // the posted setError() has run, which an executor that rejects the post
+  // prevents.
+  if (sendFailure_.has_value()) {
+    return ChannelOutcome::producerError(truncateProducerError(
+        fmt::format(
+            "Producer task failed to send its output. Task: {}, error: {}",
+            facts.taskId,
+            *sendFailure_)));
   }
   if (!atEnd_) {
     return ChannelOutcome::producerError(truncateProducerError(
@@ -541,30 +610,47 @@ void UcxOutputQueue::consumerGone(int destination) {
 std::optional<std::string> UcxOutputQueue::sendFailed(
     int destination,
     std::string_view status) {
+  auto error = fmt::format(
+      "Failed to send to consumer over UCX, task {}: {}", taskId_, status);
+  // Kept by an Unpublished destination for a later reader.
+  const auto candidate = std::make_shared<const ChannelOutcome>(
+      ChannelOutcome::producerError(truncateProducerError(error)));
   Deferred deferred;
   bool failTask{false};
   {
     std::lock_guard<std::mutex> l(mutex_);
-    auto* slot = findDestinationLocked(destination);
-    if (slot == nullptr) {
+    if (destination < 0) {
       return std::nullopt;
     }
+    auto* slot = findDestinationLocked(destination);
+    if (slot == nullptr) {
+      // A server that failed before it asked for data. Once the count is
+      // final, a destination beyond it has no consumer waiting.
+      if (state_ == OutputQueueState::kRemoved ||
+          isDestinationCountFinalLocked()) {
+        return std::nullopt;
+      }
+      slot = &unpublishedDestinations_[destination];
+    }
     // No setAllOutputConsumed(): the caller fails the task, and a finished
-    // task would drop that error.
+    // task would drop that error. A Pending output queue keeps the failure for
+    // initialize().
     failTask = applyLocked(
                    *slot,
                    destination,
                    DestinationEvent::kSendFailed,
-                   cleanOutcome(),
+                   candidate,
                    deferred)
                    .failTask;
+    if (failTask && !sendFailure_.has_value()) {
+      sendFailure_ = error;
+    }
   }
   deferred.run();
   if (!failTask) {
     return std::nullopt;
   }
-  return fmt::format(
-      "Failed to send to consumer over UCX, task {}: {}", taskId_, status);
+  return error;
 }
 
 void UcxOutputQueue::setOnReleased(
@@ -834,9 +920,10 @@ void UcxOutputQueue::checkIfDone(bool oneDriverFinished) {
     // Every destination may have been released before the last driver
     // finished, for instance before the task initialized. A driver calls
     // noMoreData() without holding the task's lock; updateNumDrivers() runs
-    // under it, so its path must not report the output consumed.
-    if (oneDriverFinished && isFinishedLocked()) {
+    // under it, so its path only posts the report.
+    if (isFinishedLocked()) {
       deferred.finishedTask = task_;
+      deferred.mayFinishOnThisThread = oneDriverFinished;
     }
   }
   // Notify outside of mutex.
@@ -850,6 +937,12 @@ bool UcxOutputQueue::isFinished() {
 
 bool UcxOutputQueue::isFinishedLocked() {
   if (state_ != OutputQueueState::kActive) {
+    return false;
+  }
+  // The caller of sendFailed() posts the task's failure to its executor. A
+  // clean finish before it runs would drop that error and leave the failed
+  // destination's consumer waiting.
+  if (sendFailure_.has_value()) {
     return false;
   }
   for (const auto& [index, destination] : unpublishedDestinations_) {

@@ -162,8 +162,9 @@ struct HandshakeResponse {
   HandshakeStatus status{HandshakeStatus::kAccepted};
   /// Padding for alignment
   uint8_t padding[6]{};
-  /// The protocol version of the server. A server before version 1 sends 8
-  /// bytes only, so its version reads as 0.
+  /// The protocol version of the server. Version 1 and every later version
+  /// keep it at offset 8, so that a source reads it from a server of another
+  /// version and rejects that server.
   uint32_t protocolVersion{kProtocolVersion};
   uint32_t reserved{0};
 };
@@ -172,7 +173,8 @@ static_assert(offsetof(HandshakeResponse, protocolVersion) == 8);
 static_assert(sizeof(HandshakeResponse) == 16);
 
 /// Reads a received response. 'bytes' is a zero-filled 16-byte receive buffer,
-/// so an older server's 8 bytes read as version 0.
+/// so a response shorter than 16 bytes, which no protocol version sends, reads
+/// as version 0.
 HandshakeResponse decodeHandshakeResponse(
     const std::array<uint8_t, sizeof(HandshakeResponse)>& bytes);
 
@@ -247,7 +249,8 @@ using WireRowCountType = int32_t;
 
 /// The metadata of one chunk: a message of kind ProducerMessageKind::kChunk.
 /// Body: [cudf metadata size u64][cudf metadata][dataSizeBytes i64]
-/// [numRows i32]. The message has 29 bytes and the cuDF metadata.
+/// [numRows i32]. The message has 29 bytes plus the cuDF metadata; the 29
+/// include the 9-byte header.
 struct MetadataMsg {
   std::unique_ptr<std::vector<uint8_t>> cudfMetadata;
   WireDataSizeType dataSizeBytes;

@@ -21,13 +21,76 @@
 #include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <folly/ScopeGuard.h>
+#include <folly/executors/CPUThreadPoolExecutor.h>
 #include <rmm/device_buffer.hpp>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
 using namespace facebook::velox::core;
 
 namespace facebook::velox::ucx_exchange {
+
+namespace {
+// Runs each added function on a thread pool and counts the functions that
+// have not yet run and been destroyed, so that a test can wait for them.
+class TestExecutor : public folly::Executor {
+ public:
+  void add(folly::Func function) override {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ++numPending_;
+    }
+    try {
+      threads_.add([this, function = std::move(function)]() mutable {
+        SCOPE_EXIT {
+          // Destroys what the function holds before it counts as done.
+          function = nullptr;
+          functionDone();
+        };
+        function();
+      });
+    } catch (...) {
+      functionDone();
+      throw;
+    }
+  }
+
+  bool waitUntilIdle(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return idle_.wait_for(lock, timeout, [this] { return numPending_ == 0; });
+  }
+
+ private:
+  void functionDone() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (--numPending_ == 0) {
+      idle_.notify_all();
+    }
+  }
+
+  folly::CPUThreadPoolExecutor threads_{std::thread::hardware_concurrency()};
+  std::mutex mutex_;
+  std::condition_variable idle_;
+  int64_t numPending_{0};
+};
+
+// Drives every producer task that the helpers below create. QueryCtx keeps a
+// raw pointer to its executor, so one executor lives as long as the test
+// binary and no task holds a dangling one.
+TestExecutor* testExecutor() {
+  static auto* executor = new TestExecutor();
+  return executor;
+}
+} // namespace
+
+bool waitForTestExecutor(std::chrono::milliseconds timeout) {
+  return testExecutor()->waitUntilIdle(timeout);
+}
 
 std::shared_ptr<Task> createSourceTask(
     std::string_view taskId,
@@ -55,16 +118,12 @@ std::shared_ptr<Task> createSourceTask(
   auto planFragment =
       exec::test::PlanBuilder().values({rowVector}).planFragment();
 
-  std::shared_ptr<folly::Executor> executor(
-      std::make_shared<folly::CPUThreadPoolExecutor>(
-          std::thread::hardware_concurrency()));
-
   std::unordered_map<std::string, std::string> configSettings{
       {velox::core::QueryConfig::kMaxOutputBufferSize,
        std::to_string(kMaxOutputBufferSize)}};
 
   auto queryCtx = core::QueryCtx::create(
-      executor.get(), core::QueryConfig(std::move(configSettings)));
+      testExecutor(), core::QueryConfig(std::move(configSettings)));
 
   auto task = Task::create(
       std::string{taskId},
@@ -133,17 +192,13 @@ std::shared_ptr<Task> createPartitionedOutputTask(
           .partitionedOutput(partitionKeys, numPartitions, replicateNullsAndAny)
           .planFragment();
 
-  std::shared_ptr<folly::Executor> executor(
-      std::make_shared<folly::CPUThreadPoolExecutor>(
-          std::thread::hardware_concurrency()));
-
   std::unordered_map<std::string, std::string> configSettings{
       {velox::core::QueryConfig::kMaxOutputBufferSize,
        std::to_string(kMaxOutputBufferSize)}};
   configSettings.insert(extraConfig.begin(), extraConfig.end());
 
   auto queryCtx = core::QueryCtx::create(
-      executor.get(), core::QueryConfig(std::move(configSettings)));
+      testExecutor(), core::QueryConfig(std::move(configSettings)));
 
   auto task = Task::create(
       std::string{taskId},
@@ -158,6 +213,13 @@ std::shared_ptr<Task> createPartitionedOutputTask(
 std::shared_ptr<Task> makeProducerTask(
     const std::string& taskId,
     memory::MemoryPool* pool) {
+  return makeProducerTaskWithExecutor(taskId, pool, testExecutor());
+}
+
+std::shared_ptr<Task> makeProducerTaskWithExecutor(
+    const std::string& taskId,
+    memory::MemoryPool* pool,
+    folly::Executor* executor) {
   const auto& rowType = UcxTestData::kTestRowType;
   std::vector<VectorPtr> columns;
   for (const auto& type : rowType->children()) {
@@ -177,9 +239,9 @@ std::shared_ptr<Task> makeProducerTask(
                               std::string{core::TransportKind::kUcx})
                           .planFragment();
 
-  // The task is never started, so it needs no executor.
+  // The task is never started, but a failure posts setError() to the executor.
   auto queryCtx = core::QueryCtx::create(
-      nullptr,
+      executor,
       core::QueryConfig(std::unordered_map<std::string, std::string>{}));
   return Task::create(
       taskId,

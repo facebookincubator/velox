@@ -201,9 +201,14 @@ DestinationDecision decideDestination(
     case DestinationEvent::kSendFailed:
       switch (current) {
         case DestinationState::kUnpublished:
-          // A server that failed while the output queue was still Pending
-          // reports it before the destination is published.
-          return {current};
+          // A server that failed before the destination is published, as
+          // while the output queue is Pending. A later reader gets the error,
+          // and the task fails, once it initializes if it has not yet.
+          return {
+              DestinationState::kReleased,
+              candidate,
+              /*freeChunks=*/true,
+              /*failTask=*/true};
         case DestinationState::kOpen:
         case DestinationState::kEnded:
           return {
@@ -292,10 +297,8 @@ std::string truncateProducerError(std::string error) {
   return error;
 }
 
-SendFailureCause classifySendFailure(
-    bool cancelledByServer,
-    bool endpointAlive) {
-  if (cancelledByServer) {
+SendFailureCause classifySendFailure(bool closedByServer, bool endpointAlive) {
+  if (closedByServer) {
     return SendFailureCause::kNone;
   }
   return endpointAlive ? SendFailureCause::kSendFailed

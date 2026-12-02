@@ -15,6 +15,7 @@
  */
 
 #include <functional>
+#include <limits>
 #include <optional>
 #include <thread>
 
@@ -27,6 +28,7 @@
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
+#include "velox/experimental/ucx-exchange/ExceptionMessage.h"
 #include "velox/experimental/ucx-exchange/IntraNodeTransferRegistry.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeSource.h"
 
@@ -176,14 +178,34 @@ void UcxExchangeSource::process() {
       // intra-node: the server's publish future won't resolve until we poll.
       int32_t queueSize = queue_->size();
       if (queueSize > kBackpressureHighWaterMark) {
+        common::testutil::TestValue::adjust(
+            "facebook::velox::ucx_exchange::UcxExchangeSource::pauseForBackpressure",
+            this);
         if (!backpressureActive_.exchange(true, std::memory_order_acq_rel)) {
           VLOG(1) << "[BACKPRESSURE] [ExSrc " << toString()
                   << "] pausing, queueSize=" << queueSize
                   << " > highWater=" << kBackpressureHighWaterMark;
         }
-        // Go dormant — do NOT re-enqueue into work queue.
-        // UcxExchangeClient::next() will call resumeFromBackpressure().
-        break;
+        // A consumer that drained the queue below the low water mark before
+        // the flag was set saw no paused source and resumed none. Checked
+        // under the queue's lock, which next() holds when it reads the size:
+        // either this sees the drained queue, or next() sees the flag.
+        bool drained{false};
+        {
+          std::lock_guard<std::mutex> l(queue_->mutex());
+          drained = queue_->size() <= kBackpressureLowWaterMark;
+        }
+        bool paused{true};
+        if (!drained ||
+            !backpressureActive_.compare_exchange_strong(
+                paused, false, std::memory_order_acq_rel)) {
+          // Go dormant — do NOT re-enqueue into work queue.
+          // UcxExchangeClient::next() will call resumeFromBackpressure(),
+          // or already did and requeued this source.
+          break;
+        }
+        VLOG(1) << "[BACKPRESSURE] [ExSrc " << toString()
+                << "] resumed itself, queueSize=" << queue_->size();
       }
 
       if (isIntraNodeTransfer_) {
@@ -210,6 +232,9 @@ void UcxExchangeSource::process() {
       waitForIntraNodeData();
       break;
     case ReceiverState::Done:
+      // The source may have ended after the consumer closed, and before
+      // close() reached it.
+      sendCloseIfOwed();
       // We need to call clean-up in this thread to remove any state
       cleanUp();
       break;
@@ -250,6 +275,9 @@ void UcxExchangeSource::processClosed() {
       cleanUp();
       return;
     case ReceiverState::Done:
+      // The source ended after the exchange queue decided that it tells the
+      // server, as when a receive failed in between.
+      sendCloseIfOwed();
       cleanUp();
       return;
   }
@@ -268,14 +296,8 @@ ucxx::RequestCallbackUserFunction UcxExchangeSource::completionCallback(
     }
     try {
       std::invoke(handler, *self, status, std::move(arg));
-      return;
-    } catch (const VeloxException& e) {
-      // what() of a VeloxException carries its context and stack trace.
-      self->failCompletion(e.message());
-    } catch (const std::exception& e) {
-      self->failCompletion(e.what());
     } catch (...) {
-      self->failCompletion("unknown exception");
+      self->failCompletion(exceptionMessage(std::current_exception()));
     }
   };
 }
@@ -284,9 +306,13 @@ void UcxExchangeSource::failCompletion(std::string_view error) noexcept {
   try {
     end(ChannelOutcome::transportError(formatError(
         "Failed to handle a UCX completion from producer,", error)));
-  } catch (const std::exception& e) {
-    LOG(ERROR) << toString()
-               << " cannot end after a failed UCX completion: " << e.what();
+  } catch (...) {
+    endWorker(
+        fmt::format(
+            "{} cannot end after a failed UCX completion, its query would hang",
+            toString()),
+        std::current_exception(),
+        error);
   }
 }
 
@@ -319,6 +345,12 @@ void UcxExchangeSource::sendClose() {
     // endpoint closes.
     LOG(WARNING) << toString()
                  << " cannot send the close message: " << e.what();
+  }
+}
+
+void UcxExchangeSource::sendCloseIfOwed() {
+  if (queue_->mustTellServer(sourceId_)) {
+    sendClose();
   }
 }
 
@@ -392,6 +424,11 @@ void UcxExchangeSource::onEndpointClosed(std::string_view reason) {
       "Connection to producer closed before it sent all its data,", reason)));
 }
 
+void UcxExchangeSource::onElementFailed(std::string_view error) {
+  end(ChannelOutcome::transportError(
+      formatError("Exchange source failed to receive from producer,", error)));
+}
+
 void UcxExchangeSource::resumeFromBackpressure() {
   bool expected = true;
   if (backpressureActive_.compare_exchange_strong(
@@ -440,13 +477,8 @@ PartitionKey UcxExchangeSource::extractTaskAndDestinationId(
 }
 
 std::shared_ptr<UcxExchangeSource> UcxExchangeSource::getSelfPtr() {
-  std::shared_ptr<UcxExchangeSource> ptr;
-  try {
-    ptr = shared_from_this();
-  } catch (std::bad_weak_ptr& exp) {
-    ptr = nullptr;
-  }
-  return ptr;
+  // Null if no shared pointer owns the source, as during its destruction.
+  return weak_from_this().lock();
 }
 
 void UcxExchangeSource::enqueue(PackedTableWithStreamPtr data) {
@@ -497,10 +529,8 @@ bool UcxExchangeSource::connect() {
     if (epRef == nullptr) {
       connectError = "no endpoint";
     }
-  } catch (const VeloxException& e) {
-    connectError = e.message();
-  } catch (const std::exception& e) {
-    connectError = e.what();
+  } catch (...) {
+    connectError = exceptionMessage(std::current_exception());
   }
   if (connectError.has_value()) {
     end(ChannelOutcome::transportError(
@@ -609,6 +639,8 @@ void UcxExchangeSource::onHandshake(
             << toName(getState()) << ", ignoring (possible UCXX replay)";
     return;
   }
+  common::testutil::TestValue::adjust(
+      "facebook::velox::ucx_exchange::UcxExchangeSource::onHandshake", &status);
   if (status != UCS_OK) {
     end(ChannelOutcome::transportError(
         formatError("Failed to send handshake to", ucs_status_string(status))));
@@ -678,12 +710,8 @@ void UcxExchangeSource::onMetadata(
     std::optional<std::string> decodeError;
     try {
       message = decodeProducerMessage(metadataMsg->data(), kMaxMetaBufSize);
-    } catch (const VeloxException& e) {
-      // what() of a VeloxException carries its context and stack trace, which
-      // do not belong in a query's error.
-      decodeError = e.message();
-    } catch (const std::exception& e) {
-      decodeError = e.what();
+    } catch (...) {
+      decodeError = exceptionMessage(std::current_exception());
     }
     if (decodeError.has_value()) {
       end(ChannelOutcome::transportError(
@@ -710,6 +738,9 @@ void UcxExchangeSource::onMetadata(
     // in onData() when creating the PackedTableWithStream.
     ptr->stream = stream;
     try {
+      common::testutil::TestValue::adjust(
+          "facebook::velox::ucx_exchange::UcxExchangeSource::allocateChunk",
+          this);
       ptr->dataBuf = std::make_unique<rmm::device_buffer>(
           ptr->metadata.dataSizeBytes,
           stream,
