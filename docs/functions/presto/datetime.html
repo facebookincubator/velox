@@ -188,8 +188,8 @@ deterministic functions return equal results:</p>
 register date-time functions with <code class="docutils literal notranslate"><span class="pre">ignoreTimeZoneLabel</span></code> set to true. The
 two settings apply the same semantic choice at different stages. The query
 configuration controls how deterministic functions render zoned timestamps.
-The registration argument selects the <code class="docutils literal notranslate"><span class="pre">at_timezone</span></code> overloads that return
-<code class="docutils literal notranslate"><span class="pre">TIMESTAMP</span></code>. Functions that inspect the stored zone label, such as
+The registration argument makes <code class="docutils literal notranslate"><span class="pre">at_timezone</span></code> return <code class="docutils literal notranslate"><span class="pre">TIMESTAMP</span></code> for
+timestamp values. Functions that inspect the stored zone label, such as
 <code class="docutils literal notranslate"><span class="pre">timezone_hour</span></code> and <code class="docutils literal notranslate"><span class="pre">timezone_minute</span></code>, are exceptions.</p>
 <p>Use the false settings only to preserve existing behavior. Functions then
 render each value using its stored zone label, and <code class="docutils literal notranslate"><span class="pre">at_timezone</span></code> returns
@@ -246,6 +246,12 @@ as the target-zone wall clock in the session zone. Times skipped by a
 daylight-saving transition move forward, and repeated times use the earlier
 instant.</p>
 <p>For <code class="docutils literal notranslate"><span class="pre">TIME</span> <span class="pre">WITH</span> <span class="pre">TIME</span> <span class="pre">ZONE</span></code>, <code class="docutils literal notranslate"><span class="pre">zone</span></code> must be a <code class="docutils literal notranslate"><span class="pre">+HH:mm</span></code> offset.</p>
+<p>In both modes, <code class="docutils literal notranslate"><span class="pre">at_timezone</span></code> follows the SQL <code class="docutils literal notranslate"><span class="pre">AT</span> <span class="pre">TIME</span> <span class="pre">ZONE</span></code> type rules:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">DATE</span></code> is rejected.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">TIME</span></code> is accepted only through a coercion to <code class="docutils literal notranslate"><span class="pre">TIME</span> <span class="pre">WITH</span> <span class="pre">TIME</span> <span class="pre">ZONE</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">zone</span></code> must be <code class="docutils literal notranslate"><span class="pre">VARCHAR</span></code>.</p></li>
+</ul>
 </dd></dl>
 
 <dl class="py function">
