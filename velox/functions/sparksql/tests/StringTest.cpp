@@ -932,6 +932,9 @@ TEST_F(StringTest, lpad) {
   EXPECT_EQ("xx\xE4yz", lpadWithPadString("\xE4yz", 3, "x"));
   EXPECT_EQ("\x80\x80xyz", lpadWithPadString("xyz", 5, "\x80"));
 
+  VELOX_ASSERT_USER_THROW(
+      lpadWithPadString("abc", 1024 * 1024 + 1, "x"), "pad size is too large");
+
   testPadWithoutPadding("lpad");
 }
 
@@ -1142,6 +1145,9 @@ TEST_F(StringTest, rpad) {
   EXPECT_EQ("a\x80", rpadWithPadString("a\x80z", 2, "x"));
   EXPECT_EQ("\xE4yzxx", rpadWithPadString("\xE4yz", 3, "x"));
   EXPECT_EQ("xyz\x80\x80", rpadWithPadString("xyz", 5, "\x80"));
+
+  VELOX_ASSERT_USER_THROW(
+      rpadWithPadString("abc", 1024 * 1024 + 1, "x"), "pad size is too large");
 
   testPadWithoutPadding("rpad");
 }

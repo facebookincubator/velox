@@ -87,11 +87,7 @@ struct PadFunctionBase {
       result.append(prefix<isAscii>(string, size));
       return;
     }
-    VELOX_USER_CHECK_LE(
-        size,
-        kMaxPaddedSize,
-        "pad size must be in the range [0..{})",
-        kMaxPaddedSize);
+    VELOX_USER_CHECK_LE(size, kMaxPaddedSize, "pad size is too large");
 
     const int64_t padChars = numChars<isAscii>(padString);
     const int64_t paddingChars = size - stringChars;
