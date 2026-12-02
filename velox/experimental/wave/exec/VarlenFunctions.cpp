@@ -34,6 +34,12 @@ constexpr int32_t kContainsNestedNull = 8;
 constexpr int32_t kMaxConcatArgs = 128;
 // Codes of the errors of map() are this plus the error of mapFromArrays().
 constexpr int32_t kMapErrorBase = 8;
+constexpr int32_t kNullMapKeyMessage = kMapErrorBase + 2;
+constexpr int32_t kDuplicateMapKeyMessage = kMapErrorBase + 3;
+constexpr int32_t kFindFirstNullMatch = 14;
+constexpr int32_t kReduceArrayTooLarge = 15;
+// Velox's default of expression.max_array_size_in_reduce.
+constexpr int32_t kMaxArraySizeInReduce = 100'000;
 
 #define STATUS_ARGS                                                 \
   "WaveShared* shared, ErrorCode& laneStatus, int32_t* errorSink, " \
@@ -150,6 +156,85 @@ std::string subscriptText(const std::string& name, int32_t zeroIndexError) {
       "}";
 }
 
+// The sum of an array, null if an element is null. Velox rewrites some
+// reduce() calls to this. One thread adds in order: a null before an
+// overflow makes null, an overflow before a null an error. A group makes
+// null for any null.
+void registerArraySumPropagateElementNull() {
+  const std::string name = "array_sum_propagate_element_null";
+  const std::string anyNull =
+      "  bool hasNull = false;\n"
+      "  for (int32_t i = group.rank(); i < a.size; i += group.size()) {\n"
+      "    hasNull |= a.isNullAt(i);\n"
+      "  }\n"
+      "  if (group.any(hasNull)) {\n"
+      "    return false;\n"
+      "  }\n";
+  for (auto& element : integralTypes()) {
+    auto metadata = givesUp(
+        withStatus(true),
+        "template <typename Group>\n"
+        "__device__ bool " +
+            name +
+            "_group(Group& group, VarlenContext& context, $R$& result, $1$ a) {\n" +
+            anyNull +
+            "  if (arraySumOverflows<$R$>(group, a, result) && group.rank() == 0) {\n"
+            "    varlenError(context, " +
+            std::to_string(kIntegerOverflowMessage) +
+            ");\n"
+            "  }\n"
+            "  return true;\n"
+            "}");
+    add(name,
+        {ARRAY(element)},
+        metadata,
+        "bool " + name +
+            "(VarlenContext& context, " STATUS_ARGS
+            ", $1$ a, $R$& result) {\n"
+            "  if (varlenGiveUp(context, a.size)) { return true; }\n"
+            "  result = 0;\n"
+            "  for (int32_t i = 0; i < a.size; ++i) {\n"
+            "    if (a.isNullAt(i)) {\n"
+            "      return false;\n"
+            "    }\n"
+            "    if (addOverflows<$R$>(result, a[i], result)) {\n"
+            "      setError(shared, laneStatus, errorSink, " +
+            std::to_string(kIntegerOverflowMessage) +
+            ");\n"
+            "      return false;\n"
+            "    }\n"
+            "  }\n"
+            "  return true;\n"
+            "}");
+  }
+  for (auto& element : floatingPointTypes()) {
+    add(name,
+        {ARRAY(element)},
+        givesUp(
+            nullable(),
+            "template <typename Group>\n"
+            "__device__ bool " +
+                name +
+                "_group(Group& group, VarlenContext& context, $R$& result, $1$ a) {\n" +
+                anyNull +
+                "  result = arraySum<$R$>(group, a);\n"
+                "  return true;\n"
+                "}"),
+        "bool " + name +
+            "(VarlenContext& context, $1$ a, $R$& result) {\n"
+            "  if (varlenGiveUp(context, a.size)) { return true; }\n"
+            "  result = 0;\n"
+            "  for (int32_t i = 0; i < a.size; ++i) {\n"
+            "    if (a.isNullAt(i)) {\n"
+            "      return false;\n"
+            "    }\n"
+            "    result += a[i];\n"
+            "  }\n"
+            "  return true;\n"
+            "}");
+  }
+}
+
 void registerArrayConsumers() {
   FunctionMetadata plain;
   addGeneric(
@@ -260,6 +345,7 @@ void registerArrayConsumers() {
             "  return result;\n"
             "}");
   }
+  registerArraySumPropagateElementNull();
   for (auto& element : floatingPointTypes()) {
     add("array_sum",
         {ARRAY(element)},
@@ -553,10 +639,307 @@ void registerAllocating() {
           "}");
 }
 
+// find_first(), find_first_index() and reduce(). reduce() runs on one
+// thread: folding has no parallel form in general.
+void registerFindFirstAndReduce() {
+  for (const auto& [name, value] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"find_first", "a[index]"}, {"find_first_index", "index + 1"}}) {
+    const auto resultType = name == "find_first" ? "$E1$" : "int64_t";
+    const std::string resultSignature = name == "find_first" ? "T" : "bigint";
+    // A null as the first match is an error in find_first().
+    const std::string nullMatch = name == "find_first"
+        ? "index >= 0 && a.isNullAt(index)"
+        : std::string("false");
+    auto metadata = givesUp(
+        nullable(),
+        std::string("template <typename Group, typename F>\n") +
+            "__device__ bool " + name +
+            "_group(Group& group, VarlenContext& context, " + resultType +
+            "& result, $1$ a, const F& f) {\n"
+            "  int32_t error;\n"
+            "  const auto index = arrayFindFirst(group, f, a, error);\n"
+            "  if (error == 0 && " +
+            nullMatch +
+            ") {\n    error = " + std::to_string(kFindFirstNullMatch) +
+            ";\n"
+            "  }\n"
+            "  if (error != 0) {\n"
+            "    if (group.rank() == 0) {\n"
+            "      lambdaGroupError(context, error);\n"
+            "    }\n"
+            "    return false;\n"
+            "  }\n"
+            "  if (index < 0) {\n"
+            "    return false;\n"
+            "  }\n"
+            "  result = " +
+            value +
+            ";\n"
+            "  return true;\n"
+            "}");
+    metadata.maySetStatus = true;
+    metadata.maySetShared = true;
+    addGeneric(
+        name,
+        signature({"T"})
+            .returnType(resultSignature)
+            .argumentType("array(T)")
+            .argumentType("function(T,boolean)")
+            .build(),
+        metadata,
+        std::string("template <typename F>\n") + "__device__ bool " + name +
+            "(VarlenContext& context, " STATUS_ARGS ", $1$ a, const F& f, " +
+            resultType +
+            "& result) {\n"
+            "  if (varlenGiveUp(context, a.size * F::kCost)) { return true; }\n"
+            "  int32_t error;\n"
+            "  const auto index = arrayFindFirst(ThreadGroup(), f, a, error);\n"
+            "  if (error == 0 && " +
+            nullMatch +
+            ") {\n    error = " + std::to_string(kFindFirstNullMatch) +
+            ";\n"
+            "  }\n"
+            "  if (error != 0) {\n"
+            "    lambdaError(context, shared, laneStatus, errorSink, error);\n"
+            "    return false;\n"
+            "  }\n"
+            "  if (index < 0) {\n"
+            "    return false;\n"
+            "  }\n"
+            "  result = " +
+            value +
+            ";\n"
+            "  return true;\n"
+            "}");
+  }
+  auto reduce = withStatus(true);
+  reduce.nullableArguments = {1};
+  addGeneric(
+      "reduce",
+      signature({"T", "S", "O"})
+          .returnType("O")
+          .argumentType("array(T)")
+          .argumentType("S")
+          .argumentType("function(S,T,S)")
+          .argumentType("function(S,O)")
+          .build(),
+      reduce,
+      // The size limit fails the query also under TRY, as in Velox.
+      "template <typename F, typename G>\n"
+      "__device__ bool reduce(" STATUS_ARGS
+      ", $1$ a, $2$ initial, bool initialNull, const F& f, const G& g, $R$& result) {\n"
+      "  if (a.size >= " +
+          std::to_string(kMaxArraySizeInReduce) +
+          ") {\n"
+          // In a lambda there is no WaveShared and the error is the
+          // element's.
+          "    setError(shared, laneStatus, shared ? nullptr : errorSink, " +
+          std::to_string(kReduceArrayTooLarge) +
+          ");\n"
+          "    return false;\n"
+          "  }\n"
+          "  int32_t error;\n"
+          "  const bool notNull = arrayReduce(f, g, a, initial, initialNull, result, error);\n"
+          "  if (error == kLambdaNoSpaceError) {\n"
+          "    laneStatus = ErrorCode::kInsufficientMemory;\n"
+          "  } else if (error != 0) {\n"
+          "    setError(shared, laneStatus, errorSink, error);\n"
+          "  }\n"
+          "  return notNull;\n"
+          "}");
+}
+
+// Functions with a lambda argument. They are templates over the functor of
+// the lambda, see LambdaGen.cpp. The work of a row is the number of elements
+// times the cost of the lambda.
+void registerLambdaFunctions() {
+  auto withLambda = [](FunctionMetadata metadata, std::string parallelText) {
+    metadata = givesUp(std::move(metadata), std::move(parallelText));
+    metadata.maySetStatus = true;
+    metadata.maySetShared = true;
+    return metadata;
+  };
+  // A function that allocates its result by calling 'device' with the
+  // inputs 'params' (named a and b) and the functor. 'resultType' is the
+  // result in the thread variant: one that depends on the lambda's result
+  // comes from the functor, since keys that differ only in the lambda's
+  // types have the same template. 'extraArgs' come after the inputs.
+  auto addAllocating = [&](const std::string& name,
+                           exec::FunctionSignaturePtr signature,
+                           const std::string& device,
+                           const std::string& params,
+                           const std::string& args,
+                           const std::string& work,
+                           const std::string& resultType,
+                           const std::string& extraArgs = "") {
+    addGeneric(
+        name,
+        std::move(signature),
+        withLambda(
+            allocating(16),
+            "template <typename Group, typename F>\n"
+            "__device__ bool " +
+                name +
+                "_group(Group& group, VarlenContext& context, $R$& result, " +
+                params +
+                ", const F& f) {\n"
+                "  int32_t error;\n"
+                "  if (!" +
+                device + "(group, context, f, " + args + ", result" +
+                extraArgs +
+                ", error) && error != 0 &&\n"
+                "      group.rank() == 0) {\n"
+                "    lambdaGroupError(context, error);\n"
+                "  }\n"
+                "  return true;\n"
+                "}"),
+        "template <typename F>\n"
+        "__device__ " +
+            resultType + " " + name +
+            "(VarlenContext& context, " STATUS_ARGS ", " + params +
+            ", const F& f) {\n"
+            "  " +
+            resultType +
+            " result{nullptr, 0, 0};\n"
+            "  if (varlenGiveUp(context, " +
+            work +
+            ")) { return result; }\n"
+            "  int32_t error;\n"
+            "  if (!" +
+            device + "(ThreadGroup(), context, f, " + args + ", result" +
+            extraArgs +
+            ", error) && error != 0) {\n"
+            "    lambdaError(context, shared, laneStatus, errorSink, error);\n"
+            "  }\n"
+            "  return result;\n"
+            "}");
+  };
+  addAllocating(
+      "transform",
+      signature({"T", "U"})
+          .returnType("array(U)")
+          .argumentType("array(T)")
+          .argumentType("function(T,U)")
+          .build(),
+      "arrayTransform",
+      "$1$ a",
+      "a",
+      "a.size * F::kCost",
+      "ArrayView<typename F::Result>");
+  addAllocating(
+      "filter",
+      signature({"T"})
+          .returnType("array(T)")
+          .argumentType("array(T)")
+          .argumentType("function(T,boolean)")
+          .build(),
+      "arrayFilter",
+      "$1$ a",
+      "a",
+      "a.size * F::kCost",
+      "$R$");
+  addAllocating(
+      "zip_with",
+      signature({"T", "U", "W"})
+          .returnType("array(W)")
+          .argumentType("array(T)")
+          .argumentType("array(U)")
+          .argumentType("function(T,U,W)")
+          .build(),
+      "arrayZipWith",
+      "$1$ a, $2$ b",
+      "a, b",
+      "(a.size > b.size ? a.size : b.size) * F::kCost",
+      "ArrayView<typename F::Result>");
+  addAllocating(
+      "map_filter",
+      signature({"K", "V"})
+          .returnType("map(K,V)")
+          .argumentType("map(K,V)")
+          .argumentType("function(K,V,boolean)")
+          .build(),
+      "mapFilter",
+      "$1$ a",
+      "a",
+      "a.size * F::kCost",
+      "$R$");
+  addAllocating(
+      "transform_values",
+      signature({"K", "V", "W"})
+          .returnType("map(K,W)")
+          .argumentType("map(K,V)")
+          .argumentType("function(K,V,W)")
+          .build(),
+      "mapTransformValues",
+      "$1$ a",
+      "a",
+      "a.size * F::kCost",
+      "MapView<$E1$, typename F::Result>");
+  addAllocating(
+      "transform_keys",
+      signature({"K1", "K2", "V"})
+          .returnType("map(K2,V)")
+          .argumentType("map(K1,V)")
+          .argumentType("function(K1,V,K2)")
+          .build(),
+      "mapTransformKeys",
+      "$1$ a",
+      "a",
+      "mapTransformKeysWork(a, F::kCost)",
+      "MapView<typename F::Result, $V1$>",
+      fmt::format(", {}, {}", kNullMapKeyMessage, kDuplicateMapKeyMessage));
+  for (const auto& [name, flags] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"any_match", "false, true"},
+           {"all_match", "true, false"},
+           {"none_match", "true, true"}}) {
+    addGeneric(
+        name,
+        signature({"T"})
+            .returnType("boolean")
+            .argumentType("array(T)")
+            .argumentType("function(T,boolean)")
+            .build(),
+        withLambda(
+            nullable(),
+            "template <typename Group, typename F>\n"
+            "__device__ bool " +
+                name +
+                "_group(Group& group, VarlenContext& context, bool& result, $1$ a, const F& f) {\n"
+                "  int32_t error;\n"
+                "  const bool notNull = arrayMatch<" +
+                flags +
+                ">(group, f, a, result, error);\n"
+                "  if (error != 0 && group.rank() == 0) {\n"
+                "    lambdaGroupError(context, error);\n"
+                "  }\n"
+                "  return notNull;\n"
+                "}"),
+        "template <typename F>\n"
+        "__device__ bool " +
+            name +
+            "(VarlenContext& context, " STATUS_ARGS
+            ", $1$ a, const F& f, bool& result) {\n"
+            "  if (varlenGiveUp(context, a.size * F::kCost)) { return true; }\n"
+            "  int32_t error;\n"
+            "  const bool notNull = arrayMatch<" +
+            flags +
+            ">(ThreadGroup(), f, a, result, error);\n"
+            "  if (error != 0) {\n"
+            "    lambdaError(context, shared, laneStatus, errorSink, error);\n"
+            "  }\n"
+            "  return notNull;\n"
+            "}");
+  }
+  registerFindFirstAndReduce();
+}
+
 } // namespace
 
 void registerVarlenFunctions() {
   registerAllocating();
+  registerLambdaFunctions();
   registerArrayConsumers();
   registerMapConsumers();
   registerViews();
@@ -578,9 +961,16 @@ void registerVarlenFunctions() {
       "contains does not support arrays with elements that contain null");
   waveRegistry().registerMessage(
       kMapErrorBase + 1, "Key and value arrays must be the same length");
-  waveRegistry().registerMessage(kMapErrorBase + 2, "map key cannot be null");
+  waveRegistry().registerMessage(kNullMapKeyMessage, "map key cannot be null");
   waveRegistry().registerMessage(
-      kMapErrorBase + 3, "Duplicate map keys are not allowed");
+      kDuplicateMapKeyMessage, "Duplicate map keys are not allowed");
+  waveRegistry().registerMessage(
+      kFindFirstNullMatch, "find_first found NULL as the first match");
+  waveRegistry().registerMessage(
+      kReduceArrayTooLarge,
+      fmt::format(
+          "Reduce lambda function doesn't support arrays with more than {} elements",
+          kMaxArraySizeInReduce));
 }
 
 } // namespace facebook::velox::wave

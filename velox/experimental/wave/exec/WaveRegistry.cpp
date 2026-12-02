@@ -109,6 +109,10 @@ std::string substituteTypes(
   text = replaceAll(text, "$R$", cudaTypeName(*returnType));
   text = substituteChildTypes(text, "R", *returnType);
   for (auto i = 0; i < key.types.size(); ++i) {
+    // A lambda argument is a template parameter of the function.
+    if (key.types[i]->kind() == TypeKind::FUNCTION) {
+      continue;
+    }
     text = replaceAll(
         text, fmt::format("${}$", i + 1), cudaTypeName(*key.types[i]));
     text = substituteChildTypes(text, std::to_string(i + 1), *key.types[i]);

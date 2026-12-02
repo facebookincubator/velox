@@ -222,6 +222,10 @@ struct NullCheck : public KernelStep {
   AbstractOperand* result;
   int32_t label;
   int32_t endIdx{-1};
+
+  // Arguments whose kept errors stand even if another argument is null, as
+  // for a function that Velox does not mark default null, e.g. reduce().
+  std::vector<AbstractOperand*> keptErrors;
 };
 
 struct EndNullCheck : public KernelStep {
@@ -237,6 +241,9 @@ struct EndNullCheck : public KernelStep {
 
   AbstractOperand* result;
   int32_t label;
+
+  // True if the NullCheck has 'keptErrors'.
+  bool keepArgumentErrors{false};
 };
 
 /// Starts the code of the expression under a TRY. The Compute of the TRY
@@ -1120,6 +1127,38 @@ class CompileState {
 
   std::string literalText(const AbstractOperand& op);
 
+  /// Emits loads of the captures of the lambdas of 'op' and of its nullable
+  /// arguments that are not in registers, with their nulls, for the call of
+  /// 'op' only.
+  void loadNullableInputs(
+      const AbstractOperand& op,
+      const FunctionMetadata& metadata);
+
+  /// Returns the text of the value of 'op' followed by its null flag, from
+  /// registers, or from memory at row 'row' if 'row' is not empty.
+  std::string valueAndNull(const AbstractOperand& op, const std::string& row);
+
+  /// Returns the text of an instance of the functor of 'lambda', an argument
+  /// of 'op', e.g. "Lambda3{r5, isRegisterNull(nulls0, 5)}". The captures
+  /// come from registers, or from memory at row 'row' if 'row' is not
+  /// empty. Defines the functor in the module on first use.
+  std::string lambdaInstance(
+      const AbstractOperand& op,
+      const LambdaArg& lambda,
+      const std::string& row = "");
+
+  /// Returns the name of the functor type of 'lambda', defining it in the
+  /// module on first use. See LambdaGen.cpp.
+  std::string lambdaFunctor(const exec::LambdaExpr& lambda);
+
+  /// The calls that allocate in the body of the functor 'functor', including
+  /// nested lambdas, in the order of their allocators.
+  const std::vector<LambdaAllocation>& functorAllocations(
+      const std::string& functor) const;
+
+  /// Sets AbstractOperand::lambdaAllocations of 'op' from its lambdas.
+  void setLambdaAllocations(AbstractOperand& op);
+
   /// The box being generated.
   const KernelBox& currentBox() const {
     return *currentBox_;
@@ -1167,6 +1206,10 @@ class CompileState {
   /// True if a call in the current null check defers its errors.
   bool regionDefersErrors() const {
     return regionDefersErrors_;
+  }
+
+  void setRegionDefersErrors() {
+    regionDefersErrors_ = true;
   }
 
   /// True if 'op' may be poisoned: computed in the current null check from a
@@ -1433,6 +1476,13 @@ class CompileState {
   // SwitchSteps and the Compute of the result.
   void placeConditional(PipelineCandidate& candidate, AbstractOperand* op);
 
+  // Places 'op', whose Expr does not propagate nulls, e.g. a call with a
+  // lambda or a conditional argument: the arguments, then a null check of
+  // the arguments and the call.
+  void placeCheckingArguments(
+      PipelineCandidate& candidate,
+      AbstractOperand* op);
+
   // Places the unplaced TRYs under 'op' before the null check of 'op', so
   // that the check sees the nulls they make. A TRY does not propagate the
   // nulls of the expression under it, so it cannot be inside the check.
@@ -1534,6 +1584,24 @@ class CompileState {
 
   // Deduplicates declareNamed().
   folly::F14FastSet<std::string> namedDeclares_;
+
+  // The deferred error wrapper of an operand that is an argument of a call
+  // whose Expr does not propagate nulls, see exprToOperand().
+  folly::F14FastMap<AbstractOperand*, AbstractOperand*> argumentWrappers_;
+
+  // Texts of the function templates defined in the module being generated.
+  folly::F14FastSet<std::string> templateDefinitions_;
+
+  // Names of the lambda functors defined in the module being generated.
+  folly::F14FastMap<const exec::LambdaExpr*, std::string> lambdaFunctors_;
+
+  // The allocating calls of each functor in 'lambdaFunctors_', see
+  // functorAllocations().
+  folly::F14FastMap<std::string, std::vector<LambdaAllocation>>
+      functorAllocations_;
+
+  // Counter for names of lambda functors.
+  int32_t lambdaCounter_{0};
 
   // Text of the #include section for the generated kernel.
   std::stringstream includeText_;
@@ -1675,6 +1743,18 @@ class CompileState {
 };
 
 void registerWaveFunctions();
+
+/// True if input 'inputIdx' of a call with the lambda arguments 'lambdas' is
+/// an argument that the function takes with its null flag, see
+/// FunctionMetadata::nullableArguments.
+bool isNullableArgument(
+    const FunctionMetadata& metadata,
+    const std::vector<LambdaArg>& lambdas,
+    int32_t inputIdx);
+
+/// Cost of the body of 'lambda' for one element, comparable to
+/// FunctionMetadata::cost.
+int32_t lambdaCost(const exec::LambdaExpr& lambda);
 
 /// Registers functions over strings, arrays and maps.
 void registerVarlenFunctions();

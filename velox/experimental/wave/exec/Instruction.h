@@ -28,6 +28,10 @@ namespace facebook::velox::exec {
 class HashJoinBridge;
 }
 
+namespace facebook::velox::exec {
+class LambdaExpr;
+}
+
 namespace facebook::velox::wave {
 /// Abstract representation of Wave instructions. These translate to a kernel
 /// right before execution.
@@ -36,6 +40,27 @@ template <typename T, typename U>
 T addBytes(U* p, int32_t bytes) {
   return reinterpret_cast<T>(reinterpret_cast<uintptr_t>(p) + bytes);
 }
+
+/// A lambda argument of a call, e.g. x -> x + c1 in transform(c0, x -> x +
+/// c1).
+struct LambdaArg {
+  const exec::LambdaExpr* lambda;
+  // Position of the lambda in the inputs of the call's Expr.
+  int32_t argIdx;
+  // The captured columns are 'numCaptures' inputs of the call's operand from
+  // 'firstCapture', in the order of LambdaExpr::captures().
+  int32_t firstCapture;
+  int32_t numCaptures;
+};
+
+/// A call that allocates in the body of a lambda of an operand, see
+/// LambdaGen.cpp. The result vector of the operand gets 'levels'
+/// allocators for 'type' for it.
+struct LambdaAllocation {
+  TypePtr type;
+  int32_t levels;
+  int32_t unitsPerRow;
+};
 
 /// Kind of conditional whose result an AbstractOperand is. The inputs after
 /// the first are computed only for the rows that the inputs before them leave
@@ -113,10 +138,14 @@ struct AbstractOperand {
   /// Corresponding Expr. Needs to be set if inlinable.
   const exec::Expr* expr{nullptr};
 
-  // 1:1 to inputs of 'expr'. The same Expr will be different trees of
+  // 1:1 to inputs of 'expr' that are not lambdas, followed by the captures
+  // of the lambdas, see 'lambdas'. The same Expr will be different trees of
   // AbstractOperand if these are in different conditional
   // branches. Dedupping CSEs is only for non-conditionally executed.
   std::vector<AbstractOperand*> inputs;
+
+  // The lambda arguments of 'expr', in argument order.
+  std::vector<LambdaArg> lambdas;
 
   // True if value must be stored in memory, e.g. accessed in different kernel
   // or if operand of retriable.
@@ -139,6 +168,15 @@ struct AbstractOperand {
 
   // Number of levels the function allocates, see WaveVector::prepareVarlen.
   int32_t varlenLevels{1};
+
+  // True if the body of a lambda argument calls a function that allocates.
+  // The operand is then retriable and allocates, also if the function itself
+  // does not.
+  bool lambdaAllocates{false};
+
+  // The calls that allocate in the bodies of 'lambdas', in the order of the
+  // lambdas and of their call sites. Set by code generation.
+  std::vector<LambdaAllocation> lambdaAllocations;
 
   // True for the result of TRY. 'inputs' has the expression under TRY. An
   // error in that expression makes the row null instead of failing the query.

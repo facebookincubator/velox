@@ -537,7 +537,7 @@ __device__ int64_t
 bumpGroup(const Group& group, VarlenContext& context, int32_t size) {
   int64_t start = 0;
   if (group.rank() == 0) {
-    start = varlenBump(context.result->varlen, size);
+    start = varlenBump(context.allocator(), size);
     if (start < 0) {
       varlenNoSpace(context);
     }
@@ -557,7 +557,7 @@ __device__ bool allocateArrayGroup(
   if (start < 0) {
     return false;
   }
-  result.elements = context.result->varlen->installment;
+  result.elements = context.allocator()->installment;
   result.offset = static_cast<int32_t>(start);
   result.size = size;
   return true;
@@ -575,7 +575,7 @@ __device__ bool allocateMapGroup(
   if (start < 0) {
     return false;
   }
-  result.keys = context.result->varlen->installment;
+  result.keys = context.allocator()->installment;
   result.offset = static_cast<int32_t>(start);
   result.size = size;
   return true;
@@ -885,7 +885,7 @@ __device__ bool arrayCombinations(
     int32_t k,
     ArrayView<ArrayView<T>>& result,
     int32_t& error) {
-  auto* allocator = context.result->varlen;
+  auto* allocator = context.allocator();
   result = ArrayView<ArrayView<T>>{allocator->installment, 0, 0};
   error = 0;
   if (k < 0) {
@@ -996,6 +996,559 @@ __device__ inline StringView reverseString(
     i += charSize;
   }
   return makeStringView(out, size);
+}
+
+/// Outcomes of a lambda for one element, see LambdaGen.cpp. kLambdaNoSpace
+/// is a failed allocation in the body. The function then fails with
+/// kLambdaNoSpaceError and the row is retried after adding space.
+constexpr int8_t kLambdaNotNull = 0;
+constexpr int8_t kLambdaNull = 1;
+constexpr int8_t kLambdaError = 2;
+constexpr int8_t kLambdaNoSpace = 3;
+
+/// 'error' of a function with a lambda whose body did not get space.
+constexpr int32_t kLambdaNoSpaceError = -1;
+
+/// Reports 'error' of a function with a lambda in a parallel kernel for rows
+/// given up on.
+__device__ inline void lambdaGroupError(VarlenContext& context, int32_t error) {
+  if (error == kLambdaNoSpaceError) {
+    varlenNoSpace(context);
+  } else {
+    varlenError(context, error);
+  }
+}
+
+/// Reports 'error' of a function with a lambda on one thread. The status
+/// arguments are as for setError(). Generated kernels include WaveCore.cuh
+/// first.
+__device__ inline void lambdaError(
+    VarlenContext& context,
+    WaveShared* shared,
+    ErrorCode& laneStatus,
+    int32_t* errorSink,
+    int32_t error) {
+  if (error == kLambdaNoSpaceError) {
+    varlenNoSpace(context);
+  } else {
+    setError(shared, laneStatus, errorSink, error);
+  }
+}
+
+/// The allocator of call site 'site' of a lambda body, counted from 'first'.
+/// See VarlenAllocator::body.
+__device__ inline VarlenAllocator* bodyAllocator(
+    VarlenAllocator* first,
+    int32_t site) {
+  for (int32_t i = 0; i < site; ++i) {
+    first = first->body;
+  }
+  return first;
+}
+
+/// Key of an error of element 'index' with message 'error'. The smallest key
+/// is of the lowest element.
+__device__ inline int64_t elementErrorKey(int32_t index, int32_t error) {
+  return (static_cast<int64_t>(index) << 32) | static_cast<uint32_t>(error);
+}
+
+constexpr int64_t kNoElementError = 0x7fffffffffffffffLL;
+
+/// 'f' applied to each element of 'array'. Returns false and sets 'error' to
+/// the message of the lowest element with an error, or returns false with
+/// 'error' 0 if there is no space.
+template <typename Group, typename F, typename T, typename U>
+__device__ bool arrayTransform(
+    const Group& group,
+    VarlenContext& context,
+    const F& f,
+    const ArrayView<T>& array,
+    ArrayView<U>& result,
+    int32_t& error) {
+  error = 0;
+  if (!allocateArrayGroup(group, context, array.size, result)) {
+    return false;
+  }
+  auto* elements = const_cast<Operand*>(result.elements);
+  int64_t firstError = kNoElementError;
+  bool noSpace = false;
+  for (int32_t i = group.rank(); i < array.size; i += group.size()) {
+    U value;
+    int32_t elementError = 0;
+    const auto outcome = f(array[i], array.isNullAt(i), value, elementError);
+    if (outcome == kLambdaNoSpace) {
+      noSpace = true;
+      break;
+    }
+    if (outcome == kLambdaError) {
+      firstError = elementErrorKey(i, elementError);
+      // Later elements of the rank have higher indices.
+      break;
+    }
+    const auto row = result.offset + i;
+    if (outcome == kLambdaNull) {
+      elements->nulls[row] = kNull;
+    } else {
+      elements->nulls[row] = kNotNull;
+      StoreAt<U>::put(elements, row, value);
+    }
+  }
+  if (group.any(noSpace)) {
+    error = kLambdaNoSpaceError;
+    return false;
+  }
+  firstError = group.min(firstError);
+  if (firstError != kNoElementError) {
+    error = static_cast<int32_t>(firstError & 0xffffffff);
+    return false;
+  }
+  return true;
+}
+
+/// The elements of 'array' for which 'f' is true, in order. Returns false as
+/// arrayTransform().
+template <typename Group, typename F, typename T>
+__device__ bool arrayFilter(
+    const Group& group,
+    VarlenContext& context,
+    const F& f,
+    const ArrayView<T>& array,
+    ArrayView<T>& result,
+    int32_t& error) {
+  error = 0;
+  // Space for all elements. The ones not kept are wasted.
+  if (!allocateArrayGroup(group, context, array.size, result)) {
+    return false;
+  }
+  int64_t firstError = kNoElementError;
+  bool noSpace = false;
+  int32_t numKept = 0;
+  // All ranks take part in each round for the positions of the kept
+  // elements.
+  for (int32_t base = 0; base < array.size; base += group.size()) {
+    const int32_t i = base + group.rank();
+    bool keep = false;
+    if (i < array.size && firstError == kNoElementError && !noSpace) {
+      bool flag;
+      int32_t elementError = 0;
+      const auto outcome = f(array[i], array.isNullAt(i), flag, elementError);
+      if (outcome == kLambdaNoSpace) {
+        noSpace = true;
+      } else if (outcome == kLambdaError) {
+        firstError = elementErrorKey(i, elementError);
+      }
+      keep = outcome == kLambdaNotNull && flag;
+    }
+    int32_t total;
+    const auto position = group.exclusiveSum(keep ? 1 : 0, total);
+    if (keep) {
+      copyElement(array, i, result, numKept + position);
+    }
+    numKept += total;
+  }
+  if (group.any(noSpace)) {
+    error = kLambdaNoSpaceError;
+    return false;
+  }
+  firstError = group.min(firstError);
+  if (firstError != kNoElementError) {
+    error = static_cast<int32_t>(firstError & 0xffffffff);
+    return false;
+  }
+  result.size = numKept;
+  return true;
+}
+
+/// any_match (kInitial false, kDecider true), all_match (true, false) and
+/// none_match (true, true): an element for which 'f' is kDecider makes the
+/// result !kInitial, also if other elements have errors. Else an error makes
+/// the result an error with the message of the highest element with one, as
+/// Velox, and returns false with 'error' set. Else a null makes the result
+/// null and returns false.
+template <bool kInitial, bool kDecider, typename Group, typename F, typename T>
+__device__ bool arrayMatch(
+    const Group& group,
+    const F& f,
+    const ArrayView<T>& array,
+    bool& result,
+    int32_t& error) {
+  error = 0;
+  bool decided = false;
+  bool hasNull = false;
+  bool noSpace = false;
+  int64_t lastError = -1;
+  for (int32_t i = group.rank(); i < array.size; i += group.size()) {
+    bool flag;
+    int32_t elementError = 0;
+    const auto outcome = f(array[i], array.isNullAt(i), flag, elementError);
+    if (outcome == kLambdaNoSpace) {
+      // An element that decides still decides.
+      noSpace = true;
+    } else if (outcome == kLambdaError) {
+      lastError = elementErrorKey(i, elementError);
+    } else if (outcome == kLambdaNull) {
+      hasNull = true;
+    } else if (flag == kDecider) {
+      decided = true;
+      break;
+    }
+  }
+  if (group.any(decided)) {
+    result = !kInitial;
+    return true;
+  }
+  if (group.any(noSpace)) {
+    error = kLambdaNoSpaceError;
+    return false;
+  }
+  lastError = group.max(lastError);
+  if (lastError >= 0) {
+    error = static_cast<int32_t>(lastError & 0xffffffff);
+    return false;
+  }
+  if (group.any(hasNull)) {
+    return false;
+  }
+  result = kInitial;
+  return true;
+}
+
+/// Returns the index of the first element of 'array' for which 'f' is true,
+/// -1 if none. Returns -1 and sets 'error' to the message of an error in an
+/// element before the first match, as Velox.
+template <typename Group, typename F, typename T>
+__device__ int32_t arrayFindFirst(
+    const Group& group,
+    const F& f,
+    const ArrayView<T>& array,
+    int32_t& error) {
+  error = 0;
+  int64_t firstMatch = kNoElementError;
+  int64_t firstError = kNoElementError;
+  int64_t firstNoSpace = kNoElementError;
+  // Later elements of a rank have higher indices, so a rank stops at its
+  // first match, error or failed allocation.
+  for (int32_t i = group.rank(); i < array.size; i += group.size()) {
+    bool flag;
+    int32_t elementError = 0;
+    const auto outcome = f(array[i], array.isNullAt(i), flag, elementError);
+    if (outcome == kLambdaNoSpace) {
+      firstNoSpace = elementErrorKey(i, 0);
+      break;
+    }
+    if (outcome == kLambdaError) {
+      firstError = elementErrorKey(i, elementError);
+      break;
+    }
+    if (outcome == kLambdaNotNull && flag) {
+      firstMatch = elementErrorKey(i, 0);
+      break;
+    }
+  }
+  firstMatch = group.min(firstMatch);
+  firstError = group.min(firstError);
+  firstNoSpace = group.min(firstNoSpace);
+  if (firstNoSpace < firstMatch && firstNoSpace < firstError) {
+    error = kLambdaNoSpaceError;
+    return -1;
+  }
+  if (firstError < firstMatch) {
+    error = static_cast<int32_t>(firstError & 0xffffffff);
+    return -1;
+  }
+  return firstMatch == kNoElementError ? -1
+                                       : static_cast<int32_t>(firstMatch >> 32);
+}
+
+/// Folds the elements of 'array' into 'state' with 'f' and applies 'g' to the
+/// final state, as reduce() in Velox. A null state is passed on to 'f' and
+/// 'g'. Returns false for a null result. Returns false and sets 'error' if
+/// 'f' or 'g' has an error.
+template <typename F, typename G, typename T, typename S, typename R>
+__device__ bool arrayReduce(
+    const F& f,
+    const G& g,
+    const ArrayView<T>& array,
+    S state,
+    bool stateNull,
+    R& result,
+    int32_t& error) {
+  error = 0;
+  for (int32_t i = 0; i < array.size; ++i) {
+    S next;
+    const auto outcome =
+        f(state, stateNull, array[i], array.isNullAt(i), next, error);
+    if (outcome == kLambdaNoSpace) {
+      error = kLambdaNoSpaceError;
+      return false;
+    }
+    if (outcome == kLambdaError) {
+      return false;
+    }
+    stateNull = outcome == kLambdaNull;
+    state = next;
+  }
+  const auto outcome = g(state, stateNull, result, error);
+  if (outcome == kLambdaNoSpace) {
+    error = kLambdaNoSpaceError;
+    return false;
+  }
+  return outcome == kLambdaNotNull;
+}
+
+/// 'f' applied to the key and value of each entry of 'map': the keys of 'map'
+/// with new values. Returns false as arrayTransform().
+template <typename Group, typename F, typename K, typename V, typename V2>
+__device__ bool mapTransformValues(
+    const Group& group,
+    VarlenContext& context,
+    const F& f,
+    const MapView<K, V>& map,
+    MapView<K, V2>& result,
+    int32_t& error) {
+  error = 0;
+  if (!allocateMapGroup(group, context, map.size, result)) {
+    return false;
+  }
+  auto* toKeys = const_cast<Operand*>(result.keys);
+  int64_t firstError = kNoElementError;
+  bool noSpace = false;
+  for (int32_t i = group.rank(); i < map.size; i += group.size()) {
+    V2 value;
+    int32_t elementError = 0;
+    const auto outcome =
+        f(map.keyAt(i),
+          false,
+          map.valueAt(i),
+          map.isValueNullAt(i),
+          value,
+          elementError);
+    if (outcome == kLambdaNoSpace) {
+      noSpace = true;
+      break;
+    }
+    if (outcome == kLambdaError) {
+      firstError = elementErrorKey(i, elementError);
+      break;
+    }
+    const auto row = result.offset + i;
+    CopyValue<K>::copy(map.keys, map.offset + i, toKeys, row);
+    if (outcome == kLambdaNull) {
+      toKeys[1].nulls[row] = kNull;
+    } else {
+      toKeys[1].nulls[row] = kNotNull;
+      StoreAt<V2>::put(toKeys + 1, row, value);
+    }
+  }
+  if (group.any(noSpace)) {
+    error = kLambdaNoSpaceError;
+    return false;
+  }
+  firstError = group.min(firstError);
+  if (firstError != kNoElementError) {
+    error = static_cast<int32_t>(firstError & 0xffffffff);
+    return false;
+  }
+  return true;
+}
+
+/// Work of transform_keys(): the lambda and comparing each pair of new keys.
+template <typename K, typename V>
+__device__ int64_t
+mapTransformKeysWork(const MapView<K, V>& map, int64_t lambdaCost) {
+  return map.size * lambdaCost + static_cast<int64_t>(map.size) * map.size / 2;
+}
+
+/// 'f' applied to the key and value of each entry of 'map': new keys with
+/// the values of 'map'. Returns false as arrayTransform(). After errors of
+/// 'f', a null key is the error 'nullKeyError' and a repeated key
+/// 'duplicateKeyError', as Velox.
+template <typename Group, typename F, typename K, typename V, typename K2>
+__device__ bool mapTransformKeys(
+    const Group& group,
+    VarlenContext& context,
+    const F& f,
+    const MapView<K, V>& map,
+    MapView<K2, V>& result,
+    int32_t nullKeyError,
+    int32_t duplicateKeyError,
+    int32_t& error) {
+  error = 0;
+  if (!allocateMapGroup(group, context, map.size, result)) {
+    return false;
+  }
+  auto* toKeys = const_cast<Operand*>(result.keys);
+  int64_t firstError = kNoElementError;
+  bool nullKey = false;
+  bool noSpace = false;
+  for (int32_t i = group.rank(); i < map.size; i += group.size()) {
+    K2 key;
+    int32_t elementError = 0;
+    const auto outcome =
+        f(map.keyAt(i),
+          false,
+          map.valueAt(i),
+          map.isValueNullAt(i),
+          key,
+          elementError);
+    if (outcome == kLambdaNoSpace) {
+      noSpace = true;
+      break;
+    }
+    if (outcome == kLambdaError) {
+      firstError = elementErrorKey(i, elementError);
+      break;
+    }
+    nullKey |= outcome == kLambdaNull;
+    const auto row = result.offset + i;
+    toKeys->nulls[row] = kNotNull;
+    StoreAt<K2>::put(toKeys, row, key);
+    CopyValue<V>::copy(map.keys + 1, map.offset + i, toKeys + 1, row);
+  }
+  if (group.any(noSpace)) {
+    error = kLambdaNoSpaceError;
+    return false;
+  }
+  firstError = group.min(firstError);
+  if (firstError != kNoElementError) {
+    error = static_cast<int32_t>(firstError & 0xffffffff);
+    return false;
+  }
+  if (group.any(nullKey)) {
+    error = nullKeyError;
+    return false;
+  }
+  group.sync();
+  bool duplicate = false;
+  for (int32_t i = group.rank(); i < map.size; i += group.size()) {
+    const K2 key = result.keyAt(i);
+    for (int32_t j = 0; j < i && !duplicate; ++j) {
+      duplicate = ValueEquals<K2>::equals(result.keyAt(j), key) == kEqual;
+    }
+  }
+  if (group.any(duplicate)) {
+    error = duplicateKeyError;
+    return false;
+  }
+  return true;
+}
+
+/// The entries of 'map' for which 'f' is true, in order. Returns false as
+/// arrayTransform().
+template <typename Group, typename F, typename K, typename V>
+__device__ bool mapFilter(
+    const Group& group,
+    VarlenContext& context,
+    const F& f,
+    const MapView<K, V>& map,
+    MapView<K, V>& result,
+    int32_t& error) {
+  error = 0;
+  if (!allocateMapGroup(group, context, map.size, result)) {
+    return false;
+  }
+  int64_t firstError = kNoElementError;
+  bool noSpace = false;
+  int32_t numKept = 0;
+  for (int32_t base = 0; base < map.size; base += group.size()) {
+    const int32_t i = base + group.rank();
+    bool keep = false;
+    if (i < map.size && firstError == kNoElementError && !noSpace) {
+      bool flag;
+      int32_t elementError = 0;
+      const auto outcome =
+          f(map.keyAt(i),
+            false,
+            map.valueAt(i),
+            map.isValueNullAt(i),
+            flag,
+            elementError);
+      if (outcome == kLambdaNoSpace) {
+        noSpace = true;
+      } else if (outcome == kLambdaError) {
+        firstError = elementErrorKey(i, elementError);
+      }
+      keep = outcome == kLambdaNotNull && flag;
+    }
+    int32_t total;
+    const auto position = group.exclusiveSum(keep ? 1 : 0, total);
+    if (keep) {
+      copyEntry(map, i, map, i, result, numKept + position);
+    }
+    numKept += total;
+  }
+  if (group.any(noSpace)) {
+    error = kLambdaNoSpaceError;
+    return false;
+  }
+  firstError = group.min(firstError);
+  if (firstError != kNoElementError) {
+    error = static_cast<int32_t>(firstError & 0xffffffff);
+    return false;
+  }
+  result.size = numKept;
+  return true;
+}
+
+/// 'f' applied to the elements of 'left' and 'right' at each position. The
+/// shorter array is padded with nulls. Returns false as arrayTransform().
+template <typename Group, typename F, typename T, typename U, typename R>
+__device__ bool arrayZipWith(
+    const Group& group,
+    VarlenContext& context,
+    const F& f,
+    const ArrayView<T>& left,
+    const ArrayView<U>& right,
+    ArrayView<R>& result,
+    int32_t& error) {
+  error = 0;
+  const int32_t size = left.size > right.size ? left.size : right.size;
+  if (!allocateArrayGroup(group, context, size, result)) {
+    return false;
+  }
+  auto* elements = const_cast<Operand*>(result.elements);
+  int64_t firstError = kNoElementError;
+  bool noSpace = false;
+  for (int32_t i = group.rank(); i < size; i += group.size()) {
+    T x{};
+    U y{};
+    const bool xNull = i >= left.size || left.isNullAt(i);
+    const bool yNull = i >= right.size || right.isNullAt(i);
+    if (i < left.size) {
+      x = left[i];
+    }
+    if (i < right.size) {
+      y = right[i];
+    }
+    R value;
+    int32_t elementError = 0;
+    const auto outcome = f(x, xNull, y, yNull, value, elementError);
+    if (outcome == kLambdaNoSpace) {
+      noSpace = true;
+      break;
+    }
+    if (outcome == kLambdaError) {
+      firstError = elementErrorKey(i, elementError);
+      break;
+    }
+    const auto row = result.offset + i;
+    if (outcome == kLambdaNull) {
+      elements->nulls[row] = kNull;
+    } else {
+      elements->nulls[row] = kNotNull;
+      StoreAt<R>::put(elements, row, value);
+    }
+  }
+  if (group.any(noSpace)) {
+    error = kLambdaNoSpaceError;
+    return false;
+  }
+  firstError = group.min(firstError);
+  if (firstError != kNoElementError) {
+    error = static_cast<int32_t>(firstError & 0xffffffff);
+    return false;
+  }
+  return true;
 }
 
 } // namespace facebook::velox::wave

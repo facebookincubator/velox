@@ -21,6 +21,7 @@ add_library(
   OBJECT
   AggregateGen.cpp
   JoinGen.cpp
+  LambdaGen.cpp
   HashGen.cpp
   ExprKernel.cu
   Instruction.cpp

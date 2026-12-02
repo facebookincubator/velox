@@ -231,55 +231,85 @@ void WaveVector::clearVarlenOutcome() {
   }
 }
 
-void WaveVector::setupVarlenLevels(int32_t numLevels) {
+void WaveVector::setupVarlenLevels(
+    int32_t numLevels,
+    const std::vector<BodySite>& body) {
   const auto numRows = bits::roundUp(size_, kBlockSize);
-  if (varlenLevels_.size() == numLevels && varlenRows_ >= numRows) {
+  int32_t totalLevels = numLevels;
+  for (auto& site : body) {
+    totalLevels += site.levels;
+  }
+  if (varlenLevels_.size() == totalLevels && varlenRows_ >= numRows &&
+      varlenBody_ == body) {
     return;
   }
   varlenLevels_.clear();
   varlenRows_ = numRows;
-  const Type* type = type_.get();
-  for (auto i = 0; i < numLevels; ++i) {
-    VELOX_CHECK(
-        i == 0 || allocatesElements(*type),
-        "Allocating level {} of {} has no elements",
-        i,
-        type_->toString());
-    VarlenLevel level;
-    level.type = type;
-    // Row states, give up rows and their work are for level 0.
-    auto bytes = sizeof(VarlenAllocator);
-    if (i == 0) {
-      bytes += bits::roundUp(numRows, 8) + 2 * sizeof(int32_t) * numRows;
+  varlenBody_ = body;
+  // Adds 'count' levels for 'top' and its elements. The first is linked from
+  // 'link', the others from the 'next' of the level before.
+  auto addLevels = [&](const Type* top,
+                       int32_t count,
+                       bool isBody,
+                       int64_t unitsPerRow,
+                       VarlenAllocator** link) {
+    const Type* type = top;
+    for (auto i = 0; i < count; ++i) {
+      VELOX_CHECK(
+          i == 0 || allocatesElements(*type),
+          "Allocating level {} of {} has no elements",
+          i,
+          top->toString());
+      const bool isFirst = varlenLevels_.empty();
+      VarlenLevel level;
+      level.type = type;
+      level.isBody = isBody;
+      level.unitsPerRow = unitsPerRow;
+      // Row states, give up rows and their work are for level 0.
+      auto bytes = sizeof(VarlenAllocator);
+      if (isFirst) {
+        bytes += bits::roundUp(numRows, 8) + 2 * sizeof(int32_t) * numRows;
+      }
+      level.allocator = arena_->allocateBytes(bytes);
+      auto* allocator = level.allocator->as<VarlenAllocator>();
+      memset(allocator, 0, sizeof(VarlenAllocator));
+      if (isFirst) {
+        allocator->rowState = reinterpret_cast<uint8_t*>(allocator + 1);
+        allocator->giveUpRows = reinterpret_cast<int32_t*>(
+            allocator->rowState + bits::roundUp(numRows, 8));
+        allocator->giveUpWork = allocator->giveUpRows + numRows;
+      } else if (i == 0) {
+        *link = allocator;
+      } else {
+        varlenLevels_.back().allocator->as<VarlenAllocator>()->next = allocator;
+      }
+      varlenLevels_.push_back(std::move(level));
+      if (type->isArray() || type->isMap()) {
+        type = type->childAt(0).get();
+      }
     }
-    level.allocator = arena_->allocateBytes(bytes);
-    auto* allocator = level.allocator->as<VarlenAllocator>();
-    memset(allocator, 0, sizeof(VarlenAllocator));
-    if (i == 0) {
-      allocator->rowState = reinterpret_cast<uint8_t*>(allocator + 1);
-      allocator->giveUpRows = reinterpret_cast<int32_t*>(
-          allocator->rowState + bits::roundUp(numRows, 8));
-      allocator->giveUpWork = allocator->giveUpRows + numRows;
-    } else {
-      varlenLevels_.back().allocator->as<VarlenAllocator>()->next = allocator;
-    }
-    varlenLevels_.push_back(std::move(level));
-    if (type->isArray() || type->isMap()) {
-      type = type->childAt(0).get();
-    }
+  };
+  addLevels(type_.get(), numLevels, false, 0, nullptr);
+  VarlenAllocator** link = &varlen(0)->body;
+  for (auto& site : body) {
+    addLevels(site.type, site.levels, true, site.unitsPerRow, link);
+    link = &varlenLevels_[varlenLevels_.size() - site.levels]
+                .allocator->as<VarlenAllocator>()
+                ->body;
   }
 }
 
 void WaveVector::prepareVarlen(
     int64_t unitsPerRow,
     bool isRetry,
-    int32_t numLevels) {
+    int32_t numLevels,
+    const std::vector<BodySite>& body) {
   if (isRetry && !varlenLevels_.empty()) {
     return;
   }
   // The allocators may be replaced below and their fill is reset.
   countVarlenUnits();
-  setupVarlenLevels(numLevels);
+  setupVarlenLevels(numLevels, body);
   clearVarlenOutcome();
   for (auto i = 0; i < varlenLevels_.size(); ++i) {
     auto& level = varlenLevels_[i];
@@ -296,7 +326,7 @@ void WaveVector::prepareVarlen(
       continue;
     }
     int64_t units = std::max<int64_t>(
-        unitsPerRow * size_,
+        (level.isBody ? level.unitsPerRow : unitsPerRow) * size_,
         static_cast<int64_t>(level.lastUnitsPerRow * 1.25 * size_));
     units = std::max<int64_t>(units, 64);
     // Keep the current installment if large enough. Results of earlier
@@ -331,14 +361,18 @@ bool WaveVector::varlenNeedsRetry() const {
 bool WaveVector::growVarlen() {
   bool grown = false;
   for (auto i = 0; i < varlenLevels_.size(); ++i) {
+    const auto& level = varlenLevels_[i];
     auto* allocator = varlen(i);
     if (allocator->numNoSpace == 0) {
       continue;
     }
     // Rows that did not fit get a new installment. Rows already written keep
-    // pointing to the earlier ones.
+    // pointing to the earlier ones. A row that did not fit in a body level
+    // starts again, and 'unitsNeeded' has only the units of its failed
+    // allocation, so the installment doubles: a row needs O(log(units))
+    // retries.
     const auto units = std::max<int64_t>(
-        allocator->capacity,
+        level.isBody ? 2 * allocator->capacity : allocator->capacity,
         static_cast<int64_t>(
             allocator->unitsNeeded + allocator->unitsNeeded / 4));
     addInstallment(i, units + 64);

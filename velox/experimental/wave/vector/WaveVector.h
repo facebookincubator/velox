@@ -162,7 +162,26 @@ class WaveVector {
   /// references its inputs below the top level has one level, e.g. concat of
   /// arrays of arrays. A function that gives up but allocates nothing has one
   /// level for the give up state.
-  void prepareVarlen(int64_t unitsPerRow, bool isRetry, int32_t numLevels);
+  ///
+  /// 'body' has the call sites that allocate in the lambda bodies of the
+  /// function computing the vector. Each gets its own levels after the
+  /// levels of the result, see VarlenAllocator::body.
+  struct BodySite {
+    const Type* type;
+    int32_t levels;
+    int64_t unitsPerRow;
+
+    bool operator==(const BodySite& other) const {
+      return type == other.type && levels == other.levels &&
+          unitsPerRow == other.unitsPerRow;
+    }
+  };
+
+  void prepareVarlen(
+      int64_t unitsPerRow,
+      bool isRetry,
+      int32_t numLevels,
+      const std::vector<BodySite>& body = {});
 
   /// Adds an installment of at least 'units' units to 'level' and makes it
   /// the level's allocation target. Called on host between launches.
@@ -309,10 +328,18 @@ class WaveVector {
 
     // Units of the current installment already added by countVarlenUnits().
     int64_t unitsCounted{0};
+
+    // True for a level of a call site in a lambda body. A row that does not
+    // fit is computed again from its start, so it needs all of its units in
+    // the next installment, not only the ones that did not fit.
+    bool isBody{false};
+
+    // Expected units per row of a body level.
+    int64_t unitsPerRow{0};
   };
 
-  // Makes 'numLevels' levels for the current size.
-  void setupVarlenLevels(int32_t numLevels);
+  // Makes 'numLevels' levels and the levels of 'body' for the current size.
+  void setupVarlenLevels(int32_t numLevels, const std::vector<BodySite>& body);
 
   // Sets up 'op' as 'units' rows of 'type' in new buffers added to
   // 'buffers'. Rows of arrays and maps reference their elements through
@@ -324,6 +351,9 @@ class WaveVector {
       std::vector<WaveBufferPtr>& buffers);
 
   std::vector<VarlenLevel> varlenLevels_;
+
+  // The 'body' of the last setupVarlenLevels().
+  std::vector<BodySite> varlenBody_;
 
   // Number of rows covered by the row states of level 0.
   int32_t varlenRows_{0};

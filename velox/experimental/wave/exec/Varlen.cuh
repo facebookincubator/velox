@@ -210,6 +210,14 @@ loadRow(Operand** operands, OperandIndex opIdx, int32_t row) {
   return ValueAt<T>::get(op, operandRow(op, row));
 }
 
+/// Returns true if 'opIdx' is null for result row 'row'. Used by kernels that
+/// do not have one thread per row.
+__device__ inline bool
+loadRowNull(Operand** operands, OperandIndex opIdx, int32_t row) {
+  auto* op = operands[opIdx];
+  return op->nulls && op->nulls[operandRow(op, row)] == kNull;
+}
+
 /// Context passed to variable length functions that allocate or may give up
 /// on a large input.
 struct VarlenContext {
@@ -224,6 +232,13 @@ struct VarlenContext {
   // True if errors are deferred, see setError(). Errors of the parallel
   // kernel then mark the row kGiveUpError instead of failing the query.
   bool deferErrors{false};
+  // Allocator for a call in a lambda body, see LambdaGen.cpp. 'result' is
+  // then nullptr and a failed allocation only sets 'laneStatus'.
+  VarlenAllocator* bodyAllocator{nullptr};
+
+  __device__ VarlenAllocator* allocator() const {
+    return bodyAllocator ? bodyAllocator : result->varlen;
+  }
 };
 
 /// Returns the start of a range of 'units' units in the current installment
@@ -244,8 +259,10 @@ __device__ inline int64_t varlenBump(
 
 /// Sets the lane off with a no-space retry state.
 __device__ inline void varlenNoSpace(VarlenContext& context) {
-  context.result->varlen->rowState[context.row] =
-      static_cast<uint8_t>(VarlenRowState::kNoSpace);
+  if (context.result) {
+    context.result->varlen->rowState[context.row] =
+        static_cast<uint8_t>(VarlenRowState::kNoSpace);
+  }
   *context.laneStatus = ErrorCode::kInsufficientMemory;
 }
 
@@ -347,7 +364,7 @@ struct DeepWork<ArrayView<T>> {
 template <typename T>
 __device__ inline bool
 allocateArray(VarlenContext& context, int32_t n, ArrayView<T>& result) {
-  auto* allocator = context.result->varlen;
+  auto* allocator = context.allocator();
   auto start = varlenBump(allocator, n);
   if (start < 0) {
     varlenNoSpace(context);
@@ -370,7 +387,7 @@ __device__ inline bool allocateTwoLevels(
     int64_t inner,
     int64_t& outerStart,
     int64_t& innerStart) {
-  auto* allocator = context.result->varlen;
+  auto* allocator = context.allocator();
   outerStart = varlenBump(allocator, static_cast<int32_t>(outer));
   innerStart = varlenBump(allocator->next, static_cast<int32_t>(inner));
   if (outerStart >= 0 && innerStart >= 0) {
@@ -522,7 +539,7 @@ struct ValueEquals<RowView<Fields...>> {
 /// Allocates 'size' bytes for a string result. Returns nullptr and sets the
 /// lane for retry if there is no space.
 __device__ inline char* allocateString(VarlenContext& context, int32_t size) {
-  auto* allocator = context.result->varlen;
+  auto* allocator = context.allocator();
   auto start = varlenBump(allocator, size);
   if (start < 0) {
     varlenNoSpace(context);

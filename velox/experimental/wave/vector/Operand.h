@@ -230,6 +230,10 @@ struct VarlenAllocator {
   // Message code of the first deferred error of a parallel kernel, for rows
   // marked kGiveUpError. 0 if none.
   int32_t deferredError;
+  // For level 0 of a result, the allocator of the first call site that
+  // allocates in a lambda body. For the first level of a call site, the one
+  // of the next call site. nullptr if none. See LambdaGen.cpp.
+  VarlenAllocator* body;
 };
 
 /// Per-lane error code.

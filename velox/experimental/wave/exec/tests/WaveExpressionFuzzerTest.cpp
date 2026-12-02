@@ -84,6 +84,7 @@ bool isWaveType(const Type& type) {
     case TypeKind::ARRAY:
     case TypeKind::MAP:
     case TypeKind::ROW:
+    case TypeKind::FUNCTION:
       for (auto i = 0; i < type.size(); ++i) {
         if (!isWaveType(*type.childAt(i))) {
           return false;
@@ -108,8 +109,56 @@ bool hasConditional(const core::TypedExprPtr& expr) {
       call && isConditional(call->name())) {
     return true;
   }
+  if (auto lambda =
+          std::dynamic_pointer_cast<const core::LambdaTypedExpr>(expr)) {
+    return hasConditional(lambda->body());
+  }
   for (const auto& input : expr->inputs()) {
     if (hasConditional(input)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// True if Wave runs 'body' in a lambda: calls of Wave functions, also with
+// lambdas, scalar constants and fields.
+bool isWaveLambdaBody(const core::TypedExprPtr& body) {
+  if (auto lambda =
+          std::dynamic_pointer_cast<const core::LambdaTypedExpr>(body)) {
+    return isWaveLambdaBody(lambda->body());
+  }
+  if (auto constant =
+          std::dynamic_pointer_cast<const core::ConstantTypedExpr>(body)) {
+    return constant->type()->isPrimitiveType();
+  }
+  if (std::dynamic_pointer_cast<const core::FieldAccessTypedExpr>(body)) {
+    return body->inputs().empty();
+  }
+  auto call = std::dynamic_pointer_cast<const core::CallTypedExpr>(body);
+  if (!call) {
+    return false;
+  }
+  std::vector<TypePtr> types;
+  for (const auto& input : call->inputs()) {
+    if (!isWaveLambdaBody(input)) {
+      return false;
+    }
+    types.push_back(input->type());
+  }
+  if (isConditional(call->name())) {
+    return true;
+  }
+  auto* metadata = waveRegistry().tryMetadata(FunctionKey(call->name(), types));
+  return metadata != nullptr;
+}
+
+bool hasLambda(const core::TypedExprPtr& expr) {
+  if (std::dynamic_pointer_cast<const core::LambdaTypedExpr>(expr)) {
+    return true;
+  }
+  for (const auto& input : expr->inputs()) {
+    if (hasLambda(input)) {
       return true;
     }
   }
@@ -120,6 +169,10 @@ bool hasConditional(const core::TypedExprPtr& expr) {
 bool hasWaveTypes(const core::TypedExprPtr& expr) {
   if (!isWaveType(*expr->type())) {
     return false;
+  }
+  if (auto lambda =
+          std::dynamic_pointer_cast<const core::LambdaTypedExpr>(expr)) {
+    return isWaveLambdaBody(lambda->body());
   }
   for (const auto& input : expr->inputs()) {
     if (!hasWaveTypes(input)) {
@@ -325,6 +378,7 @@ TEST_F(WaveExpressionFuzzerTest, compareWithCpu) {
   FLAGS_wave_thread_max_elements = 8;
   int32_t numCompared = 0;
   int32_t numBothFailed = 0;
+  int32_t numWithLambdas = 0;
   int32_t numWithConditionals = 0;
   for (auto iteration = 0; iteration < FLAGS_wave_expression_fuzzer_iterations;
        ++iteration) {
@@ -340,6 +394,10 @@ TEST_F(WaveExpressionFuzzerTest, compareWithCpu) {
       description += "  " + expression->toString() + "\n";
     }
     SCOPED_TRACE(description);
+    numWithLambdas += std::any_of(
+        expressions.begin(), expressions.end(), [](const auto& expression) {
+          return hasLambda(expression);
+        });
     numWithConditionals += std::any_of(
         expressions.begin(), expressions.end(), [](const auto& expression) {
           return hasConditional(expression);
@@ -368,8 +426,8 @@ TEST_F(WaveExpressionFuzzerTest, compareWithCpu) {
     ++numCompared;
   }
   LOG(INFO) << numCompared << " expression sets gave the same result, "
-            << numBothFailed << " failed on CPU and Wave, "
-            << numWithConditionals << " had conditionals";
+            << numBothFailed << " failed on CPU and Wave, " << numWithLambdas
+            << " had lambdas, " << numWithConditionals << " had conditionals";
 }
 
 } // namespace

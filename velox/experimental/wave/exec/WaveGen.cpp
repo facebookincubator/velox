@@ -206,6 +206,31 @@ void NullCheck::generateMain(CompileState& state, int32_t /*syncLable*/) {
   state.setNullCheckLabel(label);
   state.declareNamed(fmt::format("int32_t pendingError{};", label));
   state.generated() << fmt::format("pendingError{} = 0;\n", label);
+  {
+    // An argument's error is the call's error before any null is seen.
+    for (auto* op : keptErrors) {
+      if (!state.hasErrorVariable(op)) {
+        continue;
+      }
+      const auto ord = state.ordinal(*op);
+      if (auto tryLabel = state.tryErrorLabel()) {
+        state.generated() << fmt::format(
+            "if (perr{} != 0) {{ goto tryNull{}; }}\n", ord, tryLabel.value());
+        continue;
+      }
+      state.setRegionDefersErrors();
+      state.generated() << fmt::format(
+          "if (perr{} != 0) {{\n"
+          "  if (pendingError{} == 0) {{ pendingError{} = perr{}; }}\n"
+          "  goto end{};\n"
+          "}}\n",
+          ord,
+          label,
+          label,
+          ord,
+          label);
+    }
+  }
 
   for (auto* op : operands) {
     if (!op->inRegister && state.hasMoreReferences(op, endIdx + 1)) {
@@ -270,19 +295,19 @@ std::string NullCheck::toString() const {
   return out.str();
 }
 
-void EndNullCheck::generateMain(CompileState& state, int32_t /*syncLable*/) {
-  auto ord = state.ordinal(*result);
+namespace {
+// Emits the handling of a deferred error of the null check 'label' that
+// stands.
+void generatePendingError(CompileState& state, int32_t label) {
   if (auto tryLabel = state.tryErrorLabel();
       state.regionDefersErrors() && tryLabel) {
-    // Nothing in the expression was null, so a deferred error stands.
     state.generated() << fmt::format(
         "if (pendingError{} != 0) {{ goto tryNull{}; }}\n",
         label,
         tryLabel.value());
   } else if (auto defer = state.deferError();
              state.regionDefersErrors() && defer) {
-    // Nothing in the expression was null, so a deferred error stands. It is
-    // kept for the users of the shared subexpression.
+    // The error is kept for the users of the shared subexpression.
     state.generated() << fmt::format(
         "if (pendingError{} != 0) {{\n"
         "  if (perr{} == 0) {{ perr{} = pendingError{}; }}\n"
@@ -294,7 +319,6 @@ void EndNullCheck::generateMain(CompileState& state, int32_t /*syncLable*/) {
         label,
         defer->label);
   } else if (state.regionDefersErrors()) {
-    // Nothing in the expression was null, so a deferred error stands.
     state.generated() << fmt::format(
         "if (pendingError{} != 0) {{\n"
         "  setError(shared, laneStatus, nullptr, pendingError{});\n"
@@ -304,6 +328,13 @@ void EndNullCheck::generateMain(CompileState& state, int32_t /*syncLable*/) {
         label,
         state.nextSyncLabel());
   }
+}
+} // namespace
+
+void EndNullCheck::generateMain(CompileState& state, int32_t /*syncLable*/) {
+  auto ord = state.ordinal(*result);
+  // Nothing in the expression was null, so a deferred error stands.
+  generatePendingError(state, label);
   state.generated() << fmt::format("goto skip{};\n", label)
                     << fmt::format("end{}: \n", label);
   auto flags = state.flags(*result);
@@ -312,6 +343,10 @@ void EndNullCheck::generateMain(CompileState& state, int32_t /*syncLable*/) {
   if (flags.needStore) {
     state.generated() << fmt::format(
         "setNull(operands, {}, blockBase, true);\n", ord);
+  }
+  if (keepArgumentErrors) {
+    // An argument's error jumped here and stands.
+    generatePendingError(state, label);
   }
   state.generated() << fmt::format("skip{}: ;\n", label);
   state.setInsideNullPropagating(false);
@@ -694,6 +729,19 @@ void generateDeferErrorEnd(CompileState& state, AbstractOperand& result) {
   VELOX_CHECK_EQ(ord, defer.ordinal);
   auto inputOrd = state.ordinal(*input);
   auto& out = state.generated();
+  if (state.hasErrorVariable(input)) {
+    // The input is itself a kept error, e.g. a shared subexpression.
+    out << fmt::format(
+        "if (perr{} != 0) {{\n"
+        "  if (perr{} == 0) {{ perr{} = perr{}; }}\n"
+        "  goto deferErr{};\n"
+        "}}\n",
+        inputOrd,
+        ord,
+        ord,
+        inputOrd,
+        defer.label);
+  }
   out << fmt::format(
              "if ({}) {{\n"
              "  setRegisterNull(nulls{}, {}, true);\n"
@@ -773,6 +821,31 @@ void generateSwitchEnd(CompileState& state, AbstractOperand& result) {
 }
 } // namespace
 
+namespace {
+// Calls 'func' for each argument of the call 'op' in order, with the operand
+// or, for a lambda argument, with the lambda.
+// 'func' also gets the index of the operand in the inputs of 'op'.
+template <typename Func>
+void forEachArgument(const AbstractOperand& op, Func func) {
+  if (op.lambdas.empty()) {
+    for (auto i = 0; i < op.inputs.size(); ++i) {
+      func(op.inputs[i], nullptr, i);
+    }
+    return;
+  }
+  int32_t next = 0;
+  size_t lambdaIdx = 0;
+  for (int32_t i = 0; i < op.expr->inputs().size(); ++i) {
+    if (lambdaIdx < op.lambdas.size() && op.lambdas[lambdaIdx].argIdx == i) {
+      func(nullptr, &op.lambdas[lambdaIdx++], -1);
+    } else {
+      func(op.inputs[next], nullptr, next);
+      ++next;
+    }
+  }
+}
+} // namespace
+
 void Compute::generateMain(CompileState& state, int32_t /*syncLable*/) {
   if (operand->conditional != ConditionalKind::kNone) {
     generateSwitchEnd(state, *operand);
@@ -791,7 +864,13 @@ void Compute::generateMain(CompileState& state, int32_t /*syncLable*/) {
   auto ord = state.declareVariable(*operand);
   auto md = state.functionReferenced(operand);
   auto& out = state.generated();
-  const bool varlen = md.allocates || md.mayGiveUp;
+  // A function with a lambda whose body allocates is retried like an
+  // allocating function, also if it does not take a VarlenContext.
+  const bool takesContext = md.allocates || md.mayGiveUp;
+  const bool varlen = takesContext || operand->lambdaAllocates;
+  if (!operand->lambdas.empty()) {
+    state.setLambdaAllocations(*operand);
+  }
   const auto typeName = cudaTypeName(*operand->type);
   int32_t grid = 0;
   int32_t block = 0;
@@ -850,6 +929,7 @@ void Compute::generateMain(CompileState& state, int32_t /*syncLable*/) {
       out << state.inputErrorCheck(*input, poisonLabel);
     }
   }
+  state.loadNullableInputs(*operand, md);
   if (varlen) {
     state.declareNamed("VarlenContext varlenContext;");
     // On a retry launch, rows computed by an earlier launch or by a parallel
@@ -932,7 +1012,7 @@ void Compute::generateMain(CompileState& state, int32_t /*syncLable*/) {
     }
     first = false;
   };
-  if (varlen) {
+  if (takesContext) {
     separator();
     out << "varlenContext";
   }
@@ -941,15 +1021,30 @@ void Compute::generateMain(CompileState& state, int32_t /*syncLable*/) {
     out << fmt::format(
         "shared, laneStatus, {}, {}, {}", state.errorSink(), grid, block);
   }
-  for (auto* input : operand->inputs) {
-    separator();
-    state.generateOperand(*input);
-  }
+  forEachArgument(
+      *operand,
+      [&](const AbstractOperand* input,
+          const LambdaArg* lambda,
+          int32_t inputIdx) {
+        separator();
+        if (lambda) {
+          out << state.lambdaInstance(*operand, *lambda);
+        } else if (isNullableArgument(md, operand->lambdas, inputIdx)) {
+          out << state.valueAndNull(*input, "");
+        } else {
+          state.generateOperand(*input);
+        }
+      });
   if (md.mayReturnNull) {
     separator();
     out << "r" << ord;
   }
   out << ");\n";
+  if (!takesContext && operand->lambdaAllocates) {
+    out << "if (laneStatus == ErrorCode::kInsufficientMemory) {\n"
+        << "  varlenNoSpace(varlenContext);\n"
+        << "}\n";
+  }
   operand->inRegister = true;
   if (defers) {
     out << fmt::format(
@@ -1080,17 +1175,25 @@ void Compute::generateParallel(
        << "  " << typeName << " result;\n"
        << "  bool notNull = " << operand->expr->name()
        << "_group(group, context, result";
-  for (auto* input : operand->inputs) {
-    text << ", ";
-    if (input->constant) {
-      text << state.literalText(*input);
-    } else {
-      text << fmt::format(
-          "loadRow<{}>(operands, {}, row)",
-          cudaTypeName(*input->type),
-          state.ordinal(*input));
-    }
-  }
+  forEachArgument(
+      *operand,
+      [&](const AbstractOperand* input,
+          const LambdaArg* lambda,
+          int32_t inputIdx) {
+        text << ", ";
+        if (lambda) {
+          text << state.lambdaInstance(*operand, *lambda, "row");
+        } else if (isNullableArgument(metadata, operand->lambdas, inputIdx)) {
+          text << state.valueAndNull(*input, "row");
+        } else if (input->constant) {
+          text << state.literalText(*input);
+        } else {
+          text << fmt::format(
+              "loadRow<{}>(operands, {}, row)",
+              cudaTypeName(*input->type),
+              state.ordinal(*input));
+        }
+      });
   text << ");\n"
        << "  if (group.rank() == 0 && status == ErrorCode::kOk) {\n"
        << fmt::format("    auto* op = operands[{}];\n", ord)
@@ -1259,11 +1362,10 @@ std::string CompileState::generateIsTrue(const AbstractOperand& op) {
 }
 
 FunctionMetadata CompileState::functionReferenced(const AbstractOperand* op) {
-  auto numInput = op->inputs.size();
   std::vector<TypePtr> types;
-  types.reserve(numInput);
-  for (auto i = 0; i < numInput; ++i) {
-    types.push_back(op->expr->inputs()[i]->type());
+  types.reserve(op->expr->inputs().size());
+  for (auto& input : op->expr->inputs()) {
+    types.push_back(input->type());
   }
   return functionReferenced(op->expr->name(), types, op->type);
 }
@@ -1293,7 +1395,15 @@ FunctionMetadata CompileState::functionReferenced(
     includes_.insert(definition.includeLine);
     includeText_ << definition.includeLine << std::endl;
   }
-  inlines_ << "inline __device__ " << definition.definition << std::endl;
+  // A function with a lambda argument is a template over the functor type.
+  // Keys that differ only in the lambda's types have the same template.
+  if (definition.definition.starts_with("template")) {
+    if (templateDefinitions_.insert(definition.definition).second) {
+      inlines_ << definition.definition << std::endl;
+    }
+  } else {
+    inlines_ << "inline __device__ " << definition.definition << std::endl;
+  }
   return metadata;
 }
 
@@ -1699,6 +1809,9 @@ ProgramKey CompileState::makeLevelText(
   includes_.clear();
   namedDeclares_.clear();
   functions_.clear();
+  templateDefinitions_.clear();
+  lambdaFunctors_.clear();
+  functorAllocations_.clear();
   std::vector<AbstractOperand*> input;
   std::vector<AbstractOperand*> local;
   std::vector<AbstractOperand*> output;

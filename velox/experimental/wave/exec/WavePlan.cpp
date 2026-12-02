@@ -24,6 +24,7 @@
 #include "velox/expression/CoalesceExpr.h"
 #include "velox/expression/ConstantExpr.h"
 #include "velox/expression/FieldReference.h"
+#include "velox/expression/LambdaExpr.h"
 #include "velox/expression/ScopedVarSetter.h"
 #include "velox/expression/TryExpr.h"
 
@@ -308,6 +309,26 @@ bool functionRetriable(const Expr& expr) {
   return metadata && (metadata->allocates || metadata->mayGiveUp);
 }
 
+// True if 'expr', a part of a lambda body, calls a function that allocates,
+// also in a nested lambda.
+bool bodyAllocates(const Expr& expr) {
+  if (auto* lambda = dynamic_cast<const exec::LambdaExpr*>(&expr)) {
+    return bodyAllocates(*lambda->body());
+  }
+  if (!expr.isSpecialForm()) {
+    auto* metadata = exprMetadata(expr);
+    if (metadata && metadata->allocates) {
+      return true;
+    }
+  }
+  for (auto& input : expr.inputs()) {
+    if (bodyAllocates(*input)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 int32_t functionCost(const Expr& expr) {
   auto* metadata = exprMetadata(expr);
   if (!metadata) {
@@ -400,6 +421,31 @@ CompileState::dereferenceOperand(const Expr& expr, Scope* scope) {
   return markUse(op);
 }
 
+namespace {
+// True if computing 'op' may raise an error that TRY would catch.
+bool mayRaise(const AbstractOperand* op) {
+  if (op->constant || op->expr == nullptr) {
+    return false;
+  }
+  if (op->isTry) {
+    return false;
+  }
+  if (op->isDeferError) {
+    return true;
+  }
+  if (auto* metadata = exprMetadata(*op->expr);
+      metadata != nullptr && metadata->maySetStatus) {
+    return true;
+  }
+  for (auto* input : op->inputs) {
+    if (mayRaise(input)) {
+      return true;
+    }
+  }
+  return false;
+}
+} // namespace
+
 AbstractOperand* CompileState::exprToOperand(const Expr& expr, Scope* scope) {
   auto value = toValue(expr);
   auto op = scope->findValue(value);
@@ -454,36 +500,45 @@ AbstractOperand* CompileState::exprToOperand(const Expr& expr, Scope* scope) {
     VELOX_UNSUPPORTED("No special forms: {}", expr.toString(1));
   }
   std::vector<AbstractOperand*> inputs;
+  std::vector<LambdaArg> lambdas;
   int32_t totalCost = 0;
-  for (auto& in : expr.inputs()) {
+  for (auto i = 0; i < expr.inputs().size(); ++i) {
+    auto& in = expr.inputs()[i];
+    if (auto* lambda = dynamic_cast<const exec::LambdaExpr*>(in.get())) {
+      lambdas.push_back({lambda, i, 0, 0});
+      totalCost += lambdaCost(*lambda) * FLAGS_wave_assumed_array_size;
+      continue;
+    }
     inputs.push_back(exprToOperand(*in, scope));
 
     totalCost += inputs.back()->costWithChildren;
   }
-  if (expr.propagatesNulls() ||
-      (!expr.isSpecialForm() &&
-       expr.vectorFunctionMetadata().defaultNullBehavior)) {
+  const auto numArgs = inputs.size();
+  for (auto& lambda : lambdas) {
+    lambda.firstCapture = static_cast<int32_t>(inputs.size());
+    for (auto& capture : lambda.lambda->captures()) {
+      inputs.push_back(exprToOperand(*capture, scope));
+    }
+    lambda.numCaptures =
+        static_cast<int32_t>(inputs.size()) - lambda.firstCapture;
+  }
+  {
     // A null literal argument makes the result null without running the
-    // function. Null checks look only at computed operands, not at literals.
-    for (auto* input : inputs) {
-      if (input->literalNull) {
+    // function or computing the other arguments. Null checks look only at
+    // computed operands, not at literals. This holds for all Wave functions,
+    // also for the ones with lambdas that Velox does not mark default null,
+    // except for their nullable arguments.
+    auto* metadata = exprMetadata(expr);
+    for (auto i = 0; i < numArgs; ++i) {
+      auto* input = inputs[i];
+      if (input->literalNull &&
+          !(metadata && isNullableArgument(*metadata, lambdas, i))) {
         auto* result = newOperand(expr.type(), "null");
         result->constant = BaseVector::createNullConstant(
             expr.type(), 1, input->constant->pool());
         result->literalNull = true;
         scope->operandMap[value] = result;
         return result;
-      }
-    }
-  }
-  if (!expr.isSpecialForm() &&
-      expr.vectorFunctionMetadata().defaultNullBehavior) {
-    // A conditional argument is computed before the null check of the call.
-    // A null in another argument cancels its error, as in Velox, which does
-    // not evaluate it on the rows that are already null.
-    for (auto& input : inputs) {
-      if (input->conditional != ConditionalKind::kNone && mayRaise(input)) {
-        input = keepErrors(input);
       }
     }
   }
@@ -495,38 +550,48 @@ AbstractOperand* CompileState::exprToOperand(const Expr& expr, Scope* scope) {
     result->varlenUnitsPerRow = metadata->unitsPerRow;
     result->varlenLevels = metadata->allocationLevels;
   }
+  for (auto& lambda : lambdas) {
+    if (bodyAllocates(*lambda.lambda->body())) {
+      result->lambdaAllocates = true;
+      result->retriable = true;
+      result->varlenAllocates = true;
+    }
+  }
   result->expr = &expr;
   result->cost = functionCost(expr);
   result->costWithChildren = totalCost + result->cost;
+  if (!expr.propagatesNulls() &&
+      expr.vectorFunctionMetadata().defaultNullBehavior && numArgs > 1) {
+    // A null argument with no error cancels an error in another argument of
+    // a function with default null behavior, as in Velox. The arguments are
+    // computed before the null check of the call, see
+    // placeCheckingArguments(), so their errors are kept until it.
+    // An argument used more than once, also by other calls, gets one
+    // wrapper, which has its error.
+    for (auto i = 0; i < numArgs; ++i) {
+      if (!mayRaise(inputs[i])) {
+        continue;
+      }
+      if (auto it = argumentWrappers_.find(inputs[i]);
+          it != argumentWrappers_.end()) {
+        inputs[i] = it->second;
+        continue;
+      }
+      auto* deferred = newOperand(inputs[i]->type, "r");
+      deferred->expr = inputs[i]->expr;
+      deferred->isDeferError = true;
+      deferred->cost = 1;
+      deferred->costWithChildren = inputs[i]->costWithChildren + 1;
+      deferred->inputs = {inputs[i]};
+      argumentWrappers_[inputs[i]] = deferred;
+      inputs[i] = deferred;
+    }
+  }
   result->inputs = std::move(inputs);
+  result->lambdas = std::move(lambdas);
   scope->operandMap[value] = result;
   return result;
 }
-
-namespace {
-// True if computing 'op' may raise an error that TRY would catch.
-bool mayRaise(const AbstractOperand* op) {
-  if (op->constant || op->expr == nullptr) {
-    return false;
-  }
-  if (op->isTry) {
-    return false;
-  }
-  if (op->isDeferError) {
-    return true;
-  }
-  if (auto* metadata = exprMetadata(*op->expr);
-      metadata != nullptr && metadata->maySetStatus) {
-    return true;
-  }
-  for (auto* input : op->inputs) {
-    if (mayRaise(input)) {
-      return true;
-    }
-  }
-  return false;
-}
-} // namespace
 
 AbstractOperand* CompileState::tryOperand(const Expr& tryExpr, Scope* scope) {
   VELOX_CHECK_EQ(tryExpr.inputs().size(), 1);
@@ -1134,31 +1199,6 @@ void CompileState::placeRetriable(
   }
 }
 
-namespace {
-// True if 'op' is null for a null input. Velox does not mark a call over a
-// conditional or TRY as propagating nulls. These are placed before the null
-// check of the call, see placeTriesUnder(), which then checks their result.
-bool propagatesNulls(const AbstractOperand& op) {
-  if (op.expr->propagatesNulls()) {
-    return true;
-  }
-  if (op.expr->isSpecialForm() ||
-      !op.expr->vectorFunctionMetadata().defaultNullBehavior) {
-    return false;
-  }
-  for (auto* input : op.inputs) {
-    if (input->constant || input->inputs.empty() || input->isTry ||
-        input->isDeferError || input->conditional != ConditionalKind::kNone) {
-      continue;
-    }
-    if (!input->expr || !propagatesNulls(*input)) {
-      return false;
-    }
-  }
-  return true;
-}
-} // namespace
-
 void CompileState::placeExpr(
     PipelineCandidate& candidate,
     AbstractOperand* op,
@@ -1188,7 +1228,11 @@ void CompileState::placeExpr(
       placeConditional(candidate, op);
       return;
     }
-    bool checkNulls = !insideNullPropagating_ && propagatesNulls(*op);
+    bool checkNulls = !insideNullPropagating_ && op->expr->propagatesNulls();
+    if (!insideNullPropagating_ && !checkNulls) {
+      placeCheckingArguments(candidate, op);
+      return;
+    }
     if (checkNulls) {
       placeTriesUnder(candidate, op);
     }
@@ -1222,12 +1266,68 @@ void CompileState::placeExpr(
     }
     if (checkNulls) {
       auto end = makeStep<EndNullCheck>();
-      check->endIdx = candidate.currentBox->steps.size();
+      check->endIdx = static_cast<int32_t>(candidate.currentBox->steps.size());
       end->result = op;
       end->label = check->label;
       candidate.currentBox->steps.push_back(end);
     }
   }
+}
+
+void CompileState::placeCheckingArguments(
+    PipelineCandidate& candidate,
+    AbstractOperand* op) {
+  for (auto* input : op->inputs) {
+    placeExpr(candidate, input, false);
+  }
+  // The function is null for a null argument. Captures of lambdas are not
+  // arguments: the lambda sees their nulls.
+  const auto numArgs = op->lambdas.empty()
+      ? op->inputs.size()
+      : static_cast<size_t>(op->lambdas[0].firstCapture);
+  auto* metadata = exprMetadata(*op->expr);
+  // The check also makes the call read its arguments from registers.
+  auto* check = makeStep<NullCheck>();
+  check->label = ++labelCounter_;
+  check->result = op;
+  const bool keepErrors =
+      !op->expr->vectorFunctionMetadata().defaultNullBehavior;
+  candidate.currentBox->steps.push_back(check);
+  for (auto i = 0; i < numArgs; ++i) {
+    auto* input = op->inputs[i];
+    if (keepErrors && !input->constant) {
+      check->keptErrors.push_back(input);
+    }
+    if (input->constant || input->notNull ||
+        (metadata && isNullableArgument(*metadata, op->lambdas, i))) {
+      continue;
+    }
+    check->operands.push_back(input);
+  }
+  auto& flags = candidate.flags(op);
+  flags.definedIn = CodePosition(
+      candidate.steps.size() - 1,
+      candidate.boxIdx,
+      candidate.currentBox->steps.size());
+  auto inst = makeStep<Compute>();
+  inst->operand = op;
+  candidate.currentBox->steps.push_back(inst);
+  if (op->retriable) {
+    flags.needStore = true;
+    if (op->varlenMayGiveUp) {
+      for (auto* input : op->inputs) {
+        if (!input->constant) {
+          candidate.flags(input).needStore = true;
+        }
+      }
+    }
+  }
+  auto end = makeStep<EndNullCheck>();
+  check->endIdx = static_cast<int32_t>(candidate.currentBox->steps.size());
+  end->result = op;
+  end->label = check->label;
+  end->keepArgumentErrors = !check->keptErrors.empty();
+  candidate.currentBox->steps.push_back(end);
 }
 
 void CompileState::placeTry(PipelineCandidate& candidate, AbstractOperand* op) {

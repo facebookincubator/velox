@@ -110,6 +110,11 @@ struct FunctionMetadata {
   /// function then allocates from VarlenAllocator::next as well.
   int32_t allocationLevels{1};
 
+  /// Positions of the arguments that may be null, e.g. the initial state of
+  /// reduce(). Such an argument is passed as the value followed by a bool
+  /// that is true for null, and a null in it does not make the result null.
+  std::vector<int32_t> nullableArguments;
+
   /// Text of the parallel variant for rows that the thread variant gives up
   /// on. Same placeholders as the function text. Defines
   /// 'template <typename Group> void <name>_group(Group& group,
@@ -176,7 +181,8 @@ class WaveRegistry {
   /// concat(array(T), array(T)) -> array(T). Registrations by exact key take
   /// precedence, then generic ones in registration order. In 'text' and the
   /// parallel text, $<variable>$ is replaced by the device type bound to a
-  /// type variable, e.g. $T$.
+  /// type variable, e.g. $T$. Variables are replaced first, so a variable
+  /// must not be named like a placeholder, e.g. R or V1.
   void registerGeneric(
       const std::string& name,
       exec::FunctionSignaturePtr signature,

@@ -614,11 +614,21 @@ void WaveStream::ensureVector(
     vector->ensureFields();
   }
   if (op.varlenAllocates || op.varlenMayGiveUp) {
+    std::vector<WaveVector::BodySite> body;
+    body.reserve(op.lambdaAllocations.size());
+    for (auto& allocation : op.lambdaAllocations) {
+      body.push_back(
+          {allocation.type.get(),
+           allocation.levels,
+           FLAGS_wave_varlen_units_per_row > 0 ? FLAGS_wave_varlen_units_per_row
+                                               : allocation.unitsPerRow});
+    }
     vector->prepareVarlen(
         FLAGS_wave_varlen_units_per_row > 0 ? FLAGS_wave_varlen_units_per_row
                                             : op.varlenUnitsPerRow,
         isRetryLaunch_,
-        op.varlenLevels);
+        op.varlenLevels,
+        body);
   }
 }
 
