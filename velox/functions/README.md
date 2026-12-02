@@ -78,6 +78,7 @@ FOLLY_ALWAYS_INLINE size_t upperOrTitleUnicode(
     size_t outputLength,
     const char* input,
     size_t inputLength) {
+  // Full case mappings are left out of this example.
   auto inputIdx = 0;
   auto outputIdx = 0;
 
