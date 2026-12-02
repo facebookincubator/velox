@@ -31,7 +31,7 @@ void registerMapFunction(const std::string& name);
 
 /// Builds a map for the selected rows from per-row key and value arrays,
 /// resolving repeated keys with LastWin. The result has the given size and no
-/// nulls. If 'normalizedKeyElements' is set, 'decodedKeyElements' decodes
+/// nulls. If 'normalizedKeyElements' is not null, 'decodedKeyElements' decodes
 /// these keys, normalized with normalizeMapKeys, and a map with a repeated key
 /// holds them while the other maps hold 'keyElements', as Spark's
 /// ArrayBasedMapBuilder.from does.
@@ -46,14 +46,14 @@ std::shared_ptr<MapVector> buildDeduplicatedMap(
     const VectorPtr& keyElements,
     const VectorPtr& valueElements,
     bool throwOnDuplicateKey,
-    const VectorPtr& normalizedKeyElements = nullptr);
+    const VectorPtr& normalizedKeyElements);
 
 /// Returns the given map keys with their REAL or DOUBLE values in 'rows'
 /// normalized the way Spark 4.0+ normalizes the keys of a map it builds: -0.0
-/// becomes 0.0 and every NaN becomes the canonical NaN. Normalized keys are
-/// deduplicated and returned as they are, so -0.0 and 0.0 are one key. Keys of
-/// other types, and keys with no value to normalize, are returned without a
-/// copy. Nested floating-point values are not normalized, as in Spark.
+/// becomes 0.0 and every NaN becomes the canonical NaN, so that the callers'
+/// deduplication treats -0.0 and 0.0 as one key. Keys of other types, and keys
+/// with no value to normalize, are returned without a copy. Nested
+/// floating-point values are not normalized, as in Spark.
 VectorPtr normalizeMapKeys(
     const VectorPtr& keys,
     const SelectivityVector& rows,

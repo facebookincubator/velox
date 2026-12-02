@@ -381,8 +381,9 @@ std::pair<VectorPtr, VectorPtr> toArrays(
 
 class MapFunction : public exec::VectorFunction {
  public:
-  explicit MapFunction(bool generateConstantMapsAsFlatMaps)
-      : generateConstantMapsAsFlatMaps_{generateConstantMapsAsFlatMaps} {}
+  MapFunction(bool generateConstantMapsAsFlatMaps, bool normalizeKeys)
+      : generateConstantMapsAsFlatMaps_{generateConstantMapsAsFlatMaps},
+        normalizeKeys_{normalizeKeys} {}
 
   void apply(
       const SelectivityVector& rows,
@@ -412,12 +413,9 @@ class MapFunction : public exec::VectorFunction {
     }
 
     bool throwExceptionOnDuplicateMapKeys{false};
-    bool normalizeKeys{false};
     if (auto* ctx = context.execCtx()->queryCtx()) {
       throwExceptionOnDuplicateMapKeys =
           ctx->queryConfig().throwExceptionOnDuplicateMapKeys();
-      normalizeKeys = !SparkQueryConfig{ctx->queryConfig()}
-                           .legacyDisableMapKeyNormalization();
     }
 
     bool constantKeys{true};
@@ -442,7 +440,7 @@ class MapFunction : public exec::VectorFunction {
       auto* pool = context.pool();
       auto [keys, values] = toArrays(rows, args, mapSize, constantKeys, pool);
       std::vector<VectorPtr> arrays{std::move(keys), std::move(values)};
-      MapFromArraysFunction(throwExceptionOnDuplicateMapKeys, normalizeKeys)
+      MapFromArraysFunction(throwExceptionOnDuplicateMapKeys, normalizeKeys_)
           .apply(rows, arrays, outputType, context, result);
     }
   }
@@ -520,6 +518,9 @@ class MapFunction : public exec::VectorFunction {
   }
 
   bool generateConstantMapsAsFlatMaps_;
+  // Whether -0.0 and NaN keys are normalized before deduplication, as Spark
+  // 4.0+ does. False when spark.legacy_disable_map_key_normalization is set.
+  const bool normalizeKeys_;
 };
 } // namespace
 
@@ -531,7 +532,8 @@ void registerMapFunction(const std::string& name) {
          const std::vector<exec::VectorFunctionArg>& /*inputArgs*/,
          const core::QueryConfig& config) {
         return std::make_shared<MapFunction>(
-            config.generateConstantMapsAsFlatMaps());
+            config.generateConstantMapsAsFlatMaps(),
+            !SparkQueryConfig{config}.legacyDisableMapKeyNormalization());
       },
       exec::VectorFunctionMetadataBuilder().defaultNullBehavior(false).build());
 }

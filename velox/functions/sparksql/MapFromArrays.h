@@ -46,6 +46,8 @@ class MapFromArraysFunction : public exec::VectorFunction {
 
  private:
   const bool throwExceptionOnDuplicateMapKeys_;
+  // Whether -0.0 and NaN keys are normalized before deduplication, as Spark
+  // 4.0+ does. False when spark.legacy_disable_map_key_normalization is set.
   const bool normalizeKeys_;
 };
 

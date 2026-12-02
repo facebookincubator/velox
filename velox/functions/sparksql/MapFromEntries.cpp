@@ -107,7 +107,8 @@ class MapFromEntriesFunction : public exec::VectorFunction {
             std::move(entryIndices),
             numElements,
             entries->childAt(1)),
-        throwOnDuplicateKey_);
+        throwOnDuplicateKey_,
+        /*normalizedKeyElements=*/nullptr);
     if (nulls != nullptr) {
       mapVector->setNulls(nulls);
     }
