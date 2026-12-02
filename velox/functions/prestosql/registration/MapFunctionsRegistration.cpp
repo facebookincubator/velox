@@ -18,6 +18,7 @@
 #include "velox/functions/Registerer.h"
 #include "velox/functions/lib/MapConcat.h"
 #include "velox/functions/lib/MapFromEntries.h"
+#include "velox/functions/lib/MapZipWith.h"
 #include "velox/functions/prestosql/Map.h"
 #include "velox/functions/prestosql/MapAppend.h"
 #include "velox/functions/prestosql/MapFunctions.h"
@@ -270,8 +271,8 @@ void registerMapFunctions(
       udf_map_keys, prefix + "map_keys", defaultOwner);
   VELOX_REGISTER_VECTOR_FUNCTION_WITH_OWNER(
       udf_map_values, prefix + "map_values", defaultOwner);
-  VELOX_REGISTER_VECTOR_FUNCTION_WITH_OWNER(
-      udf_map_zip_with, prefix + "map_zip_with", defaultOwner);
+  registerMapZipWithFunction(
+      prefix + "map_zip_with", /*keepKeyOrder=*/false, defaultOwner);
 
   VELOX_REGISTER_VECTOR_FUNCTION_WITH_OWNER(
       udf_all_keys_match, prefix + "all_keys_match", defaultOwner);
