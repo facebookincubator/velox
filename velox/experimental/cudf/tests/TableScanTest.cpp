@@ -899,7 +899,7 @@ TEST_F(TableScanTest, queryConfigAloneDisablingCudf) {
     VELOX_ASSERT_THROW(
         run(makePlan("c0 % 2 = 0"), task),
         "cudf.enabled must be false in the connector session properties of "
-        "each catalog a query reads when the query config sets it to false: " +
+        "each catalog a query reads when cuDF is disabled for the query: " +
             std::string(kCudfHiveConnectorId));
   }
 

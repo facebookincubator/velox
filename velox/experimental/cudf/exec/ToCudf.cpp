@@ -342,7 +342,7 @@ void checkTableScansReadOnCpu(const CompileState& state) {
     VELOX_USER_CHECK(
         tableScanCannotReadReason(op, *tableScanNode).has_value(),
         "cudf.enabled must be false in the connector session properties of "
-        "each catalog a query reads when the query config sets it to false: {}",
+        "each catalog a query reads when cuDF is disabled for the query: {}",
         tableScanNode->tableHandle()->connectorId());
   }
 }
