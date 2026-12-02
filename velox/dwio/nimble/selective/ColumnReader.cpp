@@ -100,13 +100,16 @@ std::unique_ptr<dwio::common::SelectiveColumnReader> buildColumnReader(
       return std::make_unique<StructColumnReader>(
           requestedType, fileType, params, scanSpec, isRoot);
     case TypeKind::ARRAY: {
-      // TODO: Add a SlidingWindowArray column reader. Its offsets are element
-      // positions in the stripe, not indexes of distinct arrays, so
-      // DeduplicatedArrayColumnReader cannot read it.
       if (nimbleType->isSlidingWindowArray()) {
-        NIMBLE_NOT_IMPLEMENTED(
-            "The selective reader does not support SlidingWindowArray columns: {}",
-            fileType->fullName());
+        if (!params.streams().hasStream(
+                static_cast<int>(nimbleType->asSlidingWindowArray()
+                                     .offsetsDescriptor()
+                                     .offset()))) {
+          return std::make_unique<NullColumnReader>(
+              requestedType, fileType, params, scanSpec);
+        }
+        return std::make_unique<SlidingWindowArrayColumnReader>(
+            requestedType, fileType, params, scanSpec);
       }
       if (nimbleType->isArrayWithOffsets()) {
         if (!params.streams().hasStream(nimbleType->asArrayWithOffsets()
@@ -158,6 +161,22 @@ std::unique_ptr<dwio::common::SelectiveColumnReader> buildColumnReader(
     default:
       NIMBLE_UNSUPPORTED("Unsupported type: {}", fileType->type()->kind());
   }
+}
+
+bool rebindColumnReader(
+    dwio::common::SelectiveColumnReader& reader,
+    NimbleParams& params) {
+  // The readers rebind through the StripeStreams that they share with
+  // 'params', which the caller moved to the new stripe. Compares the addresses
+  // as 'const void*', which fmt prints.
+  const void* const readerStreams =
+      &reader.formatData().as<NimbleData>().streams();
+  const void* const paramsStreams = &params.streams();
+  NIMBLE_CHECK_EQ(
+      readerStreams,
+      paramsStreams,
+      "A reader must rebind with the StripeStreams it was built with.");
+  return reader.rebind(params);
 }
 
 } // namespace facebook::nimble

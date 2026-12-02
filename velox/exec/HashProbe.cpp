@@ -423,7 +423,12 @@ void HashProbe::pushdownDynamicFilters() {
             return nullptr;
           }
         }
-        common::FilterPtr filter = hasher.getFilter(false);
+        // A kHash table stops tracking the distinct keys, so only its bloom
+        // filter covers every key.
+        common::FilterPtr filter =
+            table_->hashMode() == BaseHashTable::HashMode::kHash
+            ? nullptr
+            : hasher.getFilter(false);
         if (!filter) {
           filter = hasher.getBloomFilter();
           if (!filter) {
@@ -577,7 +582,7 @@ void HashProbe::asyncWaitForHashTable() {
        isRightSemiFilterJoin(joinType_) ||
        (isRightSemiProjectJoin(joinType_) && !nullAware_) ||
        isRightJoin(joinType_) || isRightAntiJoin(joinType_)) &&
-      table_->hashMode() != BaseHashTable::HashMode::kHash && !isSpillInput() &&
+      !nullAsValue_ && !isSpillInput() &&
       operatorCtx_->driverCtx()
           ->queryConfig()
           .hashProbeDynamicFilterPushdownEnabled() &&
@@ -589,7 +594,9 @@ void HashProbe::asyncWaitForHashTable() {
     // NOTE: this optimization is not applied in the following cases: (1) if the
     // probe input is read from spilled data and there is no upstream operators
     // involved; (2) if there is spill data to restore, then we can't filter
-    // probe inputs solely based on the current table's join keys.
+    // probe inputs solely based on the current table's join keys; (3) if null
+    // keys match each other, because the filters drop probe rows with null
+    // keys.
     pushdownDynamicFilters();
   }
 }
@@ -1218,18 +1225,9 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
     } else {
       if (lastProber_ && canSpill()) {
         if (operatorCtx_->task()->hasMixedExecutionGroupJoin(joinNode_.get())) {
-          const bool isLastGroup = allProbeGroupFinished();
           if (isSpillInput()) {
-            // Mixed group mode has triggered spilling, based on if current
-            // group is the last group or not, resetting spill partitions in
-            // join bridge.
-            joinBridge_->probeFinished(!isLastGroup);
-          } else if (isLastGroup) {
-            // Mixed group mode has NOT triggered spilling, and current group is
-            // the last group (unreliable best effort signal), finish probe to
-            // notify build to finish. If last group signal is not present, rely
-            // on task cleanup.
-            joinBridge_->probeFinished();
+            // Reuse the spilled table partitions for the next probe group.
+            joinBridge_->probeFinished(/*restart=*/true);
           }
         } else {
           joinBridge_->probeFinished();
@@ -1986,13 +1984,6 @@ bool HashProbe::isRunning() const {
 
 bool HashProbe::isWaitingForPeers() const {
   return state_ == ProbeOperatorState::kWaitForPeers;
-}
-
-bool HashProbe::allProbeGroupFinished() const {
-  VELOX_CHECK(
-      operatorCtx_->task()->hasMixedExecutionGroupJoin(joinNode_.get()));
-  VELOX_CHECK_EQ(operatorCtx_->task()->concurrentSplitGroups(), 1);
-  return operatorCtx_->task()->allSplitsConsumed(joinNode_.get());
 }
 
 void HashProbe::checkRunning() const {

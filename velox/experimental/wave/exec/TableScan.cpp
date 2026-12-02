@@ -114,6 +114,7 @@ void TableScan::updateStats(
 }
 
 BlockingReason TableScan::nextSplit(ContinueFuture* future) {
+  checkPreload();
   exec::Split split;
   blockingReason_ = driverCtx_->task->getSplitOrFuture(
       driverCtx_->driverId,
@@ -150,27 +151,26 @@ BlockingReason TableScan::nextSplit(ContinueFuture* future) {
     dataSource_ = connector_->createDataSource(
         outputType_, tableHandle_, columnHandles_, connectorQueryCtx_.get());
     waveDataSource_ = dataSource_->toWaveDataSource();
-    waveDataSource_->setOutputOperands(defines_);
-    waveDataSource_->addSplit(connectorSplit);
-  } else {
-    if (connectorSplit->dataSource) {
-      ++numPreloadedSplits_;
-      // The AsyncSource returns a unique_ptr to a shared_ptr. The
-      // unique_ptr will be nullptr if there was a cancellation.
-      numReadyPreloadedSplits_ += connectorSplit->dataSource->hasValue();
-      auto preparedDataSource = connectorSplit->dataSource->move();
-      driver_->stats().wlock()->getOutputTiming.add(
-          connectorSplit->dataSource->prepareTiming());
-      if (!preparedDataSource) {
-        // There must be a cancellation.
-        VELOX_CHECK(driver_->operatorCtx()->task()->isCancelled());
-        return BlockingReason::kNotBlocked;
-      }
-      auto preparedWaveSource = preparedDataSource->toWaveDataSource();
-      waveDataSource_->setFromDataSource(std::move(preparedWaveSource));
-    } else {
-      waveDataSource_->addSplit(connectorSplit);
+    VELOX_CHECK_NOT_NULL(waveDataSource_);
+    waveDataSource_->setOutputOperands(defines_, sharedState_);
+  }
+  if (connectorSplit->dataSource) {
+    ++numPreloadedSplits_;
+    // The AsyncSource returns a unique_ptr to a shared_ptr. The
+    // unique_ptr will be nullptr if there was a cancellation.
+    numReadyPreloadedSplits_ += connectorSplit->dataSource->hasValue();
+    auto preparedDataSource = connectorSplit->dataSource->move();
+    driver_->stats().wlock()->getOutputTiming.add(
+        connectorSplit->dataSource->prepareTiming());
+    if (!preparedDataSource) {
+      // There must be a cancellation.
+      VELOX_CHECK(driver_->operatorCtx()->task()->isCancelled());
+      return BlockingReason::kNotBlocked;
     }
+    auto preparedWaveSource = preparedDataSource->toWaveDataSource();
+    waveDataSource_->setFromDataSource(std::move(preparedWaveSource));
+  } else {
+    waveDataSource_->addSplit(connectorSplit);
   }
   ++stats().wlock()->numSplits;
 
@@ -185,12 +185,9 @@ void TableScan::preload(std::shared_ptr<connector::ConnectorSplit> split) {
   // avoid needless work.
   split->dataSource = std::make_unique<AsyncSource<connector::DataSource>>(
       [type = outputType_,
-       source = waveDataSource_,
        table = tableHandle_,
        columns = columnHandles_,
        connector = connector_,
-       defines = defines_,
-       this,
        ctx = driver_->operatorCtx()->createConnectorQueryCtx(
            split->connectorId, planNodeId_, connectorPool_),
        task = driver_->operatorCtx()->task(),
@@ -210,35 +207,33 @@ void TableScan::preload(std::shared_ptr<connector::ConnectorSplit> split) {
         if (task->isCancelled()) {
           return nullptr;
         }
-        WithSubfieldMap subfields(driver_->subfields());
-        auto waveSource = ptr->toWaveDataSource();
-        waveSource->setOutputOperands(defines);
-        waveSource->addSplit(split);
+        // The split may be read by another driver than the one that preloads
+        // it, and this may run after the preloading driver is gone. The driver
+        // that reads the split gives the split reader its operands in
+        // setFromDataSource().
+        ptr->toWaveDataSource()->addSplit(split);
         return ptr;
       });
 }
 
 void TableScan::checkPreload() {
   auto ioExecutor = connector_->ioExecutor();
-  if (maxPreloadedSplits_ == 0 || !ioExecutor ||
+  if (maxSplitPreloadPerDriver_ == 0 || !ioExecutor ||
       !connector_->supportsSplitPreload()) {
     return;
   }
-  if (dataSource_->allPrefetchIssued()) {
-    maxPreloadedSplits_ = driverCtx_->task->numDrivers(driverCtx_->driver) *
-        maxSplitPreloadPerDriver_;
-    if (!splitPreloader_) {
-      splitPreloader_ =
-          [ioExecutor, this](std::shared_ptr<connector::ConnectorSplit> split) {
-            preload(split);
-
-            ioExecutor->add(
-                [taskHolder = driver_->operatorCtx()->task(), split]() mutable {
-                  split->dataSource->prepare();
-                  split.reset();
-                });
-          };
-    }
+  maxPreloadedSplits_ = driverCtx_->task->numDrivers(driverCtx_->driver) *
+      maxSplitPreloadPerDriver_;
+  if (!splitPreloader_) {
+    splitPreloader_ = [ioExecutor,
+                       this](std::shared_ptr<connector::ConnectorSplit> split) {
+      preload(split);
+      ioExecutor->add(
+          [taskHolder = driver_->operatorCtx()->task(), split]() mutable {
+            split->dataSource->prepare();
+            split.reset();
+          });
+    };
   }
 }
 

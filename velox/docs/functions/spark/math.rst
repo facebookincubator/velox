@@ -102,7 +102,8 @@ Mathematical Functions
 .. spark:function:: checked_divide(x, y) -> [same as x]
 
     Returns the results of dividing x by y. The types of x and y must be the same.
-    Division by zero results in an error. Corresponds to Spark's operator ``/`` with ``failOnError`` as true.
+    Division by zero results in an error with the error code ``SPARK:DIVIDE_BY_ZERO``.
+    Corresponds to Spark's operator ``/`` with ``failOnError`` as true.
 
 .. spark:function:: checked_multiply(x, y) -> [same as x]
    :noindex:
@@ -386,10 +387,24 @@ Mathematical Functions
         SELECT not false; -- true
         SELECT not NULL; -- NULL
 
-.. spark:function:: pmod(n, m) -> [same as n]
+.. spark:function:: pmod(n, m) -> [same as n] (ANSI compliant)
 
-    Returns the positive remainder of n divided by m.
+    Returns the modulo after adjusting a negative remainder by the divisor.
+    Non-NaN results are nonnegative when the divisor is positive; negative
+    divisors can produce negative results.
     Supported types are: TINYINT, SMALLINT, INTEGER, BIGINT, REAL and DOUBLE.
+    Both operands must have the same type.
+
+    Null operands return null. With ``spark.ansi_enabled=false``, zero divisors
+    return null; with ``spark.ansi_enabled=true``, they raise a division-by-zero
+    error. ::
+
+        SELECT pmod(-7, 3); -- 2
+        SELECT pmod(-7, -3); -- -1
+        SELECT pmod(-1, CAST(-2147483648 AS INT)); -- 2147483647
+        SELECT pmod(-6.0D, 3.0D); -- -0.0
+        SELECT pmod(1, 0); -- NULL with ANSI mode disabled
+        SELECT pmod(1, 0); -- Division by zero error with ANSI mode enabled
 
 .. spark:function:: power(x, p) -> double
 

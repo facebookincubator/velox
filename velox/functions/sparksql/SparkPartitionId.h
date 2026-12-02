@@ -25,6 +25,10 @@ template <typename T>
 struct SparkPartitionIdFunction {
   VELOX_DEFINE_FUNCTION_TYPES(T);
 
+  // Folding outside a driver, such as in a planner, would fix one partition id
+  // for all drivers.
+  static constexpr bool is_deterministic = false;
+
   void initialize(
       const std::vector<TypePtr>& /*inputTypes*/,
       const core::QueryConfig& config) {

@@ -1360,6 +1360,54 @@ class PlanBuilder {
       int32_t dispatchBatchSize = 0,
       std::string executionPhase = "INLINE");
 
+  /// A Python function pythonCall() can call: its pickled code, result type,
+  /// and whether it is deterministic.
+  struct PythonFunction {
+    std::string pickledFunction;
+    TypePtr resultType;
+    bool deterministic{false};
+  };
+
+  /// Sets the Python environment pythonCall() runs functions in.
+  ///
+  /// @param environmentUri See core::PythonCallNode.
+  /// @param pythonVersion See core::PythonCallNode.
+  PlanBuilder& setPythonEnvironment(
+      std::string environmentUri,
+      std::string pythonVersion);
+
+  /// Add a PythonCallNode that evaluates Python functions on the input and
+  /// appends their results to the input columns, in the environment
+  /// setPythonEnvironment() set, e.g.
+  ///
+  ///   setPythonEnvironment("file:///usr/bin/python3", "3.12")
+  ///       .pythonCall(
+  ///           {{"len", {pickledLen, BIGINT()}}, {"str", {pickledStr,
+  ///           VARCHAR()}}},
+  ///           {"len(c0) AS n", "try(len(str(c1))) AS m"});
+  ///
+  /// @param registry The functions the calls can name, by name. Only the
+  /// functions the calls use go into the node.
+  /// @param calls SQL calls of functions in 'registry', each optionally
+  /// wrapped in try(). An alias names a call's result column, which defaults
+  /// to p<i> for the i-th call, as in project(). Arguments are input columns,
+  /// constants, or calls of other functions in 'registry'.
+  PlanBuilder& pythonCall(
+      const folly::F14FastMap<std::string, PythonFunction>& registry,
+      const std::vector<std::string>& calls);
+
+  /// Same as above, but drops input columns that are no longer needed once
+  /// the calls are evaluated, such as columns only the calls read. For
+  /// pythonCall(..., {"len(c0) AS n"}, {"n", "c1"}), the output is n and c1,
+  /// without c0.
+  ///
+  /// @param outputColumns The columns to output, in order: the calls' result
+  /// columns and the input columns to keep.
+  PlanBuilder& pythonCall(
+      const folly::F14FastMap<std::string, PythonFunction>& registry,
+      const std::vector<std::string>& calls,
+      const std::vector<std::string>& outputColumns);
+
   /// Add a PartitionedOutputNode to hash-partition the input on the specified
   /// keys using exec::HashPartitionFunction.
   ///
@@ -1496,6 +1544,22 @@ class PlanBuilder {
       const std::vector<std::string>& rightKeys,
       const core::PlanNodePtr& build,
       const std::string& filter,
+      const std::vector<std::string>& outputLayout,
+      core::JoinType joinType = core::JoinType::kInner,
+      bool nullAware = false,
+      bool nullAsValue = false);
+
+  /// Same as above, with the join keys and the filter given as one SQL
+  /// condition.
+  ///
+  /// @param condition Conjuncts joined by AND. Each conjunct that equates a
+  /// probe column with a build column, in either order, is a join key. The
+  /// others form the filter. Needs at least one join key. For example,
+  /// "t0 = u0 AND t1 = u1 AND t2 < u2" joins on (t0, t1) = (u0, u1) and
+  /// filters on t2 < u2.
+  PlanBuilder& hashJoin(
+      const std::string& condition,
+      const core::PlanNodePtr& build,
       const std::vector<std::string>& outputLayout,
       core::JoinType joinType = core::JoinType::kInner,
       bool nullAware = false,
@@ -1914,6 +1978,18 @@ class PlanBuilder {
   }
 
  private:
+  // Adds a HashJoinNode. 'filter' is typed against the probe columns followed
+  // by the build columns, or null.
+  PlanBuilder& addHashJoin(
+      const std::vector<std::string>& leftKeys,
+      const std::vector<std::string>& rightKeys,
+      const core::PlanNodePtr& build,
+      const core::TypedExprPtr& filter,
+      const std::vector<std::string>& outputLayout,
+      core::JoinType joinType,
+      bool nullAware,
+      bool nullAsValue);
+
   // Adds a TopNRowNumberNode with the given rank column and partial flag.
   PlanBuilder& addTopNRowNumber(
       std::string_view function,
@@ -1988,6 +2064,9 @@ class PlanBuilder {
  protected:
   core::PlanNodePtr planNode_;
   parse::ParseOptions options_;
+  // The Python environment URI and version pythonCall() uses.
+  std::string pythonEnvironmentUri_;
+  std::string pythonVersion_;
   std::shared_ptr<TableScanBuilder> tableScanBuilder_;
   std::shared_ptr<IndexLookupJoinBuilder> indexLookupJoinBuilder_;
   std::shared_ptr<TableWriterBuilder> tableWriterBuilder_;

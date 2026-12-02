@@ -390,11 +390,9 @@ std::vector<uint32_t> sharedDictionaryIndices(
   EXPECT_EQ(EncodingPrefix::dataType(encoded), dataType);
   EXPECT_EQ(EncodingPrefix::readRowCount(encoded, useVarintRowCount), rowCount);
 
-  const char* pos =
-      encoded.data() + EncodingPrefix::prefixSize(encoded, useVarintRowCount);
-  EXPECT_LE(pos, encoded.end());
-  const std::string_view encodedIndices{
-      pos, static_cast<size_t>(encoded.end() - pos)};
+  auto children =
+      encoded.substr(EncodingPrefix::prefixSize(encoded, useVarintRowCount));
+  const auto encodedIndices = encoding::readLengthPrefixedBytes(children);
 
   auto indicesEncoding = EncodingFactory{}.create(
       *pool,
@@ -1558,7 +1556,7 @@ TEST_F(SharedDictionaryWriterTest, fileScopeWithExternalAlphabet) {
       "finalized.");
 }
 
-TEST_F(SharedDictionaryWriterTest, externalAlphabetRejectsUnknownValue) {
+TEST_F(SharedDictionaryWriterTest, externalAlphabetStoresMisses) {
   struct TestParam {
     SharedDictionaryScope scope;
     bool useExternalAlphabet;
@@ -1588,18 +1586,25 @@ TEST_F(SharedDictionaryWriterTest, externalAlphabetRejectsUnknownValue) {
             testData.useExternalAlphabet));
     Buffer buffer{*pool_};
 
-    // An external alphabet cannot grow, so an unseen value is a writer input
-    // error rather than a new dictionary entry.
-    const std::vector<int32_t> values{10, 99};
-    NIMBLE_ASSERT_USER_THROW(
-        encodeValues(
-            writer,
-            /*stripeIndex=*/0,
-            streamView(descriptor_, values),
-            buffer),
-        fmt::format(
-            "{} shared dictionary 29 does not contain value 99.",
-            testData.scope));
+    // An external alphabet cannot grow, so a value it lacks is a miss. The
+    // encoding stores misses as exceptions.
+    const std::vector<int32_t> values{10, 99, 30, 99, 20, -5};
+    const auto encoded = encodeValues(
+        writer,
+        /*stripeIndex=*/0,
+        streamView(descriptor_, values),
+        buffer);
+    ASSERT_EQ(
+        EncodingPrefix::encodingType(encoded), EncodingType::SharedDictionary);
+
+    Encoding::Options options;
+    options.sharedDictionaryAlphabet = resolver->resolve(
+        /*dictionaryId=*/29, DataType::Int32);
+    auto encoding = createEncoding(encoded, pool_.get(), options);
+    ASSERT_EQ(encoding->rowCount(), values.size());
+    std::vector<int32_t> materialized(values.size());
+    encoding->materialize(encoding->rowCount(), materialized.data());
+    EXPECT_EQ(materialized, values);
   }
 }
 

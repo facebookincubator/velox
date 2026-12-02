@@ -33,6 +33,7 @@
 #include "velox/dwio/nimble/selective/ReaderBase.h"
 #include "velox/dwio/nimble/selective/RowSizeTracker.h"
 #include "velox/dwio/nimble/selective/SelectiveNimbleIndexReader.h"
+#include "velox/dwio/nimble/tablet/TabletReaderCache.h"
 #include "velox/serializers/KeyEncoder.h"
 
 namespace facebook::nimble {
@@ -1220,7 +1221,16 @@ std::unique_ptr<dwio::common::Reader>
 SelectiveNimbleReaderFactory::createReader(
     std::unique_ptr<dwio::common::BufferedInput> input,
     const dwio::common::ReaderOptions& options) {
-  return std::make_unique<SelectiveNimbleReader>(std::move(input), options);
+  if (tabletReaderCache_ == nullptr || !options.loadClusterIndex()) {
+    return std::make_unique<SelectiveNimbleReader>(std::move(input), options);
+  }
+
+  // The tablet outlives this reader. That is safe for the reader's file handle,
+  // which the tablet reads only while it is built.
+  const auto cachedTablet = tabletReaderCache_->get(
+      input->getReadFile(), TabletReader::configureOptions(options));
+  return std::make_unique<SelectiveNimbleReader>(
+      ReaderBase::create(std::move(input), cachedTablet, options), options);
 }
 
 std::unique_ptr<dwio::common::Reader>

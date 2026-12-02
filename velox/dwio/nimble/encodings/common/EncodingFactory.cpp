@@ -17,6 +17,8 @@
 
 #include <utility>
 
+#include <folly/CPortability.h>
+
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/encodings/ALPEncoding.h"
 #include "velox/dwio/nimble/encodings/ALPRDEncoding.h"
@@ -32,6 +34,7 @@
 #include "velox/dwio/nimble/encodings/FsstEncoding.h"
 #include "velox/dwio/nimble/encodings/HuffmanEncoding.h"
 #include "velox/dwio/nimble/encodings/MainlyConstantEncoding.h"
+#include "velox/dwio/nimble/encodings/MainlyIntegerEncoding.h"
 #include "velox/dwio/nimble/encodings/NullableEncoding.h"
 #include "velox/dwio/nimble/encodings/PFOREncoding.h"
 #include "velox/dwio/nimble/encodings/PartitionedEliasFanoEncoding.h"
@@ -83,19 +86,19 @@ std::unique_ptr<Encoding> createSharedDictionaryEncoding(
       dataType);
 }
 
-} // namespace
-
-std::unique_ptr<Encoding> EncodingFactory::create(
+// Creates the encoding `data` holds, reading it with `options`. Inlined into
+// both create() overloads so that neither pays an extra call.
+FOLLY_ALWAYS_INLINE std::unique_ptr<Encoding> createEncoding(
     velox::memory::MemoryPool& pool,
     std::string_view data,
-    std::function<void*(uint32_t)> stringBufferFactory) const {
+    const std::function<void*(uint32_t)>& stringBufferFactory,
+    const Encoding::Options& options) {
   NIMBLE_CHECK_FILE(
       data.size() >= EncodingPrefix::kRowCountOffset,
       "Truncated encoding prefix.");
   // Maybe we should have a magic number of encodings too? Hrm.
   const EncodingType encodingType = EncodingPrefix::encodingType(data);
   const DataType dataType = EncodingPrefix::dataType(data);
-  const auto& options = options_;
 
   switch (encodingType) {
     case EncodingType::Trivial: {
@@ -154,6 +157,12 @@ std::unique_ptr<Encoding> EncodingFactory::create(
           DataType::String,
           "Trying to deserialize a FsstEncoding with a non-string data type.");
       return std::make_unique<FsstEncoding>(
+          pool, data, stringBufferFactory, options);
+    }
+    case EncodingType::MainlyInteger: {
+      NIMBLE_CHECK_FILE_EQ(
+          dataType, DataType::String, "MainlyInteger must be a string stream");
+      return std::make_unique<MainlyIntegerEncoding>(
           pool, data, stringBufferFactory, options);
     }
     case EncodingType::Delta: {
@@ -238,13 +247,21 @@ std::unique_ptr<Encoding> EncodingFactory::create(
   }
 }
 
+} // namespace
+
+std::unique_ptr<Encoding> EncodingFactory::create(
+    velox::memory::MemoryPool& pool,
+    std::string_view data,
+    std::function<void*(uint32_t)> stringBufferFactory) const {
+  return createEncoding(pool, data, stringBufferFactory, options_);
+}
+
 std::unique_ptr<Encoding> EncodingFactory::create(
     velox::memory::MemoryPool& pool,
     std::string_view data,
     std::function<void*(uint32_t)> stringBufferFactory,
     const Encoding::Options& options) const {
-  return EncodingFactory{options}.create(
-      pool, data, std::move(stringBufferFactory));
+  return createEncoding(pool, data, stringBufferFactory, options);
 }
 
 std::string_view EncodingFactory::slice(
@@ -381,23 +398,61 @@ std::string_view EncodingFactory::encode(
             sharedDictionaryInput.has_value(),
             "SharedDictionary encoding requires writer-provided dictionary "
             "indices.");
-        NIMBLE_CHECK_EQ(
-            sharedDictionaryInput->indices.size(),
-            castedValues.size(),
-            "SharedDictionary index count differs from value count.");
+        const auto& inDictionary = sharedDictionaryInput->inDictionary;
+        // The values the dictionary misses, in row order.
+        Vector<T> exceptions{&buffer.getMemoryPool()};
+        if (inDictionary.empty()) {
+          NIMBLE_CHECK_EQ(
+              sharedDictionaryInput->indices.size(),
+              castedValues.size(),
+              "SharedDictionary index count differs from value count.");
+        } else {
+          NIMBLE_CHECK_EQ(
+              inDictionary.size(),
+              castedValues.size(),
+              "SharedDictionary in-dictionary flag count differs from value "
+              "count.");
+          for (size_t i = 0; i < castedValues.size(); ++i) {
+            if (!inDictionary[i]) {
+              exceptions.push_back(
+                  detail::castFromPhysicalType<T>(castedValues[i]));
+            }
+          }
+        }
+        // Temporary. The policy creator gets only a data type, so the children
+        // are told apart by data type and creation order. encode() creates
+        // them in order: indices (unless every row is a miss), inDictionary,
+        // then exceptions. Uint32 exceptions follow the indices.
+        // TODO: Remove this when shared dictionary children get their
+        // identifiers through encodeNested.
+        bool indicesPending =
+            !sharedDictionaryInput->indices.empty() || exceptions.empty();
         EncodingSelectionPolicyCreator nestedPolicyCreator =
-            [&selection](DataType nestedDataType)
+            [&selection, &indicesPending](DataType nestedDataType)
             -> std::unique_ptr<EncodingSelectionPolicyBase> {
+          if (nestedDataType == DataType::Uint32 && indicesPending) {
+            indicesPending = false;
+            return selection.template createNestedPolicy<uint32_t>(
+                EncodingType::SharedDictionary,
+                EncodingIdentifiers::SharedDictionary::Indices);
+          }
+          if (nestedDataType == DataType::Bool) {
+            return selection.template createNestedPolicy<bool>(
+                EncodingType::SharedDictionary,
+                EncodingIdentifiers::SharedDictionary::InDictionary);
+          }
           NIMBLE_CHECK_EQ(
               nestedDataType,
-              DataType::Uint32,
-              "SharedDictionary index stream must use Uint32.");
-          return selection.template createNestedPolicy<uint32_t>(
+              TypeTraits<T>::dataType,
+              "SharedDictionary exceptions must use the stream data type.");
+          return selection.template createNestedPolicy<T>(
               EncodingType::SharedDictionary,
-              EncodingIdentifiers::SharedDictionary::Indices);
+              EncodingIdentifiers::SharedDictionary::Exceptions);
         };
         return SharedDictionaryEncoding<T>::encode(
             sharedDictionaryInput->indices,
+            inDictionary,
+            std::span<const T>{exceptions.data(), exceptions.size()},
             nestedPolicyCreator,
             buffer,
             options);
@@ -457,6 +512,14 @@ std::string_view EncodingFactory::encode(
       }
       NIMBLE_INCOMPATIBLE_ENCODING(
           "Fsst encoding should only be selected for string_view data types.");
+    }
+    case EncodingType::MainlyInteger: {
+      if constexpr (std::is_same_v<T, std::string_view>) {
+        return MainlyIntegerEncoding::encode(
+            selection, castedValues, buffer, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "MainlyInteger encoding should only be selected for string_view data types.");
     }
     case EncodingType::Delta: {
       if constexpr (isNumericType<physicalType>()) {

@@ -347,6 +347,30 @@ RowVectorPtr WaveDriver::getOutput() {
   barrier_->enter();
   getOutputWatch_.reset();
   [[maybe_unused]] auto guard = folly::makeGuard([&]() { barrier_->leave(); });
+  auto result = advancePipelines();
+  try {
+    waitForKernelsOnSharedState();
+  } catch (const std::exception&) {
+    setError();
+    throw;
+  }
+  return result;
+}
+
+void WaveDriver::waitForKernelsOnSharedState() {
+  if (barrier_->stateMap().states.empty()) {
+    return;
+  }
+  for (auto& pipeline : pipelines_) {
+    // A pipeline that returns batches does not update the shared state, and
+    // its arrived streams must go through makeResult().
+    if (!pipeline.makesHostResult) {
+      waitForArrival(pipeline);
+    }
+  }
+}
+
+RowVectorPtr WaveDriver::advancePipelines() {
   int32_t last = pipelines_.size() - 1;
   try {
     for (int32_t i = last; i >= 0; --i) {
@@ -710,7 +734,9 @@ RowVectorPtr WaveDriver::makeResult(
     WaveStream& stream,
     const OperandSet& lastSet) {
   auto& last = *pipelines_.back().operators.back();
-  auto& rowType = last.outputType();
+  // The plan's output type. The last Wave operator may produce fewer columns,
+  // e.g. a scan whose struct fields are projected without a kernel.
+  auto& rowType = outputType_;
   auto operatorId = last.operatorId();
   std::vector<VectorPtr> children(rowType->size());
   int32_t numRows = stream.getOutput(
@@ -813,6 +839,15 @@ void WaveDriver::updateStats() {
       "wave.stagingNanos",
       RuntimeCounter(
           waveStats_.stagingTime.micros * 1000, RuntimeCounter::Unit::kNanos));
+  lockedStats->addRuntimeStat(
+      "wave.numReaderKernels", RuntimeCounter(waveStats_.numReaderKernels));
+  lockedStats->addRuntimeStat(
+      "wave.numNewReaderKernels",
+      RuntimeCounter(waveStats_.numNewReaderKernels));
+  lockedStats->addRuntimeStat(
+      "wave.readerLaunchNanos",
+      RuntimeCounter(
+          waveStats_.readerLaunchMicros * 1000, RuntimeCounter::Unit::kNanos));
   if (FLAGS_wave_transfer_timing) {
     lockedStats->addRuntimeStat(
         "wave.transferWaitNanos",

@@ -31,7 +31,6 @@
 #include "velox/common/io/IoStatisticsRuntimeStats.h"
 #include "velox/common/time/Timer.h"
 #include "velox/connectors/common/FileColumnHandle.h"
-#include "velox/connectors/common/FileConnectorUtil.h"
 #include "velox/connectors/common/FileSplitReader.h"
 #include "velox/connectors/common/PartitionValue.h"
 #include "velox/connectors/hive/FileHandle.h"
@@ -41,6 +40,7 @@
 #include "velox/core/Expressions.h"
 #include "velox/core/QueryCtx.h"
 #include "velox/expression/ExprOptimizer.h"
+#include "velox/expression/ExprToSubfieldFilter.h"
 #include "velox/functions/lib/string/StringImpl.h"
 #include "velox/type/Filter.h"
 
@@ -312,7 +312,7 @@ ScanFilters splitAndFoldFilters(
   // remaining filter into subfield filters, as the CPU data source does.
   filters.sampleRate = tableHandle.sampleRate();
   const auto remainingFilter =
-      facebook::velox::connector::extractFiltersFromRemainingFilter(
+      facebook::velox::exec::ExprToSubfieldFilterParser::extractFilters(
           tableHandle.remainingFilter(),
           expressionEvaluator,
           filters.subfieldFilters,
@@ -764,6 +764,7 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
         .filename = split_->filePath,
         .tokenProvider = connectorQueryCtx_->fsTokenProvider()};
     auto fileProperties = FileProperties{};
+    fileProperties.cancellationToken = connectorQueryCtx_->cancellationToken();
     auto const fileHandleCachePtr = fileHandleFactory_->generate(
         fileHandleKey, &fileProperties, ioStats_ ? ioStats_.get() : nullptr);
     if (fileHandleCachePtr.get() and fileHandleCachePtr.get()->file) {
@@ -883,7 +884,10 @@ std::optional<RowVectorPtr> CudfHiveDataSource::next(
     auto originalTable =
         std::make_unique<cudf::table>(std::move(cudfTableColumns));
     cudfTable = cudf::apply_retention_mask(
-        *originalTable, asView(filterResult), stream, get_output_mr());
+        *originalTable,
+        asView(filterResult),
+        stream,
+        withTempMr(get_output_mr()));
     nRows = cudfTable->num_rows();
   }
   totalRemainingFilterTime_.fetch_add(
@@ -918,9 +922,10 @@ std::optional<RowVectorPtr> CudfHiveDataSource::next(
     for (const auto index : outputIndices) {
       auto& column = columns[index];
       outputColumns.push_back(
-          --remainingUses[index] == 0 ? std::move(column)
-                                      : std::make_unique<cudf::column>(
-                                            *column, stream, get_output_mr()));
+          --remainingUses[index] == 0
+              ? std::move(column)
+              : std::make_unique<cudf::column>(
+                    *column, stream, withTempMr(get_output_mr())));
     }
     cudfTable = std::make_unique<cudf::table>(std::move(outputColumns));
   } else if (outputType_->size() < cudfTable->num_columns()) {
@@ -1081,7 +1086,8 @@ CudfHiveDataSource::makePartitionKeyColumns(
   columns.reserve(partitionKeyScalars_.size());
   for (const auto& scalar : partitionKeyScalars_) {
     columns.push_back(
-        cudf::make_column_from_scalar(*scalar, numRows, stream, mr));
+        cudf::make_column_from_scalar(
+            *scalar, numRows, stream, withTempMr(mr)));
   }
   return columns;
 }

@@ -184,9 +184,7 @@ std::shared_ptr<const Type> updateArrayColumnNames(
 
   // The renaming walks every column, projected or not, and asArray() below
   // rejects a sliding window array. Rebuilds the array around the renamed
-  // elements and keeps its offsets and lengths streams, so a schema with a
-  // SlidingWindowArray column can still project its other columns. Projecting
-  // the column itself fails in buildProjectedNimbleType().
+  // elements and keeps its offsets and lengths streams.
   if (inputType->kind() == Kind::SlidingWindowArray) {
     const auto& array = inputType->asSlidingWindowArray();
     auto newElements =

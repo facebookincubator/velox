@@ -48,7 +48,7 @@ partitionByHashRouting(
       cudf::hash_id::HASH_MURMUR3,
       routing.seed,
       stream,
-      mr);
+      withTempMr(mr));
   VELOX_CHECK_EQ(bucketOffsets.size(), routing.numBuckets + 1);
 
   std::vector<cudf::size_type> offsets;
@@ -132,7 +132,7 @@ CudfVectorPtr releaseChunk(InputChunk chunk) {
     // Copy the slice out, so that the table it shares with other chunks can
     // be released.
     auto copy = std::make_unique<cudf::table>(
-        chunk.view, chunk.stream, get_output_mr());
+        chunk.view, chunk.stream, withTempMr(get_output_mr()));
     const auto numRows = copy->num_rows();
     table = std::make_shared<CudfVector>(
         chunk.pool, chunk.type, numRows, std::move(copy), chunk.stream);

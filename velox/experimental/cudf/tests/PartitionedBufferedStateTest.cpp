@@ -169,7 +169,7 @@ class IdentityBufferedStateOps final : public BufferedStateOps {
     }
     // A chunk routed on the device is a slice of a shared table.
     auto table = std::make_unique<cudf::table>(
-        chunk.view, chunk.stream, get_output_mr());
+        chunk.view, chunk.stream, withTempMr(get_output_mr()));
     const auto numRows = table->num_rows();
     return std::make_shared<CudfVector>(
         pool_, rowType_, numRows, std::move(table), chunk.stream);
@@ -767,8 +767,8 @@ TEST_F(PartitionedBufferedStateTest, DISABLED_routingCostByLeafCount) {
 
   std::vector<std::unique_ptr<cudf::column>> columns;
   for (int i = 0; i <= kNumPayloadColumns; ++i) {
-    cudf::numeric_scalar<int64_t> init(i * 1'000, true, stream, mr);
-    columns.push_back(cudf::sequence(kNumRows, init, stream, mr));
+    cudf::numeric_scalar<int64_t> init(i * 1'000, true, stream, tempMrs());
+    columns.push_back(cudf::sequence(kNumRows, init, stream, withTempMr(mr)));
   }
   cudf::table table(std::move(columns));
   const auto input = table.view();
@@ -803,7 +803,7 @@ TEST_F(PartitionedBufferedStateTest, DISABLED_routingCostByLeafCount) {
             cudf::hash_id::HASH_MURMUR3,
             seed++,
             stream,
-            mr);
+            withTempMr(mr));
         auto halves = cudf::split(
             partitioned->view(),
             std::vector<cudf::size_type>{offsets[1]},
@@ -850,7 +850,7 @@ TEST_F(PartitionedBufferedStateTest, DISABLED_routingCostByLeafCount) {
           cudf::hash_id::HASH_MURMUR3,
           routing.seed,
           stream,
-          mr);
+          withTempMr(mr));
     });
 
     std::cout << splits << " " << numLeaves << " " << seedPerLevel << " "

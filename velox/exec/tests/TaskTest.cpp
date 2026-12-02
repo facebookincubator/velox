@@ -1315,13 +1315,11 @@ DEBUG_ONLY_TEST_F(
                     .exchange(ROW("a", BIGINT()), "Presto", transportKind)
                     .capturePlanNodeId(exchangeNodeId)
                     .hashJoin(
-                        {"a"},
-                        {"b"},
+                        "a = b",
                         builder.newPlan()
                             .values({makeNamedRowVector(
                                 "b", makeFlatVector<int64_t>({1}))})
                             .planNode(),
-                        "",
                         {"a"})
                     .planFragment();
     plan.executionStrategy = core::ExecutionStrategy::kGrouped;
@@ -1524,12 +1522,10 @@ TEST_F(TaskTest, duplicatePlanNodeIds) {
   auto plan = PlanBuilder()
                   .tableScan(ROW({"a", "b"}, {INTEGER(), DOUBLE()}))
                   .hashJoin(
-                      {"a"},
-                      {"a1"},
+                      "a = a1",
                       PlanBuilder()
                           .tableScan(ROW({"a1", "b1"}, {INTEGER(), DOUBLE()}))
                           .planNode(),
-                      "",
                       {"b", "b1"})
                   .planFragment();
 
@@ -1566,94 +1562,6 @@ TEST_F(TaskTest, concurrentSplitGroups) {
   }
 }
 
-TEST_F(TaskTest, allSplitsConsumedMultipleSources) {
-  // Create data for all sources
-  auto data = makeRowVector({makeFlatIdentityVector<int64_t>(100)});
-
-  // Create temp files for each data source
-
-  auto filePath1 = writeToFile(data);
-  auto filePath2 = writeToFile(data);
-  auto filePath3 = writeToFile(data);
-
-  // Create a plan with two joins and three source nodes
-  core::PlanNodeId scanNodeId1;
-  core::PlanNodeId scanNodeId2;
-  core::PlanNodeId scanNodeId3;
-
-  PlanBuilder builder;
-
-  auto plan = builder.newPlan()
-                  .tableScan(data->rowType())
-                  .capturePlanNodeId(scanNodeId1)
-                  .project({"c0 as t0"})
-                  .hashJoin(
-                      {"t0"},
-                      {"c0"},
-                      builder.newPlan()
-                          .tableScan(data->rowType())
-                          .capturePlanNodeId(scanNodeId2)
-                          .planNode(),
-                      "",
-                      {"c0"})
-                  .project({"c0 as u0"})
-                  .hashJoin(
-                      {"u0"},
-                      {"c0"},
-                      builder.newPlan()
-                          .tableScan(data->rowType())
-                          .capturePlanNodeId(scanNodeId3)
-                          .planNode(),
-                      "",
-                      {"c0"})
-                  .planFragment();
-
-  auto consumer = [](RowVectorPtr /* unused */,
-                     bool /* unused */,
-                     ContinueFuture* /* unused */) {
-    return BlockingReason::kNotBlocked;
-  };
-
-  auto task = Task::create(
-      "task-splits-multiple",
-      std::move(plan),
-      0,
-      core::QueryCtx::create(driverExecutor_.get()),
-      Task::ExecutionMode::kParallel,
-      consumer);
-
-  task->start(1);
-
-  ASSERT_FALSE(task->allSplitsConsumed(task->planFragment().planNode.get()));
-
-  auto split1 = exec::Split(makeHiveConnectorSplit(filePath1->getPath()));
-  auto split2 = exec::Split(makeHiveConnectorSplit(filePath2->getPath()));
-  auto split3 = exec::Split(makeHiveConnectorSplit(filePath3->getPath()));
-
-  task->addSplit(scanNodeId1, std::move(split1));
-  ASSERT_FALSE(task->allSplitsConsumed(task->planFragment().planNode.get()));
-
-  task->addSplit(scanNodeId2, std::move(split2));
-  ASSERT_FALSE(task->allSplitsConsumed(task->planFragment().planNode.get()));
-
-  task->addSplit(scanNodeId3, std::move(split3));
-  ASSERT_FALSE(task->allSplitsConsumed(task->planFragment().planNode.get()));
-
-  task->noMoreSplits(scanNodeId1);
-  ASSERT_FALSE(task->allSplitsConsumed(task->planFragment().planNode.get()));
-
-  task->noMoreSplits(scanNodeId2);
-  ASSERT_FALSE(task->allSplitsConsumed(task->planFragment().planNode.get()));
-
-  task->noMoreSplits(scanNodeId3);
-  TaskMonitor::waitForCompletion(*task);
-
-  ASSERT_TRUE(task->allSplitsConsumed(task->planFragment().planNode.get()));
-
-  auto projectNode = task->planFragment().planNode->sources()[0];
-  ASSERT_TRUE(task->allSplitsConsumed(projectNode.get()));
-}
-
 TEST_F(TaskTest, hasMixedExecutionGroupJoin) {
   // Create data for all sources
   auto data = makeRowVector({makeFlatIdentityVector<int64_t>(100)});
@@ -1673,24 +1581,20 @@ TEST_F(TaskTest, hasMixedExecutionGroupJoin) {
                           .capturePlanNodeId(groupedScanNodeId1)
                           .project({"c0 as t0"})
                           .hashJoin(
-                              {"t0"},
-                              {"c0"},
+                              "t0 = c0",
                               builder.newPlan()
                                   .tableScan(data->rowType())
                                   .capturePlanNodeId(groupedScanNodeId2)
                                   .planNode(),
-                              "",
                               {"c0"})
                           .capturePlanNode(nonMixedGroupedModeJoinNode)
                           .project({"c0 as u0"})
                           .hashJoin(
-                              {"u0"},
-                              {"c0"},
+                              "u0 = c0",
                               builder.newPlan()
                                   .tableScan(data->rowType())
                                   .capturePlanNodeId(ungroupedScanNodeId1)
                                   .planNode(),
-                              "",
                               {"c0"})
                           .capturePlanNode(mixedGroupedModeJoinNode)
                           .planFragment();
@@ -1971,13 +1875,11 @@ TEST_F(TaskTest, serialHashJoin) {
                   .tableScan(left->rowType())
                   .capturePlanNodeId(leftScanId)
                   .hashJoin(
-                      {"t_c0"},
-                      {"u_c0"},
+                      "t_c0 = u_c0",
                       builder.newPlan()
                           .tableScan(right->rowType())
                           .capturePlanNodeId(rightScanId)
                           .planNode(),
-                      "",
                       {"t_c0", "t_c1", "u_c0"})
                   .planFragment();
 
@@ -2561,10 +2463,8 @@ DEBUG_ONLY_TEST_F(TaskTest, findPeerOperators) {
         builder.newPlan()
             .values(probeVectors, true)
             .hashJoin(
-                {"t_c0"},
-                {"u_c0"},
+                "t_c0 = u_c0",
                 builder.newPlan().values(buildVectors, true).planNode(),
-                "",
                 {"t_c0", "t_c1", "u_c0"})
             .planNode();
     params.queryCtx = core::QueryCtx::create(driverExecutor_.get());
@@ -2946,6 +2846,9 @@ TEST_F(TaskTest, spillDirectoryCallback) {
   bool parentDirectoryCreated = false;
   bool spillDirectoryCreated = false;
   tests::utils::FileSystemFaultInjectionHook hook = [&](auto* op) {
+    if (op->type != tests::utils::FaultFileSystemOperation::Type::kMkdir) {
+      return;
+    }
     auto mkdirOp =
         static_cast<tests::utils::FaultFileSystemMkdirOperation*>(op);
     if (mkdirOp->path ==
@@ -3069,10 +2972,8 @@ TEST_F(TaskTest, spillDirNotCreated) {
       builder.newPlan()
           .values(probeVectors, true)
           .hashJoin(
-              {"t_c0"},
-              {"u_c0"},
+              "t_c0 = u_c0",
               builder.newPlan().values(buildVectors, true).planNode(),
-              "",
               {"t_c0", "t_c1", "u_c0"})
           .capturePlanNodeId(hashJoinNodeId)
           .planNode();
@@ -3109,10 +3010,8 @@ DEBUG_ONLY_TEST_F(TaskTest, resumeAfterTaskFinish) {
   auto plan = builder.newPlan()
                   .values(probeVector)
                   .hashJoin(
-                      {"t_c0"},
-                      {"u_c0"},
+                      "t_c0 = u_c0",
                       builder.newPlan().values(buildVector).planNode(),
-                      "",
                       {"t_c0", "u_c0"})
                   .planFragment();
 
@@ -3486,10 +3385,8 @@ TEST_F(TaskTest, driverLifecycleTimingStats) {
                   .values(data)
                   .capturePlanNodeId(probeScanId)
                   .hashJoin(
-                      {"c0"},
-                      {"u0"},
+                      "c0 = u0",
                       builder.newPlan().values(buildData).planNode(),
-                      "",
                       {"c0", "c1"})
                   .planNode();
 

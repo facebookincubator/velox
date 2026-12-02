@@ -2137,6 +2137,15 @@ class HybridFlatMapFieldWriter : public FieldWriter {
                 /*projection=*/false,
                 context.hybridFlatMapGroupKeysLayout())),
         valueType_{type->childAt(1)},
+        hasDictionaryArrayValues_{[&] {
+          const auto& valueType = *type->childAt(1);
+          for (auto id = valueType.id(); id <= valueType.maxId(); ++id) {
+            if (context.hasDictionaryArrayNodeId(id)) {
+              return true;
+            }
+          }
+          return false;
+        }()},
         nodeId_{type->id()},
         hybridMap_{[&] {
           const auto& hybridFlatMap =
@@ -2172,6 +2181,11 @@ class HybridFlatMapFieldWriter : public FieldWriter {
 
   void write(const velox::VectorPtr& vector, const OrderedRanges& ranges)
       override {
+    // A write without rows ends no stripe, so nothing would reset it, and it
+    // must not use up the stripe's one write.
+    if (ranges.size() == 0) {
+      return;
+    }
     ingestMap(vector, ranges);
   }
 
@@ -2399,6 +2413,7 @@ class HybridFlatMapFieldWriter : public FieldWriter {
     if constexpr (K == velox::TypeKind::VARCHAR) {
       group.keyPresenceList->mutableData().push_back(
           context_.stringBuffer().writeString(key));
+      group.keyPresenceList->extraMemory() += key.size();
     } else {
       group.keyPresenceList->mutableData().push_back(folly::to<KeyType>(key));
     }
@@ -2411,6 +2426,19 @@ class HybridFlatMapFieldWriter : public FieldWriter {
       const velox::VectorPtr& values,
       const std::vector<velox::vector_size_t>& valueIndices) {
     if (valueIndices.empty()) {
+      return;
+    }
+
+    // A dictionary array writer takes a dictionary whose indices never
+    // decrease as already deduplicated, so it would keep repeated arrays.
+    // Positions in increasing order go to it as ranges of the flat values.
+    if (hasDictionaryArrayValues_ &&
+        std::is_sorted(valueIndices.begin(), valueIndices.end())) {
+      OrderedRanges ranges;
+      for (const auto index : valueIndices) {
+        ranges.add(index, 1);
+      }
+      group.valueWriter->write(values, ranges);
       return;
     }
     // The indices are key-major positions in the original MapVector value
@@ -2436,7 +2464,12 @@ class HybridFlatMapFieldWriter : public FieldWriter {
   // resets in first-seen order; a Default group that lists its keys emits each
   // batch's keys in first-seen order within the batch instead.
   void ingestMap(const velox::VectorPtr& vector, const OrderedRanges& ranges) {
-    NIMBLE_CHECK(!written_, "Hybrid FlatMap supports one write per reset.");
+    // The streams of a stripe hold one key-major batch, which a second write
+    // cannot extend.
+    NIMBLE_USER_CHECK(
+        !written_,
+        "A stripe with a Hybrid FlatMap column must hold the rows of one "
+        "write. Call flush() after each write().");
     written_ = true;
     NIMBLE_USER_CHECK_EQ(
         vector->type()->kind(),
@@ -2462,6 +2495,11 @@ class HybridFlatMapFieldWriter : public FieldWriter {
     } else {
       auto decodingContext = context_.decodingContext();
       auto& decodedMap = decodingContext.decode(vector, ranges);
+      if (decodedMap.base()->encoding() ==
+          velox::VectorEncoding::Simple::FLAT_MAP) {
+        NIMBLE_NOT_IMPLEMENTED(
+            "FlatMapVector input to a Hybrid FlatMap column is not implemented yet.");
+      }
       map = decodedMap.base()->template as<velox::MapVector>();
       NIMBLE_USER_CHECK_NOT_NULL(
           map, "Hybrid FlatMap requires MapVector-backed MAP input.");
@@ -2488,8 +2526,15 @@ class HybridFlatMapFieldWriter : public FieldWriter {
                           const auto& keysVector,
                           uint32_t rowOrdinal) {
       totalKeyCount += lengths[row];
+      const bool keysMayHaveNulls = keysVector.hasNulls();
       for (auto entry = offsets[row], end = entry + lengths[row]; entry < end;
            ++entry) {
+        if (keysMayHaveNulls) {
+          NIMBLE_USER_CHECK(
+              !keysVector.isNullAt(entry),
+              "Hybrid FlatMap keys cannot be null for node {}.",
+              nodeId_);
+        }
         const auto keyValue = keysVector.valueAt(entry);
         const auto key = canonicalKey(flatMapKeyToString(keyValue));
         if constexpr (K == velox::TypeKind::VARCHAR) {
@@ -2576,6 +2621,10 @@ class HybridFlatMapFieldWriter : public FieldWriter {
   }
 
   const std::shared_ptr<const velox::dwio::common::TypeWithId>& valueType_;
+
+  // Whether the value subtree has dictionary arrays. writeGroupValues() then
+  // passes increasing positions as ranges of the flat values.
+  const bool hasDictionaryArrayValues_;
   const uint32_t nodeId_;
   // The column's Hybrid FlatMap for its key type: a copy of the one in the
   // writer options, which shares its groups and the lookup that finds the
@@ -3282,6 +3331,10 @@ class SlidingWindowArrayFieldWriter : public FieldWriter {
     offsetsStream_.reset();
     lengthsStream_.reset();
     elements_->reset();
+    // Frees the scratch buffers at the end of a stripe. Rows of one stripe
+    // reuse them.
+    ingestRows_.clear();
+    borderLengths_.clear();
     baseRows_.clear();
     baseStart_ = 0;
     lastRowStart_ = 0;
@@ -3341,6 +3394,7 @@ class SlidingWindowArrayFieldWriter : public FieldWriter {
     uint64_t numElements{0};
     uint64_t numNullElements{0};
     uint64_t numAppendedNullElements{0};
+    const bool mayHaveNullElements = elements.hasNulls();
     const auto numNonNulls = iterateNonNullIndices<true>(
         ranges,
         offsetsStream_.mutableNonNulls(),
@@ -3354,11 +3408,13 @@ class SlidingWindowArrayFieldWriter : public FieldWriter {
           // The appended values are the last ones of the row.
           const auto firstAppended = rowLength - numAppended;
           numElements += rowLength;
-          for (velox::vector_size_t i = 0; i < rowLength; ++i) {
-            if (!ingestRows_[i].has_value()) {
-              ++numNullElements;
-              if (i >= firstAppended) {
-                ++numAppendedNullElements;
+          if (mayHaveNullElements) {
+            for (velox::vector_size_t i = 0; i < rowLength; ++i) {
+              if (!ingestRows_[i].has_value()) {
+                ++numNullElements;
+                if (i >= firstAppended) {
+                  ++numAppendedNullElements;
+                }
               }
             }
           }
@@ -3400,7 +3456,9 @@ class SlidingWindowArrayFieldWriter : public FieldWriter {
       const Elements& elements,
       velox::vector_size_t offset,
       velox::vector_size_t length) {
-    ingestRows_.clear();
+    // resize(0) keeps the buffer for the next row. nimble::Vector::clear()
+    // frees it, so each row would allocate it again from the memory pool.
+    ingestRows_.resize(0);
     if (!elements.hasNulls()) {
       for (auto i = offset; i < offset + length; ++i) {
         ingestRows_.emplace_back(
@@ -3437,7 +3495,7 @@ class SlidingWindowArrayFieldWriter : public FieldWriter {
       baseStart_ = numStoredElements_;
       offsets.push_back(lastRowStart_);
       appendRows(length);
-      baseRows_.clear();
+      baseRows_.resize(0);
       baseRows_.insert(baseRows_.end(), ingestRows_.begin(), ingestRows_.end());
       return length;
     }
@@ -3456,7 +3514,7 @@ class SlidingWindowArrayFieldWriter : public FieldWriter {
     const auto numAppended = length - numShared;
     appendRows(numAppended);
     baseStart_ = lastRowStart_;
-    baseRows_.clear();
+    baseRows_.resize(0);
     baseRows_.insert(baseRows_.end(), ingestRows_.begin(), ingestRows_.end());
     return numAppended;
   }
@@ -3471,7 +3529,7 @@ class SlidingWindowArrayFieldWriter : public FieldWriter {
   std::optional<uint32_t> findSlide() {
     const auto length = static_cast<uint32_t>(ingestRows_.size());
     const auto baseLength = static_cast<uint32_t>(baseRows_.size());
-    borderLengths_.clear();
+    borderLengths_.resize(0);
     borderLengths_.push_back(0);
 
     // Counts the leading row values known to match the slid base.
@@ -3599,6 +3657,31 @@ std::unique_ptr<FieldWriter> createSlidingWindowArrayFieldWriter(
 }
 
 } // namespace
+
+void FieldWriterContext::addHybridFlatMapColumns(
+    const velox::dwio::common::TypeWithId& root,
+    const folly::F14FastMap<std::string, HybridFlatMap>& columns) {
+  reserveHybridFlatMapNodes(columns.size());
+  for (const auto& [columnName, hybridMap] : columns) {
+    const auto childIndex =
+        root.type()->asRow().getChildIdxIfExists(columnName);
+    NIMBLE_USER_CHECK(
+        childIndex.has_value(),
+        "Hybrid FlatMap column does not exist: {}.",
+        columnName);
+    const auto& child = *root.childAt(*childIndex);
+    NIMBLE_USER_CHECK(
+        !hasFlatMapNodeId(child.id()),
+        "Column cannot use both FlatMap and Hybrid FlatMap options: {}.",
+        columnName);
+    NIMBLE_USER_CHECK_EQ(
+        child.type()->kind(),
+        velox::TypeKind::MAP,
+        "Hybrid FlatMap column must be a MAP: {}.",
+        columnName);
+    addHybridFlatMapNode(child.id(), hybridMap);
+  }
+}
 
 DecodingContextPool::DecodingContext::DecodingContext(
     DecodingContextPool& pool,

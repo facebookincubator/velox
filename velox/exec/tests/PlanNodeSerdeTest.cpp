@@ -712,10 +712,8 @@ TEST_F(PlanNodeSerdeTest, hashJoin) {
   auto plan = builder.newPlan()
                   .values(probe)
                   .hashJoin(
-                      {"t0"},
-                      {"u0"},
+                      "t0 = u0 AND t1 > u1",
                       builder.newPlan().values(build).planNode(),
-                      "t1 > u1",
                       {"t0", "t1", "u2", "t2"},
                       core::JoinType::kInner)
                   .planNode();
@@ -725,10 +723,8 @@ TEST_F(PlanNodeSerdeTest, hashJoin) {
   plan = builder.newPlan()
              .values(probe)
              .hashJoin(
-                 {"t0"},
-                 {"u0"},
+                 "t0 = u0 AND t3 = ARRAY[1,2,3]",
                  builder.newPlan().values(build).planNode(),
-                 "t3 = ARRAY[1,2,3]",
                  {"t0", "t1", "u2", "t2"},
                  core::JoinType::kInner)
              .planNode();
@@ -738,10 +734,8 @@ TEST_F(PlanNodeSerdeTest, hashJoin) {
   plan = builder.newPlan()
              .values(probe)
              .hashJoin(
-                 {"t0"},
-                 {"u0"},
+                 "t0 = u0",
                  builder.newPlan().values(build).planNode(),
-                 "", // no filter
                  {"t0", "t1", "u2", "t2"},
                  core::JoinType::kLeft)
              .planNode();
@@ -752,10 +746,8 @@ TEST_F(PlanNodeSerdeTest, hashJoin) {
   plan = builder.newPlan()
              .values(probe)
              .hashJoin(
-                 {"t0"},
-                 {"u0"},
+                 "t0 = u0",
                  builder.newPlan().values(build).planNode(),
-                 "",
                  {"t0", "t1"},
                  core::JoinType::kAnti,
                  /*nullAware=*/false,
@@ -768,10 +760,8 @@ TEST_F(PlanNodeSerdeTest, hashJoin) {
   plan = builder.newPlan()
              .values(probe)
              .hashJoin(
-                 {"t0"},
-                 {"u0"},
+                 "t0 = u0",
                  builder.newPlan().values(build).planNode(),
-                 "",
                  {"u1", "u2"},
                  core::JoinType::kRightAnti)
              .planNode();
@@ -1272,13 +1262,11 @@ TEST_F(PlanNodeSerdeTest, countingJoin) {
     auto plan = builder.newPlan()
                     .values(data_)
                     .hashJoin(
-                        {"c0"},
-                        {"u_c0"},
+                        "c0 = u_c0",
                         builder.newPlan()
                             .values(data_)
                             .project({"c0 as u_c0"})
                             .planNode(),
-                        "",
                         {"c0", "c1"},
                         joinType)
                     .planNode();
@@ -1597,6 +1585,57 @@ TEST_F(PlanNodeSerdeTest, fixedPointDistributed) {
                       "frontier")
                   .planNode();
   testSerde(plan);
+}
+
+TEST_F(PlanNodeSerdeTest, pythonCall) {
+  const auto plan =
+      PlanBuilder()
+          .values(data_)
+          .setPythonEnvironment("file:///usr/bin/python3", "3.12")
+          .pythonCall(
+              {
+                  {"len",
+                   {"cbuiltins\nlen\n.",
+                    BIGINT(),
+                    /*deterministic=*/false}},
+                  {"str",
+                   {"cbuiltins\nstr\n.",
+                    VARCHAR(),
+                    /*deterministic=*/true}},
+              },
+              {"str(c0) AS s", "try(len(str(c1))) AS n", "str(1) AS k"},
+              {"s", "n", "k", "c4"})
+          .planNode();
+  testSerde(plan);
+
+  // toString() leaves out the functions, which serde must keep: names,
+  // code and determinism. A function's own name may differ from its key.
+  const auto renamed = std::make_shared<core::PythonCallNode>(
+      "renamed",
+      "file:///usr/bin/python3",
+      "3.12",
+      folly::F14FastMap<std::string, core::PythonCallNode::Function>{
+          {"f", {"len", "cbuiltins\nlen\n.", /*deterministic=*/true}},
+          {"g", {"str", "cbuiltins\nstr\n.", /*deterministic=*/false}}},
+      std::vector<std::string>{"n"},
+      std::vector<core::CallTypedExprPtr>{std::make_shared<core::CallTypedExpr>(
+          BIGINT(),
+          "f",
+          std::make_shared<core::CallTypedExpr>(
+              VARCHAR(),
+              "g",
+              std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "c0")))},
+      ROW("n", BIGINT()),
+      PlanBuilder().values(data_).planNode());
+  for (const auto& node : {plan, core::PlanNodePtr{renamed}}) {
+    const auto copy = std::dynamic_pointer_cast<const core::PythonCallNode>(
+        velox::ISerializable::deserialize<core::PlanNode>(
+            node->serialize(), pool()));
+    EXPECT_EQ(
+        copy->functions(),
+        std::dynamic_pointer_cast<const core::PythonCallNode>(node)
+            ->functions());
+  }
 }
 
 TEST_F(PlanNodeSerdeTest, rpcNode) {

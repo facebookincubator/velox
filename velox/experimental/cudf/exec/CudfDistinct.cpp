@@ -301,7 +301,7 @@ CudfVectorPtr CudfDistinct::getDistinctKeys(
       cudf::null_equality::EQUAL,
       cudf::nan_equality::ALL_EQUAL,
       stream,
-      get_output_mr());
+      withTempMr(get_output_mr()));
 
   auto numRows = result->num_rows();
 
