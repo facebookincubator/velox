@@ -326,7 +326,9 @@ std::string UcxExchangeServer::toString() {
 // ------ private methods ---------
 
 std::shared_ptr<UcxExchangeServer> UcxExchangeServer::getSelfPtr() {
-  return shared_from_this();
+  // Null if no shared pointer owns the server, as during its destruction. The
+  // callers pass the result to functions that ignore a null element.
+  return weak_from_this().lock();
 }
 
 void UcxExchangeServer::sendData() {

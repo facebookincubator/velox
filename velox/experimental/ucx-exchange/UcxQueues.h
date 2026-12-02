@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cudf/contiguous_split.hpp>
+#include <folly/container/F14Map.h>
 #include <folly/stop_watch.h>
 #include <atomic>
 #include <chrono>
@@ -24,7 +25,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <vector>
 #include "velox/core/PlanNode.h"
 #include "velox/exec/OutputBuffer.h" // for the Stats structure
@@ -241,7 +241,8 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   /// lock.
   void addBoundReader();
 
-  /// Returns the number of servers bound to this output queue. For tests.
+  /// Returns the number of servers bound to this output queue. Used by tests
+  /// only.
   int32_t numBoundReaders();
 
   /// Unbinds the server of 'destination' and drops its release callback.
@@ -288,7 +289,7 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   void setOnReleased(int destination, std::function<void()> onReleased);
 
   /// Returns the state of 'destination'. A destination the output queue has not
-  /// seen is Unpublished. For tests.
+  /// seen is Unpublished. Used by tests only.
   DestinationState destinationState(int destination);
 
   /// True once Removed, its Task is gone (the weak pointer expired), and no
@@ -598,7 +599,7 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   // early reader waits in their queue, and Released ones, which publication
   // keeps Released. Cleared once the destination count is final; a removal
   // ends them instead.
-  std::unordered_map<int, Destination> unpublishedDestinations_;
+  folly::F14FastMap<int, Destination> unpublishedDestinations_;
 
   // The outcome remove() decided. Readers of a Removed output queue's
   // destinations that were never published get it.
@@ -612,7 +613,7 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   std::optional<std::string> sendFailure_;
 
   // The release callbacks of the bound readers, by destination.
-  std::unordered_map<int, std::function<void()>> onReleased_;
+  folly::F14FastMap<int, std::function<void()>> onReleased_;
 
   // keep track of the number of drivers that have finished.
   uint32_t numFinished_{0};

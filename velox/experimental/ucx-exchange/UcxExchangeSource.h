@@ -123,6 +123,11 @@ class UcxExchangeSource
   /// Uses CAS to ensure exactly one wake-up per dormant period.
   void resumeFromBackpressure();
 
+  /// The UCX listener port of a producer is the port of its split URL plus
+  /// this offset, because the split URL's port is the HTTP port, which
+  /// Prestissimo uses.
+  static constexpr uint16_t kListenerPortOffset{3};
+
   // Backpressure thresholds. Public so UcxExchangeClient can use them.
   static constexpr int32_t kBackpressureHighWaterMark = 32;
   static constexpr int32_t kBackpressureLowWaterMark = 16;

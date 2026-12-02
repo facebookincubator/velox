@@ -15,8 +15,8 @@
  */
 #pragma once
 
+#include <folly/container/F14Map.h>
 #include <ucxx/api.h>
-#include <map>
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
 #include "velox/experimental/ucx-exchange/PartitionKey.h"
 
@@ -86,7 +86,8 @@ class Acceptor {
   // callback and lookups in the active message callback, both inside the
   // worker's progress, and unregisterEndpointRef() in the Communicator's
   // endpoint removal. No mutex needed.
-  std::map<ucp_ep_h, std::shared_ptr<EndpointRef>> handleToEndpointRef_;
+  folly::F14FastMap<ucp_ep_h, std::shared_ptr<EndpointRef>>
+      handleToEndpointRef_;
 };
 
 } // namespace facebook::velox::ucx_exchange

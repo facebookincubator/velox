@@ -207,11 +207,12 @@ void IntraNodeTransferRegistry::cancelTransfer(
   std::shared_ptr<IntraNodeTransferEntry> entry;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto node = registry_.extract(key);
-    if (node.empty()) {
+    auto it = registry_.find(key);
+    if (it == registry_.end()) {
       return;
     }
-    entry = std::move(node.mapped());
+    entry = std::move(it->second);
+    registry_.erase(it);
   }
   dropEntry(*entry);
   VLOG(2) << "[INTRA-REG] cancelTransfer: task=" << key.taskId

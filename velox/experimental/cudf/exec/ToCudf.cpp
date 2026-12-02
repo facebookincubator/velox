@@ -531,7 +531,10 @@ void CudfConfig::initialize(
         folly::to<int32_t>(config[kExchangeHandshakeTimeoutMs]);
     // A timeout of 0 or less would fail every exchange at once.
     VELOX_USER_CHECK_GT(
-        timeoutMs, 0, "cudf.exchange_handshake_timeout_ms must be positive");
+        timeoutMs,
+        0,
+        "cudf.exchange_handshake_timeout_ms must be positive: {}",
+        timeoutMs);
     exchangeHandshakeTimeoutMs = timeoutMs;
   }
   if (config.find(kUcxPartitionedOutputBatchRows) != config.end()) {

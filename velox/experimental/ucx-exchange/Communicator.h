@@ -15,7 +15,9 @@
  */
 #pragma once
 
+#include <folly/container/F14Map.h>
 #include <folly/container/F14Set.h>
+#include <folly/hash/Hash.h>
 #include <ucxx/api.h>
 #include <chrono>
 #include <cstdint>
@@ -40,15 +42,13 @@ struct HostPort {
   HostPort() = default;
   HostPort(std::string h, uint16_t p) : hostname(std::move(h)), port(p) {}
 
-  // Strict weak ordering for std::map
-  bool operator<(HostPort const& other) const noexcept {
-    if (hostname < other.hostname) {
-      return true;
-    }
-    if (other.hostname < hostname) {
-      return false;
-    }
-    return port < other.port;
+  bool operator==(HostPort const& other) const noexcept = default;
+};
+
+/// Hash of HostPort, for the F14 map of endpoints.
+struct HostPortHash {
+  size_t operator()(HostPort const& hostPort) const noexcept {
+    return folly::hash::hash_combine(hostPort.hostname, hostPort.port);
   }
 };
 
@@ -176,8 +176,8 @@ class Communicator {
   /// initialized.
   [[nodiscard]] std::string getListenerIp() const;
 
-  /// @brief Get the listener's bound port.
-  /// Used for same-node detection in intra-node transfer optimization.
+  /// @brief Get the listener's bound port. Used by tests only, to connect to
+  /// this worker.
   /// @returns The port number from the UCXX listener.
   [[nodiscard]] uint16_t getListenerPort() const;
 
@@ -190,8 +190,9 @@ class Communicator {
   }
 
   /// Returns true if the receive of close messages is posted and has not
-  /// completed. For the test environment, which calls it after run() returned
-  /// to check that the receive was cancelled before the worker is destroyed.
+  /// completed. Used by tests only: the test environment calls it after run()
+  /// returned to check that the receive was cancelled before the worker is
+  /// destroyed.
   bool hasPendingCloseReceive() const;
 
   /// Looks up the EndpointRef associated with a raw UCP endpoint handle.
@@ -256,7 +257,8 @@ class Communicator {
   std::recursive_mutex endpointsMutex_;
 
   // Shared endpoints keyed by remote host:port.
-  std::map<HostPort, std::shared_ptr<EndpointRef>> endpoints_;
+  folly::F14FastMap<HostPort, std::shared_ptr<EndpointRef>, HostPortHash>
+      endpoints_;
 
   // Signals the UCXX worker to wake up from a blocking
   // progressWorkerEvent() call. Thread-safe. No-op if worker_ is null

@@ -22,7 +22,9 @@
 #include <folly/Executor.h>
 #include <chrono>
 #include <cuda/stream>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <vector>
 #include "velox/common/memory/MemoryPool.h"
@@ -30,12 +32,15 @@
 #include "velox/exec/Task.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
+#include "velox/experimental/ucx-exchange/UcxExchangeQueue.h"
 #include "velox/experimental/ucx-exchange/tests/UcxTestData.h"
 
 #include <cudf/binaryop.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 
 namespace facebook::velox::ucx_exchange {
+
+class Communicator;
 
 static const uint64_t FOUR_GBYTES = 4294967296;
 
@@ -152,6 +157,37 @@ std::unique_ptr<cudf::table> makeTable(
     std::size_t numRows,
     facebook::velox::RowTypePtr rowType,
     cuda::stream_ref stream);
+
+/// Packs a 'numRows'-row table of UcxTestData::kTestRowType, as a producer
+/// would enqueue it.
+std::unique_ptr<cudf::packed_columns> makePackedColumns(vector_size_t numRows);
+
+/// Adds a source to 'queue' under the queue's lock and returns its ID.
+UcxExchangeQueue::SourceId addSource(UcxExchangeQueue& queue);
+
+/// Dequeues one table from 'queue' for consumer 0, with the queue's lock held.
+/// Sets 'atEnd' if the consumer has reached the end.
+PackedTableWithStreamPtr dequeue(UcxExchangeQueue& queue, bool& atEnd);
+
+/// Registers the Presto vector serde and its named serde, unless they are
+/// registered: a serialized-page transport needs them, and PlanBuilder needs a
+/// registered serde name on an exchange node, which the UCX transport ignores.
+void registerSerdes();
+
+/// Posts an empty action to the loop of 'communicator' and returns how long it
+/// took to run, or nullopt if it did not run within 'timeout'.
+std::optional<std::chrono::milliseconds> postedActionLatency(
+    Communicator& communicator,
+    std::chrono::milliseconds timeout);
+
+/// Returns whether 'text' consists of whole UTF-8 characters.
+bool isWholeUtf8(std::string_view text);
+
+/// Runs 'first' and 'second' on two threads that start together, and returns
+/// once both have finished.
+void runConcurrently(
+    const std::function<void()>& first,
+    const std::function<void()>& second);
 
 /// @brief testing utility for dumping the contents of a string column.
 /// @param str_column_view The string column view to be dumped.

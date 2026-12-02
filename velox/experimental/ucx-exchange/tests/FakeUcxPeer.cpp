@@ -21,15 +21,17 @@
 #include <glog/logging.h>
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/experimental/ucx-exchange/Communicator.h"
 
 namespace facebook::velox::ucx_exchange {
 namespace {
 
 // The receiver callback of the handshake from protocol version 1 on. It is
 // part of the frozen prefix, so it is spelled out here rather than taken from
-// the Communicator.
+// the Communicator; the assertion catches a change of the Communicator's ID.
 const ucxx::AmReceiverCallbackOwnerType kAmCallbackOwner{"velox"};
 constexpr ucxx::AmReceiverCallbackIdType kAmCallbackId{124};
+static_assert(kAmCallbackId == Communicator::kAmCallbackId);
 
 // How long the progress thread may block without a UCX event or a new action.
 constexpr int kEpollTimeoutMs{10};
@@ -93,6 +95,8 @@ FakeUcxPeer::~FakeUcxPeer() {
     endpoint_->closeBlocking();
   }
   endpoint_.reset();
+  // The connection is closed, so UCP no longer holds the sends that timed out.
+  timedOutSends_.clear();
   listener_.reset();
   worker_.reset();
   context_.reset();
@@ -170,6 +174,7 @@ std::shared_ptr<ucxx::Request> FakeUcxPeer::runOnProgressThread(
 
 ucs_status_t FakeUcxPeer::waitForRequest(
     const std::shared_ptr<ucxx::Request>& request,
+    const std::shared_ptr<std::vector<uint8_t>>& sendBuffer,
     std::chrono::milliseconds timeout) {
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   while (!request->isCompleted() &&
@@ -178,6 +183,14 @@ ucs_status_t FakeUcxPeer::waitForRequest(
   }
   if (request->isCompleted()) {
     return request->getStatus();
+  }
+  if (sendBuffer != nullptr) {
+    // UCP cannot cancel a send, and UCXX reports a cancelled active-message
+    // send complete while UCP still holds it. Keeping the request and its
+    // buffer until the peer is destroyed lets UCP finish the send safely.
+    std::lock_guard<std::mutex> lock(mutex_);
+    timedOutSends_.push_back({request, sendBuffer});
+    return UCS_ERR_TIMED_OUT;
   }
   runOnProgressThread([request]() -> std::shared_ptr<ucxx::Request> {
     request->cancel();
@@ -221,7 +234,7 @@ void FakeUcxPeer::sendAm(
         .callbackData(buffer)
         .build();
   });
-  const auto status = waitForRequest(request, kInternalTimeout);
+  const auto status = waitForRequest(request, buffer, kInternalTimeout);
   VELOX_CHECK(
       status == UCS_OK,
       "FakeUcxPeer failed to send an active message: {}",
@@ -242,7 +255,7 @@ ucs_status_t FakeUcxPeer::sendTag(
         .callbackData(buffer)
         .build();
   });
-  return waitForRequest(request, timeout);
+  return waitForRequest(request, buffer, timeout);
 }
 
 ucs_status_t FakeUcxPeer::sendTagSync(
@@ -297,7 +310,7 @@ std::pair<ucs_status_t, std::vector<uint8_t>> FakeUcxPeer::receiveTag(
         .callbackData(buffer)
         .build();
   });
-  const auto status = waitForRequest(request, timeout);
+  const auto status = waitForRequest(request, nullptr, timeout);
   if (status == UCS_ERR_TIMED_OUT) {
     return {status, {}};
   }

@@ -79,7 +79,7 @@ class UcxExchangeQueue {
   }
 
   /// Returns true if no packed table is queued. Safe to call without
-  /// 'mutex_'.
+  /// 'mutex_'. Used by tests only.
   bool empty() const {
     return size() == 0;
   }
@@ -164,7 +164,7 @@ class UcxExchangeQueue {
   /// when called again.
   std::vector<SourceId> close();
 
-  /// Returns true after close().
+  /// Returns true after close(). Used by tests only.
   bool isClosed();
 
   /// Returns true after close(). Call with 'mutex_' held.
@@ -172,7 +172,7 @@ class UcxExchangeQueue {
     return closed_;
   }
 
-  /// Returns the state of source 'id'.
+  /// Returns the state of source 'id'. Used by tests only.
   SourceState sourceState(SourceId id);
 
   /// Returns true if source 'id' must tell its producer's server that the

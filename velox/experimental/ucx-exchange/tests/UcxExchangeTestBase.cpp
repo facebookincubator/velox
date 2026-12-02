@@ -36,11 +36,11 @@ void UcxExchangeTestEnvironment::initializeExchangeState() {
   VLOG(0) << "setting up UCX exchange test environment";
   memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
 
-  // UcxExchangeSource derives the UCX port as the split URL's port + 3, and
-  // remoteSplit() advertises splitUrlPort() to match, so the offset must stay
-  // below the chosen port.
+  // UcxExchangeSource derives the UCX port as the split URL's port plus
+  // kListenerPortOffset, and remoteSplit() advertises splitUrlPort() to match,
+  // so the offset must stay below the chosen port.
   communicatorPort_ = exec::test::Ports::findFreePort();
-  ASSERT_GT(communicatorPort_, kSplitUrlPortOffset);
+  ASSERT_GT(communicatorPort_, UcxExchangeSource::kListenerPortOffset);
 
   queueManager_ = UcxOutputQueueManager::getInstanceRef();
   ContinueFuture future;

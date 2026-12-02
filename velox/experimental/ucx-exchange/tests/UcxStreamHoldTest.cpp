@@ -28,7 +28,6 @@
 
 #include <chrono>
 #include <condition_variable>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -240,15 +239,6 @@ const std::string& serdeKind() {
   return kind;
 }
 
-void registerSerdes() {
-  if (!isRegisteredVectorSerde()) {
-    serializer::presto::PrestoVectorSerde::registerVectorSerde();
-  }
-  if (!isRegisteredNamedVectorSerde(serdeKind())) {
-    serializer::presto::PrestoVectorSerde::registerNamedVectorSerde();
-  }
-}
-
 // Drives the consumer Task. QueryCtx keeps a raw pointer to the executor, so it
 // has to outlive the Task. It is never destroyed: folly joins its threads in
 // the destructor, and doing that at static destruction races with the
@@ -292,21 +282,6 @@ class CudfRegistration {
   cuda::mr::any_resource<cuda::mr::device_accessible> previousDeviceResource_;
 };
 
-// Posts an empty action to the Communicator loop and returns how long it took
-// to run, or nullopt if it did not run within 'timeout'.
-std::optional<std::chrono::milliseconds> postedActionLatency(
-    std::chrono::milliseconds timeout) {
-  auto ran = std::make_shared<std::promise<void>>();
-  auto future = ran->get_future();
-  const auto start = std::chrono::steady_clock::now();
-  Communicator::getInstance()->postToLoop([ran]() { ran->set_value(); });
-  if (future.wait_for(timeout) != std::future_status::ready) {
-    return std::nullopt;
-  }
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::now() - start);
-}
-
 // Returns 'numChunks' packed tables of 'numRowsPerChunk' rows each, ready to
 // enqueue.
 std::vector<std::unique_ptr<cudf::packed_columns>> makeChunks(
@@ -337,8 +312,12 @@ class UcxStreamHoldTest : public UcxExchangeTestBase {
 TEST_F(UcxStreamHoldTest, receivesProceedWhileDownstreamWorkHoldsStreams) {
   constexpr int kNumChunks{8};
   constexpr vector_size_t kNumRowsPerChunk{10'000};
-  constexpr std::chrono::milliseconds kArrivalTimeout{1'000};
-  constexpr std::chrono::milliseconds kPostedActionTimeout{200};
+  // A receive or a Communicator loop held up by the blocked streams waits for
+  // the 30 s that StreamHoldGate::waitForOpen() holds a stream. Bounds well
+  // below that separate it from a working exchange, with room for a loaded
+  // runner.
+  constexpr std::chrono::milliseconds kArrivalTimeout{10'000};
+  constexpr std::chrono::milliseconds kPostedActionTimeout{5'000};
 
   registerSerdes();
   exec::ExchangeTransportRegistry::unregisterAll();
@@ -412,7 +391,8 @@ TEST_F(UcxStreamHoldTest, receivesProceedWhileDownstreamWorkHoldsStreams) {
     queueManager()->enqueue(
         producerId, 0, std::move(chunks[chunk - 1]), kNumRowsPerChunk);
     const bool arrived = gate->waitForHeld(chunk, kArrivalTimeout);
-    const auto latency = postedActionLatency(kPostedActionTimeout);
+    const auto latency =
+        postedActionLatency(*Communicator::getInstance(), kPostedActionTimeout);
     EXPECT_TRUE(latency.has_value())
         << "The Communicator did not run a posted action within "
         << kPostedActionTimeout.count() << " ms after chunk: " << chunk;

@@ -23,11 +23,17 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <folly/ScopeGuard.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
+#include <folly/synchronization/Baton.h>
 #include <rmm/device_buffer.hpp>
 #include <chrono>
 #include <condition_variable>
+#include <future>
 #include <mutex>
 #include <thread>
+
+#include "velox/experimental/ucx-exchange/Communicator.h"
+#include "velox/serializers/PrestoSerializer.h"
+#include "velox/vector/VectorStream.h"
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -454,6 +460,92 @@ std::vector<std::string> getStringCol(
   }
   return str_vec; // rely on the compiler's Return-Value-Optimization to avoid a
                   // vector copy.
+}
+
+std::unique_ptr<cudf::packed_columns> makePackedColumns(vector_size_t numRows) {
+  auto stream = cuda::stream_ref{cudaStream_t{cudaStreamDefault}};
+  auto table = makeTable(numRows, UcxTestData::kTestRowType, stream);
+  auto packed =
+      std::make_unique<cudf::packed_columns>(cudf::pack(table->view(), stream));
+  stream.sync();
+  return packed;
+}
+
+UcxExchangeQueue::SourceId addSource(UcxExchangeQueue& queue) {
+  std::lock_guard<std::mutex> l(queue.mutex());
+  return queue.addSourceLocked();
+}
+
+PackedTableWithStreamPtr dequeue(UcxExchangeQueue& queue, bool& atEnd) {
+  std::lock_guard<std::mutex> l(queue.mutex());
+  ContinueFuture future = ContinueFuture::makeEmpty();
+  ContinuePromise stalePromise = ContinuePromise::makeEmpty();
+  return queue.dequeueLocked(0, &atEnd, &future, &stalePromise);
+}
+
+void runConcurrently(
+    const std::function<void()>& first,
+    const std::function<void()>& second) {
+  folly::Baton<> startFirst;
+  folly::Baton<> startSecond;
+  std::thread firstThread([&] {
+    startFirst.wait();
+    first();
+  });
+  std::thread secondThread([&] {
+    startSecond.wait();
+    second();
+  });
+  startFirst.post();
+  startSecond.post();
+  firstThread.join();
+  secondThread.join();
+}
+
+void registerSerdes() {
+  if (!isRegisteredVectorSerde()) {
+    serializer::presto::PrestoVectorSerde::registerVectorSerde();
+  }
+  if (!isRegisteredNamedVectorSerde(
+          VectorSerde::kindName(VectorSerde::Kind::kPresto))) {
+    serializer::presto::PrestoVectorSerde::registerNamedVectorSerde();
+  }
+}
+
+std::optional<std::chrono::milliseconds> postedActionLatency(
+    Communicator& communicator,
+    std::chrono::milliseconds timeout) {
+  auto ran = std::make_shared<std::promise<void>>();
+  auto future = ran->get_future();
+  const auto start = std::chrono::steady_clock::now();
+  communicator.postToLoop([ran]() { ran->set_value(); });
+  if (future.wait_for(timeout) != std::future_status::ready) {
+    return std::nullopt;
+  }
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - start);
+}
+
+bool isWholeUtf8(std::string_view text) {
+  size_t i = 0;
+  while (i < text.size()) {
+    const auto lead = static_cast<unsigned char>(text[i]);
+    const size_t length = lead < 0x80 ? 1
+        : (lead >> 5) == 0x06         ? 2
+        : (lead >> 4) == 0x0E         ? 3
+        : (lead >> 3) == 0x1E         ? 4
+                                      : 0;
+    if (length == 0 || i + length > text.size()) {
+      return false;
+    }
+    for (size_t j = 1; j < length; ++j) {
+      if ((static_cast<unsigned char>(text[i + j]) & 0xC0) != 0x80) {
+        return false;
+      }
+    }
+    i += length;
+  }
+  return true;
 }
 
 } // namespace facebook::velox::ucx_exchange

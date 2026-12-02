@@ -87,9 +87,11 @@ TEST(ConfigTest, rejectsNonPositiveHandshakeTimeout) {
 
   EXPECT_EQ(initialize("200"), 200);
   VELOX_ASSERT_USER_THROW(
-      initialize("0"), "cudf.exchange_handshake_timeout_ms must be positive");
+      initialize("0"),
+      "cudf.exchange_handshake_timeout_ms must be positive: 0");
   VELOX_ASSERT_USER_THROW(
-      initialize("-1"), "cudf.exchange_handshake_timeout_ms must be positive");
+      initialize("-1"),
+      "cudf.exchange_handshake_timeout_ms must be positive: -1");
 }
 
 } // namespace facebook::velox::cudf_velox::test

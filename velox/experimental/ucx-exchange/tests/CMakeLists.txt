@@ -22,6 +22,7 @@ add_executable(
   UcxExchangeProtocolTest.cpp
   UcxOutputQueueManagerTest.cpp
   UcxPartitionedOutputTest.cpp
+  UcxExchangeQueueTest.cpp
   UcxExchangeTest.cpp
   UcxExchangeTaskTest.cpp
   UcxProtocolVersionTest.cpp

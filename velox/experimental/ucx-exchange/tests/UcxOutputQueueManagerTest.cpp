@@ -213,16 +213,6 @@ class UcxOutputQueueManagerTest : public testing::Test {
     return task;
   }
 
-  std::unique_ptr<cudf::packed_columns> makePackedColumns(std::size_t numRows) {
-    cuda::stream_ref stream = cuda::stream_ref{cudaStream_t{cudaStreamDefault}};
-    auto table = facebook::velox::ucx_exchange::makeTable(
-        numRows, UcxTestData::kTestRowType, stream);
-    auto cols = std::make_unique<cudf::packed_columns>(
-        cudf::pack(table->view(), stream));
-    stream.sync();
-    return cols;
-  }
-
   void enqueue(std::string_view taskId, vector_size_t size) {
     enqueue(taskId, 0, size);
   }
@@ -406,7 +396,7 @@ TEST_F(UcxOutputQueueManagerTest, implementsOutputBufferManager) {
       maxOutputBufferSize);
 
   // Empty but bounded: a real ratio of exactly zero, which is a different
-  // answer from the unbounded placeholder queue's nullopt (see
+  // answer from the unbounded Pending output queue's nullopt (see
   // lateTaskCreation).
   auto stats = mgr->stats(taskId);
   ASSERT_TRUE(stats.has_value());
@@ -656,7 +646,7 @@ TEST_F(UcxOutputQueueManagerTest, lateTaskCreation) {
     promise.setValue(std::move(step));
   });
 
-  // A placeholder has no configured capacity until initializeTask().
+  // A Pending output queue has no configured capacity until initializeTask().
   std::shared_ptr<exec::OutputBufferManager> mgr = queueManager_;
   EXPECT_EQ(mgr->getUtilization(taskId), std::nullopt);
   EXPECT_EQ(mgr->isOverutilized(taskId), std::nullopt);
@@ -1662,29 +1652,6 @@ TEST_F(
 // at most 4'096 bytes of it, and the cut must not split a character, which
 // would leave invalid UTF-8 in the consumer's error message.
 TEST_F(UcxOutputQueueManagerTest, truncatedProducerErrorKeepsWholeCharacters) {
-  // Returns whether 'text' consists of whole UTF-8 characters.
-  const auto isWholeUtf8 = [](std::string_view text) {
-    size_t i = 0;
-    while (i < text.size()) {
-      const auto lead = static_cast<unsigned char>(text[i]);
-      const size_t length = lead < 0x80 ? 1
-          : (lead >> 5) == 0x06         ? 2
-          : (lead >> 4) == 0x0E         ? 3
-          : (lead >> 3) == 0x1E         ? 4
-                                        : 0;
-      if (length == 0 || i + length > text.size()) {
-        return false;
-      }
-      for (size_t j = 1; j < length; ++j) {
-        if ((static_cast<unsigned char>(text[i + j]) & 0xC0) != 0x80) {
-          return false;
-        }
-      }
-      i += length;
-    }
-    return true;
-  };
-
   // A run of two-byte characters, once at an even and once at an odd offset,
   // so that one case cuts inside a character whatever the text before it.
   for (const std::string lead : {"", "a"}) {

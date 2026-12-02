@@ -15,6 +15,7 @@
  */
 #include "velox/experimental/ucx-exchange/UcxPartitionedOutput.h"
 #include <fmt/format.h>
+#include <folly/container/F14Map.h>
 #include <algorithm>
 #include <iterator>
 #include <limits>
@@ -52,7 +53,7 @@ static void getRemapping(
     const std::vector<std::string>& n1,
     const std::vector<std::string>& n2,
     std::vector<uint32_t>& remap) {
-  std::unordered_map<std::string, uint32_t> lookup;
+  folly::F14FastMap<std::string, uint32_t> lookup;
   for (uint32_t i = 0; i < n1.size(); ++i) {
     lookup[n1[i]] = i;
   }

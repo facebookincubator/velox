@@ -88,6 +88,7 @@ class UcxExchangeServer
 
   std::string toString();
 
+  /// Returns the task and destination this server serves. Used by tests only.
   const PartitionKey& getPartitionKey() const {
     return partitionKey_;
   }
@@ -105,7 +106,7 @@ class UcxExchangeServer
       bool isIntraNodeTransfer,
       uint32_t channelId);
 
-  // @return A shared pointer to itself.
+  // @return A shared pointer to itself, or null if no shared pointer owns it.
   std::shared_ptr<UcxExchangeServer> getSelfPtr();
 
   // Holds a send's buffer until the send completes, and its status.

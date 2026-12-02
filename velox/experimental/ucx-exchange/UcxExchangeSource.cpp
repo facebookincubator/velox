@@ -135,9 +135,9 @@ std::shared_ptr<UcxExchangeSource> UcxExchangeSource::create(
   // Note that there is no distinct schema for the UCXX exchange.
   // The approach is to ignore the schema and not check for HTTP or HTTPS.
   // FIXME: Can't use the HTTP port as this conflicts with Prestissimo!
-  // For the time being, there's an ugly hack that just increases the port by 3.
+  // For the time being, the UCX port is the HTTP port plus a fixed offset.
   const std::string host = uri.host();
-  int port = uri.port() + 3;
+  int port = uri.port() + kListenerPortOffset;
   std::shared_ptr<Communicator> communicator = Communicator::getInstance();
   auto key = extractTaskAndDestinationId(uri.path());
   auto source = std::shared_ptr<UcxExchangeSource>(new UcxExchangeSource(

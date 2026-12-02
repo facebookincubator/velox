@@ -93,6 +93,12 @@ struct ExchangeTestParams {
   bool operator==(const ExchangeTestParams&) const = default;
 };
 
+// The output queue bound of the producer tasks that UcxPartitionedOutputMock
+// drives in basicTest and dataIntegrityTest: Velox's default
+// maxOutputBufferSize. A producer then holds a few chunks at a time rather than
+// all of them, so that the largest cases need well under a 16 GB GPU.
+constexpr uint64_t kMockOutputBufferSize{32UL << 20};
+
 // Helper function to generate test parameters with different numUpstreamTasks
 static std::vector<ExchangeTestParams> generateTestParams() {
   std::vector<ExchangeTestParams> params;
@@ -168,9 +174,6 @@ class UcxExchangeTest : public UcxExchangeTestBase,
 };
 
 namespace {
-
-// UcxExchangeSource connects to the split URL's port + 3.
-constexpr uint16_t kSplitUrlPortOffset{3};
 
 // Keeps an endpoint that a test opens registered with the Communicator until
 // the test removes it.
@@ -274,12 +277,8 @@ class UcxExchangeFocusedTest : public UcxExchangeTestBase {
         /*numDestinations=*/1,
         /*numDrivers=*/1);
     if (numChunkRows > 0) {
-      cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
-      auto table = makeTable(numChunkRows, UcxTestData::kTestRowType, stream);
-      auto data = std::make_unique<cudf::packed_columns>(
-          cudf::pack(table->view(), stream));
-      stream.sync();
-      queueManager()->enqueue(taskId, 0, std::move(data), numChunkRows);
+      queueManager()->enqueue(
+          taskId, 0, makePackedColumns(numChunkRows), numChunkRows);
     }
     queueManager()->noMoreData(taskId);
     startServer(session, intraNode);
@@ -616,391 +615,6 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::ValuesIn(generateTestParams()),
     ExchangeTestParamsPrinter());
 
-namespace {
-
-// Packs a 'numRows'-row table of UcxTestData::kTestRowType, as a producer would
-// enqueue it.
-std::unique_ptr<cudf::packed_columns> makePackedColumns(vector_size_t numRows) {
-  auto stream = cuda::stream_ref{cudaStream_t{cudaStreamDefault}};
-  auto table = makeTable(numRows, UcxTestData::kTestRowType, stream);
-  auto packed =
-      std::make_unique<cudf::packed_columns>(cudf::pack(table->view(), stream));
-  stream.sync();
-  return packed;
-}
-
-// Returns a 'numRows'-row table as a source puts it into the exchange queue.
-PackedTableWithStreamPtr makePackedTable(vector_size_t numRows) {
-  auto packed = makePackedColumns(numRows);
-  const auto view = cudf::unpack(*packed);
-  return std::make_unique<PackedTableWithStream>(
-      std::make_unique<cudf::packed_table>(
-          cudf::packed_table{view, std::move(*packed)}),
-      cuda::stream_ref{cudaStream_t{cudaStreamDefault}},
-      numRows);
-}
-
-UcxExchangeQueue::SourceId addSource(UcxExchangeQueue& queue) {
-  std::lock_guard<std::mutex> l(queue.mutex());
-  return queue.addSourceLocked();
-}
-
-// Puts 'table' from source 'id' into 'queue' and wakes the consumers that
-// enqueueTable() returns. Returns false if the queue refused the table, which
-// then stays in 'table'.
-bool enqueue(
-    UcxExchangeQueue& queue,
-    UcxExchangeQueue::SourceId id,
-    PackedTableWithStreamPtr& table) {
-  std::vector<ContinuePromise> promises;
-  const bool taken = queue.enqueueTable(id, table, promises);
-  for (auto& promise : promises) {
-    promise.setValue();
-  }
-  return taken;
-}
-
-// Dequeues one table for consumer 0.
-PackedTableWithStreamPtr dequeue(UcxExchangeQueue& queue, bool& atEnd) {
-  std::lock_guard<std::mutex> l(queue.mutex());
-  ContinueFuture future = ContinueFuture::makeEmpty();
-  ContinuePromise stalePromise = ContinuePromise::makeEmpty();
-  return queue.dequeueLocked(0, &atEnd, &future, &stalePromise);
-}
-
-// Runs 'first' and 'second' on two threads that start together.
-void runConcurrently(
-    const std::function<void()>& first,
-    const std::function<void()>& second) {
-  folly::Baton<> startFirst;
-  folly::Baton<> startSecond;
-  std::thread firstThread([&] {
-    startFirst.wait();
-    first();
-  });
-  std::thread secondThread([&] {
-    startSecond.wait();
-    second();
-  });
-  startFirst.post();
-  startSecond.post();
-  firstThread.join();
-  secondThread.join();
-}
-
-// The number of times each close race runs.
-constexpr int32_t kNumRaceIterations{1'000};
-
-} // namespace
-
-// size() and empty() read a counter maintained under the queue's mutex rather
-// than the deque, so that the Communicator progress thread can poll the depth
-// lock-free. Covers that the counter stays in step with every mutation.
-TEST(UcxExchangeQueueTest, sizeTracksQueuedTables) {
-  UcxExchangeQueue queue{/*numberOfConsumers=*/1};
-  const auto first = addSource(queue);
-  const auto second = addSource(queue);
-  queue.sourceOpened(first);
-  queue.sourceOpened(second);
-  EXPECT_EQ(queue.size(), 0);
-  EXPECT_TRUE(queue.empty());
-
-  for (int32_t expected = 1; expected <= 3; ++expected) {
-    auto table = makePackedTable(100);
-    ASSERT_TRUE(enqueue(queue, first, table));
-    EXPECT_EQ(queue.size(), expected);
-  }
-  EXPECT_FALSE(queue.empty());
-
-  bool atEnd{false};
-  EXPECT_NE(dequeue(queue, atEnd), nullptr);
-  EXPECT_FALSE(atEnd);
-  EXPECT_EQ(queue.size(), 2);
-
-  // A clean end leaves the queued tables to be read.
-  queue.end(first, ChannelOutcome::clean());
-  EXPECT_EQ(queue.size(), 2);
-
-  // An error frees them, because a failed consumer reads nothing more.
-  queue.end(second, ChannelOutcome::producerError("Producer failed"));
-  EXPECT_EQ(queue.size(), 0);
-  EXPECT_TRUE(queue.empty());
-  EXPECT_EQ(queue.totalBytes(), 0);
-}
-
-TEST(UcxExchangeQueueTest, closeResetsSize) {
-  UcxExchangeQueue queue{/*numberOfConsumers=*/1};
-  const auto source = addSource(queue);
-  queue.sourceOpened(source);
-  for (int32_t i = 0; i < 2; ++i) {
-    auto table = makePackedTable(100);
-    ASSERT_TRUE(enqueue(queue, source, table));
-  }
-  EXPECT_EQ(queue.size(), 2);
-  EXPECT_GT(queue.totalBytes(), 0);
-
-  // close() discards whatever is still queued.
-  queue.close();
-  EXPECT_EQ(queue.size(), 0);
-  EXPECT_TRUE(queue.empty());
-  EXPECT_EQ(queue.totalBytes(), 0);
-}
-
-TEST(UcxExchangeQueueTest, cleanEndsFinishConsumer) {
-  UcxExchangeQueue queue{/*numberOfConsumers=*/1};
-  const auto first = addSource(queue);
-  const auto second = addSource(queue);
-  queue.sourceOpened(first);
-  queue.sourceOpened(second);
-  queue.end(first, ChannelOutcome::clean());
-  queue.end(second, ChannelOutcome::clean());
-
-  // More sources may still come.
-  bool atEnd{true};
-  EXPECT_EQ(dequeue(queue, atEnd), nullptr);
-  EXPECT_FALSE(atEnd);
-
-  queue.noMoreSources();
-  EXPECT_EQ(dequeue(queue, atEnd), nullptr);
-  EXPECT_TRUE(atEnd);
-  EXPECT_EQ(queue.sourceState(first), SourceState::kEnded);
-  EXPECT_EQ(queue.sourceState(second), SourceState::kEnded);
-}
-
-TEST(UcxExchangeQueueTest, noSourcesFinishesAtOnce) {
-  UcxExchangeQueue queue{/*numberOfConsumers=*/1};
-  queue.noMoreSources();
-  bool atEnd{false};
-  EXPECT_EQ(dequeue(queue, atEnd), nullptr);
-  EXPECT_TRUE(atEnd);
-}
-
-TEST(UcxExchangeQueueTest, producerErrorFailsConsumer) {
-  UcxExchangeQueue queue{/*numberOfConsumers=*/1};
-  const auto source = addSource(queue);
-  queue.noMoreSources();
-  queue.sourceOpened(source);
-  queue.end(source, ChannelOutcome::producerError("Injected producer error"));
-  // A later end of the same source does not replace the first.
-  queue.end(source, ChannelOutcome::clean());
-
-  bool atEnd{false};
-  VELOX_ASSERT_THROW(dequeue(queue, atEnd), "Injected producer error");
-  EXPECT_TRUE(atEnd);
-  EXPECT_EQ(queue.sourceState(source), SourceState::kEnded);
-}
-
-// A consumer that closed, for instance after a satisfied LIMIT, ignores the
-// errors of the producers it no longer reads.
-TEST(UcxExchangeQueueTest, errorAfterCloseIsIgnored) {
-  UcxExchangeQueue queue{/*numberOfConsumers=*/1};
-  const auto source = addSource(queue);
-  queue.noMoreSources();
-  queue.sourceOpened(source);
-  queue.close();
-  queue.end(source, ChannelOutcome::producerError("Injected producer error"));
-
-  bool atEnd{false};
-  EXPECT_EQ(dequeue(queue, atEnd), nullptr);
-  EXPECT_TRUE(atEnd);
-  EXPECT_EQ(queue.sourceState(source), SourceState::kReleased);
-}
-
-TEST(UcxExchangeQueueTest, terminalClientErrorIsNotMaskedByClose) {
-  UcxExchangeQueue queue{/*numberOfConsumers=*/1};
-  const auto source = addSource(queue);
-  queue.sourceOpened(source);
-  queue.end(
-      source,
-      ChannelOutcome::transportError(
-          "downstream CUDA stream synchronization failed"));
-  queue.close();
-
-  bool atEnd{false};
-  VELOX_ASSERT_THROW(
-      dequeue(queue, atEnd), "downstream CUDA stream synchronization failed");
-  EXPECT_TRUE(atEnd);
-}
-
-TEST(UcxExchangeQueueTest, closeTellsServersOfSourcesNotEnded) {
-  UcxExchangeQueue queue{/*numberOfConsumers=*/1};
-  const auto registered = addSource(queue);
-  const auto open = addSource(queue);
-  const auto ended = addSource(queue);
-  queue.sourceOpened(open);
-  queue.sourceOpened(ended);
-  queue.end(ended, ChannelOutcome::clean());
-
-  EXPECT_THAT(queue.close(), testing::ElementsAre(registered, open));
-  EXPECT_TRUE(queue.isClosed());
-  for (const auto source : {registered, open, ended}) {
-    EXPECT_EQ(queue.sourceState(source), SourceState::kReleased);
-  }
-  // Every entry is Released already.
-  EXPECT_THAT(queue.close(), testing::IsEmpty());
-
-  // A source that fails after close() decided still tells its server.
-  queue.end(open, ChannelOutcome::transportError("Injected receive failure"));
-  EXPECT_TRUE(queue.mustTellServer(registered));
-  EXPECT_TRUE(queue.mustTellServer(open));
-  EXPECT_FALSE(queue.mustTellServer(ended));
-}
-
-TEST(UcxExchangeQueueTest, tableAfterCloseIsFreed) {
-  UcxExchangeQueue queue{/*numberOfConsumers=*/1};
-  const auto source = addSource(queue);
-  queue.sourceOpened(source);
-  queue.close();
-
-  auto table = makePackedTable(100);
-  EXPECT_FALSE(enqueue(queue, source, table));
-  EXPECT_NE(table, nullptr);
-  EXPECT_EQ(queue.size(), 0);
-  EXPECT_EQ(queue.totalBytes(), 0);
-}
-
-TEST(UcxExchangeQueueTest, tableAfterOtherSourceFailedIsFreed) {
-  UcxExchangeQueue queue{/*numberOfConsumers=*/1};
-  const auto failed = addSource(queue);
-  const auto running = addSource(queue);
-  queue.sourceOpened(failed);
-  queue.sourceOpened(running);
-  queue.end(failed, ChannelOutcome::transportError("Injected receive error"));
-
-  auto table = makePackedTable(100);
-  EXPECT_FALSE(enqueue(queue, running, table));
-  EXPECT_NE(table, nullptr);
-  EXPECT_EQ(queue.size(), 0);
-  EXPECT_EQ(queue.totalBytes(), 0);
-}
-
-TEST(UcxExchangeQueueTest, tableOfUnopenedSourceIsRefused) {
-  UcxExchangeQueue queue{/*numberOfConsumers=*/1};
-  {
-    const auto source = addSource(queue);
-    auto table = makePackedTable(100);
-    EXPECT_FALSE(enqueue(queue, source, table));
-    EXPECT_NE(table, nullptr);
-  }
-  {
-    const auto source = addSource(queue);
-    queue.sourceOpened(source);
-    queue.end(source, ChannelOutcome::clean());
-    auto table = makePackedTable(100);
-    EXPECT_FALSE(enqueue(queue, source, table));
-    EXPECT_NE(table, nullptr);
-  }
-  EXPECT_EQ(queue.size(), 0);
-  EXPECT_EQ(queue.totalBytes(), 0);
-}
-
-// Only one of a clean end and a close is counted, and the consumer finishes
-// without an error either way.
-TEST(UcxExchangeQueueTest, cleanEndRacesClose) {
-  for (int32_t i = 0; i < kNumRaceIterations; ++i) {
-    UcxExchangeQueue queue{/*numberOfConsumers=*/1};
-    const auto source = addSource(queue);
-    queue.sourceOpened(source);
-    queue.noMoreSources();
-
-    runConcurrently(
-        [&] { queue.end(source, ChannelOutcome::clean()); },
-        [&] { queue.close(); });
-
-    // close() releases an Ended entry, too.
-    ASSERT_EQ(queue.sourceState(source), SourceState::kReleased);
-    bool atEnd{false};
-    ASSERT_EQ(dequeue(queue, atEnd), nullptr);
-    ASSERT_TRUE(atEnd);
-  }
-}
-
-// The first decision wins: an error decided before the close fails the
-// consumer, and one that comes after it is ignored. Either way the consumer
-// ends, and the source is Released.
-TEST(UcxExchangeQueueTest, producerErrorRacesClose) {
-  // Every dequeue that throws logs the error; keep the loop quiet.
-  gflags::FlagSaver flagSaver;
-  FLAGS_minloglevel = google::GLOG_FATAL;
-  for (int32_t i = 0; i < kNumRaceIterations; ++i) {
-    UcxExchangeQueue queue{/*numberOfConsumers=*/1};
-    const auto source = addSource(queue);
-    queue.sourceOpened(source);
-    queue.noMoreSources();
-
-    runConcurrently(
-        [&] {
-          queue.end(
-              source, ChannelOutcome::producerError("Injected producer error"));
-        },
-        [&] { queue.close(); });
-
-    ASSERT_EQ(queue.sourceState(source), SourceState::kReleased);
-    bool atEnd{false};
-    try {
-      ASSERT_EQ(dequeue(queue, atEnd), nullptr);
-    } catch (const VeloxException& e) {
-      ASSERT_THAT(e.message(), testing::HasSubstr("Injected producer error"));
-    }
-    ASSERT_TRUE(atEnd);
-  }
-}
-
-// A table that arrives as the consumer closes is either refused, and freed by
-// its source, or taken and then freed by close().
-TEST(UcxExchangeQueueTest, tableInFlightRacesClose) {
-  for (int32_t i = 0; i < kNumRaceIterations; ++i) {
-    UcxExchangeQueue queue{/*numberOfConsumers=*/1};
-    const auto source = addSource(queue);
-    queue.sourceOpened(source);
-    queue.noMoreSources();
-
-    auto table = makePackedTable(100);
-    bool taken{false};
-    bool keptByCaller{false};
-    runConcurrently(
-        [&] {
-          taken = enqueue(queue, source, table);
-          keptByCaller = table != nullptr;
-          table.reset();
-        },
-        [&] { queue.close(); });
-
-    ASSERT_NE(taken, keptByCaller);
-    ASSERT_EQ(queue.size(), 0);
-    ASSERT_EQ(queue.totalBytes(), 0);
-    bool atEnd{false};
-    ASSERT_EQ(dequeue(queue, atEnd), nullptr);
-    ASSERT_TRUE(atEnd);
-  }
-}
-
-// A source added after the close only tells its producer that the consumer is
-// gone; the consumer does not wait for it.
-TEST(UcxExchangeQueueTest, sourceAddedAfterCloseIsReleased) {
-  UcxExchangeQueue queue{/*numberOfConsumers=*/1};
-  const auto source = addSource(queue);
-  queue.sourceOpened(source);
-  queue.end(source, ChannelOutcome::clean());
-  queue.noMoreSources();
-  bool atEnd{false};
-  EXPECT_EQ(dequeue(queue, atEnd), nullptr);
-  EXPECT_TRUE(atEnd);
-
-  queue.close();
-  UcxExchangeQueue::SourceId lateSource;
-  {
-    std::lock_guard<std::mutex> l(queue.mutex());
-    lateSource = queue.addReleasedSourceLocked();
-  }
-  EXPECT_EQ(queue.sourceState(lateSource), SourceState::kReleased);
-  EXPECT_TRUE(queue.mustTellServer(lateSource));
-  EXPECT_FALSE(queue.mustTellServer(source));
-  atEnd = false;
-  EXPECT_EQ(dequeue(queue, atEnd), nullptr);
-  EXPECT_TRUE(atEnd);
-}
-
 TEST_P(UcxExchangeTest, basicTest) {
   VLOG(3) << "+ UcxExchangeTest::basicTest";
   ExchangeTestParams p = GetParam();
@@ -1024,8 +638,8 @@ TEST_P(UcxExchangeTest, basicTest) {
   for (int i = 0; i < numUpstreamTasks; i++) {
     const std::string srcTaskId = taskPrefix + "sourceTask" + std::to_string(i);
     srcTaskIds.push_back(srcTaskId);
-    auto srcTask =
-        createSourceTask(srcTaskId, pool_, UcxTestData::kTestRowType);
+    auto srcTask = createSourceTask(
+        srcTaskId, pool_, UcxTestData::kTestRowType, kMockOutputBufferSize);
 
     // tell the queue manager that a new source task exists.
     queueManager()->initializeTask(
@@ -1133,8 +747,8 @@ TEST_P(UcxExchangeTest, dataIntegrityTest) {
   for (int i = 0; i < numUpstreamTasks; i++) {
     const std::string srcTaskId = taskPrefix + "sourceTask" + std::to_string(i);
     srcTaskIds.push_back(srcTaskId);
-    auto srcTask =
-        createSourceTask(srcTaskId, pool_, UcxTestData::kTestRowType);
+    auto srcTask = createSourceTask(
+        srcTaskId, pool_, UcxTestData::kTestRowType, kMockOutputBufferSize);
 
     // tell the queue manager that a new source task exists.
     queueManager()->initializeTask(
@@ -2021,6 +1635,7 @@ TEST_F(UcxExchangeFocusedTest, endpointCloseAfterCleanEndKeepsCleanEnd) {
       /*numDestinations=*/1,
       /*numDrivers=*/1);
   SCOPE_EXIT {
+    task->requestAbort().wait();
     queueManager()->removeTask(taskId);
   };
   queueManager()->enqueue(taskId, 0, makePackedColumns(100), /*numRows=*/100);
@@ -2056,6 +1671,9 @@ TEST_F(UcxExchangeFocusedTest, endpointCloseAfterCleanEndKeepsCleanEnd) {
       },
       std::chrono::milliseconds(10'000)));
 
+  // The source usually unregisters from the endpoint before the close, so the
+  // test mainly covers the producer side seeing the consumer's endpoint close
+  // after the end.
   ASSERT_TRUE(runOnCommunicator([&endpoint] {
     Communicator::getInstance()->deferEndpointCleanup(endpoint);
   }));
@@ -2334,10 +1952,17 @@ TEST_F(UcxExchangeFocusedTest, endpointFailureKeepsReleasedPendingOutputQueue) {
           *srcTask, TaskState::kFinished, 3'000'000));
 }
 
-// Test that verifies intra-node exchange does not livelock when a producing
-// task is removed while the consumer is polling IntraNodeTransferRegistry.
-// Before the fix: test times out (livelock). After the fix: test passes.
+// An intra-node consumer that polls IntraNodeTransferRegistry for a producer
+// task that is removed before it sends anything stops polling and fails with
+// the producer's error, rather than poll for the removed task forever.
 TEST_F(UcxExchangeFocusedTest, intraNodeTaskRemovalLivelock) {
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const bool previousIntraNode = config.intraNodeExchange;
+  config.intraNodeExchange = true;
+  SCOPE_EXIT {
+    config.intraNodeExchange = previousIntraNode;
+  };
+
   const std::string taskPrefix = getUniqueTaskPrefix();
   const std::string srcTaskId = taskPrefix + "srcProducerNeverSends";
   const std::string sinkTaskId = taskPrefix + "sinkConsumer";
@@ -2362,8 +1987,9 @@ TEST_F(UcxExchangeFocusedTest, intraNodeTaskRemovalLivelock) {
   // The removal before all drivers finished fails the consumer.
   sinkDriver->expectError();
 
-  // Add split pointing to source task. CudfConfig::intraNodeExchange is off by
-  // default, so the handshake takes the remote path.
+  // Add split pointing to source task. Producer and consumer share this
+  // worker, so with CudfConfig::intraNodeExchange the handshake takes the
+  // intra-node path.
   std::vector<exec::Split> splits;
   splits.emplace_back(remoteSplit(srcTaskId, partitionId));
   sinkDriver->addSplits(splits);
@@ -2373,7 +1999,10 @@ TEST_F(UcxExchangeFocusedTest, intraNodeTaskRemovalLivelock) {
   sinkDriver->run();
 
   // 4. Wait for the UcxExchangeSource to complete handshake and start polling.
-  std::this_thread::sleep_for(std::chrono::seconds(1));
+  //    EXPECT, not ASSERT: the sink's threads must be joined below.
+  EXPECT_TRUE(waitUntil(
+      [&]() { return queueManager()->numBoundReaders(srcTaskId) == 1; },
+      std::chrono::milliseconds(5'000)));
 
   // 5. Premature task cancellation — abort the source task then remove it.
   //    This mirrors the production flow where the task is aborted before
@@ -2687,6 +2316,9 @@ TEST_F(UcxExchangeFocusedTest, broadcastIntraNodeFallback) {
   auto& config = cudf_velox::CudfConfig::getInstance();
   const bool origIntraNode = config.intraNodeExchange;
   config.intraNodeExchange = true;
+  SCOPE_EXIT {
+    config.intraNodeExchange = origIntraNode;
+  };
 
   const std::string taskPrefix = getUniqueTaskPrefix();
   const std::string srcTaskId = taskPrefix + "broadcastSrc";
@@ -2750,37 +2382,39 @@ TEST_F(UcxExchangeFocusedTest, broadcastIntraNodeFallback) {
 
   // Cleanup.
   queueManager()->removeTask(srcTaskId);
-  config.intraNodeExchange = origIntraNode;
 }
 
-// Regression test for broadcast + intra-node placeholder race condition.
+// Regression test for broadcast + intra-node Pending output queue race.
 // When sinks connect BEFORE initializeTask() is called, the Acceptor creates
-// a placeholder UcxOutputQueue. If initializeTask() later upgrades that
-// placeholder to broadcast mode, the intra-node flag may be incorrectly set
-// because the broadcast guard in Acceptor only runs at handshake time — but
-// the placeholder was already created with intra-node enabled.
+// a Pending UcxOutputQueue. If initializeTask() later makes that output queue
+// a broadcast one, the intra-node flag may be incorrectly set because the
+// broadcast guard in Acceptor only runs at handshake time — but the Pending
+// output queue was already created with intra-node enabled.
 // Without a fix, this causes a SIGSEGV when the intra-node source
 // destructively moves gpu_data from the shared packed_columns object.
-TEST_F(UcxExchangeFocusedTest, broadcastIntraNodePlaceholderRace) {
+TEST_F(UcxExchangeFocusedTest, broadcastIntraNodePendingQueueRace) {
   // Enable intra-node exchange so the race condition can manifest.
   auto& config = cudf_velox::CudfConfig::getInstance();
   const bool origIntraNode = config.intraNodeExchange;
   config.intraNodeExchange = true;
+  SCOPE_EXIT {
+    config.intraNodeExchange = origIntraNode;
+  };
 
   const std::string taskPrefix = getUniqueTaskPrefix();
-  const std::string srcTaskId = taskPrefix + "broadcastPlaceholderSrc";
+  const std::string srcTaskId = taskPrefix + "broadcastPendingSrc";
   const int numDestinations = 3;
   const int numDrivers = 1;
   const int numChunks = 5;
   const int numRowsPerChunk = 1000;
 
   // Step 1: Create sink tasks and start them BEFORE initializeTask().
-  // This triggers handshakes that create a placeholder queue in
+  // This triggers handshakes that create a Pending output queue in
   // UcxOutputQueueManager with intra-node potentially enabled.
   std::vector<std::shared_ptr<SinkDriverMock>> sinkDrivers;
   for (int destId = 0; destId < numDestinations; ++destId) {
     const std::string sinkTaskId =
-        taskPrefix + "broadcastPlaceholderSink" + std::to_string(destId);
+        taskPrefix + "broadcastPendingSink" + std::to_string(destId);
     core::PlanNodeId exchangeNodeId;
     auto sinkTask = createExchangeTask(
         sinkTaskId, UcxTestData::kTestRowType, destId, exchangeNodeId);
@@ -2794,16 +2428,21 @@ TEST_F(UcxExchangeFocusedTest, broadcastIntraNodePlaceholderRace) {
     sinkDrivers.push_back(sinkDriver);
   }
 
-  // Start sinks — they will handshake and create placeholder queues.
+  // Start sinks — they will handshake and create a Pending output queue.
   for (auto& sink : sinkDrivers) {
     sink->run();
   }
 
-  // Step 2: Wait for handshakes to be processed.
-  std::this_thread::sleep_for(std::chrono::seconds(1));
+  // Step 2: Wait for handshakes to be processed. EXPECT, not ASSERT: the sinks'
+  // threads must be joined below.
+  EXPECT_TRUE(waitUntil(
+      [&]() {
+        return queueManager()->numBoundReaders(srcTaskId) == numDestinations;
+      },
+      std::chrono::milliseconds(5'000)));
 
   // Step 3: NOW initialize the task with broadcast mode.
-  // This upgrades the placeholder queue to broadcast.
+  // This makes the Pending output queue a broadcast one.
   auto srcTask = createSourceTask(srcTaskId, pool_, UcxTestData::kTestRowType);
   queueManager()->initializeTask(
       srcTask,
@@ -2835,7 +2474,6 @@ TEST_F(UcxExchangeFocusedTest, broadcastIntraNodePlaceholderRace) {
 
   // Cleanup.
   queueManager()->removeTask(srcTaskId);
-  config.intraNodeExchange = origIntraNode;
 }
 
 // Test that UcxPartitionedOutput's batch accumulation correctly merges many
@@ -3177,14 +2815,23 @@ TEST_F(UcxExchangeFocusedTest, sourceTaskAbortDoesNotCrashOrHang) {
   sourceMock->run();
   sinkDriver->run();
 
-  // 4. Allow the exchange to start before aborting.
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  // 4. Let the exchange start before aborting: wait for the first chunk.
+  //    EXPECT, not ASSERT: the mock's and the sink's threads must be joined
+  //    below.
+  EXPECT_TRUE(waitUntil(
+      [&]() { return sinkDriver->numChunksReceived() > 0; },
+      std::chrono::milliseconds(10'000)));
 
   // 5. Stop the mock publisher, which is not owned by the task, so it cannot
   //    enqueue into a terminated output queue after abort.
   sourceMock->requestStop();
   sourceMock->joinThreads();
 
+  // Bound as a reader, so that the test sees when the server unbinds. This
+  // extra reader holds the Removed output queue on purpose, so that the test
+  // can count the readers still bound after the removal.
+  auto outputQueue =
+      queueManager()->bindReader(srcTaskId, 0, /*onReleased=*/nullptr);
   srcTask->requestAbort();
   queueManager()->removeTask(srcTaskId);
 
@@ -3213,8 +2860,12 @@ TEST_F(UcxExchangeFocusedTest, sourceTaskAbortDoesNotCrashOrHang) {
         << "Rows received: " << sinkDriver->numRows() << " of " << expectedRows;
   }
 
-  // 7. Allow the Communicator's event loop to run before teardown.
-  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  // 7. Wait for the Communicator to clean up the server, which unbinds from
+  //    the output queue, before teardown.
+  EXPECT_TRUE(waitUntil(
+      [&]() { return outputQueue->numBoundReaders() == 1; },
+      std::chrono::milliseconds(5'000)));
+  queueManager()->releaseReader(outputQueue, 0);
 
   VLOG(0) << "sourceTaskAbortDoesNotCrashOrHang: completed without crash";
 }
@@ -3245,9 +2896,9 @@ TEST_F(UcxExchangeFocusedTest, terminalMetadataWaitsForRemoteReceive) {
 }
 
 // An endpoint closed locally, with no close callback to tell its servers,
-// cancels the pending end send. The endpoint is no longer alive, so the server
-// reports its consumer gone: the destination is Released, and the producer
-// finishes rather than fails.
+// completes the pending end send with an error. The endpoint is no longer
+// alive, so the server reports its consumer gone: the destination is Released,
+// and the producer finishes rather than fails.
 TEST_F(
     UcxExchangeFocusedTest,
     terminalMetadataLocalEndpointCloseReleasesDestination) {
@@ -3624,11 +3275,10 @@ TEST_F(UcxExchangeFocusedTest, terminalMetadataCallbackStaysWithOriginalTask) {
 }
 
 // A consumer that goes away while the end send is unmatched Releases the
-// destination. The output queue tells the server, which cancels the send and
-// stops.
-TEST_F(
-    UcxExchangeFocusedTest,
-    terminalMetadataReleasedDestinationCancelsPendingSend) {
+// destination. The output queue tells the server, which stops. The server does
+// not cancel the send, since UCX cannot cancel a send: it stays with the
+// Communicator until UCP completes it.
+TEST_F(UcxExchangeFocusedTest, terminalMetadataReleasedDestinationStopsServer) {
   if (std::getenv("UCX_RNDV_THRESH") == nullptr ||
       std::string_view(std::getenv("UCX_RNDV_THRESH")) != "0") {
     GTEST_SKIP() << "Requires UCX_RNDV_THRESH=0";
@@ -3654,6 +3304,9 @@ TEST_F(
 TEST_F(
     UcxExchangeFocusedTest,
     terminalMetadataEndpointCloseReportsActiveSourceError) {
+  // The port of the task URL; the source connects to it plus
+  // kListenerPortOffset, which its errors name.
+  constexpr int kHttpPort{12'345};
   for (bool consumerClosed : {false, true}) {
     SCOPED_TRACE(consumerClosed);
     auto queue = std::make_shared<UcxExchangeQueue>(1);
@@ -3663,11 +3316,12 @@ TEST_F(
       sourceId = queue->addSourceLocked();
     }
     queue->noMoreSources();
-    ASSERT_TRUE(runOnCommunicator([queue, sourceId, consumerClosed] {
+    ASSERT_TRUE(runOnCommunicator([queue, sourceId, consumerClosed, kHttpPort] {
       auto communicator = Communicator::getInstance();
       auto source = UcxExchangeSource::create(
           "consumer",
-          "http://127.0.0.1:12345/v1/task/producer/results/0",
+          fmt::format(
+              "http://127.0.0.1:{}/v1/task/producer/results/0", kHttpPort),
           queue,
           sourceId);
       communicator->unregister(source);
@@ -3695,7 +3349,10 @@ TEST_F(
     } else {
       VELOX_ASSERT_THROW(
           queue->dequeueLocked(0, &atEnd, &future, &stalePromise),
-          "Connection to producer closed before it sent all its data, host 127.0.0.1:12348, task producer/0: UCX endpoint closed");
+          fmt::format(
+              "Connection to producer closed before it sent all its data, "
+              "host 127.0.0.1:{}, task producer/0: UCX endpoint closed",
+              kHttpPort + UcxExchangeSource::kListenerPortOffset));
     }
   }
 }
@@ -3764,7 +3421,9 @@ TEST_F(UcxExchangeFocusedTest, channelsWithEqualHashesKeepTheirData) {
         return waitingClient->queue()->sourceState(0) == SourceState::kOpen;
       },
       std::chrono::milliseconds(3'000)));
-  // Gives the source time to post the receive of its first chunk.
+  // Waits out the source's posting of the receive of its first chunk. No state
+  // of the source or the queue shows it, and a late receive only weakens the
+  // case: the chunk of the other channel then arrives first.
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
   queueManager()->enqueue(
@@ -3942,7 +3601,7 @@ DEBUG_ONLY_TEST_F(
       "inlineMetadataConsumer",
       fmt::format(
           "http://127.0.0.1:{}/v1/task/{}/results/0",
-          port - kSplitUrlPortOffset,
+          port - UcxExchangeSource::kListenerPortOffset,
           taskId),
       queue,
       sourceId);
@@ -4396,13 +4055,12 @@ TEST_F(UcxExchangeFocusedTest, closeDuringHandshakeIsSentAtOnce) {
   const auto sourceId = addSource(*queue);
   queue->noMoreSources();
   std::weak_ptr<UcxExchangeSource> source;
-  std::chrono::steady_clock::time_point closeStart;
   {
     auto created = UcxExchangeSource::create(
         "closedConsumer",
         fmt::format(
             "http://127.0.0.1:{}/v1/task/{}/results/0",
-            port - kSplitUrlPortOffset,
+            port - UcxExchangeSource::kListenerPortOffset,
             taskId),
         queue,
         sourceId);
@@ -4412,16 +4070,14 @@ TEST_F(UcxExchangeFocusedTest, closeDuringHandshakeIsSentAtOnce) {
         sizeof(HandshakeMsg));
     // As UcxExchangeClient::close() does.
     ASSERT_THAT(queue->close(), testing::ElementsAre(sourceId));
-    closeStart = std::chrono::steady_clock::now();
     created->close();
   }
 
+  // The 3 s receive is the bound: a close that waited for the handshake
+  // timeout, 30 s by default, would miss it.
   const auto [status, bytes] = peer->receiveTag(
       getCloseTag(), kMaxControlMessageSize, std::chrono::seconds(3));
   ASSERT_EQ(status, UCS_OK);
-  EXPECT_LT(
-      std::chrono::steady_clock::now() - closeStart,
-      std::chrono::milliseconds(900));
   ASSERT_EQ(bytes.size(), kMaxControlMessageSize);
   EXPECT_EQ(
       decodeControlMessage(bytes.data(), bytes.size()),
@@ -4445,7 +4101,7 @@ TEST_F(UcxExchangeFocusedTest, closedSourceSendsOnlyTheClose) {
   ASSERT_THAT(queue->close(), testing::ElementsAre(sourceId));
   const auto url = fmt::format(
       "http://127.0.0.1:{}/v1/task/{}/results/0",
-      port - kSplitUrlPortOffset,
+      port - UcxExchangeSource::kListenerPortOffset,
       taskId);
   std::weak_ptr<UcxExchangeSource> source;
   // Closed on the Communicator thread, so that the source is still in Created
@@ -4502,7 +4158,7 @@ TEST_F(
     queue->noMoreSources();
     const auto url = fmt::format(
         "http://127.0.0.1:{}/v1/task/{}/results/0",
-        port - kSplitUrlPortOffset,
+        port - UcxExchangeSource::kListenerPortOffset,
         taskId);
     std::weak_ptr<UcxExchangeSource> source;
     // Connects on the Communicator thread, so that the endpoint takes this
@@ -4532,9 +4188,11 @@ TEST_F(
     if (auto active = source.lock()) {
       active->close();
     }
-    // The source ends while its handshake send is still stalled.
+    // The source ends while its handshake send is still stalled. A source
+    // that waited for the send would never end while the send stalls, so 3 s,
+    // as the other waits on the Communicator loop, separates the two.
     EXPECT_TRUE(waitUntil(
-        [&]() { return source.expired(); }, std::chrono::milliseconds(500)));
+        [&]() { return source.expired(); }, std::chrono::milliseconds(3'000)));
 
     captureHandshakes(*worker, handshakes);
     auto peer = listener->endpointBuilder(connectionRequest)
@@ -4600,7 +4258,7 @@ TEST_F(UcxExchangeFocusedTest, handshakeTimeoutDuringStalledHandshakeSend) {
   queue->noMoreSources();
   const auto url = fmt::format(
       "http://127.0.0.1:{}/v1/task/{}/results/0",
-      port - kSplitUrlPortOffset,
+      port - UcxExchangeSource::kListenerPortOffset,
       taskId);
   std::weak_ptr<UcxExchangeSource> source;
   ASSERT_TRUE(runOnCommunicator([&source, queue, sourceId, url] {
@@ -4729,12 +4387,32 @@ TEST_F(UcxExchangeFocusedTest, terminalMetadataCancellationBeforeTaskInit) {
           *session->task, TaskState::kFinished, 3'000'000));
 }
 
-// A consumer that sends its handshake and closes its endpoint before the
-// producer's worker sends the response is gone for good, and no close message
-// will follow. The worker releases the destination, whether its response send
-// fails or the close of the endpoint reaches it first, so that the producer
-// finishes once its drivers do.
-TEST_F(UcxExchangeFocusedTest, lostHandshakeResponseReleasesDestination) {
+// A handshake response whose send is lost, with the consumer's endpoint still
+// open, releases the destination: the consumer never learns that its handshake
+// succeeded and sends no close message, so the producer's worker reports the
+// consumer gone. Otherwise the producer waits for a reader that never comes.
+// The send's status is overwritten, so that only the report of the lost
+// response, and not the close of an endpoint, can release the destination.
+DEBUG_ONLY_TEST_F(
+    UcxExchangeFocusedTest,
+    lostHandshakeResponseReleasesDestination) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  std::atomic<bool> injected{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::Acceptor::sendHandshakeResponse",
+      std::function<void(ucs_status_t*)>([&](ucs_status_t* status) {
+        if (!injected.exchange(true)) {
+          *status = UCS_ERR_IO_ERROR;
+        }
+      }));
+
   const auto taskId = getUniqueTaskPrefix() + "lostHandshakeResponse";
   auto task = makeProducerTask(taskId, pool_.get());
   queueManager()->initializeTask(
@@ -4746,22 +4424,29 @@ TEST_F(UcxExchangeFocusedTest, lostHandshakeResponseReleasesDestination) {
     queueManager()->removeTask(taskId);
   };
 
-  {
-    auto peer = FakeUcxPeer::connect(
-        "127.0.0.1", Communicator::getInstance()->getListenerPort());
-    HandshakeMsg handshake{};
-    handshake.channelId = 42;
-    std::memcpy(
-        handshake.taskId,
-        taskId.data(),
-        std::min(taskId.size(), sizeof(handshake.taskId) - 1));
-    handshake.destination = 0;
-    peer->sendAm(&handshake, sizeof(handshake), Communicator::kAmCallbackId);
-    // The peer closes its endpoint here, without waiting for the response.
-  }
+  auto peer = FakeUcxPeer::connect(
+      "127.0.0.1", Communicator::getInstance()->getListenerPort());
+  HandshakeMsg handshake{};
+  handshake.channelId = 42;
+  std::memcpy(
+      handshake.taskId,
+      taskId.data(),
+      std::min(taskId.size(), sizeof(handshake.taskId) - 1));
+  handshake.destination = 0;
+  peer->sendAm(&handshake, sizeof(handshake), Communicator::kAmCallbackId);
+  // The peer receives the response, so that the send completes also when every
+  // send goes by rendezvous, and stays connected until the end of the test.
+  ASSERT_EQ(
+      peer->receiveTag(
+              getHandshakeResponseTag(42),
+              sizeof(HandshakeResponse),
+              std::chrono::seconds(3))
+          .first,
+      UCS_OK);
   EXPECT_TRUE(waitUntil(
       [&]() { return destinationState(taskId) == DestinationState::kReleased; },
       std::chrono::milliseconds(3'000)));
+  EXPECT_TRUE(injected.load());
   queueManager()->noMoreData(taskId);
   EXPECT_TRUE(waitForOutputFinished(taskId));
   EXPECT_TRUE(

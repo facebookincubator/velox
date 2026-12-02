@@ -26,6 +26,7 @@
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/experimental/ucx-exchange/tests/UcxTestHelpers.h"
 
 namespace facebook::velox::ucx_exchange {
 namespace {
@@ -454,29 +455,6 @@ TEST(UcxChannelStateTest, truncateProducerErrorKeepsShortErrors) {
 }
 
 TEST(UcxChannelStateTest, truncateProducerErrorKeepsWholeCharacters) {
-  // Returns whether 'text' consists of whole UTF-8 characters.
-  const auto isWholeUtf8 = [](std::string_view text) {
-    size_t i = 0;
-    while (i < text.size()) {
-      const auto lead = static_cast<unsigned char>(text[i]);
-      const size_t length = lead < 0x80 ? 1
-          : (lead >> 5) == 0x06         ? 2
-          : (lead >> 4) == 0x0E         ? 3
-          : (lead >> 3) == 0x1E         ? 4
-                                        : 0;
-      if (length == 0 || i + length > text.size()) {
-        return false;
-      }
-      for (size_t j = 1; j < length; ++j) {
-        if ((static_cast<unsigned char>(text[i + j]) & 0xC0) != 0x80) {
-          return false;
-        }
-      }
-      i += length;
-    }
-    return true;
-  };
-
   // A run of two-byte characters, once at an even and once at an odd offset,
   // so that one case cuts inside a character whatever the text before it.
   for (const std::string lead : {"", "a"}) {

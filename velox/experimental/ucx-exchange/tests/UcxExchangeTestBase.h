@@ -26,6 +26,7 @@
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/exec/Split.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
+#include "velox/experimental/ucx-exchange/UcxExchangeSource.h"
 #include "velox/experimental/ucx-exchange/UcxOutputQueueManager.h"
 #include "velox/experimental/ucx-exchange/tests/UcxTestData.h"
 
@@ -55,18 +56,13 @@ class UcxExchangeTestEnvironment : public testing::Environment {
   /// Returns the port a split URL advertises for the round trip to land on the
   /// Communicator.
   static int splitUrlPort() {
-    return communicatorPort_ - kSplitUrlPortOffset;
+    return communicatorPort_ - UcxExchangeSource::kListenerPortOffset;
   }
 
  private:
   static void initializeExchangeState();
 
   static void destroyExchangeState();
-
-  // UcxExchangeSource computes the UCX port as the split URL's port + 3
-  // (UcxExchangeSource.cpp), so remoteSplit() advertises this much below the
-  // communicator's port for the round trip to land back on it.
-  static constexpr int kSplitUrlPortOffset = 3;
 
   static constexpr auto kUnusedCoordinatorUrl =
       std::string_view("http://localhost:12345/bla");

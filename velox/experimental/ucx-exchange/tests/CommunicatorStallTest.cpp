@@ -20,7 +20,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <future>
 #include <memory>
 #include <optional>
 #include <string>
@@ -35,6 +34,7 @@
 #include "velox/experimental/ucx-exchange/UcxOutputQueueManager.h"
 #include "velox/experimental/ucx-exchange/tests/FakeUcxPeer.h"
 #include "velox/experimental/ucx-exchange/tests/UcxExchangeTestBase.h"
+#include "velox/experimental/ucx-exchange/tests/UcxTestHelpers.h"
 
 namespace facebook::velox::ucx_exchange {
 namespace {
@@ -159,34 +159,19 @@ std::shared_ptr<SelfRequeueingElement> startSpinningElement(
   return element;
 }
 
-// Posts an empty action and returns how long it took to run, or nullopt if it
-// did not run within 'timeout'.
-std::optional<std::chrono::milliseconds> postedActionLatency(
-    const std::shared_ptr<Communicator>& communicator,
-    std::chrono::milliseconds timeout) {
-  auto ran = std::make_shared<std::promise<void>>();
-  auto future = ran->get_future();
-  const auto start = std::chrono::steady_clock::now();
-  communicator->postToLoop([ran]() { ran->set_value(); });
-  if (future.wait_for(timeout) != std::future_status::ready) {
-    return std::nullopt;
-  }
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::now() - start);
-}
-
 class CommunicatorStallTest : public UcxExchangeTestBase {};
 
-// Without a self-requeueing element, a posted action runs at once. This is the
-// control case for the tests below.
+// Without a self-requeueing element, a posted action runs promptly. This is the
+// control case for the tests below. The 1 s bound separates a working loop from
+// one that delays each posted action. It stays loose, so that a loaded runner
+// does not fail the test.
 TEST_F(CommunicatorStallTest, postedActionRunsPromptlyWhenIdle) {
   auto communicator = Communicator::getInstance();
   auto latency =
-      postedActionLatency(communicator, std::chrono::milliseconds(2'000));
-  ASSERT_TRUE(latency.has_value());
-  LOG(INFO) << "Posted action latency while idle: " << latency->count()
-            << " ms";
-  EXPECT_LT(latency->count(), 200);
+      postedActionLatency(*communicator, std::chrono::milliseconds(2'000));
+  ASSERT_TRUE(latency.has_value()) << "A posted action did not run within 2 s";
+  EXPECT_LT(latency->count(), 1'000)
+      << "A posted action on an idle loop took " << latency->count() << " ms";
 }
 
 // While an element requeues itself on every process(), a posted action must
@@ -202,7 +187,7 @@ TEST_F(CommunicatorStallTest, postedActionRunsWhileAnElementRequeuesItself) {
       << "The element never started spinning";
 
   auto latency =
-      postedActionLatency(communicator, std::chrono::milliseconds(2'000));
+      postedActionLatency(*communicator, std::chrono::milliseconds(2'000));
   EXPECT_TRUE(latency.has_value())
       << "A posted action did not run within 2 s while an element requeued "
          "itself";
@@ -298,7 +283,7 @@ TEST_F(CommunicatorStallTest, throwingElementFailsAndLoopContinues) {
       "Injected process() failure");
   EXPECT_FALSE(element->endpointClosed());
   EXPECT_TRUE(
-      postedActionLatency(communicator, std::chrono::milliseconds(2'000))
+      postedActionLatency(*communicator, std::chrono::milliseconds(2'000))
           .has_value())
       << "The Communicator stopped after an element threw";
 }

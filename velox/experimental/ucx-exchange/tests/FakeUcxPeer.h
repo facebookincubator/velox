@@ -68,8 +68,9 @@ class FakeUcxPeer {
       ucxx::AmReceiverCallbackIdType callbackId);
 
   /// Sends 'size' bytes at 'data' with 'tag' on the connection. Returns the
-  /// send's status, or UCS_ERR_TIMED_OUT after cancelling the send if it does
-  /// not complete within 'timeout'.
+  /// send's status, or UCS_ERR_TIMED_OUT if it does not complete within
+  /// 'timeout'. A send that timed out is not cancelled, because UCP cannot
+  /// cancel a send: the peer keeps it and its data until it is destroyed.
   ucs_status_t sendTag(
       uint64_t tag,
       const void* data,
@@ -123,10 +124,19 @@ class FakeUcxPeer {
   std::shared_ptr<ucxx::Request> runOnProgressThread(
       std::function<std::shared_ptr<ucxx::Request>()> action);
 
-  // Waits for 'request' to complete and returns its status. Cancels it and
-  // returns UCS_ERR_TIMED_OUT if it does not complete within 'timeout'.
+  // A send that did not complete in time, and the buffer it sends from.
+  struct TimedOutSend {
+    std::shared_ptr<ucxx::Request> request;
+    std::shared_ptr<std::vector<uint8_t>> buffer;
+  };
+
+  // Waits for 'request' to complete and returns its status, or
+  // UCS_ERR_TIMED_OUT if it does not complete within 'timeout'. On a timeout, a
+  // receive is cancelled. A send, which has 'sendBuffer', is kept with its
+  // buffer in 'timedOutSends_' instead, since UCP cannot cancel it.
   ucs_status_t waitForRequest(
       const std::shared_ptr<ucxx::Request>& request,
+      const std::shared_ptr<std::vector<uint8_t>>& sendBuffer,
       std::chrono::milliseconds timeout);
 
   std::shared_ptr<ucxx::Context> context_;
@@ -148,6 +158,10 @@ class FakeUcxPeer {
   // one that is still pending only when the connection closes. Touched only on
   // the progress thread, and by the destructor once that thread stopped.
   std::vector<std::shared_ptr<SyncSend>> syncSends_;
+
+  // The sends that did not complete within their timeout, kept until the peer
+  // closes its connection. Guarded by 'mutex_'.
+  std::vector<TimedOutSend> timedOutSends_;
 
   std::atomic<bool> running_{true};
   std::thread progressThread_;

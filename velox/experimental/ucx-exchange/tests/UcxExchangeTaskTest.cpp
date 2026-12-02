@@ -53,6 +53,7 @@
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
 #include "velox/experimental/ucx-exchange/tests/UcxExchangeTestBase.h"
+#include "velox/experimental/ucx-exchange/tests/UcxTestHelpers.h"
 #include "velox/serializers/PrestoSerializer.h"
 #include "velox/vector/FlatVector.h"
 #include "velox/vector/VectorStream.h"
@@ -90,17 +91,6 @@ const std::string& taskShuffleSerdeKind() {
   static const std::string kind =
       VectorSerde::kindName(VectorSerde::Kind::kPresto);
   return kind;
-}
-
-// Registers what a serialized-page transport needs. OperatorTestBase does this
-// for the tests derived from it; this suite has its own fixture.
-void registerSerdes() {
-  if (!isRegisteredVectorSerde()) {
-    serializer::presto::PrestoVectorSerde::registerVectorSerde();
-  }
-  if (!isRegisteredNamedVectorSerde(taskShuffleSerdeKind())) {
-    serializer::presto::PrestoVectorSerde::registerNamedVectorSerde();
-  }
 }
 
 // Drives every Task built below. QueryCtx keeps a raw pointer to the executor,

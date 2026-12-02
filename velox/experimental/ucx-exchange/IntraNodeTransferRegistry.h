@@ -16,14 +16,14 @@
 #pragma once
 
 #include <cudf/contiguous_split.hpp>
+#include <folly/container/F14Map.h>
+#include <folly/hash/Hash.h>
 #include <future>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 
 #include "velox/experimental/ucx-exchange/UcxChannelState.h"
 #include "velox/vector/TypeAliases.h"
@@ -37,14 +37,14 @@ struct IntraNodeTransferKey {
   uint32_t destination;
   uint32_t sequenceNumber;
 
-  bool operator<(const IntraNodeTransferKey& other) const {
-    if (taskId != other.taskId) {
-      return taskId < other.taskId;
-    }
-    if (destination != other.destination) {
-      return destination < other.destination;
-    }
-    return sequenceNumber < other.sequenceNumber;
+  bool operator==(const IntraNodeTransferKey& other) const = default;
+};
+
+/// Hash of IntraNodeTransferKey, for the registry's F14 map.
+struct IntraNodeTransferKeyHash {
+  size_t operator()(const IntraNodeTransferKey& key) const noexcept {
+    return folly::hash::hash_combine(
+        key.taskId, key.destination, key.sequenceNumber);
   }
 };
 
@@ -150,10 +150,13 @@ class IntraNodeTransferRegistry {
  private:
   IntraNodeTransferRegistry() = default;
 
-  std::map<IntraNodeTransferKey, std::shared_ptr<IntraNodeTransferEntry>>
+  folly::F14FastMap<
+      IntraNodeTransferKey,
+      std::shared_ptr<IntraNodeTransferEntry>,
+      IntraNodeTransferKeyHash>
       registry_;
   // Cancelled tasks and the outcome each was cancelled with.
-  std::unordered_map<std::string, ChannelOutcome> cancelledTasks_;
+  folly::F14FastMap<std::string, ChannelOutcome> cancelledTasks_;
   // Taken before an entry's entryMutex. Never held together with a lock of
   // UcxOutputQueueManager or UcxOutputQueue.
   std::mutex mutex_;
