@@ -64,9 +64,9 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   /// The filters are split and folded with 'connectorQueryCtx', and the
   /// constructor fails for a scan whose filters this rejects.
   ///
-  /// Both cuDF connectors and TableScanAdapter must call this, so that they
-  /// agree on where a scan runs. The legacy_cast check stays in
-  /// TableScanAdapter because it needs the query config.
+  /// Callers that predict which data source a cuDF connector creates must ask
+  /// this rather than re-derive its conditions. A check that needs the query
+  /// config, such as for legacy_cast, cannot be part of it.
   /// NOTE: A remaining filter that casts from VARCHAR, or from TIMESTAMP to
   /// VARCHAR, is not supported, since such a cast depends on session settings
   /// a connector does not see.
