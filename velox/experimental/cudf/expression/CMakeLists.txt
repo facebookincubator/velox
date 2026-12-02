@@ -50,6 +50,7 @@ target_link_libraries(
     arrow
     velox_common_base
     velox_cudf_expression_registry
+    velox_cudf_gpu_simple_functions
     velox_cudf_vector
     velox_exception
     velox_expression

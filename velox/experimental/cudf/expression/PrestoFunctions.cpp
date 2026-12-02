@@ -25,6 +25,7 @@
 #include "velox/experimental/cudf/expression/prestosql/DateAddFunction.h"
 #include "velox/experimental/cudf/expression/prestosql/DatePlusIntervalFunction.h"
 #include "velox/experimental/cudf/expression/prestosql/UnixtimeFunctions.h"
+#include "velox/experimental/cudf/functions/GpuFunctionRegistry.h"
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/expression/FunctionSignature.h"
@@ -439,6 +440,8 @@ void registerPrestoFunctions(const std::string& prefix) {
       [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
         return prestosql::ToUnixtimeFunction::canEvaluate(expr);
       });
+
+  gpu_sfi::registerPrestoGpuFunctions(prefix);
 }
 
 } // namespace facebook::velox::cudf_velox
