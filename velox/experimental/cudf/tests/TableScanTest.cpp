@@ -256,6 +256,11 @@ class TableScanTest : public virtual CudfHiveConnectorTestBase {
     return PlanNodeStats::extract(task->taskStats(), "0");
   }
 
+  // Returns "true", "false" or "absent", for a trace naming an optional input.
+  static std::string optionalToString(std::optional<bool> value) {
+    return value.has_value() ? (*value ? "true" : "false") : "absent";
+  }
+
   // Returns whether the connector read the scan 'planNodeId' with the cuDF data
   // source, the only one that reports kDwioStorageReadBytes. It reports it only
   // for bytes read from storage, so each scan reads a file no earlier scan
@@ -664,19 +669,19 @@ TEST_F(TableScanTest, scanFollowsQueryCudfEnabledEndToEnd) {
       facebook::velox::exec::test::HiveConnectorTestBase::allRegularColumns(
           rowType);
 
-  // 'sessionProperty' is what an engine copies into the catalog the scan
-  // reads, std::nullopt when it copies nothing.
+  // 'queryConfigEnabled' is the query's own value and 'sessionProperty' is
+  // what an engine copies into the catalog the scan reads, each std::nullopt
+  // when nothing is set.
   const auto testScan = [&](bool processWideEnabled,
-                            bool queryConfigEnabled,
+                            std::optional<bool> queryConfigEnabled,
                             std::optional<bool> sessionProperty,
                             bool expectCudfScan) {
     SCOPED_TRACE(
         fmt::format(
             "process-wide: {}, query config: {}, session property: {}",
             processWideEnabled,
-            queryConfigEnabled,
-            sessionProperty.has_value() ? (*sessionProperty ? "true" : "false")
-                                        : "absent"));
+            optionalToString(queryConfigEnabled),
+            optionalToString(sessionProperty)));
 
     auto& config = CudfConfig::getInstance();
     const bool savedEnabled = config.enabled;
@@ -692,7 +697,9 @@ TEST_F(TableScanTest, scanFollowsQueryCudfEnabledEndToEnd) {
       writeToFile(filePath->getPath(), data);
 
       AssertQueryBuilder builder(plan);
-      builder.config(CudfConfig::kCudfEnabled, queryConfigEnabled);
+      if (queryConfigEnabled.has_value()) {
+        builder.config(CudfConfig::kCudfEnabled, *queryConfigEnabled);
+      }
       if (sessionProperty.has_value()) {
         builder.connectorSessionProperty(
             kCudfHiveConnectorId,
@@ -728,16 +735,19 @@ TEST_F(TableScanTest, scanFollowsQueryCudfEnabledEndToEnd) {
 
     {
       SCOPED_TRACE("scan followed by a project");
+      // What the driver adapter reads: the query's value, or else the
+      // process-wide one.
+      const bool queryUsesCudf =
+          queryConfigEnabled.value_or(processWideEnabled);
       const auto task =
           run(makeScan().project({"c0 + 1 AS c1"}).planNode(),
               makeRowVector({"c1"}, {makeFlatVector<int64_t>({2, 3, 4})}));
       EXPECT_EQ(wasCudfDataSourceUsed(task, scanNodeId), expectCudfScan);
       const auto operatorStats = task->taskStats().operatorStats();
-      EXPECT_EQ(
-          operatorStats.count("CudfFilterProject") > 0, queryConfigEnabled);
+      EXPECT_EQ(operatorStats.count("CudfFilterProject") > 0, queryUsesCudf);
       EXPECT_EQ(
           operatorStats.count("CudfFromVelox") > 0,
-          queryConfigEnabled && !expectCudfScan);
+          queryUsesCudf && !expectCudfScan);
     }
   };
 
@@ -780,6 +790,14 @@ TEST_F(TableScanTest, scanFollowsQueryCudfEnabledEndToEnd) {
       /*processWideEnabled=*/true,
       /*queryConfigEnabled=*/false,
       /*sessionProperty=*/false,
+      /*expectCudfScan=*/false);
+
+  // Disabled globally, with nothing set per query: the connector reads the
+  // process-wide default too, so the whole pipeline is CPU.
+  testScan(
+      /*processWideEnabled=*/false,
+      /*queryConfigEnabled=*/std::nullopt,
+      /*sessionProperty=*/std::nullopt,
       /*expectCudfScan=*/false);
 }
 
