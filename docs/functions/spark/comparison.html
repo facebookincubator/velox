@@ -103,11 +103,14 @@ types of x and y must be the same. Corresponds to Spark’s operator <code class
 <dl class="spark function">
 <dt class="sig sig-object spark" id="greatest">
 <span class="sig-name descname"><span class="pre">greatest</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">value1</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">value2</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">...</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">valueN</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">[same</span> <span class="pre">as</span> <span class="pre">input]</span></span></span><a class="headerlink" href="#greatest" title="Link to this definition">¶</a></dt>
-<dd><p>Returns the largest of the provided values ignoring nulls. Supports all scalar types.
-The types of all arguments must be the same.</p>
+<dd><p>Returns the largest of the provided values ignoring nulls. Supports all scalar types,
+and arrays and structs of orderable types, which compare element by element or
+field by field, with a null element or field smaller than any non-null one. The
+types of all arguments must be the same.</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">SELECT</span> <span class="n">greatest</span><span class="p">(</span><span class="mi">10</span><span class="p">,</span> <span class="mi">9</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">4</span><span class="p">,</span> <span class="mi">3</span><span class="p">);</span> <span class="o">--</span> <span class="mi">10</span>
 <span class="n">SELECT</span> <span class="n">greatest</span><span class="p">(</span><span class="mi">10</span><span class="p">,</span> <span class="mi">9</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">4</span><span class="p">,</span> <span class="mi">3</span><span class="p">,</span> <span class="n">null</span><span class="p">);</span> <span class="o">--</span> <span class="mi">10</span>
-<span class="n">SELECT</span> <span class="n">greatest</span><span class="p">(</span><span class="n">null</span><span class="p">,</span> <span class="n">null</span><span class="p">)</span> <span class="o">-</span> <span class="n">null</span>
+<span class="n">SELECT</span> <span class="n">greatest</span><span class="p">(</span><span class="n">null</span><span class="p">,</span> <span class="n">null</span><span class="p">)</span> <span class="o">--</span> <span class="n">null</span>
+<span class="n">SELECT</span> <span class="n">greatest</span><span class="p">(</span><span class="n">array</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">),</span> <span class="n">array</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">3</span><span class="p">));</span> <span class="o">--</span> <span class="p">[</span><span class="mi">1</span><span class="p">,</span> <span class="mi">3</span><span class="p">]</span>
 </pre></div>
 </div>
 </dd></dl>
@@ -133,11 +136,14 @@ The types of all arguments must be the same.</p>
 <dl class="spark function">
 <dt class="sig sig-object spark" id="least">
 <span class="sig-name descname"><span class="pre">least</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">value1</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">value2</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">...</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">valueN</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">[same</span> <span class="pre">as</span> <span class="pre">input]</span></span></span><a class="headerlink" href="#least" title="Link to this definition">¶</a></dt>
-<dd><p>Returns the smallest of the provided values ignoring nulls. Supports all scalar types.
-The types of all arguments must be the same.</p>
+<dd><p>Returns the smallest of the provided values ignoring nulls. Supports all scalar types,
+and arrays and structs of orderable types, which compare element by element or
+field by field, with a null element or field smaller than any non-null one. The
+types of all arguments must be the same.</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">SELECT</span> <span class="n">least</span><span class="p">(</span><span class="mi">10</span><span class="p">,</span> <span class="mi">9</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">4</span><span class="p">,</span> <span class="mi">3</span><span class="p">);</span> <span class="o">--</span> <span class="mi">2</span>
 <span class="n">SELECT</span> <span class="n">least</span><span class="p">(</span><span class="mi">10</span><span class="p">,</span> <span class="mi">9</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">4</span><span class="p">,</span> <span class="mi">3</span><span class="p">,</span> <span class="n">null</span><span class="p">);</span> <span class="o">--</span> <span class="mi">2</span>
-<span class="n">SELECT</span> <span class="n">least</span><span class="p">(</span><span class="n">null</span><span class="p">,</span> <span class="n">null</span><span class="p">)</span> <span class="o">-</span> <span class="n">null</span>
+<span class="n">SELECT</span> <span class="n">least</span><span class="p">(</span><span class="n">null</span><span class="p">,</span> <span class="n">null</span><span class="p">)</span> <span class="o">--</span> <span class="n">null</span>
+<span class="n">SELECT</span> <span class="n">least</span><span class="p">(</span><span class="n">array</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">),</span> <span class="n">array</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">3</span><span class="p">));</span> <span class="o">--</span> <span class="p">[</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">]</span>
 </pre></div>
 </div>
 </dd></dl>
