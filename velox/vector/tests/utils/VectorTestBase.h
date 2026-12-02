@@ -551,6 +551,15 @@ class VectorTestBase {
     return vectorMaker_.nestedArrayVectorFromJson<T>(jsonArrays, arrayType);
   }
 
+  /// Creates a RowVector from a list of JSON arrays, one per row. See
+  /// VectorMaker::rowVectorFromJson.
+  template <typename... T>
+  RowVectorPtr makeRowVectorFromJson(
+      const std::vector<std::string>& jsonRows,
+      const RowTypePtr& rowType = nullptr) {
+    return vectorMaker_.rowVectorFromJson<T...>(jsonRows, rowType);
+  }
+
   template <typename T>
   ArrayVectorPtr makeArrayVector(
       vector_size_t size,
