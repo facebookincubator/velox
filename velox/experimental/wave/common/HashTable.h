@@ -77,12 +77,10 @@ struct AllocationRange {
         capacity(capacity),
         rowLimit(rowLimit),
         // We leave n words of 64 bits, one bit for each possible row within
-        // 'capacity' below first row.
+        // 'capacity' below first row. The creator clears these.
         firstRowOffset(roundUp64(capacity / rowSize) / 8),
         rowOffset(firstRowOffset),
-        stringOffset(capacity) {
-    ::memset(reinterpret_cast<uint8_t*>(base), 0, firstRowOffset);
-  }
+        stringOffset(capacity) {}
 
   AllocationRange(AllocationRange&& other) {
     *this = std::move(other);

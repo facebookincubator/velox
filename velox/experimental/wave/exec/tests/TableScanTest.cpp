@@ -37,6 +37,8 @@ DEFINE_int32(agg_mod1, 50000, "Num distinct in 1st group by");
 
 DEFINE_int32(agg_mod2, 9000, "Num distinct in 2nd group by");
 
+DECLARE_int32(wave_init_group_by_buckets);
+
 DEFINE_int32(max_drivers, 2, "Number of drivers in multidriver tests");
 
 DEFINE_int32(wt_num_batches, 3, "Number of batches of test data");
@@ -245,7 +247,7 @@ class TableScanTest : public virtual HiveConnectorTestBase,
       const int32_t numPrefetchSplit = 1) {
     return AssertQueryBuilder(plan, duckDbQueryRunner_)
         .config(core::QueryConfig::kMaxSplitPreloadPerDriver, numPrefetchSplit)
-        .splits(splits)
+        .splits(wave::test::copySplits(splits))
         .maxDrivers(numDrivers_)
         .assertResults(duckDbSql);
   }
@@ -466,6 +468,27 @@ TEST_P(TableScanTest, readerKernelCache) {
   EXPECT_EQ(0, stats["wave.numNewReaderKernels"].sum);
 }
 
+TEST_P(TableScanTest, sharedReaderTree) {
+  auto type = ROW({"c0", "c1", "rn"}, BIGINT());
+  // More splits than the drivers have WaveStreams.
+  auto splits = makeData(type, 40, 2'000);
+  auto plan = PlanBuilder(pool_.get())
+                  .tableScan(type, {"c0 < 500000000"}, "", type)
+                  .planNode();
+  auto task =
+      assertQuery(plan, splits, "SELECT * FROM tmp WHERE c0 < 500000000");
+
+  // The splits have the same schema. All drivers read them with one tree, and
+  // the bindings of the stripes are reused.
+  auto stats = getTableScanRuntimeStats(task);
+  EXPECT_EQ(1, stats["wave.readerTreesMade"].sum);
+  EXPECT_EQ(
+      splits.size(),
+      stats["wave.stripeBindingsMade"].sum +
+          stats["wave.stripeBindingsReused"].sum);
+  EXPECT_LT(0, stats["wave.stripeBindingsReused"].sum);
+}
+
 TEST_P(TableScanTest, scanAgg) {
   auto type =
       ROW({"c0", "c1", "c2", "c3", "rn"},
@@ -626,6 +649,32 @@ TEST_P(TableScanTest, scan3GroupBy) {
           "SELECT c0 % {}, sum(1), sum(a0) from (SELECT c0, sum(1) as a0, sum(c1), sum(c2), sum(c3), sum(rn) FROM tmp  group by c0) d group by c0 % {}",
           FLAGS_agg_mod2,
           FLAGS_agg_mod2));
+}
+
+// Drivers yield often, so they leave getOutput with kernels in flight while
+// another driver rehashes the shared table.
+TEST_P(TableScanTest, groupByRehashWithYields) {
+  if (numDrivers_ < 2) {
+    return;
+  }
+  gflags::FlagSaver saver;
+  FLAGS_wave_init_group_by_buckets = 16;
+  auto type = ROW({"c0", "c1"}, BIGINT());
+  auto splits =
+      makeData(type, numBatches_ * 4, batchSize_, true, [&](RowVectorPtr row) {
+        makeSeq(row, FLAGS_agg_mod1, true);
+      });
+  auto plan = PlanBuilder(pool_.get())
+                  .tableScan(type)
+                  .singleAggregation({"c0"}, {"sum(1)", "sum(c1)"})
+                  .planNode();
+  for (auto i = 0; i < 10; ++i) {
+    AssertQueryBuilder(plan, duckDbQueryRunner_)
+        .config(core::QueryConfig::kDriverCpuTimeSliceLimitMs, 1)
+        .splits(wave::test::copySplits(splits))
+        .maxDrivers(4)
+        .assertResults("SELECT c0, sum(1), sum(c1) FROM tmp GROUP BY c0");
+  }
 }
 
 VELOX_INSTANTIATE_TEST_SUITE_P(

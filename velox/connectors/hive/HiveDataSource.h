@@ -60,6 +60,7 @@ class HiveDataSource : public connector::FileDataSource {
           const ConnectorQueryCtx* connectorQueryCtx,
           const std::shared_ptr<HiveConfig>& hiveConfig,
           const std::shared_ptr<io::IoStatistics>& ioStatistics,
+          const std::shared_ptr<IoStats>& ioStats,
           const exec::ExprSet* remainingFilter,
           std::shared_ptr<common::MetadataFilter> metadataFilter)>;
 

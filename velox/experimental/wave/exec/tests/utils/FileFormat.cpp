@@ -16,11 +16,33 @@
 
 #include "velox/experimental/wave/exec/tests/utils/FileFormat.h"
 #include <iostream>
+#include "velox/common/Casts.h"
 #include "velox/common/config/Config.h"
 #include "velox/common/file/FileSystems.h"
 #include "velox/vector/VectorSaver.h"
 
 namespace facebook::velox::wave::test {
+
+std::shared_ptr<connector::ConnectorSplit> copySplit(
+    const std::shared_ptr<connector::ConnectorSplit>& split) {
+  const auto& hiveSplit =
+      checkedPointerCast<const connector::hive::HiveConnectorSplit>(split);
+  return std::make_shared<connector::hive::HiveConnectorSplit>(
+      hiveSplit->connectorId,
+      hiveSplit->filePath,
+      hiveSplit->fileFormat,
+      hiveSplit->start,
+      hiveSplit->length);
+}
+
+SplitVector copySplits(const SplitVector& splits) {
+  SplitVector result;
+  result.reserve(splits.size());
+  for (const auto& split : splits) {
+    result.push_back(copySplit(split));
+  }
+  return result;
+}
 
 const Column* Stripe::findColumn(const dwio::common::TypeWithId& child) const {
   for (auto i = 0; i < typeWithId->size(); ++i) {

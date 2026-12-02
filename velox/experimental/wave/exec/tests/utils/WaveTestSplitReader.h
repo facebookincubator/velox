@@ -42,11 +42,17 @@ class WaveTestSplitReader : public StripedSplitReader {
     return stripe_ && !emptySplit_ ? 1 : 0;
   }
 
-  std::unique_ptr<ColumnReader> startStripe(int32_t index, int32_t& numRows)
+  std::string treeKey() override;
+
+  std::shared_ptr<const ReaderTree> makeTree() override;
+
+  std::shared_ptr<StripeBinding> bindStripe(int32_t index, int32_t& numRows)
       override;
 
  private:
-  const DefinesMap* const defines_;
+  // Memory pool of the query. A preloaded split outlives the
+  // ConnectorQueryCtx it is made with, the pool does not.
+  memory::MemoryPool* const pool_;
   test::Stripe* stripe_{nullptr};
   dwio::common::ColumnRuntimeStats readerStats_{TypeKind::ROW};
   FileHandleCachedPtr fileHandle_;

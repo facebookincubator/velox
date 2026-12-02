@@ -910,6 +910,12 @@ class Task : public std::enable_shared_from_this<Task> {
     return driverFactories_[driver->driverCtx()->pipelineId]->numDrivers;
   }
 
+  /// Returns the number of drivers pipeline 'pipelineId' runs across all split
+  /// groups. Driver ids in the pipeline are below this number.
+  uint32_t numTotalDrivers(int pipelineId) const {
+    return driverFactories_[pipelineId]->numTotalDrivers;
+  }
+
   const std::string& spillDirectory() const {
     return spillDirectory_;
   }

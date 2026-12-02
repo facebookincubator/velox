@@ -87,11 +87,23 @@ class SharedDictionaryBuilder {
   /// entries here so callers can estimate alphabet cost.
   class Mapping {
    public:
-    explicit Mapping(velox::memory::MemoryPool* pool) : indices_{pool} {}
+    explicit Mapping(velox::memory::MemoryPool* pool)
+        : indices_{pool}, inDictionary_{pool} {}
 
-    /// Returns one dictionary index for each input value passed to lookup().
+    /// Returns the dictionary index of each input value passed to lookup()
+    /// that the dictionary holds, in input order. That is every value, unless
+    /// inDictionary() is non-empty.
     std::span<const uint32_t> indices() const {
       return indices_;
+    }
+
+    /// Returns one flag per input value, true for a value the dictionary
+    /// holds. Empty when the dictionary holds every value, which is always
+    /// the case for streaming builders. A value the dictionary lacks is a
+    /// miss. E.g. with the alphabet ["us", "ca"], the values ["ca", "mx",
+    /// "us"] give inDictionary() [true, false, true] and indices() [1, 0].
+    std::span<const bool> inDictionary() const {
+      return inDictionary_;
     }
 
     /// Returns how many distinct values lookup() inserted into a streaming
@@ -105,8 +117,11 @@ class SharedDictionaryBuilder {
     friend class StreamingSharedDictionaryBuilder<T>;
     friend class ExternalSharedDictionaryBuilder<T>;
 
-    // One dictionary index per input value.
+    // One dictionary index per input value the dictionary holds.
     Vector<uint32_t> indices_;
+    // One flag per input value, or empty when every value is in the
+    // dictionary.
+    Vector<bool> inDictionary_;
     // Number of distinct values inserted into a streaming dictionary by
     // lookup(), tracked as a count so the values are not copied twice.
     uint32_t newEntryCount_{0};
@@ -136,8 +151,9 @@ class SharedDictionaryBuilder {
   }
 
   /// Maps values to dictionary indices. Streaming builders insert missing
-  /// values immediately; external builders throw because their alphabet is
-  /// prebuilt and cannot grow.
+  /// values immediately. External builders flag them as misses in
+  /// Mapping::inDictionary() because their alphabet is prebuilt and cannot
+  /// grow.
   Mapping lookup(std::span<const T> values) {
     return lookupImpl(values);
   }
@@ -296,19 +312,28 @@ class ExternalSharedDictionaryBuilder final
   }
 
  protected:
+  // A pruned dictionary, which keeps only some of a column's values, misses
+  // the rest. Safe to call from several threads at once: the
+  // dictionary never changes.
   Mapping lookupImpl(std::span<const T> values) final {
     Mapping mapping{this->pool()};
     mapping.indices_.reserve(values.size());
-
-    for (const auto& value : values) {
-      const auto it = dictionaryIndex_.find(value);
-      NIMBLE_USER_CHECK(
-          it != dictionaryIndex_.end(),
-          "{} shared dictionary {} does not contain value {}.",
-          this->scope(),
-          this->dictionaryId(),
-          value);
-      mapping.indices_.push_back(it->second);
+    for (size_t i = 0; i < values.size(); ++i) {
+      const auto it = dictionaryIndex_.find(values[i]);
+      const bool found = it != dictionaryIndex_.end();
+      if (found) {
+        mapping.indices_.push_back(it->second);
+        if (!mapping.inDictionary_.empty()) {
+          mapping.inDictionary_.push_back(true);
+        }
+      } else {
+        if (mapping.inDictionary_.empty()) {
+          // Flags start at the first miss: every value before it was found.
+          mapping.inDictionary_.reserve(values.size());
+          mapping.inDictionary_.resize(i, true);
+        }
+        mapping.inDictionary_.push_back(false);
+      }
     }
     return mapping;
   }

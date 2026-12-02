@@ -67,7 +67,9 @@ void ParallelProject::initialize() {
   int32_t unitSize = exprGroups[unitIdx].size();
   work_.emplace_back();
   work_.back().execCtx = std::make_unique<core::ExecCtx>(
-      operatorCtx_->pool(), operatorCtx_->driverCtx()->task->queryCtx().get());
+      operatorCtx_->pool(),
+      operatorCtx_->driverCtx()->task->queryCtx().get(),
+      operatorCtx_->execCtx()->driverUniqueId());
 
   std::vector<core::TypedExprPtr> unitExprs;
   for (column_index_t i = 0; i < node_->exprNames().size(); i++) {
@@ -96,7 +98,8 @@ void ParallelProject::initialize() {
       work_.emplace_back();
       work_.back().execCtx = std::make_unique<core::ExecCtx>(
           operatorCtx_->pool(),
-          operatorCtx_->driverCtx()->task->queryCtx().get());
+          operatorCtx_->driverCtx()->task->queryCtx().get(),
+          operatorCtx_->execCtx()->driverUniqueId());
     }
   }
 

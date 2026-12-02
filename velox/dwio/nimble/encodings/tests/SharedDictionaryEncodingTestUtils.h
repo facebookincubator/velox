@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -25,7 +26,9 @@
 
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/Types.h"
+#include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
+#include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 
 namespace facebook::nimble::test {
 
@@ -47,5 +50,43 @@ std::shared_ptr<const SharedDictionaryAlphabet> createSharedDictionaryAlphabet(
 std::string_view encodeSharedDictionary(
     Buffer& buffer,
     const std::vector<uint32_t>& indices);
+
+/// Returns the nested encoding policies the encode helpers here use:
+/// FixedBitWidth for Uint32 indices and Trivial for the other types.
+EncodingSelectionPolicyCreator sharedDictionaryNestedPolicyCreator();
+
+/// Encodes 'values' as SharedDictionary against the dictionary 'entries',
+/// storing each value the dictionary lacks as an exception.
+template <typename T>
+std::string_view encodeSharedDictionaryWithExceptions(
+    std::span<const T> entries,
+    std::span<const T> values,
+    Buffer& buffer,
+    const Encoding::Options& options = {}) {
+  auto* pool = &buffer.getMemoryPool();
+  Vector<uint32_t> indices{pool};
+  Vector<bool> inDictionary{pool};
+  Vector<T> exceptions{pool};
+  for (const auto& value : values) {
+    const auto it = std::find(entries.begin(), entries.end(), value);
+    inDictionary.push_back(it != entries.end());
+    if (it != entries.end()) {
+      indices.push_back(static_cast<uint32_t>(it - entries.begin()));
+    } else {
+      exceptions.push_back(value);
+    }
+  }
+  // Flags are passed only with exceptions.
+  if (exceptions.empty()) {
+    inDictionary.clear();
+  }
+  return SharedDictionaryEncoding<T>::encode(
+      std::span<const uint32_t>{indices.data(), indices.size()},
+      std::span<const bool>{inDictionary.data(), inDictionary.size()},
+      std::span<const T>{exceptions.data(), exceptions.size()},
+      sharedDictionaryNestedPolicyCreator(),
+      buffer,
+      options);
+}
 
 } // namespace facebook::nimble::test
