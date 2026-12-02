@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "velox/common/file/File.h"
 #include "velox/common/io/IoStatistics.h"
 #include "velox/common/time/Timer.h"
 #include "velox/connectors/hive/FileHandle.h"
@@ -37,9 +38,38 @@ struct SplitReaderParams {
       partitionKeys;
   FileHandleFactory* fileHandleFactory;
   folly::Executor* executor;
+  /// Valid while the split reader is made. A preloaded split reader outlives
+  /// its ConnectorQueryCtx.
   const connector::ConnectorQueryCtx* connectorQueryCtx;
   std::shared_ptr<connector::hive::HiveConfig> hiveConfig;
   std::shared_ptr<io::IoStatistics> ioStatistics;
+  std::shared_ptr<IoStats> ioStats;
+};
+
+/// State that the split readers of all drivers of a scan in a task share,
+/// e.g. reader trees for files of the same schema. The split readers make
+/// the state. It lives as long as a driver of the scan.
+class SharedScanState {
+ public:
+  /// Returns the state of the scan 'planNodeId' in task 'taskId'.
+  static std::shared_ptr<SharedScanState> get(
+      const std::string& taskId,
+      const core::PlanNodeId& planNodeId);
+
+  /// Returns the state of type T, made by 'make' on the first call.
+  template <typename T>
+  std::shared_ptr<T> getOrMake(
+      const std::function<std::shared_ptr<T>()>& make) {
+    std::lock_guard<std::mutex> l(mutex_);
+    if (!state_) {
+      state_ = make();
+    }
+    return std::static_pointer_cast<T>(state_);
+  }
+
+ private:
+  std::mutex mutex_;
+  std::shared_ptr<void> state_;
 };
 
 class WaveSplitReaderFactory;
@@ -66,6 +96,16 @@ class WaveSplitReader {
   virtual uint64_t getCompletedRows() = 0;
 
   virtual std::unordered_map<std::string, RuntimeCounter> runtimeStats() = 0;
+
+  /// Makes 'this' read for the driver whose operands are in 'defines' and
+  /// whose subfields are in 'subfields'. 'sharedState' is shared with the
+  /// other drivers of the scan. A preloaded split reader is made without a
+  /// driver, and the driver that reads the split sets it before the first
+  /// canAdvance().
+  virtual void setDriver(
+      const DefinesMap* /*defines*/,
+      const SubfieldMap* /*subfields*/,
+      std::shared_ptr<SharedScanState> /*sharedState*/) {}
 
   virtual void configureReaderOptions() {}
   virtual void prepareSplit(

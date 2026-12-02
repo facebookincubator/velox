@@ -13,17 +13,17 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
 #pragma once
 
-#include "velox/experimental/wave/common/StringView.h"
+#include <string>
 
-namespace facebook::velox::wave {
+namespace facebook::velox::functions::sparksql {
 
-__device__ StringView StringView::cas(StringView compare, StringView val) {
-  StringView old;
-  old.data_ = atomicCAS(&data_, compare.data_, val.data_);
-  return old;
-}
+/// Registers get_array_item(array(E), index) -> E, Spark's array[index]: an
+/// element of the array at the given 0-based index. A negative or
+/// out-of-bounds index returns NULL, or throws when Spark ANSI mode is enabled
+/// in the query config. Spark's get(array, index) never throws and is
+/// registered separately as get.
+void registerGetArrayItemFunction(const std::string& name);
 
-} // namespace facebook::velox::wave
+} // namespace facebook::velox::functions::sparksql
