@@ -200,12 +200,11 @@ def unnamed_pairs(num_rows: int) -> pa.StructArray:
     )
 
 
-def invalid_utf8() -> pa.Array:
-    """Returns a VARCHAR array of one value that is not valid UTF-8."""
-    offsets = pa.py_buffer(b"\x00\x00\x00\x00\x02\x00\x00\x00")
-    return pa.Array.from_buffers(
-        pa.string(), 1, cast(Any, [None, offsets, pa.py_buffer(b"\xff\xfe")])
-    )
+def invalid_utf8(arrow_type: pa.DataType) -> pa.Array:
+    """Returns a VARCHAR array of 'arrow_type', utf8 or utf8_view, with one value
+    that is not valid UTF-8."""
+    binary_type = pa.binary_view() if arrow_type == pa.string_view() else pa.binary()
+    return cast(pa.Array, pa.array([b"\xff\xfe"], binary_type)).view(arrow_type)
 
 
 def list_layouts() -> list[tuple[Any, list[str]]]:
@@ -347,6 +346,14 @@ ARGUMENT_CASES: list[tuple[Any, str]] = [
     (pa.array(["abc"], pa.large_string()), "'abc'"),
     (pa.array([b"\x01\x02"]), "bytearray(b'\\x01\\x02')"),
     (pa.array([b"\x01"], pa.large_binary()), "bytearray(b'\\x01')"),
+    (pa.array(["abc"], pa.string_view()), "'abc'"),
+    (
+        pa.array(["longer than twelve bytes"], pa.string_view()),
+        "'longer than twelve bytes'",
+    ),
+    (pa.array([b"\x01\x02"], pa.binary_view()), "bytearray(b'\\x01\\x02')"),
+    (pa.array([["x"]], pa.list_(pa.string_view())), "['x']"),
+    (pa.array([[("k", 1)]], pa.map_(pa.string_view(), pa.int32())), "{'k': 1}"),
     (pa.array([datetime.date(2025, 1, 2)]), "datetime.date(2025, 1, 2)"),
     (pa.array([decimal.Decimal("1.25")], pa.decimal128(10, 2)), "Decimal('1.25')"),
     (pa.array([[1, None, 3]], pa.list_(pa.int32())), "[1, None, 3]"),
@@ -411,6 +418,9 @@ RESULT_CASES: list[tuple[pa.DataType, object, object]] = [
     (pa.large_string(), "abc", "abc"),
     (pa.binary(), bytearray(b"ab"), b"ab"),
     (pa.binary(), b"ab", b"ab"),
+    (pa.string_view(), "longer than twelve bytes", "longer than twelve bytes"),
+    (pa.binary_view(), b"ab", b"ab"),
+    (pa.list_(pa.string_view()), ("x",), ["x"]),
     (pa.date32(), datetime.date(2025, 1, 2), datetime.date(2025, 1, 2)),
     (pa.decimal128(10, 2), decimal.Decimal("1.5"), decimal.Decimal("1.50")),
     (pa.decimal128(10, 2), decimal.Decimal("-0.00"), decimal.Decimal("0.00")),
@@ -766,13 +776,18 @@ class WorkerTest(unittest.TestCase):
                 Spec("date", repr, [4], pa.string()),
                 Spec("varchar", repr, [5], pa.string()),
                 Spec("varchar_key", repr, [6], pa.string()),
+                Spec("varchar_view", repr, [7], pa.string()),
+                Spec("varchar_view_key", repr, [8], pa.string()),
             ]
         )
-        invalid_utf8_key = pa.MapArray.from_arrays(
-            cast(Any, pa.array([0, 1], pa.int32())),
-            cast(Any, invalid_utf8()),
-            cast(Any, pa.array([1], pa.int32())),
-        )
+
+        def invalid_utf8_key(arrow_type: pa.DataType) -> pa.Array:
+            return pa.MapArray.from_arrays(
+                cast(Any, pa.array([0, 1], pa.int32())),
+                cast(Any, invalid_utf8(arrow_type)),
+                cast(Any, pa.array([1], pa.int32())),
+            )
+
         result = connection.run_batch(
             [
                 pa.array([300_000_000_000], seconds),
@@ -780,8 +795,10 @@ class WorkerTest(unittest.TestCase):
                 pa.array([{"t": 300_000_000_000}], pa.struct([pa.field("t", seconds)])),
                 pa.array([[("k", 300_000_000_000)]], pa.map_(pa.string(), seconds)),
                 far_date,
-                invalid_utf8(),
-                invalid_utf8_key,
+                invalid_utf8(pa.string()),
+                invalid_utf8_key(pa.string()),
+                invalid_utf8(pa.string_view()),
+                invalid_utf8_key(pa.string_view()),
             ]
         )
         invalid = (
@@ -795,6 +812,8 @@ class WorkerTest(unittest.TestCase):
                 "date argument has no Python value: date value out of range",
                 f"varchar {invalid}",
                 f"varchar_key {invalid}",
+                f"varchar_view {invalid}",
+                f"varchar_view_key {invalid}",
             ]
         ):
             self.assertEqual(results(result, i), ([None], [message]))
@@ -1216,6 +1235,14 @@ class WorkerTest(unittest.TestCase):
                 connection = self.connect()
                 connection.send(worker.SETUP, payload)
                 connection.assert_error(f"ProtocolError: {message}")
+
+    def test_old_pyarrow(self) -> None:
+        connection = self.connect()
+        with mock.patch.object(worker.pa, "__version__", "15.0.2"):
+            connection.send(worker.SETUP, b"")
+            connection.assert_error(
+                "RuntimeError: Python UDFs require pyarrow 16 or later; found 15.0.2"
+            )
 
     def test_pickled_function_errors(self) -> None:
         schema = pa.schema([pa.field("f0", pa.string())]).serialize().to_pybytes()

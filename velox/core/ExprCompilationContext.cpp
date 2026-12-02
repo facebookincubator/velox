@@ -14,18 +14,25 @@
  * limitations under the License.
  */
 
-#pragma once
+#include "velox/core/ExprCompilationContext.h"
 
-#include <string>
-#include <vector>
+namespace facebook::velox::core {
+namespace {
+thread_local ExprCompilationContext currentContext;
+} // namespace
 
-#include "velox/exec/AggregateUtil.h"
+// static
+const ExprCompilationContext& ExprCompilationContext::current() {
+  return currentContext;
+}
 
-namespace facebook::velox::functions::aggregate::sparksql {
+ExprCompilationContext::Scope::Scope(ExprCompilationContext context)
+    : saved_(currentContext) {
+  currentContext = std::move(context);
+}
 
-std::vector<exec::AggregateRegistrationResult> registerBitwiseXorAggregate(
-    const std::string& name,
-    bool withCompanionFunctions,
-    bool overwrite);
+ExprCompilationContext::Scope::~Scope() {
+  currentContext = saved_;
+}
 
-} // namespace facebook::velox::functions::aggregate::sparksql
+} // namespace facebook::velox::core

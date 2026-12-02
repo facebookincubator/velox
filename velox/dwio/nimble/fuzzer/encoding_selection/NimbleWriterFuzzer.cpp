@@ -1024,6 +1024,30 @@ void makeSymbolRich(
   }
 }
 
+// Rewrites most non-null strings to canonical int64 spellings so MainlyInteger
+// passes its integer-majority estimate. Keeps random exception rows and nulls.
+void makeMostlyInteger(
+    velox::FlatVector<velox::StringView>* vector,
+    FuzzerGenerator& rng) {
+  static constexpr auto kBoundaryValues = std::to_array<int64_t>({
+      0,
+      -1,
+      1,
+      std::numeric_limits<int64_t>::min(),
+      std::numeric_limits<int64_t>::max(),
+  });
+  for (velox::vector_size_t i = 0; i < vector->size(); ++i) {
+    if (vector->isNullAt(i) || folly::Random::oneIn(10, rng)) {
+      continue;
+    }
+    const auto value = folly::Random::oneIn(8, rng)
+        ? kBoundaryValues[folly::Random::rand32(kBoundaryValues.size(), rng)]
+        : std::bit_cast<int64_t>(folly::Random::rand64(rng));
+    const auto spelled = fmt::format("{}", value);
+    vector->set(i, velox::StringView(spelled));
+  }
+}
+
 // Rewrites string columns to representative capping JSON payloads. Generic
 // VectorFuzzer strings do not cover the numeric-key and array-cardinality
 // patterns that drive encoding behavior for these production JSON columns.
@@ -1158,6 +1182,7 @@ enum class ColumnShape {
   kNonDecreasing,
   kNonIncreasing,
   kCappingJson,
+  kMostlyInteger,
   kSharedPrefixes,
   // Nulls every row of every other batch, so a chunk cut at a batch boundary
   // is fully null. Nulling the whole column would not: the writer omits a
@@ -1189,6 +1214,10 @@ std::vector<ColumnShape> drawColumnShapes(
         schema->childAt(i)->kind() == velox::TypeKind::VARCHAR &&
         folly::Random::oneIn(2, rng)) {
       shapes.push_back(ColumnShape::kCappingJson);
+    } else if (
+        schema->childAt(i)->kind() == velox::TypeKind::VARCHAR &&
+        folly::Random::oneIn(2, rng)) {
+      shapes.push_back(ColumnShape::kMostlyInteger);
     } else if (
         (schema->childAt(i)->kind() == velox::TypeKind::REAL ||
          schema->childAt(i)->kind() == velox::TypeKind::DOUBLE) &&
@@ -1324,6 +1353,8 @@ void applyEncodingFriendlyShapes(
         } else if (makeJson) {
           makeCappingJson(
               child->asFlatVector<velox::StringView>(), rowOffset, rng);
+        } else if (shapes.at(childIndex) == ColumnShape::kMostlyInteger) {
+          makeMostlyInteger(child->asFlatVector<velox::StringView>(), rng);
         } else {
           makeSymbolRich(child->asFlatVector<velox::StringView>(), rng);
         }
@@ -3825,8 +3856,8 @@ void NimbleWriterFuzzer::run() {
   velox::VectorFuzzer vectorFuzzer(
       fuzzerOptions, leafPool_.get(), folly::Random::rand32(rng));
 
-  // Two thirds of iterations bias scalar columns toward ALP, ALPRD and FSST
-  // shapes; the rest stay purely random so the generic encodings
+  // Two thirds of iterations bias scalar columns toward ALP, ALPRD, FSST and
+  // MainlyInteger shapes; the rest stay purely random so the generic encodings
   // keep seeing adversarial input.
   const bool shapeForEncodings = !folly::Random::oneIn(3, rng);
   const auto columnShapes = drawColumnShapes(schema, rng);

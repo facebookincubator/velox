@@ -166,11 +166,19 @@ def _is_list(arrow_type: pa.DataType) -> bool:
 
 
 def _is_string(arrow_type: pa.DataType) -> bool:
-    return pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type)
+    return (
+        pa.types.is_string(arrow_type)
+        or pa.types.is_large_string(arrow_type)
+        or pa.types.is_string_view(arrow_type)
+    )
 
 
 def _is_binary(arrow_type: pa.DataType) -> bool:
-    return pa.types.is_binary(arrow_type) or pa.types.is_large_binary(arrow_type)
+    return (
+        pa.types.is_binary(arrow_type)
+        or pa.types.is_large_binary(arrow_type)
+        or pa.types.is_binary_view(arrow_type)
+    )
 
 
 def _is_signed_integer(arrow_type: pa.DataType) -> bool:
@@ -1086,15 +1094,30 @@ def _result_batch(functions: list[Function], outcomes: list[Outcome]) -> pa.Reco
 # Serving.
 
 
+def _peak_memory_bytes(usage: resource.struct_rusage) -> int:
+    """Returns the worker process's peak resident memory."""
+    if sys.platform == "darwin":
+        return usage.ru_maxrss
+    # On Linux, ru_maxrss keeps the peak of the image exec replaced: the
+    # parent's, as the worker is started by vfork. VmHWM starts at exec.
+    with open("/proc/self/status") as status:
+        for line in status:
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) * 1024
+    return usage.ru_maxrss * 1024
+
+
 def _process_stats() -> dict[str, float | int]:
     """Returns the worker process's CPU time and peak resident memory."""
     usage = resource.getrusage(resource.RUSAGE_SELF)
-    # ru_maxrss is in kilobytes on Linux and in bytes on macOS.
-    scale = 1 if sys.platform == "darwin" else 1024
     return {
         "cpuSeconds": usage.ru_utime + usage.ru_stime,
-        "peakMemoryBytes": usage.ru_maxrss * scale,
+        "peakMemoryBytes": _peak_memory_bytes(usage),
     }
+
+
+# Strings and binaries travel as Arrow views, which pyarrow supports from 16.
+_MIN_PYARROW_MAJOR = 16
 
 
 def serve(stream: io.BufferedIOBase) -> None:
@@ -1102,6 +1125,11 @@ def serve(stream: io.BufferedIOBase) -> None:
     message_type, payload = read_message(stream)
     if message_type != SETUP:
         raise ProtocolError(f"First message must be SETUP: {message_type}")
+    if int(pa.__version__.split(".")[0]) < _MIN_PYARROW_MAJOR:
+        raise RuntimeError(
+            f"Python UDFs require pyarrow {_MIN_PYARROW_MAJOR} or later; "
+            f"found {pa.__version__}"
+        )
     session = setup(payload)
     write_message(
         stream,

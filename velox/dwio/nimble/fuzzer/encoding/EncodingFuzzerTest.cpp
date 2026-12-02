@@ -604,6 +604,8 @@ constexpr std::array kRebindableEncodingTypes{
     EncodingType::Varint,
     EncodingType::Constant,
     EncodingType::MainlyConstant,
+    EncodingType::BlockBitPacking,
+    EncodingType::BlockBitPackingV2,
     EncodingType::DeltaBlock,
     EncodingType::EliasFano,
     EncodingType::PartitionedEliasFano,

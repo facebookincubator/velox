@@ -13,17 +13,17 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
 #pragma once
 
-#include "velox/experimental/wave/common/StringView.h"
+#include "velox/expression/ExprToSubfieldFilter.h"
 
-namespace facebook::velox::wave {
+namespace facebook::velox::functions::sparksql {
 
-__device__ StringView StringView::cas(StringView compare, StringView val) {
-  StringView old;
-  old.data_ = atomicCAS(&data_, compare.data_, val.data_);
-  return old;
-}
+/// Converts predicates on Spark functions into subfield filters.
+class SubfieldFilterParser : public exec::DefaultSubfieldFilterParser {
+ public:
+  /// @param prefix The prefix Spark functions are registered with.
+  explicit SubfieldFilterParser(const std::string& prefix);
+};
 
-} // namespace facebook::velox::wave
+} // namespace facebook::velox::functions::sparksql

@@ -63,6 +63,7 @@ add_executable(
   LastWinTest.cpp
   LeastGreatestTest.cpp
   LuhnCheckTest.cpp
+  Main.cpp
   MakeDecimalTest.cpp
   MakeTimestampTest.cpp
   MapConcatTest.cpp
@@ -90,6 +91,7 @@ add_executable(
   SplitTest.cpp
   StringTest.cpp
   StringToMapTest.cpp
+  SubfieldFilterParserTest.cpp
   ToJsonTest.cpp
   ToPrettyStringTest.cpp
   TransformKeysTest.cpp
@@ -115,7 +117,6 @@ target_link_libraries(
   velox_expression_fuzzer
   fmt::fmt
   GTest::gtest
-  GTest::gtest_main
   GTest::gmock
 )
 
