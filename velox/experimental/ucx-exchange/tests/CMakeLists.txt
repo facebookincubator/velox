@@ -14,13 +14,17 @@
 
 add_executable(
   ucx_exchange_test
+  UcxChannelStateTest.cpp
+  UcxExchangeProtocolTest.cpp
   UcxOutputQueueManagerTest.cpp
   UcxPartitionedOutputTest.cpp
   UcxExchangeTest.cpp
   UcxExchangeTaskTest.cpp
+  UcxProtocolVersionTest.cpp
   UcxExchangeTestBase.cpp
   Main.cpp
   UcxTestHelpers.cpp
+  FakeUcxPeer.cpp
   UcxTestData.cpp
   UcxPartitionedOutputMock.cpp
   SinkDriverMock.cpp
