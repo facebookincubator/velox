@@ -16,98 +16,55 @@
 
 #pragma once
 
-#include <bit>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 
-#include <faiss/IndexHNSW.h>
-#include <faiss/IndexIVFFlat.h>
-#include <faiss/IndexScalarQuantizer.h>
-#include <faiss/gpu/GpuCloner.h>
+#include <faiss/Index.h>
 #include <faiss/gpu/GpuIndexCagra.h>
-#include <faiss/gpu/GpuIndexIVFFlat.h>
-#include <faiss/gpu/GpuIndexIVFScalarQuantizer.h>
+
+namespace faiss {
+struct IndexHNSWCagra;
+namespace gpu {
+class GpuResourcesProvider;
+} // namespace gpu
+} // namespace faiss
 
 namespace facebook::velox::common::vectorindex {
 
-// Configures the search algorithm and checks the visited-node budget with
-// FAISS's default CAGRA search width, iterations, and hash fill rate.
-inline bool configureCagraSearch(
+/// Returns the even CAGRA graph degree nearest 'requested' that 'numVectors'
+/// can fill, or 0 if they are too few for a CAGRA graph. The degree is at
+/// least 4, because FAISS copies a CAGRA graph to HNSW with M = degree / 2 and
+/// divides by log(M).
+size_t cagraGraphDegree(size_t requested, int64_t numVectors);
+
+/// Returns the configuration that builds a CAGRA graph of 'graphDegree' over
+/// 'numVectors' vectors on 'device' with NN-descent.
+faiss::gpu::GpuIndexCagraConfig
+cagraBuildConfig(int32_t device, size_t graphDegree, int64_t numVectors);
+
+/// Returns true if every level-0 neighbor slot of 'graph' holds an edge. A
+/// graph built by HNSW insertion on the CPU can leave slots empty, which FAISS
+/// copies to the GPU as edges to vector 0xFFFFFFFF, so such a graph searches
+/// on the CPU.
+bool isFullCagraGraph(const faiss::IndexHNSWCagra& graph);
+
+/// Sets the CAGRA search algorithm in 'params', whose itopk_size and sel are
+/// set, for a graph of 'graphDegree' over 'numVectors' vectors. Returns false
+/// if the search could overflow cuVS's visited-node table with FAISS's default
+/// search width, iterations, and hash fill rate.
+bool configureCagraSearch(
     size_t graphDegree,
     size_t numVectors,
-    faiss::gpu::SearchParametersCagra& params) {
-  // Multi-CTA search reserves 32 of 256 buffer entries for candidates.
-  constexpr size_t kMaxMultiCtaGraphDegree{224};
-  if (graphDegree <= kMaxMultiCtaGraphDegree) {
-    params.algo = faiss::gpu::search_algo::AUTO;
-    return true;
-  }
-  params.algo = faiss::gpu::search_algo::MULTI_KERNEL;
+    faiss::gpu::SearchParametersCagra& params);
 
-  // cuVS search_plan.cuh allows a 2^13-entry small hash for unfiltered
-  // searches and a 2^20-entry regular hash, each at half fill by default.
-  constexpr size_t kSmallHashVisitedNodes{1 << 12};
-  constexpr size_t kMaxVisitedNodes{1 << 19};
-  if (params.itopk_size > kMaxVisitedNodes) {
-    return false;
-  }
-  constexpr size_t kWarpSize{32};
-  const auto candidates =
-      (params.itopk_size + kWarpSize - 1) / kWarpSize * kWarpSize;
-  if (params.sel == nullptr &&
-      candidates + graphDegree <= kSmallHashVisitedNodes) {
-    return true;
-  }
-
-  // Bound cuVS's default iteration count by the padded candidate count
-  // plus its initial traversal, which expands by at least two per iteration.
-  const auto iterations = candidates + std::bit_width(numVectors - 1);
-  return iterations <= (kMaxVisitedNodes - candidates) / graphDegree;
-}
-
-inline std::unique_ptr<faiss::Index> cloneCuvsIndex(
+/// Returns a copy of 'cpuIndex' on 'device' that cuVS searches. Copies IVF-Flat
+/// and IVF-SQ indexes, IndexHNSWCagra graphs, and ID maps over them without
+/// leaking a partial copy when one throws. Other types go through the FAISS
+/// GPU cloner.
+std::unique_ptr<faiss::Index> cloneCuvsIndex(
     faiss::gpu::GpuResourcesProvider& resources,
-    int device,
-    const faiss::Index& cpuIndex) {
-  // Keep ownership during copies that the pinned Faiss cloner does through
-  // raw pointers. Leave Faiss's dispatch for other index types and ID maps.
-  struct Cloner final : faiss::gpu::ToGpuCloner {
-    using ToGpuCloner::ToGpuCloner;
-
-    faiss::Index* clone_Index(const faiss::Index* index) override {
-      if (const auto* flat = dynamic_cast<const faiss::IndexIVFFlat*>(index)) {
-        faiss::gpu::GpuIndexIVFFlatConfig config;
-        config.device = device;
-        config.use_cuvs = true;
-        return std::make_unique<faiss::gpu::GpuIndexIVFFlat>(
-                   provider, flat, config)
-            .release();
-      }
-      if (const auto* sq =
-              dynamic_cast<const faiss::IndexIVFScalarQuantizer*>(index)) {
-        faiss::gpu::GpuIndexIVFScalarQuantizerConfig config;
-        config.device = device;
-        config.use_cuvs = true;
-        return std::make_unique<faiss::gpu::GpuIndexIVFScalarQuantizer>(
-                   provider, sq, config)
-            .release();
-      }
-      if (const auto* cagra =
-              dynamic_cast<const faiss::IndexHNSWCagra*>(index)) {
-        faiss::gpu::GpuIndexCagraConfig config;
-        config.device = device;
-        auto gpu = std::make_unique<faiss::gpu::GpuIndexCagra>(
-            provider, cagra->d, cagra->metric_type, config);
-        gpu->copyFrom_ex(cagra, cagra->get_numeric_type());
-        return gpu.release();
-      }
-      return ToGpuCloner::clone_Index(index);
-    }
-  };
-
-  faiss::gpu::GpuClonerOptions options;
-  options.use_cuvs = true;
-  Cloner cloner(&resources, device, options);
-  return std::unique_ptr<faiss::Index>(cloner.clone_Index(&cpuIndex));
-}
+    int32_t device,
+    const faiss::Index& cpuIndex);
 
 } // namespace facebook::velox::common::vectorindex

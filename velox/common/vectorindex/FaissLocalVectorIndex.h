@@ -62,14 +62,14 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
   static std::shared_ptr<LocalVectorIndexFormat> format();
 
   /// Builds a local index of 'kind' over 'embeddings', with 'ids' giving each
-  /// embedding's id, on the calling thread. Throws a user error for an id of
-  /// kPaddingId. The same input gives the same bytes, unless an accelerator
-  /// (see LocalVectorIndexAccelerator) builds the index. kCagra is built only
-  /// by an accelerator and stored as an IndexHNSWCagra. The embeddings must be
-  /// normalized for 'metric' (see
-  /// EmbeddingNormalizer). Passes the index's bytes to 'write' in order, a
-  /// chunk at a time, so the caller can place them without an intermediate
-  /// copy.
+  /// embedding's id, on the calling thread, or on 'accelerator' if it is not
+  /// null and takes the build. Throws a user error for an id of kPaddingId.
+  /// The same input gives the same bytes, unless 'accelerator' builds the
+  /// index. A kCagra graph is stored as an IndexHNSWCagra: an accelerator
+  /// builds it with CAGRA's NN-descent, and the CPU by HNSW insertion. The
+  /// embeddings must be normalized for 'metric' (see EmbeddingNormalizer).
+  /// Passes the index's bytes to 'write' in order, a chunk at a time, so the
+  /// caller can place them without an intermediate copy.
   ///
   /// 'ivf.nlist' defaults to 4 * sqrt(number of embeddings), between 8 and
   /// 16384. The build reduces it, even when set, to give each list at least 39
@@ -83,7 +83,8 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
       const LocalVectorIndexOptions& options,
       const Embeddings& embeddings,
       std::span<const int64_t> ids,
-      folly::FunctionRef<void(std::string_view)> write);
+      folly::FunctionRef<void(std::string_view)> write,
+      const LocalVectorIndexAccelerator* accelerator = nullptr);
 
   /// Names of the runtime stats trainCentroids() records on the operator that
   /// calls it, when it runs k-means.
@@ -131,12 +132,13 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
   /// 'hnsw.efSearch' for kHnswSq and kCagra. Throws a user error if 'bytes' is
   /// not such a local index, if an embedding has kPaddingId, or for a setting
   /// that does not apply to its kind. A local index has at least one embedding.
-  /// With an accelerator set, the index also gets a device copy for search()
-  /// to use.
+  /// With 'accelerator', the index also gets the device copy it loads, if any,
+  /// for search() to use.
   FaissLocalVectorIndex(
       std::string_view bytes,
       VectorIndexMetric metric,
-      const LocalVectorIndexOptions& searchOptions);
+      const LocalVectorIndexOptions& searchOptions,
+      const LocalVectorIndexAccelerator* accelerator = nullptr);
 
   ~FaissLocalVectorIndex() override;
 
@@ -147,7 +149,7 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
 
   VectorIndexKind kind() const;
 
-  /// True if search() runs on an accelerator's device copy.
+  /// Returns true if search() runs on an accelerator's device copy.
   bool accelerated() const {
     return accelerated_ != nullptr;
   }

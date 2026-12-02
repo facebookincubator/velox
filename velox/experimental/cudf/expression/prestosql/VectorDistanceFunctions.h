@@ -29,9 +29,9 @@ namespace facebook::velox::cudf_velox::prestosql {
 /// array(double) -> double. A null array or null element gives null, an empty
 /// array gives NaN, a zero norm makes cosine_similarity NaN, and arrays of
 /// different sizes raise a user error. Either argument may be a constant
-/// without null elements. The real overload matches the FAISS-backed CPU
-/// function. The double overload accumulates in double; the CPU overload
-/// casts each element to float first.
+/// without null elements. Both overloads match the CPU functions: with
+/// FAISS they accumulate in float, as the FAISS-backed CPU functions do,
+/// and without it in the element type.
 class VectorDistanceFunction : public CudfFunction {
  public:
   /// Returns true if expr, a call that matched the registered signature, has

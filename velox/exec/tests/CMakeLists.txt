@@ -225,6 +225,7 @@ if(VELOX_ENABLE_FAISS)
     velox_exec_VectorSearchJoinTest
     VectorSearchJoinTest.cpp
     VectorSearchTest.cpp
+    VectorSearchCpuAccelerator.cpp
     Main.cpp
   )
   add_test(
@@ -254,13 +255,6 @@ if(VELOX_ENABLE_FAISS)
       velox_vector_index
       velox_vector_index_gpu
     )
-    if(faiss_SOURCE_DIR)
-      target_include_directories(
-        velox_exec_VectorSearchJoinGpuTest
-        BEFORE
-        PRIVATE "${faiss_SOURCE_DIR}"
-      )
-    endif()
   endif()
 endif()
 

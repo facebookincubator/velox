@@ -27,8 +27,12 @@
 #include <unordered_set>
 #include <vector>
 
+#include <faiss/IndexFlat.h>
+#include <faiss/IndexHNSW.h>
 #include <faiss/IndexIDMap.h>
 #include <faiss/IndexIVF.h>
+#include <faiss/IndexIVFFlat.h>
+#include <faiss/gpu/GpuIndexIVFFlat.h>
 #include <faiss/gpu/StandardGpuResources.h>
 #include <faiss/impl/zerocopy_io.h>
 #include <faiss/index_io.h>
@@ -37,7 +41,9 @@
 #include <gtest/gtest.h>
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/vectorindex/FaissLocalVectorIndex.h"
+#include "velox/common/vectorindex/GpuFaissDevice.h"
 #include "velox/common/vectorindex/GpuFaissIndex.h"
 
 namespace facebook::velox::common::vectorindex {
@@ -51,9 +57,10 @@ constexpr int64_t kK{10};
 class GpuLocalVectorIndexTest : public testing::Test {
  protected:
   void SetUp() override {
-    if (gpuLocalVectorIndexDevices() == 0) {
+    if (GpuFaissDevice::numDevices() == 0) {
       GTEST_SKIP() << "No CUDA device";
     }
+    gpu_ = accelerator({});
     std::mt19937 random(7);
     embeddings_ = randomUnitEmbeddings(kNumEmbeddings, random);
     queries_ = randomUnitEmbeddings(kNumQueries, random);
@@ -61,10 +68,6 @@ class GpuLocalVectorIndexTest : public testing::Test {
     for (int64_t i = 0; i < kNumEmbeddings; ++i) {
       ids_[i] = 1'000 + 3 * i;
     }
-  }
-
-  void TearDown() override {
-    setLocalVectorIndexAccelerator(nullptr);
   }
 
   static std::vector<float> randomUnitEmbeddings(
@@ -86,7 +89,10 @@ class GpuLocalVectorIndexTest : public testing::Test {
     return values;
   }
 
-  std::string build(VectorIndexKind type) const {
+  // Builds on the CPU unless 'accelerator' takes the build.
+  std::string build(
+      VectorIndexKind type,
+      const LocalVectorIndexAccelerator* accelerator = nullptr) const {
     std::string bytes;
     FaissLocalVectorIndex::build(
         type,
@@ -94,12 +100,14 @@ class GpuLocalVectorIndexTest : public testing::Test {
         LocalVectorIndexOptions{},
         Embeddings(embeddings_, kDimension),
         ids_,
-        [&](std::string_view chunk) { bytes.append(chunk); });
+        [&](std::string_view chunk) { bytes.append(chunk); },
+        accelerator);
     return bytes;
   }
 
-  static void useGpu(GpuLocalVectorIndexOptions options = {}) {
-    setLocalVectorIndexAccelerator(makeGpuLocalVectorIndexAccelerator(options));
+  static std::shared_ptr<LocalVectorIndexAccelerator> accelerator(
+      const GpuLocalVectorIndexOptions& options) {
+    return makeGpuLocalVectorIndexAccelerator(options);
   }
 
   struct Results {
@@ -154,24 +162,22 @@ class GpuLocalVectorIndexTest : public testing::Test {
   std::vector<float> embeddings_;
   std::vector<float> queries_;
   std::vector<int64_t> ids_;
+  // Searches on the GPU and builds on the CPU.
+  std::shared_ptr<LocalVectorIndexAccelerator> gpu_;
 };
 
 using GpuLocalVectorIndexDeathTest = GpuLocalVectorIndexTest;
 
-TEST_F(GpuLocalVectorIndexDeathTest, registeredAcceleratorAtExit) {
+TEST_F(GpuLocalVectorIndexDeathTest, acceleratedIndexAtExit) {
   ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
   const auto bytes = build(VectorIndexKind::kFlat);
   EXPECT_EXIT(
       {
-        useGpu();
-        {
-          const FaissLocalVectorIndex index(
-              bytes, VectorIndexMetric::kCosine, {});
-          if (!index.accelerated()) {
-            std::exit(EXIT_FAILURE);
-          }
-        }
-        std::exit(EXIT_SUCCESS);
+        // Static, so exit destroys it while the CUDA runtime shuts down.
+        static const auto gpu = accelerator({});
+        static const FaissLocalVectorIndex index(
+            bytes, VectorIndexMetric::kCosine, {}, gpu.get());
+        std::exit(index.accelerated() ? EXIT_SUCCESS : EXIT_FAILURE);
       },
       testing::ExitedWithCode(EXIT_SUCCESS),
       "");
@@ -182,8 +188,7 @@ TEST_F(GpuLocalVectorIndexTest, searchMatchesCpu) {
   for (const auto type :
        {VectorIndexKind::kFlat,
         VectorIndexKind::kIvfFlat,
-        VectorIndexKind::kIvfSq,
-        VectorIndexKind::kHnswSq}) {
+        VectorIndexKind::kIvfSq}) {
     SCOPED_TRACE(VectorIndexKindName::toName(type));
     const auto bytes = build(type);
     // Every list, so that the IVF searches are exhaustive on both devices.
@@ -192,9 +197,8 @@ TEST_F(GpuLocalVectorIndexTest, searchMatchesCpu) {
         ? LocalVectorIndexOptions{.nprobe = 16'384}
         : LocalVectorIndexOptions{};
     const FaissLocalVectorIndex cpu(bytes, VectorIndexMetric::kCosine, options);
-    useGpu();
-    const FaissLocalVectorIndex gpu(bytes, VectorIndexMetric::kCosine, options);
-    setLocalVectorIndexAccelerator(nullptr);
+    const FaissLocalVectorIndex gpu(
+        bytes, VectorIndexMetric::kCosine, options, gpu_.get());
     EXPECT_FALSE(cpu.accelerated());
     EXPECT_TRUE(gpu.accelerated());
 
@@ -212,19 +216,24 @@ TEST_F(GpuLocalVectorIndexTest, searchMatchesCpu) {
         EXPECT_GE(recall(cpuResults.ids, gpuResults.ids), 0.95);
         break;
       case VectorIndexKind::kHnswSq:
-        // CAGRA searches the reconstructed embeddings at full precision.
-        EXPECT_GE(recall(exact, gpuResults.ids), 0.9);
-        break;
       case VectorIndexKind::kCagra:
         break;
     }
   }
 }
 
+TEST_F(GpuLocalVectorIndexTest, hnswSqSearchesOnCpu) {
+  const auto bytes = build(VectorIndexKind::kHnswSq);
+  const FaissLocalVectorIndex cpu(bytes, VectorIndexMetric::kCosine, {});
+  const FaissLocalVectorIndex withGpu(
+      bytes, VectorIndexMetric::kCosine, {}, gpu_.get());
+  EXPECT_FALSE(withGpu.accelerated());
+  EXPECT_EQ(search(cpu).ids, search(withGpu).ids);
+}
+
 TEST_F(GpuLocalVectorIndexTest, padding) {
   const std::vector<float> embeddings{1, 0, 0, 1, -1, 0};
   const std::vector<int64_t> ids{10, 20, 30};
-  useGpu();
   for (const auto type :
        {VectorIndexKind::kFlat,
         VectorIndexKind::kIvfFlat,
@@ -239,8 +248,8 @@ TEST_F(GpuLocalVectorIndexTest, padding) {
         Embeddings(embeddings, 2),
         ids,
         [&](std::string_view chunk) { bytes.append(chunk); });
-    const FaissLocalVectorIndex index(bytes, VectorIndexMetric::kCosine, {});
-    // Three embeddings are too few for a CAGRA graph.
+    const FaissLocalVectorIndex index(
+        bytes, VectorIndexMetric::kCosine, {}, gpu_.get());
     EXPECT_EQ(type != VectorIndexKind::kHnswSq, index.accelerated());
 
     const std::vector<float> query{0.8, 0.6};
@@ -259,7 +268,6 @@ TEST_F(GpuLocalVectorIndexTest, preservesMaximumEmbeddingId) {
   const std::vector<float> embeddings{1, 0, 0, 1};
   const std::vector<int64_t> ids{kMaxId, 7};
   const std::vector<float> query{0.8, 0.6};
-  useGpu();
   for (const auto type :
        {VectorIndexKind::kFlat,
         VectorIndexKind::kIvfFlat,
@@ -273,7 +281,8 @@ TEST_F(GpuLocalVectorIndexTest, preservesMaximumEmbeddingId) {
         Embeddings(embeddings, 2),
         ids,
         [&](std::string_view chunk) { bytes.append(chunk); });
-    const FaissLocalVectorIndex index(bytes, VectorIndexMetric::kCosine, {});
+    const FaissLocalVectorIndex index(
+        bytes, VectorIndexMetric::kCosine, {}, gpu_.get());
     EXPECT_EQ(index.accelerated(), type == VectorIndexKind::kFlat);
 
     std::vector<int64_t> resultIds(3);
@@ -286,9 +295,8 @@ TEST_F(GpuLocalVectorIndexTest, preservesMaximumEmbeddingId) {
 }
 
 TEST_F(GpuLocalVectorIndexTest, cagraStoredFormat) {
-  useGpu({.build = true});
-  const auto bytes = build(VectorIndexKind::kCagra);
-  setLocalVectorIndexAccelerator(nullptr);
+  const auto bytes =
+      build(VectorIndexKind::kCagra, accelerator({.build = true}).get());
 
   // The bytes are an IndexHNSWCagra, so the CPU searches them with no GPU.
   const FaissLocalVectorIndex cpu(bytes, VectorIndexMetric::kCosine, {});
@@ -300,33 +308,105 @@ TEST_F(GpuLocalVectorIndexTest, cagraStoredFormat) {
 
   // The same bytes are cloned to the GPU once, and hnsw.efSearch is the
   // CAGRA intermediate result count.
-  useGpu();
   const FaissLocalVectorIndex gpu(
       bytes,
       VectorIndexMetric::kCosine,
-      LocalVectorIndexOptions{.efSearch = 128});
+      LocalVectorIndexOptions{.efSearch = 128},
+      gpu_.get());
   EXPECT_TRUE(gpu.accelerated());
   EXPECT_GE(recall(exact, search(gpu).ids), 0.9);
 }
 
-TEST_F(GpuLocalVectorIndexTest, cagraRequiresGpuBuild) {
-  EXPECT_THROW(build(VectorIndexKind::kCagra), facebook::velox::VeloxUserError);
+// Returns true if every level-0 slot of the stored CAGRA graph has an edge.
+bool storesFullCagraGraph(std::string_view bytes) {
+  faiss::ZeroCopyIOReader reader(
+      reinterpret_cast<uint8_t*>(const_cast<char*>(bytes.data())),
+      bytes.size());
+  std::unique_ptr<faiss::Index> index(faiss::read_index(&reader));
+  return isFullCagraGraph(
+      dynamic_cast<const faiss::IndexHNSWCagra&>(
+          *dynamic_cast<const faiss::IndexIDMap&>(*index).index));
+}
+
+TEST_F(GpuLocalVectorIndexTest, cpuBuiltCagra) {
+  const auto bytes = build(VectorIndexKind::kCagra);
+  const FaissLocalVectorIndex cpu(bytes, VectorIndexMetric::kCosine, {});
+  EXPECT_EQ(VectorIndexKind::kCagra, cpu.kind());
+  EXPECT_EQ(kNumEmbeddings, cpu.size());
+  const auto exact = exactIds();
+  EXPECT_GE(recall(exact, search(cpu).ids), 0.9);
+
+  // The GPU searches level 0 of the HNSW graph only if no slot is empty.
+  const FaissLocalVectorIndex gpu(
+      bytes,
+      VectorIndexMetric::kCosine,
+      LocalVectorIndexOptions{.efSearch = 128},
+      gpu_.get());
+  EXPECT_EQ(storesFullCagraGraph(bytes), gpu.accelerated());
+  EXPECT_GE(recall(exact, search(gpu).ids), 0.9);
+}
+
+TEST_F(GpuLocalVectorIndexTest, tinyCagraBuildsAndSearchesOnCpu) {
+  const auto gpuBuild = accelerator({.build = true});
+  const std::vector<float> allEmbeddings{1, 0, 0, 1, -1, 0, 0, -1};
+  const std::vector<int64_t> allIds{10, 20, 30, 40};
+  const std::vector<float> query{0.8, 0.6};
+  // Too few embeddings for a CAGRA graph of degree 4.
+  for (int64_t size = 1; size <= 4; ++size) {
+    SCOPED_TRACE(size);
+    const std::vector<float> embeddings(
+        allEmbeddings.begin(), allEmbeddings.begin() + size * 2);
+    const std::vector<int64_t> ids(allIds.begin(), allIds.begin() + size);
+    std::string bytes;
+    FaissLocalVectorIndex::build(
+        VectorIndexKind::kCagra,
+        VectorIndexMetric::kCosine,
+        {},
+        Embeddings(embeddings, 2),
+        ids,
+        [&](std::string_view chunk) { bytes.append(chunk); },
+        gpuBuild.get());
+    const FaissLocalVectorIndex cpu(bytes, VectorIndexMetric::kCosine, {});
+    const FaissLocalVectorIndex withGpu(
+        bytes, VectorIndexMetric::kCosine, {}, gpu_.get());
+    EXPECT_EQ(size, cpu.size());
+    EXPECT_FALSE(withGpu.accelerated());
+
+    std::vector<int64_t> cpuIds(size + 1);
+    std::vector<float> cpuScores(size + 1);
+    cpu.search(Embeddings(query, 2), size + 1, cpuIds, cpuScores);
+    std::vector<int64_t> gpuIds(size + 1);
+    std::vector<float> gpuScores(size + 1);
+    withGpu.search(Embeddings(query, 2), size + 1, gpuIds, gpuScores);
+    EXPECT_EQ(cpuIds, gpuIds);
+    EXPECT_THAT(cpuIds, testing::UnorderedElementsAreArray([&] {
+                  auto expected = ids;
+                  expected.push_back(LocalVectorIndex::kPaddingId);
+                  return expected;
+                }()));
+  }
 }
 
 TEST_F(GpuLocalVectorIndexTest, minSearchSize) {
   const auto bytes = build(VectorIndexKind::kFlat);
-  useGpu({.minSearchSize = kNumEmbeddings + 1});
-  EXPECT_FALSE(FaissLocalVectorIndex(bytes, VectorIndexMetric::kCosine, {})
+  EXPECT_FALSE(FaissLocalVectorIndex(
+                   bytes,
+                   VectorIndexMetric::kCosine,
+                   {},
+                   accelerator({.minSearchSize = kNumEmbeddings + 1}).get())
                    .accelerated());
-  useGpu({.minSearchSize = kNumEmbeddings});
-  EXPECT_TRUE(FaissLocalVectorIndex(bytes, VectorIndexMetric::kCosine, {})
+  EXPECT_TRUE(FaissLocalVectorIndex(
+                  bytes,
+                  VectorIndexMetric::kCosine,
+                  {},
+                  accelerator({.minSearchSize = kNumEmbeddings}).get())
                   .accelerated());
 }
 
 TEST_F(GpuLocalVectorIndexTest, kAboveIndexSize) {
   const auto bytes = build(VectorIndexKind::kFlat);
-  useGpu();
-  const FaissLocalVectorIndex index(bytes, VectorIndexMetric::kCosine, {});
+  const FaissLocalVectorIndex index(
+      bytes, VectorIndexMetric::kCosine, {}, gpu_.get());
   ASSERT_TRUE(index.accelerated());
   const auto results = search(index, /*k=*/kNumEmbeddings + 1);
   EXPECT_EQ(-1, results.ids.back());
@@ -335,11 +415,10 @@ TEST_F(GpuLocalVectorIndexTest, kAboveIndexSize) {
 
 TEST_F(GpuLocalVectorIndexTest, gpuBuild) {
   const auto exact = exactIds();
+  const auto gpuBuild = accelerator({.build = true});
   for (const auto type : {VectorIndexKind::kIvfFlat, VectorIndexKind::kIvfSq}) {
     SCOPED_TRACE(VectorIndexKindName::toName(type));
-    useGpu({.build = true});
-    const auto gpuBytes = build(type);
-    setLocalVectorIndexAccelerator(nullptr);
+    const auto gpuBytes = build(type, gpuBuild.get());
     const auto cpuBytes = build(type);
 
     // The CPU reads the GPU build's bytes as its own.
@@ -402,33 +481,9 @@ void expectSphericalCentroids(std::string_view bytes) {
   }
 }
 
-// Dequantized embeddings of an id-mapped index, in id-map order.
-std::unordered_map<int64_t, int64_t> reconstructedRows(
-    std::string_view bytes,
-    std::vector<float>& vectors) {
-  faiss::ZeroCopyIOReader reader(
-      reinterpret_cast<uint8_t*>(const_cast<char*>(bytes.data())),
-      bytes.size());
-  std::unique_ptr<faiss::Index> index(faiss::read_index(&reader));
-  auto* idMap = dynamic_cast<faiss::IndexIDMap*>(index.get());
-  if (idMap == nullptr || idMap->index == nullptr) {
-    EXPECT_NE(idMap, nullptr);
-    return {};
-  }
-  vectors.resize(idMap->ntotal * idMap->d);
-  idMap->index->reconstruct_n(0, idMap->ntotal, vectors.data());
-  std::unordered_map<int64_t, int64_t> rowOfId;
-  for (faiss::idx_t i = 0; i < idMap->ntotal; ++i) {
-    rowOfId.emplace(idMap->id_map[i], i);
-  }
-  EXPECT_EQ(static_cast<size_t>(idMap->ntotal), rowOfId.size());
-  return rowOfId;
-}
-
 TEST_F(GpuLocalVectorIndexTest, buildOff) {
-  useGpu({.build = false});
-  const auto withGpu = build(VectorIndexKind::kIvfFlat);
-  setLocalVectorIndexAccelerator(nullptr);
+  const auto withGpu =
+      build(VectorIndexKind::kIvfFlat, accelerator({.build = false}).get());
   // Without a GPU build, the bytes are the CPU build's.
   EXPECT_EQ(build(VectorIndexKind::kIvfFlat), withGpu);
 }
@@ -517,11 +572,10 @@ TEST_F(GpuLocalVectorIndexTest, scoreIsCosineOfReturnedId) {
   const auto exact = exactIds();
 
   const auto bytes = build(VectorIndexKind::kFlat);
-  useGpu();
-  const FaissLocalVectorIndex gpuFlat(bytes, VectorIndexMetric::kCosine, {});
+  const FaissLocalVectorIndex gpuFlat(
+      bytes, VectorIndexMetric::kCosine, {}, gpu_.get());
   ASSERT_TRUE(gpuFlat.accelerated());
   const auto gpuFlatResults = search(gpuFlat);
-  setLocalVectorIndexAccelerator(nullptr);
   const FaissLocalVectorIndex cpuFlat(bytes, VectorIndexMetric::kCosine, {});
   const auto cpuFlatResults = search(cpuFlat);
   EXPECT_EQ(0, idMismatches(cpuFlatResults.ids, gpuFlatResults.ids));
@@ -548,12 +602,10 @@ TEST_F(GpuLocalVectorIndexTest, scoreIsCosineOfReturnedId) {
   for (const int32_t nprobe : {1, 16'384}) {
     SCOPED_TRACE(nprobe);
     const LocalVectorIndexOptions options{.nprobe = nprobe};
-    useGpu();
     const FaissLocalVectorIndex gpu(
-        ivfBytes, VectorIndexMetric::kCosine, options);
+        ivfBytes, VectorIndexMetric::kCosine, options, gpu_.get());
     ASSERT_TRUE(gpu.accelerated());
     const auto gpuResults = search(gpu);
-    setLocalVectorIndexAccelerator(nullptr);
     const FaissLocalVectorIndex cpu(
         ivfBytes, VectorIndexMetric::kCosine, options);
     const auto cpuResults = search(cpu);
@@ -579,29 +631,8 @@ TEST_F(GpuLocalVectorIndexTest, scoreIsCosineOfReturnedId) {
     }
   }
 
-  // HNSW-SQ is rebuilt as CAGRA over the dequantized embeddings, so its score
-  // is the cosine of the reconstructed vector.
-  const auto hnswBytes = build(VectorIndexKind::kHnswSq);
-  std::vector<float> reconstructed;
-  const auto reconstructedRow = reconstructedRows(hnswBytes, reconstructed);
-  useGpu();
-  const FaissLocalVectorIndex hnsw(hnswBytes, VectorIndexMetric::kCosine, {});
-  ASSERT_TRUE(hnsw.accelerated());
-  const auto hnswResults = search(hnsw);
-  EXPECT_GE(recall(exact, hnswResults.ids), 0.9);
-  expectScoreContract(
-      queries_,
-      reconstructed,
-      reconstructedRow,
-      hnswResults.ids,
-      hnswResults.scores,
-      kNumQueries,
-      kK,
-      1e-3);
-
-  useGpu({.build = true});
-  const auto cagraBytes = build(VectorIndexKind::kCagra);
-  setLocalVectorIndexAccelerator(nullptr);
+  const auto cagraBytes =
+      build(VectorIndexKind::kCagra, accelerator({.build = true}).get());
   const FaissLocalVectorIndex cagraCpu(
       cagraBytes, VectorIndexMetric::kCosine, {});
   EXPECT_FALSE(cagraCpu.accelerated());
@@ -617,11 +648,11 @@ TEST_F(GpuLocalVectorIndexTest, scoreIsCosineOfReturnedId) {
       1e-3);
   EXPECT_GE(recall(exact, cagraCpuResults.ids), 0.9);
 
-  useGpu();
   const FaissLocalVectorIndex cagraGpu(
       cagraBytes,
       VectorIndexMetric::kCosine,
-      LocalVectorIndexOptions{.efSearch = 128});
+      LocalVectorIndexOptions{.efSearch = 128},
+      gpu_.get());
   ASSERT_TRUE(cagraGpu.accelerated());
   const auto cagraGpuResults = search(cagraGpu);
   expectScoreContract(
@@ -643,14 +674,14 @@ TEST_F(GpuLocalVectorIndexTest, gpuBuiltIndexSearchesOnGpu) {
     rowOfId.emplace(ids_[i], i);
   }
 
-  useGpu({.build = true});
-  const auto ivfBytes = build(VectorIndexKind::kIvfFlat);
+  const auto gpuBuild = accelerator({.build = true});
+  const auto ivfBytes = build(VectorIndexKind::kIvfFlat, gpuBuild.get());
   expectSphericalCentroids(ivfBytes);
-  useGpu();
   const FaissLocalVectorIndex ivf(
       ivfBytes,
       VectorIndexMetric::kCosine,
-      LocalVectorIndexOptions{.nprobe = 16'384});
+      LocalVectorIndexOptions{.nprobe = 16'384},
+      gpu_.get());
   ASSERT_TRUE(ivf.accelerated());
   const auto ivfResults = search(ivf);
   EXPECT_EQ(exact, ivfResults.ids);
@@ -664,19 +695,17 @@ TEST_F(GpuLocalVectorIndexTest, gpuBuiltIndexSearchesOnGpu) {
       kK,
       1e-4);
 
-  useGpu({.build = true});
-  const auto sqBytes = build(VectorIndexKind::kIvfSq);
+  const auto sqBytes = build(VectorIndexKind::kIvfSq, gpuBuild.get());
   expectSphericalCentroids(sqBytes);
-  setLocalVectorIndexAccelerator(nullptr);
   const auto cpuSq = search(FaissLocalVectorIndex(
       sqBytes,
       VectorIndexMetric::kCosine,
       LocalVectorIndexOptions{.nprobe = 16'384}));
-  useGpu();
   const FaissLocalVectorIndex sq(
       sqBytes,
       VectorIndexMetric::kCosine,
-      LocalVectorIndexOptions{.nprobe = 16'384});
+      LocalVectorIndexOptions{.nprobe = 16'384},
+      gpu_.get());
   ASSERT_TRUE(sq.accelerated());
   const auto gpuSq = search(sq);
   EXPECT_GE(recall(cpuSq.ids, gpuSq.ids), 0.95);
@@ -698,7 +727,6 @@ TEST_F(GpuLocalVectorIndexTest, rawInnerProductAndTies) {
   const std::vector<float> embeddings{2, 0, 2, 0, 0, 3};
   const std::vector<int64_t> ids{5, 6, 7};
   const std::vector<float> query{2, 1};
-  useGpu();
   for (const auto type : {VectorIndexKind::kFlat, VectorIndexKind::kIvfFlat}) {
     SCOPED_TRACE(VectorIndexKindName::toName(type));
     std::string bytes;
@@ -709,18 +737,17 @@ TEST_F(GpuLocalVectorIndexTest, rawInnerProductAndTies) {
         Embeddings(embeddings, 2),
         ids,
         [&](std::string_view chunk) { bytes.append(chunk); });
-    const FaissLocalVectorIndex gpu(bytes, VectorIndexMetric::kCosine, {});
+    const FaissLocalVectorIndex gpu(
+        bytes, VectorIndexMetric::kCosine, {}, gpu_.get());
     ASSERT_TRUE(gpu.accelerated());
     std::vector<int64_t> gpuIds(3);
     std::vector<float> gpuScores(3);
     gpu.search(Embeddings(query, 2), /*k=*/3, gpuIds, gpuScores);
 
-    setLocalVectorIndexAccelerator(nullptr);
     const FaissLocalVectorIndex cpu(bytes, VectorIndexMetric::kCosine, {});
     std::vector<int64_t> cpuIds(3);
     std::vector<float> cpuScores(3);
     cpu.search(Embeddings(query, 2), /*k=*/3, cpuIds, cpuScores);
-    useGpu();
 
     EXPECT_THAT(gpuIds, testing::UnorderedElementsAre(5, 6, 7));
     EXPECT_THAT(cpuIds, testing::UnorderedElementsAre(5, 6, 7));
@@ -737,14 +764,13 @@ TEST_F(GpuLocalVectorIndexTest, rawInnerProductAndTies) {
 TEST_F(GpuLocalVectorIndexTest, ivfSearchReturnsScoreOrderedResults) {
   for (auto kind : {VectorIndexKind::kIvfFlat, VectorIndexKind::kIvfSq}) {
     SCOPED_TRACE(static_cast<int>(kind));
-    setLocalVectorIndexAccelerator(nullptr);
     const auto bytes = build(kind);
-    useGpu();
     constexpr int64_t k{1'024};
     const FaissLocalVectorIndex index(
         bytes,
         VectorIndexMetric::kCosine,
-        LocalVectorIndexOptions{.nprobe = 16'384});
+        LocalVectorIndexOptions{.nprobe = 16'384},
+        gpu_.get());
     ASSERT_TRUE(index.accelerated());
     const auto result = search(index, k);
     for (int64_t q = 0; q < kNumQueries; ++q) {
@@ -754,27 +780,25 @@ TEST_F(GpuLocalVectorIndexTest, ivfSearchReturnsScoreOrderedResults) {
   }
 }
 
-TEST_F(GpuLocalVectorIndexTest, singleQuerySearchesWideCagraGraphs) {
-  for (auto kind : {VectorIndexKind::kCagra, VectorIndexKind::kHnswSq}) {
-    SCOPED_TRACE(static_cast<int>(kind));
-    useGpu({.build = true});
-    std::string bytes;
-    FaissLocalVectorIndex::build(
-        kind,
-        VectorIndexMetric::kCosine,
-        LocalVectorIndexOptions{.m = 128, .efSearch = 128},
-        Embeddings(embeddings_, kDimension),
-        ids_,
-        [&](std::string_view chunk) { bytes.append(chunk); });
-    const FaissLocalVectorIndex index(bytes, VectorIndexMetric::kCosine, {});
-    ASSERT_TRUE(index.accelerated());
-    std::vector<int64_t> ids(kK);
-    std::vector<float> scores(kK);
-    index.search(Embeddings(queries_.data(), 1, kDimension), kK, ids, scores);
-    EXPECT_TRUE(std::ranges::all_of(ids, [&](auto id) {
-      return std::binary_search(ids_.begin(), ids_.end(), id);
-    }));
-  }
+TEST_F(GpuLocalVectorIndexTest, singleQuerySearchesWideCagraGraph) {
+  std::string bytes;
+  FaissLocalVectorIndex::build(
+      VectorIndexKind::kCagra,
+      VectorIndexMetric::kCosine,
+      LocalVectorIndexOptions{.m = 128, .efSearch = 128},
+      Embeddings(embeddings_, kDimension),
+      ids_,
+      [&](std::string_view chunk) { bytes.append(chunk); },
+      accelerator({.build = true}).get());
+  const FaissLocalVectorIndex index(
+      bytes, VectorIndexMetric::kCosine, {}, gpu_.get());
+  ASSERT_TRUE(index.accelerated());
+  std::vector<int64_t> ids(kK);
+  std::vector<float> scores(kK);
+  index.search(Embeddings(queries_.data(), 1, kDimension), kK, ids, scores);
+  EXPECT_TRUE(std::ranges::all_of(ids, [&](auto id) {
+    return std::binary_search(ids_.begin(), ids_.end(), id);
+  }));
 }
 
 TEST_F(GpuLocalVectorIndexTest, failedIvfCloneReleasesDeviceMemory) {
@@ -806,6 +830,69 @@ TEST_F(GpuLocalVectorIndexTest, failedIvfCloneReleasesDeviceMemory) {
     EXPECT_THROW(cloneCuvsIndex(resources, 0, cpu), std::bad_alloc);
     EXPECT_EQ(resources.getMemoryInfo(), initialMemory);
   }
+
+  // The id map's copy of a failed clone is freed too.
+  faiss::IndexFlatL2 innerQuantizer(kDimension);
+  faiss::IndexIVFFlat inner(&innerQuantizer, kDimension, 8);
+  inner.train(kNumEmbeddings, embeddings_.data());
+  faiss::IndexIDMap idMap(&inner);
+  idMap.add_with_ids(kNumEmbeddings, embeddings_.data(), ids_.data());
+  auto innerLists = std::make_unique<FailingLists>(
+      dynamic_cast<const faiss::ArrayInvertedLists&>(*inner.invlists));
+  inner.replace_invlists(innerLists.release(), /*own=*/true);
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    EXPECT_THROW(cloneCuvsIndex(resources, 0, idMap), std::bad_alloc);
+    EXPECT_EQ(resources.getMemoryInfo(), initialMemory);
+  }
+}
+
+TEST_F(GpuLocalVectorIndexTest, clonesIdMap) {
+  faiss::IndexFlatL2 quantizer(kDimension);
+  faiss::IndexIVFFlat inner(&quantizer, kDimension, 8);
+  inner.train(kNumEmbeddings, embeddings_.data());
+  inner.nprobe = 8;
+  faiss::IndexIDMap cpu(&inner);
+  cpu.add_with_ids(kNumEmbeddings, embeddings_.data(), ids_.data());
+
+  faiss::gpu::StandardGpuResources resources;
+  const auto gpu = cloneCuvsIndex(resources, 0, cpu);
+  const auto* idMap = dynamic_cast<const faiss::IndexIDMap*>(gpu.get());
+  ASSERT_NE(idMap, nullptr);
+  EXPECT_NE(
+      dynamic_cast<const faiss::gpu::GpuIndexIVFFlat*>(idMap->index), nullptr);
+  EXPECT_TRUE(idMap->own_fields);
+  EXPECT_EQ(cpu.id_map, idMap->id_map);
+
+  std::vector<float> cpuDistances(kNumQueries * kK);
+  std::vector<faiss::idx_t> cpuLabels(kNumQueries * kK);
+  cpu.search(
+      kNumQueries, queries_.data(), kK, cpuDistances.data(), cpuLabels.data());
+  std::vector<float> gpuDistances(kNumQueries * kK);
+  std::vector<faiss::idx_t> gpuLabels(kNumQueries * kK);
+  gpu->search(
+      kNumQueries, queries_.data(), kK, gpuDistances.data(), gpuLabels.data());
+  EXPECT_EQ(cpuLabels, gpuLabels);
+}
+
+TEST_F(GpuLocalVectorIndexTest, releaseAllRequiresNoIndexes) {
+  const auto bytes = build(VectorIndexKind::kFlat);
+  {
+    const FaissLocalVectorIndex index(
+        bytes, VectorIndexMetric::kCosine, {}, gpu_.get());
+    ASSERT_TRUE(index.accelerated());
+    gpu_.reset();
+    VELOX_ASSERT_THROW(
+        GpuFaissDevice::releaseAll(),
+        "FAISS GPU indexes on CUDA device 0 are still in use");
+    EXPECT_EQ(exactIds(), search(index).ids);
+  }
+  GpuFaissDevice::releaseAll();
+
+  // A later accelerator gets new resources for the device.
+  gpu_ = accelerator({});
+  EXPECT_TRUE(
+      FaissLocalVectorIndex(bytes, VectorIndexMetric::kCosine, {}, gpu_.get())
+          .accelerated());
 }
 
 } // namespace

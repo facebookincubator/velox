@@ -32,6 +32,7 @@
 #include "velox/experimental/ucx-exchange/UcxExchangeRegistration.h"
 #endif
 #ifdef VELOX_ENABLE_FAISS_GPU
+#include "velox/common/vectorindex/GpuFaissDevice.h"
 #include "velox/common/vectorindex/GpuLocalVectorIndex.h"
 #endif
 
@@ -339,8 +340,36 @@ struct CudfDriverAdapter {
 
 static bool isCudfRegistered = false;
 
+#ifdef VELOX_ENABLE_FAISS_GPU
+namespace {
+// Leaked, because the accelerator holds CUDA resources that must not be
+// destroyed after the CUDA runtime at exit. unregisterCudf() releases it.
+std::shared_ptr<common::vectorindex::LocalVectorIndexAccelerator>&
+vectorSearchAccelerator() {
+  static auto* const accelerator =
+      new std::shared_ptr<common::vectorindex::LocalVectorIndexAccelerator>();
+  return *accelerator;
+}
+} // namespace
+#endif
+
 bool cudfIsRegistered() {
   return isCudfRegistered;
+}
+
+void addVectorSearchAccelerator(core::QueryCtx& queryCtx) {
+#ifdef VELOX_ENABLE_FAISS_GPU
+  const auto& accelerator = vectorSearchAccelerator();
+  if (accelerator == nullptr ||
+      !queryCtx.queryConfig().get<bool>(
+          CudfConfig::kCudfEnabled, CudfConfig::getInstance().enabled)) {
+    return;
+  }
+  queryCtx.setRegistry(
+      common::vectorindex::LocalVectorIndexAccelerator::kRegistryKey,
+      accelerator,
+      /*overwrite=*/true);
+#endif
 }
 
 void registerCudf() {
@@ -407,12 +436,13 @@ void registerCudf() {
 
 #ifdef VELOX_ENABLE_FAISS_GPU
   if (CudfConfig::getInstance().vectorSearchEnabled) {
-    common::vectorindex::setLocalVectorIndexAccelerator(
+    vectorSearchAccelerator() =
         common::vectorindex::makeGpuLocalVectorIndexAccelerator({
             .device = contextDevice,
             .minSearchSize = CudfConfig::getInstance().vectorSearchMinIndexSize,
             .build = CudfConfig::getInstance().vectorIndexBuildEnabled,
-        }));
+            .minBuildSize = 0,
+        });
   }
 #endif
 
@@ -434,7 +464,10 @@ void unregisterCudf() {
   ucx_exchange::unregisterUcxTransports();
 #endif
 #ifdef VELOX_ENABLE_FAISS_GPU
-  common::vectorindex::setLocalVectorIndexAccelerator(nullptr);
+  // FAISS frees device memory through the RMM resource it allocated from, so
+  // its GPU resources go before cuDF's memory resources.
+  vectorSearchAccelerator().reset();
+  common::vectorindex::GpuFaissDevice::releaseAll();
 #endif
   // Reset the any_resource copies before the adaptors they were copied from,
   // so that the wrapped upstream resources are released here.

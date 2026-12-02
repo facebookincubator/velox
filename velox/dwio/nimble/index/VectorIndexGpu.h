@@ -23,23 +23,23 @@
 
 #include "velox/dwio/nimble/index/VectorIndexConfig.h"
 
+namespace facebook::velox::common::vectorindex {
+class GpuFaissDevice;
+} // namespace facebook::velox::common::vectorindex
+
 namespace facebook::nimble::index {
 
 /// Holds a cuVS-backed GPU copy of a Nimble vector index.
 ///
 /// IVF-Flat, IVF-SQ8 and IVF-PQ are FAISS cuVS clones. CAGRA is a FAISS
 /// GpuIndexCagra clone of the stored graph. HNSW SQ8 has no GPU clone, so the
-/// GPU index is a CAGRA graph built from the reconstructed vectors. RaBitQ
-/// has no FAISS GPU index, so the GPU index is a cuVS IVF-RaBitQ index built
-/// from the decoded vectors and only L2 search without a row filter.
+/// GPU index is a CAGRA graph built from the reconstructed vectors.
 ///
-/// FAISS GPU resources are not thread-safe, so searches on the same device
-/// are serialized.
+/// The copy lives on the current CUDA device and shares that device's FAISS
+/// resources (see GpuFaissDevice), so searches on the same device are
+/// serialized.
 class GpuVectorIndex {
  public:
-  /// Returns the number of visible CUDA devices.
-  static int numDevices();
-
   /// Returns whether this build can search the index type on the GPU.
   static bool supports(VectorIndexType indexType);
 
@@ -54,12 +54,9 @@ class GpuVectorIndex {
   /// Returns the largest Top-K and probe count the GPU IVF kernels accept.
   static int64_t maxSelection();
 
-  // The pinned cuVS RaBitQ implementation uses block sort up to this k.
-  static constexpr faiss::idx_t kMaxRaBitQBlockSortNeighbors{64};
-
-  /// Searches an IVF or RaBitQ index. Host pointers are copied to and from
-  /// the device. Only nprobe and sel are read from 'params'. Returns false
-  /// when the index cannot apply 'params' and the caller should use the CPU.
+  /// Searches an IVF index. Host pointers are copied to and from the device.
+  /// Only nprobe and sel are read from 'params'. Returns false when the search
+  /// should run on the CPU, which overwrites 'scores' and 'labels'.
   bool search(
       faiss::idx_t numQueries,
       const float* queryVectors,
@@ -70,7 +67,7 @@ class GpuVectorIndex {
 
   /// Searches a CAGRA graph. 'intermediateResults' is the CAGRA itopk size
   /// and must be at least 'maxNumNeighbors'. 'selector' may be null. Returns
-  /// false when the request needs CPU search.
+  /// false when the search should run on the CPU.
   bool searchCagra(
       faiss::idx_t numQueries,
       const float* queryVectors,
@@ -81,27 +78,19 @@ class GpuVectorIndex {
       faiss::IDSelector* selector) const;
 
  private:
-  struct Device;
-  struct IvfRaBitQIndex;
-
-  // Returns the process-wide state for one CUDA device.
-  static Device& device(int deviceId);
-
   GpuVectorIndex(
-      Device& device,
+      std::shared_ptr<velox::common::vectorindex::GpuFaissDevice> device,
       std::unique_ptr<faiss::Index> index,
-      std::unique_ptr<IvfRaBitQIndex> raBitQ,
-      size_t cagraDegree = 0);
+      size_t cagraDegree);
 
   // Owns the FAISS resources and the lock shared by indexes on one device.
-  Device& device_;
+  const std::shared_ptr<velox::common::vectorindex::GpuFaissDevice> device_;
 
   // Released under the device lock because FAISS frees through 'device_'.
   std::unique_ptr<faiss::Index> index_;
-  const size_t cagraDegree_;
 
-  // cuVS IVF-RaBitQ index. Search mutates internal scratch state.
-  mutable std::unique_ptr<IvfRaBitQIndex> raBitQ_;
+  // The graph degree of a CAGRA index, or 0.
+  const size_t cagraDegree_;
 };
 
 /// Builds a populated IndexHNSWCagra on the GPU. Returns null when no device

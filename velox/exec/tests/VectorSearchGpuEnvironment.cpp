@@ -16,30 +16,37 @@
 
 #include <gtest/gtest.h>
 
+#include "velox/common/vectorindex/GpuFaissDevice.h"
 #include "velox/common/vectorindex/GpuLocalVectorIndex.h"
+#include "velox/exec/tests/VectorSearchTestAccelerator.h"
 
 namespace facebook::velox::exec {
+namespace test {
+
+// Every local index the vector search tests build and read is built and
+// searched on the GPU, so the tests check that the GPU gives the CPU's
+// results.
+std::shared_ptr<common::vectorindex::LocalVectorIndexAccelerator>
+vectorSearchTestAccelerator() {
+  static const auto accelerator =
+      common::vectorindex::makeGpuLocalVectorIndexAccelerator({
+          .minSearchSize = 0,
+          .build = true,
+          .minBuildSize = 0,
+      });
+  return accelerator;
+}
+
+} // namespace test
+
 namespace {
 
-using namespace common::vectorindex;
-
-// Runs the vector search tests with every local index they build and read on
-// the GPU, so they check that the GPU gives the CPU's results.
 class VectorSearchGpuEnvironment : public testing::Environment {
  public:
   void SetUp() override {
-    if (gpuLocalVectorIndexDevices() == 0) {
+    if (common::vectorindex::GpuFaissDevice::numDevices() == 0) {
       GTEST_SKIP() << "No CUDA device";
     }
-    setLocalVectorIndexAccelerator(makeGpuLocalVectorIndexAccelerator({
-        .minSearchSize = 0,
-        .build = true,
-        .minBuildSize = 0,
-    }));
-  }
-
-  void TearDown() override {
-    setLocalVectorIndexAccelerator(nullptr);
   }
 };
 

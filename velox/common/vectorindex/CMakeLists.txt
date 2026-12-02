@@ -35,6 +35,29 @@ velox_link_libraries(
   Folly::folly
 )
 
+# The FAISS GPU code that local indexes and Nimble share. A separate library,
+# so that velox_vector_index needs no CUDA.
+if(VELOX_ENABLE_FAISS_GPU)
+  velox_add_library(
+    velox_faiss_gpu
+    GpuFaissDevice.cpp
+    GpuFaissIndex.cpp
+    HEADERS
+    GpuFaissDevice.h
+    GpuFaissIndex.h
+  )
+
+  # FAISS GPU headers include RAFT, whose include paths come through cuVS.
+  velox_link_libraries(
+    velox_faiss_gpu
+    velox_exception
+    FAISS::faiss
+    CUDA::cudart
+    cuvs::cuvs
+    cuvs::cuvs_cpp_headers
+  )
+endif()
+
 if(VELOX_ENABLE_FAISS)
   velox_add_library(
     velox_vector_index
@@ -63,37 +86,18 @@ if(VELOX_ENABLE_FAISS)
     OpenMP::OpenMP_CXX
   )
 
-  # A separate library, so that velox_vector_index needs no CUDA.
   if(VELOX_ENABLE_FAISS_GPU)
-    velox_add_library(
-      velox_vector_index_gpu
-      GpuLocalVectorIndex.cpp
-      HEADERS
-      GpuFaissIndex.h
-      GpuLocalVectorIndex.h
-    )
+    velox_add_library(velox_vector_index_gpu GpuLocalVectorIndex.cpp HEADERS GpuLocalVectorIndex.h)
 
-    # FAISS GPU headers include RAFT, whose include paths come through cuVS.
     velox_link_libraries(
       velox_vector_index_gpu
       velox_vector_index
+      velox_faiss_gpu
       velox_exception
       FAISS::faiss
-      CUDA::cudart
-      cuvs::cuvs
-      cuvs::cuvs_cpp_headers
       glog::glog
     )
     velox_compile_definitions(velox_vector_index_gpu PUBLIC VELOX_ENABLE_FAISS_GPU)
-  endif()
-
-  # container-deps/include can hold an older faiss. These targets link the
-  # faiss Velox built, so those headers have to win.
-  if(faiss_SOURCE_DIR)
-    velox_include_directories(velox_vector_index BEFORE PRIVATE "${faiss_SOURCE_DIR}")
-    if(VELOX_ENABLE_FAISS_GPU)
-      velox_include_directories(velox_vector_index_gpu BEFORE PRIVATE "${faiss_SOURCE_DIR}")
-    endif()
   endif()
 
   if(${VELOX_BUILD_TESTING})

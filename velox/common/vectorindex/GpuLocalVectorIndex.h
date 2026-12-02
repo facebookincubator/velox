@@ -23,6 +23,8 @@
 
 namespace facebook::velox::common::vectorindex {
 
+/// Where and when the GPU accelerator of makeGpuLocalVectorIndexAccelerator()
+/// does the work of local indexes.
 struct GpuLocalVectorIndexOptions {
   /// The CUDA device that holds the device copies.
   int32_t device{0};
@@ -32,8 +34,10 @@ struct GpuLocalVectorIndexOptions {
   /// the search itself for a small index.
   int64_t minSearchSize{0};
 
-  /// Trains and fills kIvfFlat and kIvfSq local indexes on the device. The
-  /// bytes match the CPU build's layout, though not its bytes.
+  /// Trains and fills kIvfFlat and kIvfSq local indexes, and builds kCagra
+  /// graphs, on the device. Without it, FaissLocalVectorIndex::build() builds
+  /// them all on the CPU. A device-built kIvfFlat or kIvfSq index has the CPU
+  /// build's layout, though not its bytes.
   bool build{false};
 
   /// Local indexes with fewer embeddings are built on the CPU.
@@ -43,17 +47,11 @@ struct GpuLocalVectorIndexOptions {
 /// Returns an accelerator that runs local indexes on a GPU through FAISS GPU
 /// and cuVS. kFlat, kIvfFlat, kIvfSq and kCagra indexes are copied to the
 /// device as they are: the first three by cuVS-backed cloning, and kCagra from
-/// its stored IndexHNSWCagra. A kHnswSq index is the one type rebuilt, as a
-/// CAGRA graph over its decoded embeddings. The CPU SQ8 path scores the same
-/// decoded floats, so scores match, but the graph can return different
-/// neighbors. 'hnsw.efSearch' is CAGRA's intermediate result count. Searches
-/// on one device run one at a time. Throws if 'options.device' is not a CUDA
-/// device.
-std::shared_ptr<const LocalVectorIndexAccelerator>
-makeGpuLocalVectorIndexAccelerator(
-    const GpuLocalVectorIndexOptions& options = {});
-
-/// The number of CUDA devices, 0 if there is no usable CUDA driver.
-int32_t gpuLocalVectorIndexDevices();
+/// its stored IndexHNSWCagra, whose 'hnsw.efSearch' is CAGRA's intermediate
+/// result count. kHnswSq indexes, and kCagra graphs built on the CPU, search
+/// on the CPU. Searches on one device run one at a time. Throws if
+/// 'options.device' is not a CUDA device.
+std::shared_ptr<LocalVectorIndexAccelerator> makeGpuLocalVectorIndexAccelerator(
+    const GpuLocalVectorIndexOptions& options);
 
 } // namespace facebook::velox::common::vectorindex

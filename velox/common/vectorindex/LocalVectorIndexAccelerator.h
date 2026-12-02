@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string_view>
 
 #include "velox/common/vectorindex/Embeddings.h"
 #include "velox/common/vectorindex/VectorIndexKind.h"
@@ -32,19 +33,24 @@ namespace facebook::velox::common::vectorindex {
 /// Runs the work of FAISS local indexes (see FaissLocalVectorIndex) on a
 /// device such as a GPU. A local index keeps its bytes in the FAISS
 /// serialization either way, so a plan reads and writes the same intermediate
-/// results with or without an accelerator. FaissLocalVectorIndex uses the
-/// accelerator set by setLocalVectorIndexAccelerator(), if any, and the FAISS
-/// CPU index for the work the accelerator declines.
+/// results with or without an accelerator. A query that runs its local indexes
+/// on a device sets an accelerator on its QueryCtx under kRegistryKey; its
+/// vector search joins and vector_index_build pass it to FaissLocalVectorIndex,
+/// which uses the FAISS CPU index for the work the accelerator declines.
 class LocalVectorIndexAccelerator {
  public:
+  /// The key of the query's accelerator on its QueryCtx. A query without one
+  /// does all the work of its local indexes on the CPU.
+  static constexpr std::string_view kRegistryKey{"localVectorIndexAccelerator"};
+
   /// A copy of a local index on the device.
   class Index {
    public:
     virtual ~Index() = default;
 
     /// Searches as LocalVectorIndex::search() does, with the same arguments
-    /// and results. Returns false, having written nothing, to have the CPU
-    /// index search instead.
+    /// and results. Returns false to have the CPU index search instead, which
+    /// overwrites anything this wrote to 'ids' and 'scores'.
     virtual bool search(
         const Embeddings& queries,
         int64_t k,
@@ -72,15 +78,5 @@ class LocalVectorIndexAccelerator {
       const Embeddings& embeddings,
       std::span<const int64_t> ids) const = 0;
 };
-
-/// Sets the accelerator for local indexes read or built from then on. Null
-/// keeps all their work on the CPU, as it is by default. Local indexes already
-/// read keep the accelerator they were read with.
-void setLocalVectorIndexAccelerator(
-    std::shared_ptr<const LocalVectorIndexAccelerator> accelerator);
-
-/// The accelerator setLocalVectorIndexAccelerator() last set, or null.
-std::shared_ptr<const LocalVectorIndexAccelerator>
-localVectorIndexAccelerator();
 
 } // namespace facebook::velox::common::vectorindex

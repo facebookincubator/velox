@@ -40,8 +40,9 @@ enum class VectorIndexKind {
   kHnswSq = 3,
   /// A CAGRA graph stored as a FAISS IndexHNSWCagra, so the same bytes search
   /// on CPU and on GPU. 'hnsw.efSearch' is the candidate count; a GPU search
-  /// uses it as CAGRA's intermediate result count. The graph is built on the
-  /// GPU.
+  /// uses it as CAGRA's intermediate result count. A GPU builds the graph with
+  /// CAGRA's NN-descent. Without one, the CPU builds an HNSW graph, whose
+  /// level 0 a GPU can search as a CAGRA graph.
   kCagra = 4,
 };
 

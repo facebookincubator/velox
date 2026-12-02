@@ -48,6 +48,7 @@ add_executable(
   KeyComparatorTest.cpp
   ClusterIndexTestBase.cpp
   VectorIndexTest.cpp
+  VectorIndexTestBase.h
   VectorIndexUtilityTest.cpp
   SortedIndexTestUtils.h
   HashIndexTestUtils.h
@@ -75,10 +76,21 @@ target_link_libraries(
   gtest_main
   Folly::folly
 )
-# container-deps/include can hold an older faiss. These tests detect features
-# of the faiss this build links.
-if(faiss_SOURCE_DIR)
-  target_include_directories(nimble_index_tests BEFORE PRIVATE "${faiss_SOURCE_DIR}")
+
+if(VELOX_ENABLE_FAISS_GPU)
+  add_executable(nimble_vector_index_gpu_test VectorIndexGpuTest.cpp VectorIndexTestBase.h)
+  add_test(nimble_vector_index_gpu_test nimble_vector_index_gpu_test)
+  target_link_libraries(
+    nimble_vector_index_gpu_test
+    nimble_vector_index
+    nimble_tablet_reader
+    velox_file
+    velox_memory
+    velox_vector
+    gtest
+    gtest_main
+    Folly::folly
+  )
 endif()
 
 # Moved from velox/index/tests/CMakeLists.txt when the nimble/velox/ folder

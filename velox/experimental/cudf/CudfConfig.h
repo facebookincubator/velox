@@ -205,10 +205,12 @@ struct CudfConfig {
   // Query config key for the TopN batch size in the cuDF TopN operator.
   int32_t topNBatchSize{5};
 
-  /// Search the local vector indexes of VectorSearchJoin on the GPU. Read once
+  /// Search the local vector indexes of VectorSearchJoin on the GPU, for each
+  /// query given to addVectorSearchAccelerator() that enables cuDF. Read once
   /// at registerCudf(), on builds with VELOX_ENABLE_FAISS_GPU. The indexes keep
   /// their FAISS serialization, so plans and intermediate results are the same
-  /// on the CPU and the GPU.
+  /// on the CPU and the GPU. kHnswSq indexes, and kCagra graphs that the CPU
+  /// built with empty edge slots, are searched on the CPU.
   bool vectorSearchEnabled{false};
 
   /// Local vector indexes with fewer embeddings are searched on the CPU, where
@@ -218,7 +220,8 @@ struct CudfConfig {
   /// Train and fill local indexes of vector_index_build on the GPU. kIvfFlat
   /// and kIvfSq are written as the FAISS serialization the CPU build writes,
   /// though GPU k-means is not bit-reproducible. kCagra is written as an
-  /// IndexHNSWCagra, which the CPU searches too. Needs vectorSearchEnabled.
+  /// IndexHNSWCagra, which the CPU searches too; groups too small for a CAGRA
+  /// graph are built on the CPU. Needs vectorSearchEnabled.
   bool vectorIndexBuildEnabled{false};
 
   /// Timestamp unit for cuDF timestamp types.

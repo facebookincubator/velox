@@ -54,6 +54,7 @@
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/index/VectorIndexUtility.h"
 #ifdef VELOX_ENABLE_FAISS_GPU
+#include "velox/common/vectorindex/GpuFaissDevice.h"
 #include "velox/dwio/nimble/index/VectorIndexGpu.h"
 #endif
 #include "velox/dwio/nimble/tablet/MetadataInput.h"
@@ -465,24 +466,10 @@ const VectorIndex::IvfSearchOptions* gpuIvfSearchOptions(
       config.searchOptions->kind() != VectorIndex::SearchOptions::Kind::kIvf) {
     return nullptr;
   }
-  if (indexType == VectorIndexType::kIvfRaBitQ &&
-      !VectorIndex::kGpuIvfRaBitQEnabled) {
-    return nullptr;
-  }
   const auto* ivfOptions =
       velox::checkedPointerCast<const VectorIndex::IvfSearchOptions>(
           config.searchOptions.get());
   const auto numPartitions = index.nlist;
-  // cuVS IVF-RaBitQ has no row filter. Above its block-sort limit, partial
-  // probing can also leave the cuVS selector with fewer than k candidates.
-  // Decide before constructing the GPU index.
-  if (indexType == VectorIndexType::kIvfRaBitQ &&
-      (config.rowSelection.bitmap().has_value() ||
-       config.rowSelection.range().has_value() ||
-       (ivfOptions->numProbes < numPartitions &&
-        maxNumNeighbors > GpuVectorIndex::kMaxRaBitQBlockSortNeighbors))) {
-    return nullptr;
-  }
   // FAISS GPU rejects max_codes. A zero probe count falls through to the CPU
   // path, which reports the error.
   const auto numProbes =
@@ -935,7 +922,7 @@ VectorIndex::~VectorIndex() = default;
 
 bool VectorIndex::gpuSearchAvailable() {
 #ifdef VELOX_ENABLE_FAISS_GPU
-  return GpuVectorIndex::numDevices() > 0;
+  return velox::common::vectorindex::GpuFaissDevice::numDevices() > 0;
 #else
   return false;
 #endif

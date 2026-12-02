@@ -165,15 +165,15 @@ class VectorIndex {
     /// indexed rows are eligible by default.
     RowSelection rowSelection{RowSelection::all()};
 
-    /// Requests a GPU search. The first search builds or copies a device index
-    /// and later searches reuse it. Falls back to CPU search when GPU support
-    /// is not built, no device is visible, cuVS rejects the index, the IVF
-    /// search sets maxCodes, or the search exceeds a backend limit. RaBitQ
-    /// searches with row filters also use the CPU. HNSW SQ8 GPU search builds
-    /// a CAGRA graph from reconstructed vectors, so its neighbors can differ
-    /// from the CPU HNSW graph. RaBitQ GPU search builds
-    /// a cuVS IVF-RaBitQ index from decoded vectors and supports L2 only.
-    /// SearchStats::usedGpu reports which path ran.
+    /// Requests a GPU search of an IVF-Flat, IVF-SQ8, IVF-PQ, HNSW SQ8 or
+    /// CAGRA index. The first search builds or copies a device index and
+    /// later searches reuse it. Falls back to CPU search when GPU support is
+    /// not built, no device is visible, the index type has no GPU search,
+    /// cuVS rejects the index, the IVF search sets maxCodes, the search
+    /// exceeds a backend limit, or the GPU search fails. HNSW SQ8 GPU search
+    /// builds a CAGRA graph from reconstructed vectors, so its neighbors can
+    /// differ from the CPU HNSW graph. SearchStats::usedGpu reports which path
+    /// ran.
     bool useGpu{false};
   };
 
@@ -299,11 +299,6 @@ class VectorIndex {
   /// is visible.
   static bool gpuSearchAvailable();
 
-  /// Whether IVF-RaBitQ searches may run on the GPU. Off until GPU recall
-  /// matches the CPU: on random vectors, recall@10 was 35.5% on the GPU and
-  /// 49.5% on the CPU.
-  static constexpr bool kGpuIvfRaBitQEnabled{false};
-
   /// Searches query vectors together and preserves query order.
   SearchResults search(const SearchConfig& config) const;
 
@@ -357,7 +352,9 @@ class VectorIndex {
   // Copies the index to the GPU at most once, on the first GPU search.
   mutable folly::once_flag gpuIndexOnce_;
 
-  // Remains null when GPU search is unavailable for this index.
+  // Remains null when GPU search is unavailable for this index. A CAGRA copy
+  // refers to the vectors of 'faissIndex_', which may be views of
+  // 'indexData_', so it is declared after both to be destroyed first.
   mutable std::shared_ptr<const GpuVectorIndex> gpuIndex_;
 };
 

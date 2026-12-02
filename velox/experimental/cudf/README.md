@@ -43,6 +43,11 @@ Use `-DPython_EXECUTABLE=/path/to/python` to select an interpreter.
 For CUDA 13.1 and newer, install `cuda-tile[tileiras]` in that Python environment
 before configuring.
 
+With `CudfConfig::vectorSearchEnabled`, `registerCudf()` creates a GPU
+accelerator for local vector indexes. A host passes it to each query with
+`addVectorSearchAccelerator(queryCtx)`, which skips queries with
+`cudf.enabled=false`.
+
 ### Configuring Velox-cuDF
 
 Velox-cuDF provides several configuration properties to control GPU execution behavior, memory management, and debugging. These configurations are available when compiled with cuDF support and can be set via Velox's configuration system. For a complete list of cuDF-specific configuration properties and their descriptions, see the [Cudf-specific Configuration section](https://facebookincubator.github.io/velox/configs.html#cudf-specific-configuration-experimental) in the Velox configuration documentation.

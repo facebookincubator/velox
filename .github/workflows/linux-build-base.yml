@@ -190,21 +190,6 @@ jobs:
         run: |
           ccache -sz
 
-      - name: Install cuVS Build Dependencies
-        # cmake-flags.sh passes this interpreter as Python_EXECUTABLE. The
-        # image's Python 3.9 is too old for the bundled cuVS, which needs 3.10+.
-        # cuVS also needs the CUDA math library development packages.
-        if: ${{ ! inputs.use-clang }}
-        run: |
-          cuda_pkg_version="${CUDA_VERSION//./-}"
-          dnf install -y \
-            python3.12 \
-            "libcublas-devel-${cuda_pkg_version}" \
-            "libcusolver-devel-${cuda_pkg_version}" \
-            "libcusparse-devel-${cuda_pkg_version}" \
-            "libcurand-devel-${cuda_pkg_version}"
-          /usr/bin/python3.12 --version
-
       - name: Make Release Build
         id: build
         env:
@@ -371,36 +356,21 @@ jobs:
               - 'velox/experimental/cudf/**'
               - 'velox/experimental/ucx-exchange/**'
               - 'CMake/resolve_dependency_modules/cudf.cmake'
-              - 'CMake/resolve_dependency_modules/faiss.cmake'
-              - 'CMake/resolve_dependency_modules/cuvs.cmake'
-              - 'velox/common/vectorindex/**'
-              - 'velox/dwio/nimble/index/**'
-              - 'velox/exec/**/VectorSearch*'
 
       - name: Copy Shared Libraries for cuDF Test Binaries
-        # A failed build leaves no test binaries to copy, so the build error
-        # stays the first failure.
-        if: ${{ inputs.is-full-mode && ! inputs.use-clang && steps.changes.outputs.cudf && steps.build.outcome == 'success' && always() }}
+        if: ${{ inputs.is-full-mode && ! inputs.use-clang && steps.changes.outputs.cudf && always() }}
         env:
           CUDF_DIR: _build/release/velox/experimental/cudf
           UCX_EXCHANGE_DIR: _build/release/velox/experimental/ucx-exchange
         run: |
           mkdir -p "$CUDF_DIR/cudf-libs"
-          # FAISS GPU tests run on the T4 with the cuDF tests. Fail if they
-          # are missing, so their GPU coverage cannot be skipped silently.
-          for exe in \
-            _build/release/velox/common/vectorindex/tests/velox_vector_index_gpu_test \
-            _build/release/velox/exec/tests/velox_exec_VectorSearchJoinGpuTest \
-            _build/release/velox/dwio/nimble/index/tests/nimble_index_tests; do
-            cp "$exe" "$CUDF_DIR/tests/"
-          done
           # The ucx-exchange tests are only built when cuDF is built with UCX.
           test_dirs=("$CUDF_DIR/tests")
           if [[ -d "$UCX_EXCHANGE_DIR/tests" ]]; then
             test_dirs+=("$UCX_EXCHANGE_DIR/tests")
           fi
           deps=$(
-            find "${test_dirs[@]}" \( -name "velox_cudf_*" -o -name ucx_exchange_test -o -name velox_vector_index_gpu_test -o -name velox_exec_VectorSearchJoinGpuTest -o -name nimble_index_tests \) -type f -executable |
+            find "${test_dirs[@]}" \( -name "velox_cudf_*" -o -name ucx_exchange_test \) -type f -executable |
             xargs ldd 2>/dev/null |
             sed -n 's/[^\/]*\(\/[^ ]*\) .*/\1/p' |
             grep -vE '^/(lib|usr/lib|lib64)/(libcuda|librt\.so|libm\.so|libstdc\+\+\.so|ld-linux-x86-64\.so|libc\.so)' |
@@ -445,16 +415,13 @@ jobs:
 
       - name: Upload cuDF Test Binaries
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: ${{ inputs.is-full-mode && ! inputs.use-clang && steps.changes.outputs.cudf && steps.build.outcome == 'success' && always() }}
+        if: ${{ inputs.is-full-mode && ! inputs.use-clang && steps.changes.outputs.cudf && always() }}
         with:
           name: cudftestbinaries
           path: |
             velox/dwio/parquet/tests/examples/int.parquet
             velox/experimental/cudf/tests/**/CMakeLists.txt
             _build/release/velox/experimental/cudf/tests/velox_cudf_*
-            _build/release/velox/experimental/cudf/tests/velox_vector_index_gpu_test
-            _build/release/velox/experimental/cudf/tests/velox_exec_VectorSearchJoinGpuTest
-            _build/release/velox/experimental/cudf/tests/nimble_index_tests
             _build/release/velox/experimental/cudf/tests/**/CTestTestfile.cmake
             _build/release/velox/experimental/cudf/cudf-libs.tar
             velox/experimental/ucx-exchange/tests/CMakeLists.txt
@@ -583,7 +550,7 @@ jobs:
           # ldfconfig causes system wide changes. Since we are copying some system libraries from
           # the build machine, we need to use patchelf to add the copied libraries path only to
           # the test executables.
-          for exe in $CUDF_DIR/tests/velox_cudf_* $CUDF_DIR/tests/velox_vector_index_gpu_test $CUDF_DIR/tests/velox_exec_VectorSearchJoinGpuTest $CUDF_DIR/tests/nimble_index_tests $UCX_EXCHANGE_DIR/tests/ucx_exchange_test; do
+          for exe in $CUDF_DIR/tests/velox_cudf_* $UCX_EXCHANGE_DIR/tests/ucx_exchange_test; do
             [[ -f $exe ]] || continue
             libs=$(realpath --relative-to="$(dirname "$exe")" "$CUDF_DIR/cudf-libs")
             patchelf --force-rpath --set-rpath "\$ORIGIN/$libs" "$exe"
@@ -604,19 +571,163 @@ jobs:
           cd $CUDF_DIR/tests/
           ctest --output-on-failure
 
-      - name: Run FAISS GPU Tests
-        run: |
-          cd $CUDF_DIR/tests/
-          ./velox_vector_index_gpu_test
-          ./velox_exec_VectorSearchJoinGpuTest
-          ./nimble_index_tests --gtest_filter='*VectorIndex*'
-
       - name: Run UCX Exchange Tests
         # Runs even when the cuDF tests fail.
         if: ${{ !cancelled() && steps.adapt.outcome == 'success' && hashFiles('_build/release/velox/experimental/ucx-exchange/tests/ucx_exchange_test') != '' }}
         run: |
           cd "$UCX_EXCHANGE_DIR/tests"
           ctest --output-on-failure
+
+  faiss-gpu:
+    # Builds only the FAISS GPU vector index tests, which faiss-gpu-tests runs
+    # on a GPU. The adapters build stays without FAISS GPU and Nimble.
+    name: Linux release with FAISS GPU
+    if: ${{ inputs.is-full-mode && ! inputs.use-clang && !github.event.repository.fork }}
+    runs-on: 32-core-ubuntu
+    container: ghcr.io/facebookincubator/velox-dev:adapters
+    defaults:
+      run:
+        shell: bash
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/ccache
+      VELOX_DEPENDENCY_SOURCE: SYSTEM
+      cudf_SOURCE: BUNDLED
+      CUDA_VERSION: '12.9'
+      GPU_TEST_DIR: _build/release/faiss-gpu-tests
+    outputs:
+      changes: ${{ steps.changes.outputs.faiss-gpu }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fix git permissions
+        run: git config --global --add safe.directory ${GITHUB_WORKSPACE}
+
+      - name: Check FAISS GPU Changes
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: changes
+        with:
+          filters: |
+            faiss-gpu:
+              - '.github/workflows/linux-build-base.yml'
+              - 'CMake/resolve_dependency_modules/cudf.cmake'
+              - 'CMake/resolve_dependency_modules/cuvs.cmake'
+              - 'CMake/resolve_dependency_modules/faiss.cmake'
+              - 'velox/common/vectorindex/**'
+              - 'velox/dwio/nimble/index/**'
+              - 'velox/exec/VectorSearch*'
+              - 'velox/exec/tests/VectorSearch*'
+              - 'velox/experimental/cudf/exec/ToCudf.*'
+              - 'velox/functions/prestosql/aggregates/VectorIndex*'
+
+      - name: Install cuVS Build Dependencies
+        # The bundled cuVS needs Python 3.10 or later, and the image has 3.9.
+        if: steps.changes.outputs.faiss-gpu == 'true'
+        run: |
+          cuda_pkg_version="${CUDA_VERSION//./-}"
+          dnf install -y \
+            python3.12 \
+            "libcublas-devel-${cuda_pkg_version}" \
+            "libcurand-devel-${cuda_pkg_version}" \
+            "libcusolver-devel-${cuda_pkg_version}" \
+            "libcusparse-devel-${cuda_pkg_version}"
+
+      - uses: apache/infrastructure-actions/stash/restore@3354c1565d4b0e335b78a76aedd82153a9e144d4
+        # Reuses the cuDF objects of the adapters build. This job does not
+        # save the stash, which the adapters job owns.
+        if: steps.changes.outputs.faiss-gpu == 'true'
+        continue-on-error: true
+        timeout-minutes: 30
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-linux-adapters-gcc
+
+      - name: Build FAISS GPU Tests
+        if: steps.changes.outputs.faiss-gpu == 'true'
+        env:
+          MAKEFLAGS: NUM_THREADS=32 MAX_HIGH_MEM_JOBS=12 MAX_LINK_JOBS=12
+          CUDA_ARCHITECTURES: 70
+          CUDA_COMPILER: /usr/local/cuda-${CUDA_VERSION}/bin/nvcc
+          CUDA_FLAGS: -ccbin /opt/rh/gcc-toolset-14/root/usr/bin
+        run: |
+          BUILD_PROFILE=adapters source .github/scripts/cmake-flags.sh
+          # The image's OpenZL package references zstd and LZ4 targets that it
+          # does not define, so Nimble bundles OpenZL.
+          EXTRA_CMAKE_FLAGS=(
+            "${CMAKE_FLAGS[@]}"
+            -DVELOX_ENABLE_FAISS_GPU=ON
+            -DVELOX_ENABLE_NIMBLE=ON
+            -Dopenzl_SOURCE=BUNDLED
+            -DPython_EXECUTABLE=/usr/bin/python3.12
+          )
+          source /opt/rh/gcc-toolset-14/enable
+          export CC=gcc CXX=g++
+          ccache -sz
+          make release \
+            EXTRA_CMAKE_FLAGS="${EXTRA_CMAKE_FLAGS[*]}" \
+            TARGETS="velox_vector_index_gpu_test velox_exec_VectorSearchJoinGpuTest nimble_vector_index_gpu_test"
+          ccache -s
+
+      - name: Package FAISS GPU Tests
+        if: steps.changes.outputs.faiss-gpu == 'true'
+        run: |
+          tests=(
+            _build/release/velox/common/vectorindex/tests/velox_vector_index_gpu_test
+            _build/release/velox/exec/tests/velox_exec_VectorSearchJoinGpuTest
+            _build/release/velox/dwio/nimble/index/tests/nimble_vector_index_gpu_test
+          )
+          mkdir -p "$GPU_TEST_DIR/lib"
+          cp "${tests[@]}" "$GPU_TEST_DIR/"
+          # The shared libraries the tests load, apart from the CUDA driver and
+          # the C and C++ runtimes of the GPU machine.
+          ldd "${tests[@]}" |
+            sed -n 's/[^\/]*\(\/[^ ]*\) .*/\1/p' |
+            grep -vE '^/(lib|usr/lib|lib64)/(libcuda|librt\.so|libm\.so|libstdc\+\+\.so|ld-linux-x86-64\.so|libc\.so)' |
+            sort -u |
+            xargs -r cp -L -t "$GPU_TEST_DIR/lib/"
+          tar -cf faiss-gpu-tests.tar -C "$(dirname "$GPU_TEST_DIR")" "$(basename "$GPU_TEST_DIR")"
+
+      - name: Upload FAISS GPU Tests
+        if: steps.changes.outputs.faiss-gpu == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: faissgputests
+          path: faiss-gpu-tests.tar
+          retention-days: 1
+
+  faiss-gpu-tests:
+    name: FAISS GPU tests
+    runs-on: 4-core-ubuntu-gpu-t4
+    needs: faiss-gpu
+    if: ${{ needs.faiss-gpu.outputs.changes == 'true' && needs.faiss-gpu.result == 'success' }}
+    timeout-minutes: 45
+    steps:
+      - name: Install Packages
+        run: |
+          sudo apt-get update && sudo apt-get install -y cuda-toolkit-12-9
+
+      - name: Check NVIDIA Driver Version
+        run: |
+          nvidia-smi
+
+      - name: Download FAISS GPU Tests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: faissgputests
+
+      - name: Run FAISS GPU Tests
+        run: |
+          tar -xf faiss-gpu-tests.tar
+          cd faiss-gpu-tests
+          export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          status=0
+          for test in velox_vector_index_gpu_test velox_exec_VectorSearchJoinGpuTest nimble_vector_index_gpu_test; do
+            echo "::group::$test"
+            ./"$test" || status=1
+            echo "::endgroup::"
+          done
+          exit $status
 
   ubuntu-debug:
     runs-on: 32-core-ubuntu

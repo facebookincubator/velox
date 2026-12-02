@@ -132,12 +132,13 @@ std::unique_ptr<faiss::Index> makeIndex(
       return withIds(std::move(graph));
     }
     case VectorIndexKind::kCagra: {
-      // Stored as IndexHNSWCagra, wrapped so the embeddings keep their ids.
-      // base_level_only keeps the CAGRA graph as the one level both the CPU
-      // and the GPU search. The GPU build fills it.
+      // Stored as IndexHNSWCagra, wrapped so the embeddings keep their ids. A
+      // device build stores only the CAGRA graph, as level 0. The CPU build
+      // adds the embeddings to an HNSW graph, whose level 0 the GPU reads as
+      // a CAGRA graph.
       auto graph = std::make_unique<faiss::IndexHNSWCagra>(
           dimension, options.m.value_or(kDefaultM), metric);
-      graph->base_level_only = true;
+      graph->hnsw.efConstruction = kDefaultEfConstruction;
       graph->hnsw.efSearch = options.efSearch.value_or(kDefaultEfSearch);
       return withIds(std::move(graph));
     }
@@ -159,8 +160,6 @@ std::pair<VectorIndexKind, faiss::Index*> classify(faiss::Index* index) {
     if (dynamic_cast<faiss::IndexFlat*>(idMap->index)) {
       return {VectorIndexKind::kFlat, idMap->index};
     }
-  } else if (dynamic_cast<faiss::IndexHNSWCagra*>(index)) {
-    return {VectorIndexKind::kCagra, index};
   } else if (dynamic_cast<faiss::IndexIVFScalarQuantizer*>(index)) {
     return {VectorIndexKind::kIvfSq, index};
   } else if (dynamic_cast<faiss::IndexIVFFlat*>(index)) {
@@ -178,10 +177,6 @@ bool hasMissingId(const faiss::Index* index) {
                idMap->id_map.end(),
                LocalVectorIndex::kPaddingId) != idMap->id_map.end();
   }
-  if (dynamic_cast<const faiss::IndexHNSW*>(index) != nullptr) {
-    // A CAGRA graph without an id map numbers its embeddings from 0.
-    return false;
-  }
   const auto* ivf = dynamic_cast<const faiss::IndexIVF*>(index);
   VELOX_CHECK_NOT_NULL(ivf);
   const auto* lists = ivf->invlists;
@@ -196,33 +191,7 @@ bool hasMissingId(const faiss::Index* index) {
   return false;
 }
 
-std::mutex& acceleratorMutex() {
-  static std::mutex mutex;
-  return mutex;
-}
-
-std::shared_ptr<const LocalVectorIndexAccelerator>& acceleratorSlot() {
-  // A registered accelerator may own CUDA resources. Destroying it from
-  // static storage at process exit can run after the CUDA runtime shuts down.
-  // Explicit unregister still releases the accelerator.
-  static auto* const accelerator =
-      new std::shared_ptr<const LocalVectorIndexAccelerator>();
-  return *accelerator;
-}
-
 } // namespace
-
-void setLocalVectorIndexAccelerator(
-    std::shared_ptr<const LocalVectorIndexAccelerator> accelerator) {
-  const std::lock_guard<std::mutex> lock(acceleratorMutex());
-  acceleratorSlot() = std::move(accelerator);
-}
-
-std::shared_ptr<const LocalVectorIndexAccelerator>
-localVectorIndexAccelerator() {
-  const std::lock_guard<std::mutex> lock(acceleratorMutex());
-  return acceleratorSlot();
-}
 
 void FaissLocalVectorIndex::build(
     VectorIndexKind kind,
@@ -230,7 +199,8 @@ void FaissLocalVectorIndex::build(
     const LocalVectorIndexOptions& options,
     const Embeddings& embeddings,
     std::span<const int64_t> ids,
-    folly::FunctionRef<void(std::string_view)> write) {
+    folly::FunctionRef<void(std::string_view)> write,
+    const LocalVectorIndexAccelerator* accelerator) {
   VELOX_CHECK_EQ(ids.size(), embeddings.size());
   VELOX_USER_CHECK(
       std::find(ids.begin(), ids.end(), kPaddingId) == ids.end(),
@@ -245,14 +215,8 @@ void FaissLocalVectorIndex::build(
           options,
           embeddings.size(),
           embeddings.dimension());
-      const auto accelerator = localVectorIndexAccelerator();
       if (accelerator == nullptr ||
           !accelerator->build(kind, *index, embeddings, ids)) {
-        // A CAGRA graph is built by NN-descent on the GPU and stored as an
-        // IndexHNSWCagra. There is no CPU build of it.
-        VELOX_USER_CHECK(
-            kind != VectorIndexKind::kCagra,
-            "A CAGRA local vector index is built on the GPU");
         index->train(embeddings.size(), embeddings.data());
         index->add_with_ids(embeddings.size(), embeddings.data(), ids.data());
       }
@@ -441,7 +405,8 @@ int64_t FaissLocalVectorIndex::size(std::string_view bytes) {
 FaissLocalVectorIndex::FaissLocalVectorIndex(
     std::string_view bytes,
     VectorIndexMetric metric,
-    const LocalVectorIndexOptions& searchOptions) {
+    const LocalVectorIndexOptions& searchOptions,
+    const LocalVectorIndexAccelerator* accelerator) {
   VELOX_CHECK(
       !searchOptions.nlist.has_value(),
       "Local vector index search options may not set nlist");
@@ -485,7 +450,7 @@ FaissLocalVectorIndex::FaissLocalVectorIndex(
     dynamic_cast<faiss::IndexHNSW*>(index)->hnsw.efSearch =
         *searchOptions.efSearch;
   }
-  if (const auto accelerator = localVectorIndexAccelerator()) {
+  if (accelerator != nullptr) {
     accelerated_ = accelerator->load(kind_, *index_);
   }
 }
@@ -516,11 +481,11 @@ void FaissLocalVectorIndex::search(
       "Query embedding length must match the vector index's");
   VELOX_CHECK_EQ(ids.size(), queries.size() * k);
   VELOX_CHECK_EQ(scores.size(), queries.size() * k);
+  FaissThreads singleThreaded{1};
   if (accelerated_ != nullptr &&
       accelerated_->search(queries, k, ids, scores)) {
     return;
   }
-  FaissThreads singleThreaded{1};
   const auto* ivf = dynamic_cast<const faiss::IndexIVF*>(index_.get());
   if (ivf == nullptr) {
     index_->search(
@@ -558,29 +523,38 @@ namespace {
 
 class FaissReader : public LocalVectorIndexReader {
  public:
-  FaissReader(VectorIndexMetric metric, LocalVectorIndexOptions searchOptions)
-      : metric_{metric}, searchOptions_{std::move(searchOptions)} {}
+  FaissReader(
+      VectorIndexMetric metric,
+      LocalVectorIndexOptions searchOptions,
+      std::shared_ptr<const LocalVectorIndexAccelerator> accelerator)
+      : metric_{metric},
+        searchOptions_{std::move(searchOptions)},
+        accelerator_{std::move(accelerator)} {}
 
   std::unique_ptr<LocalVectorIndex> open(
       std::string_view bytes) const override {
     return std::make_unique<FaissLocalVectorIndex>(
-        bytes, metric_, searchOptions_);
+        bytes, metric_, searchOptions_, accelerator_.get());
   }
 
  private:
   const VectorIndexMetric metric_;
   const LocalVectorIndexOptions searchOptions_;
+  const std::shared_ptr<const LocalVectorIndexAccelerator> accelerator_;
 };
 
 class FaissFormat : public LocalVectorIndexFormat {
  public:
   std::unique_ptr<LocalVectorIndexReader> makeReader(
       VectorIndexMetric metric,
-      const LocalVectorIndex::SearchOptions& searchOptions) const override {
+      const LocalVectorIndex::SearchOptions& searchOptions,
+      std::shared_ptr<const LocalVectorIndexAccelerator> accelerator)
+      const override {
     return std::make_unique<FaissReader>(
         metric,
         LocalVectorIndexOptions::parseSearch(
-            {searchOptions.begin(), searchOptions.end()}));
+            {searchOptions.begin(), searchOptions.end()}),
+        std::move(accelerator));
   }
 };
 
