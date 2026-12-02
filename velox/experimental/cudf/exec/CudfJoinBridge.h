@@ -26,7 +26,6 @@
 #include <cudf/types.hpp>
 
 #include <memory>
-#include <utility>
 #include <vector>
 
 namespace facebook::velox::cudf_velox {
@@ -46,9 +45,10 @@ struct CudfJoinBuildResult {
 
 /// All build-side tables, batched when the build data exceeds cudf::size_type
 /// limits, paired with the hash join objects constructed from them.
-using CudfHashJoinBuildData = std::pair<
-    std::vector<std::shared_ptr<cudf::table>>,
-    std::vector<std::shared_ptr<cudf::hash_join>>>;
+struct CudfHashJoinBuildData {
+  std::vector<std::shared_ptr<cudf::table>> tables;
+  std::vector<std::shared_ptr<cudf::hash_join>> hashJoins;
+};
 
 /// The single concatenated build-side table.
 struct CudfNestedLoopJoinBuildData {
