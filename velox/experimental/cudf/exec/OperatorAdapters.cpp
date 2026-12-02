@@ -185,8 +185,10 @@ std::optional<std::string> tableScanCannotReadReason(
     const exec::Operator* op,
     const core::TableScanNode& tableScanNode) {
   const auto& connectorId = tableScanNode.tableHandle()->connectorId();
-  const auto scanConnector =
-      velox::connector::ConnectorRegistry::tryGet(connectorId);
+  // The query-scoped lookup, which is the one TableScan uses: a query may
+  // override the catalog's connector.
+  const auto scanConnector = velox::connector::ConnectorRegistry::tryGet(
+      *op->operatorCtx()->task()->queryCtx(), connectorId);
   if (!std::dynamic_pointer_cast<connector::hive::CudfHiveConnector>(
           scanConnector) &&
       !std::dynamic_pointer_cast<

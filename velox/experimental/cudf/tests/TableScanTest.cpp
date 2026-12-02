@@ -783,6 +783,59 @@ TEST_F(TableScanTest, scanFollowsQueryCudfEnabledEndToEnd) {
       /*expectCudfScan=*/false);
 }
 
+// A query may override a catalog with a connector of its own, and TableScan
+// reads through that override. The adapter has to ask the same connector, or
+// it compiles a GPU scan that the query's CPU connector does not produce.
+TEST_F(TableScanTest, queryScopedConnectorEligibility) {
+  const auto rowType = ROW("c0", BIGINT());
+  const auto data = makeRowVector({"c0"}, {makeFlatVector<int64_t>({1, 2, 3})});
+
+  // A CPU Hive connector under the cuDF catalog's id, for this query only.
+  auto queryRegistry = facebook::velox::connector::ConnectorRegistry::create(
+      &facebook::velox::connector::ConnectorRegistry::global());
+  queryRegistry->insert(
+      kCudfHiveConnectorId,
+      facebook::velox::connector::hive::HiveConnectorFactory().newConnector(
+          kCudfHiveConnectorId,
+          std::make_shared<config::ConfigBase>(
+              std::unordered_map<std::string, std::string>{}),
+          ioExecutor_.get()));
+  auto queryCtx =
+      core::QueryCtx::Builder()
+          .executor(executor_.get())
+          .pool(memory::memoryManager()->addRootPool("queryScopedConnector"))
+          .queryId("queryScopedConnector")
+          .build();
+  queryCtx->setRegistry(
+      facebook::velox::connector::ConnectorRegistry::kRegistryKey,
+      queryRegistry);
+
+  core::PlanNodeId scanNodeId;
+  const auto plan = PlanBuilder(pool_.get())
+                        .startTableScan()
+                        .connectorId(kCudfHiveConnectorId)
+                        .outputType(rowType)
+                        .dataColumns(rowType)
+                        .assignments(
+                            facebook::velox::exec::test::HiveConnectorTestBase::
+                                allRegularColumns(rowType))
+                        .endTableScan()
+                        .capturePlanNodeId(scanNodeId)
+                        .planNode();
+
+  // A file no earlier scan read; see wasCudfDataSourceUsed().
+  const auto filePath = TempFilePath::create();
+  writeToFile(filePath->getPath(), data);
+
+  std::shared_ptr<Task> task;
+  const auto actual = AssertQueryBuilder(plan)
+                          .queryCtx(queryCtx)
+                          .splits(makeCudfHiveConnectorSplits({filePath}))
+                          .copyResults(pool(), task);
+  assertEqualResults({data}, {actual});
+  EXPECT_FALSE(wasCudfScanUsed(task, scanNodeId));
+}
+
 // A query that turns cuDF off in the query config alone leaves its operators
 // on the CPU, while the connector still reads its catalog's process-wide
 // default. A scan the connector would read on the GPU fails the query with a
