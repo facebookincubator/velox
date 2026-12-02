@@ -319,7 +319,10 @@ Minus one, the default, keeps the session's precedence: a positive
 and a positive ``rpc.ratelimiter.max_limit`` (default 200) replaces
 ``configuredCeiling()``. With ``rpc.ratelimiter.tighten_limit`` set to true,
 ``max_limit`` can only lower ``configuredCeiling()`` instead of replacing it:
-the smaller of the two applies.
+the smaller of the two applies. Unless the session sets ``min_limit``, the floor
+is then at most the ceiling times ``rpc.ratelimiter.decrease_factor``, so the
+first overload can still lower the limit of a function that declares a ceiling
+below the default floor. A floor the session sets stays as given.
 ``hard_limit`` of zero or more lets the function's bounds win, since session
 properties apply to every function in the query while a function declares
 bounds for its own backend, and ``max_limit`` no longer applies. A positive

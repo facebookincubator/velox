@@ -175,8 +175,7 @@ DictionaryVectorPtr<EvalType<T>> VectorMaker::dictionaryVector(
   BufferPtr indices = AlignedBuffer::allocate<int32_t>(data.size(), pool_);
   auto rawIndices = indices->asMutable<int32_t>();
 
-  BufferPtr nulls =
-      AlignedBuffer::allocate<bool>(data.size(), pool_, bits::kNotNull);
+  BufferPtr nulls = allocateNulls(data.size(), pool_);
   auto rawNulls = nulls->asMutable<uint64_t>();
 
   vector_size_t nullCount = 0;

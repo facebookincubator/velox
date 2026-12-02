@@ -19,7 +19,6 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
-#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -302,14 +301,16 @@ TEST_F(SharedDictionaryBuilderTest, lookupWithFileScopeExternalDictionary) {
   const std::array<int32_t, 4> alphabet{7, 11, 13, 17};
   struct Scenario {
     std::vector<int32_t> values;
-    std::optional<std::vector<uint32_t>> expectedIndices;
+    std::vector<uint32_t> expectedIndices;
+    // Empty when every value is in the dictionary.
+    std::vector<int> expectedInDictionary;
   };
 
   const std::vector<Scenario> scenarios{
-      {{7, 11, 13, 17}, std::vector<uint32_t>{0, 1, 2, 3}},
-      {{13, 7, 17, 11, 13, 7}, std::vector<uint32_t>{2, 0, 3, 1, 2, 0}},
-      {{}, std::vector<uint32_t>{}},
-      {{13, 99}, std::nullopt},
+      {{7, 11, 13, 17}, {0, 1, 2, 3}, {}},
+      {{13, 7, 17, 11, 13, 7}, {2, 0, 3, 1, 2, 0}, {}},
+      {{}, {}, {}},
+      {{13, 99}, {2}, {1, 0}},
   };
 
   for (auto i = 0; i < scenarios.size(); ++i) {
@@ -322,18 +323,12 @@ TEST_F(SharedDictionaryBuilderTest, lookupWithFileScopeExternalDictionary) {
         /*dictionaryId=*/7,
         pool_.get()};
 
-    if (!scenario.expectedIndices.has_value()) {
-      NIMBLE_ASSERT_USER_THROW(
-          builder.lookup(scenario.values),
-          "File shared dictionary 7 does not contain value 99.");
-      EXPECT_EQ(
-          toVector(builder.alphabet()), (std::vector<int32_t>{7, 11, 13, 17}));
-      continue;
-    }
-
     const auto mapping = builder.lookup(scenario.values);
+    EXPECT_EQ(toIndexVector(mapping.indices()), scenario.expectedIndices);
     EXPECT_EQ(
-        toIndexVector(mapping.indices()), scenario.expectedIndices.value());
+        std::vector<int>(
+            mapping.inDictionary().begin(), mapping.inDictionary().end()),
+        scenario.expectedInDictionary);
     EXPECT_EQ(mapping.newEntryCount(), 0);
     EXPECT_EQ(
         toVector(builder.alphabet()), (std::vector<int32_t>{7, 11, 13, 17}));
@@ -344,14 +339,16 @@ TEST_F(SharedDictionaryBuilderTest, lookupWithExternalDictionary) {
   const std::array<int32_t, 4> alphabet{7, 11, 13, 17};
   struct Scenario {
     std::vector<int32_t> values;
-    std::optional<std::vector<uint32_t>> expectedIndices;
+    std::vector<uint32_t> expectedIndices;
+    // Empty when every value is in the dictionary.
+    std::vector<int> expectedInDictionary;
   };
 
   const std::vector<Scenario> scenarios{
-      {{7, 11, 13, 17}, std::vector<uint32_t>{0, 1, 2, 3}},
-      {{13, 7, 17, 11, 13, 7}, std::vector<uint32_t>{2, 0, 3, 1, 2, 0}},
-      {{}, std::vector<uint32_t>{}},
-      {{13, 99}, std::nullopt},
+      {{7, 11, 13, 17}, {0, 1, 2, 3}, {}},
+      {{13, 7, 17, 11, 13, 7}, {2, 0, 3, 1, 2, 0}, {}},
+      {{}, {}, {}},
+      {{13, 99}, {2}, {1, 0}},
   };
 
   for (auto i = 0; i < scenarios.size(); ++i) {
@@ -364,18 +361,12 @@ TEST_F(SharedDictionaryBuilderTest, lookupWithExternalDictionary) {
         /*dictionaryId=*/7,
         pool_.get()};
 
-    if (!scenario.expectedIndices.has_value()) {
-      NIMBLE_ASSERT_USER_THROW(
-          builder.lookup(scenario.values),
-          "External shared dictionary 7 does not contain value 99.");
-      EXPECT_EQ(
-          toVector(builder.alphabet()), (std::vector<int32_t>{7, 11, 13, 17}));
-      continue;
-    }
-
     const auto mapping = builder.lookup(scenario.values);
+    EXPECT_EQ(toIndexVector(mapping.indices()), scenario.expectedIndices);
     EXPECT_EQ(
-        toIndexVector(mapping.indices()), scenario.expectedIndices.value());
+        std::vector<int>(
+            mapping.inDictionary().begin(), mapping.inDictionary().end()),
+        scenario.expectedInDictionary);
     EXPECT_EQ(mapping.newEntryCount(), 0);
     EXPECT_EQ(
         toVector(builder.alphabet()), (std::vector<int32_t>{7, 11, 13, 17}));
@@ -580,7 +571,7 @@ TEST_F(SharedDictionaryBuilderTest, reset) {
       (std::vector<int16_t>{8, 4}));
 }
 
-TEST_F(SharedDictionaryBuilderTest, externalBuilderRejectsMissingValue) {
+TEST_F(SharedDictionaryBuilderTest, externalBuilderFlagsMissingValue) {
   const std::array<int32_t, 3> alphabet{7, 11, 13};
   const std::span<const int32_t> alphabetSpan{alphabet};
   ExternalSharedDictionaryBuilder<int32_t> fileScopeBuilder{
@@ -619,8 +610,14 @@ TEST_F(SharedDictionaryBuilderTest, externalBuilderRejectsMissingValue) {
         std::vector<uint32_t>(
             mapping.indices().begin(), mapping.indices().end()),
         (std::vector<uint32_t>{2, 0, 1}));
-    NIMBLE_ASSERT_USER_THROW(
-        builderCase.builder->lookup(missing), "does not contain value 17.");
+    EXPECT_TRUE(mapping.inDictionary().empty());
+    const auto missingMapping = builderCase.builder->lookup(missing);
+    EXPECT_TRUE(missingMapping.indices().empty());
+    EXPECT_EQ(
+        std::vector<int>(
+            missingMapping.inDictionary().begin(),
+            missingMapping.inDictionary().end()),
+        (std::vector<int>{0}));
   }
 
   EXPECT_EQ(
@@ -633,6 +630,67 @@ TEST_F(SharedDictionaryBuilderTest, externalBuilderRejectsMissingValue) {
       std::vector<int32_t>(
           externalBuilder.alphabet().begin(), externalBuilder.alphabet().end()),
       (std::vector<int32_t>{7, 11, 13}));
+}
+
+TEST_F(SharedDictionaryBuilderTest, externalLookupFlagsMisses) {
+  // A pruned dictionary of the values 7 and 11.
+  const std::array<int32_t, 2> alphabet{7, 11};
+  ExternalSharedDictionaryBuilder<int32_t> builder{
+      SharedDictionaryScope::File,
+      std::span<const int32_t>{alphabet},
+      /*dictionaryId=*/0,
+      pool_.get()};
+  const auto toFlags = [](std::span<const bool> flags) {
+    return std::vector<int>(flags.begin(), flags.end());
+  };
+  {
+    SCOPED_TRACE("no misses");
+    const auto mapping = builder.lookup(std::array<int32_t, 3>{11, 7, 11});
+    EXPECT_TRUE(mapping.inDictionary().empty());
+    EXPECT_EQ(
+        toIndexVector(mapping.indices()), (std::vector<uint32_t>{1, 0, 1}));
+  }
+  {
+    SCOPED_TRACE("misses after hits");
+    const auto mapping = builder.lookup(std::array<int32_t, 4>{11, 7, 3, 11});
+    EXPECT_EQ(toFlags(mapping.inDictionary()), (std::vector<int>{1, 1, 0, 1}));
+    EXPECT_EQ(
+        toIndexVector(mapping.indices()), (std::vector<uint32_t>{1, 0, 1}));
+  }
+  {
+    SCOPED_TRACE("first value misses");
+    const auto mapping = builder.lookup(std::array<int32_t, 3>{3, 7, 5});
+    EXPECT_EQ(toFlags(mapping.inDictionary()), (std::vector<int>{0, 1, 0}));
+    EXPECT_EQ(toIndexVector(mapping.indices()), (std::vector<uint32_t>{0}));
+  }
+  {
+    SCOPED_TRACE("every value misses");
+    const auto mapping = builder.lookup(std::array<int32_t, 2>{3, 5});
+    EXPECT_EQ(toFlags(mapping.inDictionary()), (std::vector<int>{0, 0}));
+    EXPECT_TRUE(mapping.indices().empty());
+  }
+  {
+    SCOPED_TRACE("no values");
+    const auto mapping = builder.lookup(std::span<const int32_t>{});
+    EXPECT_TRUE(mapping.inDictionary().empty());
+    EXPECT_TRUE(mapping.indices().empty());
+  }
+}
+
+TEST_F(SharedDictionaryBuilderTest, externalLookupFlagsMissingStrings) {
+  const std::array<std::string_view, 2> alphabet{"us", "ca"};
+  ExternalSharedDictionaryBuilder<std::string_view> builder{
+      SharedDictionaryScope::External,
+      std::span<const std::string_view>{alphabet},
+      /*dictionaryId=*/3,
+      pool_.get()};
+  const auto mapping =
+      builder.lookup(std::array<std::string_view, 3>{"ca", "mx", "us"});
+  EXPECT_EQ(
+      std::vector<int>(
+          mapping.inDictionary().begin(), mapping.inDictionary().end()),
+      (std::vector<int>{1, 0, 1}));
+  EXPECT_EQ(toIndexVector(mapping.indices()), (std::vector<uint32_t>{1, 0}));
 }
 
 TEST_F(SharedDictionaryBuilderTest, externalBuilderLookupDoesNotGrowAlphabet) {

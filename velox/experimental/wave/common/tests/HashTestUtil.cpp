@@ -168,6 +168,7 @@ void setupGpuTable(
   auto allocator = reinterpret_cast<HashPartitionAllocator*>(table->allocators);
   new (allocator) HashPartitionAllocator(
       data, maxRows * rowSize, maxRows * rowSize, rowSize);
+  memset(data, 0, allocator->ranges[0].firstRowOffset);
   table->partitionMask = 0;
   memset(table->buckets, 0, sizeof(GpuBucketMembers) * (table->sizeMask + 1));
 }

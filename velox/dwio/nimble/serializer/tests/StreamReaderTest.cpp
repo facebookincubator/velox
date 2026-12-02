@@ -141,6 +141,8 @@ class StreamReaderTest : public ::testing::Test {
     Buffer buffer{*pool_};
     const auto encoded = SharedDictionaryEncoding<T>::encode(
         indices,
+        /*inDictionary=*/{},
+        /*exceptions=*/{},
         [](DataType dataType) {
           const ManualEncodingSelectionPolicyFactory factory{
               {{EncodingType::Trivial, 1.0}}, std::nullopt};
@@ -3439,6 +3441,248 @@ TEST_F(StreamReaderTest, readsSelectedSlidingWindowArrays) {
         ::testing::ElementsAre(
             NullableArray{{10, 11, 12}}, NullableArray{{13}}));
     EXPECT_EQ(output->as<velox::ArrayVector>()->elements()->size(), 4);
+  }
+}
+
+// The index projector fills one output stripe by stripe, so the rows of a
+// stripe go after the rows and elements of the stripes before it.
+TEST_F(StreamReaderTest, readsSelectedSlidingWindowArraysAcrossStripes) {
+  const auto type = std::make_shared<const SlidingWindowArrayType>(
+      StreamDescriptor{0, ScalarKind::UInt32},
+      StreamDescriptor{1, ScalarKind::UInt32},
+      std::make_shared<const ScalarType>(
+          StreamDescriptor{2, ScalarKind::Int64}));
+  // The first stripe holds the rows [1, 2] and [2, 3].
+  const auto firstOffsets =
+      encodeNullableChunk<uint32_t>({0, 1}, EncodingType::Trivial);
+  const auto firstLengths = encodeChunk<uint32_t>(
+      std::array<uint32_t, 2>{2, 2}, EncodingType::Trivial);
+  const auto firstElements = encodeChunk<int64_t>(
+      std::array<int64_t, 3>{1, 2, 3}, EncodingType::Trivial);
+  // The second stripe holds the rows [7, 8], null, [] and [8]. Its window
+  // starts count from 0 again.
+  const auto secondOffsets = encodeNullableChunk<uint32_t>(
+      {0, std::nullopt, 0, 1}, EncodingType::Trivial);
+  const auto secondLengths = encodeChunk<uint32_t>(
+      std::array<uint32_t, 3>{2, 0, 1}, EncodingType::Trivial);
+  const auto secondElements =
+      encodeChunk<int64_t>(std::array<int64_t, 2>{7, 8}, EncodingType::Trivial);
+  StreamReader reader{type, pool_.get(), /*options=*/{}};
+  auto output =
+      velox::BaseVector::create(velox::ARRAY(velox::BIGINT()), 5, pool_.get());
+
+  const std::array<std::string_view, 3> firstStreams{
+      firstOffsets, firstLengths, firstElements};
+  reader.setStreams(
+      firstStreams,
+      /*streamBufferHolders=*/{},
+      /*alphabets=*/{},
+      /*options=*/{});
+  runRead(
+      reader,
+      std::array<RowRange, 1>{{{0, 2}}},
+      /*outputOffset=*/0,
+      output);
+  // Skips the null row 1 of the second stripe.
+  const std::array<std::string_view, 3> secondStreams{
+      secondOffsets, secondLengths, secondElements};
+  reader.setStreams(
+      secondStreams,
+      /*streamBufferHolders=*/{},
+      /*alphabets=*/{},
+      /*options=*/{});
+  runRead(
+      reader,
+      std::array<RowRange, 2>{{{0, 1}, {2, 4}}},
+      /*outputOffset=*/2,
+      output);
+
+  using NullableArray = std::optional<std::vector<int64_t>>;
+  EXPECT_THAT(
+      readArrays(output, /*offset=*/0, /*count=*/5),
+      ::testing::ElementsAre(
+          NullableArray{{1, 2}},
+          NullableArray{{2, 3}},
+          NullableArray{{7, 8}},
+          NullableArray{std::vector<int64_t>{}},
+          NullableArray{{8}}));
+  EXPECT_EQ(output->as<velox::ArrayVector>()->elements()->size(), 5);
+}
+
+// A selection of only null and empty rows reads no elements.
+TEST_F(StreamReaderTest, readsSelectedSlidingWindowArraysWithoutElements) {
+  // Rows 0 to 3 are [10, 11], [], null and [12].
+  const auto offsets = encodeNullableChunk<uint32_t>(
+      {0, 0, std::nullopt, 2}, EncodingType::Trivial);
+  const auto lengths = encodeChunk<uint32_t>(
+      std::array<uint32_t, 3>{2, 0, 1}, EncodingType::Trivial);
+  const auto elements = encodeChunk<int64_t>(
+      std::array<int64_t, 3>{10, 11, 12}, EncodingType::Trivial);
+  const auto type = std::make_shared<const SlidingWindowArrayType>(
+      StreamDescriptor{0, ScalarKind::UInt32},
+      StreamDescriptor{1, ScalarKind::UInt32},
+      std::make_shared<const ScalarType>(
+          StreamDescriptor{2, ScalarKind::Int64}));
+  StreamReader reader{type, pool_.get(), /*options=*/{}};
+  const std::array<std::string_view, 3> streams{offsets, lengths, elements};
+  auto output =
+      velox::BaseVector::create(velox::ARRAY(velox::BIGINT()), 2, pool_.get());
+
+  runRead(
+      reader,
+      streams,
+      std::array<RowRange, 1>{{{1, 3}}},
+      /*outputOffset=*/0,
+      output);
+
+  using NullableArray = std::optional<std::vector<int64_t>>;
+  EXPECT_THAT(
+      readArrays(output, /*offset=*/0, /*count=*/2),
+      ::testing::ElementsAre(
+          NullableArray{std::vector<int64_t>{}}, NullableArray{std::nullopt}));
+  EXPECT_EQ(output->as<velox::ArrayVector>()->elements()->size(), 0);
+}
+
+// Sequential reads keep the tail of the last batch, so a row can start inside
+// it. A skip passes over windows without reading their elements.
+TEST_F(StreamReaderTest, readsSequentialSlidingWindowArrays) {
+  // Rows 0 to 7 are [10, 11, 12], [11, 12, 13], null, [], [12, 13, 14],
+  // [14, 15], [15] and [16, 17] over one elements stream. The empty row 3
+  // keeps the window start of row 1, as the writer stores it.
+  const auto offsets = encodeNullableChunk<uint32_t>(
+      {0, 1, std::nullopt, 1, 2, 4, 5, 6}, EncodingType::Trivial);
+  const auto lengths = encodeChunk<uint32_t>(
+      std::array<uint32_t, 7>{3, 3, 0, 3, 2, 1, 2}, EncodingType::Trivial);
+  const auto elements = encodeChunk<int64_t>(
+      std::array<int64_t, 8>{10, 11, 12, 13, 14, 15, 16, 17},
+      EncodingType::Trivial);
+  const auto type = std::make_shared<const SlidingWindowArrayType>(
+      StreamDescriptor{0, ScalarKind::UInt32},
+      StreamDescriptor{1, ScalarKind::UInt32},
+      std::make_shared<const ScalarType>(
+          StreamDescriptor{2, ScalarKind::Int64}));
+  StreamReader reader{type, pool_.get(), /*options=*/{}};
+  const std::array<std::string_view, 3> streams{offsets, lengths, elements};
+  using NullableArray = std::optional<std::vector<int64_t>>;
+  velox::VectorPtr output;
+
+  reader.setStreams(
+      streams, /*streamBufferHolders=*/{}, /*alphabets=*/{}, /*options=*/{});
+  folly::coro::blockingWait(reader.co_next(2, output));
+  EXPECT_THAT(
+      readArrays(output, /*offset=*/0, /*count=*/2),
+      ::testing::ElementsAre(
+          NullableArray{{10, 11, 12}}, NullableArray{{11, 12, 13}}));
+  // The two rows share the elements [10, 11, 12, 13].
+  EXPECT_EQ(output->as<velox::ArrayVector>()->elements()->size(), 4);
+
+  // Row 4 starts inside the window of row 1, which the last batch read.
+  folly::coro::blockingWait(reader.co_next(3, output));
+  EXPECT_THAT(
+      readArrays(output, /*offset=*/0, /*count=*/3),
+      ::testing::ElementsAre(
+          NullableArray{std::nullopt},
+          NullableArray{std::vector<int64_t>{}},
+          NullableArray{{12, 13, 14}}));
+
+  // Skipping rows 5 and 6 leaves element 15 unread, so the next batch skips
+  // it in the elements stream.
+  folly::coro::blockingWait(reader.co_skip(2));
+  folly::coro::blockingWait(reader.co_next(1, output));
+  EXPECT_THAT(
+      readArrays(output, /*offset=*/0, /*count=*/1),
+      ::testing::ElementsAre(NullableArray{{16, 17}}));
+
+  // Binding the stripe again rewinds the reader, tail included.
+  reader.setStreams(
+      streams, /*streamBufferHolders=*/{}, /*alphabets=*/{}, /*options=*/{});
+  folly::coro::blockingWait(reader.co_skip(1));
+  folly::coro::blockingWait(reader.co_next(7, output));
+  EXPECT_THAT(
+      readArrays(output, /*offset=*/0, /*count=*/7),
+      ::testing::ElementsAre(
+          NullableArray{{11, 12, 13}},
+          NullableArray{std::nullopt},
+          NullableArray{std::vector<int64_t>{}},
+          NullableArray{{12, 13, 14}},
+          NullableArray{{14, 15}},
+          NullableArray{{15}},
+          NullableArray{{16, 17}}));
+}
+
+// String elements longer than the inline size of a StringView live in string
+// buffers. A row that starts in the tail of the last batch reads them from
+// the tail.
+TEST_F(StreamReaderTest, readsSlidingWindowArraysWithStringElements) {
+  // Rows 0 to 2 are [a, b], [b, c] and [c, d] over one elements stream, where
+  // each letter stands for a 16-character string.
+  const std::array<std::string, 4> values{
+      std::string(16, 'a'),
+      std::string(16, 'b'),
+      std::string(16, 'c'),
+      std::string(16, 'd'),
+  };
+  const auto offsets =
+      encodeNullableChunk<uint32_t>({0, 1, 2}, EncodingType::Trivial);
+  const auto lengths = encodeChunk<uint32_t>(
+      std::array<uint32_t, 3>{2, 2, 2}, EncodingType::Trivial);
+  const auto elements = encodeChunk<std::string_view>(
+      std::array<std::string_view, 4>{
+          values[0], values[1], values[2], values[3]},
+      EncodingType::Trivial);
+  const auto type = std::make_shared<const SlidingWindowArrayType>(
+      StreamDescriptor{0, ScalarKind::UInt32},
+      StreamDescriptor{1, ScalarKind::UInt32},
+      std::make_shared<const ScalarType>(
+          StreamDescriptor{2, ScalarKind::String}));
+  const std::array<std::string_view, 3> streams{offsets, lengths, elements};
+  const auto readStringArrays = [](const velox::VectorPtr& output) {
+    const auto* arrays = output->as<velox::ArrayVector>();
+    NIMBLE_CHECK_NOT_NULL(arrays);
+    const auto* strings = arrays->elements()->asFlatVector<velox::StringView>();
+    NIMBLE_CHECK_NOT_NULL(strings);
+    std::vector<std::vector<std::string>> result;
+    for (velox::vector_size_t row{0}; row < arrays->size(); ++row) {
+      std::vector<std::string> array;
+      for (velox::vector_size_t i{0}; i < arrays->sizeAt(row); ++i) {
+        array.push_back(strings->valueAt(arrays->offsetAt(row) + i).str());
+      }
+      result.push_back(std::move(array));
+    }
+    return result;
+  };
+  using Strings = std::vector<std::string>;
+
+  {
+    // Row 2 starts in the tail of the first batch.
+    StreamReader reader{type, pool_.get(), /*options=*/{}};
+    reader.setStreams(
+        streams, /*streamBufferHolders=*/{}, /*alphabets=*/{}, /*options=*/{});
+    velox::VectorPtr output;
+    folly::coro::blockingWait(reader.co_next(2, output));
+    EXPECT_THAT(
+        readStringArrays(output),
+        ::testing::ElementsAre(
+            Strings{values[0], values[1]}, Strings{values[1], values[2]}));
+    folly::coro::blockingWait(reader.co_next(1, output));
+    EXPECT_THAT(
+        readStringArrays(output),
+        ::testing::ElementsAre(Strings{values[2], values[3]}));
+  }
+  {
+    StreamReader reader{type, pool_.get(), /*options=*/{}};
+    auto output = velox::BaseVector::create(
+        velox::ARRAY(velox::VARCHAR()), 2, pool_.get());
+    runRead(
+        reader,
+        streams,
+        std::array<RowRange, 2>{{{0, 1}, {2, 3}}},
+        /*outputOffset=*/0,
+        output);
+    EXPECT_THAT(
+        readStringArrays(output),
+        ::testing::ElementsAre(
+            Strings{values[0], values[1]}, Strings{values[2], values[3]}));
   }
 }
 

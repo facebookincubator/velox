@@ -15,8 +15,9 @@
  */
 #pragma once
 
-#include <span>
+#include <folly/container/F14Map.h>
 
+#include "velox/common/EnumDeclare.h"
 #include "velox/core/ExpressionEvaluator.h"
 #include "velox/core/Expressions.h"
 #include "velox/core/ITypedExpr.h"
@@ -25,17 +26,19 @@
 
 namespace facebook::velox::exec {
 
-/// Language-specific translator of generic expressions into subfield filters.
-/// Default language is Presto. A different language can be supported by
-/// registering language-specific implementation using 'registerParser' API.
+/// Converts predicates of a Boolean expression into subfield filters. The
+/// predicates recognized depend on the SQL dialect, which names functions
+/// differently. The parser for the dialect in use must be registered with
+/// registerParser().
 class ExprToSubfieldFilterParser {
  public:
   virtual ~ExprToSubfieldFilterParser() = default;
 
-  /// Returns a parser provided to an earlier 'registerParser' call. Not thread
+  /// Returns the parser provided to the last 'registerParser' call. Not thread
   /// safe.
   static const std::shared_ptr<ExprToSubfieldFilterParser>& getInstance() {
-    VELOX_CHECK_NOT_NULL(parser_, "Parser is not registered");
+    VELOX_CHECK_NOT_NULL(
+        parser_, "No ExprToSubfieldFilterParser is registered.");
     return parser_;
   }
 
@@ -47,14 +50,30 @@ class ExprToSubfieldFilterParser {
     parser_ = std::move(parser);
   }
 
-  /// Analyzes a leaf expression to determine if it can be expressed as a
-  /// subfield filter. Supports Boolean field references in addition to the
-  /// calls handled by leafCallToSubfieldFilter().
-  std::optional<std::pair<common::Subfield, std::unique_ptr<common::Filter>>>
-  leafToSubfieldFilter(
+  /// Returns true if 'call' is the logical negation of its single input.
+  virtual bool isNegation(const core::CallTypedExpr& call) const = 0;
+
+  /// Returns 'k' if 'call' is 'rand() < k', which keeps each row with
+  /// probability 'k'. 'k' must be a constant; it is clamped to [0, 1].
+  /// NULL keeps no rows, so it is 0. NaN is greater than any other value, so it
+  /// is 1. Returns std::nullopt for any other call.
+  virtual std::optional<double> sampleRate(
+      const core::CallTypedExpr& call) const = 0;
+
+  /// Returns the subfield and filter that accept the same rows as 'expr', or as
+  /// NOT 'expr' if 'negated' is true. A row is accepted if the expression is
+  /// TRUE: NULL and FALSE are rejected. Returns std::nullopt if 'expr' is not a
+  /// predicate on a single column or subfield. It is possible that 'expr' can
+  /// be represented as subfield filter, but its negation cannot.
+  ///
+  /// @param evaluator Evaluates the constant operands of a predicate, such as
+  /// '21 * 2' in 'a = 21 * 2', to the values the filter compares with.
+  virtual std::optional<
+      std::pair<common::Subfield, std::unique_ptr<common::Filter>>>
+  toSubfieldFilter(
       const core::ITypedExpr& expr,
       core::ExpressionEvaluator* evaluator,
-      bool negated = false);
+      bool negated) const = 0;
 
   /// Given a boolean expression, breaks it up into conjuncts and sorts these
   /// into single-column comparisons with constants (filters), rand() <
@@ -72,7 +91,8 @@ class ExprToSubfieldFilterParser {
   /// NOT(x OR y) is converted to (NOT x) AND (NOT y).
   ///
   /// @param expr Boolean expression to break up.
-  /// @param evaluator Expression evaluator to use.
+  /// @param evaluator Evaluates the constant operands of a predicate, such as
+  /// '21 * 2' in 'a = 21 * 2', to the values the filter compares with.
   /// @param filters Mapping from a column or a subfield to comparison with
   /// constant.
   /// @param sampleRate Sample rate extracted from rand() < sampleRate
@@ -102,93 +122,102 @@ class ExprToSubfieldFilterParser {
       common::SubfieldFilters& filters,
       double& sampleRate);
 
-  /// Analyzes 'call' expression to determine if it can be expressed as a
-  /// subfield filter. Returns the subfield and filter if so. Otherwise, returns
-  /// std::nullopt. If 'negated' is true, considers the negation of 'call'
-  /// expressions (not(call)). It is possible that 'call' expression can be
-  /// represented as subfield filter, but its negation cannot.
-  virtual std::optional<
-      std::pair<common::Subfield, std::unique_ptr<common::Filter>>>
-  leafCallToSubfieldFilter(
-      const core::CallTypedExpr& call,
-      core::ExpressionEvaluator* evaluator,
-      bool negated = false) = 0;
-
- protected:
-  // Converts an expression into a subfield. Returns false if the expression
-  // is not a valid field expression.
-  static bool toSubfield(
-      const core::ITypedExpr* field,
-      common::Subfield& subfield);
-
-  // Creates a non-equal subfield filter against the given constant.
-  static std::unique_ptr<common::Filter> makeNotEqualFilter(
-      const core::TypedExprPtr& valueExpr,
-      core::ExpressionEvaluator* evaluator);
-
-  // Creates an equal subfield filter against the given constant.
-  static std::unique_ptr<common::Filter> makeEqualFilter(
-      const core::TypedExprPtr& valueExpr,
-      core::ExpressionEvaluator* evaluator);
-
-  // Creates a greater-than subfield filter against the given constant.
-  static std::unique_ptr<common::Filter> makeGreaterThanFilter(
-      const core::TypedExprPtr& lowerExpr,
-      core::ExpressionEvaluator* evaluator);
-
-  // Creates a less-than subfield filter against the given constant.
-  static std::unique_ptr<common::Filter> makeLessThanFilter(
-      const core::TypedExprPtr& upperExpr,
-      core::ExpressionEvaluator* evaluator);
-
-  // Creates a less-than-or-equal subfield filter against the given constant.
-  static std::unique_ptr<common::Filter> makeLessThanOrEqualFilter(
-      const core::TypedExprPtr& upperExpr,
-      core::ExpressionEvaluator* evaluator);
-
-  // Creates a greater-than-or-equal subfield filter against the given constant.
-  static std::unique_ptr<common::Filter> makeGreaterThanOrEqualFilter(
-      const core::TypedExprPtr& lowerExpr,
-      core::ExpressionEvaluator* evaluator);
-
-  // Creates an in subfield filter against the given vector.
-  static std::unique_ptr<common::Filter> makeInFilter(
-      const core::TypedExprPtr& expr,
-      core::ExpressionEvaluator* evaluator,
-      bool negated);
-
-  // Creates an in subfield filter from the varargs form
-  // `in(col, a, b, c, ...)` where 'valueExprs' are the list elements (each a
-  // constant of the column type). Counterpart to makeInFilter, which handles
-  // the `in(col, <constant array>)` form. Returns nullptr if an element is not
-  // constant-foldable. The caller guarantees the element type has a subfield
-  // IN filter.
-  static std::unique_ptr<common::Filter> makeVarargsInFilter(
-      std::span<const core::TypedExprPtr> valueExprs,
-      core::ExpressionEvaluator* evaluator,
-      bool negated);
-
-  // Creates a between subfield filter against the given lower and upper
-  // bounds.
-  static std::unique_ptr<common::Filter> makeBetweenFilter(
-      const core::TypedExprPtr& lowerExpr,
-      const core::TypedExprPtr& upperExpr,
-      core::ExpressionEvaluator* evaluator,
-      bool negated);
-
  private:
-  // Singleton parser instance.
   static std::shared_ptr<ExprToSubfieldFilterParser> parser_;
 };
 
-// Parser for Presto expressions.
-class PrestoExprToSubfieldFilterParser : public ExprToSubfieldFilterParser {
+/// Converts the predicates SQL dialects have in common: comparisons of a column
+/// or subfield with a constant, also through integral widening casts; between;
+/// in, with the values as a constant array or as arguments; null checks; and
+/// Boolean columns. Expects comparisons normalized with the constant on the
+/// right. A dialect configures it with the names of its functions; it is not
+/// registered by default.
+class DefaultSubfieldFilterParser : public ExprToSubfieldFilterParser {
  public:
+  /// Functions the parser recognizes, with the semantics it assumes. A dialect
+  /// maps a function to a kind only if the function has these semantics.
+  /// Comparisons, between and in take arguments of the same type and return
+  /// NULL if an argument is NULL. For floating point types, they treat NaN as
+  /// equal to NaN and greater than any other value.
+  enum class FunctionKind {
+    /// a = b.
+    kEqual,
+    /// a <> b.
+    kNotEqual,
+    /// a < b.
+    kLessThan,
+    /// a <= b.
+    kLessThanOrEqual,
+    /// a > b.
+    kGreaterThan,
+    /// a >= b.
+    kGreaterThanOrEqual,
+    /// a BETWEEN b AND c, which is b <= a AND a <= c.
+    kBetween,
+    /// a IN (b, c, ...), with the values as arguments or as a constant ARRAY.
+    /// Returns NULL if no value matches and one of the values is NULL.
+    kIn,
+    /// a IS NULL. Never returns NULL.
+    kIsNull,
+    /// a IS NOT NULL. Never returns NULL.
+    kIsNotNull,
+    /// NOT a. Returns NULL if 'a' is NULL.
+    kNot,
+    /// rand() returns a DOUBLE in [0, 1) chosen uniformly at random, so
+    /// rand() < NaN is always true. Calls with arguments are not interpreted.
+    kRand,
+  };
+
+  VELOX_DECLARE_EMBEDDED_ENUM_NAME(FunctionKind);
+
+  /// @param functions Maps a function name to the function it implements. The
+  /// parser does not recognize functions absent from the map.
+  explicit DefaultSubfieldFilterParser(
+      folly::F14FastMap<std::string, FunctionKind> functions)
+      : functions_{std::move(functions)} {}
+
+  bool isNegation(const core::CallTypedExpr& call) const override;
+
+  std::optional<double> sampleRate(
+      const core::CallTypedExpr& call) const override;
+
   std::optional<std::pair<common::Subfield, std::unique_ptr<common::Filter>>>
-  leafCallToSubfieldFilter(
+  toSubfieldFilter(
+      const core::ITypedExpr& expr,
+      core::ExpressionEvaluator* evaluator,
+      bool negated) const override;
+
+ protected:
+  // Converts a column or a field of a struct column into a subfield. Returns
+  // std::nullopt if 'field' is neither.
+  virtual std::optional<common::Subfield> toSubfield(
+      const core::ITypedExpr& field) const;
+
+ private:
+  // Returns the subfield and filter that accept the same rows as 'call', or as
+  // NOT 'call' if 'negated' is true. Returns std::nullopt if 'call' is not a
+  // recognized predicate on a single column or subfield.
+  std::optional<std::pair<common::Subfield, std::unique_ptr<common::Filter>>>
+  callToSubfieldFilter(
       const core::CallTypedExpr& call,
       core::ExpressionEvaluator* evaluator,
-      bool negated = false) override;
+      bool negated) const;
+
+  // Returns the kind of function 'call' calls, or std::nullopt if the parser
+  // does not recognize it.
+  std::optional<FunctionKind> functionKind(
+      const core::CallTypedExpr& call) const;
+
+  // Returns true if 'expr' is a call to a function of 'kind'.
+  bool is(const core::ITypedExpr& expr, FunctionKind kind) const;
+
+  // Maps a function name to its kind. Names absent from the map are not
+  // recognized.
+  folly::F14FastMap<std::string, FunctionKind> functions_;
 };
 
 } // namespace facebook::velox::exec
+
+VELOX_EMBEDDED_ENUM_FORMATTER(
+    facebook::velox::exec::DefaultSubfieldFilterParser,
+    FunctionKind);

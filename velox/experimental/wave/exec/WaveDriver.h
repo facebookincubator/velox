@@ -251,6 +251,17 @@ class WaveDriver : public exec::SourceOperator {
   /// have to be at end before the aggregation is read.
   bool maybeWaitForPeers();
 
+  // Runs the pipelines from the last continuable one. Returns a result batch
+  // or nullptr if blocked or at end.
+  RowVectorPtr advancePipelines();
+
+  // Waits for the streams on device of the pipelines that end in a sink if
+  // the Task pipeline has state shared between WaveDrivers. A driver outside of
+  // getOutput() is not stopped by 'barrier_', so its kernels must not be
+  // running when another driver gets exclusive access to, e.g., rehash a shared
+  // hash table.
+  void waitForKernelsOnSharedState();
+
   // Carries out advance actions like rehashing tables or getting more memory.
   // Synchronizes with 'barrier_' if needed.
   void prepareAdvance(

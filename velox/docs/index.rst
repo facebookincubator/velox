@@ -9,6 +9,7 @@ Velox Documentation
     monthly-updates
     functions
     spark_functions
+    flink_functions
     functions/iceberg/functions
     functions/delta/functions
     configs
