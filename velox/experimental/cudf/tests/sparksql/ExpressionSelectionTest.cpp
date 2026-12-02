@@ -21,6 +21,7 @@
 #include "velox/experimental/cudf/expression/JitExpression.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
 #include "velox/experimental/cudf/expression/SparkFunctions.h"
+#include "velox/experimental/cudf/functions/GpuSfiExpression.h"
 #include "velox/experimental/cudf/tests/utils/ExpressionTestUtil.h"
 
 #include "velox/common/memory/Memory.h"
@@ -177,6 +178,37 @@ TEST_F(CudfSparkExpressionSelectionTest, isNullDialectRegistration) {
       check(prefix + "is_null", false);
     }
   }
+}
+
+// Each dialect's setup registers its own GPU simple functions, as it does its
+// cuDF functions. Spark's integral round and its divide are left to other
+// evaluators: Spark rounds to a negative scale and returns null for a zero
+// divisor, where the Presto structs GPU SFI compiles do neither.
+TEST_F(CudfSparkExpressionSelectionTest, gpuSfiDialectRegistration) {
+  const auto rowType = ROW({{"i", INTEGER()}, {"d", DOUBLE()}});
+  auto claimed = [&](const std::string& sql) {
+    return GpuSfiExpression::canEvaluate(optimizeTypedExpr(
+        sql,
+        rowType,
+        queryCtx_.get(),
+        execCtx_.get(),
+        {.parseIntegerAsBigint = false, .functionPrefix = ""}));
+  };
+
+  unregisterFunctions();
+  registerSparkFunctions("");
+  EXPECT_TRUE(claimed("add(i, i)"));
+  EXPECT_TRUE(claimed("round(d, 2)"));
+  EXPECT_FALSE(claimed("round(i, -3)"));
+  EXPECT_FALSE(claimed("divide(d, d)"));
+
+  unregisterFunctions();
+  registerPrestoFunctions("");
+  EXPECT_FALSE(claimed("add(i, i)"));
+  EXPECT_TRUE(claimed("round(i, -3)"));
+
+  unregisterFunctions();
+  EXPECT_FALSE(claimed("round(d, 2)"));
 }
 
 TEST_F(CudfSparkExpressionSelectionTest, signatureAllowsColumnArgsStartswith) {
