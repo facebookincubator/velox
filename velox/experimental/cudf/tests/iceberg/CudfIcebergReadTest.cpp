@@ -574,9 +574,9 @@ TEST_F(CudfIcebergReadTest, dataSourceFollowsQueryCudfEnabled) {
       std::make_shared<facebook::velox::connector::hive::HiveTableHandle>(
           kCudfIcebergConnectorId,
           "iceberg_table",
-          facebook::velox::common::SubfieldFilters{},
-          nullptr,
-          rowType);
+          /*subfieldFilters=*/facebook::velox::common::SubfieldFilters{},
+          /*remainingFilter=*/nullptr,
+          /*dataColumns=*/rowType);
   const auto assignments = makeAssignments(rowType, {});
 
   // Nothing set: the worker-level default, which this fixture leaves enabled.
