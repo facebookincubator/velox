@@ -7,7 +7,8 @@ Mathematical Functions
     Returns the absolute value of ``x``. When ``x`` is negative minimum
     value of integral type returns the same value as ``x`` following
     the behavior when Spark ANSI mode is disabled and throws exception
-    when Spark ANSI mode is enabled. ::
+    when Spark ANSI mode is enabled. The exception has the error code
+    ``SPARK:ARITHMETIC_OVERFLOW``. ::
 
         SELECT abs(-42); -- 42
         SELECT abs(3.14); -- 3.14
@@ -397,7 +398,7 @@ Mathematical Functions
 
     Null operands return null. With ``spark.ansi_enabled=false``, zero divisors
     return null; with ``spark.ansi_enabled=true``, they raise a division-by-zero
-    error. ::
+    error with the error code ``SPARK:REMAINDER_BY_ZERO``. ::
 
         SELECT pmod(-7, 3); -- 2
         SELECT pmod(-7, -3); -- -1
@@ -463,7 +464,8 @@ Mathematical Functions
     Returns the modulus (remainder) of ``n`` divided by ``m``. Corresponds to Spark's operator ``%``.
     Supported types are: TINYINT, SMALLINT, INTEGER, BIGINT, REAL and DOUBLE.
     When ``m`` is zero, returns NULL following the behavior when Spark ANSI mode
-    is disabled, and throws an exception when Spark ANSI mode is enabled.
+    is disabled, and throws an exception when Spark ANSI mode is enabled. The
+    exception has the error code ``SPARK:REMAINDER_BY_ZERO``.
 
 .. spark:function:: rint(x) -> double
 
@@ -482,8 +484,9 @@ Mathematical Functions
     Omitting ``d`` is equivalent to ``d = 0``. For integral inputs, nonnegative
     ``d`` returns ``x`` unchanged. Negative ``d`` rounds to a multiple of
     ``10^(-d)``, with halfway values rounded away from zero. Integral overflow
-    raises an error when ``spark.ansi_enabled`` is true; otherwise the result
-    wraps to the input type's two's-complement representation.
+    raises an error with the error code ``SPARK:ARITHMETIC_OVERFLOW`` when
+    ``spark.ansi_enabled`` is true; otherwise the result wraps to the input
+    type's two's-complement representation.
 
     Integral inputs accept every INTEGER scale, including a scale column.
     Column scales are a native extension: Spark 4.1 requires a foldable scale
@@ -583,9 +586,11 @@ Mathematical Functions
 
     Returns the negative of ``x``. Corresponds to Spark's operator ``-``.
     For integral inputs, negating the minimum value returns the same value when
-    Spark ANSI mode is disabled and throws an overflow exception when Spark
-    ANSI mode is enabled. For interval inputs (``interval day to second`` and
-    ``interval year to month``), overflow always throws an exception.
+    Spark ANSI mode is disabled and throws an overflow exception with the error
+    code ``SPARK:ARITHMETIC_OVERFLOW`` when Spark ANSI mode is enabled. For
+    interval inputs (``interval day to second`` and ``interval year to month``),
+    overflow always throws an exception with the error code
+    ``SPARK:INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION``.
 
 .. spark:function:: unhex(x) -> varbinary
 

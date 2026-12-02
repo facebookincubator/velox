@@ -51,7 +51,10 @@ TEST_F(PmodTest, int8) {
   EXPECT_EQ(-1, pmod<int8_t>(-1, INT8_MIN));
 
   setAnsi(true);
-  VELOX_ASSERT_THROW(pmod<int8_t>(1, 0), "Division by zero");
+  VELOX_ASSERT_USER_THROW_CODE(
+      pmod<int8_t>(1, 0),
+      spark_error_code::kRemainderByZero,
+      "Division by zero");
 }
 
 TEST_F(PmodTest, int16) {
@@ -65,7 +68,10 @@ TEST_F(PmodTest, int16) {
   EXPECT_EQ(-1, pmod<int16_t>(-1, INT16_MIN));
 
   setAnsi(true);
-  VELOX_ASSERT_THROW(pmod<int16_t>(1, 0), "Division by zero");
+  VELOX_ASSERT_USER_THROW_CODE(
+      pmod<int16_t>(1, 0),
+      spark_error_code::kRemainderByZero,
+      "Division by zero");
 }
 
 TEST_F(PmodTest, int32) {
@@ -80,7 +86,10 @@ TEST_F(PmodTest, int32) {
 
   setAnsi(true);
   EXPECT_EQ(INT32_MAX, pmod<int32_t>(-1, INT32_MIN));
-  VELOX_ASSERT_THROW(pmod<int32_t>(1, 0), "Division by zero");
+  VELOX_ASSERT_USER_THROW_CODE(
+      pmod<int32_t>(1, 0),
+      spark_error_code::kRemainderByZero,
+      "Division by zero");
   EXPECT_EQ(std::nullopt, pmod<int32_t>(std::nullopt, 0));
 }
 
@@ -96,7 +105,10 @@ TEST_F(PmodTest, int64) {
 
   setAnsi(true);
   EXPECT_EQ(INT64_MAX, pmod<int64_t>(-1, INT64_MIN));
-  VELOX_ASSERT_THROW(pmod<int64_t>(1, 0), "Division by zero");
+  VELOX_ASSERT_USER_THROW_CODE(
+      pmod<int64_t>(1, 0),
+      spark_error_code::kRemainderByZero,
+      "Division by zero");
 }
 
 TEST_F(PmodTest, float) {
@@ -114,7 +126,10 @@ TEST_F(PmodTest, float) {
   EXPECT_EQ(1, pmod<float>(1, -std::numeric_limits<float>::infinity()).value());
 
   setAnsi(true);
-  VELOX_ASSERT_THROW(pmod<float>(1, -0.0f), "Division by zero");
+  VELOX_ASSERT_USER_THROW_CODE(
+      pmod<float>(1, -0.0f),
+      spark_error_code::kRemainderByZero,
+      "Division by zero");
 }
 
 TEST_F(PmodTest, double) {
@@ -133,7 +148,10 @@ TEST_F(PmodTest, double) {
       1, pmod<double>(1, -std::numeric_limits<double>::infinity()).value());
 
   setAnsi(true);
-  VELOX_ASSERT_THROW(pmod<double>(1, -0.0), "Division by zero");
+  VELOX_ASSERT_USER_THROW_CODE(
+      pmod<double>(1, -0.0),
+      spark_error_code::kRemainderByZero,
+      "Division by zero");
 }
 
 class RemainderTest : public SparkFunctionBaseTest {
@@ -244,12 +262,30 @@ TEST_F(RemainderTest, divisionByZeroAnsi) {
   queryCtx_->testingOverrideConfigUnsafe(
       {{SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled), "true"}});
 
-  VELOX_ASSERT_THROW(remainder<int8_t>(1, 0), "Division by zero");
-  VELOX_ASSERT_THROW(remainder<int16_t>(1, 0), "Division by zero");
-  VELOX_ASSERT_THROW(remainder<int32_t>(1, 0), "Division by zero");
-  VELOX_ASSERT_THROW(remainder<int64_t>(10, 0), "Division by zero");
-  VELOX_ASSERT_THROW(remainder<float>(1.0f, 0.0f), "Division by zero");
-  VELOX_ASSERT_THROW(remainder<double>(1.0, 0.0), "Division by zero");
+  VELOX_ASSERT_USER_THROW_CODE(
+      remainder<int8_t>(1, 0),
+      spark_error_code::kRemainderByZero,
+      "Division by zero");
+  VELOX_ASSERT_USER_THROW_CODE(
+      remainder<int16_t>(1, 0),
+      spark_error_code::kRemainderByZero,
+      "Division by zero");
+  VELOX_ASSERT_USER_THROW_CODE(
+      remainder<int32_t>(1, 0),
+      spark_error_code::kRemainderByZero,
+      "Division by zero");
+  VELOX_ASSERT_USER_THROW_CODE(
+      remainder<int64_t>(10, 0),
+      spark_error_code::kRemainderByZero,
+      "Division by zero");
+  VELOX_ASSERT_USER_THROW_CODE(
+      remainder<float>(1.0f, 0.0f),
+      spark_error_code::kRemainderByZero,
+      "Division by zero");
+  VELOX_ASSERT_USER_THROW_CODE(
+      remainder<double>(1.0, 0.0),
+      spark_error_code::kRemainderByZero,
+      "Division by zero");
 }
 
 class ArithmeticTest : public SparkFunctionBaseTest {
@@ -413,10 +449,39 @@ TEST_F(ArithmeticTest, unaryMinusAnsi) {
   queryCtx_->testingOverrideConfigUnsafe(
       {{SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled), "true"}});
 
-  VELOX_ASSERT_THROW(unaryminus<int8_t>(INT8_MIN), "Arithmetic overflow");
-  VELOX_ASSERT_THROW(unaryminus<int16_t>(INT16_MIN), "Arithmetic overflow");
-  VELOX_ASSERT_THROW(unaryminus<int32_t>(INT32_MIN), "Arithmetic overflow");
-  VELOX_ASSERT_THROW(unaryminus<int64_t>(INT64_MIN), "Arithmetic overflow");
+  VELOX_ASSERT_USER_THROW_CODE(
+      unaryminus<int8_t>(INT8_MIN),
+      spark_error_code::kArithmeticOverflow,
+      "Arithmetic overflow");
+  VELOX_ASSERT_USER_THROW_CODE(
+      unaryminus<int16_t>(INT16_MIN),
+      spark_error_code::kArithmeticOverflow,
+      "Arithmetic overflow");
+  VELOX_ASSERT_USER_THROW_CODE(
+      unaryminus<int32_t>(INT32_MIN),
+      spark_error_code::kArithmeticOverflow,
+      "Arithmetic overflow");
+  VELOX_ASSERT_USER_THROW_CODE(
+      unaryminus<int64_t>(INT64_MIN),
+      spark_error_code::kArithmeticOverflow,
+      "Arithmetic overflow");
+}
+
+TEST_F(ArithmeticTest, unaryMinusIntervalOverflow) {
+  // Negating the minimum interval always fails, even with ANSI off.
+  const auto dayTime = makeRowVector({makeFlatVector<int64_t>(
+      std::vector<int64_t>{INT64_MIN}, INTERVAL_DAY_TIME())});
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluate("unaryminus(c0)", dayTime),
+      spark_error_code::kIntervalArithmeticOverflowWithoutSuggestion,
+      "Arithmetic overflow");
+
+  const auto yearMonth = makeRowVector({makeFlatVector<int32_t>(
+      std::vector<int32_t>{INT32_MIN}, INTERVAL_YEAR_MONTH())});
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluate("unaryminus(c0)", yearMonth),
+      spark_error_code::kIntervalArithmeticOverflowWithoutSuggestion,
+      "Arithmetic overflow");
 }
 
 TEST_F(ArithmeticTest, divide) {
@@ -1177,14 +1242,22 @@ TEST_F(ArithmeticTest, absMinValueOverflow) {
   queryCtx_->testingOverrideConfigUnsafe(
       {{SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled), "true"}});
 
-  VELOX_ASSERT_THROW(
-      abs<int8_t>(std::numeric_limits<int8_t>::min()), "Arithmetic overflow");
-  VELOX_ASSERT_THROW(
-      abs<int16_t>(std::numeric_limits<int16_t>::min()), "Arithmetic overflow");
-  VELOX_ASSERT_THROW(
-      abs<int32_t>(std::numeric_limits<int32_t>::min()), "Arithmetic overflow");
-  VELOX_ASSERT_THROW(
-      abs<int64_t>(std::numeric_limits<int64_t>::min()), "Arithmetic overflow");
+  VELOX_ASSERT_USER_THROW_CODE(
+      abs<int8_t>(std::numeric_limits<int8_t>::min()),
+      spark_error_code::kArithmeticOverflow,
+      "Arithmetic overflow");
+  VELOX_ASSERT_USER_THROW_CODE(
+      abs<int16_t>(std::numeric_limits<int16_t>::min()),
+      spark_error_code::kArithmeticOverflow,
+      "Arithmetic overflow");
+  VELOX_ASSERT_USER_THROW_CODE(
+      abs<int32_t>(std::numeric_limits<int32_t>::min()),
+      spark_error_code::kArithmeticOverflow,
+      "Arithmetic overflow");
+  VELOX_ASSERT_USER_THROW_CODE(
+      abs<int64_t>(std::numeric_limits<int64_t>::min()),
+      spark_error_code::kArithmeticOverflow,
+      "Arithmetic overflow");
 }
 
 class LogNTest : public SparkFunctionBaseTest {
