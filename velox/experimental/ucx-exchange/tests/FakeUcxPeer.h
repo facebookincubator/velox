@@ -76,6 +76,17 @@ class FakeUcxPeer {
       size_t size,
       std::chrono::milliseconds timeout);
 
+  /// Sends 'size' bytes at 'data' with 'tag' as a synchronous send, which
+  /// completes only once a receive on the other side matched it. Returns the
+  /// send's status, or UCS_ERR_TIMED_OUT if it does not complete within
+  /// 'timeout'. UCP cannot cancel a send, so one that timed out stays with the
+  /// peer until its connection closes.
+  ucs_status_t sendTagSync(
+      uint64_t tag,
+      const void* data,
+      size_t size,
+      std::chrono::milliseconds timeout);
+
   /// Receives a message with exactly 'tag' into a zero-filled buffer of
   /// 'bufferSize' bytes. Returns the receive's status and the whole buffer, or
   /// UCS_ERR_TIMED_OUT and no bytes after cancelling the receive if no message
@@ -86,6 +97,12 @@ class FakeUcxPeer {
       std::chrono::milliseconds timeout);
 
  private:
+  // A synchronous send and the buffer it sends from.
+  struct SyncSend {
+    std::vector<uint8_t> buffer;
+    std::atomic<ucs_status_t> status{UCS_INPROGRESS};
+  };
+
   FakeUcxPeer();
 
   static void onConnectionRequest(ucp_conn_request_h request, void* arg);
@@ -126,6 +143,11 @@ class FakeUcxPeer {
   std::deque<std::vector<uint8_t>> handshakes_;
   // Guarded by 'mutex_'.
   std::deque<std::function<void()>> actions_;
+
+  // Every synchronous send, kept until the peer is destroyed: UCP completes
+  // one that is still pending only when the connection closes. Touched only on
+  // the progress thread, and by the destructor once that thread stopped.
+  std::vector<std::shared_ptr<SyncSend>> syncSends_;
 
   std::atomic<bool> running_{true};
   std::thread progressThread_;

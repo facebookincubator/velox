@@ -125,10 +125,18 @@ class Communicator {
   /// @param ep The endpoint to be cleaned up later.
   void deferEndpointCleanup(std::shared_ptr<EndpointRef> ep);
 
-  /// @brief Defers cleanup of a cancelled UCXX request to the main loop.
-  /// The request (and the GPU buffers it references via its arg) will be
-  /// held alive until UCX has fully processed the cancellation.
-  /// Must only be called from the Communicator thread.
+  /// @brief Defers cleanup of a replaced or abandoned UCXX request to the
+  /// main loop. Holds the request, and the buffers it references via its arg,
+  /// until it completed, and then drops it in the loop, outside every UCX
+  /// callback. Safe to call from a request's own completion callback. Must
+  /// only be called from the Communicator thread.
+  ///
+  /// Never cancel a send that is handed here: UCP cannot cancel a send, and
+  /// UCXX reports a cancelled active-message send complete while UCP still
+  /// holds its header and data. A send stays here until UCP completes it: once
+  /// sent, or once its endpoint failed or closed. A receive may be cancelled
+  /// first: UCP then completes it at once, unless a message matched it already
+  /// or the transport offloads tag matching.
   void deferRequestCleanup(std::shared_ptr<ucxx::Request> request);
 
   /// Runs 'action' on the Communicator thread, at the top of a later
@@ -265,10 +273,9 @@ class Communicator {
   // so they defer cleanup to the main loop via this queue.
   WorkQueue<EndpointRef> deferredEndpointCleanup_;
 
-  // Cancelled UCXX requests whose GPU buffers may still be referenced by
-  // UCX internals. Held alive here until isCompleted() returns true,
-  // ensuring the GPU buffers (owned via the request's arg shared_ptr)
-  // are not freed prematurely.
+  // The requests that deferRequestCleanup() holds until isCompleted() returns
+  // true, so that the buffers they own via their arg shared_ptr are not freed
+  // while UCX still uses them.
   std::vector<std::shared_ptr<ucxx::Request>> deferredRequests_;
 
   // Runs the actions that postToLoop() added. Called by run() only.

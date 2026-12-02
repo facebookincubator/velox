@@ -392,6 +392,41 @@ class UcxExchangeFocusedTest : public UcxExchangeTestBase {
     return threshold != nullptr && std::string_view(threshold) == "0";
   }
 
+  // Registers on 'worker' the receiver callback of the handshake, which adds
+  // the bytes of each handshake that arrives to 'handshakes'. The callback runs
+  // inside the progress of 'worker', on the thread that progresses it.
+  static void captureHandshakes(
+      ucxx::Worker& worker,
+      std::vector<std::vector<uint8_t>>& handshakes) {
+    worker.registerAmReceiverCallback(
+        ucxx::AmReceiverCallbackInfo{
+            Communicator::getInstance()->kAmCallbackOwner,
+            Communicator::kAmCallbackId},
+        [&handshakes](
+            std::shared_ptr<ucxx::Request> request, ucp_ep_h /*endpoint*/) {
+          auto buffer =
+              std::dynamic_pointer_cast<ucxx::Buffer>(request->getRecvBuffer());
+          if (buffer == nullptr) {
+            handshakes.emplace_back();
+            return;
+          }
+          const auto* data = static_cast<const uint8_t*>(buffer->data());
+          handshakes.emplace_back(data, data + buffer->getSize());
+        });
+  }
+
+  // Returns the task ID in 'handshake', or an empty string if it does not hold
+  // a whole HandshakeMsg.
+  static std::string handshakeTaskId(const std::vector<uint8_t>& handshake) {
+    if (handshake.size() != sizeof(HandshakeMsg)) {
+      return "";
+    }
+    HandshakeMsg message;
+    std::memcpy(&message, handshake.data(), sizeof(message));
+    return std::string(
+        message.taskId, strnlen(message.taskId, sizeof(message.taskId)));
+  }
+
   // Returns the next table that 'client' receives for consumer 0, or null if
   // its stream ends or no table arrives within 10 seconds.
   static PackedTableWithStreamPtr nextTable(UcxExchangeClient& client) {
@@ -3797,6 +3832,185 @@ TEST_F(UcxExchangeFocusedTest, consumerCloseReleasesProducer) {
   EXPECT_NE(task->state(), TaskState::kFailed);
 }
 
+// A source drops each metadata receive once it completes, and with it the
+// receive buffer of kMaxMetaBufSize bytes. Otherwise a source keeps one such
+// buffer for every chunk it received.
+DEBUG_ONLY_TEST_F(
+    UcxExchangeFocusedTest,
+    sourceDropsCompletedMetadataReceives) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  std::mutex mutex;
+  std::vector<std::weak_ptr<std::vector<uint8_t>>> buffers;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::UcxExchangeSource::getMetadata",
+      std::function<void(std::shared_ptr<std::vector<uint8_t>>*)>(
+          [&](std::shared_ptr<std::vector<uint8_t>>* buffer) {
+            std::lock_guard<std::mutex> lock(mutex);
+            buffers.emplace_back(*buffer);
+          }));
+
+  const auto taskId = getUniqueTaskPrefix() + "droppedMetadataReceives";
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  SCOPE_EXIT {
+    queueManager()->removeTask(taskId);
+  };
+  // No noMoreData(): the source posts the receive of an eleventh chunk.
+  const int32_t numChunks = 10;
+  for (int32_t chunk = 0; chunk < numChunks; ++chunk) {
+    queueManager()->enqueue(taskId, 0, makePackedColumns(100), /*numRows=*/100);
+  }
+
+  auto client = std::make_shared<UcxExchangeClient>(
+      taskId + "Consumer", /*destination=*/0, /*numberOfConsumers=*/1);
+  SCOPE_EXIT {
+    client->close();
+  };
+  client->addRemoteTaskId(remoteTaskUrl(taskId));
+  client->noMoreRemoteTasks();
+  for (int32_t chunk = 0; chunk < numChunks; ++chunk) {
+    auto table = nextTable(*client);
+    ASSERT_NE(table, nullptr) << "chunk " << chunk;
+    EXPECT_EQ(table->numRows, 100);
+  }
+
+  // The Communicator frees a replaced request in a later iteration of its
+  // loop, so the buffer of the tenth chunk may still be alive.
+  EXPECT_TRUE(waitUntil(
+      [&]() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return buffers.size() > numChunks;
+      },
+      std::chrono::milliseconds(3'000)));
+  std::lock_guard<std::mutex> lock(mutex);
+  ASSERT_GE(buffers.size(), numChunks);
+  int32_t numAlive{0};
+  for (int32_t chunk = 0; chunk < numChunks; ++chunk) {
+    if (!buffers[chunk].expired()) {
+      ++numAlive;
+    }
+  }
+  EXPECT_LE(numAlive, 1);
+}
+
+// UCX completes a metadata receive inside the call that posts it when the
+// metadata arrived before the receive was posted. The source then posts the
+// receive of the chunk's data inside that call, and must keep that receive
+// rather than the completed one, so that closing the source cancels it.
+DEBUG_ONLY_TEST_F(
+    UcxExchangeFocusedTest,
+    closeCancelsDataReceivePostedInsideMetadataPost) {
+  if (isRendezvousOnly()) {
+    GTEST_SKIP() << "Requires eager sends: a rendezvous metadata send "
+                    "completes only once its receive is posted";
+  }
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  std::atomic<bool> metadataReceivePosted{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::UcxExchangeSource::getMetadata",
+      std::function<void(std::shared_ptr<std::vector<uint8_t>>*)>(
+          [&](std::shared_ptr<std::vector<uint8_t>>* /*buffer*/) {
+            metadataReceivePosted = true;
+          }));
+
+  const auto taskId = getUniqueTaskPrefix() + "inlineMetadata";
+  const PartitionKey key{taskId, 0};
+  const auto port = exec::test::Ports::findFreePort();
+  auto peer = FakeUcxPeer::listen(port);
+  auto queue = std::make_shared<UcxExchangeQueue>(1);
+  const auto sourceId = addSource(*queue);
+  queue->noMoreSources();
+  auto created = UcxExchangeSource::create(
+      "inlineMetadataConsumer",
+      fmt::format(
+          "http://127.0.0.1:{}/v1/task/{}/results/0",
+          port - kSplitUrlPortOffset,
+          taskId),
+      queue,
+      sourceId);
+  std::weak_ptr<UcxExchangeSource> source = created;
+  created.reset();
+
+  const auto handshakeBytes = peer->waitForHandshake(std::chrono::seconds(3));
+  ASSERT_EQ(handshakeBytes.size(), sizeof(HandshakeMsg));
+  HandshakeMsg handshake;
+  std::memcpy(&handshake, handshakeBytes.data(), sizeof(handshake));
+  const auto channelId = handshake.channelId;
+
+  // The metadata goes first, on the same connection, so that it waits in the
+  // consumer's worker once the response arrived.
+  constexpr int64_t kDataSizeBytes{64};
+  MetadataMsg metadata;
+  metadata.cudfMetadata = std::make_unique<std::vector<uint8_t>>();
+  metadata.dataSizeBytes = kDataSizeBytes;
+  metadata.numRows = 1;
+  const auto [metadataBytes, metadataSize] = metadata.serialize();
+  ASSERT_EQ(
+      peer->sendTag(
+          getMetadataTag(channelId, 0),
+          metadataBytes.get(),
+          metadataSize,
+          std::chrono::seconds(3)),
+      UCS_OK);
+  const HandshakeResponse response{};
+  ASSERT_EQ(
+      peer->sendTag(
+          getHandshakeResponseTag(channelId),
+          &response,
+          sizeof(response),
+          std::chrono::seconds(3)),
+      UCS_OK);
+
+  ASSERT_TRUE(waitUntil(
+      [&]() { return metadataReceivePosted.load(); },
+      std::chrono::milliseconds(3'000)));
+  // Runs after the Communicator returned from the process() that posted the
+  // metadata receive, and with it the data receive.
+  ASSERT_TRUE(runOnCommunicator([] {}));
+  // As UcxExchangeClient::close() does.
+  ASSERT_THAT(queue->close(), testing::ElementsAre(sourceId));
+  if (auto active = source.lock()) {
+    active->close();
+  }
+  EXPECT_TRUE(waitUntil(
+      [&]() { return source.expired(); }, std::chrono::milliseconds(3'000)));
+  const auto [closeStatus, close] = peer->receiveTag(
+      getCloseTag(), kMaxControlMessageSize, std::chrono::seconds(3));
+  ASSERT_EQ(closeStatus, UCS_OK);
+  EXPECT_EQ(
+      decodeControlMessage(close.data(), close.size()),
+      (std::variant<PartitionKey, std::string>{key}));
+
+  // A synchronous send completes only once a receive matched it. The closed
+  // source cancelled its data receive, so none does.
+  const std::vector<uint8_t> data(kDataSizeBytes, 0);
+  EXPECT_EQ(
+      peer->sendTagSync(
+          getDataTag(channelId, 0),
+          data.data(),
+          data.size(),
+          std::chrono::milliseconds(500)),
+      UCS_ERR_TIMED_OUT);
+}
+
 // A source that fails after its exchange queue decided to tell its producer's
 // server that the consumer is gone, and before UcxExchangeClient::close()
 // closes it, must still send the close message. Otherwise the producer's
@@ -4257,12 +4471,16 @@ TEST_F(UcxExchangeFocusedTest, closedSourceSendsOnlyTheClose) {
 
 // A source closed while its handshake send is stalled, because the producer's
 // worker has not accepted the connection yet, sends the close message at once
-// and ends. The close reaches the producer once it accepts.
+// and ends. The close reaches the producer once it accepts, and so does the
+// handshake: UCP cannot cancel a send, so the source keeps its buffers until
+// UCP sent it.
 TEST_F(
     UcxExchangeFocusedTest,
     terminalMetadataCloseDuringStalledHandshakeSend) {
   for (const bool errorHandling : {false, true}) {
     SCOPED_TRACE(errorHandling);
+    // Declared before the worker, whose receiver callback adds to it.
+    std::vector<std::vector<uint8_t>> handshakes;
     auto context =
         ucxx::contextBuilder(UCP_FEATURE_TAG | UCP_FEATURE_AM).build();
     auto worker = context->workerBuilder().build();
@@ -4318,13 +4536,7 @@ TEST_F(
     EXPECT_TRUE(waitUntil(
         [&]() { return source.expired(); }, std::chrono::milliseconds(500)));
 
-    // The handshake may be cancelled; whether it arrives does not matter.
-    worker->registerAmReceiverCallback(
-        ucxx::AmReceiverCallbackInfo{
-            Communicator::getInstance()->kAmCallbackOwner,
-            Communicator::kAmCallbackId},
-        [](std::shared_ptr<ucxx::Request> /*request*/, ucp_ep_h /*endpoint*/) {
-        });
+    captureHandshakes(*worker, handshakes);
     auto peer = listener->endpointBuilder(connectionRequest)
                     .endpointErrorHandling(errorHandling)
                     .build();
@@ -4338,7 +4550,7 @@ TEST_F(
                             .callbackData(message)
                             .build();
     deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (!closeReceive->isCompleted() &&
+    while ((!closeReceive->isCompleted() || handshakes.empty()) &&
            std::chrono::steady_clock::now() < deadline) {
       worker->progress();
     }
@@ -4347,6 +4559,8 @@ TEST_F(
     EXPECT_EQ(
         decodeControlMessage(message->data(), message->size()),
         (std::variant<PartitionKey, std::string>{key}));
+    ASSERT_THAT(handshakes, testing::SizeIs(1));
+    EXPECT_EQ(handshakeTaskId(handshakes[0]), taskId);
     EXPECT_EQ(queue->sourceState(sourceId), SourceState::kReleased);
     closeConnection(port, *peer);
   }
@@ -4355,7 +4569,7 @@ TEST_F(
 // A source whose handshake send stalls, because the producer's worker does not
 // accept the connection, fails after the handshake timeout rather than wait
 // without limit. It sends its close, which reaches the producer once it
-// accepts.
+// accepts, as does the handshake, which UCP cannot cancel.
 TEST_F(UcxExchangeFocusedTest, handshakeTimeoutDuringStalledHandshakeSend) {
   auto& config = cudf_velox::CudfConfig::getInstance();
   const auto previousTimeout = config.exchangeHandshakeTimeoutMs;
@@ -4364,6 +4578,8 @@ TEST_F(UcxExchangeFocusedTest, handshakeTimeoutDuringStalledHandshakeSend) {
   };
   config.exchangeHandshakeTimeoutMs = 200;
 
+  // Declared before the worker, whose receiver callback adds to it.
+  std::vector<std::vector<uint8_t>> handshakes;
   auto context = ucxx::contextBuilder(UCP_FEATURE_TAG | UCP_FEATURE_AM).build();
   auto worker = context->workerBuilder().build();
   ucp_conn_request_h connectionRequest = nullptr;
@@ -4415,12 +4631,7 @@ TEST_F(UcxExchangeFocusedTest, handshakeTimeoutDuringStalledHandshakeSend) {
           port,
           taskId));
 
-  // The handshake may be cancelled; whether it arrives does not matter.
-  worker->registerAmReceiverCallback(
-      ucxx::AmReceiverCallbackInfo{
-          Communicator::getInstance()->kAmCallbackOwner,
-          Communicator::kAmCallbackId},
-      [](std::shared_ptr<ucxx::Request> /*request*/, ucp_ep_h /*endpoint*/) {});
+  captureHandshakes(*worker, handshakes);
   // With the error handling of the Communicator's endpoint.
   auto peer = listener->endpointBuilder(connectionRequest)
                   .endpointErrorHandling(config.ucxxErrorHandling)
@@ -4434,7 +4645,7 @@ TEST_F(UcxExchangeFocusedTest, handshakeTimeoutDuringStalledHandshakeSend) {
                           .callbackData(message)
                           .build();
   deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-  while (!closeReceive->isCompleted() &&
+  while ((!closeReceive->isCompleted() || handshakes.empty()) &&
          std::chrono::steady_clock::now() < deadline) {
     worker->progress();
   }
@@ -4443,6 +4654,8 @@ TEST_F(UcxExchangeFocusedTest, handshakeTimeoutDuringStalledHandshakeSend) {
   EXPECT_EQ(
       decodeControlMessage(message->data(), message->size()),
       (std::variant<PartitionKey, std::string>{key}));
+  ASSERT_THAT(handshakes, testing::SizeIs(1));
+  EXPECT_EQ(handshakeTaskId(handshakes[0]), taskId);
   closeConnection(port, *peer);
 }
 

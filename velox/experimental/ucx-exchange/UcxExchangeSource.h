@@ -357,7 +357,8 @@ class UcxExchangeSource
 
   // The handshake send. Kept apart from 'request_', which holds the response
   // receive that process() posts once the send completed: UCX may complete
-  // the send inside the call that posts it.
+  // the send inside the call that posts it. Never cancelled, since UCP cannot
+  // cancel a send.
   std::shared_ptr<ucxx::Request> handshakeRequest_;
 
   // True once receiveHandshakeResponse() posted the receive of the
@@ -366,17 +367,12 @@ class UcxExchangeSource
 
   // The outstanding receive - there can only be one outstanding receive at any
   // point in time. Used for the handshake response, metadata and data.
+  // cleanUp() cancels it.
   // NOTE: The request owns/holds a reference to the upcall function
-  // and must therefore exist until the upcall is done.
+  // and must therefore exist until the upcall is done. A request is usually
+  // replaced inside its own completion callback, so the replaced one goes to
+  // Communicator::deferRequestCleanup(), which frees it outside the callback.
   std::shared_ptr<ucxx::Request> request_{nullptr};
-
-  // Completed UCXX requests are kept alive here to prevent use-after-free.
-  // UCP's ucp_wireup_replay_pending_requests can fire callbacks on already-
-  // completed requests; if the ucxx::Request has been freed, the callback
-  // lambda is in freed memory and crashes. Retaining them here ensures the
-  // Request (and its callback lambda) stays valid for the lifetime of this
-  // source.
-  std::vector<std::shared_ptr<ucxx::Request>> completedRequests_;
 };
 
 } // namespace facebook::velox::ucx_exchange

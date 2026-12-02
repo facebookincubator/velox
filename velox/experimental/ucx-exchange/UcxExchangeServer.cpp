@@ -54,15 +54,16 @@ VELOX_DEFINE_EMBEDDED_ENUM_NAME(
     serverStateNames)
 
 // Context wrappers for UCXX tagSend callbackData. These decouple the
-// ucxx::Request lifetime (which must survive for UCP wireup replay) from
-// the buffer lifetime (which should be freed promptly after DMA completes).
+// ucxx::Request lifetime from the buffer lifetime (which should be freed
+// promptly after DMA completes).
 //
-// The Request holds a shared_ptr to the context via callbackData. The
-// context holds a shared_ptr to the actual buffer. When the send completion
-// callback fires, it moves the buffer out of the context, releasing the GPU
-// (or CPU) memory, and records the send's status for process() to act on.
-// The context remains alive as an empty shell for the lifetime of the
-// Request, which is safe and costs negligible memory.
+// The Request holds a shared_ptr to the context via callbackData, which keeps
+// the callback's argument alive while the send is in flight. The context
+// holds a shared_ptr to the actual buffer. When the send completion callback
+// fires, it moves the buffer out of the context, releasing the GPU (or CPU)
+// memory, and records the send's status for process() to act on. The context
+// remains alive as an empty shell for the lifetime of the Request, which costs
+// negligible memory.
 struct UcxExchangeServer::MetaSendContext {
   std::shared_ptr<uint8_t> metadata;
   // UCS_INPROGRESS until the send completes.
@@ -76,8 +77,8 @@ struct UcxExchangeServer::DataSendContext {
 };
 
 namespace {
-// Records the status a send completed with. Keeps the first one, since UCP can
-// replay the completion of a request. Runs in a UCX callback.
+// Records the status a send completed with, unless one is recorded already.
+// Runs in a UCX callback.
 void recordSendStatus(std::atomic<ucs_status_t>& slot, ucs_status_t status) {
   auto expected = UCS_INPROGRESS;
   slot.compare_exchange_strong(expected, status, std::memory_order_acq_rel);
@@ -279,18 +280,13 @@ void UcxExchangeServer::close() {
   VLOG(3) << "@" << partitionKey_.taskId
           << " Close UcxExchangeServer to remote " << partitionKey_.toString();
 
-  // Cancel any outstanding requests. With weak_ptr callbacks, the callbacks
-  // will safely no-op if we're destroyed before they complete.
-  if (metaRequest_ && !metaRequest_->isCompleted()) {
-    metaRequest_->cancel();
-  }
-  if (dataRequest_ && !dataRequest_->isCompleted()) {
-    dataRequest_->cancel();
-  }
-
-  // Move all requests to the Communicator's deferred list so the GPU
-  // buffers they reference (via their arg shared_ptr) stay alive until
-  // UCX has fully processed any in-flight operations.
+  // The sends are not cancelled: UCP cannot cancel a send. Each completes when
+  // the consumer received it, or when the endpoint fails or closes, and its
+  // weak_ptr callback does nothing once the server is gone. The Communicator's
+  // deferred list keeps the buffers they reference (via their arg shared_ptr)
+  // until then. A rendezvous data send whose consumer left without posting the
+  // receive so keeps its GPU buffer until the endpoint, which other channels
+  // between the two workers share, fails or closes.
   if (communicator_) {
     if (metaRequest_) {
       communicator_->deferRequestCleanup(std::move(metaRequest_));
@@ -298,10 +294,6 @@ void UcxExchangeServer::close() {
     if (dataRequest_) {
       communicator_->deferRequestCleanup(std::move(dataRequest_));
     }
-    for (auto& req : completedRequests_) {
-      communicator_->deferRequestCleanup(std::move(req));
-    }
-    completedRequests_.clear();
   }
   metaContext_.reset();
   dataContext_.reset();
@@ -445,13 +437,11 @@ void UcxExchangeServer::sendData() {
     // Use weak_ptr to prevent use-after-free if close() is called during
     // callback
     std::weak_ptr<UcxExchangeServer> weakMeta = weak_from_this();
-    if (metaRequest_) {
-      completedRequests_.push_back(std::move(metaRequest_));
-    }
+    communicator_->deferRequestCleanup(std::move(metaRequest_));
 
     // Wrap the serialized metadata in a context so the callback can release
-    // it after the send completes, while the Request (and context shell)
-    // stays alive for UCP wireup replay.
+    // it after the send completes. The context shell keeps the callback's
+    // argument alive while the send is in flight.
     auto metaCtx = std::make_shared<MetaSendContext>();
     metaCtx->metadata = serializedMetadata;
     metaContext_ = metaCtx;
@@ -501,13 +491,11 @@ void UcxExchangeServer::sendData() {
       // Use weak_ptr to prevent use-after-free if close() is called during
       // callback
       std::weak_ptr<UcxExchangeServer> weakData = weak_from_this();
-      if (dataRequest_) {
-        completedRequests_.push_back(std::move(dataRequest_));
-      }
+      communicator_->deferRequestCleanup(std::move(dataRequest_));
 
       // Wrap the GPU data buffer in a context so the callback can release
-      // it after the DMA completes, while the Request (and context shell)
-      // stays alive for UCP wireup replay.
+      // it after the DMA completes. The context shell keeps the callback's
+      // argument alive while the send is in flight.
       auto dataCtx = std::make_shared<DataSendContext>();
       dataCtx->data = dataPtr_;
       dataContext_ = dataCtx;

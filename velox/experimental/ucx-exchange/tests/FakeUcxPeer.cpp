@@ -245,6 +245,46 @@ ucs_status_t FakeUcxPeer::sendTag(
   return waitForRequest(request, timeout);
 }
 
+ucs_status_t FakeUcxPeer::sendTagSync(
+    uint64_t tag,
+    const void* data,
+    size_t size,
+    std::chrono::milliseconds timeout) {
+  const auto* bytes = static_cast<const uint8_t*>(data);
+  auto send = std::make_shared<SyncSend>();
+  send->buffer.assign(bytes, bytes + size);
+  // UCXX has no synchronous send, so this one calls UCP.
+  runOnProgressThread([this, send, tag]() -> std::shared_ptr<ucxx::Request> {
+    VELOX_CHECK_NOT_NULL(endpoint_, "FakeUcxPeer has no connection");
+    syncSends_.push_back(send);
+    ucp_request_param_t param{};
+    param.op_attr_mask =
+        UCP_OP_ATTR_FIELD_CALLBACK | UCP_OP_ATTR_FIELD_USER_DATA;
+    param.cb.send = [](void* request, ucs_status_t status, void* userData) {
+      static_cast<SyncSend*>(userData)->status.store(status);
+      ucp_request_free(request);
+    };
+    param.user_data = send.get();
+    auto* request = ucp_tag_send_sync_nbx(
+        endpoint_->getHandle(),
+        send->buffer.data(),
+        send->buffer.size(),
+        tag,
+        &param);
+    if (!UCS_PTR_IS_PTR(request)) {
+      send->status.store(UCS_PTR_STATUS(request));
+    }
+    return nullptr;
+  });
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (send->status.load() == UCS_INPROGRESS &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  const auto status = send->status.load();
+  return status == UCS_INPROGRESS ? UCS_ERR_TIMED_OUT : status;
+}
+
 std::pair<ucs_status_t, std::vector<uint8_t>> FakeUcxPeer::receiveTag(
     uint64_t tag,
     size_t bufferSize,

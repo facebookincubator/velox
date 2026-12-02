@@ -24,7 +24,9 @@
 #include <folly/Uri.h>
 #include <folly/executors/InlineExecutor.h>
 #include <folly/futures/Future.h>
+#include <rmm/cuda_stream.hpp>
 #include "velox/common/base/Exceptions.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
@@ -36,6 +38,17 @@ using namespace facebook::velox::exec;
 namespace facebook::velox::ucx_exchange {
 
 namespace {
+// Returns the stream all remote receives allocate on. Only the Communicator
+// thread uses it, and no operator ever gets it. It is non-blocking, like the
+// cuDF pool streams: a blocking stream would also wait for all work on the
+// legacy default stream. Leaked on purpose: destroying a stream at static
+// destruction can run after the CUDA context is gone.
+cuda::stream_ref receiveStream() {
+  static auto* stream =
+      new rmm::cuda_stream(rmm::cuda_stream::flags::non_blocking);
+  return *stream;
+}
+
 const folly::F14FastMap<UcxExchangeSource::ReceiverState, std::string_view>&
 receiverStateNames() {
   static const folly::F14FastMap<
@@ -366,17 +379,18 @@ void UcxExchangeSource::cleanUp() {
             << " In UcxExchangeSource::cleanUp state == " << value;
   }
 
-  // Cancel any outstanding request. With weak_ptr callbacks, the callback
-  // will safely no-op if we're destroyed before it completes.
-  for (const auto& request : {handshakeRequest_, request_}) {
-    if (request && !request->isCompleted()) {
-      request->cancel();
-    }
+  // Cancel the outstanding receive. With weak_ptr callbacks, the callback
+  // will safely no-op if we're destroyed before it completes. The handshake
+  // send is not cancelled: UCP cannot cancel a send, and UCXX would report the
+  // cancelled send complete while UCP still holds it, as when it waits for the
+  // connection, and sends its header and data once the connection is up.
+  if (request_ && !request_->isCompleted()) {
+    request_->cancel();
   }
 
-  // Move all requests to the Communicator's deferred list so the GPU
-  // buffers they reference (via their arg shared_ptr) stay alive until
-  // UCX has fully processed any in-flight operations.
+  // Move all requests to the Communicator's deferred list so the buffers they
+  // reference (via their arg shared_ptr) stay alive until UCX completed them,
+  // the handshake send once it was sent or its endpoint failed or closed.
   if (communicator_) {
     if (handshakeRequest_) {
       communicator_->deferRequestCleanup(std::move(handshakeRequest_));
@@ -384,10 +398,6 @@ void UcxExchangeSource::cleanUp() {
     if (request_) {
       communicator_->deferRequestCleanup(std::move(request_));
     }
-    for (auto& req : completedRequests_) {
-      communicator_->deferRequestCleanup(std::move(req));
-    }
-    completedRequests_.clear();
   }
 
   if (endpointRef_) {
@@ -633,10 +643,10 @@ void UcxExchangeSource::onHandshake(
 
   // A closed source that process() has not yet ended completes the handshake
   // too; process() then sends the close message.
-  // Guard against replayed callbacks from UCP wireup replay.
+  // Ignore a completion that arrives after the source moved on.
   if (getState() != ReceiverState::WaitingForHandshakeComplete) {
     VLOG(2) << toString() << " onHandshake called in state "
-            << toName(getState()) << ", ignoring (possible UCXX replay)";
+            << toName(getState()) << ", ignoring";
     return;
   }
   common::testutil::TestValue::adjust(
@@ -659,16 +669,17 @@ void UcxExchangeSource::getMetadata() {
   // Use kMaxMetaBufSize to support tables with many columns.
   // The sender allocates exact size needed; receiver pre-allocates max.
   auto metadataReq = std::make_shared<std::vector<uint8_t>>(kMaxMetaBufSize);
+  common::testutil::TestValue::adjust(
+      "facebook::velox::ucx_exchange::UcxExchangeSource::getMetadata",
+      &metadataReq);
   uint64_t metadataTag = getMetadataTag(channelId_, sequenceNumber_);
 
   VLOG(3) << toString()
           << " waiting for metadata for chunk: " << sequenceNumber_
           << " using tag: " << std::hex << metadataTag << std::dec;
 
-  if (request_) {
-    completedRequests_.push_back(std::move(request_));
-  }
-  request_ =
+  communicator_->deferRequestCleanup(std::move(request_));
+  auto request =
       endpointRef_->endpoint_
           ->tagRecvBuilder(
               reinterpret_cast<void*>(metadataReq->data()),
@@ -678,6 +689,14 @@ void UcxExchangeSource::getMetadata() {
           .callbackFunction(completionCallback(&UcxExchangeSource::onMetadata))
           .callbackData(metadataReq)
           .build();
+  // UCX completes the receive inside build() if the metadata arrived already.
+  // onMetadata() then ran there and may have posted the data receive into
+  // 'request_', which cleanUp() must find to cancel it.
+  if (getState() == ReceiverState::WaitingForMetadata) {
+    request_ = std::move(request);
+  } else {
+    communicator_->deferRequestCleanup(std::move(request));
+  }
 }
 
 void UcxExchangeSource::onMetadata(
@@ -688,10 +707,10 @@ void UcxExchangeSource::onMetadata(
     VLOG(3) << toString() << " onMetadata called after close, ignoring";
     return;
   }
-  // Guard against replayed callbacks from UCP wireup replay.
+  // Ignore a completion that arrives after the source moved on.
   if (getState() != ReceiverState::WaitingForMetadata) {
     VLOG(2) << toString() << " onMetadata called in state "
-            << toName(getState()) << ", ignoring (possible UCXX replay)";
+            << toName(getState()) << ", ignoring";
     return;
   }
   VLOG(3) << toString() << " + onMetadata " << ucs_status_string(status);
@@ -730,10 +749,10 @@ void UcxExchangeSource::onMetadata(
     VLOG(3) << toString()
             << " Datasize bytes == " << ptr->metadata.dataSizeBytes;
 
-    // REMOTE EXCHANGE PATH: Allocate buffer and receive via UCXX
-    // Get a stream from the global stream pool
-    auto stream =
-        facebook::velox::cudf_velox::cudfGlobalStreamPool().get_stream();
+    // REMOTE EXCHANGE PATH: Allocate buffer and receive via UCXX.
+    // The receive stream is never handed downstream, so the sync below waits
+    // only for the exchange's own allocations, not for operator kernels.
+    auto stream = receiveStream();
     // Store the stream in the DataAndMetadata struct so it can be used later
     // in onData() when creating the PackedTableWithStream.
     ptr->stream = stream;
@@ -769,9 +788,8 @@ void UcxExchangeSource::onMetadata(
       VLOG(1) << toString() << " onMetadata Invalid previous state ";
       return;
     }
-    if (request_) {
-      completedRequests_.push_back(std::move(request_));
-    }
+    // Called inside the completion callback of the request it replaces.
+    communicator_->deferRequestCleanup(std::move(request_));
     request_ =
         endpointRef_->endpoint_
             ->tagRecvBuilder(
@@ -791,10 +809,10 @@ void UcxExchangeSource::onData(ucs_status_t status, std::shared_ptr<void> arg) {
     VLOG(3) << toString() << " onData called after close, ignoring";
     return;
   }
-  // Guard against replayed callbacks from UCP wireup replay.
+  // Ignore a completion that arrives after the source moved on.
   if (getState() != ReceiverState::WaitingForData) {
     VLOG(2) << toString() << " onData called in state " << toName(getState())
-            << ", ignoring (possible UCXX replay)";
+            << ", ignoring";
     return;
   }
   VLOG(3) << toString() << " + onData " << ucs_status_string(status);
@@ -851,9 +869,7 @@ void UcxExchangeSource::receiveHandshakeResponse() {
           << " waiting for HandshakeResponse with tag: " << std::hex
           << responseTag << std::dec;
 
-  if (request_) {
-    completedRequests_.push_back(std::move(request_));
-  }
+  communicator_->deferRequestCleanup(std::move(request_));
   // Called from process(), which must not throw out of the Communicator loop.
   std::optional<std::string> error;
   try {
@@ -882,10 +898,10 @@ void UcxExchangeSource::onHandshakeResponse(
   // A closed source that process() has not yet ended handles the response too:
   // process() then sends the close message, unless the response rejected the
   // handshake.
-  // Guard against replayed callbacks from UCP wireup replay.
+  // Ignore a completion that arrives after the source moved on.
   if (getState() != ReceiverState::WaitingForHandshakeResponse) {
     VLOG(2) << toString() << " onHandshakeResponse called in state "
-            << toName(getState()) << ", ignoring (possible UCXX replay)";
+            << toName(getState()) << ", ignoring";
     return;
   }
 
@@ -1012,10 +1028,9 @@ void UcxExchangeSource::onIntraNodeData(
   auto packedTable = std::make_unique<cudf::packed_table>(
       cudf::packed_table{tableView, std::move(packedCols)});
 
-  // Get a stream from the pool so downstream cuDF operations on this data
-  // run on a dedicated stream, not the default stream. The producer already
-  // synchronized before enqueuing, so the GPU data is ready. This matches
-  // the inter-node (UCX) receive path which also allocates a pool stream.
+  // The stream only tags the table: UcxExchange binds it to a stream of the
+  // consumer's driver thread before it goes downstream. The producer already
+  // synchronized before enqueuing, so the GPU data is ready.
   auto stream =
       facebook::velox::cudf_velox::cudfGlobalStreamPool().get_stream();
   auto tableWithStream = std::make_unique<PackedTableWithStream>(
