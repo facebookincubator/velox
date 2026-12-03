@@ -32,8 +32,8 @@ std::unique_ptr<cudf::column> CudfJoinIndices::sequence(
     rmm::device_async_resource_ref mr) {
   return cudf::sequence(
       numRows,
-      cudf::numeric_scalar<cudf::size_type>(0, true, stream, withTempMr(mr)),
-      cudf::numeric_scalar<cudf::size_type>(1, true, stream, withTempMr(mr)),
+      cudf::numeric_scalar<cudf::size_type>(0, true, stream, tempMrs()),
+      cudf::numeric_scalar<cudf::size_type>(1, true, stream, tempMrs()),
       stream,
       withTempMr(mr));
 }
@@ -43,7 +43,7 @@ std::unique_ptr<cudf::column> CudfJoinIndices::fromMask(
     MaskType maskType,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) {
-  auto seq = sequence(mask.size(), stream, mr);
+  auto seq = sequence(mask.size(), stream, get_temp_mr());
 
   auto indicesTable = maskType == MaskType::kMatched
       ? cudf::apply_retention_mask(

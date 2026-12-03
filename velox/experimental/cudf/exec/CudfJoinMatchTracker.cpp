@@ -76,8 +76,7 @@ std::unique_ptr<cudf::column> CudfJoinMatchTracker::allFalseFlags(
     cudf::size_type numRows,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) {
-  auto falseScalar =
-      cudf::numeric_scalar<bool>(false, true, stream, withTempMr(mr));
+  auto falseScalar = cudf::numeric_scalar<bool>(false, true, stream, tempMrs());
   return cudf::make_column_from_scalar(
       falseScalar, numRows, stream, withTempMr(mr));
 }
