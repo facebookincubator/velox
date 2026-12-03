@@ -100,6 +100,24 @@ are `gs://`.
 ABFS is supported using the
 `Azure SDK for C++ <https://github.com/Azure/azure-sdk-for-cpp>`_ library. ABFS supported schemes are `abfs(s)://`.
 
+ABFS filesystem cache identity
+******************************
+
+By default, ABFS filesystem instances are cached by account and authentication
+type. Applications with different credentials for the same account can register
+a custom identity using ``registerAbfsFileSystem(AbfsCacheKeyFn)``. The callback
+receives the filesystem configuration and requested path for reads and writes.
+Equal keys must represent interchangeable configurations, including credentials
+and any client options. Keys should be opaque identities rather than raw secrets.
+
+Register the filesystem during initialization; the first registration wins,
+and a callback passed after that is ignored with a warning. The custom cache
+retains up to 128 filesystem instances in least-recently-used order. Eviction
+releases the cache's reference without invalidating instances still used by
+callers. The default registration and its cache identity are
+unchanged. Filesystem identity does not isolate separate file-handle or data
+caches; applications must scope or disable those caches independently.
+
 S3 Storage adapter using a proxy
 ********************************
 
