@@ -407,7 +407,6 @@ bool testFilter(
   if (mayHaveNull && filter->testNull()) {
     return true;
   }
-
   if (type->isDecimal()) {
     // The min and max value in the metadata for decimal type in Parquet can be
     // stored in different physical types, including int32, int64 and

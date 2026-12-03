@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "velox/common/base/Exceptions.h"
 #include "velox/dwio/common/Statistics.h"
 #include "velox/dwio/parquet/thrift/ParquetThrift.h"
 #include "velox/type/Filter.h"
@@ -47,7 +48,18 @@ class TimestampWithTimeZoneFilter {
   /// reading the same file, so this follows Java rather than Velox's Timestamp,
   /// which keeps a non-negative nanos field and would floor to -500ms. The two
   /// differ only for pre-epoch instants with sub-millisecond precision.
-  static int64_t toMillisUtc(int64_t value, TimestampPrecision filePrecision);
+  static int64_t toMillisUtc(int64_t value, TimestampPrecision filePrecision) {
+    switch (filePrecision) {
+      case TimestampPrecision::kMilliseconds:
+        return value;
+      case TimestampPrecision::kMicroseconds:
+        return value / 1'000;
+      case TimestampPrecision::kNanoseconds:
+        return value / 1'000'000;
+      default:
+        VELOX_UNREACHABLE();
+    }
+  }
 
   /// Returns the range of raw file ticks that toMillisUtc() narrows into
   /// 'millisRange', an inclusive range over UTC milliseconds. A range with

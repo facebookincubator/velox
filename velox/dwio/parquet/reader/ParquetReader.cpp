@@ -170,12 +170,6 @@ bool shouldUnwrapArrayOfRow(
   return parentIsList && isLegacyListElementGroup(parent, child);
 }
 
-// An unannotated array in Parquet is a repeated field that is not explicitly
-// marked as a LIST logical type. If current schema element is a repeated field
-// and the requested type is an array, we treat the current schema element as an
-// unannotated array, and returns true if the element type is compatible with
-// the physical type.
-
 // True when the column is a TIMESTAMP logical type whose values are stored as a
 // UTC instant. Iceberg writes `timestamptz` as TIMESTAMP(isAdjustedToUTC=true),
 // which is the only shape that carries the instant contract TIMESTAMP WITH TIME
@@ -212,6 +206,22 @@ bool requestsTimestampWithTimeZone(
   return isTimestampWithTimeZoneType(requestedType);
 }
 
+// Returns TIMESTAMP WITH TIME ZONE for a column annotated
+// TIMESTAMP(isAdjustedToUTC=true) and fails for any other column.
+TypePtr timestampWithTimeZoneType(const thrift::SchemaElement& schemaElement) {
+  VELOX_USER_CHECK(
+      isUtcAdjustedTimestamp(schemaElement),
+      "TIMESTAMP WITH TIME ZONE requires a Parquet column annotated "
+      "TIMESTAMP(isAdjustedToUTC=true): {}",
+      *schemaElement.name());
+  return TIMESTAMP_WITH_TIME_ZONE();
+}
+
+// An unannotated array in Parquet is a repeated field that is not explicitly
+// marked as a LIST logical type. If current schema element is a repeated field
+// and the requested type is an array, we treat the current schema element as an
+// unannotated array, and returns true if the element type is compatible with
+// the physical type.
 bool isCompatible(
     const TypePtr& requestedType,
     bool isRepeated,
@@ -1339,13 +1349,7 @@ TypePtr ReaderBase::convertType(
             requestedType->toString(),
             *schemaElement.name());
         if (requestsTimestampWithTimeZone(requestedType, isRepeated)) {
-          VELOX_USER_CHECK(
-              isUtcAdjustedTimestamp(schemaElement),
-              "Cannot read Parquet column '{}' as TIMESTAMP WITH TIME ZONE: the "
-              "column is not annotated TIMESTAMP(isAdjustedToUTC=true), so it "
-              "carries no UTC instant",
-              *schemaElement.name());
-          return TIMESTAMP_WITH_TIME_ZONE();
+          return timestampWithTimeZoneType(schemaElement);
         }
         return TIMESTAMP();
 
@@ -1526,13 +1530,7 @@ TypePtr ReaderBase::convertType(
               requestedType->toString(),
               *schemaElement.name());
           if (requestsTimestampWithTimeZone(requestedType, isRepeated)) {
-            VELOX_USER_CHECK(
-                isUtcAdjustedTimestamp(schemaElement),
-                "Cannot read Parquet column '{}' as TIMESTAMP WITH TIME ZONE: "
-                "the column is not annotated TIMESTAMP(isAdjustedToUTC=true), "
-                "so it carries no UTC instant",
-                *schemaElement.name());
-            return TIMESTAMP_WITH_TIME_ZONE();
+            return timestampWithTimeZoneType(schemaElement);
           }
           return TIMESTAMP();
         }
@@ -2109,6 +2107,10 @@ std::unique_ptr<dwio::common::ColumnStatistics> ParquetReader::columnStatistics(
   if (isTimestampWithTimeZoneType(parquetNode.type())) {
     // File-level filters are tested over the column type, so report packed
     // values rather than the file's raw ticks.
+    VELOX_CHECK(
+        parquetNode.logicalType_.has_value(),
+        "A TIMESTAMP WITH TIME ZONE column must have a Parquet logical type: {}",
+        parquetNode.name_);
     return TimestampWithTimeZoneFilter::toPackedStatistics(
         *builder->build(),
         TimestampWithTimeZoneFilter::filePrecision(

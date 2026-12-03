@@ -4141,7 +4141,8 @@ TEST_F(ParquetReaderTest, legacyRepeatedTimestamptzAsArray) {
 
     VELOX_ASSERT_THROW(
         buildReader(filePath),
-        "Cannot read Parquet column 'ts' as TIMESTAMP WITH TIME ZONE");
+        "TIMESTAMP WITH TIME ZONE requires a Parquet column annotated "
+        "TIMESTAMP(isAdjustedToUTC=true): ts");
   }
 }
 

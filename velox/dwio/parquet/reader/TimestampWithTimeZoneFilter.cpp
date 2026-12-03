@@ -58,26 +58,8 @@ TimestampPrecision TimestampWithTimeZoneFilter::filePrecision(
       return TimestampPrecision::kNanoseconds;
     default:
       VELOX_USER_FAIL(
-          "Unsupported Parquet TIMESTAMP unit for TIMESTAMP WITH TIME ZONE");
-  }
-}
-
-// static
-int64_t TimestampWithTimeZoneFilter::toMillisUtc(
-    int64_t value,
-    TimestampPrecision filePrecision) {
-  switch (filePrecision) {
-    case TimestampPrecision::kMilliseconds:
-      return value;
-    case TimestampPrecision::kMicroseconds:
-      return value / 1'000;
-    case TimestampPrecision::kNanoseconds:
-      return value / 1'000'000;
-    default:
-      VELOX_USER_FAIL(
-          "Unsupported Parquet timestamp precision for TIMESTAMP WITH TIME "
-          "ZONE: {}",
-          static_cast<int32_t>(filePrecision));
+          "Unsupported Parquet TIMESTAMP unit for TIMESTAMP WITH TIME ZONE: {}",
+          static_cast<int32_t>(unit->getType()));
   }
 }
 
@@ -287,11 +269,11 @@ std::unique_ptr<dwio::common::ColumnStatistics> mapIntegerBounds(
 }
 
 // Packs 'millisUtc' with 'zoneKey', or returns nullopt when it does not fit.
-std::optional<int64_t> packOrDrop(int64_t millisUtc, int64_t zoneKey) {
+std::optional<int64_t> packOrDrop(int64_t millisUtc, TimeZoneKey zoneKey) {
   if (millisUtc < kMinMillisUtc || millisUtc > kMaxMillisUtc) {
     return std::nullopt;
   }
-  return pack(millisUtc, static_cast<TimeZoneKey>(zoneKey));
+  return pack(millisUtc, zoneKey);
 }
 
 } // namespace
@@ -301,7 +283,7 @@ std::unique_ptr<dwio::common::ColumnStatistics>
 TimestampWithTimeZoneFilter::toMillisStatistics(
     const dwio::common::ColumnStatistics& rawStatistics,
     TimestampPrecision filePrecision) {
-  const auto narrow = [&](int64_t ticks) -> std::optional<int64_t> {
+  const auto narrow = [filePrecision](int64_t ticks) -> std::optional<int64_t> {
     return toMillisUtc(ticks, filePrecision);
   };
   return mapIntegerBounds(rawStatistics, narrow, narrow);
@@ -314,10 +296,10 @@ TimestampWithTimeZoneFilter::toPackedStatistics(
     TimestampPrecision filePrecision) {
   return mapIntegerBounds(
       rawStatistics,
-      [&](int64_t ticks) {
+      [filePrecision](int64_t ticks) {
         return packOrDrop(toMillisUtc(ticks, filePrecision), 0);
       },
-      [&](int64_t ticks) {
+      [filePrecision](int64_t ticks) {
         return packOrDrop(toMillisUtc(ticks, filePrecision), kTimezoneMask);
       });
 }

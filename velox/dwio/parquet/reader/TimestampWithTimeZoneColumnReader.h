@@ -155,8 +155,10 @@ class TimestampWithTimeZoneColumnReader : public IntegerColumnReader {
         std::static_pointer_cast<const ParquetTypeWithId>(fileType_);
     const auto logicalType = typeWithId->logicalType_;
     VELOX_CHECK(
-        logicalType &&
-            logicalType->getType() == thrift::LogicalType::Type::TIMESTAMP,
+        logicalType.has_value(),
+        "TIMESTAMP WITH TIME ZONE requires a Parquet logical type");
+    VELOX_CHECK(
+        logicalType->getType() == thrift::LogicalType::Type::TIMESTAMP,
         "TIMESTAMP WITH TIME ZONE requires a TIMESTAMP logical type");
     // ParquetReader::convertType has already refused anything else; this keeps
     // the invariant local so the packing below cannot be read as an assumption.
@@ -181,7 +183,7 @@ class TimestampWithTimeZoneColumnReader : public IntegerColumnReader {
         "than packed (millisUtc << 12 | zoneKey) values");
     prepareRead<int64_t>(offset, rows, nullptr);
     // The filter arrives over packed values; readHelper() applies its
-    // millisecond form, and a single range additionally as file ticks.
+    // millisecond form, and a single range instead as file ticks.
     const auto* packedFilter = scanSpec_->filter();
     millisFilter_ = packedFilter
         ? TimestampWithTimeZoneFilter::toMillisFilter(*packedFilter)

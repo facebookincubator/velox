@@ -106,6 +106,11 @@ bool ParquetData::rowGroupMatches(
     if (isTimestampWithTimeZoneType(type)) {
       // Statistics hold the file's raw ticks while the filter holds packed
       // values, so compare both in UTC milliseconds.
+      VELOX_CHECK(
+          type_->logicalType_.has_value(),
+          "A TIMESTAMP WITH TIME ZONE column must have a Parquet logical type: "
+          "{}",
+          type_->name_);
       const auto millisFilter =
           TimestampWithTimeZoneFilter::toMillisFilter(*filter);
       const auto millisStatistics =
