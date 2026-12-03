@@ -18,7 +18,7 @@ add_executable(
   AverageAggregationTest.cpp
   BitmapConstructAggAggregateTest.cpp
   BitmapOrAggAggregateTest.cpp
-  BitwiseXorAggregationTest.cpp
+  BitwiseAggregationTest.cpp
   BloomFilterAggAggregateTest.cpp
   CentralMomentsAggregationTest.cpp
   CollectListAggregateTest.cpp

@@ -352,17 +352,6 @@ void Type::registerSerDe() {
   registry.Register("TimeType", TimeTypeFactory::deserialize);
 }
 
-std::string Type::hugeintValueToString(int128_t value) const {
-  if (isDecimal()) {
-    return LongDecimalType::toString(value, *this);
-  }
-  return velox::to<std::string>(value);
-}
-
-std::string Type::valueToJson(int128_t value) const {
-  return Type::hugeintValueToString(value);
-}
-
 std::string ArrayType::toString() const {
   return "ARRAY<" + child_->toString() + ">";
 }

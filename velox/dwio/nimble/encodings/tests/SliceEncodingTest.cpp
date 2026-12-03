@@ -20,6 +20,7 @@
 
 #include <vector>
 
+#include "velox/common/Casts.h"
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Buffer.h"
@@ -930,14 +931,16 @@ TEST_F(SliceEncodingTest, deltaAppliesOverSharedDictionaryInner) {
       nimble::test::createSharedDictionaryAlphabet<int32_t>(
           alphabetValues, std::span<const nimble::EncodingType>{}, pool_.get());
 
+  const nimble::ManualEncodingSelectionPolicyFactory factory{
+      {{nimble::EncodingType::FixedBitWidth, 1.0}}, std::nullopt};
+  // Every row is in the dictionary, so the encoding stores none of the values.
+  const std::vector<int32_t> values(indices.size());
   const auto encodedSharedDict =
       nimble::SharedDictionaryEncoding<int32_t>::encode(
-          indices,
-          [](nimble::DataType dataType) {
-            nimble::ManualEncodingSelectionPolicyFactory factory{
-                {{nimble::EncodingType::FixedBitWidth, 1.0}}, std::nullopt};
-            return factory.createPolicy(dataType);
-          },
+          velox::checkedPointerCast<nimble::EncodingSelectionPolicy<int32_t>>(
+              factory.createPolicy(nimble::DataType::Int32)),
+          nimble::SharedDictionaryEncodingInput{.indices = indices},
+          values,
           *buffer_,
           options);
 

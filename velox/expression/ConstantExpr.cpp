@@ -170,18 +170,8 @@ void appendSqlLiteral(
       }
       [[fallthrough]];
     }
-    case TypeKind::HUGEINT: {
-      if (vector.typeKind() == TypeKind::HUGEINT) {
-        const auto* values =
-            vector.wrappedVector()->as<SimpleVector<int128_t>>();
-        if (auto literal = vector.type()->valueToSql(
-                values->valueAt(vector.wrappedIndex(row)))) {
-          out << *literal;
-          break;
-        }
-      }
+    case TypeKind::HUGEINT:
       [[fallthrough]];
-    }
     case TypeKind::REAL:
       [[fallthrough]];
     case TypeKind::DOUBLE:

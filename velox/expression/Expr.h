@@ -1080,8 +1080,13 @@ bool unregisterExprSetListener(
 
 class SimpleExpressionEvaluator : public core::ExpressionEvaluator {
  public:
-  SimpleExpressionEvaluator(core::QueryCtx* queryCtx, memory::MemoryPool* pool)
-      : queryCtx_(queryCtx), pool_(pool) {}
+  /// @param driverUniqueId Driver unique id of the ExecCtx the evaluator
+  /// compiles with. See core::ExecCtx::driverUniqueId().
+  SimpleExpressionEvaluator(
+      core::QueryCtx* queryCtx,
+      memory::MemoryPool* pool,
+      std::optional<int64_t> driverUniqueId = std::nullopt)
+      : queryCtx_(queryCtx), pool_(pool), driverUniqueId_(driverUniqueId) {}
 
   std::unique_ptr<ExprSet> compile(
       const core::TypedExprPtr& expression) override {
@@ -1115,6 +1120,7 @@ class SimpleExpressionEvaluator : public core::ExpressionEvaluator {
 
   core::QueryCtx* const queryCtx_;
   memory::MemoryPool* const pool_;
+  const std::optional<int64_t> driverUniqueId_;
   std::unique_ptr<core::ExecCtx> execCtx_;
 };
 

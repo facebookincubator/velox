@@ -32,6 +32,7 @@
 #include <bit>
 
 #include "folly/Random.h"
+#include "velox/common/Casts.h"
 #include "velox/common/io/IoStatistics.h"
 #include "velox/dwio/common/ColumnVisitors.h"
 #include "velox/dwio/common/SeekableInputStream.h"
@@ -45,6 +46,7 @@
 #include "velox/dwio/nimble/encodings/ALPEncoding.h"
 #include "velox/dwio/nimble/encodings/ALPRDEncoding.h"
 #include "velox/dwio/nimble/encodings/NullableEncoding.h"
+#include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/SubIntSplitEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
@@ -5107,7 +5109,16 @@ TEST_F(ReadWithVisitorTest, encodingLevelSharedDictionaryAlwaysTrueDense) {
   reader->doPrepareRead<int32_t>(0, rows, nullptr);
 
   Buffer buffer(*pool());
-  const auto encoded = test::encodeSharedDictionary(buffer, indices);
+  // Every row is in the dictionary, so the encoding stores none of the values.
+  const std::vector<int32_t> values(indices.size());
+  const ManualEncodingSelectionPolicyFactory factory{
+      {{EncodingType::FixedBitWidth, 1.0}}, std::nullopt};
+  const auto encoded = SharedDictionaryEncoding<int32_t>::encode(
+      velox::checkedPointerCast<EncodingSelectionPolicy<int32_t>>(
+          factory.createPolicy(DataType::Int32)),
+      SharedDictionaryEncodingInput{.indices = indices},
+      values,
+      buffer);
   Encoding::Options options;
   options.sharedDictionaryAlphabet =
       test::createSharedDictionaryAlphabet<int32_t>(
@@ -5130,6 +5141,154 @@ TEST_F(ReadWithVisitorTest, encodingLevelSharedDictionaryAlwaysTrueDense) {
 
   EXPECT_EQ(reader->numValues(), kRows);
   EXPECT_EQ(getValues<int32_t>(reader), expected);
+}
+
+// Rows interleave dictionary values with exceptions, values the dictionary
+// lacks, on the dense and the sparse filtered paths.
+TEST_F(ReadWithVisitorTest, encodingLevelSharedDictionaryExceptions) {
+  const std::vector<int32_t> alphabet{10, 20, 30, 40};
+  std::vector<int32_t> data;
+  data.reserve(50);
+  std::vector<uint32_t> indices;
+  std::array<bool, 50> inDictionary{};
+  for (int32_t i = 0; i < 50; ++i) {
+    inDictionary[i] = i % 4 != 1;
+    if (inDictionary[i]) {
+      indices.push_back(i % 4);
+    }
+    data.push_back(inDictionary[i] ? alphabet[i % 4] : 100 + i);
+  }
+  const auto kRows = static_cast<int>(data.size());
+
+  for (const bool dense : {true, false}) {
+    SCOPED_TRACE(fmt::format("dense={}", dense));
+    auto input = makeRowVector({makeFlatVector<int32_t>(data)});
+    auto rowType = asRowType(input->type());
+    auto ctx = makeFileContext(input);
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*rowType);
+    scanSpec->childByName("c0")->setFilter(
+        std::make_unique<common::AlwaysTrue>());
+    auto root = buildReader(*ctx, rowType, *scanSpec);
+    auto* structReader =
+        dynamic_cast<dwio::common::SelectiveStructColumnReaderBase*>(
+            root.get());
+    auto* reader = static_cast<IntegerColumnReaderTestAccessor*>(
+        dynamic_cast<IntegerColumnReader*>(structReader->children()[0]));
+    ASSERT_NE(reader, nullptr);
+
+    std::vector<vector_size_t> rowVec;
+    for (int row = 0; row < kRows; row += dense ? 1 : 3) {
+      rowVec.push_back(row);
+    }
+    RowSet rows(rowVec.data(), rowVec.size());
+    reader->doPrepareRead<int32_t>(0, rows, nullptr);
+
+    Buffer buffer(*pool());
+    const ManualEncodingSelectionPolicyFactory factory{
+        {{EncodingType::FixedBitWidth, 1.0}}, std::nullopt};
+    const auto encoded = SharedDictionaryEncoding<int32_t>::encode(
+        velox::checkedPointerCast<EncodingSelectionPolicy<int32_t>>(
+            factory.createPolicy(DataType::Int32)),
+        SharedDictionaryEncodingInput{
+            .indices = indices, .inDictionary = inDictionary},
+        data,
+        buffer);
+    Encoding::Options options;
+    options.sharedDictionaryAlphabet =
+        test::createSharedDictionaryAlphabet<int32_t>(
+            alphabet, /*candidateEncodings=*/{}, pool());
+    SharedDictionaryEncoding<int32_t> encoding{
+        *pool(), encoded, [](uint32_t) { return nullptr; }, options};
+
+    dwio::common::ExtractToReader extractValues(reader);
+    std::vector<int32_t> expected;
+    if (dense) {
+      common::AlwaysTrue filter;
+      DecoderVisitor<
+          int32_t,
+          common::AlwaysTrue,
+          dwio::common::ExtractToReader,
+          /*kIsDense=*/true>
+          visitor(filter, reader, rows, extractValues);
+      auto params = makeReadWithVisitorParams(visitor, rows, pool());
+      callReadWithVisitor(encoding, visitor, params);
+      expected = data;
+    } else {
+      // Keeps the exceptions and drops the dictionary values.
+      common::BigintRange filter(100, 200, false);
+      DecoderVisitor<
+          int32_t,
+          common::BigintRange,
+          dwio::common::ExtractToReader,
+          /*kIsDense=*/false>
+          visitor(filter, reader, rows, extractValues);
+      auto params = makeReadWithVisitorParams(visitor, rows, pool());
+      callReadWithVisitor(encoding, visitor, params);
+      for (const auto row : rowVec) {
+        if (data[row] >= 100) {
+          expected.push_back(data[row]);
+        }
+      }
+    }
+    EXPECT_EQ(reader->numValues(), expected.size());
+    EXPECT_EQ(getValues<int32_t>(reader), expected);
+  }
+}
+
+// A corrupt index outside the alphabet fails instead of reading past it.
+TEST_F(ReadWithVisitorTest, encodingLevelSharedDictionaryIndexOutsideAlphabet) {
+  const std::vector<int32_t> alphabet{10, 20};
+  const std::vector<int32_t> data{10, 20, 10};
+  auto input = makeRowVector({makeFlatVector<int32_t>(data)});
+  auto rowType = asRowType(input->type());
+  auto ctx = makeFileContext(input);
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*rowType);
+  scanSpec->childByName("c0")->setFilter(
+      std::make_unique<common::AlwaysTrue>());
+  auto root = buildReader(*ctx, rowType, *scanSpec);
+  auto* structReader =
+      dynamic_cast<dwio::common::SelectiveStructColumnReaderBase*>(root.get());
+  auto* reader = static_cast<IntegerColumnReaderTestAccessor*>(
+      dynamic_cast<IntegerColumnReader*>(structReader->children()[0]));
+  ASSERT_NE(reader, nullptr);
+
+  std::vector<vector_size_t> rowVec{0, 1, 2};
+  RowSet rows(rowVec.data(), rowVec.size());
+  reader->doPrepareRead<int32_t>(0, rows, nullptr);
+
+  Buffer buffer(*pool());
+  const std::vector<uint32_t> indices{0, 2, 1};
+  // Every row is in the dictionary, so the encoding stores none of the values.
+  const std::vector<int32_t> values(indices.size());
+  const ManualEncodingSelectionPolicyFactory factory{
+      {{EncodingType::FixedBitWidth, 1.0}}, std::nullopt};
+  const auto encoded = SharedDictionaryEncoding<int32_t>::encode(
+      velox::checkedPointerCast<EncodingSelectionPolicy<int32_t>>(
+          factory.createPolicy(DataType::Int32)),
+      SharedDictionaryEncodingInput{.indices = indices},
+      values,
+      buffer);
+  Encoding::Options options;
+  options.sharedDictionaryAlphabet =
+      test::createSharedDictionaryAlphabet<int32_t>(
+          alphabet, /*candidateEncodings=*/{}, pool());
+  SharedDictionaryEncoding<int32_t> encoding{
+      *pool(), encoded, [](uint32_t) { return nullptr; }, options};
+
+  dwio::common::ExtractToReader extractValues(reader);
+  common::AlwaysTrue filter;
+  DecoderVisitor<
+      int32_t,
+      common::AlwaysTrue,
+      dwio::common::ExtractToReader,
+      /*kIsDense=*/true>
+      visitor(filter, reader, rows, extractValues);
+  auto params = makeReadWithVisitorParams(visitor, rows, pool());
+  NIMBLE_ASSERT_FILE_THROW(
+      callReadWithVisitor(encoding, visitor, params),
+      "Shared dictionary index exceeds alphabet size.");
 }
 
 // ---------------------------------------------------------------------------

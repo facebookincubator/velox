@@ -67,14 +67,17 @@ void HiveSplitReader::prepareSplit(
     std::shared_ptr<common::MetadataFilter> metadataFilter,
     dwio::common::RuntimeStats& runtimeStats,
     const folly::F14FastMap<std::string, std::string>& fileReadOps) {
-  validateSynthesizedColumnFilters();
+  if (!validateSynthesizedColumnFilters()) {
+    emptySplit_ = true;
+    return;
+  }
   connector::FileSplitReader::prepareSplit(
       std::move(metadataFilter), runtimeStats, fileReadOps);
 }
 
-void HiveSplitReader::validateSynthesizedColumnFilters() const {
+bool HiveSplitReader::validateSynthesizedColumnFilters() const {
   if (!subfieldFiltersForValidation_ || !infoColumns_) {
-    return;
+    return true;
   }
   const auto& splitInfoColumns = hiveSplit_->infoColumns;
   for (const auto& [subfield, filter] : *subfieldFiltersForValidation_) {
@@ -99,6 +102,15 @@ void HiveSplitReader::validateSynthesizedColumnFilters() const {
       case TypeKind::VARCHAR:
         passed = common::applyFilter(*filter, value);
         break;
+      case TypeKind::ARRAY:
+        // Array info columns encode non-null arrays, including []. Whole-array
+        // pushdown filters only test nullness: IS NULL excludes the split,
+        // while IS NOT NULL accepts it.
+        if (!filter->testNonNull()) {
+          return false;
+        }
+        passed = true;
+        break;
       default:
         VELOX_FAIL("Unexpected type for synthesized column '{}'.", fieldName);
     }
@@ -111,6 +123,7 @@ void HiveSplitReader::validateSynthesizedColumnFilters() const {
         value,
         fileSplit_->toString());
   }
+  return true;
 }
 
 std::vector<TypePtr> HiveSplitReader::adaptColumns(

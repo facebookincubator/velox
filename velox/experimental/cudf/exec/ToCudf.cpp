@@ -34,6 +34,7 @@
 
 #include "folly/Conv.h"
 #include "velox/common/base/Exceptions.h"
+#include "velox/exec/TableScan.h"
 
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -317,19 +318,53 @@ bool CompileState::compile(bool allowCpuFallback) {
   return replacementsMade;
 }
 
+namespace {
+
+// Fails the query if a connector would hand one of the TableScans of 'state'
+// a GPU data source. The driver adapter leaves a query that turned cuDF off on
+// CPU operators, which cannot consume the vectors such a data source produces.
+// A connector reads 'cudf.enabled' from its catalog's session properties, not
+// from the query config, so this happens when the engine did not copy the
+// query's value there.
+//
+// Asks the connector's whole decision, not 'cudf.enabled' alone: a scan the
+// connector turns down for an unsupported type or filter reads on the CPU
+// already, and the query runs.
+void checkTableScansReadOnCpu(const CompileState& state) {
+  for (const auto* op : state.driver_.operators()) {
+    if (!op->is<exec::TableScan>()) {
+      continue;
+    }
+    const auto tableScanNode =
+        std::dynamic_pointer_cast<const core::TableScanNode>(
+            state.getPlanNode(op->planNodeId()));
+    VELOX_CHECK_NOT_NULL(tableScanNode);
+    VELOX_USER_CHECK(
+        tableScanCannotReadReason(op, *tableScanNode).has_value(),
+        "cudf.enabled must be false in the connector session properties of "
+        "each catalog a query reads when cuDF is disabled for the query: {}",
+        tableScanNode->tableHandle()->connectorId());
+  }
+}
+
+} // namespace
+
 struct CudfDriverAdapter {
   // Call operator needed by DriverAdapter
   bool operator()(const exec::DriverFactory& factory, exec::Driver& driver) {
     const auto& queryConfig = driver.driverCtx()->queryConfig();
+    auto state = CompileState(factory, driver);
+    // Checked on its own: kCudfAllowCpuFallback is a policy for a query that
+    // uses cuDF, deciding what happens when a conversion fails. It does not
+    // apply to a query that turned cuDF off.
+    if (!queryConfig.get<bool>(
+            CudfConfig::kCudfEnabled, CudfConfig::getInstance().enabled)) {
+      checkTableScansReadOnCpu(state);
+      return false;
+    }
     const auto allowCpuFallback = queryConfig.get<bool>(
         CudfConfig::kCudfAllowCpuFallback,
         CudfConfig::getInstance().allowCpuFallback);
-    if (!queryConfig.get<bool>(
-            CudfConfig::kCudfEnabled, CudfConfig::getInstance().enabled) &&
-        allowCpuFallback) {
-      return false;
-    }
-    auto state = CompileState(factory, driver);
     return state.compile(allowCpuFallback);
   }
 };

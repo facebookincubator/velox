@@ -179,6 +179,38 @@ TEST_F(CudfSparkExpressionSelectionTest, isNullDialectRegistration) {
   }
 }
 
+// Spark trims spaces only, and its split takes a regular expression, so the
+// builtin and Spark registrations must not include the cuDF Presto versions.
+TEST_F(CudfSparkExpressionSelectionTest, sparkTrimAndSplitStayOnCpu) {
+  auto canRunOnGpu = [&](const char* sql) {
+    auto expr = parseAndInferTypedExpr(
+        sql,
+        rowType_,
+        execCtx_.get(),
+        {.parseIntegerAsBigint = false, .functionPrefix = ""});
+    return canExprRunOnGpu(expr, queryCtx_.get(), pool_.get());
+  };
+  // SetUp() registers the Presto functions, which run these on the GPU.
+  EXPECT_TRUE(canRunOnGpu("trim(name)"));
+  EXPECT_TRUE(canRunOnGpu("split(name, ',')"));
+
+  unregisterFunctions();
+  registerBuiltinFunctions("");
+  registerSparkFunctions("");
+  for (const auto* sql :
+       {"trim(name)",
+        "ltrim(name)",
+        "rtrim(name)",
+        "split(name, ',')",
+        "split(name, ',', 2)",
+        "split(name, ',+', 2)",
+        "split(name, ',+', -1)",
+        "split(name, ',+', 0)"}) {
+    SCOPED_TRACE(sql);
+    EXPECT_FALSE(canRunOnGpu(sql));
+  }
+}
+
 TEST_F(CudfSparkExpressionSelectionTest, signatureAllowsColumnArgsStartswith) {
   // OK: pattern is a constant
   auto ok = optimizeTypedExpr(
@@ -309,28 +341,60 @@ TEST_F(CudfSparkExpressionSelectionTest, signatureGetSmallIntegralIndices) {
 }
 
 TEST_F(CudfSparkExpressionSelectionTest, signatureVarargsHashWithSeed) {
-  // canExprRunOnGpu reads this setting directly; no driver re-registration is
+  // canExprRunOnGpu reads these settings directly; no driver re-registration is
   // needed.
-  CudfConfig::getInstance().allowCpuFallback = true;
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  config.allowCpuFallback = true;
   SCOPE_EXIT {
-    CudfConfig::getInstance().allowCpuFallback = false;
+    config.allowCpuFallback = false;
+    config.timestampUnit = originalUnit;
   };
 
-  // TODO: Assert TRUE after https://github.com/rapidsai/cudf/issues/21720.
-  // Multi-column hash_with_seed cannot be evaluated by cudf because cudf's
-  // murmurhash3_x86_32 combines columns via hash_combine(h(col0, seed),
-  // h(col1, seed)), while Spark hashes iteratively: h(col1, h(col0, seed)).
-  // The cudf API only accepts a scalar seed, so per-row seeding is not
-  // possible without a custom CUDA kernel.
   auto multiCol = optimizeTypedExpr(
       "hash_with_seed(42, a, b)",
       rowType_,
       queryCtx_.get(),
       execCtx_.get(),
       {.parseIntegerAsBigint = false, .functionPrefix = ""});
-  ASSERT_FALSE(canExprRunOnGpu(multiCol, queryCtx_.get(), pool_.get()));
+  ASSERT_TRUE(canExprRunOnGpu(multiCol, queryCtx_.get(), pool_.get()));
 
-  // Single-column hash_with_seed is supported (no column combining needed).
+  // cuDF's Spark hash rejects non-microsecond timestamps at any nesting depth
+  // and arrays of rows. The GPU evaluator receives no column for a constant
+  // data argument.
+  config.timestampUnit = cudf::type_id::TIMESTAMP_NANOSECONDS;
+  auto inputType = ROW({
+      {"a", BIGINT()},
+      {"ts", TIMESTAMP()},
+      {"row_ts", ROW({{"ts", TIMESTAMP()}})},
+      {"arr_row", ARRAY(ROW({{"x", INTEGER()}}))},
+  });
+  for (const auto* sql : {
+           "hash_with_seed(42, ts)",
+           "hash_with_seed(42, row_ts)",
+           "hash_with_seed(42, arr_row)",
+           "hash_with_seed(42, a, 7)",
+       }) {
+    SCOPED_TRACE(sql);
+    auto expr = optimizeTypedExpr(
+        sql,
+        inputType,
+        queryCtx_.get(),
+        execCtx_.get(),
+        {.parseIntegerAsBigint = false, .functionPrefix = ""});
+    ASSERT_FALSE(canExprRunOnGpu(expr, queryCtx_.get(), pool_.get()));
+  }
+
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+  auto microsTs = optimizeTypedExpr(
+      "hash_with_seed(42, ts)",
+      inputType,
+      queryCtx_.get(),
+      execCtx_.get(),
+      {.parseIntegerAsBigint = false, .functionPrefix = ""});
+  ASSERT_TRUE(canExprRunOnGpu(microsTs, queryCtx_.get(), pool_.get()));
+
+  // Single-column hash_with_seed is supported.
   auto singleCol = optimizeTypedExpr(
       "hash_with_seed(42, a)",
       rowType_,

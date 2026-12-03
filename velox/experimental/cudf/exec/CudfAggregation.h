@@ -199,17 +199,6 @@ bool canBeEvaluatedByCudf(
     core::QueryCtx* queryCtx,
     memory::MemoryPool* pool);
 
-// Utility functions shared by groupby and reduce validation.
-core::TypedExprPtr expandFieldReference(
-    const core::TypedExprPtr& expr,
-    const core::PlanNode* sourceNode);
-
-bool canGroupingKeysBeEvaluatedByCudf(
-    const std::vector<core::FieldAccessTypedExprPtr>& groupingKeys,
-    const core::PlanNode* sourceNode,
-    core::QueryCtx* queryCtx,
-    memory::MemoryPool* pool);
-
 bool matchTypedCallAgainstSignatures(
     const core::CallTypedExpr& call,
     const std::vector<exec::FunctionSignaturePtr>& sigs);

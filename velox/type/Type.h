@@ -375,18 +375,6 @@ class Type : public Tree<const TypePtr>, public velox::ISerializable {
   template <typename T>
   std::string valueToString(T value) const;
 
-  /// Formats HUGEINT-backed logical values, including explicit template calls.
-  virtual std::string hugeintValueToString(int128_t value) const;
-
-  /// Formats a HUGEINT-backed value as a JSON literal. Defaults to its numeric
-  /// representation, independently of any overridden display formatter.
-  virtual std::string valueToJson(int128_t value) const;
-
-  /// Returns a custom SQL literal, or nullopt to use the standard formatter.
-  virtual std::optional<std::string> valueToSql(int128_t /*value*/) const {
-    return std::nullopt;
-  }
-
   VELOX_DEFINE_CLASS_NAME(Type)
 
  protected:
@@ -2423,7 +2411,10 @@ std::string Type::valueToString(T value) const {
     return "<opaque>";
 
   } else if constexpr (std::is_same_v<T, int128_t>) {
-    return hugeintValueToString(value);
+    if (isDecimal()) {
+      return LongDecimalType::toString(value, *this);
+    }
+    return velox::to<std::string>(value);
 
   } else if constexpr (std::is_same_v<T, int64_t>) {
     if (isDecimal()) {

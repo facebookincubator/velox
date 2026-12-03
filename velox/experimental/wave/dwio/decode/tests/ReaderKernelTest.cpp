@@ -143,6 +143,101 @@ TEST(ReaderKernelTest, signatureNormalization) {
   EXPECT_EQ(WaveTypeKind::BIGINT, signature.dataType);
 }
 
+TEST(ReaderKernelTest, prepareOps) {
+  auto prepare = [](const std::string& function, WaveFilterKind filter) {
+    GpuDecode op;
+    op.step = DecodeStep::kNimblePrepare;
+    op.encoding = DecodeStep::kNimble;
+    op.filterKind = filter;
+    op.data.nimble.column.accessorsId = accessorListId(function);
+    return op;
+  };
+  const std::string alphabet =
+      "prepareAlphabet, int64_t, int64_t, NFbw<uint64_t>";
+  const std::string nulls = "prepareRankBitmap, true, NBoolRle<NFbw<uint32_t>>";
+  // The null filters test no values and share the instantiation of no filter.
+  EXPECT_EQ(
+      decodeSignature(prepare(nulls, WaveFilterKind::kAlwaysTrue)),
+      decodeSignature(prepare(nulls, WaveFilterKind::kNull)));
+  EXPECT_NE(
+      decodeSignature(prepare(nulls, WaveFilterKind::kAlwaysTrue)),
+      decodeSignature(
+          prepare("prepareVarintOffsets", WaveFilterKind::kAlwaysTrue)));
+  EXPECT_NE(
+      decodeSignature(prepare(alphabet, WaveFilterKind::kBigintHash)),
+      decodeSignature(prepare(alphabet, WaveFilterKind::kBigintRange)));
+
+  std::vector<GpuDecode> ops = {
+      prepare(alphabet, WaveFilterKind::kBigintHash),
+      prepare(nulls, WaveFilterKind::kAlwaysTrue),
+      prepare("prepareVarintOffsets", WaveFilterKind::kAlwaysTrue),
+  };
+  auto spec = readerKernelSpec(makeReaderKernelKey(pointers(ops), 256));
+  EXPECT_THAT(
+      spec.code,
+      testing::HasSubstr(
+          "{ using namespace detail; prepareAlphabet<256, WaveFilterKind::kBigintHash, int64_t, "
+          "int64_t, NFbw<uint64_t>>(&op); }"));
+  EXPECT_THAT(
+      spec.code,
+      testing::HasSubstr(
+          "{ using namespace detail; prepareRankBitmap<256, true, NBoolRle<NFbw<uint32_t>>>(&op); }"));
+  EXPECT_THAT(
+      spec.code,
+      testing::HasSubstr(
+          "{ using namespace detail; prepareVarintOffsets<256>(&op); }"));
+  // Each case has a comment that explains it.
+  EXPECT_THAT(
+      spec.code,
+      testing::HasSubstr(
+          "    // Filter: integer IN, open addressing hash table.\n"));
+  EXPECT_THAT(
+      spec.code,
+      testing::HasSubstr(
+          "    // Makes the rank bitmap of the non-null rows of a Nullable node.\n"));
+}
+
+// A filter on the runs of an RLE node is a part of the prepare op, also for
+// strings. Delta and DeltaBlock have no filter in the prepare op.
+TEST(ReaderKernelTest, runFilterAndDeltaOps) {
+  auto prepare = [](const std::string& function, WaveFilterKind filter) {
+    GpuDecode op;
+    op.step = DecodeStep::kNimblePrepare;
+    op.encoding = DecodeStep::kNimble;
+    op.filterKind = filter;
+    op.data.nimble.column.accessorsId = accessorListId(function);
+    return op;
+  };
+  const std::string strings =
+      "prepareRunFilter, StringView, StringView, NFbw<uint32_t>, NDict<NString>";
+  const std::string delta =
+      "prepareDelta, NFbw<uint32_t>, NFbw<uint32_t>, NBoolTrivial";
+  EXPECT_NE(
+      decodeSignature(prepare(strings, WaveFilterKind::kBytesValues)),
+      decodeSignature(prepare(strings, WaveFilterKind::kBytesRange)));
+
+  std::vector<GpuDecode> ops = {
+      prepare(strings, WaveFilterKind::kBytesValues),
+      prepare(delta, WaveFilterKind::kAlwaysTrue),
+      prepare("prepareDeltaBlock", WaveFilterKind::kAlwaysTrue),
+  };
+  auto spec = readerKernelSpec(makeReaderKernelKey(pointers(ops), 256));
+  EXPECT_THAT(
+      spec.code,
+      testing::HasSubstr(
+          "{ using namespace detail; prepareRunFilter<256, WaveFilterKind::kBytesValues, "
+          "StringView, StringView, NFbw<uint32_t>, NDict<NString>>(&op); }"));
+  EXPECT_THAT(
+      spec.code,
+      testing::HasSubstr(
+          "{ using namespace detail; prepareDelta<256, NFbw<uint32_t>, "
+          "NFbw<uint32_t>, NBoolTrivial>(&op); }"));
+  EXPECT_THAT(
+      spec.code,
+      testing::HasSubstr(
+          "{ using namespace detail; prepareDeltaBlock<256>(&op); }"));
+}
+
 TEST(ReaderKernelTest, unsupportedOps) {
   auto doubleRange = selective(
       DecodeStep::kSelective64,
