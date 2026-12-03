@@ -150,6 +150,15 @@ These stats are reported only by TableWriter operator
    * - writeCompressionWallNanos
      - nanos
      - The walltime spent on file write data compression.
+   * - sortWriterDedupedRows
+     -
+     - The number of duplicate rows dropped by the sort writer. Reported only
+       when the session property ``sort_writer_num_unique_key_columns`` is
+       above zero.
+   * - sortWriterDedupeNanos
+     - nanos
+     - The walltime spent by the sort writer on dropping duplicate rows.
+       Reported only when ``sort_writer_num_unique_key_columns`` is above zero.
 
 Nimble Writer
 ~~~~~~~~~~~~~
@@ -295,6 +304,34 @@ These stats are reported only by Merge operator
      - The running wall time of the merge operator reading from the spilled source to
        produce the final output. This only applies when spilling is enabled for local
        merge.
+
+PythonCall
+----------
+These stats are reported only by PythonCall operator.
+
+.. list-table::
+   :widths: 50 25 50
+   :header-rows: 1
+
+   * - Stats
+     - Unit
+     - Description
+   * - pythonNumFunctions
+     -
+     - The number of distinct Python functions the worker runs. Each driver's worker reports it, so
+       the max, not the sum, is the node's count.
+   * - pythonUnpickleWallNanos
+     - nanos
+     - The time the worker took to unpickle the functions and the modules they import.
+   * - pythonFunctionWallNanos
+     - nanos
+     - The time the worker spent in the functions, per batch.
+   * - pythonWorkerCpuNanos
+     - nanos
+     - The CPU time of the worker process, user and system.
+   * - pythonWorkerPeakMemoryBytes
+     - bytes
+     - The peak resident memory of the worker process.
 
 Spilling
 --------
@@ -507,6 +544,12 @@ These stats are reported only by connector data or index sources.
      - The number of distinct stripes loaded across the lifetime of the index
        reader. Comparing with numStripeLoads (which counts every load call)
        reveals redundant loads of the same stripe.
+   * - numReusedFlatMapKeyNodes
+     -
+     - The number of FlatMap key readers that a stripe reused from an earlier
+       stripe instead of building new ones (Nimble). The index reader keeps the
+       readers of each FlatMap key it read, and rebinds them to the next stripe
+       that has the key. Reported only when greater than zero.
    * - indexStripeLoadWallNanos
      - nanos
      - Wall time spent loading stripes (or equivalent format-specific load

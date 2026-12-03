@@ -255,11 +255,33 @@ void RPCOperator::initializeRateLimiter() {
   // True when neither the session nor the function bounds the limiter.
   bool safetyCeilingOnly{false};
   if (sessionHardLimit < 0) {
+    const bool tightenLimit = queryConfig.rpcRateLimiterTightenLimit();
     if (functionLimit > 0) {
       policy.ceiling = functionLimit;
     }
     if (legacySessionLimit > 0) {
-      policy.ceiling = legacySessionLimit;
+      // max_limit replaces the function's ceiling, or with
+      // rpc.ratelimiter.tighten_limit can only lower it.
+      policy.ceiling = tightenLimit && functionLimit > 0
+          ? std::min(functionLimit, legacySessionLimit)
+          : legacySessionLimit;
+    }
+    // A floor the session sets stays as given: at or above the ceiling it holds
+    // the limiter there, as pipelines that want a fixed window rely on.
+    const bool sessionSetsFloor =
+        queryConfig.get<int64_t>(core::QueryConfig::kRpcRateLimiterMinLimit)
+            .value_or(0) > 0;
+    if (tightenLimit && !sessionSetsFloor) {
+      // An overload multiplies the limit by the decrease factor. A floor above
+      // one such step would hold the limiter at its ceiling, which is the
+      // limiter's default capacity when neither sets one.
+      const auto ceiling = policy.ceiling > 0
+          ? policy.ceiling
+          : RPCRateLimiter::defaultCapacity();
+      policy.floor = std::min(
+          policy.floor,
+          static_cast<double>(ceiling) *
+              RPCRateLimiter::effectiveDecreaseFactor(policy.decreaseFactor));
     }
   } else if (functionLimit > 0 && sessionHardLimit > 0) {
     policy.ceiling = std::min(functionLimit, sessionHardLimit);

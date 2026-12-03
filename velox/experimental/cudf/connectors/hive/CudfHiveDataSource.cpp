@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnectorSplit.h"
@@ -31,7 +32,6 @@
 #include "velox/common/io/IoStatisticsRuntimeStats.h"
 #include "velox/common/time/Timer.h"
 #include "velox/connectors/common/FileColumnHandle.h"
-#include "velox/connectors/common/FileConnectorUtil.h"
 #include "velox/connectors/common/FileSplitReader.h"
 #include "velox/connectors/common/PartitionValue.h"
 #include "velox/connectors/hive/FileHandle.h"
@@ -41,6 +41,7 @@
 #include "velox/core/Expressions.h"
 #include "velox/core/QueryCtx.h"
 #include "velox/expression/ExprOptimizer.h"
+#include "velox/expression/ExprToSubfieldFilter.h"
 #include "velox/functions/lib/string/StringImpl.h"
 #include "velox/type/Filter.h"
 
@@ -312,7 +313,7 @@ ScanFilters splitAndFoldFilters(
   // remaining filter into subfield filters, as the CPU data source does.
   filters.sampleRate = tableHandle.sampleRate();
   const auto remainingFilter =
-      facebook::velox::connector::extractFiltersFromRemainingFilter(
+      facebook::velox::exec::ExprToSubfieldFilterParser::extractFilters(
           tableHandle.remainingFilter(),
           expressionEvaluator,
           filters.subfieldFilters,
@@ -330,8 +331,8 @@ ScanFilters splitAndFoldFilters(
 }
 
 // Returns why the data source cannot scan with 'filters' on the GPU, or
-// std::nullopt if it can. isSupported() and the constructor share it, so that
-// the connectors pick this data source only for a scan the constructor
+// std::nullopt if it can. cannotReadReason() and the constructor share it, so
+// that the connectors pick this data source only for a scan the constructor
 // accepts.
 std::optional<std::string> unsupportedFiltersReason(
     const ScanFilters& filters,
@@ -375,17 +376,37 @@ std::optional<std::string> unsupportedFiltersReason(
   return std::nullopt;
 }
 
-} // namespace
-
-bool CudfHiveDataSource::isSupported(
-    const ConnectorTableHandlePtr& tableHandle,
-    const ConnectorQueryCtx& connectorQueryCtx) {
-  return !unsupportedReason(tableHandle, connectorQueryCtx).has_value();
+// Returns true if cuDF is registered in this process and the catalog behind
+// 'connectorQueryCtx' did not turn it off through its 'cudf.enabled' session
+// property. An absent property means the process-wide CudfConfig default. A
+// connector sees only its catalog's session properties, never the query
+// config, which is why this can disagree with CudfDriverAdapter.
+// TODO: Default to the query's cudf.enabled instead of the process-wide value
+// once ConnectorQueryCtx exposes the session QueryConfig
+// (facebookincubator/velox#19476).
+bool cudfIsEnabledForCatalog(const ConnectorQueryCtx& connectorQueryCtx) {
+  if (!cudfIsRegistered()) {
+    return false;
+  }
+  return connectorQueryCtx.sessionProperties()->get<bool>(
+      CudfConfig::kCudfEnabled, CudfConfig::getInstance().enabled);
 }
 
-std::optional<std::string> CudfHiveDataSource::unsupportedReason(
+} // namespace
+
+std::optional<std::string> CudfHiveDataSource::cannotReadReason(
+    const RowTypePtr& outputType,
     const ConnectorTableHandlePtr& tableHandle,
     const ConnectorQueryCtx& connectorQueryCtx) {
+  if (!cudfIsEnabledForCatalog(connectorQueryCtx)) {
+    return fmt::format(
+        "cuDF is disabled by the session properties of the catalog being read, or by the process-wide default: {}",
+        tableHandle->connectorId());
+  }
+  if (!isTypeSupportedByCudf(outputType)) {
+    return fmt::format(
+        "Output type is not representable in cuDF: {}", outputType);
+  }
   auto hiveTableHandle =
       std::dynamic_pointer_cast<const HiveTableHandle>(tableHandle);
   if (!hiveTableHandle) {
@@ -764,6 +785,7 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
         .filename = split_->filePath,
         .tokenProvider = connectorQueryCtx_->fsTokenProvider()};
     auto fileProperties = FileProperties{};
+    fileProperties.cancellationToken = connectorQueryCtx_->cancellationToken();
     auto const fileHandleCachePtr = fileHandleFactory_->generate(
         fileHandleKey, &fileProperties, ioStats_ ? ioStats_.get() : nullptr);
     if (fileHandleCachePtr.get() and fileHandleCachePtr.get()->file) {
@@ -883,7 +905,10 @@ std::optional<RowVectorPtr> CudfHiveDataSource::next(
     auto originalTable =
         std::make_unique<cudf::table>(std::move(cudfTableColumns));
     cudfTable = cudf::apply_retention_mask(
-        *originalTable, asView(filterResult), stream, get_output_mr());
+        *originalTable,
+        asView(filterResult),
+        stream,
+        withTempMr(get_output_mr()));
     nRows = cudfTable->num_rows();
   }
   totalRemainingFilterTime_.fetch_add(
@@ -918,9 +943,10 @@ std::optional<RowVectorPtr> CudfHiveDataSource::next(
     for (const auto index : outputIndices) {
       auto& column = columns[index];
       outputColumns.push_back(
-          --remainingUses[index] == 0 ? std::move(column)
-                                      : std::make_unique<cudf::column>(
-                                            *column, stream, get_output_mr()));
+          --remainingUses[index] == 0
+              ? std::move(column)
+              : std::make_unique<cudf::column>(
+                    *column, stream, withTempMr(get_output_mr())));
     }
     cudfTable = std::make_unique<cudf::table>(std::move(outputColumns));
   } else if (outputType_->size() < cudfTable->num_columns()) {
@@ -934,9 +960,12 @@ std::optional<RowVectorPtr> CudfHiveDataSource::next(
     cudfTable = std::make_unique<cudf::table>(std::move(outputColumns));
   }
 
-  // TODO (dm): Should we only enable table scan if cudf is registered?
-  // Earlier we could enable cudf table scans without using other cudf operators
-  // We still can, but I'm wondering if this is the right thing to do
+  // Only a cuDF connector constructs this data source, and only when
+  // cudfIsEnabledForCatalog() held, so cuDF was registered when the scan
+  // started. The host branches below are reached only if unregisterCudf() runs
+  // while this scan does, which is not supported: it leaves the operators this
+  // driver was already compiled with, so they would be handed a host vector,
+  // and it resets memory resources the scan's stream is still using.
   RowVectorPtr output;
   if (cudfIsRegistered()) {
     output = std::make_shared<CudfVector>(
@@ -1081,7 +1110,8 @@ CudfHiveDataSource::makePartitionKeyColumns(
   columns.reserve(partitionKeyScalars_.size());
   for (const auto& scalar : partitionKeyScalars_) {
     columns.push_back(
-        cudf::make_column_from_scalar(*scalar, numRows, stream, mr));
+        cudf::make_column_from_scalar(
+            *scalar, numRows, stream, withTempMr(mr)));
   }
   return columns;
 }

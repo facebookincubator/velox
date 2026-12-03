@@ -114,12 +114,15 @@ std::unique_ptr<velox::dwio::common::BufferedInput> maybePreloadInput(
   }
   auto buffer = velox::AlignedBuffer::allocateExact<char>(
       fileSize, &options.memoryPool());
+  const auto& inputContext = input->getInputStream()->fileIoContext();
   velox::dwio::common::ReadFileInputStream(
       readFile,
       velox::dwio::common::MetricsLog::voidLog(),
       options.dataIoStats().get(),
-      /*ioStats=*/nullptr,
-      input->getInputStream()->fileIoContext().fileOpts)
+      velox::FileIoContext{
+          .ioStats = inputContext.ioStats,
+          .fileOpts = inputContext.fileOpts,
+          .cancellationToken = inputContext.cancellationToken})
       .read(
           buffer->asMutable<char>(),
           fileSize,
@@ -127,7 +130,7 @@ std::unique_ptr<velox::dwio::common::BufferedInput> maybePreloadInput(
           velox::dwio::common::LogType::FILE);
   return std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(std::move(buffer)),
-      options.memoryPool());
+      velox::FileIoContext{.pool = &options.memoryPool()});
 }
 } // namespace
 
@@ -152,6 +155,7 @@ std::shared_ptr<ReaderBase> ReaderBase::create(
   return std::shared_ptr<ReaderBase>(new ReaderBase(
       std::move(input),
       std::move(tablet),
+      /*sharedTablet=*/false,
       randomSkip,
       scanSpec,
       nimbleSchema,
@@ -181,6 +185,7 @@ std::shared_ptr<ReaderBase> ReaderBase::create(
   return std::shared_ptr<ReaderBase>(new ReaderBase(
       std::move(input),
       std::move(tablet),
+      /*sharedTablet=*/true,
       randomSkip,
       scanSpec,
       cachedTablet->nimbleSchema(),
@@ -192,6 +197,7 @@ std::shared_ptr<ReaderBase> ReaderBase::create(
 ReaderBase::ReaderBase(
     std::unique_ptr<velox::dwio::common::BufferedInput> input,
     std::shared_ptr<TabletReader> tablet,
+    bool sharedTablet,
     const std::shared_ptr<velox::random::RandomSkipTracker>& randomSkip,
     const std::shared_ptr<velox::common::ScanSpec>& scanSpec,
     std::shared_ptr<const Type> nimbleSchema,
@@ -209,8 +215,8 @@ ReaderBase::ReaderBase(
         if (lazyFileStats) {
           return {};
         }
-        auto statsSection =
-            tablet_->loadOptionalSection(std::string(kVectorizedStatsSection));
+        auto statsSection = tablet_->loadOptionalSection(
+            std::string(kVectorizedStatsSection), /*keepCache=*/sharedTablet);
         if (!statsSection.has_value()) {
           return {};
         }
@@ -225,8 +231,8 @@ ReaderBase::ReaderBase(
         if (!lazyFileStats) {
           return nullptr;
         }
-        auto statsSection =
-            tablet_->loadOptionalSection(std::string(kVectorizedStatsSection));
+        auto statsSection = tablet_->loadOptionalSection(
+            std::string(kVectorizedStatsSection), /*keepCache=*/sharedTablet);
         if (!statsSection.has_value()) {
           return nullptr;
         }

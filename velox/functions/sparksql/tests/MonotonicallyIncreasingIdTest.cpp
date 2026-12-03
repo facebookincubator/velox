@@ -15,6 +15,8 @@
  */
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/exec/tests/utils/AssertQueryBuilder.h"
+#include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 namespace facebook::velox::functions::sparksql::test {
@@ -41,6 +43,26 @@ TEST_F(MonotonicallyIncreasingIdTest, basic) {
   testMonotonicallyIncreasingId(5, 3, {42949672960, 42949672961, 42949672962});
   testMonotonicallyIncreasingId(
       100, 4, {858993459200, 858993459201, 858993459202, 858993459203});
+}
+
+// Drivers of a task produce distinct ids.
+TEST_F(MonotonicallyIncreasingIdTest, drivers) {
+  const auto plan = exec::test::PlanBuilder(pool())
+                        .values(
+                            {makeRowVector({makeFlatVector<int32_t>({0, 0})})},
+                            /*parallelizable=*/true)
+                        .project({"monotonically_increasing_id()"})
+                        .planNode();
+  constexpr int64_t kPartitionStride = int64_t{1} << 33;
+  exec::test::AssertQueryBuilder(plan)
+      .maxDrivers(2)
+      .taskUniqueId(1)
+      .assertResults(makeRowVector({makeFlatVector<int64_t>({
+          2 * kPartitionStride,
+          2 * kPartitionStride + 1,
+          3 * kPartitionStride,
+          3 * kPartitionStride + 1,
+      })}));
 }
 
 } // namespace

@@ -276,6 +276,11 @@ Generic Configuration
      - bool
      - false
      - If true, map functions that support it build a flat map when every key is constant. Today only Spark `CreateMap` supports it.
+   * - python_call_max_pending_batches
+     - integer
+     - 2
+     - The max number of input batches a Python call operator sends to its Python worker ahead of their
+       results, so the worker computes one batch while the next is sent. Must be at least 1.
    * - index_lookup_join_max_prefetch_batches
      - integer
      - 0
@@ -964,6 +969,13 @@ Common Options
      - integer
      - 5000
      - Time slice limit in milliseconds for sort writer finish. 0 means no limit. Session: ``sort_writer_finish_time_slice_limit_ms``.
+   * - ``sort-writer-num-unique-key-columns``
+     - integer
+     - 0
+     - Number of leading sort columns that identify a row in a sorted bucketed write. The sort writer keeps the first row
+       of each run of equal values in these columns within a bucket file and drops the rest. Zero keeps every row.
+       The write fails if this is above zero and the write is not bucketed, or if it is above the number of sort columns.
+       Session: ``sort_writer_num_unique_key_columns``.
    * - ``file-preload-threshold``
      - integer
      - 8MB
@@ -1580,7 +1592,14 @@ Spark-specific Configuration
      - If true, the Spark ``encode`` function replaces unmappable characters instead of reporting an error.
        Corresponds to Spark 4.0's ``spark.sql.legacy.codingErrorAction``.
        Set to true to match Spark 3.x's replacement behavior for the supported charsets.
-       Additional JDK charset names and aliases remain unsupported in either mode.
+       This setting does not enable additional JDK charset names or aliases.
+   * - spark.legacy_java_charsets
+     - bool
+     - false
+     - If true, the Spark :spark:func:`encode` function accepts JDK 17-verified aliases for its standard charsets and its documented single-byte charset subset.
+       Corresponds to Spark's ``spark.sql.legacy.javaCharsets`` setting.
+       Spark accepts any JDK charset with that setting enabled; Velox raises an error for names outside its documented subset.
+       Dotless i (U+0131) and long s (U+017F) variants are rejected even where JDK 17 accepts them.
    * - spark.legacy_date_formatter
      - bool
      - false
@@ -1663,6 +1682,23 @@ Note: These configurations are experimental and subject to change.
      - bool
      - true
      - If true, enable cuDF. By default, it is enabled if compiled with cuDF.
+       A query may override it, and then has to set it in two places:
+
+       * the query config, which the cuDF driver adapter reads, and
+       * the connector session properties of each catalog the query reads,
+         which is where the cuDF connectors read it. A catalog without an
+         entry falls back to this process-wide value. This copy is needed
+         only until connectors can read the query config; a catalog without
+         an entry will then follow the query.
+
+       If the two resolve to different values for a catalog:
+
+       * Query config false, catalog true: the query fails with a user error
+         naming the catalog, since the cuDF connectors would hand GPU vectors
+         to CPU operators. A scan the connector reads on the CPU anyway, for
+         an unsupported type or filter, still runs.
+       * Query config true, catalog false: the query runs on the GPU but reads
+         that catalog's tables on the CPU.
    * - cudf.memory_resource
      - string
      - async
@@ -1689,6 +1725,7 @@ Note: These configurations are experimental and subject to change.
      - bool
      - true
      - If true, allow falling back to Velox CPU execution when an operation is not supported in cuDF execution. If false, an error will be thrown if an operation is not supported in cuDF execution.
+       Applies only while cuDF is enabled: a query with ``cudf.enabled`` set to false runs on the CPU whatever this value is.
    * - cudf.debug_enabled
      - bool
      - false
@@ -1700,11 +1737,11 @@ Note: These configurations are experimental and subject to change.
    * - cudf.function_engine
      - string
      - presto
+     - Register the function for a specific engine. The optional values are presto or spark.
    * - cudf.timestamp_unit
      - string
      - ns
      - Timestamp precision unit for cuDF timestamp types. Valid values are: "s" (seconds), "ms" (milliseconds), "us" (microseconds), "ns" (nanoseconds). This controls the precision of timestamp data when converting between Velox and cuDF formats.
-     - Register the function for a specific engine. The optional values are presto or spark.
 
 Cudf Hive Connector Configuration (Experimental)
 ------------------------------------------------
@@ -1722,6 +1759,11 @@ Reader options map to `libcudf parquet_reader_options <https://docs.rapids.ai/ap
      - Type
      - Default Value
      - Description
+   * - cudf.enabled (see Cudf-specific Configuration)
+     - cudf.enabled
+     - bool
+     - the process-wide cudf.enabled
+     - Whether the cuDF connectors read this catalog on the GPU. A query that overrides ``cudf.enabled`` has to set this session property to the same value as its query config; see ``cudf.enabled`` above.
    * - cudf.hive.use-buffered-input
      - cudf.hive.use_buffered_input
      - bool

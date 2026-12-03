@@ -42,7 +42,8 @@ uint8_t readByte(std::string_view& data);
 uint16_t readUint16(std::string_view& data);
 
 /// Reads a uint32 varint, advancing data on success and rejecting truncation
-/// and overflow, including a continuation bit on the fifth byte.
+/// and overflow, including a continuation bit on the fifth byte, as a corrupt
+/// file.
 uint32_t readVarint32(std::string_view& data);
 
 /// Reads bytes prefixed by a uint32 varint length. Returns a view into the
@@ -59,8 +60,9 @@ struct EncodingPrefix {
   static constexpr int kFixedPrefixSize = 6;
 
   /// Validates and consumes a complete prefix, returning its bytes for the
-  /// accessors below. Rejects truncation and row-count varint overflow before
-  /// advancing data; encoding and data type IDs are left to the caller.
+  /// accessors below. Rejects truncation and row-count varint overflow as a
+  /// corrupt file before advancing data; encoding and data type IDs are left
+  /// to the caller.
   static std::string_view consume(std::string_view& data, bool useVarint);
 
   static void serialize(

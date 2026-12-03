@@ -398,6 +398,10 @@ class RPCRateLimiter : public std::enable_shared_from_this<RPCRateLimiter> {
   static void setDefaultCapacity(int64_t capacity);
   static int64_t defaultCapacity();
 
+  /// Returns 'decreaseFactor' as a limiter applies it: clamped to [0.01, 0.99],
+  /// or the default when it is NaN.
+  static double effectiveDecreaseFactor(double decreaseFactor);
+
   /// Restores this backend to its as-constructed state. Intended only for
   /// tests. Resets in place rather than being destroyed and recreated, because
   /// outstanding tokens hold a back-pointer here and release through it.
@@ -479,8 +483,12 @@ class RPCRateLimiter : public std::enable_shared_from_this<RPCRateLimiter> {
       std::vector<ContinuePromise>& toNotify);
 
   // Reserves the single timer for nextPacedAdmission_ without calling the
-  // external Timekeeper. Caller holds mutex_.
-  std::optional<PacingTimerRequest> preparePacingTimerLocked();
+  // external Timekeeper. 'now' is the time at which the caller found admission
+  // too early. The timer is armed from it rather than from a new reading: time
+  // may pass nextPacedAdmission_ in between, and then no timer would wake the
+  // waiter. Caller holds mutex_.
+  std::optional<PacingTimerRequest> preparePacingTimerLocked(
+      std::chrono::steady_clock::time_point now);
 
   // Schedules a timer previously reserved under mutex_. Never called while
   // holding mutex_, because an injected Timekeeper may run callbacks inline.
