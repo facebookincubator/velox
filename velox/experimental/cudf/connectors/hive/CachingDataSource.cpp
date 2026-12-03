@@ -397,7 +397,7 @@ class Reader {
         // Keep the pieces already copied. Read only the rest.
         const auto bytesRead =
             kvikioSource_->host_read(offset + copied, wanted, dst + copied);
-        countBytes("cudfKvikioCacheBypassBytes", bytesRead);
+        countBytes(kCudfKvikioCacheBypassBytes, bytesRead);
         return copied + bytesRead;
       }
       const auto pieceBytes = pieceSize(pin, wanted);
@@ -443,16 +443,17 @@ class Reader {
   }
 
  private:
-  void countBytes(const std::string& name, size_t bytes) {
+  void countBytes(std::string_view name, size_t bytes) {
     if (ioStats_) {
       ioStats_->addCounter(
-          name, RuntimeCounter(bytes, RuntimeCounter::Unit::kBytes));
+          std::string(name),
+          RuntimeCounter(bytes, RuntimeCounter::Unit::kBytes));
     }
   }
 
-  void count(const std::string& name) {
+  void count(std::string_view name) {
     if (ioStats_) {
-      ioStats_->addCounter(name, RuntimeCounter(1));
+      ioStats_->addCounter(std::string(name), RuntimeCounter(1));
     }
   }
 
@@ -564,13 +565,13 @@ class Reader {
     // Hit: the entry is already filled. It may hold fewer than 'size' bytes.
     if (!entry->isExclusive()) {
       const auto bytes = pieceSize(pin, size);
-      countBytes("cudfKvikioCacheHitBytes", bytes);
+      countBytes(kCudfKvikioCacheHitBytes, bytes);
       if (ioStatistics_) {
         ioStatistics_->ramHit().increment(bytes);
       }
       if (bytes < size) {
-        count("cudfKvikioCacheReusedPrefixes");
-        countBytes("cudfKvikioCacheReusedPrefixBytes", bytes);
+        count(kCudfKvikioCacheReusedPrefixes);
+        countBytes(kCudfKvikioCacheReusedPrefixBytes, bytes);
       }
       return pin;
     }
@@ -578,7 +579,7 @@ class Reader {
     // bytes, from the SSD cache if the SSD cache holds them, otherwise from the
     // file through KvikIO.
     if (fillEntryFromSsd(pin, offset)) {
-      countBytes("cudfKvikioCacheSsdBytes", size);
+      countBytes(kCudfKvikioCacheSsdBytes, size);
       if (ioStatistics_) {
         ioStatistics_->ssdRead().increment(size);
       }
@@ -587,7 +588,7 @@ class Reader {
           offset, size, reinterpret_cast<uint8_t*>(entry->contiguousData()));
       // Never make a partly filled entry readable.
       VELOX_CHECK_EQ(bytesRead, size, "Short KvikIO read while filling cache");
-      countBytes("cudfKvikioCacheMissBytes", size);
+      countBytes(kCudfKvikioCacheMissBytes, size);
     }
     // An SSD cache entry holds at most 8 MiB. A larger entry is not saved to
     // the SSD cache. Velox's buffered input stays within the same limit (its
@@ -683,7 +684,7 @@ class Reader {
       const DeviceRead& read) {
     const auto bytesRead =
         kvikioSource_->device_read(offset, bytes, dst, read.stream);
-    countBytes("cudfKvikioCacheBypassBytes", bytesRead);
+    countBytes(kCudfKvikioCacheBypassBytes, bytesRead);
     return bytesRead;
   }
 

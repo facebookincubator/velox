@@ -33,6 +33,27 @@ class IoStats;
 
 namespace facebook::velox::cudf_velox::connector::hive {
 
+/// Names of the runtime counters that the async data cache wrapper adds to the
+/// split's IoStats.
+/// Bytes served from async data cache entries that were already filled.
+inline constexpr std::string_view kCudfKvikioCacheHitBytes{
+    "cudfKvikioCacheHitBytes"};
+/// Bytes read through KvikIO to fill new async data cache entries.
+inline constexpr std::string_view kCudfKvikioCacheMissBytes{
+    "cudfKvikioCacheMissBytes"};
+/// Bytes read from the SSD cache to fill new async data cache entries.
+inline constexpr std::string_view kCudfKvikioCacheSsdBytes{
+    "cudfKvikioCacheSsdBytes"};
+/// Bytes read through KvikIO without the async data cache.
+inline constexpr std::string_view kCudfKvikioCacheBypassBytes{
+    "cudfKvikioCacheBypassBytes"};
+/// Number of hits on an entry shorter than the rest of the requested range.
+inline constexpr std::string_view kCudfKvikioCacheReusedPrefixes{
+    "cudfKvikioCacheReusedPrefixes"};
+/// Bytes served by the hits that kCudfKvikioCacheReusedPrefixes counts.
+inline constexpr std::string_view kCudfKvikioCacheReusedPrefixBytes{
+    "cudfKvikioCacheReusedPrefixBytes"};
+
 /// Returns 'kvikioSource' wrapped so that its reads go through the async data
 /// cache, or 'kvikioSource' itself when the async data cache is null or the
 /// split is not cacheable. The async data cache is meant mainly for remote

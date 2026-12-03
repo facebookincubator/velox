@@ -15,6 +15,7 @@
  */
 
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/connectors/hive/CachingDataSource.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnector.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnectorSplit.h"
@@ -967,8 +968,8 @@ TEST_F(TableScanTest, kvikioReadsUseCacheOnlyForCacheableSplits) {
                         "false")
                     .split(split)
                     .assertResults("SELECT * FROM tmp");
-    const auto missBytes =
-        getTableScanRuntimeStat(task, "cudfKvikioCacheMissBytes");
+    const auto missBytes = getTableScanRuntimeStat(
+        task, cudf_velox::connector::hive::kCudfKvikioCacheMissBytes);
     if (cacheable) {
       EXPECT_GT(missBytes, 0);
     } else {
