@@ -52,6 +52,7 @@ if(VELOX_ENABLE_FAISS_GPU)
     velox_faiss_gpu
     velox_exception
     FAISS::faiss
+    OpenMP::OpenMP_CXX
     CUDA::cudart
     cuvs::cuvs
     cuvs::cuvs_cpp_headers
