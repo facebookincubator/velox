@@ -2129,15 +2129,89 @@ TEST_F(PaimonFieldAggregatorTest, roaringBitmapErrors) {
   }
 }
 
+// FieldHllSketchAgg and FieldThetaSketchAgg union sketches with
+// HllSketchUtil.union and ThetaSketch.union, which PaimonHllSketchTest and
+// PaimonThetaSketchTest cover. A null sketch keeps the other as it is, and
+// neither function can retract.
+TEST_F(PaimonFieldAggregatorTest, sketches) {
+  struct TestParam {
+    std::string function;
+    std::string sketch;
+    std::string otherSketch;
+    std::string expectedUnion;
+    std::string invalidSketch;
+    std::string expectedError;
+
+    std::string debugString() const {
+      return function;
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      // Sketches of 1 and of 2, and a sketch of the seed 123.
+      {"theta_sketch",
+       "01030300003acc9315f97dcbbd86a105",
+       "01030300003acc93c397fc1281709d1e",
+       "02030300001acc93020000000000803f15f97dcbbd86a105c397fc1281709d1e",
+       "02030300001ab605020000000000803feaf5478c5a546d1c64347bf08ad17b73",
+       "Incompatible Seed Hashes. 93cc, 5b6"},
+      // Sketches of 1 and of 2, and a sketch of 123 whose lgK is 22.
+      {"hll_sketch",
+       "0201070c030801002bf2fb06",
+       "0201070c03080100862ff90d",
+       "0201070c03080200862ff90d2bf2fb06",
+       "0201071603080100c3b03804",
+       "Log K must be between 4 and 21, inclusive: 22"},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto sketch = folly::unhexlify(testData.sketch);
+    const auto input = makeNullableFlatVector<std::string>(
+        {sketch,
+         folly::unhexlify(testData.otherSketch),
+         std::nullopt,
+         folly::unhexlify(testData.invalidSketch)},
+        VARBINARY());
+    const auto expectedUnion = makeFlatVector<std::string>(
+        {folly::unhexlify(testData.expectedUnion)}, VARBINARY());
+    test::assertEqualVectors(
+        expectedUnion, aggregate(testData.function, input, {add(0), add(1)}));
+    test::assertEqualVectors(
+        expectedUnion,
+        aggregate(testData.function, input, {set(1), addReversed(0)}));
+    const auto expectedSketch =
+        makeFlatVector<std::string>({sketch}, VARBINARY());
+    test::assertEqualVectors(
+        expectedSketch,
+        aggregate(testData.function, input, {add(2), add(0), add(2)}));
+    test::assertEqualVectors(
+        expectedSketch,
+        aggregate(testData.function, input, {add(2), addReversed(0)}));
+    test::assertEqualVectors(
+        makeNullableFlatVector<std::string>({std::nullopt}, VARBINARY()),
+        aggregate(testData.function, input, {add(2)}));
+    test::assertEqualVectors(
+        expectedSketch,
+        aggregate(
+            testData.function,
+            input,
+            {add(0), retract(1)},
+            /*ignoreRetract=*/true));
+    VELOX_ASSERT_USER_THROW(
+        aggregate(testData.function, input, {add(0), retract(1)}),
+        fmt::format(
+            "Paimon aggregate function {} cannot retract a row unless "
+            "'fields.c.ignore-retract' is true",
+            testData.function));
+    VELOX_ASSERT_USER_THROW(
+        aggregate(testData.function, input, {add(0), add(3)}),
+        testData.expectedError);
+  }
+}
+
 TEST_F(PaimonFieldAggregatorTest, unsupported) {
   VELOX_ASSERT_USER_THROW(
       PaimonFieldAggregator::create(makeAggregation("Sum"), "c", BIGINT()),
       "Unknown Paimon aggregate function: Sum");
-  VELOX_ASSERT_THROW(
-      PaimonFieldAggregator::create(
-          makeAggregation("hll_sketch"), "c", VARBINARY()),
-      "Paimon merge-on-read does not support the aggregate function: "
-      "hll_sketch");
   struct TestParam {
     std::string function;
     TypePtr type;
@@ -2178,6 +2252,8 @@ TEST_F(PaimonFieldAggregatorTest, unsupported) {
       {"nested_update", ARRAY(BIGINT())},
       {"rbm32", BIGINT()},
       {"rbm64", VARCHAR()},
+      {"hll_sketch", VARCHAR()},
+      {"theta_sketch", BIGINT()},
   };
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());

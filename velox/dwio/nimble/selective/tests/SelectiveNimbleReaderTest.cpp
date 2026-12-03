@@ -20,13 +20,17 @@
 #include <array>
 #include <functional>
 #include <limits>
+#include <map>
 #include <optional>
+#include <random>
 #include <set>
 #include <span>
 
 #include <fmt/format.h>
 
+#include <folly/Random.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
+#include <glog/logging.h>
 
 #include "velox/common/caching/AsyncDataCache.h"
 #include "velox/common/caching/FileHandle.h"
@@ -49,6 +53,7 @@
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
+#include "velox/dwio/nimble/encodings/selection/tests/RandomEncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/reader/BatchReader.h"
 #include "velox/dwio/nimble/selective/ReaderBase.h"
 #include "velox/dwio/nimble/stats/VectorizedStatistics.h"
@@ -111,6 +116,68 @@ struct NullableMapData {
     return value;
   }
 };
+
+using NullableWindow = std::optional<std::vector<std::optional<int64_t>>>;
+
+// Generates sliding window rows: mostly slides of the previous window by a
+// few values, mixed with identical rows, sub-windows, resets, empty rows,
+// null rows and null elements.
+std::vector<NullableWindow> makeSlidingWindows(
+    std::mt19937& rng,
+    uint32_t numRows) {
+  std::vector<NullableWindow> rows;
+  rows.reserve(numRows);
+  std::vector<std::optional<int64_t>> window;
+  int64_t nextValue{0};
+  const auto newValue = [&]() -> std::optional<int64_t> {
+    if (rng() % 20 == 0) {
+      return std::nullopt;
+    }
+    return nextValue++;
+  };
+  for (uint32_t row = 0; row < numRows; ++row) {
+    switch (rng() % 10) {
+      case 0:
+        rows.emplace_back(std::nullopt);
+        continue;
+      case 1:
+        rows.emplace_back(std::vector<std::optional<int64_t>>{});
+        continue;
+      case 2: {
+        window.clear();
+        const auto size = 1 + rng() % 8;
+        for (uint32_t i = 0; i < size; ++i) {
+          window.emplace_back(newValue());
+        }
+        break;
+      }
+      case 3: {
+        if (window.empty()) {
+          break;
+        }
+        const auto begin = static_cast<std::ptrdiff_t>(rng() % window.size());
+        const auto size =
+            static_cast<std::ptrdiff_t>(1 + rng() % (window.size() - begin));
+        rows.emplace_back(
+            std::vector<std::optional<int64_t>>(
+                window.begin() + begin, window.begin() + begin + size));
+        continue;
+      }
+      default: {
+        const auto numDropped = static_cast<std::ptrdiff_t>(
+            std::min<size_t>(rng() % 3, window.size()));
+        window.erase(window.begin(), window.begin() + numDropped);
+        const auto numAdded = rng() % 3;
+        for (uint32_t i = 0; i < numAdded; ++i) {
+          window.emplace_back(newValue());
+        }
+        break;
+      }
+    }
+    rows.emplace_back(window);
+  }
+  return rows;
+}
 
 enum FilterType { kNone, kKeep, kDrop };
 auto format_as(FilterType filterType) {
@@ -362,8 +429,10 @@ class SelectiveNimbleReaderTest
     const auto file = createDictionaryFile(
         input, indicesEncoding, /*maxStreamChunkRawSize=*/512);
 
-    constexpr T kFilterMin = std::is_floating_point_v<T> ? -75.5 : 200;
-    constexpr T kFilterMax = std::is_floating_point_v<T> ? 75.5 : 800;
+    constexpr T kFilterMin = std::is_floating_point_v<T> ? static_cast<T>(-75.5)
+                                                         : static_cast<T>(200);
+    constexpr T kFilterMax = std::is_floating_point_v<T> ? static_cast<T>(75.5)
+                                                         : static_cast<T>(800);
     const auto makeFilter =
         [&](bool nullAllowed) -> std::unique_ptr<common::Filter> {
       if constexpr (std::is_floating_point_v<T>) {
@@ -1150,6 +1219,59 @@ TEST_P(SelectiveNimbleReaderTest, sharedDictionary) {
             /*batchSize=*/127,
             [](auto /*row*/) { return true; });
       }
+    }
+  }
+}
+
+// A pruned External dictionary holds every fourth value, so about half the
+// written values miss. The writer stores the values it misses as exceptions,
+// and the selective reader reads them back.
+TEST_P(SelectiveNimbleReaderTest, sharedDictionaryPrunedExternal) {
+  const auto valueUniverse = sharedDictionaryValueUniverse();
+  std::vector<int32_t> prunedValues;
+  for (size_t i = 0; i < valueUniverse.size(); i += 4) {
+    prunedValues.push_back(valueUniverse[i]);
+  }
+  constexpr uint32_t kDictionaryId{17};
+  std::shared_ptr<const ExternalDictionaryResolver> resolver =
+      std::make_shared<SharedDictionaryTestResolver>(
+          std::vector<std::pair<uint32_t, std::vector<int32_t>>>{
+              {kDictionaryId, prunedValues}},
+          pool());
+  const std::vector<SharedDictionarySource> sources{{
+      .columnName = "c0",
+      .dictionaryKey = 10,
+      .scope = SharedDictionaryScope::External,
+      .dictionaryId = kDictionaryId,
+  }};
+
+  for (const bool nullableData : {false, true}) {
+    auto input = makeSharedDictionaryInput(
+        pool(), /*rowCount=*/2'000, sources, valueUniverse, nullableData);
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*input->type());
+    const auto file = test::createNimbleFile(
+        *rootPool(),
+        input,
+        sharedDictionaryWriterOptions(
+            sources, {.externalDictionaryResolver = resolver}));
+
+    for (const bool lazyColumnIo : {false, true}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "nullableData={}, lazyColumnIo={}", nullableData, lazyColumnIo));
+      auto readers = makeReaders(
+          input,
+          file,
+          scanSpec,
+          /*preserveFlatMapsInMemory=*/false,
+          lazyColumnIo,
+          resolver);
+      validate(
+          *input,
+          *readers.rowReader,
+          /*batchSize=*/127,
+          [](auto /*row*/) { return true; });
     }
   }
 }
@@ -2350,22 +2472,273 @@ TEST_P(SelectiveNimbleReaderTest, estimatedRowSizeLazyStringWithStats) {
   }
 }
 
-TEST_P(SelectiveNimbleReaderTest, slidingWindowArrayUnsupported) {
-  const auto vector = makeRowVector(
-      {makeArrayVector<int64_t>({{1, 2, 3}, {2, 3, 4}, {3, 4, 5}})});
-  const auto rowType = asRowType(vector->type());
-  const auto file = test::createNimbleFile(
-      *rootPool(), vector, {.slidingWindowArrayColumns = {"c0"}});
-  auto scanSpec = std::make_shared<common::ScanSpec>("root");
-  scanSpec->addAllChildFields(*rowType);
-  const auto readAll = [&]() {
-    auto readers = makeReaders(vector, file, scanSpec);
-    auto result = BaseVector::create(rowType, 0, pool());
-    readers.rowReader->next(vector->size(), result);
+TEST_P(SelectiveNimbleReaderTest, slidingWindowArray) {
+  constexpr vector_size_t kNumRows{500};
+  constexpr vector_size_t kBatchRows{37};
+  std::mt19937 rng{42};
+  const auto windows = makeSlidingWindows(rng, kNumRows);
+  // c0 holds the sliding window arrays. c1 selects every seventh row for the
+  // sparse filter. c2, a struct with nulls, filters with IS NOT NULL after c0
+  // is read. It drops rows 100 to 199 too, so whole batches read c0 and never
+  // get its values.
+  const auto c2IsNull = [](vector_size_t row) {
+    return row % 5 == 1 || (row >= 100 && row < 200);
   };
-  NIMBLE_ASSERT_THROW(
-      readAll(),
-      "The selective reader does not support SlidingWindowArray columns");
+  const auto makeInput = [&](const std::vector<NullableWindow>& arrays) {
+    return makeRowVector({
+        makeNullableArrayVector<int64_t>(arrays),
+        makeFlatVector<bool>(kNumRows, [](auto row) { return row % 7 == 3; }),
+        makeRowVector({makeConstant<int8_t>(0, kNumRows)}, c2IsNull),
+    });
+  };
+  const auto input = makeInput(windows);
+  constexpr int32_t kMaxArrayElementsCount{2};
+  auto prunedWindows = windows;
+  for (auto& window : prunedWindows) {
+    if (window.has_value() && window->size() > kMaxArrayElementsCount) {
+      window->resize(kMaxArrayElementsCount);
+    }
+  }
+  const auto prunedInput = makeInput(prunedWindows);
+
+  enum class Layout { kOneStripe, kStripes, kChunks };
+  const auto writeFile = [&](Layout layout) {
+    WriterOptions options;
+    options.slidingWindowArrayColumns = {"c0"};
+    if (layout == Layout::kOneStripe) {
+      return test::createNimbleFile(*rootPool(), input, options);
+    }
+    std::vector<VectorPtr> batches;
+    for (vector_size_t offset = 0; offset < kNumRows; offset += kBatchRows) {
+      batches.push_back(
+          input->slice(offset, std::min(kBatchRows, kNumRows - offset)));
+    }
+    if (layout == Layout::kStripes) {
+      return test::createNimbleFile(*rootPool(), batches, options);
+    }
+    options.enableChunking = true;
+    options.minStreamChunkRawSize = 0;
+    options.flushPolicyFactory = [] {
+      return std::make_unique<LambdaFlushPolicy>(
+          /*flushLambda=*/[](const StripeProgress&) { return false; },
+          /*chunkLambda=*/[](const StripeProgress&) { return true; });
+    };
+    return test::createNimbleFile(
+        *rootPool(), batches, options, /*flushAfterWrite=*/false);
+  };
+
+  enum class Filter { kNone, kSparse, kIsNotNull, kIsNull, kAfterRead };
+  struct TestCase {
+    Layout layout;
+    Filter filter;
+    bool pruneElements;
+    int32_t batchSize;
+
+    std::string debugString() const {
+      return fmt::format(
+          "layout {}, filter {}, pruneElements {}, batchSize {}",
+          static_cast<int>(layout),
+          static_cast<int>(filter),
+          pruneElements,
+          batchSize);
+    }
+  };
+  std::vector<TestCase> testCases;
+  for (const auto layout :
+       {Layout::kOneStripe, Layout::kStripes, Layout::kChunks}) {
+    for (const auto filter :
+         {Filter::kNone,
+          Filter::kSparse,
+          Filter::kIsNotNull,
+          Filter::kIsNull,
+          Filter::kAfterRead}) {
+      for (const bool pruneElements : {false, true}) {
+        for (const int32_t batchSize : {1, 7, 100, kNumRows}) {
+          testCases.push_back({layout, filter, pruneElements, batchSize});
+        }
+      }
+    }
+  }
+
+  std::map<Layout, std::string> files;
+  for (const auto layout :
+       {Layout::kOneStripe, Layout::kStripes, Layout::kChunks}) {
+    files.emplace(layout, writeFile(layout));
+  }
+  for (const auto& testCase : testCases) {
+    SCOPED_TRACE(testCase.debugString());
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*input->type());
+    auto* c0 = scanSpec->childByName("c0");
+    std::function<bool(vector_size_t)> selected = [](auto) { return true; };
+    switch (testCase.filter) {
+      case Filter::kNone:
+        break;
+      case Filter::kSparse:
+        // c0 has no filter, so it loads lazily, and batches that select no
+        // row skip it.
+        scanSpec->childByName("c1")->setFilter(
+            std::make_unique<common::BoolValue>(true, false));
+        selected = [](auto row) { return row % 7 == 3; };
+        break;
+      case Filter::kIsNotNull:
+        c0->setFilter(std::make_unique<common::IsNotNull>());
+        selected = [&](auto row) { return windows[row].has_value(); };
+        break;
+      case Filter::kIsNull:
+        c0->setFilter(std::make_unique<common::IsNull>());
+        selected = [&](auto row) { return !windows[row].has_value(); };
+        break;
+      case Filter::kAfterRead:
+        // Keeps the filter order by field name, so c0 is read before c2
+        // drops rows.
+        scanSpec->disableStatsBasedFilterReorder();
+        c0->setFilter(std::make_unique<common::IsNotNull>());
+        scanSpec->childByName("c2")->setFilter(
+            std::make_unique<common::IsNotNull>());
+        selected = [&](auto row) {
+          return windows[row].has_value() && !c2IsNull(row);
+        };
+        break;
+    }
+    if (testCase.pruneElements) {
+      c0->setMaxArrayElementsCount(kMaxArrayElementsCount);
+    }
+    auto readers = makeReaders(input, files.at(testCase.layout), scanSpec);
+    validate(
+        testCase.pruneElements ? *prunedInput : *input,
+        *readers.rowReader,
+        testCase.batchSize,
+        selected);
+  }
+}
+
+TEST_P(SelectiveNimbleReaderTest, slidingWindowArraySize) {
+  // Size extraction reads only the window lengths.
+  const auto input = makeNamedRowVector(
+      "col",
+      makeNullableArrayVector<int64_t>(std::vector<NullableWindow>{
+          std::vector<std::optional<int64_t>>{1, 2, 3},
+          std::vector<std::optional<int64_t>>{2, 3, 4},
+          std::nullopt,
+          std::vector<std::optional<int64_t>>{3},
+          std::vector<std::optional<int64_t>>{},
+      }));
+  const auto file = test::createNimbleFile(
+      *rootPool(), input, {.slidingWindowArrayColumns = {"col"}});
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  scanSpec->childByName("col")->setExtractionType(
+      common::ScanSpec::ExtractionType::kSize);
+
+  auto readers = makeReaders(input, file, scanSpec);
+  auto result = BaseVector::create(input->type(), 0, pool());
+  ASSERT_EQ(readers.rowReader->next(10, result), 5);
+  velox::test::assertEqualVectors(
+      makeNullableFlatVector<int64_t>({3, 3, std::nullopt, 1, 0}),
+      BaseVector::loadedVectorShared(result->as<RowVector>()->childAt(0)));
+}
+
+TEST_P(SelectiveNimbleReaderTest, slidingWindowArrayFlatMap) {
+  // The arrays under every key of a flat map are sliding window arrays, as for
+  // the user ID lists of a feature table. Key 1 is in every row and slides by
+  // one value, and key 2 is missing from every third row.
+  constexpr vector_size_t kNumRows{200};
+  std::vector<vector_size_t> offsets;
+  std::vector<int32_t> keys;
+  std::vector<std::vector<int64_t>> arrays;
+  for (vector_size_t row = 0; row < kNumRows; ++row) {
+    offsets.push_back(static_cast<vector_size_t>(keys.size()));
+    keys.push_back(1);
+    arrays.push_back({row, row + 1, row + 2, row + 3});
+    if (row % 3 != 0) {
+      keys.push_back(2);
+      arrays.push_back({100 + row, 101 + row});
+    }
+  }
+  const auto input = makeRowVector({makeMapVector(
+      offsets,
+      makeFlatVector<int32_t>(keys),
+      makeArrayVector<int64_t>(arrays))});
+  std::vector<VectorPtr> stripes{
+      input->slice(0, kNumRows / 2),
+      input->slice(kNumRows / 2, kNumRows - kNumRows / 2)};
+  WriterOptions writerOptions;
+  writerOptions.flatMapColumns = {{"c0", {}}};
+  writerOptions.slidingWindowArrayColumns = {"c0"};
+  const auto file = test::createNimbleFile(*rootPool(), stripes, writerOptions);
+
+  for (const bool preserveFlatMapsInMemory : {false, true}) {
+    SCOPED_TRACE(
+        fmt::format("preserveFlatMapsInMemory {}", preserveFlatMapsInMemory));
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*input->type());
+    auto readers = makeReaders(input, file, scanSpec, preserveFlatMapsInMemory);
+    validate(*input, *readers.rowReader, 13, [](auto) { return true; });
+  }
+
+  {
+    SCOPED_TRACE("Read the flat map as a struct");
+    const auto outputType = ROW({"c0"}, {ROW({"1", "2"}, ARRAY(BIGINT()))});
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*outputType);
+    scanSpec->childByName("c0")->setFlatMapAsStruct(true);
+    auto readers = makeReaders(input, file, scanSpec);
+    std::vector<std::optional<std::vector<std::optional<int64_t>>>> key1;
+    std::vector<std::optional<std::vector<std::optional<int64_t>>>> key2;
+    for (vector_size_t row = 0; row < kNumRows; ++row) {
+      key1.emplace_back(
+          std::vector<std::optional<int64_t>>{row, row + 1, row + 2, row + 3});
+      if (row % 3 == 0) {
+        key2.emplace_back(std::nullopt);
+      } else {
+        key2.emplace_back(
+            std::vector<std::optional<int64_t>>{100 + row, 101 + row});
+      }
+    }
+    const auto expected = makeRowVector({makeRowVector(
+        {"1", "2"},
+        {makeNullableArrayVector<int64_t>(key1),
+         makeNullableArrayVector<int64_t>(key2)})});
+    auto result = BaseVector::create(outputType, 0, pool());
+    vector_size_t numRead{0};
+    while (const auto numRows = readers.rowReader->next(13, result)) {
+      velox::test::assertEqualVectors(
+          expected->slice(numRead, static_cast<vector_size_t>(numRows)),
+          result);
+      numRead += static_cast<vector_size_t>(numRows);
+    }
+    ASSERT_EQ(numRead, kNumRows);
+  }
+}
+
+TEST_P(SelectiveNimbleReaderTest, slidingWindowArrayAllNull) {
+  const auto input = makeRowVector({
+      makeNullableArrayVector<int64_t>(
+          std::vector<NullableWindow>(20, std::nullopt)),
+      makeFlatVector<int64_t>(20, [](auto row) { return row; }),
+  });
+  const auto file = test::createNimbleFile(
+      *rootPool(), input, {.slidingWindowArrayColumns = {"c0"}});
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, file, scanSpec);
+  validate(*input, *readers.rowReader, 7, [](auto) { return true; });
+}
+
+TEST_P(SelectiveNimbleReaderTest, slidingWindowArrayEstimatedRowSize) {
+  std::mt19937 rng{7};
+  const auto input = makeRowVector(
+      {makeNullableArrayVector<int64_t>(makeSlidingWindows(rng, 300))});
+  const auto file = test::createNimbleFile(
+      *rootPool(), input, {.slidingWindowArrayColumns = {"c0"}});
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, file, scanSpec);
+  const auto estimatedRowSize = readers.rowReader->estimatedRowSize();
+  ASSERT_TRUE(estimatedRowSize.has_value());
+  ASSERT_GT(*estimatedRowSize, 0);
+  validate(*input, *readers.rowReader, 50, [](auto) { return true; });
 }
 
 TEST_P(SelectiveNimbleReaderTest, arrayWithOffsetsLastRunFilteredOut) {
@@ -4867,6 +5240,262 @@ TEST_F(SmallFilePreloadTest, cachePresentSkipsPreload) {
   cache->shutdown();
 
   EXPECT_GT(countingFile->numReads(), 1);
+}
+
+// Resolves dictionary `dictionaryId` to the alphabet over `entries`.
+template <typename Entry>
+class FixedAlphabetResolver final : public ExternalDictionaryResolver {
+ public:
+  FixedAlphabetResolver(
+      uint32_t dictionaryId,
+      std::span<const Entry> entries,
+      memory::MemoryPool* pool)
+      : dictionaryId_{dictionaryId} {
+    Buffer buffer{*pool};
+    auto encodedOwner = std::make_shared<const std::string>(
+        SharedDictionaryAlphabet::encode<Entry>(
+            entries, std::span<const EncodingType>{}, buffer));
+    const std::string_view encoded{*encodedOwner};
+    alphabet_ = SharedDictionaryAlphabet::create(
+        encoded, std::move(encodedOwner), pool);
+  }
+
+  std::shared_ptr<const SharedDictionaryAlphabet> resolve(
+      uint32_t dictionaryId,
+      DataType dataType) const final {
+    NIMBLE_CHECK_EQ(dictionaryId, dictionaryId_);
+    NIMBLE_CHECK_EQ(dataType, TypeTraits<Entry>::dataType);
+    return alphabet_;
+  }
+
+ private:
+  const uint32_t dictionaryId_;
+  std::shared_ptr<const SharedDictionaryAlphabet> alphabet_;
+};
+
+// Seeds of earlier randomized runs that hit distinct shapes. They run before
+// the random seed.
+constexpr std::array<uint32_t, 5> kPrunedSharedDictionaryRegressionSeeds{
+    // Strings without misses. Failed FlatVector::validate() when strings were
+    // longer than 12 bytes.
+    4066122799,
+    // Every bigint row misses, with random child encodings.
+    1847984478,
+    // A single bigint row that misses, with nulls.
+    4093153033,
+    // Sparse string misses and nulls in File scope.
+    1074034644,
+    // A one-entry dictionary that every integer row misses, with nulls.
+    2442925792,
+};
+
+// A random column c0 written with a pruned External dictionary, or a File
+// dictionary over a provided alphabet, that keeps some of its values. The file
+// has several stripes and chunks. The selective reader reads it back in full,
+// with random rows selected by a filter on c1, and with a filter on c0's
+// values. c0 is a top-level column, so it decodes through readWithVisitor().
+TEST_P(SelectiveNimbleReaderTest, prunedSharedDictionaryRandomized) {
+  // V is the column's C++ type, Entry the dictionary's.
+  const auto runSeed = [&]<typename V, typename Entry>(uint32_t seed) {
+    SCOPED_TRACE(
+        fmt::format(
+            "seed={}, type={}", seed, CppToType<V>::create()->toString()));
+    std::mt19937 rng{seed};
+    const auto draw = [&](uint32_t low, uint32_t high) {
+      return std::uniform_int_distribution<uint32_t>{low, high}(rng);
+    };
+
+    // Distinct values, shuffled: the first `entryCount` are the dictionary,
+    // the rest are misses.
+    const uint32_t distinctCount = draw(2, 200);
+    std::vector<V> distinct;
+    if constexpr (std::is_same_v<V, std::string>) {
+      for (uint32_t i = 0; i < distinctCount; ++i) {
+        // The empty string is a value like any other. At most 12 bytes, so
+        // each is inlined in its StringView: the selective reader returns
+        // dictionary strings that point into the alphabet without adding its
+        // buffer to the vector, which fails FlatVector::validate() for longer
+        // strings.
+        distinct.push_back(
+            i == 0 ? std::string{}
+                   : fmt::format("v{}{}", i, std::string(draw(0, 8), 'x')));
+      }
+    } else {
+      std::set<V> seen{
+          std::numeric_limits<V>::lowest(), std::numeric_limits<V>::max()};
+      std::uniform_int_distribution<int64_t> distribution{
+          std::numeric_limits<V>::lowest(), std::numeric_limits<V>::max()};
+      while (seen.size() < distinctCount) {
+        seen.insert(static_cast<V>(distribution(rng)));
+      }
+      distinct.assign(seen.begin(), seen.end());
+    }
+    std::shuffle(distinct.begin(), distinct.end(), rng);
+    const uint32_t entryCount =
+        draw(0, 3) == 0 ? 1 : draw(1, distinct.size() - 1);
+    const std::vector<Entry> entries{
+        distinct.begin(), distinct.begin() + entryCount};
+
+    // 1 row is a shape of its own.
+    const auto rowCount =
+        static_cast<vector_size_t>(draw(0, 9) == 0 ? 1 : draw(2, 3'000));
+    // No misses, every row a miss, or each row a miss with some probability.
+    const uint32_t missMode = draw(0, 2);
+    const double missProbability = missMode == 0
+        ? 0.0
+        : (missMode == 1 ? 1.0
+                         : std::uniform_real_distribution<double>{0, 1}(rng));
+    const bool missFirstRow = missMode != 0 && draw(0, 1) == 0;
+    const bool missLastRow = missMode != 0 && draw(0, 1) == 0;
+    const double nullProbability = draw(0, 1) == 0
+        ? 0.0
+        : std::uniform_real_distribution<double>{0, 1}(rng);
+    const auto scope = draw(0, 1) == 0 ? SharedDictionaryScope::External
+                                       : SharedDictionaryScope::File;
+    const bool randomEncodings = draw(0, 1) == 0;
+    const bool lazyColumnIo = draw(0, 1) == 0;
+    const auto shape = fmt::format(
+        "entries={}, misses={}, rows={}, missProbability={}, "
+        "missFirstRow={}, missLastRow={}, nullProbability={}, scope={}, "
+        "randomEncodings={}, lazyColumnIo={}",
+        entries.size(),
+        distinct.size() - entries.size(),
+        rowCount,
+        missProbability,
+        missFirstRow,
+        missLastRow,
+        nullProbability,
+        scope,
+        randomEncodings,
+        lazyColumnIo);
+    SCOPED_TRACE(shape);
+    LOG(INFO) << shape;
+
+    std::vector<std::optional<V>> values(rowCount);
+    std::vector<int64_t> selected(rowCount);
+    std::bernoulli_distribution missDistribution{missProbability};
+    std::bernoulli_distribution nullDistribution{nullProbability};
+    for (vector_size_t row = 0; row < rowCount; ++row) {
+      selected[row] = draw(0, 1);
+      const bool forcedMiss =
+          (missFirstRow && row == 0) || (missLastRow && row + 1 == rowCount);
+      if (!forcedMiss && nullDistribution(rng)) {
+        continue;
+      }
+      values[row] = forcedMiss || missDistribution(rng)
+          ? distinct[draw(entryCount, distinct.size() - 1)]
+          : distinct[draw(0, entryCount - 1)];
+    }
+    auto input = makeRowVector(
+        {"c0", "c1"},
+        {makeNullableFlatVector<V>(values), makeFlatVector<int64_t>(selected)});
+
+    constexpr uint32_t kDictionaryId{17};
+    std::shared_ptr<const ExternalDictionaryResolver> resolver =
+        std::make_shared<FixedAlphabetResolver<Entry>>(
+            kDictionaryId, entries, pool());
+    WriterOptions options;
+    if (randomEncodings) {
+      options.encodingSelectionPolicyCreator =
+          [factory = testing::RandomEncodingSelectionPolicyFactory{seed}](
+              DataType dataType) { return factory.createPolicy(dataType); };
+    }
+    // Small chunks, so a stripe has several.
+    options.maxStreamChunkRawSize = draw(64, 4'096);
+    options.minStreamChunkRawSize = 1;
+    options.experimentalSharedDictionaryEncoding =
+        SharedDictionaryEncodingConfig::builder()
+            .setExternalResolver(resolver)
+            .addColumnDictionary(
+                "c0",
+                SharedDictionaryConfig{
+                    .scope = scope,
+                    .dictionaryId = kDictionaryId,
+                    .useExternalAlphabet =
+                        scope == SharedDictionaryScope::File})
+            .build();
+    const auto file =
+        writeWithRandomStripes(rootPool(), input, std::move(options), seed);
+
+    const auto read = [&](const std::shared_ptr<common::ScanSpec>& scanSpec,
+                          const auto& passes) {
+      auto readers = makeReaders(
+          input,
+          file,
+          scanSpec,
+          /*preserveFlatMapsInMemory=*/false,
+          lazyColumnIo,
+          resolver);
+      validate(*input, *readers.rowReader, draw(1, 500), passes);
+    };
+    const auto makeScanSpec = [&] {
+      auto scanSpec = std::make_shared<common::ScanSpec>("root");
+      scanSpec->addAllChildFields(*input->type());
+      return scanSpec;
+    };
+    {
+      SCOPED_TRACE("full read");
+      read(makeScanSpec(), [](auto /*row*/) { return true; });
+    }
+    {
+      SCOPED_TRACE("random rows");
+      auto scanSpec = makeScanSpec();
+      scanSpec->childByName("c1")->setFilter(
+          std::make_unique<common::BigintRange>(1, 1, false));
+      read(scanSpec, [&](auto row) { return selected[row] == 1; });
+    }
+    {
+      SCOPED_TRACE("value filter");
+      // Some values of either kind pass.
+      std::vector<V> passing{distinct};
+      std::shuffle(passing.begin(), passing.end(), rng);
+      passing.resize(draw(1, passing.size()));
+      const bool nullAllowed = draw(0, 1) == 0;
+      auto scanSpec = makeScanSpec();
+      if constexpr (std::is_same_v<V, std::string>) {
+        scanSpec->childByName("c0")->setFilter(
+            std::make_unique<common::BytesValues>(passing, nullAllowed));
+        read(scanSpec, [&](auto row) {
+          return values[row].has_value()
+              ? std::find(passing.begin(), passing.end(), *values[row]) !=
+                  passing.end()
+              : nullAllowed;
+        });
+      } else {
+        // The range from the smallest to the largest passing value.
+        const auto [lower, upper] =
+            std::minmax_element(passing.begin(), passing.end());
+        scanSpec->childByName("c0")->setFilter(
+            std::make_unique<common::BigintRange>(*lower, *upper, nullAllowed));
+        read(scanSpec, [&](auto row) {
+          return values[row].has_value()
+              ? *lower <= *values[row] && *values[row] <= *upper
+              : nullAllowed;
+        });
+      }
+    }
+  };
+
+  const auto run = [&](uint32_t seed) {
+    switch (seed % 5) {
+      case 0:
+        return runSeed.template operator()<int8_t, int8_t>(seed);
+      case 1:
+        return runSeed.template operator()<int16_t, int16_t>(seed);
+      case 2:
+        return runSeed.template operator()<int32_t, int32_t>(seed);
+      case 3:
+        return runSeed.template operator()<int64_t, int64_t>(seed);
+      default:
+        return runSeed.template operator()<std::string, std::string_view>(seed);
+    }
+  };
+  for (const auto seed : kPrunedSharedDictionaryRegressionSeeds) {
+    run(seed);
+  }
+  const auto seed = folly::Random::secureRand32();
+  LOG(INFO) << "seed=" << seed;
+  run(seed);
 }
 
 } // namespace

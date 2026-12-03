@@ -3974,6 +3974,94 @@ TEST_F(RPCOperatorTest, tightenLimitOnlyLowersFunctionCeiling) {
   }
 }
 
+// With rpc.ratelimiter.tighten_limit, the floor is at most one decrease step
+// below the ceiling, so a ceiling below min_limit still backs off. Without it,
+// such a limiter stays fixed at its ceiling.
+TEST_F(RPCOperatorTest, tightenLimitKeepsFloorBelowCeiling) {
+  auto input =
+      makeNamedRowVector("prompt", makeFlatVector<StringView>({"bounded"}));
+  struct Case {
+    std::string function;
+    std::string key;
+    std::unordered_map<std::string, std::string> config;
+    // Zero when the limiter cannot back off.
+    double expectedFloor;
+  };
+  for (const auto& testCase : std::vector<Case>{
+           {"capped_rpc",
+            "capped-rpc",
+            {{core::QueryConfig::kRpcRateLimiterTightenLimit, "true"}},
+            32},
+           {"capped_rpc",
+            "capped-rpc",
+            {{core::QueryConfig::kRpcRateLimiterTightenLimit, "true"},
+             {core::QueryConfig::kRpcRateLimiterMaxLimit, "32"}},
+            16},
+           {"capped_rpc",
+            "capped-rpc",
+            {{core::QueryConfig::kRpcRateLimiterTightenLimit, "true"},
+             {core::QueryConfig::kRpcRateLimiterMaxLimit, "32"},
+             {core::QueryConfig::kRpcRateLimiterDecreaseFactor, "0.25"}},
+            8},
+           // The limiter clamps the decrease factor to [0.01, 0.99].
+           {"capped_rpc",
+            "capped-rpc",
+            {{core::QueryConfig::kRpcRateLimiterTightenLimit, "true"},
+             {core::QueryConfig::kRpcRateLimiterMaxLimit, "32"},
+             {core::QueryConfig::kRpcRateLimiterDecreaseFactor, "1.5"}},
+            31.68},
+           {"capped_rpc",
+            "capped-rpc",
+            {{core::QueryConfig::kRpcRateLimiterTightenLimit, "true"},
+             {core::QueryConfig::kRpcRateLimiterMaxLimit, "32"},
+             {core::QueryConfig::kRpcRateLimiterDecreaseFactor, "-1"}},
+            0.32},
+           // One step below the ceiling of 200 is above min_limit (50).
+           {"wide_ceiling_rpc",
+            "wide-ceiling-rpc",
+            {{core::QueryConfig::kRpcRateLimiterTightenLimit, "true"}},
+            50},
+           // A min_limit of 0 leaves the function's floor.
+           {"capped_rpc",
+            "capped-rpc",
+            {{core::QueryConfig::kRpcRateLimiterTightenLimit, "true"},
+             {core::QueryConfig::kRpcRateLimiterMinLimit, "0"}},
+            0.5},
+           // With neither ceiling, the limiter's default capacity (20) is the
+           // ceiling.
+           {"undeclared_bounds_rpc",
+            "undeclared-bounds-rpc",
+            {{core::QueryConfig::kRpcRateLimiterTightenLimit, "true"},
+             {core::QueryConfig::kRpcRateLimiterMaxLimit, "0"}},
+            10},
+           // A floor the session sets stays as given, so at the ceiling it
+           // holds the limiter there.
+           {"wide_ceiling_rpc",
+            "wide-ceiling-rpc",
+            {{core::QueryConfig::kRpcRateLimiterTightenLimit, "true"},
+             {core::QueryConfig::kRpcRateLimiterMaxLimit, "32"},
+             {core::QueryConfig::kRpcRateLimiterMinLimit, "32"}},
+            0},
+           {"capped_rpc",
+            "capped-rpc",
+            {{core::QueryConfig::kRpcRateLimiterMaxLimit, "32"}},
+            0},
+       }) {
+    SCOPED_TRACE(
+        fmt::format("{} {}", testCase.function, testCase.expectedFloor));
+    RPCRateLimiterRegistry::global().testingReset();
+    auto plan = PlanBuilder()
+                    .values(input)
+                    .rpc(testCase.function + "(prompt)")
+                    .planNode();
+    ASSERT_EQ(
+        AssertQueryBuilder(plan).configs(testCase.config).countResults(), 1);
+    const auto stats =
+        RPCRateLimiterRegistry::global().get(testCase.key).stats();
+    EXPECT_EQ(stats.floorMilli, std::llround(testCase.expectedFloor * 1'000));
+  }
+}
+
 TEST_F(RPCOperatorTest, negativeRateLimiterBoundsAreRejected) {
   auto input =
       makeNamedRowVector("prompt", makeFlatVector<StringView>({"healthy"}));

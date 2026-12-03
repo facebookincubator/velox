@@ -52,8 +52,10 @@
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/VarintEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
+#include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/deprecated/BlockBitPackingEncoding.h"
+#include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/encodings/tests/TestUtils.h"
 
 using namespace facebook;
@@ -813,6 +815,177 @@ TEST_F(EncodingSliceTest, rejectsVarintSliceOfTruncatedData) {
         nimble::VarintEncoding<uint64_t>::slice(
             truncatedView, /*offset=*/0, /*length=*/8, *buffer_, {}),
         "Varint skip runs past the end of the encoding.");
+  }
+}
+
+TEST_F(EncodingSliceTest, reselectsChildEncodingsOfRange) {
+  // A slice that starts inside a Delta stream re-encodes the range. The child
+  // streams of the range are computed from its values, so a child encoding
+  // chosen for the source may reject them.
+  const nimble::EncodingLayout trivial{
+      nimble::EncodingType::Trivial, {}, nimble::CompressionType::Uncompressed};
+  const auto dictionary = [](nimble::EncodingType alphabet,
+                             nimble::EncodingType indices) {
+    return nimble::EncodingLayout{
+        nimble::EncodingType::Dictionary,
+        {},
+        nimble::CompressionType::Uncompressed,
+        {
+            nimble::EncodingLayout{
+                alphabet, {}, nimble::CompressionType::Uncompressed},
+            nimble::EncodingLayout{
+                indices, {}, nimble::CompressionType::Uncompressed},
+        }};
+  };
+  const auto delta = [&](nimble::EncodingLayout deltas,
+                         nimble::EncodingLayout restatements) {
+    return nimble::EncodingLayout{
+        nimble::EncodingType::Delta,
+        {},
+        nimble::CompressionType::Uncompressed,
+        {std::move(deltas), std::move(restatements), trivial}};
+  };
+  const auto testSlice = [&](const nimble::EncodingLayout& layout,
+                             const nimble::Vector<int64_t>& values,
+                             bool sortDictionaryAlphabet,
+                             uint32_t offset,
+                             uint32_t length) {
+    nimble::Encoding::Options writeOptions;
+    writeOptions.sortDictionaryAlphabet = sortDictionaryAlphabet;
+    const auto encoded = nimble::EncodingFactory::encode<int64_t>(
+        std::make_unique<nimble::ReplayedEncodingSelectionPolicy<int64_t>>(
+            layout,
+            nimble::CompressionOptions{},
+            [](nimble::DataType dataType)
+                -> std::unique_ptr<nimble::EncodingSelectionPolicyBase> {
+              return nimble::ManualEncodingSelectionPolicyFactory{}
+                  .createPolicy(dataType);
+            }),
+        {values.data(), values.size()},
+        *buffer_,
+        writeOptions);
+
+    auto encoding = createEncoding(slice(encoded, offset, length));
+    ASSERT_EQ(encoding->rowCount(), length);
+    nimble::Vector<int64_t> output{pool_.get(), length};
+    encoding->materialize(length, output.data());
+    EXPECT_EQ(
+        std::vector<int64_t>(output.begin(), output.end()),
+        stdVector(values, offset, length));
+  };
+
+  // The writer sorted the alphabet of the deltas, {1, 3, 5}, and stored
+  // it as DeltaBlock, which needs non-decreasing values. In first-occurrence
+  // order, the alphabet of the deltas of rows [2, 11) is {3, 5, 1}.
+  {
+    SCOPED_TRACE("DeltaBlock alphabet");
+    testSlice(
+        delta(
+            dictionary(
+                nimble::EncodingType::DeltaBlock,
+                nimble::EncodingType::Trivial),
+            trivial),
+        makeVector<int64_t>(
+            {100, 105, 106, 109, 114, 115, 50, 55, 56, 59, 64, 65, 70}),
+        /*sortDictionaryAlphabet=*/true,
+        /*offset=*/2,
+        /*length=*/9);
+  }
+
+  // The sorted alphabet of the deltas, {1, 2, 3, 4, 5}, is an arithmetic
+  // progression, so the writer stored it as Sequence. The deltas of rows
+  // [6, 12) hold only {1, 3, 4}, which is not a progression in any order.
+  {
+    SCOPED_TRACE("Sequence alphabet");
+    testSlice(
+        delta(
+            dictionary(
+                nimble::EncodingType::Sequence, nimble::EncodingType::Trivial),
+            trivial),
+        makeVector<int64_t>(
+            {100, 101, 103, 106, 110, 115, 116, 119, 123, 127, 128, 131}),
+        /*sortDictionaryAlphabet=*/true,
+        /*offset=*/6,
+        /*length=*/6);
+  }
+
+  // The writer did not sort alphabets. The alphabet of the deltas, {1, 2},
+  // first occurs in increasing order, so DeltaBlock can store it. The
+  // restatements [50, 50, 30, 30] have alphabet {50, 30} and indices
+  // [0, 0, 1, 1], which DeltaBlock can store too. Rows [4, 12) have
+  // restatements [51, 30, 30], whose indices decrease once their alphabet is
+  // sorted.
+  {
+    SCOPED_TRACE("DeltaBlock indices of an unsorted alphabet");
+    testSlice(
+        delta(
+            dictionary(
+                nimble::EncodingType::DeltaBlock,
+                nimble::EncodingType::Trivial),
+            dictionary(
+                nimble::EncodingType::Trivial,
+                nimble::EncodingType::DeltaBlock)),
+        makeVector<int64_t>({50, 51, 53, 50, 51, 53, 30, 31, 33, 30, 31, 33}),
+        /*sortDictionaryAlphabet=*/false,
+        /*offset=*/4,
+        /*length=*/8);
+  }
+
+  // The restatements [10, 21] are non-decreasing, so DeltaBlock can store them.
+  // The first row of a range is a restatement too, so rows [2, 5) have
+  // restatements [25, 21].
+  {
+    SCOPED_TRACE("DeltaBlock restatements");
+    testSlice(
+        delta(
+            trivial,
+            nimble::EncodingLayout{
+                nimble::EncodingType::DeltaBlock,
+                {},
+                nimble::CompressionType::Uncompressed}),
+        makeVector<int64_t>({10, 20, 25, 21, 30}),
+        /*sortDictionaryAlphabet=*/false,
+        /*offset=*/2,
+        /*length=*/3);
+  }
+
+  // The deltas [1, 1, 2, 2, 3, 3] have run lengths [2, 2, 2], which Constant
+  // stores. The range cuts the first run, so the deltas of rows [3, 7) have run
+  // lengths [1, 2].
+  {
+    SCOPED_TRACE("Constant run lengths");
+    testSlice(
+        delta(
+            nimble::EncodingLayout{
+                nimble::EncodingType::RLE,
+                {},
+                nimble::CompressionType::Uncompressed,
+                {
+                    nimble::EncodingLayout{
+                        nimble::EncodingType::Constant,
+                        {},
+                        nimble::CompressionType::Uncompressed},
+                    trivial,
+                }},
+            trivial),
+        makeVector<int64_t>({100, 101, 102, 104, 106, 109, 112}),
+        /*sortDictionaryAlphabet=*/false,
+        /*offset=*/3,
+        /*length=*/4);
+  }
+
+  // A range of one row has no deltas, and Dictionary rejects an empty stream.
+  {
+    SCOPED_TRACE("Empty deltas");
+    testSlice(
+        delta(
+            dictionary(
+                nimble::EncodingType::Trivial, nimble::EncodingType::Trivial),
+            trivial),
+        makeVector<int64_t>({100, 105, 106, 109}),
+        /*sortDictionaryAlphabet=*/false,
+        /*offset=*/2,
+        /*length=*/1);
   }
 }
 

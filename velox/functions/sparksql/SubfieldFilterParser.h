@@ -13,19 +13,17 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
 #pragma once
 
-#include <string>
-#include <vector>
+#include "velox/expression/ExprToSubfieldFilter.h"
 
-#include "velox/exec/AggregateUtil.h"
+namespace facebook::velox::functions::sparksql {
 
-namespace facebook::velox::functions::aggregate::sparksql {
+/// Converts predicates on Spark functions into subfield filters.
+class SubfieldFilterParser : public exec::DefaultSubfieldFilterParser {
+ public:
+  /// @param prefix The prefix Spark functions are registered with.
+  explicit SubfieldFilterParser(const std::string& prefix);
+};
 
-std::vector<exec::AggregateRegistrationResult> registerBitwiseXorAggregate(
-    const std::string& name,
-    bool withCompanionFunctions,
-    bool overwrite);
-
-} // namespace facebook::velox::functions::aggregate::sparksql
+} // namespace facebook::velox::functions::sparksql

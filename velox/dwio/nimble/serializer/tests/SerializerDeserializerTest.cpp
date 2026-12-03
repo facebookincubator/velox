@@ -118,6 +118,24 @@ class SerializationTest : public ::testing::TestWithParam<TestParams> {
     };
   }
 
+  // Asserts that kBlob rejects encodingLayoutTree, because replayed encodings
+  // would replace Trivial. The encodingLayoutTree tests call this for the
+  // kBlob params, so those params check the rejection rather than a round
+  // trip.
+  void assertBlobRejectsEncodingLayoutTree() {
+    ASSERT_EQ(version(), SerializationVersion::kBlob);
+    const SerializerOptions options{
+        .version = version(),
+        .encodingLayoutTree = EncodingLayoutTree{Kind::Row, {}, ""},
+        .compressionOptions = compressionOptions(),
+        .blobCompressionOptions = blobCompressionOptions(),
+    };
+    NIMBLE_ASSERT_USER_THROW(
+        std::make_unique<Serializer>(
+            options, velox::ROW("id", velox::BIGINT()), pool_.get()),
+        "kBlob does not support encodingLayoutTree");
+  }
+
   // Result of serializing input vectors.
   struct SerializeResult {
     // One serialized buffer per input vector (or per stripe for kTablet).
@@ -4381,7 +4399,8 @@ TEST_F(SerializationTest, legacyHeaderlessMalformedBlobs) {
 // Test encoding layout tree for non-FlatMap types.
 TEST_P(SerializationTest, encodingLayoutTree) {
   if (version() == SerializationVersion::kBlob) {
-    GTEST_SKIP() << "kBlob rejects encodingLayoutTree.";
+    assertBlobRejectsEncodingLayoutTree();
+    return;
   }
 
   // ROW type with scalar, string, and nested Map(Array(Array(Int))) children.
@@ -4635,7 +4654,8 @@ TEST_P(SerializationTest, encodingLayoutTree) {
 // Serializer → Deserializer path.
 TEST_P(SerializationTest, pforColumnarRoundTrip) {
   if (version() == SerializationVersion::kBlob) {
-    GTEST_SKIP() << "kBlob rejects encodingLayoutTree.";
+    assertBlobRejectsEncodingLayoutTree();
+    return;
   }
 
   auto type = velox::ROW({
@@ -4718,7 +4738,8 @@ TEST_P(SerializationTest, pforColumnarRoundTrip) {
 // nested per-block metadata sub-streams (baselines, bit widths, data offsets).
 TEST_P(SerializationTest, blockBitPackingColumnarRoundTrip) {
   if (version() == SerializationVersion::kBlob) {
-    GTEST_SKIP() << "kBlob rejects encodingLayoutTree.";
+    assertBlobRejectsEncodingLayoutTree();
+    return;
   }
 
   auto type = velox::ROW({
@@ -4800,7 +4821,8 @@ TEST_P(SerializationTest, blockBitPackingColumnarRoundTrip) {
 // integrity through the full Serializer → Deserializer path.
 TEST_P(SerializationTest, simdForBitpackColumnarRoundTrip) {
   if (version() == SerializationVersion::kBlob) {
-    GTEST_SKIP() << "kBlob rejects encodingLayoutTree.";
+    assertBlobRejectsEncodingLayoutTree();
+    return;
   }
 
   auto type = velox::ROW({
@@ -4876,7 +4898,8 @@ TEST_P(SerializationTest, simdForBitpackColumnarRoundTrip) {
 // types.
 TEST_P(SerializationTest, encodingLayoutTreeFlatMap) {
   if (version() == SerializationVersion::kBlob) {
-    GTEST_SKIP() << "kBlob rejects encodingLayoutTree.";
+    assertBlobRejectsEncodingLayoutTree();
+    return;
   }
 
   // Use nested types to test:
@@ -5192,7 +5215,8 @@ TEST_P(SerializationTest, encodingLayoutTreeFlatMap) {
 // Test that wrong encoding layout tree kind throws an error.
 TEST_P(SerializationTest, encodingLayoutTreeWrongKind) {
   if (version() == SerializationVersion::kBlob) {
-    GTEST_SKIP() << "kBlob rejects encodingLayoutTree.";
+    assertBlobRejectsEncodingLayoutTree();
+    return;
   }
 
   // Test: Pass Row layout for a Scalar column.
@@ -5227,7 +5251,8 @@ TEST_P(SerializationTest, encodingLayoutTreeWrongKind) {
 // Test that FlatMap vs Map mismatch throws an error.
 TEST_P(SerializationTest, encodingLayoutTreeFlatMapForMap) {
   if (version() == SerializationVersion::kBlob) {
-    GTEST_SKIP() << "kBlob rejects encodingLayoutTree.";
+    assertBlobRejectsEncodingLayoutTree();
+    return;
   }
 
   // Test: Pass FlatMap layout for a Map column.
@@ -5263,7 +5288,8 @@ TEST_P(SerializationTest, encodingLayoutTreeFlatMapForMap) {
 // Test that Map vs FlatMap mismatch throws an error.
 TEST_P(SerializationTest, encodingLayoutTreeMapForFlatMap) {
   if (version() == SerializationVersion::kBlob) {
-    GTEST_SKIP() << "kBlob rejects encodingLayoutTree.";
+    assertBlobRejectsEncodingLayoutTree();
+    return;
   }
 
   // Test: Pass Map layout for a FlatMap column.

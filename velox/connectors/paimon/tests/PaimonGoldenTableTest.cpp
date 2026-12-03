@@ -369,6 +369,10 @@ TEST_F(PaimonGoldenTableTest, javaTables) {
       // arrays, runs and a tree of 64-bit keys, with a single-row key and nulls
       // that keep a bitmap stored without runOptimize.
       "aggregation_bitmaps",
+      // A merge split of an aggregation table whose theta and HLL sketches
+      // merge in list, set and HLL modes, of HLL sketches of other lgK and
+      // types, with a single-row key and nulls.
+      "aggregation_sketches",
       // A merge split of a partial-update table.
       "partial_update",
       // A merge split of a partial-update table that skips DELETE and
