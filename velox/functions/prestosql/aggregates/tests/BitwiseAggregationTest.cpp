@@ -13,7 +13,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/exec/Aggregate.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+#include "velox/expression/FunctionSignature.h"
 #include "velox/functions/lib/aggregates/tests/utils/AggregationTestBase.h"
 
 using namespace facebook::velox::exec::test;
@@ -29,9 +31,7 @@ class BitwiseAggregationTest : public AggregationTestBase {
     AggregationTestBase::SetUp();
   }
 
-  RowTypePtr rowType_{
-      ROW({"c0", "c1", "c2", "c3", "c4"},
-          {BIGINT(), TINYINT(), SMALLINT(), INTEGER(), BIGINT()})};
+  RowTypePtr rowType_{ROW({"c0", "c1"}, BIGINT())};
 };
 
 TEST_F(BitwiseAggregationTest, bitwiseOr) {
@@ -41,28 +41,17 @@ TEST_F(BitwiseAggregationTest, bitwiseOr) {
   // Global aggregation.
   AggregationTester(*this)
       .inputs(vectors)
-      .aggregates(
-          {"bitwise_or_agg(c1)",
-           "bitwise_or_agg(c2)",
-           "bitwise_or_agg(c3)",
-           "bitwise_or_agg(c4)"})
-      .assertResults(
-          "SELECT bit_or(c1), bit_or(c2), bit_or(c3), bit_or(c4) FROM tmp");
+      .aggregates({"bitwise_or_agg(c1)"})
+      .assertResults("SELECT bit_or(c1) FROM tmp");
 
   // Group by partial aggregation.
   AggregationTester(*this)
       .inputs(vectors)
-      .preAggregation([&](auto& builder) {
-        builder.project({"c0 % 10", "c1", "c2", "c3", "c4"});
-      })
+      .preAggregation(
+          [&](auto& builder) { builder.project({"c0 % 10", "c1"}); })
       .groupBy({"p0"})
-      .aggregates(
-          {"bitwise_or_agg(c1)",
-           "bitwise_or_agg(c2)",
-           "bitwise_or_agg(c3)",
-           "bitwise_or_agg(c4)"})
-      .assertResults(
-          "SELECT c0 % 10, bit_or(c1), bit_or(c2), bit_or(c3), bit_or(c4) FROM tmp GROUP BY 1");
+      .aggregates({"bitwise_or_agg(c1)"})
+      .assertResults("SELECT c0 % 10, bit_or(c1) FROM tmp GROUP BY 1");
 }
 
 TEST_F(BitwiseAggregationTest, bitwiseAnd) {
@@ -72,28 +61,17 @@ TEST_F(BitwiseAggregationTest, bitwiseAnd) {
   // Global aggregation.
   AggregationTester(*this)
       .inputs(vectors)
-      .aggregates(
-          {"bitwise_and_agg(c1)",
-           "bitwise_and_agg(c2)",
-           "bitwise_and_agg(c3)",
-           "bitwise_and_agg(c4)"})
-      .assertResults(
-          "SELECT bit_and(c1), bit_and(c2), bit_and(c3), bit_and(c4) FROM tmp");
+      .aggregates({"bitwise_and_agg(c1)"})
+      .assertResults("SELECT bit_and(c1) FROM tmp");
 
   // Group by aggregation.
   AggregationTester(*this)
       .inputs(vectors)
-      .preAggregation([&](auto& builder) {
-        builder.project({"c0 % 10", "c1", "c2", "c3", "c4"});
-      })
+      .preAggregation(
+          [&](auto& builder) { builder.project({"c0 % 10", "c1"}); })
       .groupBy({"p0"})
-      .aggregates(
-          {"bitwise_and_agg(c1)",
-           "bitwise_and_agg(c2)",
-           "bitwise_and_agg(c3)",
-           "bitwise_and_agg(c4)"})
-      .assertResults(
-          "SELECT c0 % 10, bit_and(c1), bit_and(c2), bit_and(c3), bit_and(c4) FROM tmp GROUP BY 1");
+      .aggregates({"bitwise_and_agg(c1)"})
+      .assertResults("SELECT c0 % 10, bit_and(c1) FROM tmp GROUP BY 1");
 }
 
 TEST_F(BitwiseAggregationTest, bitwiseXor) {
@@ -103,28 +81,28 @@ TEST_F(BitwiseAggregationTest, bitwiseXor) {
   // Global aggregation.
   AggregationTester(*this)
       .inputs(vectors)
-      .aggregates(
-          {"bitwise_xor_agg(c1)",
-           "bitwise_xor_agg(c2)",
-           "bitwise_xor_agg(c3)",
-           "bitwise_xor_agg(c4)"})
-      .assertResults(
-          "SELECT bit_xor(c1), bit_xor(c2), bit_xor(c3), bit_xor(c4) FROM tmp");
+      .aggregates({"bitwise_xor_agg(c1)"})
+      .assertResults("SELECT bit_xor(c1) FROM tmp");
 
   // Group by aggregation.
   AggregationTester(*this)
       .inputs(vectors)
-      .preAggregation([&](auto& builder) {
-        builder.project({"c0 % 10", "c1", "c2", "c3", "c4"});
-      })
+      .preAggregation(
+          [&](auto& builder) { builder.project({"c0 % 10", "c1"}); })
       .groupBy({"p0"})
-      .aggregates(
-          {"bitwise_xor_agg(c1)",
-           "bitwise_xor_agg(c2)",
-           "bitwise_xor_agg(c3)",
-           "bitwise_xor_agg(c4)"})
-      .assertResults(
-          "SELECT c0 % 10, bit_xor(c1), bit_xor(c2), bit_xor(c3), bit_xor(c4) FROM tmp GROUP BY 1");
+      .aggregates({"bitwise_xor_agg(c1)"})
+      .assertResults("SELECT c0 % 10, bit_xor(c1) FROM tmp GROUP BY 1");
+}
+
+TEST_F(BitwiseAggregationTest, signatures) {
+  for (const auto* name :
+       {"bitwise_and_agg", "bitwise_or_agg", "bitwise_xor_agg"}) {
+    SCOPED_TRACE(name);
+    auto signatures = exec::getAggregateFunctionSignatures(name);
+    ASSERT_TRUE(signatures.has_value());
+    EXPECT_EQ(
+        exec::toString(signatures.value()), "(bigint) -> bigint -> bigint");
+  }
 }
 
 } // namespace

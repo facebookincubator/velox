@@ -4563,33 +4563,17 @@ TEST_F(TableScanTest, bitwiseAggregationPushdown) {
 
   auto op = PlanBuilder()
                 .tableScan(rowType_)
-                .singleAggregation(
-                    {"c5"},
-                    {"bitwise_and_agg(c0)",
-                     "bitwise_and_agg(c1)",
-                     "bitwise_and_agg(c2)",
-                     "bitwise_and_agg(c6)"})
+                .singleAggregation({"c5"}, {"bitwise_and_agg(c0)"})
                 .planNode();
 
-  assertQuery(
-      op,
-      {filePath},
-      "SELECT c5, bit_and(c0), bit_and(c1), bit_and(c2), bit_and(c6) FROM tmp group by c5");
+  assertQuery(op, {filePath}, "SELECT c5, bit_and(c0) FROM tmp group by c5");
 
   op = PlanBuilder()
            .tableScan(rowType_)
-           .singleAggregation(
-               {"c5"},
-               {"bitwise_or_agg(c0)",
-                "bitwise_or_agg(c1)",
-                "bitwise_or_agg(c2)",
-                "bitwise_or_agg(c6)"})
+           .singleAggregation({"c5"}, {"bitwise_or_agg(c0)"})
            .planNode();
 
-  assertQuery(
-      op,
-      {filePath},
-      "SELECT c5, bit_or(c0), bit_or(c1), bit_or(c2), bit_or(c6) FROM tmp group by c5");
+  assertQuery(op, {filePath}, "SELECT c5, bit_or(c0) FROM tmp group by c5");
 }
 
 TEST_F(TableScanTest, aggregationPushdownSchemaEvolution) {
@@ -4628,18 +4612,12 @@ TEST_F(TableScanTest, aggregationPushdownSchemaEvolution) {
   };
   test(BOOLEAN(), TINYINT(), {"min", "max"});
   test(BOOLEAN(), BIGINT(), {"min", "max"});
-  test(
-      TINYINT(),
-      INTEGER(),
-      {"min", "max", "sum", "bitwise_and_agg", "bitwise_or_agg"});
+  test(TINYINT(), INTEGER(), {"min", "max", "sum"});
   test(
       TINYINT(),
       BIGINT(),
       {"min", "max", "sum", "bitwise_and_agg", "bitwise_or_agg"});
-  test(
-      SMALLINT(),
-      INTEGER(),
-      {"min", "max", "sum", "bitwise_and_agg", "bitwise_or_agg"});
+  test(SMALLINT(), INTEGER(), {"min", "max", "sum"});
   test(
       INTEGER(),
       BIGINT(),

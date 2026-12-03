@@ -121,15 +121,8 @@ int main(int argc, char** argv) {
   // experience, and initialize glog and gflags.
   folly::Init init(&argc, &argv);
 
-  // Register only presto supported signatures if we are verifying against
-  // Presto.
-  if (FLAGS_presto_url.empty()) {
-    facebook::velox::aggregate::prestosql::registerAllAggregateFunctions(
-        "", false);
-  } else {
-    facebook::velox::aggregate::prestosql::registerAllAggregateFunctions(
-        "", false, true);
-  }
+  facebook::velox::aggregate::prestosql::registerAllAggregateFunctions(
+      "", false);
 
   facebook::velox::functions::prestosql::registerAllScalarFunctions();
   facebook::velox::window::prestosql::registerAllWindowFunctions();

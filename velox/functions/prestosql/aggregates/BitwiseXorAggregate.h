@@ -24,6 +24,5 @@ namespace facebook::velox::aggregate::prestosql {
 void registerBitwiseXorAggregate(
     const std::vector<std::string>& names,
     bool withCompanionFunctions,
-    bool onlyPrestoSignatures,
     bool overwrite);
 } // namespace facebook::velox::aggregate::prestosql

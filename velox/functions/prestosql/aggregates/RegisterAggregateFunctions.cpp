@@ -95,7 +95,6 @@ extern void registerAverageAggregate(
 extern void registerBitwiseXorAggregate(
     const std::vector<std::string>& names,
     bool withCompanionFunctions,
-    bool onlyPrestoSignatures,
     bool overwrite);
 extern void registerChecksumAggregate(
     const std::vector<std::string>& names,
@@ -200,12 +199,10 @@ extern void registerApproxDistinctAggregates(
 extern void registerBitwiseAndAggregate(
     const std::vector<std::string>& names,
     bool withCompanionFunctions,
-    bool onlyPrestoSignatures,
     bool overwrite);
 extern void registerBitwiseOrAggregate(
     const std::vector<std::string>& names,
     bool withCompanionFunctions,
-    bool onlyPrestoSignatures,
     bool overwrite);
 extern void registerBoolAndAggregate(
     const std::vector<std::string>& names,
@@ -324,7 +321,7 @@ extern void registerQDigestAggAggregate(
 void registerAllAggregateFunctions(
     const std::string& prefix,
     bool withCompanionFunctions,
-    bool onlyPrestoSignatures,
+    bool /*onlyPrestoSignatures*/,
     bool overwrite) {
   registerJsonType();
   registerSetDigestType();
@@ -360,20 +357,11 @@ void registerAllAggregateFunctions(
 #endif
   registerAverageAggregate({prefix + kAvg}, withCompanionFunctions, overwrite);
   registerBitwiseAndAggregate(
-      {prefix + kBitwiseAnd},
-      withCompanionFunctions,
-      onlyPrestoSignatures,
-      overwrite);
+      {prefix + kBitwiseAnd}, withCompanionFunctions, overwrite);
   registerBitwiseOrAggregate(
-      {prefix + kBitwiseOr},
-      withCompanionFunctions,
-      onlyPrestoSignatures,
-      overwrite);
+      {prefix + kBitwiseOr}, withCompanionFunctions, overwrite);
   registerBitwiseXorAggregate(
-      {prefix + kBitwiseXor},
-      withCompanionFunctions,
-      onlyPrestoSignatures,
-      overwrite);
+      {prefix + kBitwiseXor}, withCompanionFunctions, overwrite);
   registerBoolAndAggregate(
       {prefix + kEvery, prefix + kBoolAnd}, withCompanionFunctions, overwrite);
   registerBoolOrAggregate(
