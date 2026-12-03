@@ -24,7 +24,11 @@
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/common/tests/TestUtils.h"
+#include "velox/dwio/nimble/encodings/ConstantEncoding.h"
+#include "velox/dwio/nimble/encodings/RLEEncoding.h"
 #include "velox/dwio/nimble/encodings/SentinelEncoding.h"
+#include "velox/dwio/nimble/encodings/SliceEncoding.h"
+#include "velox/dwio/nimble/encodings/SparseBoolEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/common/Encoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
@@ -240,6 +244,82 @@ TYPED_TEST(NullableEncodingTest, materialize) {
         encoding->materialize(length, buffer.data());
         for (uint32_t i = 0; i < length; ++i) {
           ASSERT_EQ(buffer[i], spreadData[offset + i]);
+        }
+      }
+    }
+  }
+}
+
+// readNulls writes the null bits from an unaligned offset, leaves the other
+// bits alone, and skips the non-null values, so a later materialize returns
+// the rows that follow.
+TYPED_TEST(NullableEncodingTest, readNulls) {
+  using E = typename TypeParam::encoding_type::cppDataType;
+  const nimble::Encoding::Options options{
+      .useVarintRowCount = TypeParam::useVarint};
+  constexpr uint64_t kPattern = 0xA5A5A5A5A5A5A5A5ULL;
+  constexpr int kBegin = 13;
+  const auto patternBit = [](uint64_t bit) {
+    return ((kPattern >> (bit % 64)) & 1) != 0;
+  };
+
+  auto seed = folly::Random::rand32();
+  LOG(INFO) << "seed: " << seed;
+  std::mt19937 rng(seed);
+
+  for (int run = 0; run < this->kNumRandomRuns; ++run) {
+    const std::vector<nimble::Vector<E>> dataPatterns =
+        this->util_->template makeDataPatterns<E>(
+            rng, this->kMaxRows, this->buffer_.get());
+    for (const auto& data : dataPatterns) {
+      for (auto nullPattern :
+           {NullsPattern::None, NullsPattern::All, NullsPattern::Random}) {
+        const nimble::Vector<bool> nulls = this->makeRandomNulls(
+            rng, folly::to<uint32_t>(data.size()), nullPattern);
+        const nimble::Vector<E> spreadData =
+            spreadNullsIntoData<E>(*this->pool_, data, nulls);
+
+        std::vector<velox::BufferPtr> newStringBuffers;
+        const auto stringBufferFactory = [&](uint32_t totalLength) {
+          auto& buffer = newStringBuffers.emplace_back(
+              velox::AlignedBuffer::allocate<char>(
+                  totalLength, this->pool_.get()));
+          return buffer->template asMutable<void>();
+        };
+        auto encoding = nimble::test::Encoder<nimble::NullableEncoding<E>>::
+            createNullableEncoding(
+                *this->buffer_,
+                data,
+                nulls,
+                stringBufferFactory,
+                nimble::CompressionType::Uncompressed,
+                options);
+        const uint32_t rowCount = encoding->rowCount();
+
+        // Two calls, so the second starts where the first left off.
+        const uint32_t blockSize = rowCount / 3;
+        const uint32_t numRead = 2 * blockSize;
+        std::vector<uint64_t> bits(
+            velox::bits::nwords(kBegin + numRead) + 1, kPattern);
+        encoding->readNulls(blockSize, bits.data(), kBegin);
+        encoding->readNulls(blockSize, bits.data(), kBegin + blockSize);
+        for (uint32_t row = 0; row < numRead; ++row) {
+          ASSERT_EQ(
+              velox::bits::isBitSet(bits.data(), kBegin + row), nulls[row])
+              << "row " << row;
+        }
+        for (uint64_t bit = 0; bit < 64 * bits.size(); ++bit) {
+          if (bit < kBegin || bit >= kBegin + numRead) {
+            ASSERT_EQ(velox::bits::isBitSet(bits.data(), bit), patternBit(bit))
+                << "bit " << bit;
+          }
+        }
+
+        const uint32_t numRest = rowCount - numRead;
+        nimble::Vector<E> rest(this->pool_.get(), numRest);
+        encoding->materialize(numRest, rest.data());
+        for (uint32_t i = 0; i < numRest; ++i) {
+          ASSERT_EQ(rest[i], spreadData[numRead + i]) << "row " << numRead + i;
         }
       }
     }
@@ -632,16 +712,180 @@ void checkOutput(
     const T* data,
     const char* actualNulls,
     const T* actualData,
-    bool hasNulls) {
+    bool hasNulls,
+    uint32_t outputOffset = 0) {
   if (nulls[index]) {
-    ASSERT_EQ(data[index], actualData[index]) << index;
+    ASSERT_EQ(data[index], actualData[index + outputOffset]) << index;
   }
   if (hasNulls) {
     ASSERT_EQ(
         velox::bits::isBitSet(
-            reinterpret_cast<const uint8_t*>(actualNulls), index),
+            reinterpret_cast<const uint8_t*>(actualNulls),
+            index + outputOffset),
         nulls[index])
         << index;
+  }
+}
+
+void checkNullableMaterialization(
+    velox::memory::MemoryPool& pool,
+    const nimble::Vector<bool>& nonNulls,
+    std::string_view serializedNulls) {
+  const auto rowCount = folly::to<uint32_t>(nonNulls.size());
+  nimble::Vector<uint32_t> values(&pool);
+  for (uint32_t row = 0; row < rowCount; ++row) {
+    if (nonNulls[row]) {
+      values.push_back(row + 1);
+    }
+  }
+  const auto expected = spreadNullsIntoData<uint32_t>(pool, values, nonNulls);
+
+  nimble::Buffer valueChildBuffer{pool};
+  const auto serializedValues =
+      nimble::test::Encoder<nimble::TrivialEncoding<uint32_t>>::encode(
+          valueChildBuffer, values, nimble::CompressionType::Uncompressed);
+  nimble::Buffer nullableBuffer{pool};
+  const auto serializedNullable =
+      nimble::NullableEncoding<uint32_t>::encodeNullable(
+          rowCount, serializedValues, serializedNulls, nullableBuffer, {});
+  nimble::NullableEncoding<uint32_t> encoding{
+      pool, serializedNullable, [](uint32_t /*totalLength*/) -> void* {
+        return nullptr;
+      }};
+
+  nimble::Vector<uint32_t> output(&pool, rowCount);
+  nimble::Vector<char> outputNulls(&pool, rowCount);
+  const auto nonNullCount = encoding.materializeNullable(
+      rowCount, output.data(), [&]() -> void* { return outputNulls.data(); });
+  EXPECT_EQ(nonNullCount, values.size());
+  for (uint32_t row = 0; row < rowCount; ++row) {
+    checkOutput(
+        row,
+        nonNulls.data(),
+        expected.data(),
+        outputNulls.data(),
+        output.data(),
+        nonNullCount != rowCount);
+  }
+}
+
+template <typename NullEncoding>
+void checkNullableMaterialization(
+    velox::memory::MemoryPool& pool,
+    const nimble::Vector<bool>& nonNulls) {
+  nimble::Buffer nullChildBuffer{pool};
+  const auto serializedNulls = nimble::test::Encoder<NullEncoding>::encode(
+      nullChildBuffer, nonNulls, nimble::CompressionType::Uncompressed);
+  checkNullableMaterialization(pool, nonNulls, serializedNulls);
+}
+
+TEST_F(NullableEncodingSliceTest, materializeNullableBoolChildren) {
+  {
+    SCOPED_TRACE("Constant");
+    checkNullableMaterialization<nimble::ConstantEncoding<bool>>(
+        *pool_, toBoolVector({true, true, true, true}));
+  }
+  {
+    SCOPED_TRACE("Trivial");
+    checkNullableMaterialization<nimble::TrivialEncoding<bool>>(
+        *pool_, toBoolVector({true, false, true, false, true}));
+  }
+  {
+    SCOPED_TRACE("RLE");
+    checkNullableMaterialization<nimble::RLEEncoding<bool>>(
+        *pool_, toBoolVector({true, true, false, false, false, true, true}));
+  }
+  {
+    SCOPED_TRACE("SparseBool");
+    checkNullableMaterialization<nimble::SparseBoolEncoding>(
+        *pool_, toBoolVector({false, false, true, false, false}));
+  }
+  {
+    SCOPED_TRACE("Slice");
+    const auto source = toBoolVector({false, true, true, false, true, false});
+    nimble::Buffer sourceBuffer{*pool_};
+    const auto serializedSource =
+        nimble::test::Encoder<nimble::RLEEncoding<bool>>::encode(
+            sourceBuffer, source, nimble::CompressionType::Uncompressed);
+    nimble::Buffer sliceBuffer{*pool_};
+    const auto serializedNulls = nimble::SliceEncoding<bool>::wrap(
+        serializedSource,
+        /*offset=*/1,
+        /*length=*/4,
+        sliceBuffer,
+        {});
+    checkNullableMaterialization(
+        *pool_, toBoolVector({true, true, false, true}), serializedNulls);
+  }
+}
+
+// A chunk without nulls is written without NullableEncoding. The base
+// readNulls marks its rows not null, leaves the other bits alone, and skips
+// the values.
+TEST_F(NullableEncodingSliceTest, readNullsWithoutNullableEncoding) {
+  nimble::Buffer buffer{*pool_};
+  const auto encoded =
+      nimble::test::Encoder<nimble::TrivialEncoding<int32_t>>::encode(
+          buffer, toInt32Vector({10, 20, 30, 40, 50}));
+  const auto encoding = nimble::EncodingFactory().create(
+      *pool_, encoded, [](uint32_t /*totalLength*/) -> void* {
+        return nullptr;
+      });
+  ASSERT_FALSE(encoding->isNullable());
+  uint64_t nulls{0b1000'0001};
+  encoding->readNulls(3, &nulls, /*begin=*/2);
+  EXPECT_EQ(nulls, 0b1001'1101);
+  std::array<int32_t, 2> rest{};
+  encoding->materialize(rest.size(), rest.data());
+  EXPECT_EQ(rest, (std::array<int32_t, 2>{40, 50}));
+}
+
+TEST(NullableEncodingEdgeTest, materializeNullableWordBoundaries) {
+  auto pool = velox::memory::deprecatedAddDefaultLeafMemoryPool();
+
+  for (const uint32_t rowCount : {1U, 63U, 64U, 65U, 127U, 128U, 129U}) {
+    SCOPED_TRACE(testing::Message() << "rowCount=" << rowCount);
+    for (const bool lastRowIsNonNull : {false, true}) {
+      SCOPED_TRACE(
+          testing::Message() << "lastRowIsNonNull=" << lastRowIsNonNull);
+      nimble::Vector<bool> nonNulls(pool.get(), rowCount, !lastRowIsNonNull);
+      nonNulls[rowCount - 1] = lastRowIsNonNull;
+
+      nimble::Vector<uint32_t> values(pool.get());
+      for (uint32_t row = 0; row < rowCount; ++row) {
+        if (nonNulls[row]) {
+          values.push_back(row + 1);
+        }
+      }
+      const auto expected =
+          spreadNullsIntoData<uint32_t>(*pool, values, nonNulls);
+
+      nimble::Buffer encoded{*pool};
+      auto encoding = nimble::test::
+          Encoder<nimble::NullableEncoding<uint32_t>>::createNullableEncoding(
+              encoded,
+              values,
+              nonNulls,
+              [](uint32_t /*totalLength*/) -> void* { return nullptr; },
+              nimble::CompressionType::Uncompressed);
+      nimble::Vector<uint32_t> output(pool.get(), rowCount);
+      nimble::Vector<char> outputNulls(pool.get(), rowCount);
+
+      const auto nonNullCount = encoding->materializeNullable(
+          rowCount, output.data(), [&]() -> void* {
+            return outputNulls.data();
+          });
+      EXPECT_EQ(nonNullCount, values.size());
+      for (uint32_t row = 0; row < rowCount; ++row) {
+        checkOutput(
+            row,
+            nonNulls.data(),
+            expected.data(),
+            outputNulls.data(),
+            output.data(),
+            nonNullCount != rowCount);
+      }
+    }
   }
 }
 
@@ -874,8 +1118,10 @@ TYPED_TEST(NullableEncodingTest, materializeNullable) {
                 options);
         ASSERT_TRUE(encoding->isNullable());
         const uint32_t rowCount = encoding->rowCount();
-        nimble::Vector<E> buffer(this->pool_.get(), rowCount);
-        nimble::Vector<char> bitmap(this->pool_.get(), rowCount);
+        constexpr uint32_t kOutputOffset = 11;
+        nimble::Vector<E> buffer(this->pool_.get(), rowCount + kOutputOffset);
+        nimble::Vector<char> bitmap(
+            this->pool_.get(), rowCount + kOutputOffset);
 
         auto nonNullCount = encoding->materializeNullable(
             rowCount, buffer.data(), [&]() { return bitmap.data(); });
@@ -891,6 +1137,27 @@ TYPED_TEST(NullableEncodingTest, materializeNullable) {
               bitmap.data(),
               buffer.data(),
               nonNullCount != rowCount);
+        }
+
+        encoding->reset();
+        nonNullCount = encoding->materializeNullable(
+            rowCount,
+            buffer.data(),
+            [&]() { return bitmap.data(); },
+            nullptr,
+            kOutputOffset);
+        EXPECT_EQ(
+            std::accumulate(nulls.data(), nulls.data() + nulls.size(), 0),
+            nonNullCount);
+        for (int i = 0; i < rowCount; ++i) {
+          checkOutput(
+              i,
+              nulls.data(),
+              spreadData.data(),
+              bitmap.data(),
+              buffer.data(),
+              nonNullCount != rowCount,
+              kOutputOffset);
         }
 
         encoding->reset();

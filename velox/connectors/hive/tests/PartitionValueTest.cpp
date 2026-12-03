@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "velox/connectors/hive/PartitionValue.h"
+#include "velox/connectors/common/PartitionValue.h"
 
 #include <gtest/gtest.h>
 
@@ -25,15 +25,16 @@
 namespace facebook::velox::connector::hive {
 namespace {
 
-using TimestampMode = PartitionValue::TimestampMode;
-using DateMode = PartitionValue::DateMode;
+using TimestampMode = connector::PartitionValue::TimestampMode;
+using DateMode = connector::PartitionValue::DateMode;
 
 Variant toVariant(
     std::string_view value,
     const TypePtr& type,
     TimestampMode timestampMode = TimestampMode::kUtc,
     DateMode dateMode = DateMode::kIsoString) {
-  return PartitionValue::fromString(value, *type, timestampMode, dateMode);
+  return connector::PartitionValue::fromString(
+      value, *type, timestampMode, dateMode);
 }
 
 Timestamp parseTimestamp(std::string_view value) {
@@ -52,6 +53,34 @@ TEST(PartitionValueTest, scalarTypes) {
   EXPECT_EQ(toVariant("2.5", DOUBLE()), Variant(2.5));
   EXPECT_EQ(toVariant("hello", VARCHAR()), Variant(std::string("hello")));
   EXPECT_EQ(toVariant("binary", VARBINARY()), Variant::binary("binary"));
+}
+
+TEST(PartitionValueTest, arrays) {
+  EXPECT_EQ(
+      toVariant("[10,20,null,-30]", ARRAY(BIGINT())),
+      Variant::array(
+          {Variant(int64_t{10}),
+           Variant(int64_t{20}),
+           Variant::null(TypeKind::BIGINT),
+           Variant(int64_t{-30})}));
+  EXPECT_EQ(toVariant("[]", ARRAY(BIGINT())), Variant::array({}));
+  EXPECT_EQ(
+      toVariant(R"(["a,b","c\"d",null])", ARRAY(VARCHAR())),
+      Variant::array(
+          {Variant("a,b"), Variant("c\"d"), Variant::null(TypeKind::VARCHAR)}));
+  EXPECT_EQ(
+      toVariant("[[1],[],null]", ARRAY(ARRAY(INTEGER()))),
+      Variant::array(
+          {Variant::array({Variant(int32_t{1})}),
+           Variant::array({}),
+           Variant::null(TypeKind::ARRAY)}));
+}
+
+TEST(PartitionValueTest, invalidArrays) {
+  VELOX_ASSERT_USER_THROW(
+      toVariant("{}", ARRAY(BIGINT())), "Array value must be a JSON array");
+  VELOX_ASSERT_USER_THROW(
+      toVariant("[300]", ARRAY(TINYINT())), "Overflow during conversion");
 }
 
 TEST(PartitionValueTest, booleanAcceptedStrings) {

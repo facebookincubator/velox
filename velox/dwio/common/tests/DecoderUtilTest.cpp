@@ -17,6 +17,9 @@
 #include "velox/dwio/common/DecoderUtil.h"
 #include <folly/Random.h>
 #include "velox/common/base/Nulls.h"
+#include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/testutil/PageBeforeGuard.h"
+#include "velox/dwio/common/ColumnVisitors.h"
 #include "velox/dwio/common/SelectiveColumnReader.h"
 #include "velox/type/Filter.h"
 
@@ -25,6 +28,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <optional>
 
 using namespace facebook::velox;
 using namespace facebook::velox::dwio::common;
@@ -224,6 +228,257 @@ TEST_F(DecoderUtilTest, processFixedWithRun) {
       EXPECT_EQ(data[i], results[passedCount]);
       EXPECT_EQ(i * 2, hits[passedCount]);
       ++passedCount;
+    }
+  }
+}
+
+TEST_F(DecoderUtilTest, columnVisitorSmallintRowIndices) {
+  // One SMALLINT SIMD batch needs two int32 row-index batches. Check that
+  // the second batch contains the next rows rather than repeating the first.
+  constexpr int32_t kWidth = xsimd::batch<int16_t>::size;
+  raw_vector<int32_t> rows(kWidth);
+  raw_vector<int16_t> values(kWidth);
+  raw_vector<int32_t> hits(kWidth);
+  std::iota(rows.begin(), rows.end(), 0);
+  std::iota(values.begin(), values.end(), 1);
+  std::fill(hits.begin(), hits.end(), -1);
+  // Keep filtering enabled while all values pass, so processFixedFilter
+  // loads both row-index batches.
+  common::IsNotNull filter;
+
+  // The dense bulk path writes to the supplied buffers and needs no reader.
+  ColumnVisitor<int16_t, common::IsNotNull, ExtractToReader, true> visitor(
+      filter, nullptr, rows, ExtractToReader(nullptr));
+  int32_t numValues = 0;
+  visitor.processRun<true, false, false>(
+      values.data(), kWidth, nullptr, hits.data(), values.data(), numValues);
+  EXPECT_EQ(visitor.rowIndex(), kWidth);
+  ASSERT_EQ(numValues, kWidth);
+  for (int32_t i = 0; i < kWidth; ++i) {
+    EXPECT_EQ(hits[i], i) << "lane " << i;
+    EXPECT_EQ(values[i], i + 1) << "lane " << i;
+  }
+}
+
+TEST_F(DecoderUtilTest, columnVisitorSparseRunUnsupported) {
+  raw_vector<int32_t> rows(1);
+  rows[0] = 1;
+  const common::AlwaysTrue filter;
+  ColumnVisitor<int32_t, common::AlwaysTrue, DropValues, false> visitor(
+      filter, nullptr, rows, DropValues{});
+  int32_t value = 42;
+  int32_t numValues = 0;
+  VELOX_ASSERT_THROW(
+      (visitor.processRun<false, false, false>(
+          &value, 1, nullptr, nullptr, &value, numValues)),
+      "Unsupported ColumnVisitor::processRun configuration");
+  EXPECT_EQ(visitor.rowIndex(), 0);
+  EXPECT_EQ(numValues, 0);
+}
+
+TEST_F(DecoderUtilTest, columnVisitorInt128Run) {
+  constexpr int32_t kNumRows = 2'049;
+  constexpr int32_t kBatchSize = 128;
+  const int128_t base = int128_t{1} << 80;
+  const common::HugeintRange filter(base + 10, base + 1'040, false);
+  raw_vector<int32_t> rows(kNumRows);
+  std::iota(rows.begin(), rows.end(), 0);
+  std::vector<int32_t> expectedRows{-1};
+  std::vector<int128_t> expectedValues{-1};
+  for (auto row = 10; row <= 1'040; ++row) {
+    expectedRows.push_back(row);
+    expectedValues.push_back(base + row);
+  }
+
+  const auto test = [&](auto extractValues) {
+    std::vector<int128_t> values(kNumRows + 1);
+    std::vector<int32_t> hits(kNumRows + 1);
+    values[0] = -1;
+    hits[0] = -1;
+    int32_t numValues = 1;
+    // Dense runs append to the supplied buffers without accessing the reader.
+    ColumnVisitor<int128_t, common::HugeintRange, decltype(extractValues), true>
+        visitor(filter, nullptr, rows, extractValues);
+    for (auto row = 0; row < kNumRows; row += kBatchSize) {
+      const auto numInput = std::min(kBatchSize, kNumRows - row);
+      for (auto i = 0; i < numInput; ++i) {
+        values[numValues + i] = base + row + i;
+      }
+      visitor.template processRun<true, false, false>(
+          values.data() + numValues,
+          numInput,
+          nullptr,
+          hits.data(),
+          values.data(),
+          numValues);
+      EXPECT_EQ(visitor.rowIndex(), row + numInput);
+    }
+    values.resize(numValues);
+    hits.resize(numValues);
+    EXPECT_THAT(hits, testing::ElementsAreArray(expectedRows));
+    if constexpr (!std::is_same_v<decltype(extractValues), DropValues>) {
+      EXPECT_THAT(values, testing::ElementsAreArray(expectedValues));
+    }
+  };
+  test(ExtractToReader(nullptr));
+  test(DropValues{});
+}
+
+TEST_F(DecoderUtilTest, processFixedWidthRunSmallintRowIndices) {
+  // Verify that the second row-index batch advances by the int32 SIMD lane
+  // count when processing one full SMALLINT batch.
+  constexpr int32_t kWidth = xsimd::batch<int16_t>::size;
+  // Initialize extra rows to test that underlying logic doesn't use hardcoded
+  // strides. (e.g. avx VL256 vs sve VL128 vs sve VL256). Only kWidth values
+  // are processed.
+  raw_vector<int32_t> rows(2 * kWidth);
+  raw_vector<int16_t> values(kWidth);
+  raw_vector<int32_t> hits(kWidth);
+  std::iota(rows.begin(), rows.end(), 0);
+  std::iota(values.begin(), values.end(), 1);
+  std::fill(hits.begin(), hits.end(), -1);
+  // Keep filtering enabled while all values pass, so processFixedFilter
+  // loads both row-index batches.
+  common::IsNotNull filter;
+  NoHook noHook;
+  int32_t numValues = 0;
+
+  processFixedWidthRun<int16_t, false, false, true>(
+      rows,
+      0,
+      kWidth,
+      nullptr,
+      values.data(),
+      hits.data(),
+      numValues,
+      filter,
+      noHook);
+
+  ASSERT_EQ(numValues, kWidth);
+  for (int32_t i = 0; i < kWidth; ++i) {
+    EXPECT_EQ(hits[i], i) << "lane " << i;
+    EXPECT_EQ(values[i], i + 1) << "lane " << i;
+  }
+}
+
+TEST_F(DecoderUtilTest, fixedWidthScanSmallintRowIndices) {
+  // Verify that a sparse SMALLINT scan preserves row indices and values
+  // across both row-index SIMD batches.
+  constexpr int32_t kWidth = xsimd::batch<int16_t>::size;
+  raw_vector<int32_t> rows(2 * kWidth);
+  for (int32_t i = 0; i < rows.size(); ++i) {
+    rows[i] = 2 * i;
+  }
+  raw_vector<int16_t> data(4 * kWidth);
+  std::iota(data.begin(), data.end(), 1);
+  raw_vector<int16_t> values(kWidth);
+  raw_vector<int32_t> hits(kWidth);
+  std::fill(values.begin(), values.end(), 0);
+  std::fill(hits.begin(), hits.end(), -1);
+
+  SeekableArrayInputStream input(
+      reinterpret_cast<const uint8_t*>(data.data()),
+      data.size() * sizeof(int16_t));
+  // Preload the buffer so the full batch enters the SIMD scan.
+  const void* buffer = nullptr;
+  int32_t bufferSize = 0;
+  ASSERT_TRUE(input.Next(&buffer, &bufferSize));
+  const char* bufferStart = static_cast<const char*>(buffer);
+  const char* bufferEnd = bufferStart + bufferSize;
+  // Keep all values passing through the filter to load both index batches.
+  common::IsNotNull filter;
+  NoHook noHook;
+  int32_t numValues = 0;
+  fixedWidthScan<int16_t, false, false>(
+      {rows.data(), kWidth},
+      nullptr,
+      values.data(),
+      hits.data(),
+      numValues,
+      input,
+      bufferStart,
+      bufferEnd,
+      filter,
+      noHook);
+
+  ASSERT_EQ(numValues, kWidth);
+  for (int32_t i = 0; i < kWidth; ++i) {
+    EXPECT_EQ(hits[i], 2 * i) << "lane " << i;
+    EXPECT_EQ(values[i], 2 * i + 1) << "lane " << i;
+  }
+}
+
+TEST_F(DecoderUtilTest, fixedWidthScanSmallintAtEndOfMapping) {
+  // The stream buffer may end right before an unmapped page. A sparse SMALLINT
+  // scan gathers each value as 4 bytes, which must not run past the last one.
+  constexpr int32_t kWidth = xsimd::batch<int16_t>::size;
+  // A full batch of rows, then a full batch and a partial one, each ending at
+  // the buffer's last value. The stream buffer ends at the guard page, or
+  // starts at an odd address, which the values read one at a time must allow.
+  // A typed load at an odd address faults only with UBSan's alignment check.
+  // Only AVX2 allows an odd address: elsewhere fixedWidthScan reads the stream
+  // buffer through typed pointers.
+  std::vector<bool> oddAddresses{false};
+  if (XSIMD_WITH_AVX2) {
+    oddAddresses.push_back(true);
+  }
+  for (const bool oddAddress : oddAddresses) {
+    for (const int32_t numRows : {kWidth, kWidth + 3}) {
+      SCOPED_TRACE(
+          fmt::format("oddAddress {} numRows {}", oddAddress, numRows));
+      const int32_t numData = 2 * numRows;
+      std::optional<common::testutil::PageBeforeGuard> page;
+      std::vector<char> storage(numData * sizeof(int16_t) + 1);
+      char* data{nullptr};
+      if (oddAddress) {
+        data = storage.data() + 1;
+      } else {
+        page.emplace();
+        data = reinterpret_cast<char*>(page->atEnd<int16_t>(numData).data());
+      }
+      for (int32_t i = 0; i < numData; ++i) {
+        const int16_t value = i + 1;
+        std::memcpy(data + i * sizeof(int16_t), &value, sizeof(int16_t));
+      }
+      // Even rows, so that the SIMD gather of a full batch reads 4-byte words
+      // at 4-byte aligned addresses, as the non-AVX2 gather needs. The last row
+      // is the buffer's last value, which its batch reads one value at a time.
+      raw_vector<int32_t> rows(numRows);
+      for (int32_t i = 0; i < numRows; ++i) {
+        rows[i] = i == numRows - 1 ? numData - 1 : 2 * i;
+      }
+      raw_vector<int16_t> values(numRows);
+      raw_vector<int32_t> hits(numRows);
+
+      SeekableArrayInputStream input(
+          reinterpret_cast<const uint8_t*>(data), numData * sizeof(int16_t));
+      const void* buffer = nullptr;
+      int32_t bufferSize = 0;
+      ASSERT_TRUE(input.Next(&buffer, &bufferSize));
+      const char* bufferStart = static_cast<const char*>(buffer);
+      const char* bufferEnd = bufferStart + bufferSize;
+      // A range that passes every value. An IsNotNull scan may copy the values
+      // without gathering them.
+      common::BigintRange filter(1, numData, false);
+      NoHook noHook;
+      int32_t numValues = 0;
+      fixedWidthScan<int16_t, false, false>(
+          folly::Range<const int32_t*>(rows.data(), numRows),
+          nullptr,
+          values.data(),
+          hits.data(),
+          numValues,
+          input,
+          bufferStart,
+          bufferEnd,
+          filter,
+          noHook);
+
+      ASSERT_EQ(numValues, numRows);
+      for (int32_t i = 0; i < numRows; ++i) {
+        EXPECT_EQ(hits[i], rows[i]) << i;
+        EXPECT_EQ(values[i], rows[i] + 1) << i;
+      }
     }
   }
 }

@@ -31,19 +31,32 @@
 namespace facebook::velox {
 namespace dwio::common {
 class ColumnStatistics;
-}
+class Reader;
+} // namespace dwio::common
 namespace common {
 
 /// Describes the filtering and value extraction for a
 /// SelectiveColumnReader. This is owned by the TableScan Operator and
 /// is passed to SelectiveColumnReaders at construction.  This is
 /// mutable by readers to reflect filter order and other adaptations.
+///
+/// Not thread safe. One scan owns a spec and alone adds children, reorders
+/// them and sets filters; a preloaded split builds its own and hands it over
+/// whole. Only 'stableChildren()' is called from another thread, by read-ahead
+/// building the next reader tree, which also writes 'subscript_' on the
+/// children it lists.
+///
+/// Adding a child needs exclusive access. 'mutex_' only keeps the snapshot
+/// container consistent: a child is published before its caller configures it,
+/// and 'children()', 'childByName()' and 'hasFilter()' read unlocked. The
+/// mid-scan add runs during split preparation, which never overlaps a snapshot.
 class ScanSpec {
  public:
   enum class ColumnType : int8_t {
     kRegular, // Read from file or constant
     kRowIndex, // Row number in the file starting from 0
     kComposite, // A struct with all children not read from file
+    kReadRange, // ROW<offset, length> of the current read's file rows
   };
 
   /// Convert ColumnType to its string name representation.
@@ -67,6 +80,15 @@ class ScanSpec {
   /// pushed down filter, e.g. top k cutoff.
   void setFilter(std::shared_ptr<Filter> filter) {
     filter_ = std::move(filter);
+  }
+
+  /// Enables or disables the filters of 'this' and its descendants in the
+  /// readers. While disabled, filter() and numMetadataFilters() report none
+  /// and applyFilter() still evaluates them. Call resetCachedValues() on the
+  /// root afterwards. setDeltaUpdate() drives the same state, so a column
+  /// has either a delta update or a caller of this method, never both.
+  void setFilterEnabled(bool enabled) {
+    enableFilterInSubTree(enabled);
   }
 
   void setMaxArrayElementsCount(vector_size_t count) {
@@ -181,12 +203,14 @@ class ScanSpec {
     return children_;
   }
 
-  /// Returns 'children in a stable order. May be used for parallel
-  /// construction and read-ahead of reader trees while the main user
-  /// of 'this' is running. 'children_' may be reordered while running
-  /// but the tree being constructed must see a single, unchanging
-  /// order.
-  const std::vector<ScanSpec*>& stableChildren();
+  /// Snapshot handed to reader trees. Shares ownership of the specs it lists.
+  using StableChildren =
+      std::shared_ptr<const std::vector<std::shared_ptr<ScanSpec>>>;
+
+  /// Returns 'children' in an order that never changes, for building a reader
+  /// tree while a running scan reorders 'children_'. A child added later
+  /// appears at the end of a later snapshot.
+  StableChildren stableChildren();
 
   /// Returns a read sequence number. This can b used for tagging
   /// lazy vectors with a generation number so that we can check that
@@ -199,7 +223,8 @@ class ScanSpec {
   uint64_t newRead();
 
   /// Returns the ScanSpec corresponding to 'name'. Creates it if needed without
-  /// any intermediate level.
+  /// any intermediate level. Requires exclusive access: the child is reachable
+  /// through 'stableChildren()' before the caller configures it.
   ScanSpec* getOrCreateChild(const std::string& name);
 
   /// Returns the ScanSpec corresponding to 'subfield'. Creates it if
@@ -265,6 +290,11 @@ class ScanSpec {
   /// delta update on constants which makes them no longer constant.  This
   /// method also ignores filterDisabled_.
   bool hasFilterApplicableToConstant() const;
+
+  /// Returns true if 'this' or a descendant has a filter, including one
+  /// disabled with setFilterEnabled(). Like hasFilter(), filters on array
+  /// elements and map entries do not count.
+  bool hasFilterIgnoringDisabled() const;
 
   /// Assume this field is read as null constant vector (usually due to missing
   /// field), check if any filter in the struct subtree would make the whole
@@ -346,9 +376,11 @@ class ScanSpec {
     return deltaUpdate_;
   }
 
+  /// Installs 'update' and moves the filters of 'this' and its descendants out
+  /// of the readers; see setFilterEnabled(). Passing nullptr re-enables them.
   void setDeltaUpdate(dwio::common::DeltaColumnUpdater* update) {
     deltaUpdate_ = update;
-    enableFilterInSubTree(update == nullptr);
+    setFilterEnabled(update == nullptr);
   }
 
   void resetDeltaUpdates() {
@@ -483,7 +515,8 @@ class ScanSpec {
 
   bool disableStatsBasedFilterReorder_{false};
 
-  // Serializes stableChildren().
+  // Keeps 'stableOrder_' and 'stableChildren_' consistent across an add.
+  // Guards nothing else.
   std::mutex mutex_;
 
   // Number of times read is called on the corresponding reader. This
@@ -513,6 +546,8 @@ class ScanSpec {
   // returned as flat.
   bool makeFlat_{false};
   std::shared_ptr<const common::Filter> filter_;
+  // Hides 'filter_' and 'metadataFilters_' from the readers; owned by
+  // setFilterEnabled() and setDeltaUpdate().
   bool filterDisabled_ = false;
   dwio::common::DeltaColumnUpdater* deltaUpdate_ = nullptr;
 
@@ -528,10 +563,13 @@ class ScanSpec {
 
   std::vector<std::shared_ptr<ScanSpec>> children_;
 
-  // Read-only copy of children, not subject to reordering. Used when
-  // asynchronously constructing reader trees for read-ahead, while
-  // 'children_' is reorderable by a running scan.
-  std::vector<ScanSpec*> stableChildren_;
+  // Children in the order they were added, never reordered. Append-only, so an
+  // earlier snapshot is a prefix of a later one.
+  std::vector<std::shared_ptr<ScanSpec>> stableOrder_;
+
+  // Snapshot of 'stableOrder_' handed to reader trees. Never mutated once
+  // published: an add drops it and the next 'stableChildren()' republishes.
+  StableChildren stableChildren_;
 
   folly::F14FastMap<std::string, ScanSpec*> childByFieldName_;
 
@@ -595,13 +633,26 @@ void ScanSpec::visit(const Type& type, F&& f) {
   }
 }
 
-/// Returns false if no value from a range defined by stats can pass the
-/// filter. True, otherwise.
+/// Returns false if no value in the range described by 'stats' can pass
+/// 'filter'. True, otherwise.
+///
+/// @param totalRows Number of rows 'stats' covers, such as a file, stride,
+/// row group or chunk. Compared with the number of non-null values in 'stats'
+/// to tell whether the column has nulls.
+/// @param type Type of the column. Selects the kind of statistics to read
+/// min and max from. Decimal columns always return true: their min and max
+/// may be stored in several physical types that the statistics can't load.
 bool testFilter(
     const common::Filter* filter,
     dwio::common::ColumnStatistics* stats,
     uint64_t totalRows,
     const TypePtr& type);
+
+/// Returns false if the file statistics in 'reader' show that no row of the
+/// file can pass the filters in 'scanSpec'. Tests only the top-level columns
+/// the file carries. Skips columns with a constant value: their values do not
+/// come from the file.
+bool testFilters(const ScanSpec& scanSpec, const dwio::common::Reader& reader);
 
 } // namespace common
 } // namespace facebook::velox

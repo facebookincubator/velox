@@ -23,6 +23,7 @@
 #include <ATen/ATen.h>
 #include <c10/core/WrapDimMinimal.h>
 
+#include "velox/experimental/torchwave/Executor.h"
 #include "velox/experimental/torchwave/Registry.h"
 #include "velox/experimental/torchwave/Utils.h"
 
@@ -93,7 +94,7 @@ void runStandaloneShortcut(
     return intAt(i);
   };
   auto setOutput = [&](c10::IValue value) {
-    frame.setIValue(data.actualOutputs[0], std::move(value));
+    writeFrame(frame, data.actualOutputs[0], std::move(value));
   };
 
   switch (data.launch->standaloneShortcut) {
@@ -125,8 +126,10 @@ void runStandaloneShortcut(
       const auto extent = geometry.sizes[dim];
       // An omitted end is aten's open-ended INT64_MAX, which the clamp below
       // turns into 'extent'; it must not be confused with a negative bound.
-      auto start = optIntAt(2).value_or(0);
-      auto end = optIntAt(3).value_or(std::numeric_limits<int64_t>::max());
+      auto start = data.wholeExtent ? 0 : optIntAt(2).value_or(0);
+      auto end = data.wholeExtent
+          ? extent
+          : optIntAt(3).value_or(std::numeric_limits<int64_t>::max());
       if (start < 0) {
         start += extent;
       }
@@ -312,6 +315,16 @@ void runStandaloneShortcut(
           self, geometry.sizes, geometry.strides, self.storage_offset()));
       break;
     }
+    case StandaloneShortcut::kSqueeze:
+      setOutput(at::squeeze(tensorAt(0)));
+      break;
+    case StandaloneShortcut::kT:
+      setOutput(at::t(tensorAt(0)));
+      break;
+    case StandaloneShortcut::kDiagonal:
+      // (Tensor self, int offset, int dim1, int dim2).
+      setOutput(at::diagonal(tensorAt(0), intAt(1), intAt(2), intAt(3)));
+      break;
     case StandaloneShortcut::kExpand: {
       // (Tensor self, SymInt[] size, *, bool implicit=False). A broadcast is a
       // pure view: an expanded dim gets stride 0, so nothing is copied. 'size'
@@ -392,11 +405,22 @@ void runStandaloneShortcut(
           data.actualOutputs.size(),
           " outputs");
       for (size_t i = 0; i < data.actualOutputs.size(); ++i) {
-        frame.setIValue(data.actualOutputs[i], list.get(i));
+        writeFrame(frame, data.actualOutputs[i], list.get(i));
       }
       break;
     }
     case StandaloneShortcut::kListPack: {
+      if (!data.standalone->outputs().empty() &&
+          data.standalone->outputs()[0]->type().kind() ==
+              nativert::Type::Kind::SymIntList) {
+        std::vector<int64_t> ints;
+        ints.reserve(args.size());
+        for (size_t i = 0; i < args.size(); ++i) {
+          ints.push_back(intAt(i));
+        }
+        setOutput(c10::IValue(std::move(ints)));
+        break;
+      }
       c10::List<at::Tensor> list;
       list.reserve(args.size());
       for (auto* value : args) {
@@ -424,6 +448,34 @@ void runStandaloneShortcut(
     }
     case StandaloneShortcut::kSymNumel: {
       setOutput(c10::IValue(tensorAt(0).numel()));
+      break;
+    }
+    case StandaloneShortcut::kEmptyFactory: {
+      // (Tensor self, int[] size, ScalarType? dtype, ...): self gives the
+      // device, and the dtype unless one is given. No elements, so no storage.
+      // Under device setup self may live only on the device: the static dtype
+      // and the current device stand in for it.
+      const std::vector<int64_t> sizes(
+          data.intList.begin(), data.intList.end());
+      const auto& selfValue = frame.getIValue(args[0]->id());
+      if (!selfValue.isTensor() && data.launch->emptyFactoryDtype) {
+        setOutput(
+            c10::IValue(
+                at::empty(
+                    sizes,
+                    at::TensorOptions()
+                        .dtype(*data.launch->emptyFactoryDtype)
+                        .device(at::kCUDA))));
+        break;
+      }
+      auto self = tensorAt(0);
+      auto dtype = self.scalar_type();
+      if (const auto* attr = data.standalone->tryGetAttribute("dtype");
+          attr != nullptr &&
+          std::holds_alternative<c10::ScalarType>(attr->value)) {
+        dtype = std::get<c10::ScalarType>(attr->value);
+      }
+      setOutput(c10::IValue(at::empty(sizes, self.options().dtype(dtype))));
       break;
     }
     case StandaloneShortcut::kNone:

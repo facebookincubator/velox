@@ -596,6 +596,41 @@ class VectorMaker {
     return arrayVectorNullable<T>(arrays, arrayType);
   }
 
+  /// Creates a RowVector from a list of JSON arrays, one per row, each holding
+  /// one value per field, in order. Fields have scalar types.
+  ///
+  /// Examples for rowVectorFromJson<int64_t, std::string, bool>:
+  ///  [1, "a", true]
+  ///  [2, null, false] - null field
+  ///  null - null row
+  ///
+  /// With one template type, every field has that type:
+  /// rowVectorFromJson<int64_t>({"[1, 5]"}) makes ROW(BIGINT, BIGINT). With
+  /// more, each row has one value per type.
+  ///
+  /// @param rowType The fields' logical types and names, such as DATE for
+  /// int32_t, if given. Otherwise the C++ types give the fields' types, and the
+  /// rows' length gives the number of fields, so rows cannot all be null.
+  template <typename... T>
+  RowVectorPtr rowVectorFromJson(
+      const std::vector<std::string>& jsonRows,
+      const RowTypePtr& rowType = nullptr) {
+    static_assert(sizeof...(T) > 0, "rowVectorFromJson must have a field type");
+    const auto [rows, numFields] =
+        parseJsonRows(jsonRows, sizeof...(T), rowType);
+    std::vector<VectorPtr> children;
+    if constexpr (sizeof...(T) == 1) {
+      for (size_t field = 0; field < numFields; ++field) {
+        children.push_back(jsonRowField<T...>(rows, field, rowType));
+      }
+    } else {
+      size_t field = 0;
+      ((children.push_back(jsonRowField<T>(rows, field, rowType)), ++field),
+       ...);
+    }
+    return rowVectorFromJsonFields(rows, rowType, children);
+  }
+
   /// Creates an ArrayVector from a list of JSON arrays of arrays.
   ///
   /// JSON array of arrays can represent a null array, an empty array or array
@@ -911,72 +946,6 @@ class VectorMaker {
         std::move(inMaps));
   }
 
-  template <typename TKey>
-  FlatMapVectorPtr flatMapVector(MapVectorPtr mapVector) {
-    std::unordered_map<TKey, vector_size_t> keysMap;
-    vector_size_t keyChannel = 0;
-    vector_size_t index = 0;
-
-    std::vector<TKey> flatKeys;
-    std::vector<VectorPtr> values;
-    std::vector<BufferPtr> inMaps;
-
-    VectorPtr* curValues;
-    uint64_t* curInMaps;
-
-    DecodedVector decodedKeys(*mapVector->mapKeys());
-
-    BufferPtr nulls = allocateNulls(mapVector->size(), pool_);
-    auto rawNulls = nulls->asMutable<uint64_t>();
-    bool hasNulls = false;
-
-    for (vector_size_t row = 0; row < mapVector->size(); row++) {
-      if (mapVector->isNullAt(row)) {
-        hasNulls = true;
-        bits::setNull(rawNulls, index, true);
-      } else {
-        for (vector_size_t entry = mapVector->offsetAt(row);
-             entry < mapVector->offsetAt(row) + mapVector->sizeAt(row);
-             entry++) {
-          TKey key = decodedKeys.valueAt<TKey>(entry);
-          auto it = keysMap.find(key);
-
-          // First time we see this key.
-          if (it == keysMap.end()) {
-            keysMap.insert({key, keyChannel++});
-            flatKeys.push_back(key);
-            values.push_back(
-                BaseVector::create(
-                    mapVector->type()->childAt(1), mapVector->size(), pool_));
-
-            // We allocate a new inMaps buffer, setting "not in map" by default.
-            // Then set the current key to in map.
-            inMaps.push_back(
-                AlignedBuffer::allocate<bool>(mapVector->size(), pool_, 0));
-            curInMaps = inMaps.back()->asMutable<uint64_t>();
-
-            curValues = &values.back();
-          } else {
-            curValues = &values[it->second];
-            curInMaps = inMaps[it->second]->template asMutable<uint64_t>();
-          }
-          (*curValues)->copy(mapVector->mapValues().get(), index, entry, 1);
-          bits::setBit(curInMaps, index);
-        }
-      }
-      ++index;
-    }
-
-    return std::make_shared<FlatMapVector>(
-        pool_,
-        mapVector->type(),
-        hasNulls ? nulls : nullptr,
-        mapVector->size(),
-        flatKeys.empty() ? nullptr : flatVector(flatKeys),
-        std::move(values),
-        std::move(inMaps));
-  }
-
   template <typename TKey, typename TValue>
   FlatMapVectorPtr flatMapVectorFromJson(
       const std::vector<std::string>& jsonMaps,
@@ -1069,6 +1038,49 @@ class VectorMaker {
       BufferPtr* nulls,
       BufferPtr* offsets,
       BufferPtr* sizes);
+
+  // The rows rowVectorFromJson parses: a null row is a null folly::dynamic.
+  struct JsonRows {
+    std::vector<folly::dynamic> rows;
+    size_t numFields;
+  };
+
+  // Parses 'jsonRows' for rowVectorFromJson and checks that each is a JSON
+  // array or null, of one length: 'rowType''s size if given, the number of
+  // template types if more than one. Without 'rowType', a row must be
+  // non-null.
+  static JsonRows parseJsonRows(
+      const std::vector<std::string>& jsonRows,
+      size_t numTypes,
+      const RowTypePtr& rowType);
+
+  // Returns field 'field' of 'rows' as a flat vector, of 'rowType''s field type
+  // if given. A null row's value is null.
+  template <typename T>
+  VectorPtr jsonRowField(
+      const std::vector<folly::dynamic>& rows,
+      size_t field,
+      const RowTypePtr& rowType) {
+    std::vector<std::optional<T>> values;
+    values.reserve(rows.size());
+    for (const auto& row : rows) {
+      if (row.isNull() || row[field].isNull()) {
+        values.push_back(std::nullopt);
+      } else {
+        values.push_back(detail::jsonValue<T>(row[field]));
+      }
+    }
+    return flatVectorNullable<T>(
+        values,
+        rowType != nullptr ? rowType->childAt(field) : CppToType<T>::create());
+  }
+
+  // Returns a RowVector of 'children', named by 'rowType' if given, with the
+  // null rows of 'rows'.
+  RowVectorPtr rowVectorFromJsonFields(
+      const std::vector<folly::dynamic>& rows,
+      const RowTypePtr& rowType,
+      const std::vector<VectorPtr>& children);
 
   template <typename T>
   void appendElementsFromJsonArray(

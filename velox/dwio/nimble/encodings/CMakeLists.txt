@@ -21,48 +21,86 @@ endif()
 if(NIMBLE_BUILD_TESTING)
   add_subdirectory(tests)
 endif()
-add_subdirectory(legacy)
 if(NIMBLE_BUILD_TESTING)
   add_subdirectory(selection/tests)
 endif()
 
 add_library(
   nimble_encodings
+  ALPEncoding.cpp
+  ALPRDEncoding.cpp
   ConstantEncoding.cpp
   EncodingSliceFactory.cpp
   FsstEncoding.cpp
   HuffmanEncoding.h
   MainlyConstantEncoding.cpp
+  MainlyIntegerEncoding.cpp
   PrefixEncoding.cpp
   RLEEncoding.cpp
   SharedDictionaryCatalog.cpp
   SharedDictionaryCatalog.h
   SharedDictionaryEncoding.cpp
+  SliceEncoding.cpp
   SparseBoolEncoding.cpp
   TrivialEncoding.cpp
+  subintsplit/CostModel.cpp
+  subintsplit/CostModel.h
+  subintsplit/EncodingConfig.h
+  subintsplit/BitSection.h
+  subintsplit/DeltaTransform.h
+  subintsplit/Format.h
+  subintsplit/Sampler.h
+  subintsplit/SectionAccumulator.h
+  subintsplit/SectionEncoder.h
+  subintsplit/SectionMetrics.cpp
+  subintsplit/SectionMetrics.h
+  subintsplit/SectionTable.h
+  subintsplit/SplitBoundaries.cpp
+  subintsplit/SplitBoundaries.h
+  subintsplit/SplitSelector.cpp
+  subintsplit/SplitSelector.h
+  subintsplit/TuningConfig.h
   common/Encoding.cpp
   common/EncodingFactory.cpp
   common/EncodingLayout.cpp
+  common/EncodingPrefix.cpp
+  common/EncodingUtils.cpp
   common/EncodingTypeDispatch.h
   selection/EncodingSelectionPolicy.cpp
+  selection/NestedAlpSizeEstimation.cpp
   selection/Statistics.cpp
+  views/DecodedStringBuffers.cpp
+  views/DecodedStringBuffers.h
+  views/EncodingView.cpp
   views/DeltaBlockEncodingView.h
+  views/EliasFanoEncodingView.h
+  views/PartitionedEliasFanoEncodingView.h
+  views/ReversedEncodingView.h
   views/EncodingViewFactory.cpp
+  views/FsstEncodingView.cpp
   views/HuffmanEncodingView.h
   views/TrivialEncodingView.h
+  views/VarintEncodingView.h
   views/SparseBoolEncodingView.h
   views/SimdForBitpackEncodingView.h
+  views/SubIntSplitEncodingView.h
   views/RLEEncodingView.h
+  views/SentinelEncodingView.h
+  views/SequenceEncodingView.h
   views/PFOREncodingView.h
   views/MainlyConstantEncodingView.h
+  views/NullableEncodingView.h
   views/FixedBitWidthEncodingView.h
+  views/FsstEncodingView.h
   views/FOREncodingView.h
   views/EncodingViewFactory.h
+  views/EncodingViewUtils.h
   views/EncodingView.h
   views/DictionaryEncodingView.h
   views/ConstantEncodingView.h
-  views/BlockBitPackingEncodingView.h
+  views/BlockBitPackingV2EncodingView.h
   views/ALPEncodingView.h
+  views/ALPRDEncodingView.h
   selection/Statistics.h
   selection/NestedAlpSizeEstimation.h
   selection/EncodingSizeEstimation.h
@@ -70,6 +108,7 @@ add_library(
   selection/EncodingSelection.h
   selection/EncodingIdentifier.h
   common/EncodingUtils.h
+  common/SortedPositionSlots.h
   common/EncodingType.h
   common/EncodingPrimitives.h
   common/EncodingPrefix.h
@@ -77,35 +116,39 @@ add_library(
   common/EncodingFactory.h
   common/Encoding.h
   common/BufferedEncoding.h
+  deprecated/BlockBitPackingEncodingView.h
+  deprecated/BlockBitPackingEncoding.h
   VarintEncoding.h
   TrivialEncoding.h
-  SubIntSplitSelector.h
-  SubIntSplitSampler.h
-  SubIntSplitMetrics.h
   SubIntSplitEncoding.h
-  SubIntSplitCostModels.h
-  SubIntSplitConfig.h
   SparseBoolEncoding.h
+  SliceEncoding.h
   SimdForBitpackEncoding.h
   SharedDictionaryEncoding.h
   SharedDictionaryBuilder.h
   SentinelEncoding.h
+  SequenceEncoding.h
+  ReversedEncoding.h
   RLEEncoding.h
   PrefixEncoding.h
   PFOREncoding.h
   NullableEncoding.h
+  MainlyIntegerEncoding.h
   MainlyConstantEncoding.h
   FsstEncoding.h
   FrequencyPartitionEncoding.h
   ForEncoding.h
   FixedBitWidthEncoding.h
   EncodingSliceFactory.h
+  EliasFanoEncoding.h
+  PartitionedEliasFanoEncoding.h
   DictionaryEncoding.h
   DeltaEncoding.h
   DeltaBlockEncoding.h
   ConstantEncoding.h
-  BlockBitPackingEncoding.h
+  BlockBitPackingV2Encoding.h
   ALPEncoding.h
+  ALPRDEncoding.h
 )
 
 # FSST is vendored at velox/external/fsst and added by velox/CMakeLists.txt
@@ -148,6 +191,7 @@ target_link_libraries(
   nimble_shared_dictionary_fb
   velox_common_base
   velox_fastpforlib
+  velox_test_util
   fsst
   Folly::folly
   absl::flat_hash_map

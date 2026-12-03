@@ -113,6 +113,22 @@ target_include_directories(
 add_dependencies(nimble_file_properties_fb nimble_file_properties_schema_fb)
 
 build_flatbuffers(
+  "${CMAKE_CURRENT_SOURCE_DIR}/Checkpoint.fbs"
+  "${CMAKE_CURRENT_SOURCE_DIR}"
+  nimble_checkpoint_schema_fb
+  ""
+  "${CMAKE_CURRENT_BINARY_DIR}"
+  ""
+  ""
+)
+add_library(nimble_checkpoint_fb INTERFACE)
+target_include_directories(
+  nimble_checkpoint_fb
+  INTERFACE ${PROJECT_BINARY_DIR} ${FLATBUFFERS_INCLUDE_DIR}
+)
+add_dependencies(nimble_checkpoint_fb nimble_checkpoint_schema_fb)
+
+build_flatbuffers(
   "${CMAKE_CURRENT_SOURCE_DIR}/HashIndex.fbs"
   "${CMAKE_CURRENT_SOURCE_DIR}"
   nimble_hash_index_schema_fb
@@ -144,8 +160,25 @@ target_include_directories(
 )
 add_dependencies(nimble_sorted_index_fb nimble_sorted_index_schema_fb)
 
+build_flatbuffers(
+  "${CMAKE_CURRENT_SOURCE_DIR}/VectorIndex.fbs"
+  "${CMAKE_CURRENT_SOURCE_DIR}"
+  nimble_vector_index_schema_fb
+  ""
+  "${CMAKE_CURRENT_BINARY_DIR}"
+  ""
+  ""
+)
+add_library(nimble_vector_index_fb INTERFACE)
+target_include_directories(
+  nimble_vector_index_fb
+  INTERFACE ${PROJECT_BINARY_DIR} ${FLATBUFFERS_INCLUDE_DIR}
+)
+add_dependencies(nimble_vector_index_fb nimble_vector_index_schema_fb)
+
 add_library(
   nimble_tablet_common
+  Checkpoint.cpp
   Compression.cpp
   FileProperties.cpp
   MetadataBuffer.cpp
@@ -158,11 +191,15 @@ add_library(
   FileProperties.h
   Constants.h
   Compression.h
+  Checkpoint.h
   Chunk.h
   Callbacks.h
+  IoAlignment.h
 )
 target_link_libraries(
   nimble_tablet_common
+  nimble_block_cache
+  nimble_checkpoint_fb
   nimble_file_properties_fb
   nimble_footer_fb
   nimble_common
@@ -172,9 +209,21 @@ target_link_libraries(
   Folly::folly
 )
 
+add_library(nimble_block_cache BlockCache.cpp BlockCache.h)
+target_link_libraries(
+  nimble_block_cache
+  nimble_common
+  velox_caching
+  velox_test_util
+  velox_time
+  glog::glog
+  Folly::folly
+)
+
 add_library(nimble_data_input DataInput.cpp DataInput.h)
 target_link_libraries(
   nimble_data_input
+  nimble_block_cache
   nimble_common
   velox_memory
   velox_file
@@ -191,6 +240,7 @@ add_library(
   TabletReader.cpp
   TabletReader.h
   StripeGroup.h
+  StripeMetadata.h
   FileLayout.h
 )
 target_link_libraries(
@@ -198,6 +248,7 @@ target_link_libraries(
   PUBLIC
     nimble_encodings
     nimble_index
+    nimble_vector_index
     nimble_tablet_common
     nimble_cluster_index_fb
     nimble_chunk_stats_fb
@@ -219,8 +270,10 @@ target_link_libraries(
 add_library(
   nimble_tablet_writer
   ChunkStatsWriter.cpp
+  StripeGroupFlushPolicy.cpp
   TabletWriter.cpp
   ChunkStatsWriter.h
+  StripeGroupFlushPolicy.h
   TabletWriter.h
 )
 target_link_libraries(

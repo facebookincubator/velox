@@ -25,6 +25,12 @@
 
 namespace facebook::velox::exec {
 
+/// Rows of flat map input columns waiting to be copied into a flat map output
+/// column, grouped by the flat map they come from. Consecutive rows share a
+/// range.
+using FlatMapRowCopies =
+    std::vector<std::pair<VectorPtr, std::vector<BaseVector::CopyRange>>>;
+
 /// The merge join operator assumes both streams, left (from addInput()) and
 /// right (from rightSource), are sorted in ascending order on the join key.
 ///
@@ -48,12 +54,6 @@ namespace facebook::velox::exec {
 /// than one right vector, it gets copied and flattened.
 class MergeJoin : public Operator {
  public:
-  /// Runtime stat keys for merge join.
-  /// Number of left rows matched in merge join.
-  static constexpr std::string_view kMatchedLeftRows = "matchedLeftRows";
-  /// Number of right rows matched in merge join.
-  static constexpr std::string_view kMatchedRightRows = "matchedRightRows";
-
   MergeJoin(
       int32_t operatorId,
       DriverCtx* driverCtx,
@@ -182,7 +182,9 @@ class MergeJoin : public Operator {
     std::vector<uint64_t> inputBatchIds;
 
     // Row number in the first batch pointing to the first row with matching
-    // keys.
+    // keys. When the left side is streamed this can also be one past the last
+    // row of that batch, meaning every row of it has been emitted and the
+    // group continues in batches not read yet.
     vector_size_t startRowIndex{0};
 
     // Row number in the last batch pointing to the row just past the row with
@@ -386,6 +388,26 @@ class MergeJoin : public Operator {
   template <bool IsLeft>
   bool advanceMatchImpl();
 
+  // True if the left equal-key group can be consumed incrementally rather than
+  // buffered whole. Requires the right group to be complete first, since every
+  // left row is joined against all of it.
+  //
+  // Inner and left joins consume the left group row by row against the whole
+  // right group, so a left row is dead once emitted. Every other supported
+  // type revisits the left group: right and full joins drive from the right,
+  // and the semi/anti variants decide a left row from the whole group. The
+  // filtered left join path is excluded because joinTracker_ resolves a left
+  // row's no-match output only after the group has been walked.
+  bool canStreamLeftSide() const;
+
+  // Drops the left batch whose rows have all been emitted, keeping the last one
+  // because findEndOfMatch() compares against inputs.back() to extend the
+  // group. The retained batch has no rows outstanding either -- it is a key
+  // anchor, not buffered output. A streamed group therefore holds two batches
+  // at most: that anchor and the one appended since. The caller retires the
+  // cursors first, so no batch index is in flight.
+  void releaseConsumedLeftMatchInputs();
+
   // Handles output generation when only one side of the join has data
   // available. Processes unmatched rows for outer joins when the other side is
   // exhausted.
@@ -432,6 +454,16 @@ class MergeJoin : public Operator {
   // nullptr. Called when the right batch has been fully processed or when
   // resetting state during match processing.
   void clearRightInput();
+
+  // Resets rightMatch_, first copying the delayed flat map rows when it holds
+  // a right batch other than rightInput_.
+  void resetRightMatch();
+
+  // Copies the delayed flat map rows into the first 'numRows' rows of 'output'
+  // and the filter input.
+  void flushDelayedFlatMapCopies(
+      const RowVectorPtr& output,
+      vector_size_t numRows);
 
   // As we populate the results of the join, we track whether a given
   // output row is a result of a match between left and right sides or a miss.
@@ -541,10 +573,9 @@ class MergeJoin : public Operator {
       }
     }
 
-    // Returns whether `row` corresponds to the same left key as the last
-    // left match evaluated.
-    bool isCurrentLeftMatch(vector_size_t row) {
-      return currentLeftRowNumber_ == rawLeftRowNumbers_[row];
+    // Tests whether the resume cursor continues the last tracked outer row.
+    bool isLastMatch(const RowVectorPtr& batch, vector_size_t row) const {
+      return lastVector_ == batch && lastIndex_ == row;
     }
 
     // Called when all rows from the current output batch are processed and the
@@ -628,6 +659,16 @@ class MergeJoin : public Operator {
   // dictionaries wrapped around the right side input.
   bool isRightFlattened_{false};
 
+  // Whether each output column ever came from a flat map input. Columns
+  // created without an input batch are then flat maps too.
+  std::vector<bool> flatMapOutputs_;
+
+  // Flat map rows copied into 'output_' and 'filterInput_', indexed by their
+  // column, whose entries are copied when the output batch is returned or
+  // when the join releases a right batch.
+  std::vector<FlatMapRowCopies> outputFlatMapCopies_;
+  std::vector<FlatMapRowCopies> filterFlatMapCopies_;
+
   // Preferred output batch size in bytes from QueryConfig.
   const uint64_t preferredOutputBatchBytes_;
 
@@ -637,6 +678,10 @@ class MergeJoin : public Operator {
   // Whether dynamic output batch sizing is enabled. When disabled (default),
   // outputBatchSize_ is fixed at preferredOutputBatchRows_.
   const bool dynamicOutputBatchSizeEnabled_;
+
+  // core::QueryConfig::mergeJoinStreamLeftSide(). Whether streaming actually
+  // applies also depends on the join type and filter; see canStreamLeftSide().
+  const bool streamLeftSideEnabled_;
 
   // Type of join.
   const core::JoinType joinType_;
@@ -734,5 +779,11 @@ class MergeJoin : public Operator {
 
   // Stats for tracking matched rows from the right side
   uint64_t matchedRightRows_{0};
+
+  // Counts left input batches dropped by releaseConsumedLeftMatchInputs(),
+  // reported as MergeJoinStatNames::kStreamedLeftBatches so a caller can tell
+  // whether streaming actually engaged. Output is identical either way, so this
+  // is the only externally visible sign of it.
+  int64_t streamedLeftBatches_{0};
 };
 } // namespace facebook::velox::exec

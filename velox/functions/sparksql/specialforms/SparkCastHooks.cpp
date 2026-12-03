@@ -29,6 +29,14 @@
 
 namespace facebook::velox::functions::sparksql {
 
+namespace {
+
+// Max DATE magnitude before TIMESTAMP_NTZ's microseconds-since-epoch range
+// overflows. Spark throws here unconditionally, ANSI or not.
+constexpr int64_t kMaxTimestampUtcDays = 106'751'991;
+
+} // namespace
+
 SparkCastHooks::SparkCastHooks(
     const velox::core::QueryConfig& config,
     bool allowOverflow)
@@ -115,7 +123,7 @@ Expected<int64_t> SparkCastHooks::castTimestampToBigint(
 Expected<std::optional<Timestamp>> SparkCastHooks::castDoubleToTimestamp(
     double value) const {
   if (allowOverflow_) {
-    if (FOLLY_UNLIKELY(std::isnan(value) || std::isinf(value))) {
+    if (std::isnan(value) || std::isinf(value)) [[unlikely]] {
       return std::nullopt;
     }
 
@@ -124,7 +132,7 @@ Expected<std::optional<Timestamp>> SparkCastHooks::castDoubleToTimestamp(
     return result.value();
   }
 
-  if (FOLLY_UNLIKELY(std::isnan(value) || std::isinf(value))) {
+  if (std::isnan(value) || std::isinf(value)) [[unlikely]] {
     return folly::makeUnexpected(
         Status::UserError(
             "The value cannot be cast to TIMESTAMP because it is malformed."));
@@ -195,6 +203,10 @@ void SparkCastHooks::castDateTimestampToGMT(
     Timestamp& timestamp,
     const tz::TimeZone& timeZone) const {
   toGMTWithGapCorrection(timestamp, timeZone);
+}
+
+bool SparkCastHooks::isDateOverflowForTimestampUtc(int64_t days) const {
+  return days > kMaxTimestampUtcDays || days < -kMaxTimestampUtcDays;
 }
 
 exec::PolicyType SparkCastHooks::getPolicy() const {

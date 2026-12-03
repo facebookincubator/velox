@@ -35,6 +35,7 @@
 DECLARE_bool(wave_timing);
 DECLARE_bool(wave_transfer_timing);
 DECLARE_bool(wave_trace_stream);
+DECLARE_bool(wave_check_executables);
 
 namespace facebook::velox::wave {
 
@@ -76,14 +77,16 @@ struct WaveTime {
   uint64_t clocks{0};
 
   static uint64_t getMicro() {
-    return FLAGS_wave_timing ? getCurrentTimeMicro() : 0;
+    return FLAGS_wave_timing ? SteadyTime::now<std::chrono::microseconds>() : 0;
   }
 
   static WaveTime now() {
     if (!FLAGS_wave_timing) {
       return {0, 0};
     }
-    return {getCurrentTimeMicro(), folly::hardware_timestamp()};
+    return {
+        SteadyTime::now<std::chrono::microseconds>(),
+        folly::hardware_timestamp()};
   }
 
   WaveTime operator-(const WaveTime right) const {
@@ -155,6 +158,17 @@ struct WaveStats {
 
   /// Optionally measured host to device transfer latency.
   WaveTime transferWaitTime;
+
+  /// Number of table scan decode kernel launches.
+  int64_t numReaderKernels{0};
+
+  /// Number of decode kernel launches that needed a kernel not generated
+  /// before in the process.
+  int64_t numNewReaderKernels{0};
+
+  /// Host time in launching decode kernels, including waiting for their
+  /// run-time compilation.
+  int64_t readerLaunchMicros{0};
 
   void clear();
   void add(const WaveStats& other);
@@ -281,15 +295,39 @@ struct AggregateOperatorState : public OperatorState {
   AggregateOperatorState(std::shared_ptr<GpuArena> arena)
       : OperatorState(std::move(arena)) {}
 
-  void allocateAggregateHeader(int32_t size, GpuArena& arena);
+  /// Allocates 'size' bytes of device memory for the header and a zeroed host
+  /// copy with a default constructed DeviceAggregation.
+  void allocateHeader(int32_t size);
+
+  /// Copies the device header to the host copy. No kernel may use the state.
+  void headerToHost(Stream& stream);
+
+  /// Enqueues a copy of the host copy to the device header on 'stream'. The
+  /// caller waits for 'stream' before kernels on other streams use the state.
+  void headerToDevice(Stream& stream);
+
+  /// The host copy of the header. Pointers in it are device addresses.
+  DeviceAggregation* hostHead() const {
+    return reinterpret_cast<DeviceAggregation*>(hostHead_.get());
+  }
+
+  /// The hash table in the host copy of the header.
+  GpuHashTableBase* hostTable() const {
+    return reinterpret_cast<GpuHashTableBase*>(hostHead() + 1);
+  }
+
+  /// The allocators in the host copy of the header.
+  HashPartitionAllocator* hostAllocators() const {
+    return reinterpret_cast<HashPartitionAllocator*>(hostTable() + 1);
+  }
 
   /// Sets the sizes in allocators so that the rows run out before the
   /// table is full. In this way there is no need for a separate
-  /// rehash check or atomic rehash needed flag.
+  /// rehash check or atomic rehash needed flag. Updates the host copy.
   void setSizesToSafe();
 
   void* devicePtr() const override {
-    return alignedHead;
+    return deviceHead;
   }
 
   bool isGrouped{false};
@@ -300,14 +338,19 @@ struct AggregateOperatorState : public OperatorState {
   /// multi-driver read.
   std::mutex mutex;
 
-  // 4K aligned header. Must be full pages, pageable in unified memory without
-  // affecting surrounding data.
-  DeviceAggregation* alignedHead;
+  /// Device memory with a DeviceAggregation followed by a GpuHashTableBase and
+  /// its allocators, or by the accumulator row if there are no keys. The host
+  /// changes it only by copying the host copy over it while no kernel runs.
+  DeviceAggregation* deviceHead{nullptr};
 
+  /// Device address of the hash table after 'deviceHead'.
   GpuHashTableBase* hashTable{nullptr};
 
-  // Used bytes counting from 'alignedHead'.
-  int32_t alignedHeadSize;
+  /// The bucket array of 'hashTable' if the buckets are made with the table.
+  WaveBufferPtr buckets;
+
+  /// Byte size of the header.
+  int32_t headSize{0};
 
   /// True after first created.
   bool isNew{true};
@@ -338,7 +381,16 @@ struct AggregateOperatorState : public OperatorState {
 
   /// A host pinned buffer for copying row pointer arrays to device.
   WaveBufferPtr temp;
+
+ private:
+  GpuAllocator::UniquePtr<char[]> deviceHeadMemory_;
+
+  std::unique_ptr<int64_t[]> hostHead_;
 };
+
+/// Enqueues clearing the bitmap of free rows at the start of 'range' on
+/// 'stream'.
+void clearFreeRowBits(const AllocationRange& range, Stream& stream);
 
 struct HashTableHolder : public AggregateOperatorState {
   HashTableHolder(std::shared_ptr<GpuArena> arena)
@@ -391,6 +443,7 @@ struct Executable {
   // Clear state to prepare for reuse.
   void reuse() {
     operands = nullptr;
+    deviceOperands = nullptr;
     stream = nullptr;
     wraps.clear();
   }
@@ -416,9 +469,14 @@ struct Executable {
   // Operand ids for outputs.
   OperandSet outputOperands;
 
-  // Unified memory Operand structs for intermediates/outputs/literals. These
-  // are a contiguous array of Operand in LaunchControl of 'this'
+  // Host readable Operand structs for intermediates/outputs/literals. These
+  // are a contiguous array of Operand in the host image of the LaunchControl of
+  // 'this'. Pointers in them are device addresses.
   Operand* operands;
+
+  // Device address of 'operands'. The same as 'operands' if they are in
+  // unified memory.
+  Operand* deviceOperands{nullptr};
 
   // Index of first output operand in 'operands'.
   int32_t firstOutputOperandIdx{-1};
@@ -939,7 +997,15 @@ class WaveStream {
   void
   exeLaunchInfo(Executable& exe, int32_t blocksPerExe, ExeLaunchInfo& info);
 
-  Operand** fillOperands(Executable& exe, char* start, ExeLaunchInfo& info);
+  /// Writes the Operand pointers, Operands and wrap indices of 'exe' at
+  /// 'start'. 'deviceOffset' is added to addresses inside the written block,
+  /// so that the block can be copied to device memory at 'start' +
+  /// 'deviceOffset'. Sets the operands and deviceOperands of 'exe'.
+  void fillOperands(
+      Executable& exe,
+      char* start,
+      int64_t deviceOffset,
+      ExeLaunchInfo& info);
 
   State state() const {
     return state_;
@@ -1235,8 +1301,40 @@ struct LaunchControl {
 
   int32_t sharedMemorySize{0};
 
-  // Storage for all the above in a contiguous unified memory piece.
+  /// Allocates 'deviceData' from 'deviceArena' and a zeroed pinned host image
+  /// of the same size.
+  void allocate(int32_t size, GpuArena& deviceArena);
+
+  /// Returns the address in 'deviceData' for 'hostAddress' in 'hostData'.
+  template <typename T>
+  T* toDevice(T* hostAddress) const {
+    return reinterpret_cast<T*>(
+        reinterpret_cast<char*>(hostAddress) + deviceOffset());
+  }
+
+  /// Difference of the start of 'deviceData' and the start of 'hostData'.
+  int64_t deviceOffset() const {
+    return reinterpret_cast<int64_t>(deviceData->as<char>()) -
+        reinterpret_cast<int64_t>(hostData->as<char>());
+  }
+
+  /// Enqueues the copy of 'hostData' to 'deviceData' on 'stream'. If
+  /// 'stream' is nullptr, copies synchronously.
+  void copyToDevice(Stream* stream);
+
+  /// Enqueues the copy of bytes ['begin', 'end') of 'hostData' to
+  /// 'deviceData' on 'stream'.
+  void copyToDevice(Stream& stream, int64_t begin, int64_t end);
+
+  /// Copies 'deviceData' to 'hostData' after the work on 'stream' is done.
+  void copyToHost(Stream& stream);
+
+  // Storage for all the above in contiguous device memory.
   WaveBufferPtr deviceData;
+
+  // Pinned host image of 'deviceData'. The host writes the control info here,
+  // with pointers to 'deviceData', and copies it to 'deviceData'.
+  WaveBufferPtr hostData;
 
   /// Staging for device side temp storage.
   ResultStaging tempStaging;

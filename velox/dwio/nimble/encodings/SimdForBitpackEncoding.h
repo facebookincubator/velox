@@ -299,7 +299,8 @@ std::string_view SimdForBitpackEncoding<T>::validateEncodedPrefix(
       encoded.size() >= EncodingPrefix::kRowCountOffset,
       "Truncated SimdForBitpack prefix.");
   const char* cursor = encoded.data() + EncodingPrefix::kRowCountOffset;
-  readPrefixRowCount(cursor, encoded.end(), options.useVarintRowCount);
+  readPrefixRowCount(
+      cursor, encoded.data() + encoded.size(), options.useVarintRowCount);
   return encoded;
 }
 
@@ -351,7 +352,7 @@ SimdForBitpackEncoding<T>::parseHeader(
   validateEncodedPrefix(encoded, options);
   Header header;
   const char* cursor = encoded.data() + EncodingPrefix::kRowCountOffset;
-  const char* const encodedEnd = encoded.end();
+  const char* const encodedEnd = encoded.data() + encoded.size();
   header.rowCount =
       readPrefixRowCount(cursor, encodedEnd, options.useVarintRowCount);
   NIMBLE_CHECK_FILE(
@@ -525,7 +526,7 @@ inline void SimdForBitpackEncoding<T>::materializePartialGroup(
 
 template <typename T>
 void SimdForBitpackEncoding<T>::materialize(uint32_t rowCount, void* buffer) {
-  if (FOLLY_UNLIKELY(rowCount == 0)) {
+  if (rowCount == 0) [[unlikely]] {
     return;
   }
   auto* output = static_cast<physicalType*>(buffer);
@@ -699,10 +700,7 @@ std::string_view SimdForBitpackEncoding<T>::slice(
     Buffer& buffer,
     const Encoding::Options& options) {
   const auto sourceHeader = parseHeader(encoded, options);
-  const auto sourceRowCount = sourceHeader.rowCount;
-  NIMBLE_CHECK_GT(length, 0, "Cannot slice zero rows.");
-  NIMBLE_CHECK_LE(offset, sourceRowCount);
-  NIMBLE_CHECK_LE(length, sourceRowCount - offset);
+  EncodingPrefix::checkSliceRange(sourceHeader.rowCount, offset, length);
 
   const auto firstGroup = groupInfo(sourceHeader, offset);
   Header sliceHeader;

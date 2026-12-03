@@ -115,15 +115,21 @@ class SparkQueryConfig {
       4'000'000L,
       "Maximum number of items for the Spark bloom filter.")
 
-  /// Current Spark partition id for the running task. Typically set by the
-  /// caller before task execution; defaults to 0.
+  /// Spark partition id of the running task, set by the caller. See
+  /// partitionId().
   VELOX_SPARK_CONFIG(
       kPartitionId,
-      partitionId,
+      configuredPartitionId,
       "partition_id",
       int32_t,
       0,
-      "Current Spark partition id for the running task. Defaults to 0.")
+      "Spark partition id of the running task. In a task with a unique id, "
+      "functions use the driver unique id instead. Defaults to 0.")
+
+  /// Returns the Spark partition id: during expression compilation, the
+  /// driver unique id of core::ExprCompilationContext, if set; otherwise
+  /// configuredPartitionId().
+  int32_t partitionId() const;
 
   /// If true, simple date formatter is used for time formatting and parsing.
   VELOX_SPARK_CONFIG(
@@ -143,6 +149,25 @@ class SparkQueryConfig {
       bool,
       false,
       "Return NaN instead of NULL for Spark statistical aggregation on divide-by-zero.")
+
+  /// If true, encode replaces unmappable characters instead of failing.
+  VELOX_SPARK_CONFIG(
+      kLegacyCodingErrorAction,
+      legacyCodingErrorAction,
+      "legacy_coding_error_action",
+      bool,
+      false,
+      "Replace unmappable characters in the Spark encode function.")
+
+  /// Enables verified Java single-byte charsets and aliases for these and the
+  /// standard encode charsets.
+  VELOX_SPARK_CONFIG(
+      kLegacyJavaCharsets,
+      legacyJavaCharsets,
+      "legacy_java_charsets",
+      bool,
+      false,
+      "Enable the verified subset of Java charset names in Spark encode.")
 
   /// If true, ignore null fields when generating JSON string.
   VELOX_SPARK_CONFIG(

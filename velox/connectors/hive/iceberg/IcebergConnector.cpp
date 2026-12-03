@@ -18,14 +18,19 @@
 
 #include <numeric>
 
+#include <folly/container/F14Set.h>
 #include "velox/common/config/Config.h"
 #include "velox/connectors/hive/HiveConnector.h"
+#include "velox/connectors/hive/TableHandle.h"
+#include "velox/connectors/hive/iceberg/IcebergChangelogSplitInfo.h"
 #include "velox/connectors/hive/iceberg/IcebergConfig.h"
 #include "velox/connectors/hive/iceberg/IcebergDataSink.h"
 #include "velox/connectors/hive/iceberg/IcebergDataSource.h"
 #include "velox/connectors/hive/iceberg/IcebergDeletionVectorSink.h"
 #include "velox/connectors/hive/iceberg/IcebergMergeSink.h"
 #include "velox/connectors/hive/iceberg/IcebergSessionCredentials.h"
+#include "velox/connectors/hive/iceberg/IcebergTableHandle.h"
+#include "velox/type/Filter.h"
 
 namespace facebook::velox::connector::hive::iceberg {
 
@@ -39,7 +44,7 @@ void registerIcebergInternalFunctions(const std::string& prefix) {
   static std::once_flag registerFlag;
 
   std::call_once(registerFlag, [prefix]() {
-    functions::iceberg::registerFunctions(prefix);
+    functions::iceberg::registerFunctions(prefix, "velox");
   });
 }
 
@@ -81,11 +86,51 @@ IcebergConnector::IcebergConnector(
   registerIcebergInternalFunctions(icebergConfig_->functionPrefix());
 }
 
+void IcebergConnector::validateChangelogSubfieldFilters(
+    const common::SubfieldFilters& filters) {
+  // Only the three constant changelog columns support subfield filter pushdown
+  // (evaluated at split-skipping time before any I/O).  rowdata filters cannot
+  // be pushed down because the row reader uses dataScanSpec (base-table column
+  // names) and has no awareness of changelog-space column names.  Any other
+  // root name would reach makeScanSpec with an unknown field and crash with a
+  // confusing "Field not found" error.  Predicates on rowdata columns must be
+  // expressed as a remainingFilter (post-scan Filter operator).
+  static const folly::F14FastSet<std::string_view> kPushdownAllowed{
+      kChangelogColOperation,
+      kChangelogColOrdinal,
+      kChangelogColSnapshotId,
+  };
+  for (const auto& [subfield, filter] : filters) {
+    const auto& path = subfield.path();
+    if (path.empty()) {
+      continue;
+    }
+    const auto* root = path[0]->as<common::Subfield::NestedField>();
+    if (root == nullptr) {
+      continue;
+    }
+    VELOX_USER_CHECK(
+        kPushdownAllowed.contains(root->name()),
+        "Subfield filter pushdown on '{}' is not supported for changelog "
+        "queries. Only filters on operation, ordinal, and snapshotid are "
+        "supported. Predicates on rowdata columns must be expressed as a "
+        "remainingFilter. Unsupported filter: {}",
+        root->name(),
+        subfield.toString());
+  }
+}
+
 std::unique_ptr<DataSource> IcebergConnector::createDataSource(
     const RowTypePtr& outputType,
     const ConnectorTableHandlePtr& tableHandle,
     const ColumnHandleMap& columnHandles,
     ConnectorQueryCtx* connectorQueryCtx) {
+  auto* icebergHandle =
+      dynamic_cast<const IcebergTableHandle*>(tableHandle.get());
+  if (icebergHandle && icebergHandle->isChangelogQuery()) {
+    validateChangelogSubfieldFilters(icebergHandle->subfieldFilters());
+  }
+
   return std::make_unique<IcebergDataSource>(
       outputType,
       tableHandle,
@@ -134,6 +179,7 @@ std::unique_ptr<DataSink> IcebergConnector::createDataSink(
       std::iota(targetColumnChannels.begin(), targetColumnChannels.end(), 0);
       const column_index_t operationChannel = numTargetColumns;
       const column_index_t rowIdChannel = numTargetColumns + 1;
+      const column_index_t insertFromUpdateChannel = numTargetColumns + 2;
       return std::make_unique<IcebergMergeSink>(
           inputType,
           icebergInsertHandle,
@@ -143,7 +189,8 @@ std::unique_ptr<DataSink> IcebergConnector::createDataSink(
           icebergConfig_,
           std::move(targetColumnChannels),
           operationChannel,
-          rowIdChannel);
+          rowIdChannel,
+          insertFromUpdateChannel);
     }
     case IcebergInsertTableHandle::WriteKind::kPositionDelete:
       // V2 position-delete sink: not yet implemented in Velox. V2 DELETE
@@ -164,7 +211,9 @@ std::unique_ptr<DataSink> IcebergConnector::createDataSink(
 }
 
 void IcebergConnector::registerSerDe() {
+  IcebergColumnHandle::registerSerDe();
   IcebergFileNameGenerator::registerSerDe();
+  IcebergTableHandle::registerSerDe();
 }
 
 } // namespace facebook::velox::connector::hive::iceberg

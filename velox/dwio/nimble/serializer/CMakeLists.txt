@@ -46,8 +46,8 @@ target_link_libraries(
   nimble_serialization_header
   nimble_serializer_options
   nimble_common
+  nimble_compression
   nimble_encodings
-  nimble_legacy
   nimble_velox_stream_data
   velox_memory
 )
@@ -69,6 +69,7 @@ target_link_libraries(
   nimble_velox_schema
   nimble_common
   velox_memory
+  lz4
 )
 
 add_library(nimble_stream_data_parser StreamDataParser.cpp StreamDataParser.h)
@@ -77,6 +78,7 @@ target_link_libraries(
   nimble_chunked_stream_payload
   nimble_serialization_header
   nimble_serializer_options
+  nimble_compression
   nimble_encodings
   nimble_legacy
   nimble_velox_common
@@ -97,6 +99,32 @@ target_link_libraries(
   Folly::folly
 )
 
+add_library(nimble_encoding_view_decoder EncodingViewDecoder.cpp EncodingViewDecoder.h)
+target_link_libraries(
+  nimble_encoding_view_decoder
+  nimble_common
+  nimble_encodings
+  velox_memory
+  Folly::folly
+)
+
+add_library(nimble_stream_reader StreamReader.cpp StreamReader.h)
+target_link_libraries(
+  nimble_stream_reader
+  nimble_common
+  nimble_compression
+  nimble_encodings
+  nimble_encoding_view_decoder
+  nimble_batch_reader
+  nimble_velox_common
+  nimble_velox_field_reader
+  velox_dwio_common
+  velox_common_base
+  velox_memory
+  velox_vector
+  Folly::folly
+)
+
 add_library(nimble_deserializer Deserializer.cpp Deserializer.h)
 target_link_libraries(
   nimble_deserializer
@@ -106,6 +134,7 @@ target_link_libraries(
   nimble_velox_common
   nimble_velox_field_reader
   nimble_common
+  velox_common_base
   velox_vector
   velox_memory
   Folly::folly

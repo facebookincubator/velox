@@ -20,6 +20,7 @@
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/expression/FunctionSignature.h"
 #include "velox/expression/RegisterSpecialForm.h"
+#include "velox/expression/SpecialFormRegistry.h"
 #include "velox/expression/VectorFunction.h"
 #include "velox/functions/FunctionRegistry.h"
 #include "velox/functions/Macros.h"
@@ -94,6 +95,12 @@ class FunctionRegistryTest : public testing::Test {
     exec::registerFunctionCallToSpecialForms();
     registerIPAddressType();
     registerIPPrefixType();
+  }
+
+  // Clears all special forms, including the built-ins. The constructor
+  // registers the built-ins again before each test.
+  void TearDown() override {
+    exec::unregisterAllFunctionCallToSpecialForm();
   }
 
   void testResolveVectorFunction(
@@ -677,13 +684,13 @@ TEST_F(FunctionRegistryTest, isDeterministic) {
   functions::prestosql::registerAllScalarFunctions();
   ASSERT_TRUE(isDeterministic("plus").value());
   ASSERT_TRUE(isDeterministic("in").value());
+  ASSERT_TRUE(isDeterministic("cast").value());
 
   ASSERT_FALSE(isDeterministic("rand").value());
   ASSERT_FALSE(isDeterministic("uuid").value());
   ASSERT_FALSE(isDeterministic("shuffle").value());
 
   // Not found functions.
-  ASSERT_FALSE(isDeterministic("cast").has_value());
   ASSERT_FALSE(isDeterministic("not_found_function").has_value());
 }
 
@@ -694,14 +701,80 @@ TEST_F(FunctionRegistryTest, isDefaultNullBehavior) {
   ASSERT_TRUE(isDefaultNullBehavior("eq").value());
   ASSERT_TRUE(isDefaultNullBehavior("plus").value());
   ASSERT_TRUE(isDefaultNullBehavior("substr").value());
+  ASSERT_TRUE(isDefaultNullBehavior("cast").value());
 
   // Functions with non-default null behavior.
   ASSERT_FALSE(isDefaultNullBehavior("distinct_from").value());
   ASSERT_FALSE(isDefaultNullBehavior("in").value());
+  ASSERT_FALSE(isDefaultNullBehavior("coalesce").value());
 
   // Not found functions.
-  ASSERT_FALSE(isDefaultNullBehavior("cast").has_value());
   ASSERT_FALSE(isDefaultNullBehavior("not_found_function").has_value());
+}
+
+// Resolves to BIGINT and declares the metadata it is constructed with.
+class MetadataCallToSpecialForm : public exec::FunctionCallToSpecialForm {
+ public:
+  explicit MetadataCallToSpecialForm(exec::VectorFunctionMetadata metadata)
+      : metadata_{metadata} {}
+
+  TypePtr resolveType(const std::vector<TypePtr>& /*argTypes*/) override {
+    return BIGINT();
+  }
+
+  exec::ExprPtr constructSpecialForm(
+      const TypePtr& /*type*/,
+      std::vector<exec::ExprPtr>&& /*compiledChildren*/,
+      bool /*trackCpuUsage*/,
+      const core::QueryConfig& /*config*/) override {
+    VELOX_UNREACHABLE();
+  }
+
+  exec::VectorFunctionMetadata metadata() const override {
+    return metadata_;
+  }
+
+ private:
+  const exec::VectorFunctionMetadata metadata_;
+};
+
+TEST_F(FunctionRegistryTest, specialFormMetadata) {
+  {
+    // Each property comes from its own field of the declared metadata.
+    exec::registerFunctionCallToSpecialForm(
+        "metadata_form",
+        std::make_unique<MetadataCallToSpecialForm>(
+            exec::VectorFunctionMetadataBuilder()
+                .deterministic(false)
+                .defaultNullBehavior(true)
+                .build()));
+    EXPECT_EQ(isDeterministic("metadata_form"), false);
+    EXPECT_EQ(isDefaultNullBehavior("metadata_form"), true);
+  }
+
+  {
+    // The form answers for its name over a vector function with other
+    // metadata, since expression compilation runs the form.
+    VELOX_REGISTER_VECTOR_FUNCTION(udf_vector_func_one, "shadowed_function");
+    EXPECT_EQ(isDeterministic("shadowed_function"), true);
+    EXPECT_EQ(isDefaultNullBehavior("shadowed_function"), true);
+    exec::registerFunctionCallToSpecialForm(
+        "shadowed_function",
+        std::make_unique<MetadataCallToSpecialForm>(
+            exec::VectorFunctionMetadataBuilder()
+                .deterministic(false)
+                .defaultNullBehavior(false)
+                .build()));
+    EXPECT_EQ(isDeterministic("shadowed_function"), false);
+    EXPECT_EQ(isDefaultNullBehavior("shadowed_function"), false);
+  }
+
+  {
+    // row_constructor reports the metadata of the vector function it runs.
+    functions::prestosql::registerAllScalarFunctions();
+    EXPECT_EQ(isDeterministic("row_constructor"), true);
+    EXPECT_EQ(isDefaultNullBehavior("row_constructor"), false);
+  }
 }
 
 TEST_F(FunctionRegistryTest, companionFunction) {
@@ -756,6 +829,86 @@ TEST_F(FunctionRegistryTest, getFunctionSignaturesAndMetadata) {
     EXPECT_FALSE(metadata.companionFunction);
     EXPECT_TRUE(metadata.owner.empty());
   }
+}
+
+std::string simpleFunctionOwner(const std::string& name) {
+  const auto result =
+      exec::simpleFunctions().getFunctionSignaturesAndMetadata(name);
+  return result.size() == 1 ? std::string{result[0].first.owner}
+                            : std::string{"<not found>"};
+}
+
+TEST_F(FunctionRegistryTest, registerFunctionOwnerArgument) {
+  registerFunction<MetadataTestFuncDefaults, int32_t, int32_t>(
+      {"owner_arg_undeclared"}, {}, true, "passed-owner-team");
+  registerFunction<MetadataTestFuncAllSet, int32_t, int32_t>(
+      {"owner_arg_declared"}, {}, true, "passed-owner-team");
+  registerFunction<MetadataTestFuncDefaults, int32_t, int32_t>(
+      {"owner_arg_omitted"});
+
+  // A UDF that declares an owner keeps it; the argument only fills a hole.
+  EXPECT_EQ(simpleFunctionOwner("owner_arg_undeclared"), "passed-owner-team");
+  EXPECT_EQ(simpleFunctionOwner("owner_arg_declared"), "test-owner-team");
+  EXPECT_EQ(simpleFunctionOwner("owner_arg_omitted"), "");
+}
+
+// Metadata is shared by every registration of a UDF type, so the resolved
+// owner has to be stored per registration rather than on the metadata.
+TEST_F(FunctionRegistryTest, registerFunctionOwnerPerRegistration) {
+  registerFunction<MetadataTestFuncDefaults, int32_t, int32_t>(
+      {"owner_arg_first"}, {}, true, "first-team");
+  registerFunction<MetadataTestFuncDefaults, int32_t, int32_t>(
+      {"owner_arg_second"}, {}, true, "second-team");
+
+  EXPECT_EQ(simpleFunctionOwner("owner_arg_first"), "first-team");
+  EXPECT_EQ(simpleFunctionOwner("owner_arg_second"), "second-team");
+}
+
+TEST_F(FunctionRegistryTest, registerVectorFunctionOwnerArgument) {
+  VELOX_REGISTER_VECTOR_FUNCTION_WITH_OWNER(
+      udf_vector_func_one, "owner_arg_vector_undeclared", "passed-vector-team");
+  // udf_vector_func_four declares its own metadata, but no owner.
+  VELOX_REGISTER_VECTOR_FUNCTION_WITH_OWNER(
+      udf_vector_func_four, "owner_arg_vector_metadata", "passed-vector-team");
+  VELOX_REGISTER_VECTOR_FUNCTION(
+      udf_vector_func_one, "owner_arg_vector_omitted");
+
+  EXPECT_EQ(
+      exec::getVectorFunctionMetadata("owner_arg_vector_undeclared")->owner,
+      "passed-vector-team");
+  EXPECT_EQ(
+      exec::getVectorFunctionMetadata("owner_arg_vector_metadata")->owner,
+      "passed-vector-team");
+  EXPECT_TRUE(
+      exec::getVectorFunctionMetadata("owner_arg_vector_omitted")
+          ->owner.empty());
+}
+
+TEST_F(FunctionRegistryTest, registerAllScalarFunctionsOwnerArgument) {
+  functions::prestosql::registerAllScalarFunctions(
+      /*prefix=*/"owner_arg_all.", "all-scalar-team");
+
+  // ceil has one signature per numeric type; every one carries the owner.
+  const auto ceil = exec::simpleFunctions().getFunctionSignaturesAndMetadata(
+      "owner_arg_all.ceil");
+  ASSERT_FALSE(ceil.empty());
+  for (const auto& [metadata, _] : ceil) {
+    EXPECT_EQ(metadata.owner, "all-scalar-team");
+  }
+
+  // Vector functions registered through the macro carry it too.
+  EXPECT_EQ(
+      exec::getVectorFunctionMetadata("owner_arg_all.transform")->owner,
+      "all-scalar-team");
+
+  // So do the ones registered by calling exec::registerStatefulVectorFunction
+  // directly instead of going through the macro.
+  EXPECT_EQ(
+      exec::getVectorFunctionMetadata("owner_arg_all.regexp_replace")->owner,
+      "all-scalar-team");
+  EXPECT_EQ(
+      exec::getVectorFunctionMetadata("owner_arg_all.array_sort")->owner,
+      "all-scalar-team");
 }
 
 template <typename T>
@@ -831,6 +984,15 @@ struct DummySimpleFunction {
   void call(T&, const T&, const T&) {}
 };
 
+// Takes two arrays and returns an array, like array_union.
+template <typename TExec>
+struct DummyArrayFunction {
+  VELOX_DEFINE_FUNCTION_TYPES(TExec);
+
+  template <typename TOut, typename TIn>
+  void call(TOut&, const TIn&, const TIn&) {}
+};
+
 // Two overloads that tie on a bare UNKNOWN argument but return different
 // types.
 template <typename TExec>
@@ -884,6 +1046,43 @@ TEST_F(FunctionRegistryTest, resolveFunctionWithCoercions) {
     testNoCoercions("foo", {DOUBLE(), DOUBLE()}, DOUBLE());
 
     testCannotResolve("foo", {TINYINT(), VARCHAR()});
+  }
+
+  // A generic signature plus fast paths for some element types, like
+  // array_union. A signature that binds the arguments as is wins; otherwise the
+  // lowest coercion cost wins.
+  {
+    SCOPE_EXIT {
+      removeFunction("foo");
+    };
+
+    registerFunction<
+        DummyArrayFunction,
+        Array<Generic<T1>>,
+        Array<Generic<T1>>,
+        Array<Generic<T1>>>({"foo"});
+    registerFunction<
+        DummyArrayFunction,
+        Array<int8_t>,
+        Array<int8_t>,
+        Array<int8_t>>({"foo"});
+    registerFunction<
+        DummyArrayFunction,
+        Array<float>,
+        Array<float>,
+        Array<float>>({"foo"});
+
+    testNoCoercions(
+        "foo", {ARRAY(UNKNOWN()), ARRAY(UNKNOWN())}, ARRAY(UNKNOWN()));
+    testNoCoercions(
+        "foo",
+        {ARRAY(DECIMAL(10, 2)), ARRAY(DECIMAL(10, 2))},
+        ARRAY(DECIMAL(10, 2)));
+    testCoercions(
+        "foo",
+        {ARRAY(DECIMAL(10, 2)), ARRAY(DECIMAL(12, 2))},
+        ARRAY(DECIMAL(12, 2)),
+        {ARRAY(DECIMAL(12, 2)), nullptr});
   }
 
   {

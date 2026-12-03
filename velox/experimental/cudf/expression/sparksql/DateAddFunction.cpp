@@ -38,7 +38,7 @@ DateAddFunction::DateAddFunction(
 
 ColumnOrView DateAddFunction::eval(
     std::vector<ColumnOrView>& inputColumns,
-    rmm::cuda_stream_view stream,
+    cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) const {
   auto inputCol = asView(inputColumns[0]);
   return cudf::binary_operation(
@@ -47,7 +47,7 @@ ColumnOrView DateAddFunction::eval(
       cudf::binary_operator::ADD,
       cudf::data_type(cudf::type_id::TIMESTAMP_DAYS),
       stream,
-      mr);
+      withTempMr(mr));
 }
 
 } // namespace facebook::velox::cudf_velox::sparksql

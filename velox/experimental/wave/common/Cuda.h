@@ -56,6 +56,13 @@ Device* currentDevice();
 
 struct StreamImpl;
 
+/// Allocates 'size' bytes of pinned host memory that the device can address,
+/// and sets 'deviceAddress' to the device's address for it.
+void* allocateHostMapped(size_t size, void** deviceAddress);
+
+/// Frees memory from allocateHostMapped.
+void freeHostMapped(void* hostAddress);
+
 class Stream {
  public:
   Stream(std::unique_ptr<StreamImpl> impl);
@@ -84,6 +91,11 @@ class Stream {
 
   /// Enqueus a memset on 'device'.
   void memset(void* address, int32_t value, size_t size);
+
+  /// Enqueues a write of 'value' to 'deviceAddress', performed once all work
+  /// enqueued before it on this stream has completed. With an address from
+  /// allocateHostMapped, the host sees the stream's progress with a plain load.
+  void writeValue64(void* deviceAddress, uint64_t value);
 
   /// Enqueus a prefetch. Prefetches to host if 'device' is nullptr, otherwise
   /// to 'device'.
@@ -338,6 +350,17 @@ struct CompiledModule {
 
   /// Returns resource utilization for 'kernelIdx'th entry point.
   virtual KernelInfo info(int32_t kernelIdx) = 0;
+
+  /// Blocks of 'kernelIdx' that stay resident on one SM at 'numThreads' threads
+  /// and 'dynamicSharedBytes' of dynamic shared memory, as the driver computes
+  /// it. KernelInfo samples the same thing at two fixed points; a caller sizing
+  /// a cooperative launch needs it at the shared memory that launch will
+  /// actually ask for, since the driver refuses a cooperative grid that cannot
+  /// be co-resident.
+  virtual int32_t occupancy(
+      int32_t kernelIdx,
+      int32_t numThreads,
+      int32_t dynamicSharedBytes) = 0;
 };
 
 using KernelGenFunc = std::function<KernelSpec()>;
@@ -381,6 +404,12 @@ class CompiledKernel {
       void** args) = 0;
 
   virtual KernelInfo info(int32_t kernelIdx) = 0;
+
+  /// See CompiledModule::occupancy.
+  virtual int32_t occupancy(
+      int32_t kernelIdx,
+      int32_t numThreads,
+      int32_t dynamicSharedBytes) = 0;
 };
 
 KernelInfo getRegisteredKernelInfo(const char* name);

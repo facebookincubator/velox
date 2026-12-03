@@ -14,14 +14,14 @@
  * limitations under the License.
  */
 
-#include "velox/connectors/hive/FileConfig.h"
+#include "velox/connectors/common/FileConfig.h"
 #include <gtest/gtest.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/config/Config.h"
 
 using namespace facebook::velox;
-using namespace facebook::velox::connector::hive;
+using namespace facebook::velox::connector;
 
 TEST(FileConfigTest, defaultConfig) {
   FileConfig config(
@@ -53,10 +53,12 @@ TEST(FileConfigTest, defaultConfig) {
   EXPECT_FALSE(config.useColumnNames(emptySession.get()));
   EXPECT_EQ(
       config.nimbleFooterSpeculativeIoSize(emptySession.get()), 8UL << 20);
-  EXPECT_FALSE(config.nimbleStringDecoderZeroCopy(emptySession.get()));
+  EXPECT_FALSE(config.nimbleFsstDecodeRepeatedPayloads(emptySession.get()));
   EXPECT_FALSE(config.nimblePreserveDictionaryEncoding(emptySession.get()));
+  EXPECT_FALSE(config.nimbleDictionaryAwareReads(emptySession.get()));
+  EXPECT_FALSE(config.nimbleScanFastPath(emptySession.get()));
   EXPECT_FALSE(config.nimbleLazyColumnIo(emptySession.get()));
-  EXPECT_FALSE(config.directBufferedInputSharedAllocation(emptySession.get()));
+  EXPECT_FALSE(config.nimbleLazyFileStats(emptySession.get()));
 }
 
 TEST(FileConfigTest, overrideConfig) {
@@ -77,10 +79,12 @@ TEST(FileConfigTest, overrideConfig) {
       {FileConfig::kPinIndex, "true"},
       {"hive.use-column-names", "true"},
       {FileConfig::kNimbleFooterSpeculativeIoSize, std::to_string(4UL << 20)},
-      {FileConfig::kNimbleStringDecoderZeroCopy, "true"},
+      {FileConfig::kNimbleFsstDecodeRepeatedPayloads, "true"},
       {FileConfig::kNimblePreserveDictionaryEncoding, "true"},
+      {FileConfig::kNimbleDictionaryAwareReads, "true"},
+      {FileConfig::kNimbleScanFastPath, "true"},
       {FileConfig::kNimbleLazyColumnIo, "true"},
-      {FileConfig::kDirectBufferedInputSharedAllocation, "true"},
+      {FileConfig::kNimbleLazyFileStats, "true"},
   };
   FileConfig config(
       std::make_shared<config::ConfigBase>(std::move(configFromFile)), "hive.");
@@ -104,13 +108,12 @@ TEST(FileConfigTest, overrideConfig) {
   EXPECT_TRUE(config.useColumnNames(emptySession.get()));
   EXPECT_EQ(
       config.nimbleFooterSpeculativeIoSize(emptySession.get()), 4UL << 20);
-  EXPECT_TRUE(config.nimbleStringDecoderZeroCopy(emptySession.get()));
+  EXPECT_TRUE(config.nimbleFsstDecodeRepeatedPayloads(emptySession.get()));
   EXPECT_TRUE(config.nimblePreserveDictionaryEncoding(emptySession.get()));
+  EXPECT_TRUE(config.nimbleDictionaryAwareReads(emptySession.get()));
+  EXPECT_TRUE(config.nimbleScanFastPath(emptySession.get()));
   EXPECT_TRUE(config.nimbleLazyColumnIo(emptySession.get()));
-  // The catalog key is the only way this gate can be enabled in production: the
-  // session key contains a dot, so the Presto CLI cannot parse it, and there is
-  // no HiveSessionProperties.java entry for it.
-  EXPECT_TRUE(config.directBufferedInputSharedAllocation(emptySession.get()));
+  EXPECT_TRUE(config.nimbleLazyFileStats(emptySession.get()));
 }
 
 TEST(FileConfigTest, connectorScopedReaderOptions) {
@@ -147,10 +150,12 @@ TEST(FileConfigTest, overrideSession) {
       {FileConfig::kUseColumnNamesSession, "true"},
       {FileConfig::kNimbleFooterSpeculativeIoSizeSession,
        std::to_string(2UL << 20)},
-      {FileConfig::kNimbleStringDecoderZeroCopySession, "true"},
+      {FileConfig::kNimbleFsstDecodeRepeatedPayloadsSession, "true"},
       {FileConfig::kNimblePreserveDictionaryEncodingSession, "true"},
+      {FileConfig::kNimbleDictionaryAwareReadsSession, "true"},
+      {FileConfig::kNimbleScanFastPathSession, "true"},
       {FileConfig::kNimbleLazyColumnIoSession, "true"},
-      {FileConfig::kDirectBufferedInputSharedAllocationSession, "true"},
+      {FileConfig::kNimbleLazyFileStatsSession, "true"},
   };
   const auto session =
       std::make_unique<config::ConfigBase>(std::move(sessionOverride));
@@ -169,10 +174,93 @@ TEST(FileConfigTest, overrideSession) {
   EXPECT_TRUE(config.pinIndex(session.get()));
   EXPECT_TRUE(config.useColumnNames(session.get()));
   EXPECT_EQ(config.nimbleFooterSpeculativeIoSize(session.get()), 2UL << 20);
-  EXPECT_TRUE(config.nimbleStringDecoderZeroCopy(session.get()));
+  EXPECT_TRUE(config.nimbleFsstDecodeRepeatedPayloads(session.get()));
   EXPECT_TRUE(config.nimblePreserveDictionaryEncoding(session.get()));
+  EXPECT_TRUE(config.nimbleDictionaryAwareReads(session.get()));
+  EXPECT_TRUE(config.nimbleScanFastPath(session.get()));
   EXPECT_TRUE(config.nimbleLazyColumnIo(session.get()));
-  EXPECT_TRUE(config.directBufferedInputSharedAllocation(session.get()));
+  EXPECT_TRUE(config.nimbleLazyFileStats(session.get()));
+}
+
+TEST(FileConfigTest, nimbleFsstDecodeRepeatedPayloadsSessionOverridesCatalog) {
+  const auto verifyOverride = [](bool catalogValue, bool sessionValue) {
+    FileConfig config(
+        std::make_shared<config::ConfigBase>(
+            std::unordered_map<std::string, std::string>{
+                {FileConfig::kNimbleFsstDecodeRepeatedPayloads,
+                 catalogValue ? "true" : "false"}}),
+        "hive.");
+    const auto session = std::make_unique<config::ConfigBase>(
+        std::unordered_map<std::string, std::string>{
+            {FileConfig::kNimbleFsstDecodeRepeatedPayloadsSession,
+             sessionValue ? "true" : "false"}});
+
+    EXPECT_EQ(
+        config.nimbleFsstDecodeRepeatedPayloads(session.get()), sessionValue);
+  };
+
+  verifyOverride(/*catalogValue=*/true, /*sessionValue=*/false);
+  verifyOverride(/*catalogValue=*/false, /*sessionValue=*/true);
+}
+
+TEST(FileConfigTest, nimbleScanFastPathSessionOverridesCatalog) {
+  const auto verifyOverride = [](bool catalogValue, bool sessionValue) {
+    FileConfig config(
+        std::make_shared<config::ConfigBase>(
+            std::unordered_map<std::string, std::string>{
+                {FileConfig::kNimbleScanFastPath,
+                 catalogValue ? "true" : "false"}}),
+        "hive.");
+    const auto session = std::make_unique<config::ConfigBase>(
+        std::unordered_map<std::string, std::string>{
+            {FileConfig::kNimbleScanFastPathSession,
+             sessionValue ? "true" : "false"}});
+
+    EXPECT_EQ(config.nimbleScanFastPath(session.get()), sessionValue);
+  };
+
+  verifyOverride(/*catalogValue=*/true, /*sessionValue=*/false);
+  verifyOverride(/*catalogValue=*/false, /*sessionValue=*/true);
+}
+
+TEST(FileConfigTest, nimbleDictionaryAwareReadsSessionOverridesCatalog) {
+  const auto verifyOverride = [](bool catalogValue, bool sessionValue) {
+    FileConfig config(
+        std::make_shared<config::ConfigBase>(
+            std::unordered_map<std::string, std::string>{
+                {FileConfig::kNimbleDictionaryAwareReads,
+                 catalogValue ? "true" : "false"}}),
+        "hive.");
+    const auto session = std::make_unique<config::ConfigBase>(
+        std::unordered_map<std::string, std::string>{
+            {FileConfig::kNimbleDictionaryAwareReadsSession,
+             sessionValue ? "true" : "false"}});
+
+    EXPECT_EQ(config.nimbleDictionaryAwareReads(session.get()), sessionValue);
+  };
+
+  verifyOverride(/*catalogValue=*/true, /*sessionValue=*/false);
+  verifyOverride(/*catalogValue=*/false, /*sessionValue=*/true);
+}
+
+TEST(FileConfigTest, nimbleLazyFileStatsSessionOverridesCatalog) {
+  const auto verifyOverride = [](bool catalogValue, bool sessionValue) {
+    FileConfig config(
+        std::make_shared<config::ConfigBase>(
+            std::unordered_map<std::string, std::string>{
+                {FileConfig::kNimbleLazyFileStats,
+                 catalogValue ? "true" : "false"}}),
+        "hive.");
+    const auto session = std::make_unique<config::ConfigBase>(
+        std::unordered_map<std::string, std::string>{
+            {FileConfig::kNimbleLazyFileStatsSession,
+             sessionValue ? "true" : "false"}});
+
+    EXPECT_EQ(config.nimbleLazyFileStats(session.get()), sessionValue);
+  };
+
+  verifyOverride(/*catalogValue=*/true, /*sessionValue=*/false);
+  verifyOverride(/*catalogValue=*/false, /*sessionValue=*/true);
 }
 
 TEST(FileConfigTest, nullConfig) {

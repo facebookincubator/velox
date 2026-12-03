@@ -15,17 +15,19 @@
  */
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
 #include <gtest/gtest.h>
+#include "velox/common/Casts.h"
 #include "velox/dwio/nimble/common/Buffer.h"
 
+#include <fmt/format.h>
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #ifdef NIMBLE_ENABLE_EXPERIMENTAL_ENCODINGS
-#include "velox/dwio/nimble/encodings/SubIntSplitConfig.h"
+#include "velox/dwio/nimble/encodings/subintsplit/SplitBoundaries.h"
 #endif
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
-#include "velox/dwio/nimble/encodings/tests/SharedDictionaryEncodingTestUtils.h"
+#include "velox/dwio/nimble/encodings/tests/EncodingLayoutTestHelper.h"
 #include "velox/dwio/nimble/tools/EncodingUtilities.h"
 
 #include <optional>
@@ -330,6 +332,10 @@ TEST(EncodingLayoutTests, fsst) {
               nimble::EncodingType::Trivial,
               {},
               nimble::CompressionType::Uncompressed},
+          nimble::EncodingLayout{
+              nimble::EncodingType::Trivial,
+              {},
+              nimble::CompressionType::Uncompressed},
       }};
 
   testSerialization(fsstLayout);
@@ -349,11 +355,17 @@ TEST(EncodingLayoutTests, fsst) {
 
   auto captured = encodeAndCapture<std::string_view>(fsstLayout, data);
   ASSERT_EQ(captured.encodingType(), nimble::EncodingType::Fsst);
-  ASSERT_EQ(captured.childrenCount(), 1);
+  ASSERT_EQ(captured.childrenCount(), 2);
   ASSERT_TRUE(
       captured.child(nimble::EncodingIdentifiers::Fsst::Lengths).has_value());
   EXPECT_EQ(
       captured.child(nimble::EncodingIdentifiers::Fsst::Lengths)
+          ->encodingType(),
+      nimble::EncodingType::Trivial);
+  ASSERT_TRUE(captured.child(nimble::EncodingIdentifiers::Fsst::DecodedLengths)
+                  .has_value());
+  EXPECT_EQ(
+      captured.child(nimble::EncodingIdentifiers::Fsst::DecodedLengths)
           ->encodingType(),
       nimble::EncodingType::Trivial);
 }
@@ -387,6 +399,74 @@ TEST(EncodingLayoutTests, blockBitPacking) {
   EXPECT_TRUE(captured.child(0).has_value());
   EXPECT_TRUE(captured.child(1).has_value());
   EXPECT_TRUE(captured.child(2).has_value());
+}
+
+TEST(EncodingLayoutTests, blockBitPackingV2) {
+  // BlockBitPackingV2 nests the same three per-block metadata sub-streams as
+  // BlockBitPacking, and capture records each of them.
+  nimble::EncodingLayout layout{
+      nimble::EncodingType::BlockBitPackingV2,
+      {},
+      nimble::CompressionType::Uncompressed,
+      {std::nullopt, std::nullopt, std::nullopt}};
+  testSerialization(layout);
+
+  std::vector<uint32_t> data;
+  data.reserve(1000);
+  for (uint32_t i = 0; i < 1000; ++i) {
+    data.push_back((i / 200) * 1000 + (i % 37));
+  }
+
+  auto captured = encodeAndCapture<uint32_t>(layout, data);
+  ASSERT_EQ(captured.encodingType(), nimble::EncodingType::BlockBitPackingV2);
+  ASSERT_EQ(captured.childrenCount(), 3);
+  EXPECT_TRUE(captured.child(0).has_value());
+  EXPECT_TRUE(captured.child(1).has_value());
+  EXPECT_TRUE(captured.child(2).has_value());
+}
+
+TEST(EncodingLayoutTests, partitionedEliasFano) {
+  // PartitionedEliasFano nests two directories (partition starts, partition
+  // bases). Its group streams are always EliasFano, so capture records only
+  // the directories.
+  nimble::EncodingLayout pefLayout{
+      nimble::EncodingType::PartitionedEliasFano,
+      {},
+      nimble::CompressionType::Uncompressed,
+      {std::nullopt, std::nullopt}};
+  testSerialization(pefLayout);
+
+  // Three ascending runs of 300 rows, each starting below the previous end.
+  std::vector<uint32_t> data;
+  data.reserve(900);
+  for (uint32_t run = 0; run < 3; ++run) {
+    for (uint32_t i = 0; i < 300; ++i) {
+      data.push_back(run * 7 + i * 3);
+    }
+  }
+
+  auto captured = encodeAndCapture<uint32_t>(pefLayout, data);
+  ASSERT_EQ(
+      captured.encodingType(), nimble::EncodingType::PartitionedEliasFano);
+  ASSERT_EQ(captured.childrenCount(), 2);
+  EXPECT_TRUE(captured.child(0).has_value());
+  EXPECT_TRUE(captured.child(1).has_value());
+}
+
+TEST(EncodingLayoutTests, reversed) {
+  nimble::EncodingLayout expected{
+      nimble::EncodingType::Reversed,
+      {},
+      nimble::CompressionType::Uncompressed,
+      {
+          nimble::EncodingLayout{
+              nimble::EncodingType::EliasFano,
+              {},
+              nimble::CompressionType::Uncompressed},
+      }};
+
+  testSerialization(expected);
+  testCapture<uint32_t>(expected, {50, 40, 40, 7, 3, 0});
 }
 
 TEST(EncodingLayoutTests, sparseBool) {
@@ -489,7 +569,16 @@ TEST(EncodingLayoutTests, sharedDictionary) {
   auto defaultPool = velox::memory::deprecatedAddDefaultLeafMemoryPool();
   nimble::Buffer buffer{*defaultPool};
   const std::vector<uint32_t> indices{0, 1, 0, 2, 1, 2};
-  const auto encoded = nimble::test::encodeSharedDictionary(buffer, indices);
+  // Every row is in the dictionary, so the encoding stores none of the values.
+  const std::vector<int32_t> values(indices.size());
+  const nimble::ManualEncodingSelectionPolicyFactory factory{
+      {{nimble::EncodingType::FixedBitWidth, 1.0}}, std::nullopt};
+  const auto encoded = nimble::SharedDictionaryEncoding<int32_t>::encode(
+      velox::checkedPointerCast<nimble::EncodingSelectionPolicy<int32_t>>(
+          factory.createPolicy(nimble::DataType::Int32)),
+      nimble::SharedDictionaryEncodingInput{.indices = indices},
+      values,
+      buffer);
 
   verifyEncodingLayout(
       expected,
@@ -564,15 +653,14 @@ TEST(EncodingLayoutTests, replayDictionaryRejectsEmpty) {
       "Dictionary encoding cannot be used with 0 rows.");
 }
 
-TEST(
-    EncodingLayoutTests,
-    replayMainlyConstantDictionaryRejectsEmptyOtherValues) {
+TEST(EncodingLayoutTests, replayMainlyConstantDictionaryOnAllCommonData) {
   // Replay a MainlyConstant whose OtherValues stream is a nested Dictionary.
-  // When every value equals the common value, OtherValues is empty, so the
-  // nested Dictionary replay has nothing to encode -- the data shape that made
-  // fuzzMainlyConstantDictionaryVector flake. The empty inner Dictionary must
-  // reject with an incompatible-encoding error (propagated out of the
-  // MainlyConstant encode) instead of aborting, so the writer can retry.
+  // When every value equals the common value, OtherValues is empty -- the data
+  // shape that made fuzzMainlyConstantDictionaryVector flake. MainlyConstant
+  // now falls back to ConstantEncoding for that input, so the empty inner
+  // Dictionary is never reached. Previously this surfaced as "Dictionary
+  // encoding cannot be used with 0 rows." and depended on the writer retrying
+  // without the captured layout.
   nimble::EncodingLayout mainlyConstant{
       nimble::EncodingType::MainlyConstant,
       {},
@@ -600,9 +688,13 @@ TEST(
 
   // All values identical -> MainlyConstant OtherValues stream is empty.
   std::vector<uint32_t> data(64, 7);
-  NIMBLE_ASSERT_THROW(
-      encodeAndCapture<uint32_t>(std::move(mainlyConstant), data),
-      "Dictionary encoding cannot be used with 0 rows.");
+  const auto captured =
+      encodeAndCapture<uint32_t>(std::move(mainlyConstant), data);
+
+  // The replay produced a ConstantEncoding, so the captured layout describes
+  // Constant with no children rather than the requested MainlyConstant tree.
+  EXPECT_EQ(captured.encodingType(), nimble::EncodingType::Constant);
+  EXPECT_EQ(captured.childrenCount(), 0);
 }
 
 TEST(EncodingLayoutTests, rle) {
@@ -698,6 +790,56 @@ TEST(EncodingLayoutTests, nullable) {
       /*compressionMayBeRedirected=*/false);
 }
 
+namespace {
+
+// Encodes 'data' with createNullableFromCustomLayout, using a Constant layout
+// for the non-null values, then reads every row back.
+template <typename T>
+void testNullableCustomLayout(const std::vector<std::optional<T>>& data) {
+  auto pool = velox::memory::deprecatedAddDefaultLeafMemoryPool();
+  nimble::Buffer buffer{*pool};
+  auto encoding = nimble::createNullableFromCustomLayout<T>(
+      nimble::ConstantEnc{}, data, *pool, buffer);
+
+  ASSERT_TRUE(encoding->isNullable());
+  ASSERT_EQ(nimble::TypeTraits<T>::dataType, encoding->dataType());
+  ASSERT_EQ(data.size(), encoding->rowCount());
+
+  // Null rows materialize as the default value.
+  std::vector<T> expected;
+  expected.reserve(data.size());
+  for (const auto& value : data) {
+    expected.push_back(value.value_or(T{}));
+  }
+  std::vector<T> actual(data.size());
+  encoding->materialize(static_cast<uint32_t>(data.size()), actual.data());
+  ASSERT_EQ(expected, actual);
+
+  const auto numNonNull =
+      std::count_if(data.begin(), data.end(), [](const auto& value) {
+        return value.has_value();
+      });
+  // The non-null values are encoded as the physical type of T.
+  using PhysicalType = typename nimble::TypeTraits<T>::physicalType;
+  const auto expectedChild = fmt::format(
+      "non-null child:\n    {}<{}> rowCount={}",
+      nimble::toString(nimble::EncodingType::Constant),
+      nimble::toString(nimble::TypeTraits<PhysicalType>::dataType),
+      numNonNull);
+  ASSERT_NE(std::string::npos, encoding->debugString().find(expectedChild))
+      << encoding->debugString();
+}
+
+} // namespace
+
+TEST(EncodingLayoutTests, nullableCustomLayout) {
+  // Covers uint32_t, which is its own physical type, and int64_t and double,
+  // which both map to uint64_t.
+  testNullableCustomLayout<uint32_t>({7, std::nullopt, 7, 7, std::nullopt});
+  testNullableCustomLayout<int64_t>({-7, std::nullopt, -7, -7, std::nullopt});
+  testNullableCustomLayout<double>({2.5, std::nullopt, 2.5, 2.5, std::nullopt});
+}
+
 #ifdef NIMBLE_ENABLE_EXPERIMENTAL_ENCODINGS
 // SubIntSplitEncoding layout tests -------------------------------------------
 
@@ -790,13 +932,11 @@ TEST(EncodingLayoutTests, subIntSplitCapture) {
   ASSERT_GT(captured.childrenCount(), 0u);
   EXPECT_EQ(
       captured.config().get(
-          std::string(nimble::detail::subintsplit::kSplitModeConfigKey)),
-      nimble::detail::subintsplit::kSplitModePreserve);
+          std::string(nimble::subintsplit::kSplitModeConfigKey)),
+      nimble::subintsplit::kSplitModePreserve);
   ASSERT_TRUE(
       captured.config()
-          .get(
-              std::string(
-                  nimble::detail::subintsplit::kSplitBoundariesConfigKey))
+          .get(std::string(nimble::subintsplit::kSplitBoundariesConfigKey))
           .has_value());
 
   // The encoded stream must round-trip through the encoding factory.
@@ -842,14 +982,14 @@ TEST(EncodingLayoutTests, subIntSplitCapture) {
   verifyEncodingLayout(
       captured, deserialized, /*compressionMayBeRedirected=*/false);
   auto preserveMode = deserialized.config().get(
-      std::string(nimble::detail::subintsplit::kSplitModeConfigKey));
+      std::string(nimble::subintsplit::kSplitModeConfigKey));
   ASSERT_TRUE(preserveMode.has_value());
-  EXPECT_EQ(*preserveMode, nimble::detail::subintsplit::kSplitModePreserve);
+  EXPECT_EQ(*preserveMode, nimble::subintsplit::kSplitModePreserve);
 
   auto deserializedBoundaries = deserialized.config().get(
-      std::string(nimble::detail::subintsplit::kSplitBoundariesConfigKey));
+      std::string(nimble::subintsplit::kSplitBoundariesConfigKey));
   auto capturedBoundaries = captured.config().get(
-      std::string(nimble::detail::subintsplit::kSplitBoundariesConfigKey));
+      std::string(nimble::subintsplit::kSplitBoundariesConfigKey));
   ASSERT_TRUE(deserializedBoundaries.has_value());
   ASSERT_TRUE(capturedBoundaries.has_value());
   EXPECT_EQ(*deserializedBoundaries, *capturedBoundaries);
@@ -882,9 +1022,9 @@ TEST(EncodingLayoutTests, subIntSplitPreserveBoundariesReplay) {
   nimble::EncodingLayout preserveLayout{
       nimble::EncodingType::SubIntSplit,
       nimble::EncodingLayout::Config{
-          {{std::string(nimble::detail::subintsplit::kSplitModeConfigKey),
-            std::string(nimble::detail::subintsplit::kSplitModePreserve)},
-           {std::string(nimble::detail::subintsplit::kSplitBoundariesConfigKey),
+          {{std::string(nimble::subintsplit::kSplitModeConfigKey),
+            std::string(nimble::subintsplit::kSplitModePreserve)},
+           {std::string(nimble::subintsplit::kSplitBoundariesConfigKey),
             preserveBoundaries}}},
       nimble::CompressionType::Uncompressed,
       {std::nullopt, std::nullopt, std::nullopt}};
@@ -899,12 +1039,12 @@ TEST(EncodingLayoutTests, subIntSplitPreserveBoundariesReplay) {
       encoding, nimble::Encoding::Options{});
   ASSERT_EQ(captured.encodingType(), nimble::EncodingType::SubIntSplit);
   auto replayedMode = captured.config().get(
-      std::string(nimble::detail::subintsplit::kSplitModeConfigKey));
+      std::string(nimble::subintsplit::kSplitModeConfigKey));
   auto replayedBoundaries = captured.config().get(
-      std::string(nimble::detail::subintsplit::kSplitBoundariesConfigKey));
+      std::string(nimble::subintsplit::kSplitBoundariesConfigKey));
   ASSERT_TRUE(replayedMode.has_value());
   ASSERT_TRUE(replayedBoundaries.has_value());
-  EXPECT_EQ(*replayedMode, nimble::detail::subintsplit::kSplitModePreserve);
+  EXPECT_EQ(*replayedMode, nimble::subintsplit::kSplitModePreserve);
   EXPECT_EQ(*replayedBoundaries, preserveBoundaries);
 }
 #endif

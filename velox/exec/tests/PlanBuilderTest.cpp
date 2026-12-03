@@ -329,8 +329,50 @@ TEST_F(PlanBuilderTest, filter) {
       expectation);
 }
 
+// A condition gives the same join as the keys and the filter spelled out.
+TEST_F(PlanBuilderTest, hashJoinCondition) {
+  const auto probeType = ROW({"t0", "t1", "t2"}, BIGINT());
+  const auto build =
+      PlanBuilder().tableScan(ROW({"u0", "u1", "u2"}, BIGINT())).planNode();
+  const std::vector<std::string> outputLayout{"t0", "u1"};
+
+  auto hashJoin = [&](std::string_view condition) {
+    return PlanBuilder()
+        .tableScan(probeType)
+        .hashJoin(std::string(condition), build, outputLayout)
+        .planNode()
+        ->toString(true, false);
+  };
+  auto expected = [&](const std::vector<std::string>& probeKeys,
+                      const std::vector<std::string>& buildKeys,
+                      const std::string& filter) {
+    return PlanBuilder()
+        .tableScan(probeType)
+        .hashJoin(probeKeys, buildKeys, build, filter, outputLayout)
+        .planNode()
+        ->toString(true, false);
+  };
+
+  EXPECT_EQ(hashJoin("t0 = u0"), expected({"t0"}, {"u0"}, ""));
+  EXPECT_EQ(
+      hashJoin("t0 = u0 AND u1 = t1"),
+      expected({"t0", "t1"}, {"u0", "u1"}, ""));
+  EXPECT_EQ(
+      hashJoin("t0 = u0 AND t2 < u2 AND t1 + 1 = u1"),
+      expected({"t0"}, {"u0"}, "t2 < u2 AND t1 + 1 = u1"));
+  EXPECT_EQ(
+      hashJoin("t0 = t1 AND t0 = u0"), expected({"t0"}, {"u0"}, "t0 = t1"));
+
+  VELOX_ASSERT_THROW(
+      hashJoin("t0 < u0"),
+      "Hash join condition must equate a probe column with a build column: t0 < u0");
+  VELOX_ASSERT_THROW(
+      hashJoin("t0 = t1"),
+      "Hash join condition must equate a probe column with a build column: t0 = t1");
+}
+
 TEST_F(PlanBuilderTest, commitStrategyParameter) {
-  auto data = makeRowVector({makeFlatVector<int64_t>(10, folly::identity)});
+  auto data = makeRowVector({makeFlatIdentityVector<int64_t>(10)});
   auto directory = "/some/test/directory";
 
   // Lambda to create a plan with given commitStrategy and verify it
@@ -346,7 +388,6 @@ TEST_F(PlanBuilderTest, commitStrategyParameter) {
         {},
         PlanBuilder::kHiveDefaultConnectorId,
         {},
-        nullptr,
         "",
         common::CompressionKind_NONE,
         nullptr,
@@ -425,38 +466,8 @@ TEST_F(PlanBuilderTest, indexLookupJoinBuilder) {
 }
 
 TEST_F(PlanBuilderTest, insertTableHandleParameter) {
-  auto data = makeRowVector({makeFlatVector<int64_t>(10, folly::identity)});
+  auto data = makeRowVector({makeFlatIdentityVector<int64_t>(10)});
   auto directory = "/some/test/directory";
-
-  // Lambda to create a plan with given insertableHandle and verify it
-  auto testInsertTableHandle =
-      [&](std::shared_ptr<core::InsertTableHandle> insertTableHandle) {
-        // Create a plan with insertTableHandle
-        auto planBuilder = PlanBuilder().values({data}).tableWrite(
-            directory,
-            {},
-            0,
-            {},
-            {},
-            dwio::common::FileFormat::DWRF,
-            {},
-            PlanBuilder::kHiveDefaultConnectorId,
-            {},
-            nullptr,
-            "",
-            common::CompressionKind_NONE,
-            nullptr,
-            false,
-            connector::CommitStrategy::kNoCommit,
-            insertTableHandle);
-
-        // Verify the plan node has the correct insert Table Handle.
-        auto tableWriteNode =
-            std::dynamic_pointer_cast<const core::TableWriteNode>(
-                planBuilder.planNode());
-        ASSERT_NE(tableWriteNode, nullptr);
-        ASSERT_EQ(tableWriteNode->insertTableHandle(), insertTableHandle);
-      };
 
   auto rowType = ROW({"c0", "c1", "c2"}, {BIGINT(), INTEGER(), SMALLINT()});
   auto hiveHandle = HiveConnectorTestBase::makeHiveInsertTableHandle(
@@ -469,9 +480,29 @@ TEST_F(PlanBuilderTest, insertTableHandleParameter) {
           std::nullopt,
           connector::hive::LocationHandle::TableType::kNew));
 
-  auto insertHandle = std::make_shared<core::InsertTableHandle>(
-      std::string(PlanBuilder::kHiveDefaultConnectorId), hiveHandle);
-  testInsertTableHandle(insertHandle);
+  auto planBuilder = PlanBuilder().values({data}).tableWrite(
+      directory,
+      {},
+      0,
+      {},
+      {},
+      dwio::common::FileFormat::DWRF,
+      {},
+      PlanBuilder::kHiveDefaultConnectorId,
+      {},
+      "",
+      common::CompressionKind_NONE,
+      nullptr,
+      false,
+      connector::CommitStrategy::kNoCommit,
+      hiveHandle);
+
+  auto tableWriteNode = std::dynamic_pointer_cast<const core::TableWriteNode>(
+      planBuilder.planNode());
+  ASSERT_NE(tableWriteNode, nullptr);
+  ASSERT_EQ(
+      tableWriteNode->insertTableHandle()->connectorInsertTableHandle(),
+      hiveHandle);
 }
 
 } // namespace facebook::velox::exec::test

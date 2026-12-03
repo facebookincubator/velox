@@ -107,27 +107,25 @@ class CustomJoinBuild : public Operator {
   void noMoreInput() override {
     Operator::noMoreInput();
     std::vector<ContinuePromise> promises;
-    std::vector<std::shared_ptr<Driver>> peers;
+    std::vector<std::shared_ptr<Operator>> peerOperators;
     // The last Driver to hit CustomJoinBuild::finish gathers the data from
     // all build Drivers and hands it over to the probe side. At this
     // point all build Drivers are continued and will free their
-    // state. allPeersFinished is true only for the last Driver of the
+    // state. allPeersArrived is true only for the last Driver of the
     // build pipeline.
-    if (!operatorCtx_->task()->allPeersFinished(
-            planNodeId(), operatorCtx_->driver(), &future_, promises, peers)) {
+    if (!operatorCtx_->allPeersArrived(&future_, promises, peerOperators)) {
       return;
     }
 
-    for (auto& peer : peers) {
-      auto op = peer->findOperator(planNodeId());
-      auto* build = dynamic_cast<CustomJoinBuild*>(op);
+    for (const auto& peer : peerOperators) {
+      auto* build = peer->as<CustomJoinBuild>();
       VELOX_CHECK(build);
       numRows_ += build->numRows_;
     }
 
     // Realize the promises so that the other Drivers (which were not
     // the last to finish) can continue from the barrier and finish.
-    peers.clear();
+    peerOperators.clear();
     for (auto& promise : promises) {
       promise.setValue();
     }
@@ -291,16 +289,12 @@ class CustomJoinTest : public HiveConnectorTestBase {
       const std::string& referenceQuery) {
     createDuckDbTable("t", {leftBatch});
 
-    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-    auto leftNode =
-        PlanBuilder(planNodeIdGenerator).values({leftBatch}, true).planNode();
-    auto rightNode =
-        PlanBuilder(planNodeIdGenerator).values({rightBatch}, true).planNode();
+    PlanBuilder builder;
+    auto leftNode = builder.newPlan().values({leftBatch}, true).planNode();
+    auto rightNode = builder.newPlan().values({rightBatch}, true).planNode();
 
-    CursorParameters params;
-    params.maxDrivers = numThreads;
-    params.planNode =
-        PlanBuilder(planNodeIdGenerator)
+    auto plan =
+        builder.newPlan()
             .values({leftBatch}, true)
             .addNode([&leftNode, &rightNode](
                          std::string id, core::PlanNodePtr /* input */) {
@@ -310,7 +304,9 @@ class CustomJoinTest : public HiveConnectorTestBase {
             .project({"c0"})
             .planNode();
 
-    OperatorTestBase::assertQuery(params, referenceQuery);
+    AssertQueryBuilder(plan, duckDbQueryRunner_)
+        .maxDrivers(numThreads)
+        .assertResults(referenceQuery);
   }
 };
 
@@ -349,19 +345,18 @@ TEST_F(CustomJoinTest, parallelism) {
 TEST_F(CustomJoinTest, mixedGroupedExecution) {
   auto rowType = ROW({"c0"}, {INTEGER()});
   auto vectors = makeVectors(rowType, 4, 20);
-  auto filePath = TempFilePath::create();
-  writeToFile(filePath->getPath(), vectors);
+  auto filePath = writeToFile(vectors);
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  PlanBuilder builder(pool_.get());
   core::PlanNodeId probeScanNodeId;
   core::PlanNodeId buildScanNodeId;
 
-  auto buildNode = PlanBuilder(planNodeIdGenerator, pool_.get())
+  auto buildNode = builder.newPlan()
                        .tableScan(rowType)
                        .capturePlanNodeId(buildScanNodeId)
                        .planNode();
   auto plan =
-      PlanBuilder(planNodeIdGenerator, pool_.get())
+      builder.newPlan()
           .tableScan(rowType)
           .capturePlanNodeId(probeScanNodeId)
           .addNode([&](const std::string& id, core::PlanNodePtr probeNode) {

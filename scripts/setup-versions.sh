@@ -25,14 +25,14 @@
 # <fbthrift_github>/build/fbcode_builder/CMake/FBThriftCppLibrary.cmake
 # The new FB_OS version of fbthrift might require changes such that thrift
 # files are generated properly on all platforms.
-FB_OS_VERSION="v2026.07.13.00"
+FB_OS_VERSION="v2026.09.07.00"
 FMT_VERSION="11.2.0"
 BOOST_VERSION="boost-1.84.0"
 ARROW_VERSION="18.0.0"
 DUCKDB_VERSION="v0.8.1"
 PROTOBUF_VERSION="21.8"
 XSIMD_VERSION="10.0.0"
-SIMDJSON_VERSION="4.1.0"
+SIMDJSON_VERSION="4.3.0"
 CPR_VERSION="1.10.5"
 DOUBLE_CONVERSION_VERSION="v3.1.5"
 RANGE_V3_VERSION="0.12.0"
@@ -45,7 +45,7 @@ STEMMER_VERSION="2.2.0"
 GEOS_VERSION="3.10.7"
 S2GEOMETRY_VERSION="0.12.0"
 # shellcheck disable=SC2034
-FAISS_VERSION="1.11.0"
+FAISS_VERSION="1.12.0"
 FAST_FLOAT_VERSION="v8.0.2"
 CCACHE_VERSION="4.11.3"
 # Only needed for VELOX_ENABLE_NIMBLE=ON. FSST is vendored under
@@ -69,6 +69,9 @@ NLOHMAN_JSON_VERSION="3.11.3"
 GOOGLE_CLOUD_CPP_VERSION="2.22.0"
 HADOOP_VERSION="3.3.6"
 AZURE_SDK_VERSION="12.8.0"
-MINIO_VERSION="2022-05-26T05-48-41Z"
-MINIO_BINARY_NAME="minio-2022-05-26"
-AWS_SDK_VERSION="1.11.654"
+# dl.min.io is gone; S3 test storage now comes from pgsty/silo, a MinIO
+# fork. SILO_BINARY_NAME is the installed filename the S3 tests look up.
+SILO_VERSION="RELEASE.2026-09-03T13-18-01Z"
+SILO_BUILD="20260903131801.0.0"
+SILO_BINARY_NAME="silo"
+AWS_SDK_VERSION="1.11.806"

@@ -25,6 +25,10 @@
 using facebook::velox::common::testutil::TestValue;
 
 namespace facebook::velox::tz {
+
+// Defined in the generated TimeZoneDatabase.cpp; declared locally as
+// TimeZoneMap.cpp does, since the table is not part of the public API.
+extern const std::vector<std::pair<int16_t, std::string>>& getTimeZoneEntries();
 namespace {
 
 using namespace std::chrono;
@@ -253,6 +257,43 @@ TEST(TimeZoneMapTest, timePointBoundary) {
       "Timepoint is outside of supported timestamp seconds since epoch range:");
 }
 
+TEST(TimeZoneMapTest, correctNonexistentTime) {
+  using namespace date;
+
+  const auto* tz = locateZone("America/Los_Angeles");
+  EXPECT_NE(tz, nullptr);
+
+  // 2021-03-14 02:30 doesn't exist in Los Angeles: clocks go from 02:00 to
+  // 03:00. It moves to 03:30. A time that exists is returned as is.
+  const auto gapStart =
+      seconds(sys_days{year(2021) / 3 / 14}.time_since_epoch());
+  EXPECT_EQ(
+      gapStart + hours(3) + minutes(30),
+      tz->correct_nonexistent_time(gapStart + hours(2) + minutes(30)));
+  EXPECT_EQ(
+      gapStart + hours(4), tz->correct_nonexistent_time(gapStart + hours(4)));
+
+  // Time points just outside the supported range throw.
+  VELOX_ASSERT_THROW(
+      tz->correct_nonexistent_time(
+          seconds{std::numeric_limits<int64_t>::max() / 1000 + 1}),
+      "Timepoint is outside of supported timestamp seconds since epoch range:");
+  VELOX_ASSERT_THROW(
+      tz->correct_nonexistent_time(
+          seconds{std::numeric_limits<int64_t>::min() / 1000 - 1}),
+      "Timepoint is outside of supported timestamp seconds since epoch range:");
+
+  // Time points past year INT32_MAX, in both directions, throw too.
+  const seconds pastMaxYear{
+      int64_t{std::numeric_limits<int32_t>::max()} * 366 * 86400};
+  VELOX_ASSERT_THROW(
+      tz->correct_nonexistent_time(pastMaxYear),
+      "Timepoint is outside of supported timestamp seconds since epoch range:");
+  VELOX_ASSERT_THROW(
+      tz->correct_nonexistent_time(-pastMaxYear),
+      "Timepoint is outside of supported timestamp seconds since epoch range:");
+}
+
 TEST(TimeZoneMapTest, getTimeZoneName) {
   EXPECT_EQ("America/Los_Angeles", getTimeZoneName(1825));
   EXPECT_EQ("Europe/Moscow", getTimeZoneName(2079));
@@ -409,6 +450,41 @@ TEST(TimeZoneMapTest, invalid) {
   VELOX_ASSERT_THROW(getTimeZoneID("etc/GMT-15"), "Unknown time zone");
   VELOX_ASSERT_THROW(getTimeZoneID("etc/GMT+ab"), "Unknown time zone");
   VELOX_ASSERT_THROW(getTimeZoneID("etc/GMT+300"), "Unknown time zone");
+}
+
+TEST(TimeZoneMapTest, outOfRangeID) {
+  // The database is a vector sized to the highest generated id plus one, so
+  // the id just past it indexes one past the end of the vector. Taken from the
+  // generated table, not from getTimeZoneIDs(): when the local tzdata lacks the
+  // last zone, that list ends at an earlier id and the probe would hit a hole
+  // the old guard already rejected.
+  const auto pastTheEnd =
+      static_cast<int16_t>(getTimeZoneEntries().back().first + 1);
+  for (const int16_t timeZoneID :
+       {pastTheEnd,
+        std::numeric_limits<int16_t>::max(),
+        int16_t{-1},
+        std::numeric_limits<int16_t>::min()}) {
+    SCOPED_TRACE(timeZoneID);
+    EXPECT_EQ(nullptr, locateZone(timeZoneID, false));
+    VELOX_ASSERT_THROW(
+        locateZone(timeZoneID, true), "Unable to resolve timeZoneID");
+    VELOX_ASSERT_THROW(
+        getTimeZoneName(timeZoneID), "Unable to resolve timeZoneID");
+  }
+
+  // An id that only fits in int64_t must not wrap into a valid int16_t id,
+  // from either side of the int16_t range.
+  const int64_t losAngeles = getTimeZoneID("America/Los_Angeles");
+  for (const int64_t wrapped :
+       {(int64_t{1} << 16) + losAngeles,
+        -(int64_t{1} << 16) + losAngeles,
+        std::numeric_limits<int64_t>::max(),
+        std::numeric_limits<int64_t>::min()}) {
+    SCOPED_TRACE(wrapped);
+    VELOX_ASSERT_THROW(
+        getTimeZoneName(wrapped), "Unable to resolve timeZoneID");
+  }
 }
 
 TEST(TimeZoneMapTest, getShortName) {

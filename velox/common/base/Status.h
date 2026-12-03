@@ -197,7 +197,7 @@ class [[nodiscard]] Status {
   constexpr Status() noexcept : state_(nullptr) {}
 
   ~Status() noexcept {
-    if (FOLLY_UNLIKELY(state_ != nullptr)) {
+    if (state_ != nullptr) [[unlikely]] {
       deleteState();
     }
   }
@@ -395,11 +395,27 @@ class [[nodiscard]] Status {
     return ok() ? kNoMessage : state_->msg;
   }
 
+  /// Return the error code attached with withErrorCode(), or an empty string
+  /// if none was attached.
+  const std::string& errorCode() const {
+    static const std::string kNoErrorCode;
+    return ok() ? kNoErrorCode : state_->errorCode;
+  }
+
+  /// Return this status with the given error code attached. The status must
+  /// not be OK. Example:
+  ///
+  ///   return Status::UserError("division by zero")
+  ///       .withErrorCode("SPARK:DIVIDE_BY_ZERO");
+  Status withErrorCode(std::string errorCode) &&;
+
   /// Return a new Status with changed message, copying the existing status
-  /// code.
+  /// code and error code.
   template <typename... Args>
   Status withMessage(Args&&... args) const {
-    return fromArgs(code(), std::forward<Args>(args)...);
+    auto status = fromArgs(code(), std::forward<Args>(args)...);
+    status.state_->errorCode = errorCode();
+    return status;
   }
 
   void warn() const;
@@ -430,6 +446,7 @@ class [[nodiscard]] Status {
   struct State {
     StatusCode code;
     std::string msg;
+    std::string errorCode;
   };
 
   // OK status has a `nullptr` state_.  Otherwise, `state_` points to
@@ -468,7 +485,8 @@ inline bool Status::operator==(const Status& other) const noexcept {
   if (ok() || other.ok()) {
     return false;
   }
-  return (code() == other.code()) && (message() == other.message());
+  return (code() == other.code()) && (message() == other.message()) &&
+      (errorCode() == other.errorCode());
 }
 
 Status Status::operator&(const Status& s) const noexcept {
@@ -514,7 +532,7 @@ void Status::moveFrom(Status& s) {
 /// Return with given status if condition is met.
 #define VELOX_RETURN_IF(condition, status) \
   do {                                     \
-    if (FOLLY_UNLIKELY(condition)) {       \
+    if (condition) [[unlikely]] {          \
       return (status);                     \
     }                                      \
   } while (0)
@@ -529,7 +547,7 @@ void Status::moveFrom(Status& s) {
 
 #define _VELOX_RETURN_IMPL(expr, exprStr, error, ...)                    \
   do {                                                                   \
-    if (FOLLY_UNLIKELY(expr)) {                                          \
+    if (expr) [[unlikely]] {                                             \
       if (::facebook::velox::threadSkipErrorDetails()) {                 \
         return error();                                                  \
       }                                                                  \
@@ -543,30 +561,32 @@ void Status::moveFrom(Status& s) {
 /// have to construct a format string from ours ("({} vs. {})") plus
 /// theirs by adding a space and shuffling arguments. If they don't (exactly 3
 /// arguments), we can just pass our own format string and arguments straight
-/// through.
-#define _VELOX_RETURN_OP_WITH_USER_FMT_HELPER(  \
-    implmacro, expr1, expr2, op, user_fmt, ...) \
-  implmacro(                                    \
-      (expr1)op(expr2),                         \
-      #expr1 " " #op " " #expr2,                \
-      "({} vs. {}) " user_fmt,                  \
-      expr1,                                    \
-      expr2,                                    \
+/// through. 'error' builds the returned Status, as in _VELOX_RETURN_IMPL.
+#define _VELOX_RETURN_OP_WITH_USER_FMT_HELPER( \
+    error, expr1, expr2, op, user_fmt, ...)    \
+  _VELOX_RETURN_IMPL(                          \
+      (expr1)op(expr2),                        \
+      #expr1 " " #op " " #expr2,               \
+      error,                                   \
+      "({} vs. {}) " user_fmt,                 \
+      expr1,                                   \
+      expr2,                                   \
       ##__VA_ARGS__)
 
-#define _VELOX_RETURN_OP_HELPER(implmacro, expr1, expr2, op, ...) \
-  do {                                                            \
-    if constexpr (FOLLY_PP_DETAIL_NARGS(__VA_ARGS__) > 0) {       \
-      _VELOX_RETURN_OP_WITH_USER_FMT_HELPER(                      \
-          implmacro, expr1, expr2, op, __VA_ARGS__);              \
-    } else {                                                      \
-      implmacro(                                                  \
-          (expr1)op(expr2),                                       \
-          #expr1 " " #op " " #expr2,                              \
-          "({} vs. {})",                                          \
-          expr1,                                                  \
-          expr2);                                                 \
-    }                                                             \
+#define _VELOX_RETURN_OP_HELPER(error, expr1, expr2, op, ...) \
+  do {                                                        \
+    if constexpr (FOLLY_PP_DETAIL_NARGS(__VA_ARGS__) > 0) {   \
+      _VELOX_RETURN_OP_WITH_USER_FMT_HELPER(                  \
+          error, expr1, expr2, op, __VA_ARGS__);              \
+    } else {                                                  \
+      _VELOX_RETURN_IMPL(                                     \
+          (expr1)op(expr2),                                   \
+          #expr1 " " #op " " #expr2,                          \
+          error,                                              \
+          "({} vs. {})",                                      \
+          expr1,                                              \
+          expr2);                                             \
+    }                                                         \
   } while (0)
 
 #define _VELOX_USER_RETURN_IMPL(expr, exprStr, ...) \
@@ -575,7 +595,7 @@ void Status::moveFrom(Status& s) {
 
 #define _VELOX_USER_RETURN_OP(expr1, expr2, op, ...) \
   _VELOX_RETURN_OP_HELPER(                           \
-      _VELOX_USER_RETURN_IMPL, expr1, expr2, op, ##__VA_ARGS__)
+      ::facebook::velox::Status::UserError, expr1, expr2, op, ##__VA_ARGS__)
 
 // For all below macros, an additional message can be passed using a
 // format string and arguments, as with `fmt::format`.
@@ -634,7 +654,7 @@ using Expected = folly::Expected<T, Status>;
 /// Return with given status wrapped in folly::Unexpected if condition is met.
 #define VELOX_RETURN_UNEXPECTED_IF(condition, status) \
   do {                                                \
-    if (FOLLY_UNLIKELY(condition)) {                  \
+    if (condition) [[unlikely]] {                     \
       return (::folly::makeUnexpected(status));       \
     }                                                 \
   } while (false)

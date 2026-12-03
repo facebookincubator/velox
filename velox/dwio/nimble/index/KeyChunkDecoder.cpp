@@ -15,6 +15,7 @@
  */
 #include "velox/dwio/nimble/index/KeyChunkDecoder.h"
 
+#include "velox/common/Casts.h"
 #include "velox/dwio/nimble/common/ChunkHeader.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/compression/Compression.h"
@@ -22,16 +23,18 @@
 namespace facebook::nimble::index {
 
 std::shared_ptr<DecodedKeyChunk> decodeKeyChunk(
-    std::unique_ptr<velox::dwio::common::SeekableInputStream> inputStream,
-    velox::memory::MemoryPool& pool,
-    velox::BufferPtr& dataBuffer) {
-  const void* buf;
-  int bufLen{0};
-  NIMBLE_CHECK(inputStream->Next(&buf, &bufLen));
-  NIMBLE_CHECK_GE(bufLen, kChunkHeaderSize);
-  const auto* header = static_cast<const char*>(buf);
+    std::string_view chunk,
+    DataInput::Handle handle,
+    const KeyReaderFactory& readerFactory,
+    velox::memory::MemoryPool* pool) {
+  NIMBLE_CHECK_NOT_NULL(pool);
+  NIMBLE_CHECK_FILE_GE(
+      chunk.size(),
+      static_cast<size_t>(kChunkHeaderSize),
+      "Key chunk is smaller than a chunk header");
+  const auto* header = chunk.data();
   const auto chunkHeader = readChunkHeader(header);
-  NIMBLE_CHECK(
+  NIMBLE_CHECK_FILE(
       chunkHeader.compressionType == CompressionType::Uncompressed ||
           chunkHeader.compressionType == CompressionType::Zstd ||
           chunkHeader.compressionType == CompressionType::Lz4,
@@ -39,75 +42,53 @@ std::shared_ptr<DecodedKeyChunk> decodeKeyChunk(
       chunkHeader.compressionType);
 
   const auto dataLen = chunkHeader.length;
+  NIMBLE_CHECK_FILE_GE(
+      chunk.size() - kChunkHeaderSize,
+      dataLen,
+      "Key chunk is shorter than its header length");
   auto result = std::make_shared<DecodedKeyChunk>();
+  result->handle = std::move(handle);
 
-  // Determine the contiguous data pointer. If the first buffer contains all
-  // the data, use it directly (zero-copy). Otherwise, copy across buffers.
-  // readChunkHeader advanced 'header' past the chunk header, so the remaining
-  // available bytes are bufLen - kChunkHeaderSize.
-  const char* chunkData;
-  bufLen -= kChunkHeaderSize;
-  if (bufLen >= static_cast<int>(dataLen)) {
-    result->dataStream = std::move(inputStream);
-    chunkData = header;
-  } else {
-    // Reuse the caller's buffer when it has sufficient capacity; otherwise
-    // allocate fresh and write it back into the slot. The destination buffer
-    // is appended to stringBuffers so the returned DecodedKeyChunk holds its
-    // own reference (co-owned with the caller's slot).
-    if (dataBuffer == nullptr || dataBuffer->capacity() < dataLen) {
-      dataBuffer = velox::AlignedBuffer::allocate<char>(dataLen, &pool);
-    }
-    dataBuffer->setSize(dataLen);
-    auto* dest = dataBuffer->asMutable<char>();
-    std::memcpy(dest, header, bufLen);
-    int copied = bufLen;
-    while (copied < static_cast<int>(dataLen)) {
-      NIMBLE_CHECK(inputStream->Next(&buf, &bufLen));
-      const int toCopy = std::min(bufLen, static_cast<int>(dataLen) - copied);
-      std::memcpy(dest + copied, buf, toCopy);
-      copied += toCopy;
-    }
-    chunkData = dest;
-    result->stringBuffers.push_back(dataBuffer);
-  }
-
-  // chunkData/dataLen is the raw chunk payload. For a compressed chunk it must
-  // be decompressed into an owned buffer before decoding keys, so the returned
-  // (and cached) DecodedKeyChunk holds uncompressed key bytes. Uses the same
+  // readChunkHeader advanced 'header' past the chunk header, so header/dataLen
+  // is the raw chunk payload. For a compressed chunk it must be decompressed
+  // into an owned buffer before decoding keys, so the returned (and cached)
+  // DecodedKeyChunk holds uncompressed key bytes. Uses the same
   // Compression::uncompress path as the general chunked-stream reader.
-  std::string_view encodedData{chunkData, dataLen};
+  std::string_view encodedData{header, dataLen};
   if (chunkHeader.compressionType != CompressionType::Uncompressed) {
     auto uncompressed = Compression::uncompress(
-        pool,
+        *pool,
         chunkHeader.compressionType,
         DataType::String,
         encodedData,
         /*decompressCounter=*/nullptr);
-    // Drop the returned chunk's references to the compressed payload (input
-    // stream or staging copy) so the cached DecodedKeyChunk holds only the
-    // uncompressed key bytes. The caller's dataBuffer scratch may still hold
-    // the staging copy, but callers use only the returned chunk and discard it.
-    result->dataStream.reset();
-    result->stringBuffers.clear();
+    // Drop the returned chunk's reference to the compressed payload so the
+    // cached DecodedKeyChunk holds only the uncompressed key bytes.
+    result->handle.reset();
     encodedData =
         std::string_view(uncompressed->as<char>(), uncompressed->size());
     result->stringBuffers.push_back(std::move(uncompressed));
   }
 
   auto* raw = result.get();
-  result->encoding = KeyEncoding::create(
-      pool, encodedData, [raw, &pool](uint32_t totalLength) {
-        auto& buffer = raw->stringBuffers.emplace_back(
-            velox::AlignedBuffer::allocate<char>(totalLength, &pool));
+  result->reader = readerFactory(
+      encodedData,
+      [raw, pool](uint32_t totalLength) {
+        auto& buffer = velox::checkedNotNull(raw)->stringBuffers.emplace_back(
+            velox::AlignedBuffer::allocate<char>(totalLength, pool));
         return buffer->asMutable<void>();
-      });
-  NIMBLE_CHECK(
-      result->encoding->encodingType() == EncodingType::Trivial ||
-          result->encoding->encodingType() == EncodingType::Prefix,
-      "Unsupported encoding type: {}",
-      result->encoding->encodingType());
+      },
+      pool);
+  NIMBLE_CHECK_NOT_NULL(result->reader);
   return result;
+}
+
+std::shared_ptr<DecodedKeyChunk> decodeKeyChunk(
+    const IndexLookup::KeyChunk& keyChunk,
+    const KeyReaderFactory& readerFactory,
+    velox::memory::MemoryPool* pool) {
+  return decodeKeyChunk(
+      keyChunk.data, keyChunk.dataHandle, readerFactory, pool);
 }
 
 } // namespace facebook::nimble::index

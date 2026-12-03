@@ -20,11 +20,13 @@
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/encodings/ALPEncoding.h"
+#include "velox/dwio/nimble/encodings/ALPRDEncoding.h"
 #include "velox/dwio/nimble/encodings/FsstEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
 #include "velox/dwio/nimble/encodings/common/EncodingUtils.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelection.h"
+#include "velox/dwio/nimble/encodings/subintsplit/SplitBoundaries.h"
 
 namespace facebook::nimble {
 
@@ -180,14 +182,20 @@ EncodingLayout EncodingLayoutCapture::capture(
       EncodingPrefix::prefixSize(encoding, options.useVarintRowCount);
   CompressionType compressionType = CompressionType::Uncompressed;
 
-  if (encodingType == EncodingType::FixedBitWidth ||
+  if (encodingType == EncodingType::Fsst) {
+    compressionType =
+        FsstEncoding::parseHeader(encoding, prefixSize).compressionType;
+  } else if (
+      encodingType == EncodingType::FixedBitWidth ||
       encodingType == EncodingType::Trivial ||
       encodingType == EncodingType::BlockBitPacking ||
+      encodingType == EncodingType::BlockBitPackingV2 ||
       encodingType == EncodingType::FOR) {
     compressionType =
         encoding::peek<uint8_t, CompressionType>(encoding.data() + prefixSize);
   }
 
+  EncodingLayout::Config encodingConfig;
   std::vector<std::optional<const EncodingLayout>> children;
   switch (encodingType) {
     case EncodingType::FixedBitWidth:
@@ -195,12 +203,61 @@ EncodingLayout EncodingLayoutCapture::capture(
     case EncodingType::Constant:
     case EncodingType::Prefix:
     case EncodingType::DeltaBlock:
+    case EncodingType::EliasFano:
+    case EncodingType::Sequence:
     case EncodingType::SimdForBitpack:
-    case EncodingType::SubIntSplit:
     case EncodingType::FrequencyPartition:
     case EncodingType::Huffman:
       // Non nested encodings have zero children
       break;
+    case EncodingType::Slice:
+      // The wrapped encoding is carried verbatim rather than as a nested
+      // stream, and the layout tree describes how data is encoded, not how a
+      // slice was deferred. Reported as childless.
+      break;
+    case EncodingType::SubIntSplit: {
+      const auto dataType = EncodingPrefix::dataType(encoding);
+      const auto physicalBits = detail::dataTypeSize(dataType) * 8;
+      const char* pos = encoding.data() + prefixSize;
+      const auto numSections = encoding::read<uint8_t>(pos);
+      // Skip the reserved section-order byte.
+      encoding::read<uint8_t>(pos);
+
+      std::vector<subintsplit::SectionPlan> segments;
+      std::vector<uint32_t> encodedSizes;
+      segments.reserve(numSections);
+      encodedSizes.reserve(numSections);
+      uint32_t expectedBitStart{0};
+      for (uint8_t section{0}; section < numSections; ++section) {
+        const auto bitStart = encoding::read<uint8_t>(pos);
+        const auto bitEnd = encoding::read<uint8_t>(pos);
+        NIMBLE_CHECK_EQ(bitStart, expectedBitStart);
+        NIMBLE_CHECK_GE(bitEnd, bitStart);
+        NIMBLE_CHECK_LT(bitEnd, physicalBits);
+        segments.push_back({.bitStart = bitStart, .bitEnd = bitEnd});
+        encodedSizes.push_back(encoding::readUint32(pos));
+        expectedBitStart = bitEnd + 1;
+      }
+      NIMBLE_CHECK_EQ(expectedBitStart, physicalBits);
+
+      children.reserve(numSections);
+      for (const auto encodedSize : encodedSizes) {
+        captureChild(children, pos, encodedSize, options);
+      }
+      encodingConfig = EncodingLayout::Config{
+          subintsplit::makePreserveSplitConfig(segments)};
+      break;
+    }
+    case EncodingType::ALPRD: {
+      const auto metadata = ALPRDEncodingBase::readMetadata(encoding, options);
+      // Keep absent exception slots so replay can select their layouts when
+      // a subsequent payload introduces exceptions.
+      children.resize(4);
+      for (uint8_t i = 0; i < metadata.childrenCount(); ++i) {
+        children[i].emplace(capture(metadata.children[i], options));
+      }
+      break;
+    }
     case EncodingType::ALP: {
       const char* pos = encoding.data() + prefixSize;
       const auto header = detail::alp::readHeader(pos);
@@ -234,9 +291,28 @@ EncodingLayout EncodingLayoutCapture::capture(
       captureChild(children, pos, valuesBytes, options);
       break;
     }
-    case EncodingType::BlockBitPacking: {
-      // BlockBitPacking nests three per-block metadata sub-streams: baselines,
-      // bit widths, and data offsets.
+    case EncodingType::PartitionedEliasFano: {
+      // PartitionedEliasFano nests two directories: partition offsets and
+      // partition bases. The group streams that follow are always EliasFano
+      // and carry no selectable layout.
+      auto body = encoding.substr(prefixSize);
+      encoding::readVarint32(body); // numPartitions
+      encoding::readVarint32(body); // numGroups
+
+      children.reserve(2);
+      for (uint32_t child = 0; child < 2; ++child) {
+        const auto bytes = encoding::readLengthPrefixedBytes(body);
+        const char* pos = bytes.data();
+        captureChild(
+            children, pos, static_cast<uint32_t>(bytes.size()), options);
+      }
+      break;
+    }
+    case EncodingType::BlockBitPacking:
+    case EncodingType::BlockBitPackingV2: {
+      // Both BlockBitPacking versions nest three per-block metadata
+      // sub-streams right after numBlocks: baselines, bit widths, and data
+      // offsets.
       const char* pos = encoding.data() + prefixSize;
       encoding::readChar(pos); // compressionType
       varint::readVarint32(&pos); // blockSize
@@ -284,6 +360,19 @@ EncodingLayout EncodingLayoutCapture::capture(
       FsstEncoding::captureNestedEncoding(encoding, children, options);
       break;
     }
+    case EncodingType::MainlyInteger: {
+      // Children by EncodingIdentifiers::MainlyInteger: is-integer stream,
+      // integers, exceptions. A child the stream omits has no layout.
+      const char* pos = encoding.data() + prefixSize;
+      const char* const end = encoding.data() + encoding.size();
+      children.reserve(3);
+      const uint32_t isIntegerBytes = varint::readVarint32(&pos);
+      captureChild(children, pos, isIntegerBytes, options);
+      const uint32_t integerBytes = varint::readVarint32(&pos);
+      captureChild(children, pos, integerBytes, options);
+      captureChild(children, pos, static_cast<uint32_t>(end - pos), options);
+      break;
+    }
     case EncodingType::SparseBool: {
       children.reserve(1);
       children.emplace_back(
@@ -323,16 +412,27 @@ EncodingLayout EncodingLayoutCapture::capture(
       break;
     }
     case EncodingType::SharedDictionary: {
-      children.reserve(1);
-      const char* pos = encoding.data() + prefixSize;
-      const auto indicesOffset = static_cast<size_t>(pos - encoding.data());
-      NIMBLE_CHECK_LT(
-          indicesOffset,
-          encoding.size(),
-          "Shared dictionary encoding is missing its indices.");
-      children.emplace_back(
-          EncodingLayoutCapture::capture(
-              {pos, encoding.size() - indicesOffset}, options));
+      // Children by EncodingIdentifiers::SharedDictionary: indices,
+      // inDictionary, exceptions. A stream without misses has only indices.
+      // A child the stream omits has no layout.
+      std::string_view body = encoding.substr(prefixSize);
+      const auto indices = encoding::readLengthPrefixedBytes(body);
+      const auto inDictionary = encoding::readLengthPrefixedBytes(body);
+      const auto captureSharedDictionaryChild = [&](std::string_view child) {
+        const char* pos = child.data();
+        captureChild(
+            children, pos, static_cast<uint32_t>(child.size()), options);
+      };
+      if (inDictionary.empty()) {
+        children.reserve(1);
+        captureSharedDictionaryChild(indices);
+        break;
+      }
+      children.reserve(3);
+      captureSharedDictionaryChild(indices);
+      captureSharedDictionaryChild(inDictionary);
+      // The exceptions run to the end of the encoding.
+      captureSharedDictionaryChild(body);
       break;
     }
     case EncodingType::RLE: {
@@ -386,6 +486,14 @@ EncodingLayout EncodingLayoutCapture::capture(
       // are "overwriting" the current captured node with the nested data node.
       return EncodingLayoutCapture::capture({pos, dataBytes}, options);
     }
+    case EncodingType::Reversed: {
+      // Unlike Nullable and Sentinel, Reversed changes the values its nested
+      // stream holds, so the layout keeps the Reversed node and captures the
+      // nested stream as its only child.
+      children.emplace_back(
+          EncodingLayoutCapture::capture(encoding.substr(prefixSize), options));
+      break;
+    }
     case EncodingType::Sentinel: {
       // For sentinel encodings we only capture the data encoding part, so we
       // are "overwriting" the current captured node with the nested data node.
@@ -396,8 +504,7 @@ EncodingLayout EncodingLayoutCapture::capture(
 
   return {
       encodingType,
-      /*encodingConfig=*/
-      {},
+      std::move(encodingConfig),
       compressionType,
       std::move(children)};
 }

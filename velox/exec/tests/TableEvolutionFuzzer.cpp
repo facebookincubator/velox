@@ -18,14 +18,20 @@
 #include "velox/common/config/Config.h"
 #include "velox/common/file/FileSystems.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
+#include "velox/connectors/common/PartitionValue.h"
 #include "velox/connectors/hive/HiveConnectorSplit.h"
+#include "velox/connectors/hive/HivePartitionFunction.h"
 #include "velox/connectors/hive/TableHandle.h"
+#include "velox/core/Expressions.h"
 #include "velox/core/QueryCtx.h"
 #include "velox/dwio/common/BufferedInput.h"
 #include "velox/dwio/common/ReaderFactory.h"
+#include "velox/dwio/common/Statistics.h"
 #include "velox/dwio/common/tests/utils/FilterGenerator.h"
 #include "velox/dwio/dwrf/common/Config.h"
 #include "velox/exec/Cursor.h"
+#include "velox/exec/fuzzer/ScopedOOMInjector.h"
+#include "velox/exec/tests/utils/FilterToExpression.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/exec/tests/utils/QueryAssertions.h"
 #include "velox/expression/fuzzer/ExpressionFuzzer.h"
@@ -34,7 +40,11 @@
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
+#include <limits>
+#include <optional>
+#include <set>
 
 #include <re2/re2.h>
 
@@ -70,12 +80,11 @@ DEFINE_int64(
 DEFINE_int32(
     input_file_query_shapes,
     4,
-    "Number of query shapes run per call when reading an existing file. Kept "
-    "well below the count used for generated files: there is no expensive "
-    "write to amortize here, and a caller loops until its own deadline, so "
-    "this is the granularity at which that deadline can be honoured. Each "
-    "shape scans the whole file twice, which on a production file is not "
-    "cheap.");
+    "Maximum number of query shapes run per call when reading an existing "
+    "file. Kept well below the count used for generated files: there is no "
+    "expensive write to amortize here. A call stops early, after at least one "
+    "shape, once the caller's deadline passes. Each shape scans the whole file "
+    "twice, which on a production file is not cheap.");
 
 DEFINE_int32(
     input_file_sample_rows,
@@ -91,6 +100,12 @@ DEFINE_int32(
     "Controls the frequency of aggregation pushdown. The aggregation pushdown "
     "is enabled with probability 1/N where N is this value. For example, "
     "N=5 means 20% chance, N=2 means 50% chance.");
+
+DEFINE_int32(
+    table_evolution_coverage_interval_sec,
+    3600,
+    "Minimum interval between cumulative coverage snapshots emitted while an "
+    "iteration is running. Zero disables periodic snapshots.");
 
 DEFINE_int32(
     batches_per_file,
@@ -140,6 +155,187 @@ std::ostream& operator<<(
 
 namespace {
 
+int64_t runtimeStatSum(const OperatorStats& op, std::string_view key) {
+  auto it = op.runtimeStats.find(std::string(key));
+  return it != op.runtimeStats.end() ? it->second.sum : 0;
+}
+
+int64_t runtimeStatCount(const OperatorStats& op, std::string_view key) {
+  auto it = op.runtimeStats.find(std::string(key));
+  return it != op.runtimeStats.end() ? it->second.count : 0;
+}
+
+TableEvolutionFuzzer::ScanPlanCoverage extractScanStats(
+    const std::shared_ptr<exec::Task>& task,
+    const std::vector<std::string_view>& customRuntimeStatKeys) {
+  TableEvolutionFuzzer::ScanPlanCoverage result;
+  result.numQueries = 1;
+  bool remainingFilterEvaluated{false};
+  auto taskStats = task->taskStats();
+  for (const auto& pipeline : taskStats.pipelineStats) {
+    for (const auto& op : pipeline.operatorStats) {
+      if (op.operatorType == "TableScan") {
+        result.numSplits += op.numSplits;
+        result.rawInputPositions += op.rawInputPositions;
+        result.rawInputBytes += op.rawInputBytes;
+        result.outputPositions += op.outputPositions;
+        result.outputBytes += op.outputBytes;
+
+        result.skippedSplits += runtimeStatSum(op, "skippedSplits");
+        result.skippedSplitBytes += runtimeStatSum(op, "skippedSplitBytes");
+        result.skippedStrides += runtimeStatSum(op, "skippedStrides");
+        result.processedStrides += runtimeStatSum(op, "processedStrides");
+        result.chunkSkippedRows +=
+            runtimeStatSum(op, dwio::common::kChunkSkippedRows);
+        result.processedRows +=
+            runtimeStatSum(op, dwio::common::kProcessedRows);
+
+        result.numStripeLoads += runtimeStatSum(op, "numStripeLoads");
+        result.numIndexFilterConversions +=
+            runtimeStatSum(op, "numIndexFilterConversions");
+        result.totalRemainingFilterCpuNanos +=
+            runtimeStatSum(op, "totalRemainingFilterCpuNanos");
+        result.totalRemainingFilterWallNanos +=
+            runtimeStatSum(op, "totalRemainingFilterWallNanos");
+        remainingFilterEvaluated = remainingFilterEvaluated ||
+            runtimeStatCount(op, "totalRemainingFilterCpuNanos") > 0 ||
+            runtimeStatCount(op, "totalRemainingFilterWallNanos") > 0;
+
+        result.storageReadBytes += runtimeStatSum(op, "storageReadBytes");
+        result.ramReadBytes += runtimeStatSum(op, "ramReadBytes");
+        result.metadataStorageReadBytes +=
+            runtimeStatSum(op, "metadata.storageReadBytes");
+        result.prefetchBytes += runtimeStatSum(op, "prefetchBytes");
+        result.overreadBytes += runtimeStatSum(op, "overreadBytes");
+      }
+
+      // These stats belong to the operator active when the reader or LazyVector
+      // records them, which can be a scan, aggregation, or intervening project.
+      result.numValuesLoadedToValueHook +=
+          runtimeStatSum(op, "loadedToValueHook");
+      result.dataSourceLazyInputBytes +=
+          runtimeStatSum(op, "dataSourceLazyInputBytes");
+      result.dataSourceLazyCpuNanos +=
+          runtimeStatSum(op, "dataSourceLazyCpuNanos");
+      result.dataSourceLazyWallNanos +=
+          runtimeStatSum(op, "dataSourceLazyWallNanos");
+      for (const auto& key : customRuntimeStatKeys) {
+        result.customRuntimeStats[std::string(key)] += runtimeStatSum(op, key);
+      }
+    }
+  }
+  result.numQueriesWithValueHook = result.numValuesLoadedToValueHook > 0;
+  result.numQueriesWithRemainingFilterEvaluation = remainingFilterEvaluated;
+  result.numQueriesWithLazyIo = result.dataSourceLazyInputBytes > 0 ||
+      result.dataSourceLazyCpuNanos > 0 || result.dataSourceLazyWallNanos > 0;
+  result.numQueriesWithChunkSkipping = result.chunkSkippedRows > 0;
+  if (result.numQueriesWithChunkSkipping > 0) {
+    result.processedRowsWithChunkSkipping = result.processedRows;
+  }
+  return result;
+}
+
+void addScanStats(
+    const TableEvolutionFuzzer::ScanPlanCoverage& stats,
+    TableEvolutionFuzzer::ScanPlanCoverage& coverage) {
+  coverage.numQueries += stats.numQueries;
+  coverage.numSplits += stats.numSplits;
+  coverage.rawInputPositions += stats.rawInputPositions;
+  coverage.rawInputBytes += stats.rawInputBytes;
+  coverage.outputPositions += stats.outputPositions;
+  coverage.outputBytes += stats.outputBytes;
+
+  coverage.skippedSplits += stats.skippedSplits;
+  coverage.skippedSplitBytes += stats.skippedSplitBytes;
+  coverage.skippedStrides += stats.skippedStrides;
+  coverage.processedStrides += stats.processedStrides;
+  coverage.chunkSkippedRows += stats.chunkSkippedRows;
+  coverage.processedRows += stats.processedRows;
+  coverage.numQueriesWithChunkSkipping += stats.numQueriesWithChunkSkipping;
+  coverage.processedRowsWithChunkSkipping +=
+      stats.processedRowsWithChunkSkipping;
+
+  coverage.numStripeLoads += stats.numStripeLoads;
+  coverage.numIndexFilterConversions += stats.numIndexFilterConversions;
+  for (const auto& [key, value] : stats.customRuntimeStats) {
+    coverage.customRuntimeStats[key] += value;
+  }
+  coverage.numQueriesWithValueHook += stats.numQueriesWithValueHook;
+  coverage.numValuesLoadedToValueHook += stats.numValuesLoadedToValueHook;
+  coverage.numQueriesWithRemainingFilterEvaluation +=
+      stats.numQueriesWithRemainingFilterEvaluation;
+  coverage.totalRemainingFilterCpuNanos += stats.totalRemainingFilterCpuNanos;
+  coverage.totalRemainingFilterWallNanos += stats.totalRemainingFilterWallNanos;
+  coverage.numQueriesWithLazyIo += stats.numQueriesWithLazyIo;
+  coverage.dataSourceLazyInputBytes += stats.dataSourceLazyInputBytes;
+  coverage.dataSourceLazyCpuNanos += stats.dataSourceLazyCpuNanos;
+  coverage.dataSourceLazyWallNanos += stats.dataSourceLazyWallNanos;
+
+  coverage.storageReadBytes += stats.storageReadBytes;
+  coverage.ramReadBytes += stats.ramReadBytes;
+  coverage.metadataStorageReadBytes += stats.metadataStorageReadBytes;
+  coverage.prefetchBytes += stats.prefetchBytes;
+  coverage.overreadBytes += stats.overreadBytes;
+}
+
+void logScanStats(
+    std::string_view label,
+    const TableEvolutionFuzzer::ScanPlanCoverage& stats) {
+  VLOG(1) << "ScanCoverage[" << label
+          << "] volume: numSplits=" << stats.numSplits
+          << " rawInputPos=" << stats.rawInputPositions
+          << " rawInputBytes=" << stats.rawInputBytes
+          << " outputPos=" << stats.outputPositions
+          << " outputBytes=" << stats.outputBytes;
+  VLOG(1) << "ScanCoverage[" << label
+          << "] pruning: skippedSplits=" << stats.skippedSplits
+          << " skippedSplitBytes=" << stats.skippedSplitBytes
+          << " skippedStrides=" << stats.skippedStrides
+          << " processedStrides=" << stats.processedStrides
+          << " chunkSkippedRows=" << stats.chunkSkippedRows
+          << " processedRows=" << stats.processedRows;
+  if (VLOG_IS_ON(1)) {
+    std::string customStats;
+    for (const auto& [key, value] : stats.customRuntimeStats) {
+      customStats += fmt::format(" {}={}", key, value);
+    }
+    VLOG(1) << "ScanCoverage[" << label
+            << "] format: stripeLoads=" << stats.numStripeLoads
+            << " indexFilterConv=" << stats.numIndexFilterConversions
+            << customStats;
+  }
+  VLOG(1) << "ScanCoverage[" << label
+          << "] execution: valueHookQueries=" << stats.numQueriesWithValueHook
+          << " valueHookValues=" << stats.numValuesLoadedToValueHook
+          << " remainingFilterQueries="
+          << stats.numQueriesWithRemainingFilterEvaluation
+          << " remainingFilterCpuNs=" << stats.totalRemainingFilterCpuNanos
+          << " remainingFilterWallNs=" << stats.totalRemainingFilterWallNanos;
+  VLOG(1) << "ScanCoverage[" << label << "] operatorScopedLazyIO: inputBytes="
+          << stats.dataSourceLazyInputBytes
+          << " cpuNs=" << stats.dataSourceLazyCpuNanos
+          << " wallNs=" << stats.dataSourceLazyWallNanos;
+  VLOG(1) << "ScanCoverage[" << label
+          << "] ioSource: storageBytes=" << stats.storageReadBytes
+          << " ramBytes=" << stats.ramReadBytes
+          << " metadataStorageBytes=" << stats.metadataStorageReadBytes
+          << " prefetchBytes=" << stats.prefetchBytes
+          << " overreadBytes=" << stats.overreadBytes;
+}
+
+std::vector<TableEvolutionFuzzer::InputFile> extractInputFiles(
+    const std::vector<Split>& splits) {
+  std::vector<TableEvolutionFuzzer::InputFile> files;
+  files.reserve(splits.size());
+  for (const auto& split : splits) {
+    auto fileSplit = std::dynamic_pointer_cast<connector::FileConnectorSplit>(
+        split.connectorSplit);
+    VELOX_CHECK_NOT_NULL(fileSplit);
+    files.push_back({fileSplit->filePath, fileSplit->fileFormat});
+  }
+  return files;
+}
+
 // Default vector size for the fuzzer; the actual per-batch row count is chosen
 // adaptively per setup to hit a byte target (see computeAdaptiveVectorSize).
 constexpr int kDefaultVectorSize = 101;
@@ -154,10 +350,36 @@ constexpr int kProbeRows = 64;
 // (now expensive) write happens once per run(); this many shapes amortize it.
 constexpr int kQueryShapesPerFile = 20;
 
-VectorFuzzer::Options makeVectorFuzzerOptions() {
+using DataBatchMutator =
+    std::function<void(const RowVectorPtr&, uint64_t, int, uint64_t)>;
+
+void prepareDataBatch(
+    const RowVectorPtr& data,
+    const DataBatchMutator& dataBatchMutator,
+    uint64_t seed,
+    int evolutionStep,
+    uint64_t rowOffset) {
+  for (auto& child : data->children()) {
+    BaseVector::flattenVector(child);
+  }
+  if (dataBatchMutator) {
+    dataBatchMutator(data, seed, evolutionStep, rowOffset);
+  }
+}
+
+VectorFuzzer::Options makeVectorFuzzerOptions(
+    double nullRatio,
+    const fuzzer::DataSpec& dataSpec) {
   VectorFuzzer::Options options;
   options.vectorSize = kDefaultVectorSize;
   options.allowSlice = false;
+  options.nullRatio = nullRatio;
+  options.containerHasNulls = nullRatio > 0;
+  options.dataSpec = dataSpec;
+  // Table scans expose timestamps at millisecond precision by default. Keep
+  // generated source rows at that precision so the Values oracle represents
+  // the logical values that all configured file formats can round-trip.
+  options.timestampPrecision = fuzzer::FuzzerTimestampPrecision::kMilliSeconds;
   return options;
 }
 
@@ -166,8 +388,17 @@ VectorFuzzer::Options makeVectorFuzzerOptions() {
 // TableEvolutionFuzzer::adaptiveVectorSizeForBytesPerRow).
 int computeAdaptiveVectorSize(
     VectorFuzzer& vectorFuzzer,
-    const RowTypePtr& schema) {
+    const RowTypePtr& schema,
+    const DataBatchMutator& dataBatchMutator,
+    uint64_t seed,
+    int evolutionStep) {
   auto probe = vectorFuzzer.fuzzRow(schema, kProbeRows, false);
+  // Measure the same representation that is written. Format-specific
+  // mutations can substantially change value sizes (e.g. short VARCHARs to
+  // capping JSON), so measuring the unmodified probe would overshoot the byte
+  // target for every generated batch.
+  prepareDataBatch(
+      probe, dataBatchMutator, seed, evolutionStep, /*rowOffset=*/0);
   const uint64_t probeRawSize = probe->estimateFlatSize();
   return TableEvolutionFuzzer::adaptiveVectorSizeForBytesPerRow(
       static_cast<double>(probeRawSize) / kProbeRows, FLAGS_batch_target_bytes);
@@ -239,6 +470,199 @@ bool hasEmptyElement(const RowVectorPtr& data, int columnIndex) {
 
 } // namespace
 
+void TableEvolutionFuzzer::CoverageAccumulator::add(
+    const QueryCoverage& query) {
+  ++numQueriesAttempted;
+  if (query.countConfigCoverage) {
+    configs.numFlatmapEligible += query.flatmapEligible;
+    configs.numFlatmapEligibleColumns += query.numFlatmapEligibleColumns;
+    for (const auto& type : query.flatmapEligibleKeyTypes) {
+      ++configs.flatmapEligibleByKeyType[type];
+    }
+    for (const auto& type : query.flatmapEligibleValueTypes) {
+      ++configs.flatmapEligibleByValueType[type];
+    }
+    configs.numBucketed += query.bucketed;
+    configs.numBucketSelected += query.bucketSelected;
+    for (const auto& type : query.bucketColumnTypes) {
+      ++configs.bucketColumnsByType[type];
+    }
+    if (query.bucketed) {
+      ++configs.bucketedByColumnCount[query.numBucketColumns];
+      auto bucketColumnTypes = query.bucketColumnTypes;
+      std::sort(bucketColumnTypes.begin(), bucketColumnTypes.end());
+      ++configs.bucketColumnTypeSignaturesByCount[query.numBucketColumns]
+                                                 [folly::join(
+                                                     "+", bucketColumnTypes)];
+    }
+    if (query.bucketSelected) {
+      ++configs.bucketSelectedByBucketCount[query.bucketCount];
+    }
+  }
+
+  const auto addRequested = [](const std::vector<std::string>& dimensions,
+                               auto& coverageByDimension) {
+    for (const auto& dimension : dimensions) {
+      ++coverageByDimension[dimension].numRequested;
+    }
+  };
+  const auto addExecuted = [](const std::vector<std::string>& dimensions,
+                              auto& coverageByDimension) {
+    for (const auto& dimension : dimensions) {
+      ++coverageByDimension[dimension].numExecuted;
+    }
+  };
+  const auto addVerified = [](const std::vector<std::string>& dimensions,
+                              auto& coverageByDimension) {
+    for (const auto& dimension : dimensions) {
+      ++coverageByDimension[dimension].numVerified;
+    }
+  };
+
+  auto& filterCoverage = queryShapes.filters;
+  const bool filterRequested =
+      query.hasSubfieldFilters || query.hasRemainingFilter;
+  if (filterRequested) {
+    ++filterCoverage.numRequested;
+    filterCoverage.numSubfieldRequested += query.hasSubfieldFilters;
+    filterCoverage.numRemainingRequested += query.hasRemainingFilter;
+    filterCoverage.numSubfieldAndRemainingRequested +=
+        query.hasSubfieldFilters && query.hasRemainingFilter;
+    filterCoverage.numSubfieldFilters += query.numSubfieldFilters;
+    filterCoverage.numNullAcceptingSubfieldOnNullableInput +=
+        !query.nullAcceptingSubfieldFilterTypes.empty();
+    addRequested(query.filterTypes, filterCoverage.byType);
+    addRequested(query.subfieldFilterTypes, filterCoverage.subfieldByType);
+    addRequested(query.remainingFilterTypes, filterCoverage.remainingByType);
+    addRequested(query.filterKinds, filterCoverage.byKind);
+  }
+  if (query.hasFilterOnlyColumns) {
+    ++filterCoverage.numFilterOnly;
+    filterCoverage.numFilterOnlyColumns += query.numFilterOnlyColumns;
+  }
+
+  auto& aggregationCoverage = queryShapes.aggregations;
+  if (query.aggregationRequested) {
+    ++aggregationCoverage.numRequested;
+    addRequested(query.groupingKeyTypes, aggregationCoverage.groupingKeyTypes);
+    addRequested(query.aggregateTypes, aggregationCoverage.aggregateTypes);
+    addRequested(query.aggregationFunctions, aggregationCoverage.functions);
+  }
+
+  auto& flatmapCoverage = queryShapes.flatmapAsStruct;
+  if (!query.flatmapAsStructKeyTypes.empty()) {
+    ++flatmapCoverage.numSelected;
+    flatmapCoverage.numColumns +=
+        static_cast<int64_t>(query.flatmapAsStructKeyTypes.size());
+    for (const auto& type : query.flatmapAsStructKeyTypes) {
+      ++flatmapCoverage.columnsByKeyType[type];
+    }
+    for (const auto& type : query.flatmapAsStructValueTypes) {
+      ++flatmapCoverage.columnsByValueType[type];
+    }
+  }
+
+  for (const auto& type : query.projectedTypes) {
+    ++queryShapes.projectedByType[type];
+  }
+
+  if (!query.executionSucceeded) {
+    ++numExecutionFailures;
+    if (query.failurePhase.empty()) {
+      ++failuresByPhase["execution"];
+    } else {
+      ++failuresByPhase[query.failurePhase];
+    }
+    return;
+  }
+
+  ++numQueriesCompleted;
+  numOriginalVerificationsPassed += query.originalVerificationPassed;
+  if (query.verificationPassed) {
+    ++numVerificationsPassed;
+  } else {
+    ++numVerificationsFailed;
+    if (query.failurePhase.empty()) {
+      ++failuresByPhase["verification"];
+    } else {
+      ++failuresByPhase[query.failurePhase];
+    }
+  }
+
+  if (filterRequested) {
+    ++filterCoverage.numExecuted;
+    addExecuted(query.filterTypes, filterCoverage.byType);
+    addExecuted(query.subfieldFilterTypes, filterCoverage.subfieldByType);
+    addExecuted(query.remainingFilterTypes, filterCoverage.remainingByType);
+    addExecuted(query.filterKinds, filterCoverage.byKind);
+    if (query.verificationPassed) {
+      ++filterCoverage.numVerified;
+      addVerified(query.filterTypes, filterCoverage.byType);
+      addVerified(query.subfieldFilterTypes, filterCoverage.subfieldByType);
+      addVerified(query.remainingFilterTypes, filterCoverage.remainingByType);
+      addVerified(query.filterKinds, filterCoverage.byKind);
+    }
+    const bool remainingFilterEvaluated = query.hasRemainingFilter &&
+        query.pushdown.numQueriesWithRemainingFilterEvaluation > 0;
+    const bool activated = query.hasSubfieldFilters || remainingFilterEvaluated;
+    const bool splitPruned = query.pushdown.skippedSplits > 0;
+    const bool stridePruned = query.pushdown.skippedStrides > 0;
+    const bool rowsReduced =
+        !query.aggregationRequested && query.rowsReducedByPushdown > 0;
+    filterCoverage.numRemainingFilterEvaluated += remainingFilterEvaluated;
+    filterCoverage.numActivated += activated;
+    filterCoverage.numEffective +=
+        activated && (splitPruned || stridePruned || rowsReduced);
+    filterCoverage.numQueriesWithSplitPruning += splitPruned;
+    filterCoverage.numQueriesWithStridePruning += stridePruned;
+    filterCoverage.numQueriesWithRowReduction += rowsReduced;
+    filterCoverage.numRowsReduced +=
+        rowsReduced ? query.rowsReducedByPushdown : 0;
+
+    if (query.subfieldFilterShapes.size() == 1 && !query.hasRemainingFilter) {
+      const bool chunksSkipped = query.pushdown.chunkSkippedRows > 0;
+      const auto addStatsPruning = [&](StatsPruningCoverage& coverage) {
+        ++coverage.numQueries;
+        coverage.numWithSkippedFiles += splitPruned;
+        coverage.numWithSkippedStrides += stridePruned;
+        coverage.numWithSkippedChunks += chunksSkipped;
+      };
+      const auto& shape = query.subfieldFilterShapes.front();
+      addStatsPruning(
+          filterCoverage.statsPruningByTypeAndKind[shape.type][shape.kind]);
+      if (shape.passesNaN) {
+        addStatsPruning(
+            filterCoverage.statsPruningOfNaNPassingFilters[shape.kind]);
+      }
+    }
+  }
+
+  if (query.aggregationRequested) {
+    ++aggregationCoverage.numExecuted;
+    addExecuted(query.groupingKeyTypes, aggregationCoverage.groupingKeyTypes);
+    addExecuted(query.aggregateTypes, aggregationCoverage.aggregateTypes);
+    addExecuted(query.aggregationFunctions, aggregationCoverage.functions);
+    const auto pushdownValues = query.pushdown.numValuesLoadedToValueHook;
+    const auto referenceValues = query.reference.numValuesLoadedToValueHook;
+    const bool pushdownActivated = pushdownValues > 0;
+    const bool referenceActivated = referenceValues > 0;
+    aggregationCoverage.numPushdownPlanActivated += pushdownActivated;
+    aggregationCoverage.numReferencePlanActivated += referenceActivated;
+    aggregationCoverage.numDifferentiallyVerified +=
+        pushdownActivated && !referenceActivated && query.verificationPassed;
+    aggregationCoverage.numPushdownValuesLoaded += pushdownValues;
+    aggregationCoverage.numReferenceValuesLoaded += referenceValues;
+  }
+
+  if (!query.flatmapAsStructKeyTypes.empty()) {
+    ++flatmapCoverage.numExecuted;
+    flatmapCoverage.numVerified += query.verificationPassed;
+  }
+
+  addScanStats(query.pushdown, pushdown);
+  addScanStats(query.reference, reference);
+}
+
 int TableEvolutionFuzzer::adaptiveVectorSizeForBytesPerRow(
     double bytesPerRow,
     int64_t targetBatchBytes) {
@@ -254,7 +678,10 @@ int TableEvolutionFuzzer::adaptiveVectorSizeForBytesPerRow(
 }
 
 TableEvolutionFuzzer::TableEvolutionFuzzer(const Config& config)
-    : config_(config), vectorFuzzer_(makeVectorFuzzerOptions(), config.pool) {
+    : config_(config),
+      vectorFuzzer_(
+          makeVectorFuzzerOptions(config.nullRatio, config.dataSpec),
+          config.pool) {
   VELOX_CHECK_GT(config_.columnCount, 0);
   VELOX_CHECK_GT(config_.evolutionCount, 0);
   VELOX_CHECK_GT(FLAGS_batches_per_file, 0);
@@ -274,13 +701,18 @@ unsigned TableEvolutionFuzzer::seed() const {
 }
 
 void TableEvolutionFuzzer::setSeed(unsigned seed) {
-  currentSeed_ = seed;
-  rng_.seed(seed);
-  vectorFuzzer_.reSeed(rng_());
+  runSeed_ = seed;
+  applySeed(seed);
 }
 
 void TableEvolutionFuzzer::reSeed() {
-  setSeed(rng_());
+  applySeed(rng_());
+}
+
+void TableEvolutionFuzzer::applySeed(unsigned seed) {
+  currentSeed_ = seed;
+  rng_.seed(seed);
+  vectorFuzzer_.reSeed(rng_());
 }
 
 const std::vector<dwio::common::FileFormat>
@@ -333,62 +765,14 @@ void generateAggregatesForColumns(
     const auto& aggFunc = supportedAggFuncs[folly::Random::rand32(
         static_cast<uint32_t>(supportedAggFuncs.size()), rng)];
     aggregates.push_back(
-        fmt::format("{}({})", aggFunc, schema->nameOf(shuffled[i])));
+        fmt::format(
+            "{}({})",
+            aggFunc,
+            TableEvolutionFuzzer::quoteIdentifier(
+                schema->nameOf(shuffled[i]))));
   }
 }
 
-std::vector<std::vector<RowVectorPtr>> runTaskCursors(
-    const std::vector<std::shared_ptr<TaskCursor>>& cursors,
-    folly::Executor& executor) {
-  std::vector<folly::SemiFuture<std::vector<RowVectorPtr>>> futures;
-  for (int i = 0; i < cursors.size(); ++i) {
-    auto [promise, future] =
-        folly::makePromiseContract<std::vector<RowVectorPtr>>();
-    futures.push_back(std::move(future));
-    auto cursorPtr = cursors[i];
-    auto task = cursorPtr->task();
-    executor.add([cursorPtr, task, promise = std::move(promise)]() mutable {
-      std::vector<RowVectorPtr> results;
-      try {
-        while (cursorPtr->moveNext()) {
-          auto& result = cursorPtr->current();
-          result->loadedVector();
-          results.push_back(std::move(result));
-        }
-        promise.setValue(std::move(results));
-      } catch (VeloxRuntimeError& e) {
-        if (FLAGS_enable_oom_injection_write_path &&
-            e.errorCode() == facebook::velox::error_code::kMemCapExceeded &&
-            e.message() == ScopedOOMInjector::kErrorMessage) {
-          // If we enabled OOM injection we expect the exception thrown by the
-          // ScopedOOMInjector.
-          LOG(INFO) << "OOM injection triggered in write path: " << e.what();
-          promise.setValue(std::move(results));
-        } else if (
-            FLAGS_enable_oom_injection_read_path &&
-            e.errorCode() == facebook::velox::error_code::kMemCapExceeded &&
-            e.message() == ScopedOOMInjector::kErrorMessage) {
-          // If we enabled OOM injection we expect the exception thrown by the
-          // ScopedOOMInjector.
-          LOG(INFO) << "OOM injection triggered in read path: " << e.what();
-          promise.setValue(std::move(results));
-        } else {
-          LOG(ERROR) << e.what();
-          promise.setException(e);
-        }
-      } catch (const std::exception& e) {
-        LOG(ERROR) << e.what();
-        promise.setException(e);
-      }
-    });
-  }
-  std::vector<std::vector<RowVectorPtr>> results;
-  results.reserve(futures.size());
-  for (auto& future : futures) {
-    results.push_back(std::move(future).get());
-  }
-  return results;
-}
 // `tableBucketCount' is the bucket count of current table setup when reading.
 // `partitionBucketCount' is the bucket count when the partition was written.
 // `tableBucketCount' must be a multiple of `partitionBucketCount'.
@@ -433,7 +817,7 @@ void buildScanSplitFromTableWriteResult(
       for (auto bucketColumnIndex : bucketColumnIndices) {
         auto handle = std::make_unique<connector::hive::HiveColumnHandle>(
             tableSchema->nameOf(bucketColumnIndex),
-            connector::hive::FileColumnHandle::ColumnType::kRegular,
+            connector::FileColumnHandle::ColumnType::kRegular,
             tableSchema->childAt(bucketColumnIndex),
             tableSchema->childAt(bucketColumnIndex));
         bucketConversion.bucketColumnHandles.push_back(std::move(handle));
@@ -490,14 +874,17 @@ void checkResultsEqual(
   VELOX_CHECK_EQ(expectedVectorIndex, expected.size());
 }
 
+// Draws the filters from 'seed', so that each query shape gets its own
+// filters and a run stays reproducible from the fuzzer seed.
 common::SubfieldFilters generateSubfieldFilters(
     RowTypePtr& rowType,
-    const RowVectorPtr& finalExpectedData) {
+    const RowVectorPtr& finalExpectedData,
+    uint32_t seed) {
   dwio::common::MutationSpec mutations;
   std::vector<uint64_t> hitRows;
 
   std::unique_ptr<velox::dwio::common::FilterGenerator> filterGenerator =
-      std::make_unique<velox::dwio::common::FilterGenerator>(rowType, 0);
+      std::make_unique<velox::dwio::common::FilterGenerator>(rowType, seed);
 
   auto subfieldsVector = filterGenerator->makeFilterables(rowType->size(), 100);
 
@@ -506,6 +893,135 @@ common::SubfieldFilters generateSubfieldFilters(
 
   return filterGenerator->makeSubfieldFilters(
       filterSpecs, {finalExpectedData}, &mutations, hitRows);
+}
+
+// Returns 'range' with each bounded end exclusive half of the time, so that
+// 'x > c' and 'x < c' are drawn as well as 'x >= c' and 'x <= c'. Returns null
+// for a range whose ends are equal, which stays inclusive so that it is not
+// empty by construction.
+template <typename T>
+std::unique_ptr<common::Filter> withRandomExclusiveBounds(
+    const common::FloatingPointRange<T>& range,
+    FuzzerGenerator& rng) {
+  if (!range.lowerUnbounded() && !range.upperUnbounded() &&
+      range.lower() == range.upper()) {
+    return nullptr;
+  }
+  return std::make_unique<common::FloatingPointRange<T>>(
+      static_cast<T>(range.lower()),
+      range.lowerUnbounded(),
+      /*lowerExclusive=*/!range.lowerUnbounded() &&
+          folly::Random::oneIn(2, rng),
+      static_cast<T>(range.upper()),
+      range.upperUnbounded(),
+      /*upperExclusive=*/!range.upperUnbounded() &&
+          folly::Random::oneIn(2, rng),
+      range.testNull());
+}
+
+// Gives the REAL and DOUBLE range filters in 'filters' random exclusive bounds.
+// See withRandomExclusiveBounds().
+void randomizeFloatingPointExclusiveBounds(
+    common::SubfieldFilters& filters,
+    FuzzerGenerator& rng) {
+  for (auto& [subfield, filter] : filters) {
+    std::unique_ptr<common::Filter> replacement;
+    if (const auto* doubleRange =
+            dynamic_cast<const common::FloatingPointRange<double>*>(
+                filter.get());
+        doubleRange != nullptr) {
+      replacement = withRandomExclusiveBounds(*doubleRange, rng);
+    } else if (const auto* floatRange =
+                   dynamic_cast<const common::FloatingPointRange<float>*>(
+                       filter.get());
+               floatRange != nullptr) {
+      replacement = withRandomExclusiveBounds(*floatRange, rng);
+    }
+    if (replacement != nullptr) {
+      filter = std::move(replacement);
+    }
+  }
+}
+
+// Returns the largest value of top-level column 'column' in 'batches' that is
+// neither null nor NaN, or nothing when there is none.
+template <typename T>
+std::optional<T> maxNumber(
+    const std::vector<RowVectorPtr>& batches,
+    column_index_t column) {
+  std::optional<T> max;
+  for (const auto& batch : batches) {
+    const auto* values = batch->childAt(column)->as<SimpleVector<T>>();
+    VELOX_CHECK_NOT_NULL(values);
+    for (vector_size_t row = 0; row < values->size(); ++row) {
+      if (values->isNullAt(row)) {
+        continue;
+      }
+      const T value = values->valueAt(row);
+      if (!std::isnan(value) && (!max.has_value() || value > *max)) {
+        max = value;
+      }
+    }
+  }
+  return max;
+}
+
+// Returns a filter that accepts only values above 'max', the largest number in
+// the column, so only NaN rows pass: Velox orders NaN above every other value.
+// The bound is the next larger value, inclusive, because
+// FloatingPointRange::testDoubleRange ignores whether a bound is exclusive:
+// statistics with maximum 'max' would never rule out 'x > max'. Above +inf the
+// bound stays exclusive.
+template <typename T>
+std::unique_ptr<common::Filter> makeAboveMaxFilter(T max) {
+  const T lower = std::nextafter(max, std::numeric_limits<T>::infinity());
+  return std::make_unique<common::FloatingPointRange<T>>(
+      lower,
+      /*lowerUnbounded=*/false,
+      /*lowerExclusive=*/lower == max,
+      lower,
+      /*upperUnbounded=*/true,
+      /*upperExclusive=*/false,
+      /*nullAllowed=*/false);
+}
+
+// A quarter of the time, sets the filter of a random top-level REAL or DOUBLE
+// column to accept only values above the column's largest number in
+// 'batches', so only NaN rows pass. Statistics may then rule out a file or a
+// chunk only when it holds no NaN, and bounds that leave a NaN out lose its
+// row. Leaves 'filters' unchanged when no such column holds a number.
+void maybeAddAboveMaxFilter(
+    const RowTypePtr& rowType,
+    const std::vector<RowVectorPtr>& batches,
+    common::SubfieldFilters& filters,
+    FuzzerGenerator& rng) {
+  if (batches.empty() || !folly::Random::oneIn(4, rng)) {
+    return;
+  }
+  std::vector<column_index_t> columns;
+  for (column_index_t column = 0; column < rowType->size(); ++column) {
+    const auto kind = rowType->childAt(column)->kind();
+    if (kind == TypeKind::REAL || kind == TypeKind::DOUBLE) {
+      columns.push_back(column);
+    }
+  }
+  if (columns.empty()) {
+    return;
+  }
+  const auto column = columns[folly::Random::rand32(
+      static_cast<uint32_t>(columns.size()), rng)];
+  std::unique_ptr<common::Filter> filter;
+  if (rowType->childAt(column)->kind() == TypeKind::REAL) {
+    if (const auto max = maxNumber<float>(batches, column)) {
+      filter = makeAboveMaxFilter(*max);
+    }
+  } else if (const auto max = maxNumber<double>(batches, column)) {
+    filter = makeAboveMaxFilter(*max);
+  }
+  if (filter != nullptr) {
+    filters.insert_or_assign(
+        common::Subfield(rowType->nameOf(column)), std::move(filter));
+  }
 }
 
 fuzzer::ExpressionFuzzer::FuzzedExpressionData generateRemainingFilters(
@@ -558,13 +1074,102 @@ fuzzer::ExpressionFuzzer::FuzzedExpressionData generateRemainingFilters(
 }
 
 // Generate random aggregation configuration for pushdown testing.
+} // namespace
+
+std::vector<std::vector<RowVectorPtr>> TableEvolutionFuzzer::runTaskCursors(
+    const std::vector<std::shared_ptr<TaskCursor>>& cursors,
+    folly::Executor& executor) {
+  std::vector<folly::SemiFuture<std::vector<RowVectorPtr>>> futures;
+  for (int i = 0; i < cursors.size(); ++i) {
+    auto [taskPromise, future] =
+        folly::makePromiseContract<std::vector<RowVectorPtr>>();
+    futures.push_back(std::move(future));
+    auto cursorPtr = cursors[i];
+    auto task = cursorPtr->task();
+    executor.add([cursorPtr, task, promise = std::move(taskPromise)]() mutable {
+      std::vector<RowVectorPtr> results;
+      folly::exception_wrapper error;
+      try {
+        while (cursorPtr->moveNext()) {
+          auto& result = cursorPtr->current();
+          result->loadedVector();
+          results.push_back(std::move(result));
+        }
+      } catch (VeloxRuntimeError& e) {
+        if (FLAGS_enable_oom_injection_write_path &&
+            e.errorCode() == facebook::velox::error_code::kMemCapExceeded &&
+            e.message() == ScopedOOMInjector::kErrorMessage) {
+          // If we enabled OOM injection we expect the exception thrown by the
+          // ScopedOOMInjector.
+          LOG(INFO) << "OOM injection triggered in write path: " << e.what();
+        } else if (
+            FLAGS_enable_oom_injection_read_path &&
+            e.errorCode() == facebook::velox::error_code::kMemCapExceeded &&
+            e.message() == ScopedOOMInjector::kErrorMessage) {
+          // If we enabled OOM injection we expect the exception thrown by the
+          // ScopedOOMInjector.
+          LOG(INFO) << "OOM injection triggered in read path: " << e.what();
+        } else {
+          LOG(ERROR) << e.what();
+          error = folly::exception_wrapper{std::current_exception()};
+        }
+      } catch (const std::exception& e) {
+        LOG(ERROR) << e.what();
+        error = folly::exception_wrapper{std::current_exception()};
+      }
+      // The caller wakes up when the promise is fulfilled and may then free
+      // the pools this task's plan references, so the task must not be
+      // destroyed here.
+      cursorPtr.reset();
+      task.reset();
+      if (error) {
+        promise.setException(std::move(error));
+      } else {
+        promise.setValue(std::move(results));
+      }
+    });
+  }
+  auto outcomes = folly::collectAll(std::move(futures)).get();
+  std::vector<std::vector<RowVectorPtr>> results;
+  results.reserve(outcomes.size());
+  for (auto& outcome : outcomes) {
+    results.push_back(std::move(outcome).value());
+  }
+  return results;
+}
+
+std::string TableEvolutionFuzzer::quoteIdentifier(std::string_view name) {
+  std::string quoted;
+  quoted.reserve(name.size() + 2);
+  quoted.push_back('"');
+  for (const char character : name) {
+    if (character == '"') {
+      quoted.push_back('"');
+    }
+    quoted.push_back(character);
+  }
+  quoted.push_back('"');
+  return quoted;
+}
+
+std::vector<std::string> TableEvolutionFuzzer::quoteIdentifiers(
+    const std::vector<std::string>& names) {
+  std::vector<std::string> quoted;
+  quoted.reserve(names.size());
+  for (const auto& name : names) {
+    quoted.push_back(quoteIdentifier(name));
+  }
+  return quoted;
+}
+
 // Only generates aggregations that are eligible for pushdown:
 // - Supported aggregate functions: min, max, bool_and, bool_or
 // - Each column can only be used by at most one aggregate
 // - Grouping keys are optional (can be empty for global aggregation)
 // - Columns with filters (subfield or remaining) are excluded to enable
 // pushdown
-std::optional<AggregationConfig> generateAggregationConfig(
+std::optional<AggregationConfig>
+TableEvolutionFuzzer::generateAggregationConfig(
     const RowTypePtr& schema,
     FuzzerGenerator& rng,
     const std::unordered_set<std::string>& filteredColumns) {
@@ -585,6 +1190,8 @@ std::optional<AggregationConfig> generateAggregationConfig(
   for (int i = 0; i < numGroupingKeys && i < schema->size(); ++i) {
     int colIdx = folly::Random::rand32(schema->size(), rng);
     if (usedColumnIndices.count(colIdx) == 0) {
+      // Raw, not quoted: PlanBuilder::aggregation resolves grouping keys with a
+      // direct field lookup rather than by parsing them as expressions.
       groupingKeys.push_back(schema->nameOf(colIdx));
       usedColumnIndices.insert(colIdx);
     }
@@ -652,8 +1259,6 @@ std::optional<AggregationConfig> generateAggregationConfig(
       .groupingKeys = std::move(groupingKeys),
       .aggregates = std::move(aggregates)};
 }
-
-} // namespace
 
 VectorPtr TableEvolutionFuzzer::liftToType(
     const VectorPtr& input,
@@ -780,7 +1385,252 @@ bool containsIdentifier(const std::string& expr, const std::string& name) {
   }
   return false;
 }
+
+std::vector<std::string> typeKindsForColumns(
+    const RowTypePtr& schema,
+    const std::unordered_set<std::string>& columnNames) {
+  std::set<std::string> typeKinds;
+  for (int i = 0; i < schema->size(); ++i) {
+    if (columnNames.count(schema->nameOf(i)) > 0) {
+      typeKinds.emplace(schema->childAt(i)->kindName());
+    }
+  }
+  return {typeKinds.begin(), typeKinds.end()};
+}
+
+void collectScalarTypeKinds(
+    const TypePtr& type,
+    std::set<std::string>& typeKinds) {
+  if (type->isArray()) {
+    collectScalarTypeKinds(type->asArray().elementType(), typeKinds);
+    return;
+  }
+  if (type->isMap()) {
+    collectScalarTypeKinds(type->asMap().keyType(), typeKinds);
+    collectScalarTypeKinds(type->asMap().valueType(), typeKinds);
+    return;
+  }
+  if (type->isRow()) {
+    for (const auto& child : type->asRow().children()) {
+      collectScalarTypeKinds(child, typeKinds);
+    }
+    return;
+  }
+  typeKinds.emplace(type->kindName());
+}
+
+std::vector<std::string> scalarTypeKindsForColumns(
+    const RowTypePtr& schema,
+    const std::vector<std::string>& columnNames) {
+  const std::unordered_set<std::string> selectedColumns(
+      columnNames.begin(), columnNames.end());
+  const bool readAllColumns = columnNames.empty();
+  std::set<std::string> typeKinds;
+  for (int i = 0; i < schema->size(); ++i) {
+    if (readAllColumns || selectedColumns.count(schema->nameOf(i)) > 0) {
+      collectScalarTypeKinds(schema->childAt(i), typeKinds);
+    }
+  }
+  return {typeKinds.begin(), typeKinds.end()};
+}
+
+std::vector<std::string> filterKindNames(
+    const common::SubfieldFilters& filters,
+    bool hasRemainingFilter) {
+  std::set<std::string> filterKinds;
+  for (const auto& entry : filters) {
+    filterKinds.emplace(entry.second->kindName());
+  }
+  if (hasRemainingFilter) {
+    filterKinds.emplace("RemainingExpression");
+  }
+  return {filterKinds.begin(), filterKinds.end()};
+}
+
+bool containsNull(const VectorPtr& vector) {
+  if (!vector->mayHaveNulls()) {
+    return false;
+  }
+  for (vector_size_t row = 0; row < vector->size(); ++row) {
+    if (vector->isNullAt(row)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::vector<std::string> nullAcceptingSubfieldFilterTypeKinds(
+    const RowTypePtr& schema,
+    const RowVectorPtr& data,
+    const common::SubfieldFilters& filters) {
+  std::set<std::string> typeKinds;
+  for (const auto& [subfield, filter] : filters) {
+    if (!filter->testNull()) {
+      continue;
+    }
+    const auto values =
+        dwio::common::getChildBySubfield(data.get(), subfield, schema);
+    if (containsNull(values)) {
+      typeKinds.emplace(values->type()->kindName());
+    }
+  }
+  return {typeKinds.begin(), typeKinds.end()};
+}
+
+// Describes each filter in 'filters' by the type of the top-level column it
+// filters, its kind, and whether NaN passes it.
+std::vector<TableEvolutionFuzzer::SubfieldFilterShape> subfieldFilterShapes(
+    const RowTypePtr& schema,
+    const common::SubfieldFilters& filters) {
+  std::vector<TableEvolutionFuzzer::SubfieldFilterShape> shapes;
+  shapes.reserve(filters.size());
+  for (const auto& [subfield, filter] : filters) {
+    const auto* field = dynamic_cast<const common::Subfield::NestedField*>(
+        subfield.path().at(0).get());
+    VELOX_CHECK_NOT_NULL(field, "Unexpected subfield: {}", subfield.toString());
+    const auto& type = schema->findChild(field->name());
+    bool passesNaN{false};
+    if (type->kind() == TypeKind::REAL) {
+      passesNaN = filter->testFloat(std::numeric_limits<float>::quiet_NaN());
+    } else if (type->kind() == TypeKind::DOUBLE) {
+      passesNaN = filter->testDouble(std::numeric_limits<double>::quiet_NaN());
+    }
+    shapes.push_back(
+        {.type = type->kindName(),
+         .kind = std::string(filter->kindName()),
+         .passesNaN = passesNaN});
+  }
+  return shapes;
+}
+
+std::vector<std::string> aggregateFunctionNames(
+    const AggregationConfig& aggregationConfig) {
+  std::set<std::string> functions;
+  for (const auto& aggregate : aggregationConfig.aggregates) {
+    const auto openParenthesis = aggregate.find('(');
+    VELOX_CHECK_NE(
+        openParenthesis,
+        std::string::npos,
+        "Aggregate expression has no function call: {}",
+        aggregate);
+    functions.emplace(aggregate.substr(0, openParenthesis));
+  }
+  return {functions.begin(), functions.end()};
+}
+
+std::vector<std::string> aggregateInputTypeKinds(
+    const RowTypePtr& schema,
+    const AggregationConfig& aggregationConfig) {
+  std::set<std::string> typeKinds;
+  for (int i = 0; i < schema->size(); ++i) {
+    const auto& columnName = schema->nameOf(i);
+    if (std::any_of(
+            aggregationConfig.aggregates.begin(),
+            aggregationConfig.aggregates.end(),
+            [&](const auto& aggregate) {
+              return containsIdentifier(aggregate, columnName);
+            })) {
+      typeKinds.emplace(schema->childAt(i)->kindName());
+    }
+  }
+  return {typeKinds.begin(), typeKinds.end()};
+}
+
+std::vector<std::string> groupingKeyTypeKinds(
+    const RowTypePtr& schema,
+    const AggregationConfig& aggregationConfig) {
+  const std::unordered_set<std::string> groupingKeys(
+      aggregationConfig.groupingKeys.begin(),
+      aggregationConfig.groupingKeys.end());
+  return typeKindsForColumns(schema, groupingKeys);
+}
+
+void addTypeEvolution(
+    const TypePtr& previous,
+    const TypePtr& current,
+    std::string_view position,
+    TableEvolutionFuzzer::ConfigCoverage& coverage) {
+  if (previous->kind() != current->kind()) {
+    ++coverage.numTypeTransitions;
+    ++coverage.schemaEvolutionByType[fmt::format(
+        "{}->{}", previous->kindName(), current->kindName())];
+    ++coverage.schemaEvolutionByPosition[std::string(position)];
+    return;
+  }
+
+  if (previous->isArray()) {
+    addTypeEvolution(
+        previous->asArray().elementType(),
+        current->asArray().elementType(),
+        "arrayElement",
+        coverage);
+    return;
+  }
+  if (previous->isMap()) {
+    addTypeEvolution(
+        previous->asMap().keyType(),
+        current->asMap().keyType(),
+        "mapKey",
+        coverage);
+    addTypeEvolution(
+        previous->asMap().valueType(),
+        current->asMap().valueType(),
+        "mapValue",
+        coverage);
+    return;
+  }
+  if (previous->isRow()) {
+    const auto& previousRow = previous->asRow();
+    const auto& currentRow = current->asRow();
+    const auto commonSize = std::min(previousRow.size(), currentRow.size());
+    for (uint32_t i = 0; i < commonSize; ++i) {
+      addTypeEvolution(
+          previousRow.childAt(i), currentRow.childAt(i), "rowField", coverage);
+    }
+    for (uint32_t i = commonSize; i < currentRow.size(); ++i) {
+      ++coverage.numAddedFields;
+      ++coverage.schemaEvolutionByType[fmt::format(
+          "ADDED->{}", currentRow.childAt(i)->kindName())];
+      ++coverage.schemaEvolutionByPosition["rowField"];
+    }
+  }
+}
+
 } // namespace
+
+std::vector<std::string>
+TableEvolutionFuzzer::aggregationBlockingProjectExpressions(
+    const RowTypePtr& schema,
+    const AggregationConfig& aggregationConfig) {
+  std::vector<std::string> expressions;
+  expressions.reserve(schema->size());
+  for (int i = 0; i < schema->size(); ++i) {
+    const auto& name = schema->nameOf(i);
+    const bool isAggregateInput = std::any_of(
+        aggregationConfig.aggregates.begin(),
+        aggregationConfig.aggregates.end(),
+        [&](const auto& aggregate) {
+          return containsIdentifier(aggregate, name);
+        });
+    const auto quotedName = quoteIdentifier(name);
+    if (isAggregateInput) {
+      expressions.push_back(
+          fmt::format(
+              "if({0} is null, cast(null as {1}), {0}) as {0}",
+              quotedName,
+              schema->childAt(i)->toString()));
+    } else {
+      expressions.push_back(quotedName);
+    }
+  }
+  return expressions;
+}
+
+void TableEvolutionFuzzer::CoverageAccumulator::addSchemaEvolution(
+    const RowTypePtr& previous,
+    const RowTypePtr& current) {
+  addTypeEvolution(previous, current, "topLevel", configs);
+}
 
 bool TableEvolutionFuzzer::isColumnUsedByAggregation(
     const std::string& columnName,
@@ -869,6 +1719,7 @@ std::vector<std::string> TableEvolutionFuzzer::projectedColumnNames(
 }
 
 void TableEvolutionFuzzer::run() {
+  ++numIterations_;
   ScopedOOMInjector oomInjectorWritePath(
       [this]() -> bool { return folly::Random::oneIn(10, rng_); },
       10); // Check the condition every 10 ms.
@@ -882,6 +1733,12 @@ void TableEvolutionFuzzer::run() {
   fuzzer::ExpressionFuzzer::FuzzedExpressionData generatedRemainingFilters;
   std::vector<std::string> additionalColumnNames;
   std::vector<TypePtr> additionalColumnTypes;
+  additionalColumnNames.reserve(config_.additionalColumns.size());
+  additionalColumnTypes.reserve(config_.additionalColumns.size());
+  for (const auto& [name, type] : config_.additionalColumns) {
+    additionalColumnNames.push_back(name);
+    additionalColumnTypes.push_back(type);
+  }
 
   if (shouldGenerateRemainingFilters) {
     // Generate remaining filters and extract new columns
@@ -930,6 +1787,7 @@ void TableEvolutionFuzzer::run() {
   std::vector<std::shared_ptr<TaskCursor>> writeTasks(
       2 * config_.evolutionCount - 1);
   std::vector<RowVectorPtr> finalExpectedBatches;
+  std::vector<RowVectorPtr> originalBatches;
 
   folly::F14FastMap<int, folly::F14FastSet<std::string>> globalMapColumnKeys;
   std::vector<int> globallyConsistentColumnIndexVector;
@@ -940,11 +1798,43 @@ void TableEvolutionFuzzer::run() {
       tableOutputRootDir->getPath(),
       writeTasks,
       finalExpectedBatches,
+      originalBatches,
       globalMapColumnKeys,
       globallyConsistentColumnIndexVector);
 
   auto executor = folly::getGlobalCPUExecutor();
   auto writeResults = runTaskCursors(writeTasks, *executor);
+  ++coverageStats_.numTablesWritten;
+
+  if (config_.generatedFilesValidator) {
+    auto [actualSplits, expectedSplits] = createScanSplitsFromWriteResults(
+        writeResults,
+        testSetups,
+        bucketColumnIndices,
+        /*selectedBucket=*/std::nullopt);
+    auto generatedFiles = extractInputFiles(actualSplits);
+    auto expectedFiles = extractInputFiles(expectedSplits);
+    generatedFiles.insert(
+        generatedFiles.end(), expectedFiles.begin(), expectedFiles.end());
+    std::sort(
+        generatedFiles.begin(),
+        generatedFiles.end(),
+        [](const auto& lhs, const auto& rhs) {
+          if (lhs.path != rhs.path) {
+            return lhs.path < rhs.path;
+          }
+          return lhs.format < rhs.format;
+        });
+    generatedFiles.erase(
+        std::unique(
+            generatedFiles.begin(),
+            generatedFiles.end(),
+            [](const auto& lhs, const auto& rhs) {
+              return lhs.path == rhs.path && lhs.format == rhs.format;
+            }),
+        generatedFiles.end());
+    config_.generatedFilesValidator(generatedFiles);
+  }
 
   // Merge the final setup's batches into one vector, once, just before the
   // query-shape loop that uses it to generate subfield filters over every row.
@@ -964,8 +1854,10 @@ void TableEvolutionFuzzer::run() {
         testSetups,
         bucketColumnIndices,
         finalExpectedData,
+        originalBatches,
         globalMapColumnKeys,
         globallyConsistentColumnIndexVector,
+        /*countConfigCoverage=*/shape == 0,
         shouldGenerateRemainingFilters,
         generatedRemainingFilters,
         columnNameMapping,
@@ -981,7 +1873,7 @@ RowTypePtr TableEvolutionFuzzer::readInputFileSchema(
                             ->openFileForRead(inputFile.path);
   std::shared_ptr<ReadFile> readFile{std::move(uniqueReadFile)};
   auto input = std::make_unique<dwio::common::BufferedInput>(
-      readFile, readerOptions.memoryPool());
+      readFile, FileIoContext{.pool = &readerOptions.memoryPool()});
   auto readerFactory = dwio::common::getReaderFactory(inputFile.format);
   VELOX_CHECK_NOT_NULL(
       readerFactory,
@@ -1039,24 +1931,40 @@ RowVectorPtr TableEvolutionFuzzer::readInputFileSample(
   // one that already reached the end of its splits is a no-op.
   cursor->task()->requestCancel().wait();
 
-  VELOX_CHECK(!batches.empty(), "Input file {} has no rows", inputFile.path);
+  if (batches.empty()) {
+    return nullptr;
+  }
   return fuzzer::mergeRowVectors(batches, config_.pool);
 }
 
-void TableEvolutionFuzzer::runOnInputFile(const InputFile& inputFile) {
+bool TableEvolutionFuzzer::runOnInputFile(
+    const InputFile& inputFile,
+    std::chrono::steady_clock::time_point deadline) {
+  ++numIterations_;
   inputFile_ = &inputFile;
   SCOPE_EXIT {
     inputFile_ = nullptr;
   };
 
   const auto schema = readInputFileSchema(inputFile);
-  VELOX_CHECK_GT(
-      schema->size(), 0, "Input file {} has no columns", inputFile.path);
+  // A sampled warehouse file can hold no columns, or no rows, and neither is a
+  // fuzzer finding: there is no query shape to build and nothing for the two
+  // plans to disagree about. Report it as skipped so the caller stops rather
+  // than failing the sample or re-reading the same empty file until its
+  // deadline.
+  if (schema->size() == 0) {
+    LOG(WARNING) << "Skipping input file with no columns: " << inputFile.path;
+    return false;
+  }
   LOG(INFO) << "Input file " << inputFile.path << " schema "
             << schema->toString();
 
   const RowVectorPtr finalExpectedData =
       readInputFileSample(inputFile, schema, FLAGS_input_file_sample_rows);
+  if (finalExpectedData == nullptr) {
+    LOG(WARNING) << "Skipping input file with no rows: " << inputFile.path;
+    return false;
+  }
 
   // One setup, matching the file: no evolution, no bucketing. Both plans then
   // read the same splits and the comparison isolates the plan difference.
@@ -1077,19 +1985,26 @@ void TableEvolutionFuzzer::runOnInputFile(const InputFile& inputFile) {
 
   auto executor = folly::getGlobalCPUExecutor();
   for (int shape = 0; shape < FLAGS_input_file_query_shapes; ++shape) {
+    if (shape > 0 && std::chrono::steady_clock::now() >= deadline) {
+      LOG(INFO) << "Deadline reached after " << shape << " query shapes";
+      break;
+    }
     VLOG(1) << "Running query shape " << shape;
     runQueryShape(
         noWriteResults,
         testSetups,
         bucketColumnIndices,
         finalExpectedData,
+        /*originalBatches=*/{},
         globalMapColumnKeys,
         globallyConsistentColumnIndexVector,
+        /*countConfigCoverage=*/shape == 0,
         /*shouldGenerateRemainingFilters=*/false,
         noRemainingFilters,
         noColumnNameMapping,
         *executor);
   }
+  return true;
 }
 
 void TableEvolutionFuzzer::runQueryShape(
@@ -1097,9 +2012,11 @@ void TableEvolutionFuzzer::runQueryShape(
     const std::vector<Setup>& testSetups,
     const std::vector<column_index_t>& bucketColumnIndices,
     const RowVectorPtr& finalExpectedData,
+    const std::vector<RowVectorPtr>& originalBatches,
     const folly::F14FastMap<int, folly::F14FastSet<std::string>>&
         globalMapColumnKeys,
     const std::vector<int>& globallyConsistentColumnIndexVector,
+    bool countConfigCoverage,
     bool shouldGenerateRemainingFilters,
     const fuzzer::ExpressionFuzzer::FuzzedExpressionData&
         generatedRemainingFilters,
@@ -1128,6 +2045,8 @@ void TableEvolutionFuzzer::runQueryShape(
       ? makeInputFileSplits(*inputFile_)
       : createScanSplitsFromWriteResults(
             writeResults, testSetups, bucketColumnIndices, selectedBucket);
+  const auto pushdownFiles = extractInputFiles(actualSplits);
+  const auto referenceFiles = extractInputFiles(expectedSplits);
 
   // Step 5: Setup scan tasks with filters and optional aggregation pushdown
   auto rowType = testSetups.back().schema;
@@ -1135,7 +2054,21 @@ void TableEvolutionFuzzer::runQueryShape(
 
   // Generate subfield filters first
   pushdownConfig.subfieldFiltersMap =
-      generateSubfieldFilters(rowType, finalExpectedData);
+      generateSubfieldFilters(rowType, finalExpectedData, rng_());
+
+  // Draws the shapes FilterGenerator does not make from a generator of their
+  // own, so that they leave its draws unchanged.
+  FuzzerGenerator filterShapeRng(rng_());
+  randomizeFloatingPointExclusiveBounds(
+      pushdownConfig.subfieldFiltersMap, filterShapeRng);
+  if (config_.dataSpec.includeNaN) {
+    const std::vector<RowVectorPtr> finalBatches{finalExpectedData};
+    maybeAddAboveMaxFilter(
+        rowType,
+        originalBatches.empty() ? finalBatches : originalBatches,
+        pushdownConfig.subfieldFiltersMap,
+        filterShapeRng);
+  }
 
   // Extract field names used by subfield filters to avoid conflicts
   std::unordered_set<std::string> subfieldFilteredFields;
@@ -1164,13 +2097,15 @@ void TableEvolutionFuzzer::runQueryShape(
 
   // Collect all filtered columns (both subfield and remaining filters)
   std::unordered_set<std::string> allFilteredColumns = subfieldFilteredFields;
+  std::unordered_set<std::string> remainingFilteredFields;
 
   // Extract columns from remaining filter if present
   if (!pushdownConfig.remainingFilter.empty()) {
     for (const auto& name : rowType->names()) {
       // Check if the column name appears in the remaining filter
-      if (pushdownConfig.remainingFilter.find(name) != std::string::npos) {
+      if (containsIdentifier(pushdownConfig.remainingFilter, name)) {
         allFilteredColumns.insert(name);
+        remainingFilteredFields.insert(name);
       }
     }
   }
@@ -1218,8 +2153,16 @@ void TableEvolutionFuzzer::runQueryShape(
   // plans. buildFlatmapAsStructSchema draws an rng coin per compatible map
   // column; computing it separately per plan could make the pushdown and
   // FilterNode plans disagree on a column's read mode (MAP vs struct).
-  RowTypePtr fullOutSchema = buildFlatmapAsStructSchema(
+  const bool flatmapEligible = std::any_of(
+      globallyConsistentColumnIndexVector.begin(),
+      globallyConsistentColumnIndexVector.end(),
+      [&](int columnIndex) {
+        const auto keys = globalMapColumnKeys.find(columnIndex);
+        return keys != globalMapColumnKeys.end() && !keys->second.empty();
+      });
+  auto flatMapSelection = buildFlatmapAsStructSchema(
       rowType, globalMapColumnKeys, globallyConsistentColumnIndexVector);
+  const auto& fullOutSchema = flatMapSelection.outputSchema;
 
   std::vector<std::shared_ptr<TaskCursor>> scanTasks(2);
   // actual: TableScan -> Aggregation (allows pushdown)
@@ -1247,6 +2190,22 @@ void TableEvolutionFuzzer::runQueryShape(
       outputColumnNames,
       readSessionProperties_.second);
 
+  const bool originalOracleAvailable = inputFile_ == nullptr &&
+      !FLAGS_enable_oom_injection_write_path &&
+      !FLAGS_enable_oom_injection_read_path;
+  if (originalOracleAvailable) {
+    scanTasks.emplace_back(makeValuesTask(
+        selectRowsForBucket(
+            originalBatches,
+            bucketColumnIndices,
+            selectedBucket,
+            testSetups.back().bucketCount()),
+        rowType,
+        pushdownConfig,
+        flatMapSelection,
+        outputColumnNames));
+  }
+
   ScopedOOMInjector oomInjectorReadPath(
       [this]() -> bool { return folly::Random::oneIn(10, rng_); },
       10); // Check the condition every 10 ms.
@@ -1254,24 +2213,206 @@ void TableEvolutionFuzzer::runQueryShape(
     oomInjectorReadPath.enable();
   }
 
-  // Step 6: Execute scan tasks and verify results
-  auto scanResults = runTaskCursors(scanTasks, executor);
-
-  // Skip result verification when OOM injection is enabled
-  if (!FLAGS_enable_oom_injection_write_path &&
-      !FLAGS_enable_oom_injection_read_path) {
-    try {
-      checkResultsEqual(scanResults[0], scanResults[1]);
-    } catch (const std::exception&) {
-      for (const auto& [key, value] : readSessionProperties_.first) {
-        LOG(ERROR) << "Pushdown scan property: " << key << "=" << value;
-      }
-      for (const auto& [key, value] : readSessionProperties_.second) {
-        LOG(ERROR) << "Reference scan property: " << key << "=" << value;
-      }
-      throw;
+  std::vector<std::string> flatmapEligibleKeyTypes;
+  std::vector<std::string> flatmapEligibleValueTypes;
+  std::vector<std::string> flatmapAsStructKeyTypes;
+  std::vector<std::string> flatmapAsStructValueTypes;
+  for (uint32_t i = 0; i < rowType->size(); ++i) {
+    if (!rowType->childAt(i)->isMap()) {
+      continue;
+    }
+    const auto& mapType = rowType->childAt(i)->asMap();
+    const auto columnIndex = static_cast<int>(i);
+    const auto keys = globalMapColumnKeys.find(columnIndex);
+    const bool columnEligible =
+        std::find(
+            globallyConsistentColumnIndexVector.begin(),
+            globallyConsistentColumnIndexVector.end(),
+            columnIndex) != globallyConsistentColumnIndexVector.end() &&
+        keys != globalMapColumnKeys.end() && !keys->second.empty();
+    if (columnEligible) {
+      flatmapEligibleKeyTypes.emplace_back(mapType.keyType()->kindName());
+      flatmapEligibleValueTypes.emplace_back(mapType.valueType()->kindName());
+    }
+    if (fullOutSchema->childAt(i)->isRow()) {
+      flatmapAsStructKeyTypes.emplace_back(mapType.keyType()->kindName());
+      flatmapAsStructValueTypes.emplace_back(mapType.valueType()->kindName());
     }
   }
+
+  std::vector<std::string> bucketColumnTypes;
+  bucketColumnTypes.reserve(bucketColumnIndices.size());
+  for (const auto columnIndex : bucketColumnIndices) {
+    bucketColumnTypes.emplace_back(rowType->childAt(columnIndex)->kindName());
+  }
+
+  VLOG(1) << "ScanCoverage[context]:"
+          << " subfieldFilters=" << pushdownConfig.subfieldFiltersMap.size()
+          << " remainingFilter=" << !pushdownConfig.remainingFilter.empty()
+          << " aggFunctions="
+          << (aggConfig ? folly::join(",", aggConfig->aggregates) : "none")
+          << " groupKeys="
+          << (aggConfig ? folly::join(",", aggConfig->groupingKeys) : "none")
+          << " filterOnlyCols=" << droppedColumns.size() << " bucket="
+          << (selectedBucket ? std::to_string(*selectedBucket) : "none");
+
+  // Step 6: Execute scan tasks and verify results
+  const bool collectCoverage = !FLAGS_enable_oom_injection_write_path &&
+      !FLAGS_enable_oom_injection_read_path;
+  auto filterTypes = typeKindsForColumns(rowType, allFilteredColumns);
+  auto subfieldFilterTypes =
+      typeKindsForColumns(rowType, subfieldFilteredFields);
+  auto remainingFilterTypes =
+      typeKindsForColumns(rowType, remainingFilteredFields);
+  auto filterKinds = filterKindNames(
+      pushdownConfig.subfieldFiltersMap,
+      !pushdownConfig.remainingFilter.empty());
+  auto nullAcceptingSubfieldFilterTypes = nullAcceptingSubfieldFilterTypeKinds(
+      rowType, finalExpectedData, pushdownConfig.subfieldFiltersMap);
+  auto groupingKeyTypes = aggConfig.has_value()
+      ? groupingKeyTypeKinds(rowType, *aggConfig)
+      : std::vector<std::string>{};
+  auto aggregateTypes = aggConfig.has_value()
+      ? aggregateInputTypeKinds(rowType, *aggConfig)
+      : std::vector<std::string>{};
+  auto aggregationFunctions = aggConfig.has_value()
+      ? aggregateFunctionNames(*aggConfig)
+      : std::vector<std::string>{};
+  auto projectedTypes = scalarTypeKindsForColumns(rowType, outputColumnNames);
+  const auto numFlatmapEligibleColumns =
+      static_cast<int64_t>(flatmapEligibleKeyTypes.size());
+  QueryCoverage queryCoverage{
+      .pushdownFiles = pushdownFiles,
+      .referenceFiles = referenceFiles,
+      .pushdown = {},
+      .reference = {},
+      .hasSubfieldFilters = !pushdownConfig.subfieldFiltersMap.empty(),
+      .hasRemainingFilter = !pushdownConfig.remainingFilter.empty(),
+      .hasFilterOnlyColumns = !droppedColumns.empty(),
+      .aggregationRequested = aggConfig.has_value(),
+      .filterTypes = std::move(filterTypes),
+      .subfieldFilterTypes = std::move(subfieldFilterTypes),
+      .remainingFilterTypes = std::move(remainingFilterTypes),
+      .filterKinds = std::move(filterKinds),
+      .subfieldFilterShapes =
+          subfieldFilterShapes(rowType, pushdownConfig.subfieldFiltersMap),
+      .nullAcceptingSubfieldFilterTypes =
+          std::move(nullAcceptingSubfieldFilterTypes),
+      .groupingKeyTypes = std::move(groupingKeyTypes),
+      .aggregateTypes = std::move(aggregateTypes),
+      .aggregationFunctions = std::move(aggregationFunctions),
+      .projectedTypes = std::move(projectedTypes),
+      .flatmapAsStructKeyTypes = std::move(flatmapAsStructKeyTypes),
+      .flatmapAsStructValueTypes = std::move(flatmapAsStructValueTypes),
+      .flatmapEligibleKeyTypes = std::move(flatmapEligibleKeyTypes),
+      .flatmapEligibleValueTypes = std::move(flatmapEligibleValueTypes),
+      .bucketColumnTypes = std::move(bucketColumnTypes),
+      .flatmapEligible = flatmapEligible,
+      .countConfigCoverage = countConfigCoverage,
+      .bucketed = !bucketColumnIndices.empty(),
+      .bucketSelected = selectedBucket.has_value(),
+      .numFlatmapEligibleColumns = numFlatmapEligibleColumns,
+      .numBucketColumns = static_cast<int64_t>(bucketColumnIndices.size()),
+      .bucketCount = testSetups.back().bucketCount(),
+      .numSubfieldFilters =
+          static_cast<int64_t>(pushdownConfig.subfieldFiltersMap.size()),
+      .numFilterOnlyColumns = static_cast<int64_t>(droppedColumns.size()),
+      .rowsReducedByPushdown = 0,
+      .originalVerificationPassed = false,
+      .failurePhase = {},
+      .executionSucceeded = false,
+      .verificationPassed = false,
+  };
+
+  auto notifyCoverageObserver = [&] {
+    if (config_.queryCoverageObserver) {
+      try {
+        config_.queryCoverageObserver(queryCoverage);
+      } catch (const std::exception& observerError) {
+        LOG(ERROR) << "Query coverage observer failed: "
+                   << observerError.what();
+      } catch (...) {
+        LOG(ERROR) << "Query coverage observer failed with an unknown error";
+      }
+    }
+  };
+
+  auto recordCoverage = [&] {
+    coverageStats_.add(queryCoverage);
+    notifyCoverageObserver();
+    maybeLogCoverageSummary();
+  };
+
+  auto recordCoverageAndRethrow = [&](std::exception_ptr error) -> void {
+    coverageStats_.add(queryCoverage);
+    notifyCoverageObserver();
+    maybeLogCoverageSummary();
+    std::rethrow_exception(error);
+  };
+
+  std::vector<std::vector<RowVectorPtr>> scanResults;
+  try {
+    scanResults = runTaskCursors(scanTasks, executor);
+  } catch (...) {
+    if (collectCoverage) {
+      queryCoverage.failurePhase = "scanExecution";
+      recordCoverageAndRethrow(std::current_exception());
+    }
+    throw;
+  }
+
+  if (!collectCoverage) {
+    return;
+  }
+
+  auto pushdownStats =
+      extractScanStats(scanTasks[0]->task(), config_.customRuntimeStatKeys);
+  auto referenceStats =
+      extractScanStats(scanTasks[1]->task(), config_.customRuntimeStatKeys);
+  queryCoverage.pushdown = pushdownStats;
+  queryCoverage.reference = referenceStats;
+  queryCoverage.executionSucceeded = true;
+  logScanStats("pushdown", pushdownStats);
+  logScanStats("reference", referenceStats);
+
+  const double pushdownVsReferenceOutputRatio =
+      referenceStats.outputPositions > 0
+      ? static_cast<double>(pushdownStats.outputPositions) /
+          static_cast<double>(referenceStats.outputPositions)
+      : 1.0;
+  const uint64_t rowsReducedByPushdown =
+      referenceStats.outputPositions > pushdownStats.outputPositions
+      ? referenceStats.outputPositions - pushdownStats.outputPositions
+      : 0;
+  VLOG(1) << "ScanCoverage[derived]:"
+          << " pushdownVsReferenceOutputRatio="
+          << pushdownVsReferenceOutputRatio
+          << " rowsReducedByPushdown=" << rowsReducedByPushdown;
+  queryCoverage.rowsReducedByPushdown = rowsReducedByPushdown;
+  try {
+    checkResultsEqual(scanResults[0], scanResults[1]);
+  } catch (...) {
+    for (const auto& [key, value] : readSessionProperties_.first) {
+      LOG(ERROR) << "Pushdown scan property: " << key << "=" << value;
+    }
+    for (const auto& [key, value] : readSessionProperties_.second) {
+      LOG(ERROR) << "Reference scan property: " << key << "=" << value;
+    }
+    queryCoverage.failurePhase = "pushdownVsReferenceVerification";
+    recordCoverageAndRethrow(std::current_exception());
+  }
+
+  if (originalOracleAvailable) {
+    try {
+      checkResultsEqual(scanResults[2], scanResults[0]);
+      queryCoverage.originalVerificationPassed = true;
+    } catch (...) {
+      queryCoverage.failurePhase = "originalVerification";
+      recordCoverageAndRethrow(std::current_exception());
+    }
+  }
+  queryCoverage.verificationPassed = true;
+  recordCoverage();
 }
 
 int TableEvolutionFuzzer::Setup::bucketCount() const {
@@ -1282,8 +2423,10 @@ std::string TableEvolutionFuzzer::makeNewName() {
   return fmt::format("name_{}", ++sequenceNumber_);
 }
 
-TypePtr TableEvolutionFuzzer::makeNewType(int maxDepth) {
-  // All types that can be written to file directly.
+TypePtr TableEvolutionFuzzer::makeNewType(int maxDepth, bool allowTimestamp) {
+  // All types that can be written to file directly. TIMESTAMP has no widening
+  // target, so evolveType() and liftToType() leave it alone through their
+  // default arms; it is excluded from map keys by hasUnsupportedMapKey().
   static const std::vector<TypePtr> scalarTypes = {
       BOOLEAN(),
       TINYINT(),
@@ -1294,18 +2437,44 @@ TypePtr TableEvolutionFuzzer::makeNewType(int maxDepth) {
       DOUBLE(),
       VARCHAR(),
       VARBINARY(),
+      TIMESTAMP(),
   };
-  return vectorFuzzer_.randType(scalarTypes, maxDepth);
+  // Same set without TIMESTAMP, for bucket columns. Bucketing a timestamp
+  // breaks the bucket-conversion invariant asserted in
+  // HiveSplitReader::bucketConversionRows(): a row read from the file for
+  // bucket B must hash to a partition congruent to B modulo the original
+  // bucket count. Whatever the writer hashed a timestamp to does not agree
+  // with what HivePartitionFunction computes at read time, so those rows land
+  // in the wrong bucket. Excluded at every nesting depth, not just the top
+  // level, because a bucket column may be a row/array/map.
+  static const std::vector<TypePtr> nonTimestampScalarTypes = {
+      BOOLEAN(),
+      TINYINT(),
+      SMALLINT(),
+      INTEGER(),
+      BIGINT(),
+      REAL(),
+      DOUBLE(),
+      VARCHAR(),
+      VARBINARY(),
+  };
+  return vectorFuzzer_.randType(
+      allowTimestamp ? scalarTypes : nonTimestampScalarTypes, maxDepth);
 }
 
 RowTypePtr TableEvolutionFuzzer::makeInitialSchema(
+    const std::vector<column_index_t>& bucketColumnIndices,
     const std::vector<std::string>& additionalColumnNames,
     const std::vector<TypePtr>& additionalColumnTypes) {
+  const folly::F14FastSet<column_index_t> bucketColumns(
+      bucketColumnIndices.begin(), bucketColumnIndices.end());
   std::vector<std::string> names(config_.columnCount);
   std::vector<TypePtr> types(config_.columnCount);
   for (int i = 0; i < config_.columnCount; ++i) {
     names[i] = makeNewName();
-    types[i] = makeNewType(3);
+    // Bucket columns are never evolved (evolveRowType skips them), so keeping
+    // TIMESTAMP out here is enough to keep it out of bucketing entirely.
+    types[i] = makeNewType(3, /*allowTimestamp=*/bucketColumns.count(i) == 0);
   }
 
   // Add additional columns from generateRemainingFilters
@@ -1404,11 +2573,12 @@ std::vector<TableEvolutionFuzzer::Setup> TableEvolutionFuzzer::makeSetups(
   std::vector<Setup> setups(config_.evolutionCount);
   for (int i = 0; i < config_.evolutionCount; ++i) {
     if (i == 0) {
-      setups[i].schema =
-          makeInitialSchema(additionalColumnNames, additionalColumnTypes);
+      setups[i].schema = makeInitialSchema(
+          bucketColumnIndices, additionalColumnNames, additionalColumnTypes);
     } else {
       setups[i].schema = evolveRowType(
           *setups[i - 1].schema, bucketColumnIndices, columnNameMapping);
+      coverageStats_.addSchemaEvolution(setups[i - 1].schema, setups[i].schema);
     }
     if (!bucketColumnIndices.empty()) {
       if (i == 0) {
@@ -1655,13 +2825,14 @@ VectorPtr TableEvolutionFuzzer::liftToPrimitiveType(
       std::vector<BufferPtr>({}));
 }
 
-RowTypePtr TableEvolutionFuzzer::buildFlatmapAsStructSchema(
+TableEvolutionFuzzer::FlatMapAsStructSelection
+TableEvolutionFuzzer::buildFlatmapAsStructSchema(
     const RowTypePtr& tableSchema,
     const folly::F14FastMap<int, folly::F14FastSet<std::string>>&
         globalMapColumnKeys,
     const std::vector<int>& globallyCompatibleFlatmapColumns) {
   if (globallyCompatibleFlatmapColumns.empty()) {
-    return tableSchema;
+    return {.outputSchema = tableSchema, .keysByColumn = {}};
   }
 
   VLOG(1) << "Setting up struct reading for "
@@ -1670,6 +2841,7 @@ RowTypePtr TableEvolutionFuzzer::buildFlatmapAsStructSchema(
 
   auto names = tableSchema->names();
   auto types = tableSchema->children();
+  std::map<int, std::vector<std::string>> keysByColumn;
 
   // Filter globalMapColumnKeys to only include globally compatible columns
   std::unordered_map<int, folly::F14FastSet<std::string>> filteredMapColumnKeys;
@@ -1697,10 +2869,170 @@ RowTypePtr TableEvolutionFuzzer::buildFlatmapAsStructSchema(
 
     // Replace the map type with struct type in the schema
     types[mapColumnIndex] = finalStructSchema;
+    keysByColumn.emplace(mapColumnIndex, std::move(keys));
   }
 
   // Build new schema using struct reading for flatmap columns
-  return ROW(names, types);
+  return {
+      .outputSchema = ROW(std::move(names), std::move(types)),
+      .keysByColumn = std::move(keysByColumn),
+  };
+}
+
+std::vector<RowVectorPtr> TableEvolutionFuzzer::selectRowsForBucket(
+    const std::vector<RowVectorPtr>& input,
+    const std::vector<column_index_t>& bucketColumnIndices,
+    std::optional<int32_t> selectedBucket,
+    int32_t bucketCount) const {
+  if (!selectedBucket.has_value()) {
+    return input;
+  }
+
+  connector::hive::HivePartitionFunction partitionFunction(
+      bucketCount, bucketColumnIndices);
+  std::vector<RowVectorPtr> selectedBatches;
+  selectedBatches.reserve(input.size());
+  for (const auto& batch : input) {
+    std::vector<uint32_t> partitions;
+    partitionFunction.partition(*batch, partitions);
+
+    std::vector<vector_size_t> selectedRows;
+    selectedRows.reserve(batch->size());
+    for (vector_size_t row = 0; row < batch->size(); ++row) {
+      if (partitions[row] == *selectedBucket) {
+        selectedRows.push_back(row);
+      }
+    }
+    if (selectedRows.empty()) {
+      continue;
+    }
+
+    auto indices = AlignedBuffer::allocate<vector_size_t>(
+        selectedRows.size(), config_.pool);
+    std::copy(
+        selectedRows.begin(),
+        selectedRows.end(),
+        indices->asMutable<vector_size_t>());
+    std::vector<VectorPtr> children;
+    children.reserve(batch->childrenSize());
+    for (const auto& child : batch->children()) {
+      children.push_back(
+          BaseVector::wrapInDictionary(
+              nullptr, indices, selectedRows.size(), child));
+    }
+    selectedBatches.push_back(
+        std::make_shared<RowVector>(
+            config_.pool,
+            batch->type(),
+            nullptr,
+            selectedRows.size(),
+            std::move(children)));
+  }
+  if (selectedBatches.empty() && !input.empty()) {
+    selectedBatches.push_back(
+        RowVector::createEmpty(input.front()->type(), config_.pool));
+  }
+  return selectedBatches;
+}
+
+std::unique_ptr<TaskCursor> TableEvolutionFuzzer::makeValuesTask(
+    const std::vector<RowVectorPtr>& input,
+    const RowTypePtr& tableSchema,
+    const PushdownConfig& pushdownConfig,
+    const FlatMapAsStructSelection& flatMapSelection,
+    const std::vector<std::string>& outputColumnNames) {
+  PlanBuilder builder(config_.pool);
+  if (input.empty()) {
+    builder.values(RowVector::createEmpty(tableSchema, config_.pool));
+  } else {
+    builder.values(input);
+  }
+  for (const auto& [subfield, filter] : pushdownConfig.subfieldFiltersMap) {
+    auto filterExpression = core::test::filterToExpr(
+        subfield, filter.get(), tableSchema, config_.pool);
+    builder.addNode([filterExpression](
+                        const core::PlanNodeId& id, core::PlanNodePtr source) {
+      return std::make_shared<core::FilterNode>(
+          id, filterExpression, std::move(source));
+    });
+  }
+  builder.optionalFilter(pushdownConfig.remainingFilter);
+
+  if (!flatMapSelection.keysByColumn.empty()) {
+    std::vector<core::ExprPtr> projections;
+    projections.reserve(tableSchema->size());
+    for (int i = 0; i < tableSchema->size(); ++i) {
+      const auto& name = tableSchema->nameOf(i);
+      const auto keys = flatMapSelection.keysByColumn.find(i);
+      if (keys == flatMapSelection.keysByColumn.end()) {
+        projections.push_back(
+            std::make_shared<core::FieldAccessExpr>(name, name));
+        continue;
+      }
+
+      const auto& mapType = tableSchema->childAt(i)->asMap();
+      std::vector<core::ExprPtr> fields;
+      fields.reserve(keys->second.size());
+      for (const auto& key : keys->second) {
+        fields.push_back(
+            std::make_shared<core::CallExpr>(
+                "element_at",
+                std::vector<core::ExprPtr>{
+                    std::make_shared<core::FieldAccessExpr>(name, std::nullopt),
+                    std::make_shared<core::ConstantExpr>(
+                        mapType.keyType(),
+                        connector::PartitionValue::fromString(
+                            key,
+                            *mapType.keyType(),
+                            connector::PartitionValue::TimestampMode::kUtc,
+                            connector::PartitionValue::DateMode::kIsoString),
+                        std::nullopt)},
+                std::nullopt));
+      }
+      projections.push_back(
+          std::make_shared<core::CastExpr>(
+              flatMapSelection.outputSchema->childAt(i),
+              std::make_shared<core::CallExpr>(
+                  "row_constructor", std::move(fields), std::nullopt),
+              false,
+              name));
+    }
+    builder.projectExpressions(projections);
+  }
+
+  std::unordered_set<std::string> outputColumnNameSet(
+      outputColumnNames.begin(), outputColumnNames.end());
+  std::vector<std::string> projectedNames;
+  std::vector<TypePtr> projectedTypes;
+  for (int i = 0; i < flatMapSelection.outputSchema->size(); ++i) {
+    const auto& name = flatMapSelection.outputSchema->nameOf(i);
+    if (outputColumnNames.empty() || outputColumnNameSet.count(name) > 0) {
+      projectedNames.push_back(name);
+      projectedTypes.push_back(flatMapSelection.outputSchema->childAt(i));
+    }
+  }
+  const auto projectedSchema =
+      ROW(std::move(projectedNames), std::move(projectedTypes));
+  const bool isPruned =
+      projectedSchema->size() < flatMapSelection.outputSchema->size();
+  if (isPruned || pushdownConfig.aggregationConfig.has_value()) {
+    if (pushdownConfig.aggregationConfig.has_value()) {
+      builder.project(aggregationBlockingProjectExpressions(
+          projectedSchema, *pushdownConfig.aggregationConfig));
+    } else {
+      builder.project(quoteIdentifiers(projectedSchema->names()));
+    }
+  }
+  if (pushdownConfig.aggregationConfig.has_value()) {
+    builder.singleAggregation(
+        pushdownConfig.aggregationConfig->groupingKeys,
+        pushdownConfig.aggregationConfig->aggregates);
+  }
+
+  CursorParameters params;
+  params.serialExecution = true;
+  params.planNode = builder.planNode();
+  return TaskCursor::create(params);
 }
 
 std::unique_ptr<TaskCursor> TableEvolutionFuzzer::makeScanTask(
@@ -1757,7 +3089,7 @@ std::unique_ptr<TaskCursor> TableEvolutionFuzzer::makeScanTask(
           name,
           std::make_shared<connector::hive::HiveColumnHandle>(
               name,
-              connector::hive::FileColumnHandle::ColumnType::kRegular,
+              connector::FileColumnHandle::ColumnType::kRegular,
               type,
               type));
     }
@@ -1776,15 +3108,21 @@ std::unique_ptr<TaskCursor> TableEvolutionFuzzer::makeScanTask(
 
   // Reference path: when filters are realized as a FilterNode, the filtered
   // columns must be output by the scan so the FilterNode can reference them.
-  // Add a Project to drop the filter-only columns and emit the same projected
-  // schema as the pushdown path. Projecting also blocks aggregation pushdown,
-  // so the identity-project case for aggregation is preserved when not pruned.
+  // Add a Project to drop filter-only columns. Materialize aggregate inputs in
+  // the reference plan so ValueHook activation remains specific to pushdown.
   if (useFiltersAsNode &&
       (isPruned ||
        (insertProjectToBlockPushdown &&
         pushdownConfig.aggregationConfig.has_value()))) {
-    builder.project(
-        isPruned ? projectedSchema->names() : fullOutSchema->names());
+    if (insertProjectToBlockPushdown &&
+        pushdownConfig.aggregationConfig.has_value()) {
+      builder.project(aggregationBlockingProjectExpressions(
+          projectedSchema, *pushdownConfig.aggregationConfig));
+    } else {
+      // Reachable only when pruned, since the branch above takes every
+      // aggregation case, so the pruned schema is the one to project.
+      builder.project(quoteIdentifiers(projectedSchema->names()));
+    }
   }
 
   // Add aggregation if enabled in pushdown config
@@ -1867,6 +3205,7 @@ void TableEvolutionFuzzer::createWriteTasks(
     const std::string& tableOutputRootDirPath,
     std::vector<std::shared_ptr<TaskCursor>>& writeTasks,
     std::vector<RowVectorPtr>& finalExpectedBatches,
+    std::vector<RowVectorPtr>& originalBatches,
     folly::F14FastMap<int, folly::F14FastSet<std::string>>& globalMapColumnKeys,
     std::vector<int>& globallyConsistentColumnIndexVector) {
   // Initialize globallyConsistentColumnIndexVector with all map column indices
@@ -1891,16 +3230,22 @@ void TableEvolutionFuzzer::createWriteTasks(
     // wildly different schema widths, unless adaptive sizing is disabled via
     // --adaptive_batch_sizing, in which case use a fixed per-batch row count.
     const int vectorSize = FLAGS_adaptive_batch_sizing
-        ? computeAdaptiveVectorSize(vectorFuzzer_, testSetups[i].schema)
+        ? computeAdaptiveVectorSize(
+              vectorFuzzer_,
+              testSetups[i].schema,
+              config_.dataBatchMutator,
+              currentSeed_,
+              i)
         : kDefaultVectorSize;
     std::vector<RowVectorPtr> dataBatches;
     dataBatches.reserve(numBatches);
+    uint64_t rowOffset = 0;
     for (int batch = 0; batch < numBatches; ++batch) {
       auto data =
           vectorFuzzer_.fuzzRow(testSetups[i].schema, vectorSize, false);
-      for (auto& child : data->children()) {
-        BaseVector::flattenVector(child);
-      }
+      prepareDataBatch(
+          data, config_.dataBatchMutator, currentSeed_, i, rowOffset);
+      rowOffset += data->size();
       dataBatches.push_back(std::move(data));
     }
 
@@ -1925,6 +3270,8 @@ void TableEvolutionFuzzer::createWriteTasks(
       // The final setup has no separate expected file; its actual file is the
       // oracle. Keep its batches for subfield-filter generation; the caller
       // merges them into one vector just before use.
+      originalBatches.insert(
+          originalBatches.end(), dataBatches.begin(), dataBatches.end());
       finalExpectedBatches = std::move(dataBatches);
       continue;
     }
@@ -1940,6 +3287,8 @@ void TableEvolutionFuzzer::createWriteTasks(
           std::static_pointer_cast<RowVector>(
               liftToType(data, testSetups.back().schema)));
     }
+    originalBatches.insert(
+        originalBatches.end(), expectedBatches.begin(), expectedBatches.end());
 
     writeTasks[2 * i + 1] = makeWriteTask(
         testSetups.back(),
@@ -2060,6 +3409,653 @@ void TableEvolutionFuzzer::applyRemainingFilters(
   } else if (filterStrings.size() > 1) {
     pushownConfig.remainingFilter =
         "(" + folly::join(") AND (", filterStrings) + ")";
+  }
+}
+
+std::string formatCoverageTable(
+    const std::vector<std::string>& header,
+    const std::vector<std::vector<std::string>>& rows,
+    size_t numLabelColumns,
+    std::string_view indentation) {
+  std::vector<size_t> widths;
+  widths.reserve(header.size());
+  for (const auto& name : header) {
+    widths.push_back(name.size());
+  }
+  for (const auto& row : rows) {
+    VELOX_CHECK_EQ(
+        row.size(),
+        header.size(),
+        "Coverage table row must have one cell per column");
+    for (size_t column = 0; column < row.size(); ++column) {
+      widths[column] = std::max(widths[column], row[column].size());
+    }
+  }
+  const auto formatLine = [&](const std::vector<std::string>& cells) {
+    std::string line{indentation};
+    for (size_t column = 0; column < cells.size(); ++column) {
+      if (column > 0) {
+        line += "  ";
+      }
+      line += column < numLabelColumns
+          ? fmt::format("{:<{}}", cells[column], widths[column])
+          : fmt::format("{:>{}}", cells[column], widths[column]);
+    }
+
+    // Padding a left-aligned last column leaves trailing spaces.
+    line.erase(line.find_last_not_of(' ') + 1);
+    return line;
+  };
+  std::vector<std::string> lines;
+  lines.reserve(rows.size() + 1);
+  lines.push_back(formatLine(header));
+  for (const auto& row : rows) {
+    lines.push_back(formatLine(row));
+  }
+  return folly::join("\n", lines);
+}
+
+std::string formatCoveragePercent(int64_t part, int64_t whole) {
+  if (whole == 0) {
+    return "-";
+  }
+  const double percent =
+      100.0 * static_cast<double>(part) / static_cast<double>(whole);
+  if (part != 0 && percent < 0.5) {
+    return "<1%";
+  }
+  if (part != whole && percent >= 99.5) {
+    return ">99%";
+  }
+  return fmt::format("{:.0f}%", percent);
+}
+
+namespace {
+
+// Longest line the coverage report wraps text to.
+constexpr size_t kCoverageLineWidth = 100;
+
+// Wraps 'text' into lines of at most kCoverageLineWidth characters, breaking
+// only after ", " and ": " so that list entries stay whole. The first line
+// starts with 'firstIndentation' and the others with 'indentation'. A segment
+// longer than a line stays whole.
+std::string wrapCoverageText(
+    std::string_view text,
+    std::string_view firstIndentation,
+    std::string_view indentation) {
+  std::vector<std::string_view> segments;
+  size_t segmentBegin{0};
+  for (size_t i = 0; i + 1 < text.size(); ++i) {
+    if ((text[i] == ',' || text[i] == ':') && text[i + 1] == ' ') {
+      segments.push_back(text.substr(segmentBegin, i + 1 - segmentBegin));
+      segmentBegin = i + 2;
+    }
+  }
+  segments.push_back(text.substr(segmentBegin));
+
+  std::string wrapped{firstIndentation};
+  size_t lineStart{0};
+  bool lineHasSegment{false};
+  for (const auto segment : segments) {
+    if (lineHasSegment &&
+        wrapped.size() - lineStart + 1 + segment.size() > kCoverageLineWidth) {
+      wrapped += '\n';
+      lineStart = wrapped.size();
+      wrapped += indentation;
+      lineHasSegment = false;
+    }
+    if (lineHasSegment) {
+      wrapped += ' ';
+    }
+    wrapped += segment;
+    lineHasSegment = true;
+  }
+  return wrapped;
+}
+
+// Returns true when statistics let at least one of the queries in 'coverage'
+// skip data.
+bool skippedData(const TableEvolutionFuzzer::StatsPruningCoverage& coverage) {
+  return coverage.numWithSkippedFiles + coverage.numWithSkippedStrides +
+      coverage.numWithSkippedChunks >
+      0;
+}
+
+// Lists the types of projected columns that no executed query filtered.
+std::vector<std::string> unfilteredTypes(
+    const TableEvolutionFuzzer::QueryShapeCoverage& queryShapes) {
+  std::vector<std::string> types;
+  for (const auto& [type, numQueries] : queryShapes.projectedByType) {
+    const auto it = queryShapes.filters.byType.find(type);
+    if (it == queryShapes.filters.byType.end() || it->second.numExecuted == 0) {
+      types.push_back(type);
+    }
+  }
+  return types;
+}
+
+// Fewest queries of a filter that the coverage gaps report as never skipping
+// data. Fewer queries without a skip can be chance.
+constexpr int64_t kMinQueriesForSkipGap = 10;
+
+// Lists the filters with at least kMinQueriesForSkipGap queries whose
+// statistics never skipped data, as "TYPE Kind (N queries)", among the queries
+// whose one filter is a subfield filter.
+std::vector<std::string> filtersThatNeverSkipped(
+    const TableEvolutionFuzzer::FilterCoverage& filters) {
+  std::vector<std::string> entries;
+  for (const auto& [type, byKind] : filters.statsPruningByTypeAndKind) {
+    for (const auto& [kind, coverage] : byKind) {
+      if (coverage.numQueries >= kMinQueriesForSkipGap &&
+          !skippedData(coverage)) {
+        entries.push_back(
+            fmt::format("{} {} ({} queries)", type, kind, coverage.numQueries));
+      }
+    }
+  }
+  return entries;
+}
+
+} // namespace
+
+std::vector<std::string> TableEvolutionFuzzer::coverageGaps(
+    const CoverageAccumulator& coverage,
+    const Config& config) {
+  std::vector<std::string> gaps;
+  const auto& configs = coverage.configs;
+  const auto& queryShapes = coverage.queryShapes;
+  const auto& filters = queryShapes.filters;
+  if (coverage.numTablesWritten > 0) {
+    if (configs.numFlatmapEligible == 0) {
+      gaps.emplace_back(
+          "flat maps: no table had a map column written as a flat map in every file");
+    } else if (queryShapes.flatmapAsStruct.numExecuted == 0) {
+      gaps.emplace_back("flat maps: no query read a flat map as a struct");
+    }
+    if (configs.numBucketed == 0) {
+      gaps.emplace_back("bucketing: no table was bucketed");
+    }
+    if (config.evolutionCount > 1 && configs.numTypeTransitions == 0) {
+      gaps.emplace_back(
+          "schema evolution: no column changed type and no field was added");
+    }
+  }
+  if (coverage.numQueriesCompleted > 0 && filters.numExecuted == 0) {
+    gaps.emplace_back("filters: no query had a filter");
+  }
+  if (filters.numExecuted > 0) {
+    const auto types = unfilteredTypes(queryShapes);
+    if (!types.empty()) {
+      gaps.push_back(
+          fmt::format(
+              "filters: no query filtered a column of type {}",
+              folly::join(", ", types)));
+    }
+    if (filters.numRemainingRequested > 0 &&
+        filters.numRemainingFilterEvaluated == 0) {
+      gaps.emplace_back("remaining filters: the scan never evaluated one");
+    }
+    if (filters.numFilterOnly == 0) {
+      gaps.emplace_back(
+          "filter-only columns: no query filtered a column without projecting it");
+    }
+    if (filters.numQueriesWithSplitPruning == 0) {
+      gaps.emplace_back("file statistics: no query skipped a file");
+    }
+    if (coverage.pushdown.processedRows > 0 &&
+        coverage.pushdown.numQueriesWithChunkSkipping == 0) {
+      gaps.emplace_back("chunk statistics: no query skipped a row");
+    }
+    const auto neverSkipped = filtersThatNeverSkipped(filters);
+    if (!neverSkipped.empty()) {
+      gaps.push_back(
+          fmt::format(
+              "statistics never skipped data for: {}",
+              folly::join(", ", neverSkipped)));
+    }
+    const auto& nanPassing = filters.statsPruningOfNaNPassingFilters;
+    if (config.dataSpec.includeNaN) {
+      if (nanPassing.empty()) {
+        gaps.emplace_back(
+            "NaN: no query had one subfield filter that NaN passes");
+      } else if (std::none_of(
+                     nanPassing.begin(),
+                     nanPassing.end(),
+                     [](const auto& entry) {
+                       return skippedData(entry.second);
+                     })) {
+        gaps.emplace_back(
+            "NaN: statistics never skipped data for a filter that NaN passes");
+      }
+    }
+  }
+  const auto& aggregations = queryShapes.aggregations;
+  if (aggregations.numExecuted > 0 &&
+      aggregations.numPushdownPlanActivated == 0) {
+    gaps.emplace_back(
+        "aggregation pushdown: no query loaded values into the scan's ValueHook");
+  }
+  if (config.fileFormatCoverageGaps) {
+    for (auto& gap : config.fileFormatCoverageGaps()) {
+      gaps.push_back(std::move(gap));
+    }
+  }
+  return gaps;
+}
+
+void TableEvolutionFuzzer::logCoverageProgress() const {
+  const auto& stats = coverageStats_;
+  LOG(WARNING) << fmt::format(
+      "queries: attempted={} completed={} failed={}\n"
+      "verification: passed={} failed={} originalPassed={}",
+      stats.numQueriesAttempted,
+      stats.numQueriesCompleted,
+      stats.numExecutionFailures,
+      stats.numVerificationsPassed,
+      stats.numVerificationsFailed,
+      stats.numOriginalVerificationsPassed);
+}
+
+namespace {
+
+// Formats 'gaps' as the summary's list of what the run has not exercised.
+std::string formatCoverageGaps(const std::vector<std::string>& gaps) {
+  if (gaps.empty()) {
+    return "\nNot exercised: none";
+  }
+  std::vector<std::string> lines;
+  lines.reserve(gaps.size());
+  for (const auto& gap : gaps) {
+    lines.push_back(wrapCoverageText(gap, "  - ", "    "));
+  }
+  return fmt::format("\nNot exercised:\n{}", folly::join("\n", lines));
+}
+
+// Formats one row of a stats pruning table: 'labels', the number of queries,
+// and how many of them skipped a file, a stride, and rows by chunk statistics,
+// each with its share of the queries.
+std::vector<std::string> statsPruningRow(
+    std::vector<std::string> labels,
+    const TableEvolutionFuzzer::StatsPruningCoverage& coverage) {
+  auto row = std::move(labels);
+  row.push_back(folly::to<std::string>(coverage.numQueries));
+  for (const auto numSkipped :
+       {coverage.numWithSkippedFiles,
+        coverage.numWithSkippedStrides,
+        coverage.numWithSkippedChunks}) {
+    row.push_back(folly::to<std::string>(numSkipped));
+    row.push_back(formatCoveragePercent(numSkipped, coverage.numQueries));
+  }
+  return row;
+}
+
+// Formats how often the pushdown scan of a query with a filter skipped data,
+// then the skips of the queries whose one filter is a subfield filter, by the
+// filter's column type and kind, and for the filters that NaN passes.
+std::string formatStatsPruningCoverage(
+    const TableEvolutionFuzzer::CoverageAccumulator& stats) {
+  const auto& filters = stats.queryShapes.filters;
+  const auto& pushdown = stats.pushdown;
+  const auto countRow = [&](std::string label, int64_t numQueries) {
+    return std::vector<std::string>{
+        std::move(label),
+        folly::to<std::string>(numQueries),
+        formatCoveragePercent(numQueries, filters.numExecuted)};
+  };
+  const auto summary = formatCoverageTable(
+      {"executed queries with a filter", "queries", "%"},
+      {
+          countRow("all", filters.numExecuted),
+          countRow("applied a filter in the scan", filters.numActivated),
+          countRow("skipped data or returned fewer rows", filters.numEffective),
+          countRow("skipped a file", filters.numQueriesWithSplitPruning),
+          countRow("skipped a stride", filters.numQueriesWithStridePruning),
+          countRow(
+              "skipped rows by chunk statistics",
+              pushdown.numQueriesWithChunkSkipping),
+          countRow(
+              "returned fewer rows than the reference scan",
+              filters.numQueriesWithRowReduction),
+      },
+      /*numLabelColumns=*/1,
+      "  ");
+  const auto numChunkSkippingQueries = pushdown.numQueriesWithChunkSkipping;
+  const auto chunkSkipping = numChunkSkippingQueries == 0
+      ? std::string{}
+      : fmt::format(
+            "\n  a query that skipped rows by chunk statistics skipped {} rows "
+            "and processed {} on average",
+            pushdown.chunkSkippedRows / numChunkSkippingQueries,
+            pushdown.processedRowsWithChunkSkipping / numChunkSkippingQueries);
+
+  std::vector<std::vector<std::string>> byTypeAndKind;
+  for (const auto& [type, byKind] : filters.statsPruningByTypeAndKind) {
+    for (const auto& [kind, coverage] : byKind) {
+      byTypeAndKind.push_back(statsPruningRow({type, kind}, coverage));
+    }
+  }
+  std::vector<std::vector<std::string>> nanPassing;
+  nanPassing.reserve(filters.statsPruningOfNaNPassingFilters.size());
+  for (const auto& [kind, coverage] : filters.statsPruningOfNaNPassingFilters) {
+    nanPassing.push_back(statsPruningRow({kind}, coverage));
+  }
+  const auto formatTable =
+      [](std::vector<std::string> labels,
+         const std::vector<std::vector<std::string>>& rows) {
+        if (rows.empty()) {
+          return std::string{"    none"};
+        }
+        const auto numLabelColumns = labels.size();
+        auto header = std::move(labels);
+        header.insert(
+            header.end(),
+            {"queries", "files", "%", "strides", "%", "chunks", "%"});
+        return formatCoverageTable(header, rows, numLabelColumns, "    ");
+      };
+  return fmt::format(
+      "\nStatsPruningCoverage (pushdown scans):\n"
+      "{}{}\n"
+      "  queries whose one filter is a subfield filter, by its column type and "
+      "kind:\n"
+      "{}\n"
+      "  the same queries, for the filters that NaN passes:\n"
+      "{}",
+      summary,
+      chunkSkipping,
+      formatTable({"type", "filter kind"}, byTypeAndKind),
+      formatTable({"filter kind"}, nanPassing));
+}
+
+// Returns the executed queries of 'name' in 'dimensions', or 0 when absent.
+int64_t numExecutedQueries(
+    const std::map<std::string, TableEvolutionFuzzer::QueryDimensionCoverage>&
+        dimensions,
+    const std::string& name) {
+  const auto it = dimensions.find(name);
+  return it != dimensions.end() ? it->second.numExecuted : 0;
+}
+
+// Formats each entry of 'dimensions' as "name=executed queries".
+std::string formatExecutedDimensions(
+    const std::map<std::string, TableEvolutionFuzzer::QueryDimensionCoverage>&
+        dimensions) {
+  std::vector<std::string> entries;
+  entries.reserve(dimensions.size());
+  for (const auto& [name, coverage] : dimensions) {
+    entries.push_back(fmt::format("{}={}", name, coverage.numExecuted));
+  }
+  return entries.empty() ? std::string{"none"} : folly::join(", ", entries);
+}
+
+// Formats the generated query shapes: the share of the attempted queries with
+// each filter and aggregation feature, the queries by the types of the columns
+// they use, and the filter kinds and aggregation functions they ran.
+std::string formatQueryShapeCoverage(
+    const TableEvolutionFuzzer::CoverageAccumulator& stats) {
+  const auto& queryShapes = stats.queryShapes;
+  const auto& filters = queryShapes.filters;
+  const auto& aggregations = queryShapes.aggregations;
+  const auto countRow = [&](std::string label, int64_t numQueries) {
+    return std::vector<std::string>{
+        std::move(label),
+        folly::to<std::string>(numQueries),
+        formatCoveragePercent(numQueries, stats.numQueriesAttempted)};
+  };
+  const auto features = formatCoverageTable(
+      {"attempted queries", "queries", "%"},
+      {
+          countRow("all", stats.numQueriesAttempted),
+          countRow("with a filter", filters.numRequested),
+          countRow("with a subfield filter", filters.numSubfieldRequested),
+          countRow("with a remaining filter", filters.numRemainingRequested),
+          countRow(
+              "with both kinds of filter",
+              filters.numSubfieldAndRemainingRequested),
+          countRow("with a filter-only column", filters.numFilterOnly),
+          countRow(
+              "with a null-accepting filter on a column with nulls",
+              filters.numNullAcceptingSubfieldOnNullableInput),
+          countRow("with an aggregation", aggregations.numRequested),
+      },
+      /*numLabelColumns=*/1,
+      "  ");
+
+  std::set<std::string> types;
+  for (const auto* dimensions :
+       {&filters.byType,
+        &filters.subfieldByType,
+        &filters.remainingByType,
+        &aggregations.groupingKeyTypes,
+        &aggregations.aggregateTypes}) {
+    for (const auto& [type, coverage] : *dimensions) {
+      types.insert(type);
+    }
+  }
+  for (const auto& [type, numQueries] : queryShapes.projectedByType) {
+    types.insert(type);
+  }
+  std::vector<std::vector<std::string>> typeRows;
+  typeRows.reserve(types.size());
+  for (const auto& type : types) {
+    // Projections count the scalar types of the projected columns, nested ones
+    // included, so a complex type has no projection count.
+    const bool isComplexType =
+        type == "ARRAY" || type == "MAP" || type == "ROW";
+    const auto projected = queryShapes.projectedByType.find(type);
+    typeRows.push_back({
+        type,
+        folly::to<std::string>(numExecutedQueries(filters.byType, type)),
+        folly::to<std::string>(
+            numExecutedQueries(filters.subfieldByType, type)),
+        folly::to<std::string>(
+            numExecutedQueries(filters.remainingByType, type)),
+        isComplexType ? std::string{"-"}
+                      : folly::to<std::string>(
+                            projected != queryShapes.projectedByType.end()
+                                ? projected->second
+                                : 0),
+        folly::to<std::string>(
+            numExecutedQueries(aggregations.groupingKeyTypes, type)),
+        folly::to<std::string>(
+            numExecutedQueries(aggregations.aggregateTypes, type)),
+    });
+  }
+  return fmt::format(
+      "\nQueryShapeCoverage:\n"
+      "{}\n"
+      "  subfield filters: {}; filter-only columns: {}\n"
+      "  queries by the type of a column they filter, project, group by or "
+      "aggregate:\n"
+      "{}\n"
+      "{}\n"
+      "{}\n"
+      "{}",
+      features,
+      filters.numSubfieldFilters,
+      filters.numFilterOnlyColumns,
+      typeRows.empty() ? std::string{"    none"}
+                       : formatCoverageTable(
+                             {"type",
+                              "filtered",
+                              "subfield",
+                              "remaining",
+                              "projected",
+                              "groupingKey",
+                              "aggregated"},
+                             typeRows,
+                             /*numLabelColumns=*/1,
+                             "    "),
+      wrapCoverageText(
+          fmt::format(
+              "filter kinds of executed queries: {}",
+              formatExecutedDimensions(filters.byKind)),
+          "  ",
+          "    "),
+      wrapCoverageText(
+          fmt::format(
+              "aggregations: executed={}, pushdownActivated={} ({}), "
+              "differentiallyVerified={}, pushdownValues={}",
+              aggregations.numExecuted,
+              aggregations.numPushdownPlanActivated,
+              formatCoveragePercent(
+                  aggregations.numPushdownPlanActivated,
+                  aggregations.numExecuted),
+              aggregations.numDifferentiallyVerified,
+              aggregations.numPushdownValuesLoaded),
+          "  ",
+          "    "),
+      wrapCoverageText(
+          fmt::format(
+              "aggregation functions of executed queries: {}",
+              formatExecutedDimensions(aggregations.functions)),
+          "  ",
+          "    "));
+}
+
+} // namespace
+
+void TableEvolutionFuzzer::logCoverageSummary() const {
+  const auto& stats = coverageStats_;
+  const auto formatCounts = [](const auto& counts) {
+    std::vector<std::string> entries;
+    entries.reserve(counts.size());
+    for (const auto& [name, count] : counts) {
+      entries.push_back(fmt::format("{}={}", name, count));
+    }
+    return entries.empty() ? std::string{"none"} : folly::join(", ", entries);
+  };
+  const auto formatCountsByLine = [](const auto& counts,
+                                     const std::string_view indentation) {
+    std::vector<std::string> entries;
+    entries.reserve(counts.size());
+    for (const auto& [name, count] : counts) {
+      entries.push_back(fmt::format("{}{}={}", indentation, name, count));
+    }
+    return entries.empty() ? fmt::format("{}none", indentation)
+                           : folly::join("\n", entries);
+  };
+  const auto formatTypeSignatures = [](const auto& counts) {
+    std::vector<std::string> entries;
+    entries.reserve(counts.size());
+    for (const auto& [signature, count] : counts) {
+      entries.push_back(fmt::format("({})x{}", signature, count));
+    }
+    return entries.empty() ? std::string{"none"} : folly::join(", ", entries);
+  };
+  const auto formatBucketCounts = [](const auto& counts) {
+    std::vector<std::string> entries;
+    entries.reserve(counts.size());
+    for (const auto& [numBuckets, numSetups] : counts) {
+      entries.push_back(fmt::format("{} buckets x {}", numBuckets, numSetups));
+    }
+    return entries.empty() ? std::string{"none"} : folly::join(", ", entries);
+  };
+  const auto formatBucketColumnsByCount = [&] {
+    std::vector<std::string> entries;
+    entries.reserve(stats.configs.bucketedByColumnCount.size());
+    for (const auto& [numColumns, numQueries] :
+         stats.configs.bucketedByColumnCount) {
+      entries.push_back(wrapCoverageText(
+          fmt::format(
+              "{}: total={} typeSignatures: {}",
+              numColumns,
+              numQueries,
+              formatTypeSignatures(
+                  stats.configs.bucketColumnTypeSignaturesByCount.at(
+                      numColumns))),
+          "      ",
+          "        "));
+    }
+    return entries.empty() ? std::string{"      none"}
+                           : folly::join("\n", entries);
+  };
+  std::vector<std::string> formatNames;
+  formatNames.reserve(config_.formats.size());
+  for (const auto format : config_.formats) {
+    formatNames.push_back(fmt::format("{}", format));
+  }
+  LOG(WARNING) << fmt::format(
+      "\nTableEvolutionFuzzer coverage: seed={} iterations={} elapsed={}s "
+      "formats={}",
+      runSeed_,
+      numIterations_,
+      std::chrono::duration_cast<std::chrono::seconds>(
+          std::chrono::steady_clock::now() - startTime_)
+          .count(),
+      folly::join(",", formatNames));
+  logCoverageProgress();
+  LOG(WARNING) << formatCoverageGaps(coverageGaps(stats, config_));
+  if (config_.fileFormatCoverageLogger) {
+    config_.fileFormatCoverageLogger();
+  }
+  LOG(WARNING) << formatStatsPruningCoverage(stats);
+  LOG(WARNING) << formatQueryShapeCoverage(stats);
+  const auto& flatmapAsStruct = stats.queryShapes.flatmapAsStruct;
+  LOG(WARNING) << fmt::format(
+      "\nTableEvolutionCoverage:\n"
+      "  tablesWritten: {}\n"
+      "  flatMaps:\n"
+      "    eligibleSetups: {}\n"
+      "    eligibleColumns: {}\n"
+      "{}\n"
+      "{}\n"
+      "    asStructReads: selected={} executed={} verified={} columns={}\n"
+      "  bucket:\n"
+      "    bucketedSetups: {}\n"
+      "    selectedSetups: {}\n"
+      "{}\n"
+      "    bucketedByColumnCount:\n{}\n"
+      "{}\n"
+      "  schemaEvolution:\n"
+      "    transitions: {}\n"
+      "    addedFields: {}\n"
+      "    byType:\n{}\n"
+      "    byPosition: {}",
+      stats.numTablesWritten,
+      stats.configs.numFlatmapEligible,
+      stats.configs.numFlatmapEligibleColumns,
+      wrapCoverageText(
+          "eligibleKeyTypes: " +
+              formatCounts(stats.configs.flatmapEligibleByKeyType),
+          "    ",
+          "      "),
+      wrapCoverageText(
+          "eligibleValueTypes: " +
+              formatCounts(stats.configs.flatmapEligibleByValueType),
+          "    ",
+          "      "),
+      flatmapAsStruct.numSelected,
+      flatmapAsStruct.numExecuted,
+      flatmapAsStruct.numVerified,
+      flatmapAsStruct.numColumns,
+      stats.configs.numBucketed,
+      stats.configs.numBucketSelected,
+      wrapCoverageText(
+          "columnsByType: " + formatCounts(stats.configs.bucketColumnsByType),
+          "    ",
+          "      "),
+      formatBucketColumnsByCount(),
+      wrapCoverageText(
+          "setupsByBucketCount: " +
+              formatBucketCounts(stats.configs.bucketSelectedByBucketCount),
+          "    ",
+          "      "),
+      stats.configs.numTypeTransitions,
+      stats.configs.numAddedFields,
+      formatCountsByLine(stats.configs.schemaEvolutionByType, "      "),
+      formatCounts(stats.configs.schemaEvolutionByPosition));
+}
+
+void TableEvolutionFuzzer::maybeLogCoverageSummary() {
+  if (FLAGS_table_evolution_coverage_interval_sec <= 0) {
+    return;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  if (now - lastCoverageLogTime_ >=
+      std::chrono::seconds(FLAGS_table_evolution_coverage_interval_sec)) {
+    logCoverageSummary();
+    lastCoverageLogTime_ = now;
   }
 }
 

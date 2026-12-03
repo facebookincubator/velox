@@ -39,7 +39,7 @@ target_link_libraries(
   nimble_encodings
   nimble_tablet_common
   nimble_tablet_reader
-  nimble_velox_reader
+  nimble_batch_reader
   nimble_writer
   nimble_velox_stats_fb
   velox_file
@@ -53,6 +53,9 @@ target_link_libraries(
   nimble_serialization_header
   nimble_stream_data_parser
   nimble_legacy
+  # Supplies StreamLabels, which SerializationDump names directly. Consumers
+  # linked it themselves until now, which left the gap invisible here.
+  nimble_batch_reader
   Folly::folly
 )
 
@@ -63,7 +66,7 @@ target_link_libraries(
   nimble_tools_common
   nimble_common
   nimble_tablet_reader
-  nimble_velox_reader
+  nimble_batch_reader
   nimble_velox_schema_reader
   nimble_column_stats
   velox_file

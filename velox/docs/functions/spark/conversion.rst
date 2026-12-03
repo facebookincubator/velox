@@ -138,8 +138,20 @@ Invalid examples
 From decimal
 ^^^^^^^^^^^^
 
+*(ANSI compliant)*
+
 The decimal part will be truncated for casting to an integer.
-It is allowed when the truncated result exceeds the range of result type.
+It is allowed when the truncated result exceeds the range of result type when ANSI mode
+is disabled; throws an error when ANSI mode is enabled.
+
+.. note::
+
+    When ANSI mode is enabled, Spark converts a long decimal (precision greater than
+    18) to DOUBLE before casting it to TINYINT, SMALLINT or INTEGER, while Velox
+    truncates the exact decimal value. Short decimals are cast exactly in both. Results can differ when the DOUBLE conversion rounds the
+    value up to the next integer. For example,
+    ``cast(cast(127.999999999999999999 as DECIMAL(21, 18)) as tinyint)`` throws an
+    error in Spark but returns 127 in Velox. Casting to BIGINT is exact in both.
 
 Valid examples
 
@@ -147,9 +159,9 @@ Valid examples
 
   SELECT cast(cast(2.56 as DECIMAL(6, 2)) as bigint); -- 2
   SELECT cast(cast(3.46 as DECIMAL(6, 2)) as bigint); -- 3
-  SELECT cast(cast(5500.0 as DECIMAL(5, 1)) as tinyint); -- 124
-  SELECT cast(cast(2147483648.90 as DECIMAL(12, 2)) as tinyint); -- 0
-  SELECT cast(cast(2147483648.90 as DECIMAL(12, 2)) as integer); -- -2147483648
+  SELECT cast(cast(5500.0 as DECIMAL(5, 1)) as tinyint); -- 124 (ANSI OFF) / ERROR (ANSI ON)
+  SELECT cast(cast(2147483648.90 as DECIMAL(12, 2)) as tinyint); -- 0 (ANSI OFF) / ERROR (ANSI ON)
+  SELECT cast(cast(2147483648.90 as DECIMAL(12, 2)) as integer); -- -2147483648 (ANSI OFF) / ERROR (ANSI ON)
   SELECT cast(cast(2147483648.90 as DECIMAL(12, 2)) as bigint); -- 2147483648
 
 From timestamp
@@ -217,6 +229,22 @@ Invalid examples
   SELECT cast('1.2a' as double); -- NULL (ANSI OFF) / ERROR (ANSI ON)
   SELECT cast('1.2.3' as real); -- NULL (ANSI OFF) / ERROR (ANSI ON)
   SELECT cast('' as double); -- NULL (ANSI OFF) / ERROR (ANSI ON)
+
+From floating-point types
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Casting DOUBLE to REAL rounds to the nearest REAL value and never fails, in
+every cast mode including ``try_cast``. Values beyond the REAL range become
+``Infinity`` or ``-Infinity``, except values less than half an ulp beyond the
+REAL maximum, which round to it. NaN and +/-Infinity are preserved.
+
+::
+
+  SELECT cast(1.5D as real); -- 1.5
+  SELECT cast(3.4028235E38D as real); -- 3.4028235E38
+  SELECT cast(3.4028236E38D as real); -- Infinity
+  SELECT try_cast(-1.7E308D as real); -- -Infinity
+  SELECT cast(cast('nan' as double) as real); -- NaN
 
 Cast to Boolean
 ---------------
@@ -373,6 +401,28 @@ Invalid examples
   SELECT cast('2012-Oct-23' as date); -- NULL // Invalid argument
   SELECT cast('2012/10/23' as date); -- NULL // Invalid argument
   SELECT cast('2012.10.23' as date); -- NULL // Invalid argument
+
+From TIMESTAMP_UTC
+^^^^^^^^^^^^^^^^^^
+
+*(ANSI compliant)*
+
+Casting a timestamp_utc to date extracts the date from the stored timestamp
+fields without applying the session timezone.
+
+``cast`` throws when the value is too far from the epoch to fit in a date
+(regardless of ANSI mode); ``try_cast`` returns NULL instead.
+
+Valid examples
+
+::
+
+  SELECT cast(TIMESTAMP_NTZ '2020-01-01 15:30:00' as date); -- 2020-01-01
+  SELECT cast(TIMESTAMP_NTZ '2020-01-01 00:00:00' as date); -- 2020-01-01
+
+Under session timezone ``America/Los_Angeles`` (UTC-8): ::
+
+  SELECT cast(TIMESTAMP_NTZ '2020-01-01 00:00:00' as date); -- 2020-01-01
 
 Cast to Time
 ------------
@@ -768,3 +818,26 @@ Valid examples
   SELECT cast('2015-03-18 12:03:17.123' as timestamp_ntz); -- 2015-03-18 12:03:17.123
   SELECT cast('1970-01-01 00:00:00-08:00' as timestamp_ntz); -- 1970-01-01 00:00:00
   SELECT cast('2015-03-18T12:03:17Z' as timestamp_ntz); -- 2015-03-18 12:03:17
+
+From DATE
+^^^^^^^^^
+
+*(ANSI compliant)*
+
+Casting a date to timestamp_utc returns midnight of the given date, not
+subject to the session timezone.
+
+``cast`` throws when the date is too far from the epoch to fit in a
+timestamp_utc (regardless of ANSI mode); ``try_cast`` returns NULL instead.
+
+Valid examples
+
+Under session timezone UTC: ::
+
+  SELECT cast(DATE '2020-01-01' as timestamp_ntz); -- 2020-01-01 00:00:00
+  SELECT cast(DATE '1970-01-01' as timestamp_ntz); -- 1970-01-01 00:00:00
+
+Under session timezone ``America/Los_Angeles`` (UTC-8): ::
+
+  SELECT cast(DATE '2020-01-01' as timestamp_ntz); -- 2020-01-01 00:00:00
+  SELECT cast(DATE '1970-01-01' as timestamp_ntz); -- 1970-01-01 00:00:00

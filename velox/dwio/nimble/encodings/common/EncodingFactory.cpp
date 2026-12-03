@@ -17,31 +17,42 @@
 
 #include <utility>
 
+#include <folly/CPortability.h>
+
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/encodings/ALPEncoding.h"
-#include "velox/dwio/nimble/encodings/BlockBitPackingEncoding.h"
+#include "velox/dwio/nimble/encodings/ALPRDEncoding.h"
+#include "velox/dwio/nimble/encodings/BlockBitPackingV2Encoding.h"
 #include "velox/dwio/nimble/encodings/ConstantEncoding.h"
 #include "velox/dwio/nimble/encodings/DeltaBlockEncoding.h"
 #include "velox/dwio/nimble/encodings/DeltaEncoding.h"
 #include "velox/dwio/nimble/encodings/DictionaryEncoding.h"
+#include "velox/dwio/nimble/encodings/EliasFanoEncoding.h"
 #include "velox/dwio/nimble/encodings/EncodingSliceFactory.h"
 #include "velox/dwio/nimble/encodings/FixedBitWidthEncoding.h"
 #include "velox/dwio/nimble/encodings/ForEncoding.h"
 #include "velox/dwio/nimble/encodings/FsstEncoding.h"
 #include "velox/dwio/nimble/encodings/HuffmanEncoding.h"
 #include "velox/dwio/nimble/encodings/MainlyConstantEncoding.h"
+#include "velox/dwio/nimble/encodings/MainlyIntegerEncoding.h"
 #include "velox/dwio/nimble/encodings/NullableEncoding.h"
 #include "velox/dwio/nimble/encodings/PFOREncoding.h"
+#include "velox/dwio/nimble/encodings/PartitionedEliasFanoEncoding.h"
 #include "velox/dwio/nimble/encodings/PrefixEncoding.h"
 #include "velox/dwio/nimble/encodings/RLEEncoding.h"
+#include "velox/dwio/nimble/encodings/ReversedEncoding.h"
+#include "velox/dwio/nimble/encodings/SequenceEncoding.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/SimdForBitpackEncoding.h"
+#include "velox/dwio/nimble/encodings/SliceEncoding.h"
 #include "velox/dwio/nimble/encodings/SparseBoolEncoding.h"
+#include "velox/dwio/nimble/encodings/SubIntSplitEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/VarintEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/common/EncodingTypeDispatch.h"
+#include "velox/dwio/nimble/encodings/deprecated/BlockBitPackingEncoding.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelection.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 
@@ -75,19 +86,19 @@ std::unique_ptr<Encoding> createSharedDictionaryEncoding(
       dataType);
 }
 
-} // namespace
-
-std::unique_ptr<Encoding> EncodingFactory::create(
+// Creates the encoding `data` holds, reading it with `options`. Inlined into
+// both create() overloads so that neither pays an extra call.
+FOLLY_ALWAYS_INLINE std::unique_ptr<Encoding> createEncoding(
     velox::memory::MemoryPool& pool,
     std::string_view data,
-    std::function<void*(uint32_t)> stringBufferFactory) const {
+    const std::function<void*(uint32_t)>& stringBufferFactory,
+    const Encoding::Options& options) {
   NIMBLE_CHECK_FILE(
       data.size() >= EncodingPrefix::kRowCountOffset,
       "Truncated encoding prefix.");
   // Maybe we should have a magic number of encodings too? Hrm.
   const EncodingType encodingType = EncodingPrefix::encodingType(data);
   const DataType dataType = EncodingPrefix::dataType(data);
-  const auto& options = options_;
 
   switch (encodingType) {
     case EncodingType::Trivial: {
@@ -129,6 +140,9 @@ std::unique_ptr<Encoding> EncodingFactory::create(
     case EncodingType::MainlyConstant: {
       RETURN_ENCODING_BY_NON_BOOL_TYPE(MainlyConstantEncoding, dataType);
     }
+    case EncodingType::Slice: {
+      RETURN_ENCODING_BY_DATA_TYPE(SliceEncoding, dataType);
+    }
     case EncodingType::Prefix: {
       NIMBLE_CHECK_EQ(
           dataType,
@@ -145,11 +159,30 @@ std::unique_ptr<Encoding> EncodingFactory::create(
       return std::make_unique<FsstEncoding>(
           pool, data, stringBufferFactory, options);
     }
+    case EncodingType::MainlyInteger: {
+      NIMBLE_CHECK_FILE_EQ(
+          dataType, DataType::String, "MainlyInteger must be a string stream");
+      return std::make_unique<MainlyIntegerEncoding>(
+          pool, data, stringBufferFactory, options);
+    }
     case EncodingType::Delta: {
       RETURN_ENCODING_BY_NUMERIC_TYPE(DeltaEncoding, dataType);
     }
     case EncodingType::DeltaBlock: {
       RETURN_ENCODING_BY_INTEGER_TYPE(DeltaBlockEncoding, dataType);
+    }
+    case EncodingType::EliasFano: {
+      RETURN_ENCODING_BY_INTEGER_TYPE(EliasFanoEncoding, dataType);
+    }
+    case EncodingType::PartitionedEliasFano: {
+      RETURN_ENCODING_BY_INTEGER_TYPE(PartitionedEliasFanoEncoding, dataType);
+    }
+    case EncodingType::Sequence: {
+      RETURN_ENCODING_BY_INTEGER_TYPE(SequenceEncoding, dataType);
+    }
+    case EncodingType::Reversed: {
+      // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
+      RETURN_ENCODING_BY_INTEGER_TYPE(ReversedEncoding, dataType);
     }
     case EncodingType::ALP: {
       switch (dataType) {
@@ -165,14 +198,35 @@ std::unique_ptr<Encoding> EncodingFactory::create(
               dataType);
       }
     }
+    case EncodingType::ALPRD: {
+      switch (dataType) {
+        case DataType::Float:
+          return std::make_unique<ALPRDEncoding<float>>(
+              pool, data, stringBufferFactory, options);
+        case DataType::Double:
+          return std::make_unique<ALPRDEncoding<double>>(
+              pool, data, stringBufferFactory, options);
+        default:
+          NIMBLE_INCOMPATIBLE_ENCODING(
+              "ALPRD encoding only supports float and double data types, got {}.",
+              dataType);
+      }
+    }
     case EncodingType::BlockBitPacking: {
-      RETURN_ENCODING_BY_NUMERIC_TYPE(BlockBitPackingEncoding, dataType);
+      RETURN_ENCODING_BY_NUMERIC_TYPE(
+          deprecated::BlockBitPackingEncoding, dataType);
+    }
+    case EncodingType::BlockBitPackingV2: {
+      RETURN_ENCODING_BY_NUMERIC_TYPE(BlockBitPackingV2Encoding, dataType);
     }
     case EncodingType::PFOR: {
       RETURN_ENCODING_BY_NUMERIC_TYPE(PFOREncoding, dataType);
     }
     case EncodingType::SimdForBitpack: {
       RETURN_ENCODING_BY_NUMERIC_TYPE(SimdForBitpackEncoding, dataType);
+    }
+    case EncodingType::SubIntSplit: {
+      RETURN_ENCODING_BY_WIDE_NUMERIC_TYPE(SubIntSplitEncoding, dataType);
     }
     case EncodingType::Huffman: {
       RETURN_ENCODING_BY_INTEGER_TYPE(HuffmanEncoding, dataType);
@@ -181,6 +235,11 @@ std::unique_ptr<Encoding> EncodingFactory::create(
       RETURN_ENCODING_BY_INTEGER_TYPE(ForEncoding, dataType);
     }
     default: {
+      NIMBLE_CHECK_FILE_NE(
+          encodingType,
+          kRemovedBitRangeSplitEncodingType,
+          "BitRangeSplit encoding was removed; rewrite the data with "
+          "SubIntSplit");
       NIMBLE_UNREACHABLE(
           "Trying to deserialize invalid EncodingType:{} -- garbage input?",
           static_cast<int>(encodingType));
@@ -188,13 +247,21 @@ std::unique_ptr<Encoding> EncodingFactory::create(
   }
 }
 
+} // namespace
+
+std::unique_ptr<Encoding> EncodingFactory::create(
+    velox::memory::MemoryPool& pool,
+    std::string_view data,
+    std::function<void*(uint32_t)> stringBufferFactory) const {
+  return createEncoding(pool, data, stringBufferFactory, options_);
+}
+
 std::unique_ptr<Encoding> EncodingFactory::create(
     velox::memory::MemoryPool& pool,
     std::string_view data,
     std::function<void*(uint32_t)> stringBufferFactory,
     const Encoding::Options& options) const {
-  return EncodingFactory{options}.create(
-      pool, data, std::move(stringBufferFactory));
+  return createEncoding(pool, data, stringBufferFactory, options);
 }
 
 std::string_view EncodingFactory::slice(
@@ -204,6 +271,26 @@ std::string_view EncodingFactory::slice(
     Buffer& buffer,
     const Encoding::Options& options) {
   return EncodingSliceFactory::slice(encoded, offset, length, buffer, options);
+}
+
+std::string_view EncodingFactory::slice(
+    std::string_view encoded,
+    uint32_t offset,
+    uint32_t length,
+    int64_t valueDelta,
+    Buffer& buffer,
+    const Encoding::Options& options) {
+  ScopedEncodingBuffer scopedBuffer{
+      &buffer.getMemoryPool(), options.encodingBufferPool};
+  const auto sliced =
+      slice(encoded, offset, length, scopedBuffer.get(), options);
+  const auto dataType = EncodingPrefix::dataType(encoded);
+  NIMBLE_RETURN_BY_INTEGER_DATA_TYPE_OR(
+      dataType,
+      T,
+      SliceEncoding<T>::wrap(
+          sliced, /*offset=*/0, length, buffer, valueDelta, options),
+      NIMBLE_FAIL("A value delta requires an integer stream: {}", dataType));
 }
 
 template <typename T>
@@ -306,31 +393,8 @@ std::string_view EncodingFactory::encode(
     }
     case EncodingType::SharedDictionary: {
       if constexpr (isSharedDictionaryType<T>()) {
-        const auto& sharedDictionaryInput = selection.sharedDictionaryInput();
-        NIMBLE_CHECK(
-            sharedDictionaryInput.has_value(),
-            "SharedDictionary encoding requires writer-provided dictionary "
-            "indices.");
-        NIMBLE_CHECK_EQ(
-            sharedDictionaryInput->indices.size(),
-            castedValues.size(),
-            "SharedDictionary index count differs from value count.");
-        EncodingSelectionPolicyCreator nestedPolicyCreator =
-            [&selection](DataType nestedDataType)
-            -> std::unique_ptr<EncodingSelectionPolicyBase> {
-          NIMBLE_CHECK_EQ(
-              nestedDataType,
-              DataType::Uint32,
-              "SharedDictionary index stream must use Uint32.");
-          return selection.template createNestedPolicy<uint32_t>(
-              EncodingType::SharedDictionary,
-              EncodingIdentifiers::SharedDictionary::Indices);
-        };
         return SharedDictionaryEncoding<T>::encode(
-            sharedDictionaryInput->indices,
-            nestedPolicyCreator,
-            buffer,
-            options);
+            selection, castedValues, buffer, options);
       }
       NIMBLE_INCOMPATIBLE_ENCODING(
           "SharedDictionary encoding only supports integer or string data "
@@ -388,6 +452,14 @@ std::string_view EncodingFactory::encode(
       NIMBLE_INCOMPATIBLE_ENCODING(
           "Fsst encoding should only be selected for string_view data types.");
     }
+    case EncodingType::MainlyInteger: {
+      if constexpr (std::is_same_v<T, std::string_view>) {
+        return MainlyIntegerEncoding::encode(
+            selection, castedValues, buffer, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "MainlyInteger encoding should only be selected for string_view data types.");
+    }
     case EncodingType::Delta: {
       if constexpr (isNumericType<physicalType>()) {
         return DeltaEncoding<T>::encode(
@@ -406,6 +478,33 @@ std::string_view EncodingFactory::encode(
           "DeltaBlock encoding only supports integral data types, got {}.",
           TypeTraits<T>::dataType);
     }
+    case EncodingType::EliasFano: {
+      if constexpr (isIntegralType<T>()) {
+        return EliasFanoEncoding<T>::encode(
+            selection, castedValues, buffer, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "EliasFano encoding only supports integral data types, got {}.",
+          TypeTraits<T>::dataType);
+    }
+    case EncodingType::PartitionedEliasFano: {
+      if constexpr (isIntegralType<T>()) {
+        return PartitionedEliasFanoEncoding<T>::encode(
+            selection, castedValues, buffer, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "PartitionedEliasFano encoding only supports integral data types, got {}.",
+          TypeTraits<T>::dataType);
+    }
+    case EncodingType::Sequence: {
+      if constexpr (isIntegralType<T>()) {
+        return SequenceEncoding<T>::encode(
+            selection, castedValues, buffer, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "Sequence encoding only supports integral data types, got {}.",
+          TypeTraits<T>::dataType);
+    }
     case EncodingType::ALP: {
       if constexpr (isFloatingPointType<T>()) {
         return ALPEncoding<T>::encode(selection, castedValues, buffer, options);
@@ -414,13 +513,30 @@ std::string_view EncodingFactory::encode(
           "ALP encoding should only be selected for float or double data types, got {}.",
           TypeTraits<T>::dataType);
     }
+    case EncodingType::ALPRD: {
+      if constexpr (isFloatingPointType<T>()) {
+        return ALPRDEncoding<T>::encode(
+            selection, castedValues, buffer, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "ALPRD encoding only supports float and double data types, got {}.",
+          TypeTraits<T>::dataType);
+    }
     case EncodingType::BlockBitPacking: {
       if constexpr (isNumericType<physicalType>()) {
-        return BlockBitPackingEncoding<T>::encode(
+        return deprecated::BlockBitPackingEncoding<T>::encode(
             selection, castedValues, buffer, options);
       }
       NIMBLE_INCOMPATIBLE_ENCODING(
           "BlockBitPacking encoding should not be selected for non-numeric data types.");
+    }
+    case EncodingType::BlockBitPackingV2: {
+      if constexpr (isNumericType<physicalType>()) {
+        return BlockBitPackingV2Encoding<T>::encode(
+            selection, castedValues, buffer, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "BlockBitPackingV2 encoding should not be selected for non-numeric data types.");
     }
     case EncodingType::PFOR: {
       if constexpr (isIntegralType<physicalType>()) {
@@ -438,6 +554,32 @@ std::string_view EncodingFactory::encode(
       }
       NIMBLE_INCOMPATIBLE_ENCODING(
           "SimdForBitpack encoding only supports integral data types, got {}.",
+          TypeTraits<T>::dataType);
+    }
+    // Reachable only when something names SubIntSplit explicitly, such as an
+    // encoding-layout replay or a benchmark. EncodingSizeEstimation has no
+    // SubIntSplit case, so estimateSize() returns nullopt for it and the
+    // selection policy skips it as incompatible -- default selection can never
+    // land here.
+    case EncodingType::SubIntSplit: {
+      if constexpr (
+          isNumericType<physicalType>() &&
+          (sizeof(physicalType) == 4 || sizeof(physicalType) == 8)) {
+        return SubIntSplitEncoding<T>::encode(
+            selection, castedValues, buffer, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "SubIntSplit encoding only supports 32- and 64-bit numeric data "
+          "types, got {}.",
+          TypeTraits<T>::dataType);
+    }
+    case EncodingType::Reversed: {
+      if constexpr (isIntegralType<T>()) {
+        return ReversedEncoding<T>::encode(
+            selection, castedValues, buffer, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "Reversed encoding only supports integral data types, got {}.",
           TypeTraits<T>::dataType);
     }
     case EncodingType::Huffman: {

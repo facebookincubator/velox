@@ -15,6 +15,7 @@
  */
 
 #include "velox/experimental/torchwave/Cat.h"
+#include "velox/experimental/torchwave/AllocGroup.h"
 #include "velox/experimental/torchwave/Compile.h"
 #include "velox/experimental/torchwave/KernelOperation.h"
 #include "velox/experimental/torchwave/Registry.h"
@@ -112,6 +113,29 @@ void normalizeConcatDim(NodeCP node, const ValueTypes& types) {
 // an unknown or too-large rank, a join axis outside the result, a dim that is
 // only known at run time, or operands of differing rank (torch's legacy
 // empty-operand cat).
+// Says once per node that a concat fell back to the eager op only because a
+// value's rank was never recorded. Unlike the other fallbacks this is not a
+// property of the graph -- ValueConstraint::rank defaults to -1, so a value
+// some rewrite created without setting it reads as "rank unknown" and takes
+// the whole concat off the fused path. It is a defect in whatever made the
+// value, so it is reported whether or not tracing is on.
+void warnUnknownRank(NodeCP node, nativert::ValueId valueId, const char* what) {
+  // NOLINTNEXTLINE(facebook-avoid-non-const-global-variables)
+  static thread_local std::unordered_set<NodeCP> warned;
+  if (!warned.insert(node).second) {
+    return;
+  }
+  std::cout << "  WARNING " << node->target() << " %"
+            << node->outputs()[0]->id() << " runs standalone because " << what
+            << " %" << valueId
+            << " has no recorded rank. This is a missing"
+               " types.constraints[id].rank on whatever created that value,"
+               " not a property of the graph: it costs the concat its fused"
+               " form, its allocation group and its parallel fill. Needs a"
+               " code fix."
+            << std::endl;
+}
+
 bool concatIsStandalone(NodeCP node, const ValueTypes& types) {
   const auto& inputs = node->inputs();
   if (inputs.empty() ||
@@ -128,6 +152,9 @@ bool concatIsStandalone(NodeCP node, const ValueTypes& types) {
   }
   auto spec = concatSpec(node, types);
   if (spec.outRank < 1 || spec.outRank > kMaxDims) {
+    if (spec.outRank < 0) {
+      warnUnknownRank(node, node->outputs()[0]->id(), "its own result");
+    }
     return true;
   }
   if (spec.dim < 0 || spec.dim >= spec.outRank) {
@@ -141,6 +168,9 @@ bool concatIsStandalone(NodeCP node, const ValueTypes& types) {
   }
   for (auto* element : elements) {
     if (types.rank(element) != elementRank) {
+      if (types.rank(element) < 0) {
+        warnUnknownRank(node, element->id(), "operand");
+      }
       return true;
     }
   }
@@ -197,143 +227,43 @@ bool hasShapeOnDeviceInChain(
   return false;
 }
 
-// The launch-time shape of one operand, coerced to 'rank' dimensions.
-std::vector<Dim> concatInputShape(
-    const ConcatInputInfo& info,
-    int8_t rank,
-    nativert::ExecutionFrame& frame,
-    const FormalToActual& map) {
-  std::vector<Dim> shape;
-  if (info.reserveShape) {
-    static const NodeMap emptyNodeMap;
-    auto shapes = info.reserveShape(nullptr, frame, map, nullptr, emptyNodeMap);
-    TORCH_CHECK(
-        !shapes.empty(), "reserveShape returned no shape for a concat operand");
-    shape = std::move(shapes[0]);
-  } else if (info.sizeExpr.op != SizeShortcut::kNone) {
-    shape = translateSizeExpr(info.sizeExpr, map).dims(&frame);
+// Returns true if any node in the producer chain of 'node' (stopping at
+// subgraphInputs) sizes a return with a reserve function whose answer cannot be
+// known before it runs. See ConcatInputInfo::hasReserveInChain. The walk stops
+// at subgraph inputs on purpose: an earlier kernel's output is in the frame by
+// the time the group is carved, however its shape was arrived at.
+//
+// A reserve that returns the shape of one of its inputs (ArgumentMeta::
+// shapeFromInput -- ones_like and the rest of the *_like factories, _to_copy,
+// cumsum) is not such a reserve: its answer is that input's extent, which the
+// recursion below reaches on its own. Treating it as opaque used to refuse the
+// whole concat, since one operand unmeasurable at every point leaves no point
+// where all of them are.
+bool hasReserveShapeInChain(
+    NodeCP node,
+    const std::unordered_set<ValueCP>& subgraphInputs,
+    std::unordered_set<NodeCP>& visited) {
+  if (!visited.insert(node).second) {
+    return false;
   }
-  if (shape.empty()) {
-    // No size expression resolved: the operand contributes nothing, as for the
-    // undefined tensor a zero-length cat operand arrives as.
-    return std::vector<Dim>(rank, 0);
-  }
-  auto shapeRank = static_cast<int8_t>(shape.size());
-  if (shapeRank == rank) {
-    return shape;
-  }
-  if (rank == 1) {
-    Dim numElements = 1;
-    for (auto extent : shape) {
-      numElements *= extent;
+  auto* meta = Registry::metadata(node->target());
+  if (meta) {
+    for (const auto& rm : meta->returnMeta) {
+      if (rm.reserve != nullptr && rm.shapeFromInput < 0) {
+        return true;
+      }
     }
-    return {numElements};
   }
-  TORCH_CHECK(
-      shapeRank < rank,
-      "Concat operand %",
-      info.valueId,
-      " resolved to a rank-",
-      static_cast<int>(shapeRank),
-      " shape, expected rank ",
-      static_cast<int>(rank));
-  // A broadcast size expression drops leading 1-dims; restore them.
-  shape.insert(shape.begin(), rank - shapeRank, 1);
-  return shape;
-}
-
-// Computes the operand shapes, allocates or resizes the concat output, and
-// hands every operand this kernel computes a view of the output region it
-// occupies, so the producing expression writes its result in place. Operands
-// the kernel copies (boundary inputs and views) get no view; __concatCopy moves
-// them at kernel time.
-std::vector<std::vector<Dim>> reserveConcatOutput(
-    const std::vector<ConcatInputInfo>& inputInfos,
-    const ConcatSpec& spec,
-    nativert::ValueId concatFormalId,
-    c10::ScalarType dtype,
-    nativert::ExecutionFrame& frame,
-    const FormalToActual& map) {
-  const auto elementRank = spec.elementRank();
-  std::vector<std::vector<Dim>> shapes;
-  shapes.reserve(inputInfos.size());
-  for (const auto& info : inputInfos) {
-    shapes.push_back(concatInputShape(info, elementRank, frame, map));
-  }
-  auto outShape = concatResultShape(spec, shapes);
-
-  auto concatActualId = concatFormalId;
-  if (auto it = map.find(concatFormalId); it != map.end()) {
-    concatActualId = it->second;
-  }
-  const std::vector<int64_t> outSizes(outShape.begin(), outShape.end());
-  auto& existing = frame.getIValue(concatActualId);
-  at::Tensor concatTensor;
-  if (existing.isTensor() && existing.toTensor().is_cuda() &&
-      (existing.toTensor().sizes() == c10::IntArrayRef(outSizes) ||
-       existing.toTensor().storage().use_count() == 1)) {
-    concatTensor = existing.toTensor();
-    if (concatTensor.sizes() != c10::IntArrayRef(outSizes)) {
-      concatTensor.resize_(outSizes);
-    }
-  } else {
-    // Either there is nothing to keep, or the result is a different shape than
-    // the tensor already there AND something else holds its storage -- views of
-    // it a concat allocation group carved for the operands, which resize_ would
-    // reallocate out from under. Those views stay valid on their own reference,
-    // so starting again leaves the operands to be copied in rather than losing
-    // what they wrote.
-    concatTensor =
-        at::empty(outSizes, at::TensorOptions().dtype(dtype).device(at::kCUDA));
-    frame.setIValue(concatActualId, concatTensor);
-  }
-
-  bool canComputeOffset = true;
-  int64_t offset = 0;
-  for (size_t i = 0; i < inputInfos.size(); ++i) {
-    // 'shapes' is filled one entry per inputInfos above, so .at(i) is in range;
-    // spelled as a checked access so the invariant is enforced rather than
-    // assumed.
-    const int64_t extent =
-        spec.isStack ? 1 : static_cast<int64_t>(shapes.at(i).at(spec.dim));
-    if (inputInfos[i].isSubgraphInput || inputInfos[i].isView) {
-      offset += extent;
+  for (const auto& input : node->inputs()) {
+    if (subgraphInputs.count(input.value)) {
       continue;
     }
-    auto inputActualId = inputInfos[i].valueId;
-    if (auto it = map.find(inputInfos[i].valueId); it != map.end()) {
-      inputActualId = it->second;
-    }
-    // An earlier operand whose length the kernel itself computes leaves this
-    // one's offset unknown on the host; the kernel then patches the view's base
-    // (see the view fixup in concatSpecialForm). Only a 1-d cat gets here -- a
-    // wider concat keeps device-sized operands out of its kernel entirely.
-    const bool pending = !canComputeOffset || inputInfos[i].hasShapeOnDevice;
-    // A cat operand spans 'extent' positions along the join axis; a stack
-    // operand occupies the single position 'i', which drops that axis.
-    const int64_t start =
-        spec.isStack ? static_cast<int64_t>(i) : (pending ? 0 : offset);
-    auto view = concatOperandView(concatTensor, spec, start, extent);
-    if (WaveConfig::get().trace & WaveConfig::kTensors) {
-      std::cout << "  concat view v" << inputActualId << " of v"
-                << concatActualId << " dim=" << spec.dim << " offset=";
-      if (pending) {
-        std::cout << "pending";
-      } else {
-        std::cout << offset;
-      }
-      std::cout << " size=" << extent << " " << traceIValue(c10::IValue(view))
-                << std::endl;
-    }
-    frame.setIValue(inputActualId, std::move(view));
-    if (pending) {
-      canComputeOffset = false;
-    } else {
-      offset += extent;
+    auto* producer = input.value->producer();
+    if (producer && hasReserveShapeInChain(producer, subgraphInputs, visited)) {
+      return true;
     }
   }
-
-  return {std::move(outShape)};
+  return false;
 }
 
 void concatSetOutputs(
@@ -359,15 +289,44 @@ void concatSetOutputs(
 
   std::vector<ConcatInputInfo> inputInfos;
   inputInfos.reserve(elements.size());
-  for (auto* elem : elements) {
+  auto* compileCtx = waveGraph()->compileCtx();
+  for (size_t elemIdx = 0; elemIdx < elements.size(); ++elemIdx) {
+    auto* elem = elements[elemIdx];
+    // Whether this operand writes its own band, as placement decided it. The
+    // allocation group applies this rather than deciding again, which is what
+    // keeps the copy and the carve from both claiming the same band.
+    const auto* carveDecision = compileCtx != nullptr
+        ? compileCtx->concatCarve(node, static_cast<int32_t>(elemIdx))
+        : nullptr;
+    const bool carve = carveDecision != nullptr && carveDecision->groupCarves;
+    std::string carveReason =
+        carveDecision != nullptr ? carveDecision->reason : std::string{};
+    // Placement resolved the operand through list plumbing to the value a
+    // launch writes; the group binds the band to that one. Decided there
+    // because only the main graph has the plumbing -- a subgraph copy of the
+    // operand has no producer to walk back through.
+    const auto writerId =
+        carveDecision != nullptr ? carveDecision->writerId : -1;
     if (subgraphInputs.count(elem)) {
       SizeExpr sizeExpr;
       sizeExpr.op = SizeShortcut::kMax;
       sizeExpr.values.push_back(elem->id());
+      // Placement gives an operand no launch here writes a copy of its own.
+      // Recording where that copy lands is what lets the concat layout bind
+      // it to the band, and tells the kernel below not to move the operand.
+      const auto copyDest = compileCtx != nullptr
+          ? compileCtx->concatCopyDest(
+                compileCtx->originalFromVariant(node),
+                static_cast<int32_t>(elemIdx))
+          : -1;
       inputInfos.push_back(
           {.valueId = elem->id(),
+           .writerId = writerId,
            .sizeExpr = std::move(sizeExpr),
-           .isSubgraphInput = true});
+           .isSubgraphInput = true,
+           .copyDestId = copyDest,
+           .carve = carve,
+           .carveReason = std::move(carveReason)});
       continue;
     }
     int32_t descIdx = -1;
@@ -391,6 +350,13 @@ void concatSetOutputs(
           hasShapeOnDeviceInChain(elem->producer(), subgraphInputs, visited);
     }
 
+    std::unordered_set<NodeCP> reserveVisited;
+    bool hasReserveInChain = false;
+    if (elem->producer() != nullptr) {
+      hasReserveInChain = hasReserveShapeInChain(
+          elem->producer(), subgraphInputs, reserveVisited);
+    }
+
     bool elemIsView = desc.viewNode != nullptr;
     if (!elemIsView && elem->producer()) {
       auto* producerMeta = Registry::metadata(elem->producer()->target());
@@ -403,26 +369,18 @@ void concatSetOutputs(
       inputSizeExpr.op = SizeShortcut::kMax;
       inputSizeExpr.values.push_back(elem->id());
     }
-    OutputReserveFunc catReserve;
-    if (desc.reserveShape) {
-      auto inner = desc.reserveShape;
-      catReserve = [inner](
-                       NodeCP /*unused*/,
-                       nativert::ExecutionFrame& frame,
-                       const FormalToActual& map,
-                       NodeCP /*originalFormalNode*/,
-                       const NodeMap& nodeMap) {
-        return inner(frame, map, nodeMap);
-      };
-    }
     inputInfos.push_back(
         {.valueId = elem->id(),
+         .writerId = writerId,
          .sizeExpr = std::move(inputSizeExpr),
-         .reserveShape = std::move(catReserve),
+         .hasReserve = desc.reserveFn != nullptr,
          .hasShapeOnDevice = hasSod,
+         .hasReserveInChain = hasReserveInChain,
          .mayWriteStrided = producerMayWriteStrided(elem),
          .isSubgraphInput = false,
-         .isView = elemIsView});
+         .isView = elemIsView,
+         .carve = carve,
+         .carveReason = std::move(carveReason)});
   }
 
   // Create the concat output desc.
@@ -477,23 +435,18 @@ void concatSetOutputs(
   // it and can then place the whole result before any operand is produced. The
   // reserve below is one of its two readers, so the two cannot describe
   // different operands.
+  const auto* layoutPoint =
+      compileCtx != nullptr ? compileCtx->concatLayoutPoint(node) : nullptr;
   auto layout = std::make_shared<ConcatLayout>(ConcatLayout{
       .spec = spec,
       .dtype = dtype,
       .inputs = std::move(inputInfos),
       .outputFormalId = concatFormalId,
       .originalNode = originalNode,
-      .types = valueTypes});
+      .types = valueTypes,
+      .layoutNode = layoutPoint != nullptr ? layoutPoint->node : -1,
+      .layoutStep = layoutPoint != nullptr ? layoutPoint->step : -1});
 
-  concatDesc.reserveShape =
-      [layout, concatFormalId](
-          nativert::ExecutionFrame& frame,
-          const FormalToActual& map,
-          const NodeMap& nodeMap) -> std::vector<std::vector<Dim>> {
-    auto [actualSpec, actualDtype] = layout->resolve(nodeMap);
-    return reserveConcatOutput(
-        layout->inputs, actualSpec, concatFormalId, actualDtype, frame, map);
-  };
   concatDesc.concatLayout = std::move(layout);
 
   addOrUpdateOutput(
@@ -553,107 +506,56 @@ NodeCP FOLLY_NULLABLE isExclusiveSumPattern(NodeCP node) {
 // producer only makes a view, has no write of its own to redirect; a value of
 // another dtype cannot be written through a view that would have to convert it;
 // and a pitched band needs a producer that indexes its output through strides.
-bool concatOperandNeedsCopy(
-    ValueCP operand,
-    int64_t dim,
-    c10::ScalarType resultDtype,
-    const ValueTypes& types) {
-  auto* producer = operand->producer();
-  if (producer == nullptr) {
-    return true;
+
+// Whether cat([operand]) can be replaced by 'operand': the cat only copies
+// it. The copy stays when either side is written in place later, when the
+// result would alias a graph input, or when both would be the same graph
+// output twice.
+bool isRedundantCat(NodeCP node, ValueCP operand, const ValueTypes& types) {
+  auto writtenInPlace = [](ValueCP value) {
+    for (const auto* user : value->users()) {
+      const auto target = user->target();
+      if (target.find("_.") != std::string_view::npos ||
+          target.ends_with("_")) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto isGraphOutput = [&](ValueCP value) {
+    const auto id = value->id();
+    return id >= 0 && static_cast<size_t>(id) < types.constraints.size() &&
+        types.constraints[id].graphOutput;
+  };
+  const auto* result = node->outputs()[0];
+  const auto* producer = operand->producer();
+  const bool fromInput = producer == nullptr ||
+      producer->target() == "prim.Input" ||
+      producer->target() == "tw.placeholder";
+  if (writtenInPlace(operand) || writtenInPlace(result)) {
+    return false;
   }
-  const auto* producerMeta = Registry::metadata(producer->target());
-  if (producerMeta == nullptr || producerMeta->isView()) {
-    return true;
-  }
-  // An operand whose extent is settled on device must not be copied. A clone of
-  // it reserves a static shape, which launders the shapeSetOnDevice marking the
-  // group relies on to refuse a layout it cannot compute: the host would then
-  // lay the result out from a stale extent and the regions would overlap, so
-  // one operand's write lands inside another's. Left uncopied, the concat
-  // refuses the group instead, which is merely slower.
-  for (const auto& returnMeta : producerMeta->returnMeta) {
-    if (returnMeta.shapeSetOnDevice) {
+  // A view may be strided where the cat's result is dense.
+  if (producer != nullptr) {
+    const auto* metadata = Registry::metadata(producer->target());
+    if (metadata != nullptr && metadata->isView()) {
       return false;
     }
   }
+  if (isGraphOutput(result) && (fromInput || isGraphOutput(operand))) {
+    return false;
+  }
   const auto operandId = operand->id();
-  if (operandId >= 0 && static_cast<size_t>(operandId) < types.types.size() &&
-      types.types[operandId] &&
-      types.types[operandId]->dtype() != resultDtype) {
-    return true;
-  }
-  return dim != 0 && !producerMayWriteStrided(operand);
-}
-
-// Gives every operand that cannot fill its own region of the result a clone of
-// its own to fill it with. The clone is a value a kernel writes, so the
-// allocation group carves it into the region and the ordinary machinery makes
-// it an op of its own, sized by that operand and scheduled beside the rest.
-// Without this the concat's kernel would walk those operands one after another
-// through a running offset, which is the serialization a wide concat must not
-// have. Every occurrence gets its own clone, which also settles cat([x, y, x]):
-// the two regions are filled by two different values.
-void insertConcatOperandCopies(
-    NodeCP node,
-    ValueTypes& types,
-    WaveGraph& waveGraph) {
-  if (!WaveConfig::get().parallelConcatFill) {
-    return;
-  }
-  auto* listValue = node->inputs()[0].value;
-  auto* listPack = listValue->producer();
-  if (listPack == nullptr || listPack->target() != "prim.ListPack" ||
-      listPack->inputs().size() <= 2) {
-    return;
-  }
-  const auto resultId = node->outputs()[0]->id();
-  if (resultId < 0 || static_cast<size_t>(resultId) >= types.types.size() ||
-      !types.types[resultId]) {
-    return;
-  }
-  const auto resultDtype = types.types[resultId]->dtype();
-  const int64_t dim = concatDimAttribute(node);
-
-  auto* graph = waveGraph.graph();
-  auto* mutableListPack = const_cast<nativert::Node*>(listPack);
-  auto& inputs = mutableListPack->inputs();
-
-  // Collected first: rewiring every occurrence of a value before dropping the
-  // user record keeps the two consistent, since eraseUser removes the node from
-  // the list outright rather than one use of it.
-  std::vector<ValueCP> toCopy;
-  for (const auto& input : inputs) {
-    auto* operand = input.value;
-    if (std::find(toCopy.begin(), toCopy.end(), operand) != toCopy.end()) {
-      continue;
-    }
-    if (concatOperandNeedsCopy(operand, dim, resultDtype, types)) {
-      toCopy.push_back(operand);
-    }
-  }
-
-  for (auto* operand : toCopy) {
-    for (auto& input : inputs) {
-      if (input.value != operand) {
-        continue;
-      }
-      auto* clone = graph->createNode(
-          "torch.ops.aten.clone.default",
-          {{"self", const_cast<nativert::Value*>(operand)}});
-      graph->insertBefore(clone, mutableListPack);
-      auto* copied = waveGraph.newTensorValue(clone, "cat_copy", resultDtype);
-      input.value = copied;
-      copied->addUser(mutableListPack);
-    }
-    const_cast<nativert::Value*>(operand)->eraseUser(mutableListPack);
-  }
+  const auto resultId = result->id();
+  return operandId >= 0 && resultId >= 0 &&
+      static_cast<size_t>(std::max(operandId, resultId)) < types.types.size() &&
+      types.types[operandId] != nullptr && types.types[resultId] != nullptr &&
+      types.types[operandId]->dtype() == types.types[resultId]->dtype();
 }
 
 std::vector<std::pair<ValueCP, ValueCP>>
 concatMaybeReplace(NodeCP node, ValueTypes& types, WaveGraph& waveGraph) {
   normalizeConcatDim(node, types);
-  insertConcatOperandCopies(node, types, waveGraph);
   if (node->target() == kStackTarget) {
     return {};
   }
@@ -703,10 +605,19 @@ concatMaybeReplace(NodeCP node, ValueTypes& types, WaveGraph& waveGraph) {
     graph->insertBefore(exclusiveSum, const_cast<nativert::Node*>(node));
     auto* newOutput =
         waveGraph.newTensorValue(exclusiveSum, "exclusive_sum", dtype);
+    // newTensorValue records a dtype and no shape. The guard above established
+    // the input is rank 1 and the prefix sum has its shape, so the rank is
+    // known here and has to be written down: left at the -1 default it reads
+    // as "rank unknown" wherever this feeds a concat, which sends that concat
+    // to the eager op.
+    types.constraints.at(newOutput->id()).rank = 1;
     return {{node->outputs()[0], newOutput}};
   }
 
   auto elements = node->inputs()[0].value->getListElements();
+  if (elements.size() == 1 && isRedundantCat(node, elements[0], types)) {
+    return {{node->outputs()[0], elements[0]}};
+  }
   bool hasNestedCat = false;
   for (auto* elem : elements) {
     auto* producer = elem->producer();
@@ -743,6 +654,13 @@ concatMaybeReplace(NodeCP node, ValueTypes& types, WaveGraph& waveGraph) {
   newCat->addAttribute({"dim", dim});
   graph->insertBefore(newCat, const_cast<nativert::Node*>(node));
   auto* newOutput = waveGraph.newTensorValue(newCat, "cat_result", dtype);
+  // Flattening joins the same values on the same axis, so the result has the
+  // rank of the concat being replaced. Without carrying it over the new concat
+  // disqualifies ITSELF: concatIsStandalone reads the result's rank, finds the
+  // -1 default and falls back to the eager op -- so widening a nested concat,
+  // which is done to make it worth carving, would instead cost it the fused
+  // path entirely.
+  types.constraints.at(newOutput->id()).rank = types.rank(node->outputs()[0]);
 
   return {{node->outputs()[0], newOutput}};
 }
@@ -764,7 +682,7 @@ void concatSpecialForm(
 
   // The destination type is the result's, not the first operand's: torch
   // promotes a mixed-dtype concat, and __concatCopy value-converts each element
-  // into the buffer reserveConcatOutput allocated with that dtype.
+  // into the buffer the concat layout allocated with that dtype.
   auto outputId = concatOutput->id();
   TORCH_CHECK(
       outputId >= 0 && static_cast<size_t>(outputId) < types.types.size() &&
@@ -794,6 +712,7 @@ void concatSpecialForm(
   }
 
   auto& op = *ctx->generatingOp();
+  const bool parallelFill = concatFillsInParallel(node, types);
 
   bool needsViewFixup = false;
   // int64_t: the accumulator sums the operands' join-axis extents, which for a
@@ -826,7 +745,35 @@ void concatSpecialForm(
     bool isSubgraphInput = !producer || ctx->generatingOp()->isInput(elem);
     bool producerIsView = producerMeta && producerMeta->isView();
     bool isCopyInput = isSubgraphInput || producerIsView;
-    if (isCopyInput) {
+    // An operand an op of its own copies into its band needs nothing emitted
+    // here. That is what takes the chain out of a wide concat's kernel: with
+    // every operand either written in place or copied by its own launch, no
+    // element reaches the accumulator. The rest of the iteration still runs --
+    // 'accumulate' sums the extents of ALL preceding operands, copied or not,
+    // so the offsets of any that remain stay right.
+    const bool copiedByOwnOp =
+        ctx->concatOperandIsCopied(node, static_cast<int32_t>(i));
+    // An operand the allocation group carves was written into its band by its
+    // own launch before this kernel runs. For a concat of more than two
+    // operands the group pass applies placement's carve or fails the build, so
+    // there is no fallback to copy for. A narrower concat forms no group, and
+    // the copy below finds its source already in place only by chance.
+    const auto* carve = ctx->concatCarve(node, static_cast<int32_t>(i));
+    const bool carved = parallelFill && carve != nullptr && carve->groupCarves;
+    if (copiedByOwnOp || carved) {
+      // Nothing to emit.
+    } else if (isCopyInput) {
+      TORCH_CHECK(
+          !parallelFill,
+          node->target(),
+          " of ",
+          elements.size(),
+          " operands would copy operand ",
+          i,
+          " (%",
+          elem->id(),
+          ") in its own kernel. Placement gives every operand of a concat "
+          "this wide a band of its own or a copy op of its own.");
       // A view element (e.g. slice(cumsum(...)) in an exclusive-prefix
       // cat([zeros, cumsum[:-1]])) is metadata-only, but its producer chain
       // holds interior fused compute that must still run -- otherwise the copy
@@ -836,6 +783,13 @@ void concatSpecialForm(
       if (producerIsView && !isSubgraphInput && !ctx->isPlaced(producer)) {
         auto viewSpecs = outputSpecs(producer);
         ctx->fusedCode(producer, viewSpecs);
+      }
+      // The copy partitions by source index, but the operand's producer in
+      // this kernel need not have written it that way: a scatter writes any
+      // destination, so the elements of one block's copy range come from all
+      // blocks of the scatter.
+      if (ctx->valueNeedsBarrier(elem, node)) {
+        ctx->emitBarrier();
       }
       std::string offsetExpr;
       if (spec.isStack) {
@@ -922,6 +876,114 @@ void concatSpecialForm(
 
 } // namespace
 
+std::vector<Dim> coerceConcatShape(
+    const ConcatInputInfo& info,
+    std::vector<Dim> shape,
+    int8_t rank) {
+  if (shape.empty()) {
+    // No size expression resolved: the operand contributes nothing, as for the
+    // undefined tensor a zero-length cat operand arrives as.
+    return std::vector<Dim>(rank, 0);
+  }
+  auto shapeRank = static_cast<int8_t>(shape.size());
+  if (shapeRank == rank) {
+    return shape;
+  }
+  if (rank == 1) {
+    Dim numElements = 1;
+    for (auto extent : shape) {
+      numElements *= extent;
+    }
+    return {numElements};
+  }
+  TORCH_CHECK(
+      shapeRank < rank,
+      "Concat operand %",
+      info.valueId,
+      " resolved to a rank-",
+      static_cast<int>(shapeRank),
+      " shape, expected rank ",
+      static_cast<int>(rank));
+  // A broadcast size expression drops leading 1-dims; restore them.
+  shape.insert(shape.begin(), rank - shapeRank, 1);
+  return shape;
+}
+
+const char* concatCopyCauseText(ConcatCopyCause cause) {
+  switch (cause) {
+    case ConcatCopyCause::kNone:
+      return "";
+    case ConcatCopyCause::kNoProducer:
+      return "it has no producer";
+    case ConcatCopyCause::kNoMetadata:
+      return "its producer has no metadata";
+    case ConcatCopyCause::kView:
+      return "its producer only makes a view";
+    case ConcatCopyCause::kShapeOnDevice:
+      return "its extent is settled on device";
+    case ConcatCopyCause::kDtype:
+      return "the concat promotes its dtype";
+    case ConcatCopyCause::kPitchedBand:
+      return "the band is pitched and its producer indexes linearly";
+  }
+  return "";
+}
+
+ConcatCopyCause concatOperandCopyCause(
+    ValueCP operand,
+    int64_t dim,
+    c10::ScalarType resultDtype,
+    const ValueTypes& types) {
+  auto* producer = operand->producer();
+  if (producer == nullptr) {
+    return ConcatCopyCause::kNoProducer;
+  }
+  const auto* producerMeta = Registry::metadata(producer->target());
+  if (producerMeta == nullptr) {
+    return ConcatCopyCause::kNoMetadata;
+  }
+  if (producerMeta->isView()) {
+    return ConcatCopyCause::kView;
+  }
+  // An operand whose extent the device settles is always copied. The concat's
+  // own size is not known until that extent has been read back, so such an
+  // operand is necessarily materialized before the result exists -- there is no
+  // band to give its producer, exactly as for a value the graph handed us. Once
+  // the extent is back the layout can be computed, the operand's region is
+  // known, and a copy fills it like any other.
+  //
+  // This used to refuse the copy. That was right when the copy replaced the
+  // operand in the concat's list: the copy reserves a static shape, which
+  // laundered the shapeSetOnDevice marking the layout depends on, so the host
+  // laid the result out from a stale extent and the regions overlapped. The
+  // copy is a node beside the concat now and the list still names the operand,
+  // so the marking survives and the layout still measures the real extent.
+  for (const auto& returnMeta : producerMeta->returnMeta) {
+    if (returnMeta.shapeSetOnDevice) {
+      return ConcatCopyCause::kShapeOnDevice;
+    }
+  }
+  const auto operandId = operand->id();
+  if (operandId >= 0 && static_cast<size_t>(operandId) < types.types.size() &&
+      types.types[operandId] &&
+      types.types[operandId]->dtype() != resultDtype) {
+    return ConcatCopyCause::kDtype;
+  }
+  if (dim != 0 && !producerMayWriteStrided(operand)) {
+    return ConcatCopyCause::kPitchedBand;
+  }
+  return ConcatCopyCause::kNone;
+}
+
+bool concatOperandNeedsCopy(
+    ValueCP operand,
+    int64_t dim,
+    c10::ScalarType resultDtype,
+    const ValueTypes& types) {
+  return concatOperandCopyCause(operand, dim, resultDtype, types) !=
+      ConcatCopyCause::kNone;
+}
+
 std::vector<Dim> concatResultShape(
     const ConcatSpec& spec,
     const std::vector<std::vector<Dim>>& operandShapes) {
@@ -1001,7 +1063,11 @@ bool concatNeedsHostShapes(NodeCP node, const ValueTypes& types) {
 }
 
 bool concatFillsInParallel(NodeCP node, const ValueTypes& types) {
-  if (!WaveConfig::get().parallelConcatFill) {
+  // The copies write bands of the result, and the result is the concat
+  // allocation group's: it is the group that allocates it early enough to hand
+  // each operand its region before the copy runs. Without the group there is
+  // no band to write, so the operands stay on the concat's own fill.
+  if (!allocGroupEnabled()) {
     return false;
   }
   if (node->target() != kCatTarget && node->target() != kStackTarget) {
@@ -1050,6 +1116,20 @@ void registerConcatMetadata() {
       .setOutputs(concatSetOutputs)
       .specialForm(concatSpecialForm)
       .registerOp();
+}
+
+std::vector<SizeExpr> translateConcatSizeExprs(
+    const ConcatLayout& layout,
+    const FormalToActual& map) {
+  std::vector<SizeExpr> result;
+  result.reserve(layout.inputs.size());
+  for (const auto& info : layout.inputs) {
+    result.push_back(
+        info.sizeExpr.op != SizeShortcut::kNone
+            ? translateSizeExpr(info.sizeExpr, map)
+            : SizeExpr{});
+  }
+  return result;
 }
 
 } // namespace torch::wave

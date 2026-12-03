@@ -82,6 +82,40 @@ __device__ void __copy(Tensor* source, T* dest, BlockInfo& block) {
   }
 }
 
+// __copy into a destination that may be strided. A concat hands an operand the
+// band of the result it occupies, and off the outermost axis that band is
+// pitched rather than a contiguous run, so the element the source holds at i
+// does not land at dest[i]. Both sides are decomposed independently: the source
+// is read at its own layout, as __copy already does, and the destination is
+// written through its strides. The contiguous case keeps the plain indexing --
+// indexToOffset returns i for a contiguous tensor, but only after the address
+// arithmetic, and this is the loop every wide cat's copies run.
+template <typename T>
+__device__ void __copyStrided(Tensor* source, Tensor* dest, BlockInfo& block) {
+  if (source->storage == nullptr) {
+    return;
+  }
+  auto n = source->numEl;
+  uint32_t start = block.blockInOp * blockDim.x + threadIdx.x;
+  uint32_t stride = block.numBlocksInOp * blockDim.x;
+  auto* out = storage<T>(dest);
+  if (dest->contiguous) {
+    __copy<T>(source, out, block);
+    return;
+  }
+  if (source->contiguous) {
+    auto* src = storage<T>(source);
+    for (uint32_t i = start; i < n; i += stride) {
+      out[dest->indexToOffset(i)] = src[i];
+    }
+  } else {
+    for (uint32_t i = start; i < n; i += stride) {
+      out[dest->indexToOffset(i)] =
+          storage<T>(source)[source->indexToOffset(i)];
+    }
+  }
+}
+
 // Like __copy, but value-converts each element from SrcT to DstT (e.g. a cat of
 // mixed dtypes, where torch promotes an int64 element into a float output).
 template <typename SrcT, typename DstT>
@@ -200,28 +234,58 @@ struct Int32X32 {
 
 // Thread 0 loads BlockInfo from params (inlined in TorchWaveParams or from a
 // separate device allocation) into shared memory; all threads sync before use.
-// LEAVE records timing into the per-block DebugInfo.
-#define ENTRY                                                                  \
-  __shared__ BlockInfo blockInfo;                                              \
-  if (threadIdx.x == 0) {                                                      \
-    blockInfo =                                                                \
-        params.info ? params.info[blockIdx.x] : params.inlineInfo[blockIdx.x]; \
-    blockInfo.debugInfo =                                                      \
-        params.debugInfo ? &params.debugInfo[blockIdx.x] : nullptr;            \
-    blockInfo.barrierClocks = 0;                                               \
-    if (blockInfo.debugInfo && blockInfo.op != kDebugNoOp) {                   \
-      blockInfo.start = clock64();                                             \
-      memset(blockInfo.debugInfo, 0, sizeof(DebugInfo));                       \
-    }                                                                          \
-  }                                                                            \
-  __syncthreads();
+// The block returns first if an earlier step failed or this one did: the
+// failure word is constant during a launch, so all blocks of an op agree.
+// LEAVE records the block's timing in params.clocks and params.barrierClocks,
+// and counts the block in params.errorCount when it recorded an error in its
+// DebugInfo. A kDebugNoOp block records its time, so that every block of a
+// timed launch has a clock word, but leaves its DebugInfo alone.
+#define ENTRY                                                         \
+  __shared__ BlockState blockInfo;                                    \
+  __shared__ bool stepFailed;                                         \
+  if (threadIdx.x == 0) {                                             \
+    stepFailed = params.failure &&                                    \
+        *reinterpret_cast<const volatile int32_t*>(params.failure) <= \
+            params.stepOrdinal;                                       \
+    if (stepFailed) {                                                 \
+      if (params.debugInfo) {                                         \
+        memset(&params.debugInfo[blockIdx.x], 0, sizeof(DebugInfo));  \
+      }                                                               \
+    } else {                                                          \
+      static_cast<BlockInfo&>(blockInfo) = params.info                \
+          ? params.info[blockIdx.x]                                   \
+          : params.inlineInfo[blockIdx.x];                            \
+      blockInfo.failure = params.failure;                             \
+      blockInfo.stepOrdinal = params.stepOrdinal;                     \
+      blockInfo.debugInfo =                                           \
+          params.debugInfo ? &params.debugInfo[blockIdx.x] : nullptr; \
+      blockInfo.barrierClocks = 0;                                    \
+      blockInfo.start = clock64();                                    \
+      if (blockInfo.debugInfo && blockInfo.op != kDebugNoOp) {        \
+        memset(blockInfo.debugInfo, 0, sizeof(DebugInfo));            \
+      }                                                               \
+    }                                                                 \
+  }                                                                   \
+  __syncthreads();                                                    \
+  if (stepFailed) {                                                   \
+    return;                                                           \
+  }
 
 #define LEAVE()                                                                \
   __syncthreads();                                                             \
-  if (threadIdx.x == 0 && blockInfo.debugInfo && blockInfo.op != kDebugNoOp) { \
-    blockInfo.debugInfo->clocks = clock64() - blockInfo.start;                 \
-    blockInfo.debugInfo->barrierClocks = blockInfo.barrierClocks;              \
-    blockInfo.debugInfo->op = blockInfo.op;                                    \
+  if (threadIdx.x == 0) {                                                      \
+    if (params.clocks) {                                                       \
+      params.clocks[blockIdx.x] = clock64() - blockInfo.start;                 \
+      params.barrierClocks[blockIdx.x] = blockInfo.barrierClocks;              \
+    }                                                                          \
+    if (blockInfo.debugInfo && blockInfo.op != kDebugNoOp) {                   \
+      blockInfo.debugInfo->op = blockInfo.op;                                  \
+      if (params.errorCount &&                                                 \
+          (blockInfo.debugInfo->line != 0 ||                                   \
+           *reinterpret_cast<const int64_t*>(blockInfo.debugInfo->message))) { \
+        atomicAdd(params.errorCount, 1ULL);                                    \
+      }                                                                        \
+    }                                                                          \
   }
 
 #define SET_MSG(info, str)                                   \
@@ -294,10 +358,92 @@ __device__ inline void opBarrier(BlockInfo& info, int32_t counterOffset) {
   __threadfence();
 }
 
-// Copies all elements from source to dest using grid-strided loop.
+// Copies all elements from source to dest using grid-strided loop. Goes through
+// the destination's strides, so a clone may be handed a pitched band of a
+// concat result to fill rather than a buffer of its own.
 template <typename T>
 __device__ void __copyTensor(Tensor* source, Tensor* dest, BlockInfo& block) {
-  __copy<T>(source, storage<T>(dest), block);
+  __copyStrided<T>(source, dest, block);
+}
+
+// A 32x32 tile of elements of up to 8 bytes, each row padded by one element so
+// that reading a column touches 32 different banks.
+struct TransposeTile {
+  static constexpr int32_t kSize = 32;
+  int64_t data[kSize * (kSize + 1)];
+};
+
+// Copies a 2D 'source' whose rows are not unit-stride into the dense 'dest'
+// through shared-memory tiles, as aten's transpose copy does. A tile is read
+// with the lanes walking the rows, where a transposed source has unit stride,
+// and written with the lanes walking the columns, so both global accesses
+// coalesce.
+template <typename T>
+__device__ void __transposeCopy(
+    Tensor* source,
+    Tensor* dest,
+    TransposeTile& tile,
+    BlockInfo& block) {
+  constexpr int32_t kSize = TransposeTile::kSize;
+  auto* rowsOf = reinterpret_cast<T(*)[kSize + 1]>(tile.data);
+  const int64_t numRows = source->dims[0];
+  const int64_t numCols = source->dims[1];
+  const int64_t rowStride = source->strides[0];
+  const int64_t colStride = source->strides[1];
+  const T* in = storage<T>(source);
+  T* out = storage<T>(dest);
+  const int64_t tileCols = (numCols + kSize - 1) / kSize;
+  const int64_t numTiles = (numRows + kSize - 1) / kSize * tileCols;
+  const auto lane = threadIdx.x % kSize;
+  const auto firstLine = threadIdx.x / kSize;
+  const auto numLines = blockDim.x / kSize;
+  for (int64_t t = block.blockInOp; t < numTiles; t += block.numBlocksInOp) {
+    const int64_t row0 = t / tileCols * kSize;
+    const int64_t col0 = t % tileCols * kSize;
+    for (int32_t c = firstLine; c < kSize; c += numLines) {
+      const int64_t row = row0 + lane;
+      const int64_t col = col0 + c;
+      if (row < numRows && col < numCols) {
+        rowsOf[c][lane] = in[row * rowStride + col * colStride];
+      }
+    }
+    __syncthreads();
+    for (int32_t r = firstLine; r < kSize; r += numLines) {
+      const int64_t row = row0 + r;
+      const int64_t col = col0 + lane;
+      if (row < numRows && col < numCols) {
+        out[row * numCols + col] = rowsOf[lane][r];
+      }
+    }
+    __syncthreads();
+  }
+}
+
+// Copy of 'source' into 'dest' for aten.contiguous and aten.clone. With
+// 'kTile', a 2D source that is not contiguous at run time and has non-unit row
+// stride is transposed through a tile in the kernel's dynamic shared memory,
+// which the launch provides only for such nodes; any other source is copied
+// element by element through both tensors' strides.
+template <typename T, bool kTile>
+__device__ void tw_contiguous(Tensor* source, Tensor* dest, BlockInfo& block) {
+  if (source->storage == nullptr) {
+    return;
+  }
+  if constexpr (kTile) {
+    if (source->rank == 2 && !source->contiguous && source->strides[1] != 1 &&
+        dest->contiguous) {
+      extern __shared__ int64_t transposeShared[];
+      // Another op of the block may have used the same memory before.
+      __syncthreads();
+      __transposeCopy<T>(
+          source,
+          dest,
+          *reinterpret_cast<TransposeTile*>(transposeShared),
+          block);
+      return;
+    }
+  }
+  __copyStrided<T>(source, dest, block);
 }
 
 // Computes linear offset from scalar index values in registers.
@@ -331,7 +477,7 @@ __device__ void __masked_put(
     auto maskN = mask->numEl;
     if (maskN != destN && maskN != 1) {
       size = 0;
-      if (block.debugInfo) {
+      if (kernelError(block, __LINE__)) {
         block.debugInfo->line = __LINE__;
         block.debugInfo->extra[0] = destN;
         block.debugInfo->extra[1] = maskN;

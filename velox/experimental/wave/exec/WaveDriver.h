@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <folly/stop_watch.h>
+
 #include "velox/exec/Driver.h"
 #include "velox/exec/Operator.h"
 #include "velox/experimental/wave/exec/WaveOperator.h"
@@ -249,6 +251,17 @@ class WaveDriver : public exec::SourceOperator {
   /// have to be at end before the aggregation is read.
   bool maybeWaitForPeers();
 
+  // Runs the pipelines from the last continuable one. Returns a result batch
+  // or nullptr if blocked or at end.
+  RowVectorPtr advancePipelines();
+
+  // Waits for the streams on device of the pipelines that end in a sink if
+  // the Task pipeline has state shared between WaveDrivers. A driver outside of
+  // getOutput() is not stopped by 'barrier_', so its kernels must not be
+  // running when another driver gets exclusive access to, e.g., rehash a shared
+  // hash table.
+  void waitForKernelsOnSharedState();
+
   // Carries out advance actions like rehashing tables or getting more memory.
   // Synchronizes with 'barrier_' if needed.
   void prepareAdvance(
@@ -270,7 +283,7 @@ class WaveDriver : public exec::SourceOperator {
   // exec::Driver.
   void updateStats();
 
-  bool shouldYield(exec::StopReason taskStopReason, size_t startTimeMs) const;
+  bool shouldYield(exec::StopReason taskStopReason) const;
 
   // Sets the WaveStreams to error state.
   void setError();
@@ -287,7 +300,8 @@ class WaveDriver : public exec::SourceOperator {
   ContinueFuture blockingFuture_{ContinueFuture::makeEmpty()};
   exec::BlockingReason blockingReason_;
 
-  size_t startTimeMs_;
+  // Restarted at the start of each getOutput() call.
+  folly::stop_watch<std::chrono::milliseconds> getOutputWatch_;
   size_t getOutputTimeLimitMs_{0};
   bool finished_{false};
 

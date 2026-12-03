@@ -31,6 +31,31 @@ using cache::CoalescedLoad;
 using cache::ScanTracker;
 using cache::TrackingId;
 
+DirectBufferedInput::DirectBufferedInput(
+    std::shared_ptr<ReadFile> readFile,
+    const MetricsLogPtr& metricsLog,
+    StringIdLease fileNum,
+    std::shared_ptr<cache::ScanTracker> tracker,
+    StringIdLease groupId,
+    std::shared_ptr<IoStatistics> ioStatistics,
+    std::shared_ptr<velox::IoStats> ioStats,
+    folly::Executor* executor,
+    const io::ReaderOptions& readerOptions,
+    FileIoContext fileIoContext)
+    : BufferedInput(
+          std::move(readFile),
+          detail::withIoStats(std::move(fileIoContext), ioStats.get()),
+          metricsLog,
+          ioStatistics.get()),
+      fileNum_(std::move(fileNum)),
+      tracker_(std::move(tracker)),
+      groupId_(std::move(groupId)),
+      ioStatistics_(std::move(ioStatistics)),
+      ioStats_(std::move(ioStats)),
+      executor_(executor),
+      fileSize_(input_->getLength()),
+      options_(readerOptions) {}
+
 std::unique_ptr<SeekableInputStream> DirectBufferedInput::enqueue(
     Region region,
     const StreamIdentifier* sid = nullptr) {
@@ -202,8 +227,7 @@ void DirectBufferedInput::readRegion(
       groupId_.id(),
       requests,
       pool_,
-      options_.loadQuantum(),
-      options_.directBufferedInputSharedAllocation());
+      options_.loadQuantum());
   coalescedLoads_.push_back(load);
   streamToCoalescedLoad_.withWLock([&](auto& loads) {
     for (auto& request : requests) {
@@ -229,12 +253,19 @@ void DirectBufferedInput::readRegions(
     for (auto i = 0; i < coalescedLoads_.size(); ++i) {
       auto& load = coalescedLoads_[i];
       if (load->state() == CoalescedLoad::State::kPlanned) {
-        AsyncLoadHolder loadHolder{
-            .load = load, .pool = pool_->shared_from_this()};
-        executor_->add([asyncLoad = std::move(loadHolder)]() {
-          VELOX_CHECK_NOT_NULL(asyncLoad.load);
-          asyncLoad.load->loadOrFuture(nullptr);
-        });
+        executor_->add(
+            [weakPool = pool_->weak_from_this(),
+             weakLoad = std::weak_ptr<cache::CoalescedLoad>(load)]() {
+              // Keep the pool alive until the load and its buffers are
+              // released.
+              auto pool = weakPool.lock();
+              if (!pool) {
+                return;
+              }
+              if (auto load = weakLoad.lock()) {
+                load->loadOrFuture(nullptr);
+              }
+            });
       }
     }
   }
@@ -393,16 +424,15 @@ std::unique_ptr<SeekableInputStream> DirectBufferedInput::read(
 }
 
 std::vector<cache::CachePin> DirectCoalescedLoad::loadData(bool prefetch) {
-  const int64_t overAllocatedBytes = computeLoadSizes();
+  const int64_t avoidableAllocationBytes = computeLoadSizes();
 
-  // Use the shared allocation only when per-request page-rounding would
-  // over-allocate more than its minimum run; below that its own floor would
-  // over-reserve.
+  // The shared allocation has its own minimum run, so use it only when it
+  // avoids more page padding and duplicate buffers than that minimum.
   constexpr int64_t kMinPaddingBytesToUseSharedAllocation =
       static_cast<int64_t>(memory::AllocationPool::kMinPages) *
       static_cast<int64_t>(memory::AllocationTraits::kPageSize);
-  const bool useSharedAllocation = sharedAllocationEnabled_ &&
-      overAllocatedBytes > kMinPaddingBytesToUseSharedAllocation;
+  const bool useSharedAllocation =
+      avoidableAllocationBytes > kMinPaddingBytesToUseSharedAllocation;
 
   int64_t size = 0;
   int64_t overread = 0;
@@ -417,7 +447,6 @@ std::vector<cache::CachePin> DirectCoalescedLoad::loadData(bool prefetch) {
   ioStatistics_->read().increment(size + overread);
   ioStatistics_->incRawBytesRead(size);
   ioStatistics_->incTotalScanTimeNs(static_cast<int64_t>(usecs * 1'000));
-  ioStatistics_->queryThreadIoLatencyUs().increment(usecs);
   ioStatistics_->storageReadLatencyUs().increment(usecs);
   ioStatistics_->incRawOverreadBytes(overread);
   if (prefetch) {
@@ -432,12 +461,17 @@ std::vector<cache::CachePin> DirectCoalescedLoad::loadData(bool prefetch) {
 }
 
 int64_t DirectCoalescedLoad::computeLoadSizes() {
-  int64_t overAllocatedBytes{0};
+  int64_t avoidableAllocationBytes{0};
   for (size_t i = 0; i < requests_.size(); ++i) {
     auto& request = requests_[i];
     const auto& region = request.region;
     if (i > 0 && duplicateRegion(requests_[i - 1], request)) {
       request.buffer.requestBytes = requests_[i - 1].buffer.requestBytes;
+      if (request.buffer.requestBytes > DirectBufferedInput::kTinySize) {
+        avoidableAllocationBytes +=
+            static_cast<int64_t>(memory::AllocationTraits::roundUpPageBytes(
+                request.buffer.requestBytes));
+      }
       continue;
     }
     if (region.length > DirectBufferedInput::kTinySize) {
@@ -460,13 +494,13 @@ int64_t DirectCoalescedLoad::computeLoadSizes() {
       }
       const auto paddedBytes = memory::AllocationTraits::roundUpPageBytes(
           request.buffer.requestBytes);
-      overAllocatedBytes +=
+      avoidableAllocationBytes +=
           static_cast<int64_t>(paddedBytes) - request.buffer.requestBytes;
     } else {
       request.buffer.requestBytes = static_cast<int32_t>(region.length);
     }
   }
-  return overAllocatedBytes;
+  return avoidableAllocationBytes;
 }
 
 std::vector<folly::Range<char*>> DirectCoalescedLoad::buildReadRanges(

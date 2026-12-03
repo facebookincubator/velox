@@ -21,6 +21,7 @@
 #include "velox/exec/Operator.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -43,8 +44,9 @@ class OperatorAdapter {
   /// if this adapter handles this operator type.
   virtual bool canHandle(const exec::Operator* op) const = 0;
 
-  /// Check if the operator is supported for GPU execution. Returns true if
-  /// the operator can be executed on GPU.
+  /// Returns whether the operator can use this adapter's GPU path.
+  /// createReplacements() is called only when this returns true.
+  /// keepOperator() independently determines whether the original remains.
   virtual bool canRunOnGPU(
       const exec::Operator* op,
       const core::PlanNodePtr& planNode,
@@ -78,16 +80,18 @@ class OperatorAdapter {
     return props;
   }
 
-  /// Create replacement GPU operator(s). Returns a vector of replacement
-  /// operators (empty if operator should be kept).
+  /// Creates operators for a GPU-capable input. If keepOperator() is false,
+  /// returns one or more operators that replace 'op'; returning none is an
+  /// adapter error. Otherwise, returns operators to append after 'op'. The
+  /// caller renumbers operator IDs, so 'operatorId' need not be unique.
   virtual std::vector<std::unique_ptr<exec::Operator>> createReplacements(
       const exec::Operator* op,
       const core::PlanNodePtr& planNode,
       exec::DriverCtx* ctx,
       int32_t operatorId) const = 0;
 
-  /// Check if the original operator should be kept (not replaced). Returns
-  /// true if the original operator should be kept, false otherwise.
+  /// Whether to keep 'op'. Operators returned by createReplacements() follow
+  /// it when true and replace it when false.
   virtual bool keepOperator() const {
     return false;
   }
@@ -113,6 +117,10 @@ class OperatorAdapterRegistry {
   /// Register an adapter with the registry.
   void registerAdapter(std::unique_ptr<OperatorAdapter> adapter);
 
+  /// Inserts an adapter at highest lookup priority. Intended for tests that
+  /// override a built-in adapter.
+  void registerAdapterFront(std::unique_ptr<OperatorAdapter> adapter);
+
   /// Find an adapter that can handle the given operator. Returns a pointer
   /// to the adapter, or nullptr if none found.
   const OperatorAdapter* findAdapter(const exec::Operator* op) const;
@@ -127,6 +135,15 @@ class OperatorAdapterRegistry {
   OperatorAdapterRegistry() = default;
   std::vector<std::unique_ptr<OperatorAdapter>> adapters_;
 };
+
+/// Returns why the data source the connector creates for 'op' does not read
+/// on the GPU, or std::nullopt if it is a cuDF data source. 'op' is the
+/// TableScan of 'tableScanNode'. Asks the same question the connector asks,
+/// with the ConnectorQueryCtx 'op' creates for it, so that the answer is the
+/// connector's.
+std::optional<std::string> tableScanCannotReadReason(
+    const exec::Operator* op,
+    const core::TableScanNode& tableScanNode);
 
 /// Register all operator adapters.
 ///

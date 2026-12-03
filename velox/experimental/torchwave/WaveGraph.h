@@ -17,6 +17,7 @@
 #pragma once
 
 #include <fmt/format.h>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -81,6 +82,10 @@ struct ValueConstraint {
   bool externallyOwned{false};
   /// True when the value is a graph output.
   bool graphOutput{false};
+  /// Sizes the graph fixes for this value, one per dim, -1 for a dim known
+  /// only at run time. Valid only when its size equals 'rank'. Computed by
+  /// inferStaticDims (StaticDims.h) after the other fields.
+  std::vector<int64_t> dims{};
 };
 
 /// Per-value tensor metadata and constraints for a WaveGraph.
@@ -175,6 +180,9 @@ const Metadata* nodeMeta(NodeCP node);
 
 /// Context needed to create and recreate OpKernels. Holds the graph,
 /// weights, and config that KernelFactory and WaveGraph require.
+class DeviceSymbols;
+struct SymShapes;
+
 struct ModelContext {
   /// Exclusively owns the nativert::Graph. WaveGraph and WaveGraphExecutor
   /// mutate the graph internally during compilation (normalization, op
@@ -188,6 +196,10 @@ struct ModelContext {
   /// graph's compilation and execution, so graphs with different configs can
   /// run concurrently. Null => use the global WaveConfig.
   std::shared_ptr<WaveConfig> configOverride;
+
+  /// The export's symbolic shapes, when the loader read them. Needed by
+  /// WaveConfig::deviceSymbols.
+  std::shared_ptr<SymShapes> symShapes;
 
   /// Creates OpKernels for all nodes in the graph.
   std::vector<std::unique_ptr<nativert::OpKernel>> makeKernels() const {
@@ -246,11 +258,24 @@ class WaveGraph {
 
   ~WaveGraph();
 
-  /// Returns an ExecutionState from the pool, creating one if needed.
-  std::unique_ptr<ExecutionState> getState();
+  /// Returns an ExecutionState from the pool whose deviceSymbolsMode is
+  /// 'deviceSymbols', creating one if needed.
+  /// A device-symbols state bound for another 'generation' is dropped.
+  std::unique_ptr<ExecutionState> getState(
+      bool deviceSymbols = false,
+      int64_t generation = 0);
+
+  /// The graph's DeviceSymbols, created on first use; null when the model
+  /// context carries no symbolic shapes.
+  DeviceSymbols* deviceSymbols();
 
   /// Returns 'state' to the pool for reuse.
   void returnState(std::unique_ptr<ExecutionState> state);
+
+  /// The sizes of value 'id' in the most recent execution's value table, or
+  /// empty if that execution did not produce it as a tensor. For debugging and
+  /// tests: a value only kernels read has no frame tensor to inspect.
+  std::vector<int64_t> lastValueSizes(nativert::ValueId id);
 
   const std::vector<std::unique_ptr<CompiledNode>>& nodes() const {
     return nodes_;
@@ -285,6 +310,15 @@ class WaveGraph {
       std::string_view name,
       c10::ScalarType dtype);
 
+  /// Like newScalarValue, but not recorded for duplication. For a scalar that
+  /// other nodes read: a recorded value is per-op scratch, and congruent nodes
+  /// share one ProjectOperation, so every invocation after the first is bound
+  /// to a private duplicate while the readers still name the original.
+  nativert::Value* newSharedScalarValue(
+      nativert::Node* node,
+      std::string_view name,
+      c10::ScalarType dtype);
+
   /// Adds a TensorList output to 'node' with the given name and registers it in
   /// idToValue_. No TensorMeta is created (a list has no element-level meta);
   /// element values are obtained via Value::getListElements().
@@ -296,9 +330,42 @@ class WaveGraph {
   /// Returns true if 'value' was created by newTensorValue or newScalarValue.
   bool isCreatedValue(ValueCP value) const;
 
+  /// Records that a rewrite replaced the value named 'oldName' by the one
+  /// named 'newName', so what is known of the old one (its export shape)
+  /// carries over.
+  void recordReplacement(std::string_view oldName, std::string_view newName) {
+    replacedBy_[std::string(newName)] = std::string(oldName);
+  }
+
+  /// New value name -> the name of the value it replaced.
+  const folly::F14FastMap<std::string, std::string>& replacements() const {
+    return replacedBy_;
+  }
+
   /// Creates a new Value with the same type and dtype as 'original', attached
   /// to an internal placeholder node. Registers it in idToValue_.
   nativert::Value* duplicateValue(ValueCP original);
+
+  /// What a duplicate stands for: the value it duplicates, and the formal to
+  /// actual value ids of the invocation it belongs to.
+  struct Duplicate {
+    nativert::ValueId original{};
+    std::shared_ptr<const folly::F14FastMap<int32_t, int32_t>> bindings;
+  };
+
+  /// Records that 'duplicate' stands for 'original' in an invocation whose
+  /// formal to actual ids are 'bindings'.
+  void recordDuplicate(
+      nativert::ValueId duplicate,
+      nativert::ValueId original,
+      std::shared_ptr<const folly::F14FastMap<int32_t, int32_t>> bindings) {
+    duplicates_[duplicate] = {original, std::move(bindings)};
+  }
+
+  /// Duplicate id -> what it stands for.
+  const folly::F14FastMap<nativert::ValueId, Duplicate>& duplicates() const {
+    return duplicates_;
+  }
 
   /// Returns the underlying nativert graph.
   GraphP graph() {
@@ -318,20 +385,94 @@ class WaveGraph {
     return idToValue_;
   }
 
-  /// Fills in missing attribute defaults from FunctionSchema and creates
-  /// multiKernelVariants_ for nodes that have one.
+  /// Appends one concat's carve verdicts, as placement decided them. Collected
+  /// while the graph compiles and printed with the allocation-group report,
+  /// which is the only account of why a concat carves nothing.
+  void addConcatCarveReport(const std::string& line) {
+    concatCarveReport_ += line;
+  }
+
+  /// The per-concat carve verdicts, or empty when no concat took one.
+  const std::string& concatCarveReport() const {
+    return concatCarveReport_;
+  }
+
+  /// Stores what the allocation-group pass made of this graph, rendered while
+  /// the plan was built. Kept as text because the plan itself is handed out per
+  /// node and not retained whole.
+  void setAllocGroupReport(std::string report) {
+    allocGroupReport_ = std::move(report);
+  }
+
+  /// The allocation-group report, or empty when no plan was built. Printed by
+  /// the first execution that runs with tracing on, which is usually long after
+  /// the plan was settled.
+  const std::string& allocGroupReport() const {
+    return allocGroupReport_;
+  }
+
+  /// True the first time this is called, so a once-per-graph report is not
+  /// repeated by every execution.
+  bool takeAllocGroupReportUnprinted() {
+    return !std::exchange(allocGroupReportPrinted_, true);
+  }
+
+  /// A point in the compiled schedule: which compiled node, and which step of
+  /// its grid. The same coordinate the allocation-group plan is expressed in,
+  /// so a decision taken while compiling survives into the plan unchanged.
+  /// Launch partitioning subdivides a step and never renumbers one, so the
+  /// pair stays valid through it.
+  struct SchedulePoint {
+    int32_t node{-1};
+    int32_t step{-1};
+
+    bool operator<(const SchedulePoint& other) const {
+      return std::tie(node, step) < std::tie(other.node, other.step);
+    }
+    bool operator==(const SchedulePoint& other) const {
+      return node == other.node && step == other.step;
+    }
+  };
+
+  /// Records that the launch filling 'id' runs at 'written' and that its
+  /// dimensions are readable from 'realized'. The first write wins: a later one
+  /// finds the buffer already there.
+  void addSchedulePoint(
+      nativert::ValueId id,
+      SchedulePoint written,
+      SchedulePoint realized) {
+    writtenAt_.try_emplace(id, written);
+    realizedAt_.try_emplace(id, realized);
+  }
+
+  /// Where the launch that fills 'id' runs, or null when no launch writes it:
+  /// a graph input, or the output of an op that never became a wave kernel.
+  /// Recorded only when the config fixes a single grid, which is the only case
+  /// where a step index names one launch.
+  const SchedulePoint* writtenAt(nativert::ValueId id) const {
+    const auto it = writtenAt_.find(id);
+    return it == writtenAt_.end() ? nullptr : &it->second;
+  }
+
+  /// Where 'id's dimensions become readable on the host.
+  ///
+  /// An ordinary kernel output is measured before its own step runs -- the
+  /// reservation that sizes it is host code that runs first -- so its dims are
+  /// known at the step that writes it. An output the device sizes, and any
+  /// standalone's output, is measured only once the step has run, so it is
+  /// known one step later. Null wherever writtenAt is.
+  const SchedulePoint* realizedAt(nativert::ValueId id) const {
+    const auto it = realizedAt_.find(id);
+    return it == realizedAt_.end() ? nullptr : &it->second;
+  }
+
+  /// Fills in missing attribute defaults from FunctionSchema.
   void normalizeAndAnnotateGraph();
 
   /// Propagates constraints for the outputs of 'node' using the shared
   /// Optimizer instance. The optimizer's visited set ensures main-graph
   /// nodes are not re-traversed.
   void optimizeNode(const nativert::Node* node);
-
-  /// Returns the multikernel variant subgraph for 'node', or nullptr if none.
-  const Subgraph* multiKernelVariant(NodeCP node) const {
-    auto it = multiKernelVariants_.find(node);
-    return it != multiKernelVariants_.end() ? &it->second : nullptr;
-  }
 
   /// Returns a unique name by appending _NN to the given name.
   std::string uniqueName(std::string_view name) {
@@ -442,6 +583,12 @@ class WaveGraph {
     return variantGraphs_.back().get();
   }
 
+  /// The variant graphs, which hold the nodes that produce the values grid
+  /// generation makes.
+  const std::vector<std::unique_ptr<nativert::Graph>>& variantGraphs() const {
+    return variantGraphs_;
+  }
+
   /// The variant graph currently being built by variantSubgraph, or nullptr.
   nativert::Graph* currentVariantGraph() const {
     return currentVariantGraph_;
@@ -474,13 +621,12 @@ class WaveGraph {
   // newTensorValue/newScalarValue, keyed by value id.
   std::unordered_map<nativert::ValueId, c10::ScalarType> createdValueDtypes_;
 
+  folly::F14FastMap<std::string, std::string> replacedBy_;
+
+  folly::F14FastMap<nativert::ValueId, Duplicate> duplicates_;
+
   // Placeholder node used by duplicateValue to attach new Values.
   nativert::Node* placeholderNode_{nullptr};
-
-  // For nodes that have a multikernel implementation, like multiblock
-  // reduction, this gives the subgraph to substitute for the Node when
-  // generating the multiblock case of a ProjectOperation.
-  std::unordered_map<NodeCP, Subgraph> multiKernelVariants_;
 
   // Counter for generating unique value names via uniqueName().
   int32_t nextValueId_{0};
@@ -533,6 +679,20 @@ class WaveGraph {
   std::unordered_set<nativert::ValueId> elidedCloneInputIds_;
   std::unordered_set<nativert::ValueId> concatPlacedIds_;
 
+  // See writtenAt() and realizedAt(). Filled as each launch is placed and kept
+  // afterwards: step indices are comparable across the ops of one node, and
+  // the node index orders them across nodes, so a value an earlier node wrote
+  // keeps its point for the whole compile. Also what lets a report say why a
+  // concat operand was copied rather than carved.
+  // See allocGroupReport(). Rendered at compile time and printed on the first
+  // traced execution.
+  std::string concatCarveReport_;
+  std::string allocGroupReport_;
+  bool allocGroupReportPrinted_{false};
+
+  folly::F14FastMap<nativert::ValueId, SchedulePoint> writtenAt_;
+  folly::F14FastMap<nativert::ValueId, SchedulePoint> realizedAt_;
+
   // Alive during construction only. Retains visited set so multikernel
   // variant nodes reuse the main-graph pass.
   std::unique_ptr<Optimizer> optimizer_;
@@ -544,15 +704,20 @@ class WaveGraph {
   // Pool of reusable ExecutionState objects.
   std::mutex statePoolMutex_;
   std::vector<std::unique_ptr<ExecutionState>> statePool_;
+  std::shared_ptr<DeviceSymbols> deviceSymbols_;
+  folly::once_flag deviceSymbolsOnce_;
 };
 
 nativert::Graph* variantNodeGraph(WaveGraph* waveGraph);
 
+/// A tensor output of a kernel variant's stage, by default 1-d: the stages'
+/// scratch is per block (counts, partials, look-back state).
 nativert::Value* newVariantTensorValue(
     nativert::Node* node,
     WaveGraph* waveGraph,
     std::string_view name,
-    c10::ScalarType dtype);
+    c10::ScalarType dtype,
+    int8_t rank = 1);
 
 nativert::Value* newVariantScalarValue(
     nativert::Node* node,
@@ -564,5 +729,19 @@ void copyOriginalOutputs(
     nativert::Node* node,
     NodeCP original,
     WaveGraph* waveGraph);
+
+/// Rewrites a whole graph. Passes run in the WaveGraph constructor in
+/// registration order, after the value types are known and before the graph
+/// is normalized and optimized. A value a pass creates needs an entry in
+/// waveGraph.types().
+using GraphPass = std::function<void(nativert::Graph&, WaveGraph&)>;
+
+/// Adds 'pass' to the passes every WaveGraph runs.
+void registerGraphPass(GraphPass pass);
+
+/// Adds 'pass' to the passes every WaveGraph runs after list ops are
+/// decomposed into per-column nodes, for a rewrite of the nodes the
+/// decompositions make.
+void registerDecomposedGraphPass(GraphPass pass);
 
 } // namespace torch::wave

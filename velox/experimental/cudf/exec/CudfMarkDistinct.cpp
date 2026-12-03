@@ -91,9 +91,10 @@ RowVectorPtr CudfMarkDistinct::doGetOutput() {
   auto batchKeys = tableView.select(distinctKeyIndices_);
 
   // Create marker column (all false initially).
-  cudf::numeric_scalar<bool> falseScalar(false, true, stream, tempMr);
-  auto markerCol =
-      cudf::make_column_from_scalar(falseScalar, numRows, stream, outputMr);
+  cudf::numeric_scalar<bool> falseScalar(
+      false, true, stream, cudf::memory_resources{tempMr, tempMr});
+  auto markerCol = cudf::make_column_from_scalar(
+      falseScalar, numRows, stream, cudf::memory_resources{outputMr, tempMr});
 
   // Find first occurrences within this batch (returns a column of indices).
   auto batchDistinctIdxCol = cudf::distinct_indices(
@@ -102,7 +103,7 @@ RowVectorPtr CudfMarkDistinct::doGetOutput() {
       cudf::null_equality::EQUAL,
       cudf::nan_equality::ALL_EQUAL,
       stream,
-      tempMr);
+      cudf::memory_resources{tempMr, tempMr});
 
   // column_view used to pass indices to gather/scatter.
   std::unique_ptr<cudf::column> newRowIndicesCol;
@@ -118,15 +119,15 @@ RowVectorPtr CudfMarkDistinct::doGetOutput() {
         newRowIndicesCol->view(),
         cudf::out_of_bounds_policy::DONT_CHECK,
         stream,
-        tempMr);
+        cudf::memory_resources{tempMr, tempMr});
     seenFilter_ = std::make_unique<cudf::filtered_join>(
-        seenKeys_->view(), cudf::null_equality::EQUAL, stream);
+        seenKeys_->view(), cudf::null_equality::EQUAL, stream, tempMr);
     seenStateStream_ = stream;
 
   } else {
     VELOX_CHECK(seenStateStream_.has_value());
     const auto stateStream = seenStateStream_.value();
-    const std::vector<rmm::cuda_stream_view> stateStreams{stateStream};
+    const std::vector<cuda::stream_ref> stateStreams{stateStream};
     cudf::detail::join_streams(stateStreams, stream);
 
     // Subsequent batch: probe the persistent filter — no hash table rebuild.
@@ -137,11 +138,13 @@ RowVectorPtr CudfMarkDistinct::doGetOutput() {
         batchDistinctIdxCol->view(),
         cudf::out_of_bounds_policy::DONT_CHECK,
         stream,
-        tempMr);
+        cudf::memory_resources{tempMr, tempMr});
 
     // Anti-join against the persistent seenFilter_ to find new keys.
-    auto newKeyLocalIndices =
-        seenFilter_->anti_join(uniqueBatchKeys->view(), stream, tempMr);
+    auto newKeyLocalIndices = seenFilter_->anti_join(
+        uniqueBatchKeys->view(),
+        stream,
+        cudf::memory_resources{tempMr, tempMr});
     auto [updatedSeenKeys, remappedCol] = std::invoke(
         [&]() -> std::pair<
                   std::unique_ptr<cudf::table>,
@@ -160,7 +163,7 @@ RowVectorPtr CudfMarkDistinct::doGetOutput() {
               localCol,
               cudf::out_of_bounds_policy::DONT_CHECK,
               stream,
-              tempMr);
+              cudf::memory_resources{tempMr, tempMr});
 
           // Append only the new unique keys to seenKeys_ and rebuild the
           // filter.
@@ -169,7 +172,7 @@ RowVectorPtr CudfMarkDistinct::doGetOutput() {
               localCol,
               cudf::out_of_bounds_policy::DONT_CHECK,
               stream,
-              tempMr);
+              cudf::memory_resources{tempMr, tempMr});
 
           // Append new keys and rebuild the filter. This concatenates all seen
           // keys on every batch that introduces new keys, which is O(D) per
@@ -183,7 +186,8 @@ RowVectorPtr CudfMarkDistinct::doGetOutput() {
           std::vector<cudf::table_view> seenPlusNew = {
               seenKeys_->view(), newKeys->view()};
           return {
-              cudf::concatenate(seenPlusNew, stream, tempMr),
+              cudf::concatenate(
+                  seenPlusNew, stream, cudf::memory_resources{tempMr, tempMr}),
               std::move(remappedCol)};
         });
 
@@ -197,7 +201,7 @@ RowVectorPtr CudfMarkDistinct::doGetOutput() {
 
     if (updatedSeenKeys) {
       auto updatedSeenFilter = std::make_unique<cudf::filtered_join>(
-          updatedSeenKeys->view(), cudf::null_equality::EQUAL, stream);
+          updatedSeenKeys->view(), cudf::null_equality::EQUAL, stream, tempMr);
       seenFilter_ = std::move(updatedSeenFilter);
       seenKeys_ = std::move(updatedSeenKeys);
       seenStateStream_ = stream;
@@ -206,12 +210,17 @@ RowVectorPtr CudfMarkDistinct::doGetOutput() {
 
   // Scatter TRUE at new row positions.
   if (newRowIndicesCol && newRowIndicesCol->size() > 0) {
-    cudf::numeric_scalar<bool> trueScalar(true, true, stream, tempMr);
+    cudf::numeric_scalar<bool> trueScalar(
+        true, true, stream, cudf::memory_resources{tempMr, tempMr});
     std::vector<std::reference_wrapper<const cudf::scalar>> sources = {
         trueScalar};
     cudf::table_view markerTableView({markerCol->view()});
     auto scatteredTable = cudf::scatter(
-        sources, newRowIndicesCol->view(), markerTableView, stream, outputMr);
+        sources,
+        newRowIndicesCol->view(),
+        markerTableView,
+        stream,
+        cudf::memory_resources{outputMr, tempMr});
     markerCol = std::move(scatteredTable->release()[0]);
   }
 

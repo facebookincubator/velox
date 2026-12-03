@@ -30,6 +30,8 @@
 #include "velox/connectors/hive/iceberg/IcebergDataSink.h"
 #include "velox/connectors/hive/iceberg/IcebergDeleteFile.h"
 #include "velox/connectors/hive/iceberg/IcebergSplit.h"
+#include "velox/connectors/hive/iceberg/IcebergTableHandle.h"
+#include "velox/connectors/hive/iceberg/tests/utils/IcebergPlanBuilder.h"
 #include "velox/dwio/common/FileSink.h"
 #include "velox/dwio/dwrf/writer/Writer.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
@@ -45,8 +47,6 @@
 namespace facebook::velox::connector::hive::iceberg::test {
 
 using TempDirectoryPath = common::testutil::TempDirectoryPath;
-
-extern const std::string kIcebergConnectorId;
 
 struct PartitionField {
   // 0-based column index.
@@ -70,12 +70,14 @@ class IcebergTestBase : public exec::test::HiveConnectorTestBase {
   std::shared_ptr<IcebergDataSink> createDataSink(
       const RowTypePtr& rowType,
       const std::string& outputDirectoryPath,
-      const std::vector<PartitionField>& partitionFields = {});
+      const std::vector<PartitionField>& partitionFields = {},
+      bool includePartitionPaths = true);
 
   std::shared_ptr<IcebergDataSink> createDataSinkAndAppendData(
       const std::vector<RowVectorPtr>& vectors,
       const std::string& dataPath,
-      const std::vector<PartitionField>& partitionFields = {});
+      const std::vector<PartitionField>& partitionFields = {},
+      bool includePartitionPaths = true);
 
   std::vector<std::shared_ptr<ConnectorSplit>> createSplitsForDirectory(
       const std::string& directory);
@@ -117,6 +119,17 @@ class IcebergTestBase : public exec::test::HiveConnectorTestBase {
       const std::vector<RowVectorPtr>& data,
       const std::vector<int32_t>& icebergFieldIds);
 
+  /// Writes a spec-compliant Puffin deletion-vector-v1 file (PFA1 frame + magic
+  /// + portable roaring bitmap + standard CRC-32) for 'deletedPositions',
+  /// mirroring what Spark/Iceberg emits, and returns an IcebergDeleteFile
+  /// pointing at the DV blob inside it. The returned TempDirectoryPath keeps
+  /// the Puffin file alive for the duration of the scan. Requires the
+  /// LocalFileSink factory to be registered.
+  std::pair<std::shared_ptr<TempDirectoryPath>, IcebergDeleteFile>
+  writeDeletionVector(
+      const std::string& referencedDataFile,
+      const std::vector<int64_t>& deletedPositions);
+
 #ifdef VELOX_ENABLE_PARQUET
   /// Writes a Parquet file. 'icebergFieldIds[i]' is stamped as the Parquet
   /// field ID for column i so the reader resolves columns by field ID under
@@ -126,25 +139,55 @@ class IcebergTestBase : public exec::test::HiveConnectorTestBase {
       const std::vector<int32_t>& icebergFieldIds = {});
 #endif
 
-  /// Builds an Iceberg table scan plan.
-  /// Field IDs are derived from each output column's 1-based position in
-  /// 'dataColumns' (the full table schema), which is the authoritative source
-  /// for Iceberg field IDs regardless of file format or projection.
+  /// Convenience wrapper that builds an Iceberg table-scan plan node for the
+  /// common case of a plain scan with no filters.
   core::PlanNodePtr makeIcebergTableScanPlan(
       const RowTypePtr& outputType,
-      const RowTypePtr& dataColumns,
-      const std::vector<int32_t>& dataColumnFieldIds = {},
-      const std::vector<std::string>& subfieldFilters = {},
-      const std::string& remainingFilter = "");
-
-  /// Convenience overload: outputType == dataColumns (full-projection scan).
-  core::PlanNodePtr makeIcebergTableScanPlan(const RowTypePtr& rowType);
+      const RowTypePtr& dataColumns = nullptr);
 
   /// Creates Hive column handles for all columns in 'rowType', marking
   /// specified columns as partition keys.
   ColumnHandleMap makeColumnHandles(
       const RowTypePtr& rowType,
       const std::unordered_set<int>& partitionIndices = {});
+
+  /// Returns the changelog output ROW type:
+  /// {operation:VARCHAR, ordinal:BIGINT, snapshotid:BIGINT, rowdata:dataType}.
+  static RowTypePtr makeChangelogOutputType(const RowTypePtr& dataType);
+
+  /// Creates changelog scan assignments (operation/ordinal/snapshotid/rowdata)
+  /// as IcebergColumnHandles with synthetic field IDs.
+  static ColumnHandleMap makeChangelogColumnHandles(const RowTypePtr& dataType);
+
+  /// Creates data column handles for a changelog base-table scan, keyed by
+  /// column name, with field IDs matching the IcebergTestBase write path
+  /// (1-based sequential).
+  static std::unordered_map<std::string, IcebergColumnHandlePtr>
+  makeDataColumnHandles(const RowTypePtr& dataType);
+
+  /// Builds an IcebergTableHandle configured for a changelog query over
+  /// 'dataType'. Optional subfieldFilters are baked directly into the handle
+  /// so they land in FileDataSource::filters_ and trigger validation in
+  /// IcebergDataSource::createSplitReader().
+  std::shared_ptr<IcebergTableHandle> makeChangelogTableHandle(
+      const RowTypePtr& dataType,
+      common::SubfieldFilters subfieldFilters = {});
+
+  /// Returns two batches of 100 rows each with columns {id:BIGINT,
+  /// name:VARCHAR} where id and name are sequentially numbered (0..199).
+  std::vector<RowVectorPtr> makeTestBatches();
+
+  /// Returns the sole regular file found under 'directory'. CHECKs that
+  /// exactly one file exists.
+  std::string getOnlyDataFilePath(const std::string& directory);
+
+  /// Creates a HiveIcebergSplit for 'filePath' with the given changelog
+  /// metadata attached. The split covers the full file.
+  std::shared_ptr<HiveIcebergSplit> makeChangelogSplit(
+      const std::string& filePath,
+      ChangelogOperation operation,
+      int64_t ordinal,
+      int64_t snapshotId);
 
   std::vector<std::string> listFiles(const std::string& dirPath);
 
@@ -179,7 +222,8 @@ class IcebergTestBase : public exec::test::HiveConnectorTestBase {
   IcebergInsertTableHandlePtr createInsertTableHandle(
       const RowTypePtr& rowType,
       const std::string& outputDirectoryPath,
-      const std::vector<PartitionField>& partitionFields = {});
+      const std::vector<PartitionField>& partitionFields,
+      bool includePartitionPaths);
 
   std::vector<std::string> listPartitionDirectories(
       const std::string& dataPath);

@@ -15,6 +15,7 @@
  */
 
 #include "velox/experimental/wave/exec/Wave.h"
+#include <folly/stop_watch.h>
 #include <iostream>
 #include "velox/experimental/wave/exec/Vectors.h"
 
@@ -36,6 +37,12 @@ DEFINE_bool(
 
 DEFINE_bool(wave_trace_stream, false, "Enable trace of streams and drivers");
 
+DEFINE_bool(
+    wave_check_executables,
+    false,
+    "Checks the consistency of the operands of the executables of a stream "
+    "before reading results. Reads device memory on the host");
+
 DEFINE_int32(
     wave_init_group_by_buckets,
     2048,
@@ -45,11 +52,14 @@ namespace facebook::velox::wave {
 
 PrintTime::PrintTime(const char* title)
     : title_(title),
-      start_(FLAGS_wave_print_time ? getCurrentTimeMicro() : 0) {}
+      start_(
+          FLAGS_wave_print_time ? SteadyTime::now<std::chrono::microseconds>()
+                                : 0) {}
 
 PrintTime::~PrintTime() {
   if (FLAGS_wave_print_time) {
-    std::cout << title_ << "=" << getCurrentTimeMicro() - start_ << " "
+    std::cout << title_ << "="
+              << SteadyTime::now<std::chrono::microseconds>() - start_ << " "
               << comment_ << std::endl;
   }
 }
@@ -75,6 +85,9 @@ void WaveStats::add(const WaveStats& other) {
   waitTime += other.waitTime;
   transferWaitTime += other.transferWaitTime;
   stagingTime += other.stagingTime;
+  numReaderKernels += other.numReaderKernels;
+  numNewReaderKernels += other.numNewReaderKernels;
+  readerLaunchMicros += other.readerLaunchMicros;
 }
 
 void WaveStats::clear() {
@@ -124,13 +137,13 @@ AbstractOperand* pathToOperand(
   }
   common::Subfield field(std::move(path));
   const auto subfieldMap = threadSubfieldMap();
-  auto it = threadSubfieldMap()->find(field.toString());
+  auto it = subfieldMap->find(field.toString());
+  // The caller keeps using 'path', so it is moved back before returning.
+  path = std::move(field.path());
   if (it == subfieldMap->end()) {
     return nullptr;
   }
-  Value value(it->second.get());
-  auto valueIt = map.find(value);
-  path = std::move(field.path());
+  auto valueIt = map.find(Value(it->second.get()));
   if (valueIt == map.end()) {
     return nullptr;
   }
@@ -419,8 +432,7 @@ void Executable::startTransfer(
   exe->output = std::move(outputVectors);
   exe->transfers = std::move(transfers);
   exe->deviceData.push_back(waveStream.arena().allocate<char>(info.totalBytes));
-  auto start = exe->deviceData[0]->as<char>();
-  exe->operands = waveStream.fillOperands(*exe, start, info)[0];
+  waveStream.fillOperands(*exe, exe->deviceData[0]->as<char>(), 0, info);
   copyData(exe->transfers);
   auto* device = waveStream.device();
   waveStream.installExecutables(
@@ -561,7 +573,7 @@ bool WaveStream::isArrived(
   if (sleepMicro == -1) {
     return false;
   }
-  auto start = getCurrentTimeMicro();
+  const folly::stop_watch<std::chrono::microseconds> watch;
   int64_t elapsed = 0;
   while (timeoutMicro == 0 || elapsed < timeoutMicro) {
     bool ready = true;
@@ -575,7 +587,7 @@ bool WaveStream::isArrived(
       return true;
     }
     std::this_thread::sleep_for(std::chrono::microseconds(sleepMicro));
-    elapsed = getCurrentTimeMicro() - start;
+    elapsed = watch.elapsed().count();
   }
   return false;
 }
@@ -680,26 +692,40 @@ void WaveStream::exeLaunchInfo(
   }
 }
 
-Operand**
-WaveStream::fillOperands(Executable& exe, char* start, ExeLaunchInfo& info) {
+namespace {
+template <typename T>
+T* offsetAddress(T* address, int64_t offset) {
+  return reinterpret_cast<T*>(reinterpret_cast<char*>(address) + offset);
+}
+} // namespace
+
+void WaveStream::fillOperands(
+    Executable& exe,
+    char* start,
+    int64_t deviceOffset,
+    ExeLaunchInfo& info) {
   Operand** operandPtrBegin = addBytes<Operand**>(start, 0);
   auto initialOperandBegin = operandPtrBegin;
   exe.inputOperands.forEach([&](int32_t id) {
     auto* inputExe = operandToExecutable_[id];
     int32_t ordinal = inputExe->outputOperands.ordinal(id);
     *operandPtrBegin =
-        &inputExe->operands[inputExe->firstOutputOperandIdx + ordinal];
+        &inputExe->deviceOperands[inputExe->firstOutputOperandIdx + ordinal];
     ++operandPtrBegin;
   });
   Operand* operandBegin = addBytes<Operand*>(
       start,
       (info.numInput + info.numLocalOps + info.numExtraWrap) * sizeof(void*));
   VELOX_CHECK_EQ(0, reinterpret_cast<uintptr_t>(operandBegin) & 7);
+  exe.operands = operandBegin;
+  exe.deviceOperands = offsetAddress(operandBegin, deviceOffset);
   int32_t* indicesBegin =
       addBytes<int32_t*>(operandBegin, info.numLocalOps * sizeof(Operand));
   for (auto& [id, ptr] : info.localWrap) {
-    info.localWrap[id] =
-        addBytes<int32_t**>(indicesBegin, reinterpret_cast<int64_t>(ptr));
+    info.localWrap[id] = offsetAddress(
+        addBytes<int32_t**>(
+            indicesBegin, static_cast<int32_t>(reinterpret_cast<int64_t>(ptr))),
+        deviceOffset);
   }
   exe.wraps = std::move(info.localWrap);
   for (auto& [id, ptr] : info.inputWrap) {
@@ -717,7 +743,7 @@ WaveStream::fillOperands(Executable& exe, char* start, ExeLaunchInfo& info) {
       operandBegin->indices = exe.wraps[op->wrappedAt];
       VELOX_CHECK_NOT_NULL(operandBegin->indices);
     }
-    *operandPtrBegin = operandBegin;
+    *operandPtrBegin = offsetAddress(operandBegin, deviceOffset);
     ++operandPtrBegin;
     ++operandBegin;
   });
@@ -734,7 +760,7 @@ WaveStream::fillOperands(Executable& exe, char* start, ExeLaunchInfo& info) {
       operandBegin->indices = exe.wraps[op->wrappedAt];
       VELOX_CHECK_NOT_NULL(operandBegin->indices);
     }
-    *operandPtrBegin = operandBegin;
+    *operandPtrBegin = offsetAddress(operandBegin, deviceOffset);
     ++operandPtrBegin;
     ++operandBegin;
   });
@@ -745,11 +771,10 @@ WaveStream::fillOperands(Executable& exe, char* start, ExeLaunchInfo& info) {
       auto* inputExe = operandToExecutable_[id];
       int32_t ordinal = inputExe->outputOperands.ordinal(id);
       *operandPtrBegin =
-          &inputExe->operands[inputExe->firstOutputOperandIdx + ordinal];
+          &inputExe->deviceOperands[inputExe->firstOutputOperandIdx + ordinal];
       ++operandPtrBegin;
     });
   }
-  return addBytes<Operand**>(start, 0);
 }
 
 void WaveStream::setLaunchControl(
@@ -860,32 +885,34 @@ LaunchControl* WaveStream::prepareProgramLaunch(
   // 1 pointer per exe and an exe-dependent data area.
   int32_t operatorStateOffset = size;
   size += exes.size() * sizeof(void*) + operatorStateBytes;
-  WaveBufferPtr buffer;
   if (isRetry) {
-    buffer = std::move(control.deviceData);
+    // The retry continues with the statuses and wraps the device left.
+    VELOX_CHECK_NOT_NULL(stream);
+    VELOX_CHECK_LE(size, control.hostData->size());
+    control.copyToHost(*stream);
   } else {
-    buffer = arena_->allocate<char>(size);
-  }
-  if (stream) {
-    stream->prefetch(nullptr, buffer->as<char>(), buffer->size());
-  }
-  // Zero initialization is expected, for example for operands and arrays in
-  // Operand::indices.
-  if (!isRetry) {
-    memset(buffer->as<char>(), 0, size);
+    // Zero initialization is expected, for example for operands and arrays in
+    // Operand::indices.
+    control.allocate(size, deviceArena_);
   }
   control.sharedMemorySize = shared;
-  // Now we fill in the various arrays and put their start addresses in
-  // 'control'.
-  auto start = buffer->as<int32_t>();
-  control.params.blockBase = start;
-  control.params.programIdx = start + numBlocks;
-  control.params.numRowsPerThread = FLAGS_wave_rows_per_thread;
-  control.params.operands = addBytes<Operand***>(
-      control.params.programIdx, numBlocks * sizeof(int32_t));
-  control.params.startPC = isContinue
-      ? addBytes<int32_t*>(control.params.operands, exes.size() * sizeof(void*))
+  // Now we fill in the various arrays in the host image and put their device
+  // addresses in 'control'.
+  auto start = control.hostData->as<int32_t>();
+  auto* blockBase = start;
+  auto* programIdx = start + numBlocks;
+  auto* operands = addBytes<Operand***>(
+      programIdx, static_cast<int32_t>(numBlocks * sizeof(int32_t)));
+  auto* startPC = isContinue
+      ? addBytes<int32_t*>(
+            operands, static_cast<int32_t>(exes.size() * sizeof(void*)))
       : nullptr;
+  control.params.blockBase = control.toDevice(blockBase);
+  control.params.programIdx = control.toDevice(programIdx);
+  control.params.numRowsPerThread =
+      static_cast<int16_t>(FLAGS_wave_rows_per_thread);
+  control.params.operands = control.toDevice(operands);
+  control.params.startPC = startPC ? control.toDevice(startPC) : nullptr;
 
   if (!inputControl && !isRetry) {
     // If the launch produces new statuses (as opposed to updating status of a
@@ -894,12 +921,12 @@ LaunchControl* WaveStream::prepareProgramLaunch(
     // a single cardinality change, which will update the row counts in each TB.
     // Writing errors is not serialized but each lane with at least one error
     // will show one error.
-    control.params.status = addBytes<BlockStatus*>(start, statusOffset);
+    auto* status = addBytes<BlockStatus*>(start, statusOffset);
+    control.params.status = control.toDevice(status);
     deviceBlockStatus_ = control.params.status;
     // Memory is already set to all 0.
     for (auto i = 0; i < inputBlocksPerExe; ++i) {
-      auto status = &control.params.status[i];
-      status->numRows =
+      status[i].numRows =
           i == inputBlocksPerExe - 1 ? inputRows % kBlockSize : kBlockSize;
     }
   } else if (!inputControl) {
@@ -914,35 +941,32 @@ LaunchControl* WaveStream::prepareProgramLaunch(
   for (auto i = 0; i < exes.size(); ++i) {
     if (isContinue) {
       if (control.programInfo[i].advance.empty()) {
-        control.params.startPC[i] = -1;
+        startPC[i] = -1;
       } else {
-        control.params.startPC[i] =
-            control.programInfo[i].advance.continueLabel;
+        startPC[i] = control.programInfo[i].advance.continueLabel;
       }
     }
-    auto operandPtrs = fillOperands(*exes[i], operandStart, info[i]);
+    fillOperands(*exes[i], operandStart, control.deviceOffset(), info[i]);
     if (exes.size() == 1) {
       control.params.extraWraps = info[0].firstExtraWrap;
       control.params.numExtraWraps = exes[0]->programShared->extraWrap().size();
     }
-    control.params.operands[i] = operandPtrs;
-    // The operands defined by the exe start after the input operands and are
-    // all consecutive.
-    exes[i]->operands = operandPtrs[exes[i]->inputOperands.size()];
+    operands[i] = control.toDevice(reinterpret_cast<Operand**>(operandStart));
     operandStart += info[i].totalBytes;
     for (auto tbIdx = 0; tbIdx < blocksPerExe; ++tbIdx) {
-      control.params.blockBase[fill] = i * blocksPerExe;
-      control.params.programIdx[fill] = i;
+      blockBase[fill] = i * blocksPerExe;
+      programIdx[fill] = i;
       ++fill;
     }
   }
 
   // Fill in operator states, e.g. hash tables.
   void** operatorStatePtrs = addBytes<void**>(start, operatorStateOffset);
-  control.params.operatorStates = reinterpret_cast<void***>(operatorStatePtrs);
+  control.params.operatorStates =
+      reinterpret_cast<void***>(control.toDevice(operatorStatePtrs));
   auto stateFill = operatorStatePtrs + info.size();
   for (auto i = 0; i < info.size(); ++i) {
-    operatorStatePtrs[i] = stateFill;
+    operatorStatePtrs[i] = control.toDevice(stateFill);
     auto& ptrs = info[i].operatorStates;
     for (auto j = 0; j < ptrs.size(); ++j) {
       *stateFill = ptrs[j];
@@ -959,9 +983,62 @@ LaunchControl* WaveStream::prepareProgramLaunch(
   stats_.numThreadBlocks += blocksPerExe * exes.size();
   stats_.numThreads += numRows_ * exes.size();
 
-  control.deviceData = std::move(buffer);
+  if (isRetry && statusBytes > 0) {
+    // The device has the statuses and grid states of the previous try, and
+    // the grid states may have been cleared on device after the copy to host.
+    control.copyToDevice(*stream, 0, statusOffset);
+    control.copyToDevice(*stream, statusOffset + statusBytes, size);
+  } else {
+    control.copyToDevice(stream);
+  }
   return &control;
 }
+
+void LaunchControl::allocate(int32_t size, GpuArena& deviceArena) {
+  deviceData = deviceArena.allocate<char>(size);
+  hostData = getSmallTransferArena().allocate<char>(size);
+  memset(hostData->as<char>(), 0, size);
+}
+
+void LaunchControl::copyToDevice(Stream* stream) {
+  if (stream) {
+    stream->hostToDeviceAsync(
+        deviceData->as<char>(), hostData->as<char>(), hostData->size());
+    return;
+  }
+  Stream copyStream;
+  copyStream.hostToDeviceAsync(
+      deviceData->as<char>(), hostData->as<char>(), hostData->size());
+  copyStream.wait();
+}
+
+void LaunchControl::copyToDevice(Stream& stream, int64_t begin, int64_t end) {
+  if (end > begin) {
+    stream.hostToDeviceAsync(
+        deviceData->as<char>() + begin,
+        hostData->as<char>() + begin,
+        end - begin);
+  }
+}
+
+void LaunchControl::copyToHost(Stream& stream) {
+  stream.deviceToHostAsync(
+      hostData->as<char>(), deviceData->as<char>(), hostData->size());
+  stream.wait();
+}
+
+namespace {
+// Copies 'n' T's from device memory written by work that the host has already
+// waited for.
+template <typename T>
+std::vector<T> copyToHost(const T* deviceAddress, int32_t n) {
+  std::vector<T> result(n);
+  Stream stream;
+  stream.deviceToHostAsync(result.data(), deviceAddress, n * sizeof(T));
+  stream.wait();
+  return result;
+}
+} // namespace
 
 int32_t WaveStream::getOutput(
     int32_t operatorId,
@@ -972,133 +1049,146 @@ int32_t WaveStream::getOutput(
   auto it = launchControl_.find(operatorId);
   VELOX_CHECK(it != launchControl_.end());
   auto* control = it->second[0].get();
-  auto* status = control->params.status;
   auto numBlocks = bits::roundUp(numRows_, kBlockSize) / kBlockSize;
   if (operands.empty()) {
-    return statusNumRows(status, numBlocks);
+    return statusNumRows(
+        copyToHost(control->params.status, numBlocks).data(), numBlocks);
   }
-  for (auto i = 0; i < operands.size(); ++i) {
-    auto id = operands[i];
+  // The statuses and wraps are final only after the producers are done.
+  for (auto id : operands) {
     auto exe = operandExecutable(id);
     VELOX_CHECK_NOT_NULL(exe);
     exe->stream->wait();
-    auto ordinal = exe->outputOperands.ordinal(id);
-    auto waveVectorPtr = &exe->output[ordinal];
-    if (!waveVectorPtr->get()) {
+    if (!exe->output[exe->outputOperands.ordinal(id)]) {
       exe->ensureLazyArrived(operands);
       VELOX_CHECK_NOT_NULL(
-          waveVectorPtr->get(), "Lazy load should have filled in the result");
+          exe->output[exe->outputOperands.ordinal(id)].get(),
+          "Lazy load should have filled in the result");
+      exe->stream->wait();
     }
-    vectors[i] = waveVectorPtr->get()->toVelox(
-        &pool,
-        numBlocks,
-        status,
-        &exe->operands[exe->firstOutputOperandIdx + ordinal]);
+  }
+  const auto status = copyToHost(control->params.status, numBlocks);
+  for (auto i = 0; i < operands.size(); ++i) {
+    auto id = operands[i];
+    auto exe = operandExecutable(id);
+    auto ordinal = exe->outputOperands.ordinal(id);
+    // The wraps are written on device.
+    Operand operand = exe->operands[exe->firstOutputOperandIdx + ordinal];
+    std::vector<int32_t*> indices;
+    if (operand.indices) {
+      indices = copyToHost(operand.indices, numBlocks);
+      operand.indices = indices.data();
+    }
+    vectors[i] = exe->output[ordinal]->toVelox(
+        &pool, numBlocks, status.data(), &operand);
   }
   return vectors[0]->size();
 }
 
-void AggregateOperatorState::allocateAggregateHeader(
-    int32_t size,
-    GpuArena& arena) {
-  // Size and alignment of page of unified memory. Swappable host-device at page
-  // granularity.
-  constexpr size_t kUnifiedPageSize = 4096;
-  int32_t alignedSize =
-      bits::roundUp(size, kUnifiedPageSize) + kUnifiedPageSize;
-  WaveBufferPtr head = arena.allocate<char>(alignedSize);
-  VELOX_CHECK(buffers.empty());
-  buffers.push_back(head);
-  auto address = reinterpret_cast<uintptr_t>(head->as<char>());
-  alignedHead = reinterpret_cast<DeviceAggregation*>(
-      bits::roundUp(address, kUnifiedPageSize));
-  alignedHeadSize = size;
-  new (alignedHead) DeviceAggregation();
+void AggregateOperatorState::allocateHeader(int32_t size) {
+  VELOX_CHECK_NULL(deviceHead);
+  headSize = size;
+  deviceHeadMemory_ = getDeviceAllocator(getDevice())->allocate<char>(size);
+  deviceHead = reinterpret_cast<DeviceAggregation*>(deviceHeadMemory_.get());
+  hostHead_ = std::make_unique<int64_t[]>(bits::divRoundUp(size, 8));
+  new (hostHead()) DeviceAggregation();
 }
+
+void AggregateOperatorState::headerToHost(Stream& stream) {
+  stream.deviceToHostAsync(hostHead(), deviceHead, headSize);
+  stream.wait();
+}
+
+void AggregateOperatorState::headerToDevice(Stream& stream) {
+  stream.hostToDeviceAsync(deviceHead, hostHead(), headSize);
+}
+
+void clearFreeRowBits(const AllocationRange& range, Stream& stream) {
+  // NOLINTNEXTLINE(performance-no-int-to-ptr)
+  stream.memset(reinterpret_cast<char*>(range.base), 0, range.firstRowOffset);
+}
+
+namespace {
+// Initializes the header of a grouped aggregation or hash build with a table
+// of 'numBuckets' buckets and an allocator for 'numRows' rows. Allocates and
+// clears the buckets if 'makeTable' is true. Clears the free row bitmap.
+void initHashTable(
+    AggregateOperatorState& state,
+    GpuArena& arena,
+    int32_t rowSize,
+    int32_t numBuckets,
+    bool makeTable,
+    int32_t numRows,
+    Stream& stream) {
+  const int32_t numPartitions = 1;
+  state.allocateHeader(
+      sizeof(DeviceAggregation) + sizeof(GpuHashTableBase) +
+      sizeof(HashPartitionAllocator) * numPartitions);
+  state.hashTable = reinterpret_cast<GpuHashTableBase*>(state.deviceHead + 1);
+  state.hostHead()->table = state.hashTable;
+  if (makeTable) {
+    state.buckets = arena.allocate<char>(sizeof(GpuBucketMembers) * numBuckets);
+    stream.memset(state.buckets->as<char>(), 0, state.buckets->size());
+  }
+  new (state.hostTable()) GpuHashTableBase(
+      makeTable ? state.buckets->as<GpuBucket>() : nullptr,
+      numBuckets - 1,
+      0,
+      reinterpret_cast<RowAllocator*>(state.hashTable + 1));
+  WaveBufferPtr rows = arena.allocate<char>(rowSize * numRows);
+  state.buffers.push_back(rows);
+  new (state.hostAllocators()) HashPartitionAllocator(
+      rows->as<char>(), rows->size(), rows->size(), rowSize);
+  clearFreeRowBits(state.hostAllocators()->ranges[0], stream);
+  state.setSizesToSafe();
+  state.headerToDevice(stream);
+  stream.wait();
+}
+} // namespace
 
 void WaveStream::makeHashTable(
     AggregateOperatorState& state,
     int32_t rowSize,
     bool makeTable) {
-  AggregationControl control;
   auto stream = streamFromReserve();
-  const int32_t numPartitions = 1;
-  int32_t size = sizeof(DeviceAggregation) + sizeof(GpuHashTableBase) +
-      sizeof(HashPartitionAllocator) * numPartitions;
-  state.allocateAggregateHeader(size, *arena_);
-  auto* header = state.alignedHead;
-  auto* hashTable = reinterpret_cast<GpuHashTableBase*>(header + 1);
-  state.hashTable = hashTable;
-  HashPartitionAllocator* allocators =
-      reinterpret_cast<HashPartitionAllocator*>(hashTable + 1);
-  int32_t numBuckets = bits::nextPowerOfTwo(FLAGS_wave_init_group_by_buckets);
-  header->table = hashTable;
-  WaveBufferPtr table;
-  if (makeTable) {
-    table = arena_->allocate<char>(sizeof(GpuBucketMembers) * numBuckets);
-    state.buffers.push_back(table);
-  }
-  new (hashTable) GpuHashTableBase(
-      makeTable ? table->as<GpuBucket>() : nullptr,
-      numBuckets - 1,
-      0,
-      reinterpret_cast<RowAllocator*>(allocators));
-  auto numRows = makeTable ? numBuckets * GpuBucketMembers::kNumSlots
-                           : (1 << 20) / rowSize;
-  WaveBufferPtr rows = arena_->allocate<char>(rowSize * numRows);
-  state.buffers.push_back(rows);
-  new (allocators) HashPartitionAllocator(
-      rows->as<char>(), rows->size(), rows->size(), rowSize);
-  state.setSizesToSafe();
-  stream->prefetch(getDevice(), state.alignedHead, state.alignedHeadSize);
-  if (table) {
-    stream->memset(table->as<char>(), 0, table->size());
-  }
+  const auto numBuckets = static_cast<int32_t>(
+      bits::nextPowerOfTwo(FLAGS_wave_init_group_by_buckets));
+  initHashTable(
+      state,
+      *arena_,
+      rowSize,
+      numBuckets,
+      makeTable,
+      makeTable ? numBuckets * GpuBucketMembers::kNumSlots
+                : (1 << 20) / rowSize,
+      *stream);
   releaseStream(std::move(stream));
 }
 
 void WaveStream::makeAggregate(
     AbstractAggregation& inst,
     AggregateOperatorState& state) {
-  AggregationControl control;
   auto stream = streamFromReserve();
   if (inst.keys.empty()) {
+    AggregationControl control;
     int32_t size = inst.rowSize() + sizeof(DeviceAggregation);
-    state.allocateAggregateHeader(size, *arena_);
-    control.head = state.alignedHead;
+    state.allocateHeader(size);
+    control.head = state.deviceHead;
     control.headSize = size;
     control.rowSize = inst.rowSize();
     reinterpret_cast<WaveKernelStream*>(stream.get())
         ->setupAggregation(control, 0, nullptr);
   } else {
-    const int32_t numPartitions = 1;
-    int32_t size = sizeof(DeviceAggregation) + sizeof(GpuHashTableBase) +
-        sizeof(HashPartitionAllocator) * numPartitions;
-    state.allocateAggregateHeader(size, *arena_);
-    auto* header = state.alignedHead;
-    auto* hashTable = reinterpret_cast<GpuHashTableBase*>(header + 1);
-    HashPartitionAllocator* allocators =
-        reinterpret_cast<HashPartitionAllocator*>(hashTable + 1);
-    int32_t numBuckets = bits::nextPowerOfTwo(FLAGS_wave_init_group_by_buckets);
-    header->table = hashTable;
-    WaveBufferPtr table =
-        arena_->allocate<char>(sizeof(GpuBucketMembers) * numBuckets);
-    state.buffers.push_back(table);
-
-    new (hashTable) GpuHashTableBase(
-        table->as<GpuBucket>(),
-        numBuckets - 1,
-        0,
-        reinterpret_cast<RowAllocator*>(allocators));
-    auto rowSize = inst.rowSize();
-    auto numRows = numBuckets * GpuBucketMembers::kNumSlots;
-    WaveBufferPtr rows = arena_->allocate<char>(rowSize * numRows);
-    state.buffers.push_back(rows);
-    new (allocators) HashPartitionAllocator(
-        rows->as<char>(), rows->size(), rows->size(), rowSize);
-    state.setSizesToSafe();
-    stream->prefetch(getDevice(), state.alignedHead, state.alignedHeadSize);
-    stream->memset(table->as<char>(), 0, table->size());
+    const auto numBuckets = static_cast<int32_t>(
+        bits::nextPowerOfTwo(FLAGS_wave_init_group_by_buckets));
+    initHashTable(
+        state,
+        *arena_,
+        inst.rowSize(),
+        numBuckets,
+        true,
+        numBuckets * GpuBucketMembers::kNumSlots,
+        *stream);
   }
   releaseStream(std::move(stream));
 }
@@ -1116,6 +1206,9 @@ void checkOperand(Operand& op) {
 }
 
 void WaveStream::checkExecutables() const {
+  if (!FLAGS_wave_check_executables) {
+    return;
+  }
   for (auto& pair : operandToExecutable_) {
     bool found = false;
     for (auto& exe : executables_) {
@@ -1154,7 +1247,11 @@ void WaveStream::checkBlockStatuses() const {
 #ifdef BLOCK_STATUS_CHECK
   auto numBlocks = bits::roundUp(numRows_, kBlockSize) / kBlockSize;
   auto hostSide = hostBlockStatus();
-  auto deviceSide = deviceBlockStatus_;
+  std::vector<BlockStatus> deviceCopy;
+  if (deviceBlockStatus_) {
+    deviceCopy = copyToHost(deviceBlockStatus_, numBlocks);
+  }
+  auto* deviceSide = deviceBlockStatus_ ? deviceCopy.data() : nullptr;
   for (auto i = 0; i < numBlocks; ++i) {
     for (auto j = 0; j < kBlockSize; ++j) {
       if (hostSide) {

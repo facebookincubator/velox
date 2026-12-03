@@ -16,6 +16,7 @@
 #include "velox/dwio/nimble/encodings/PFOREncoding.h"
 
 #include <fmt/core.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <limits>
 #include <random>
@@ -25,11 +26,11 @@
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
+#include "velox/dwio/nimble/encodings/SliceEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
-#include "velox/dwio/nimble/encodings/legacy/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelection.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/encodings/tests/TestUtils.h"
@@ -115,9 +116,7 @@ class PFOREncodingTest : public ::testing::Test {
 
     std::vector<T> decoded(values.size());
     encoding->materialize(static_cast<uint32_t>(values.size()), decoded.data());
-    for (size_t i = 0; i < values.size(); ++i) {
-      EXPECT_EQ(decoded[i], values[i]) << "mismatch at index " << i;
-    }
+    EXPECT_THAT(decoded, testing::ElementsAreArray(values));
   }
 
   std::shared_ptr<velox::memory::MemoryPool> pool_;
@@ -144,16 +143,11 @@ TYPED_TEST(PFOREncodingTest, readerFactoriesDecodeExistingData) {
   const auto encoded =
       EncodingFactory::encode<T>(this->createSelectionPolicy(), values, buffer);
 
-  for (const auto useLegacyReader : {false, true}) {
-    SCOPED_TRACE(fmt::format("legacy={}", useLegacyReader));
-    std::unique_ptr<Encoding> encoding = useLegacyReader
-        ? legacy::EncodingFactory{}.create(*this->pool_, encoded, nullptr)
-        : EncodingFactory{}.create(*this->pool_, encoded, nullptr);
-    std::vector<T> decoded(values.size());
-    encoding->materialize(
-        static_cast<uint32_t>(decoded.size()), decoded.data());
-    EXPECT_EQ(decoded, values);
-  }
+  std::unique_ptr<Encoding> encoding =
+      EncodingFactory{}.create(*this->pool_, encoded, nullptr);
+  std::vector<T> decoded(values.size());
+  encoding->materialize(static_cast<uint32_t>(decoded.size()), decoded.data());
+  EXPECT_THAT(decoded, testing::ElementsAreArray(values));
 }
 
 TYPED_TEST(PFOREncodingTest, allSameValues) {
@@ -194,6 +188,41 @@ TYPED_TEST(PFOREncodingTest, sparseOutliers) {
   }
 }
 
+TEST(PFOREncodingBufferPoolTest, noExceptionsLeavesScratchBuffersAvailable) {
+  using Value = uint32_t;
+  using EncodingType = PFOREncoding<Value>;
+  auto pool = velox::memory::deprecatedAddDefaultLeafMemoryPool();
+  velox::BufferPool bufferPool{velox::BufferPool::kDefaultCapacity};
+  for (uint32_t i = 0; i < 2; ++i) {
+    Vector<Value> scratch{pool.get()};
+    scratch.resize(32);
+    bufferPool.release(scratch.releaseBuffer());
+  }
+  const Encoding::Options options{.bufferPool = &bufferPool};
+  std::function<void*(uint32_t)> stringBufferFactory;
+
+  for (const auto constant : {false, true}) {
+    SCOPED_TRACE(constant);
+    Vector<Value> input{pool.get()};
+    for (uint32_t i = 0; i < 200; ++i) {
+      input.push_back(constant ? 7 : 100 + i % 64);
+    }
+    Buffer encodeBuffer{*pool};
+    const auto encoded = Encoder<EncodingType>::encode(encodeBuffer, input);
+    ASSERT_EQ(readPforWireInfo(encoded, false).numExceptions, 0);
+    const auto numAllocs = pool->stats().numAllocs;
+    {
+      EncodingType encoding{*pool, encoded, stringBufferFactory, options};
+      EXPECT_EQ(bufferPool.size(), 2);
+      std::vector<Value> output(input.size());
+      encoding.materialize(static_cast<uint32_t>(input.size()), output.data());
+      EXPECT_THAT(output, testing::ElementsAreArray(input));
+      EXPECT_EQ(pool->stats().numAllocs, numAllocs);
+    }
+    EXPECT_EQ(bufferPool.size(), 2);
+  }
+}
+
 TEST(PFOREncodingBufferPoolTest, reusesExceptionBuffers) {
   using Value = uint64_t;
   using EncodingType = PFOREncoding<Value>;
@@ -226,7 +255,7 @@ TEST(PFOREncodingBufferPoolTest, reusesExceptionBuffers) {
         options};
     std::vector<Value> output(input.size());
     encoding.materialize(static_cast<uint32_t>(input.size()), output.data());
-    EXPECT_EQ(input, output);
+    EXPECT_THAT(output, testing::ElementsAreArray(input));
   };
 
   decodeAndVerify();
@@ -251,9 +280,29 @@ TEST(PFOREncodingBufferPoolTest, sliceReturnsScratchBufferToPool) {
                     : static_cast<Value>(50 + (i % 64)));
   }
 
-  Vector<Value> values{pool.get()};
-  values.insert(values.end(), input.data(), input.data() + input.size());
-  const auto encoded = Encoder<EncodingType>::encode(encodeBuffer, values);
+  // Force a non-viewable positions encoding to exercise pooled scratch storage.
+  ManualEncodingSelectionPolicyFactory manualFactory;
+  EncodingSelectionPolicyCreator creator = [&manualFactory](DataType dataType) {
+    return manualFactory.createPolicy(dataType);
+  };
+  EncodingLayout deltaLayout{
+      nimble::EncodingType::Delta,
+      {},
+      CompressionType::Uncompressed,
+      {std::nullopt, std::nullopt, std::nullopt},
+  };
+  EncodingLayout layout{
+      nimble::EncodingType::PFOR,
+      {},
+      CompressionType::Uncompressed,
+      {deltaLayout, std::nullopt},
+  };
+  auto policy = std::make_unique<ReplayedEncodingSelectionPolicy<Value>>(
+      std::move(layout), CompressionOptions{}, creator);
+  const auto encoded = EncodingFactory::encode<Value>(
+      std::move(policy),
+      std::span<const Value>{input.data(), input.size()},
+      encodeBuffer);
   const std::string encodedStorage{encoded};
 
   velox::BufferPool bufferPool{velox::BufferPool::kDefaultCapacity};
@@ -271,8 +320,9 @@ TEST(PFOREncodingBufferPoolTest, sliceReturnsScratchBufferToPool) {
   EncodingType encoding{*pool, sliced, nullptr, options};
   std::vector<Value> output(128);
   encoding.materialize(static_cast<uint32_t>(output.size()), output.data());
-  EXPECT_EQ(
-      output, std::vector<Value>(input.begin() + 17, input.begin() + 17 + 128));
+  EXPECT_THAT(
+      output,
+      testing::ElementsAreArray(input.begin() + 17, input.begin() + 145));
 }
 
 struct PforBitWidthStorageParam {
@@ -328,7 +378,7 @@ TEST_P(PforBitWidthStorageTest, storesExpectedBasePayloadWidth) {
       EncodingFactory().create(*pool, encodedStorage, nullptr, options);
   std::vector<uint32_t> decoded(values.size());
   encoding->materialize(static_cast<uint32_t>(decoded.size()), decoded.data());
-  EXPECT_EQ(decoded, values);
+  EXPECT_THAT(decoded, testing::ElementsAreArray(values));
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -391,28 +441,24 @@ TYPED_TEST(PFOREncodingTest, skipAndMaterialize) {
   encoding->reset();
   std::vector<T> chunk(50);
   encoding->materialize(50, chunk.data());
-  for (uint32_t i = 0; i < 50; ++i) {
-    EXPECT_EQ(chunk[i], values[i]);
-  }
+  EXPECT_THAT(
+      chunk, testing::ElementsAreArray(values.begin(), values.begin() + 50));
   encoding->skip(75);
   encoding->materialize(50, chunk.data());
-  for (uint32_t i = 0; i < 50; ++i) {
-    EXPECT_EQ(chunk[i], values[125 + i]) << "i=" << i;
-  }
+  EXPECT_THAT(
+      chunk,
+      testing::ElementsAreArray(values.begin() + 125, values.begin() + 175));
   // 50 read + 75 skip + 50 read + 75 skip + 50 read == 300 == values.size()
   encoding->skip(75);
   encoding->materialize(50, chunk.data());
-  for (uint32_t i = 0; i < 50; ++i) {
-    EXPECT_EQ(chunk[i], values[250 + i]) << "i=" << i;
-  }
+  EXPECT_THAT(
+      chunk, testing::ElementsAreArray(values.begin() + 250, values.end()));
 
   // Reset must restore all cursors so a second pass produces identical output.
   encoding->reset();
   std::vector<T> all(values.size());
   encoding->materialize(static_cast<uint32_t>(values.size()), all.data());
-  for (size_t i = 0; i < values.size(); ++i) {
-    EXPECT_EQ(all[i], values[i]) << "after-reset i=" << i;
-  }
+  EXPECT_THAT(all, testing::ElementsAreArray(values));
 }
 
 TYPED_TEST(PFOREncodingTest, slice) {
@@ -463,9 +509,9 @@ TYPED_TEST(PFOREncodingTest, slice) {
 
       std::vector<T> output(range.length);
       encoding.materialize(range.length, output.data());
-      EXPECT_EQ(
+      EXPECT_THAT(
           output,
-          std::vector<T>(
+          testing::ElementsAreArray(
               values.begin() + range.offset,
               values.begin() + range.offset + range.length));
     }
@@ -619,10 +665,7 @@ class PFOREncodingFuzzerTest : public ::testing::Test {
       std::vector<T> decoded(values.size());
       encoding->materialize(
           static_cast<uint32_t>(values.size()), decoded.data());
-      for (size_t i = 0; i < values.size(); ++i) {
-        ASSERT_EQ(decoded[i], values[i])
-            << "iter=" << iter << " i=" << i << " size=" << numValues;
-      }
+      ASSERT_THAT(decoded, testing::ElementsAreArray(values));
 
       std::uniform_int_distribution<uint32_t> offsetDist(0, numValues - 1);
       const uint32_t sliceOffset = offsetDist(rng);
@@ -638,11 +681,12 @@ class PFOREncodingFuzzerTest : public ::testing::Test {
       PFOREncoding<T> slicedEncoding{*pool_, sliced, nullptr};
       std::vector<T> slicedValues(sliceLength);
       slicedEncoding.materialize(sliceLength, slicedValues.data());
-      for (uint32_t i = 0; i < sliceLength; ++i) {
-        ASSERT_EQ(slicedValues[i], values[sliceOffset + i])
-            << "iter=" << iter << " sliceOffset=" << sliceOffset << " i=" << i
-            << " sliceLength=" << sliceLength;
-      }
+      ASSERT_THAT(
+          slicedValues,
+          testing::ElementsAreArray(
+              values.begin() + sliceOffset,
+              values.begin() + sliceOffset + sliceLength))
+          << "sliceOffset=" << sliceOffset << " sliceLength=" << sliceLength;
 
       // Random skip/materialize sequence.
       encoding->reset();
@@ -662,10 +706,11 @@ class PFOREncodingFuzzerTest : public ::testing::Test {
             std::max<uint32_t>(1, stepDist(rng) % (numValues - cursor + 1));
         std::vector<T> chunk(matCount);
         encoding->materialize(matCount, chunk.data());
-        for (uint32_t i = 0; i < matCount; ++i) {
-          ASSERT_EQ(chunk[i], values[cursor + i])
-              << "iter=" << iter << " cursor=" << cursor << " i=" << i;
-        }
+        ASSERT_THAT(
+            chunk,
+            testing::ElementsAreArray(
+                values.begin() + cursor, values.begin() + cursor + matCount))
+            << "cursor=" << cursor;
         cursor += matCount;
       }
     }
@@ -710,6 +755,251 @@ TEST_F(PFOREncodingFuzzerTest, encodeRejectsEmpty) {
           std::span<const uint32_t>{empty.data(), empty.size()},
           buffer),
       "Pfor encoding cannot be used with 0 rows.");
+}
+
+// --- Slice end-to-end coverage for exception-position edge cases ----------
+
+TYPED_TEST(PFOREncodingTest, sliceWithZeroSourceExceptions) {
+  // A source with numExceptions == 0 has no exception-positions sub-stream at
+  // all. Slicing a non-empty range must still round-trip -- the slice path
+  // needs to skip the positions-stream logic entirely.
+  using T = TypeParam;
+  if constexpr (sizeof(T) < 4) {
+    return;
+  } else {
+    Vector<T> valuesVec{this->pool_.get()};
+    for (uint32_t i = 0; i < 256; ++i) {
+      valuesVec.push_back(T{static_cast<uint32_t>(i)});
+    }
+    Buffer buffer{*this->pool_};
+    const auto encoded = Encoder<PFOREncoding<T>>::encode(
+        buffer,
+        valuesVec,
+        CompressionType::Uncompressed,
+        /*options=*/{},
+        /*realNestedSelection=*/true);
+
+    Buffer sliceBuffer{*this->pool_};
+    const auto sliced = PFOREncoding<T>::slice(
+        encoded, /*offset=*/10, /*length=*/100, sliceBuffer, {});
+    PFOREncoding<T> encoding{*this->pool_, sliced, nullptr, {}};
+    EXPECT_EQ(encoding.rowCount(), 100);
+
+    std::vector<T> output(100);
+    encoding.materialize(100, output.data());
+    EXPECT_THAT(
+        output,
+        testing::ElementsAreArray(
+            valuesVec.begin() + 10, valuesVec.begin() + 110));
+  }
+}
+
+TYPED_TEST(PFOREncodingTest, sliceEmptyExceptionRange) {
+  // A slice that covers no exception rows falls out early: no positions stream
+  // is emitted, and the sliced Pfor decodes to the base residuals only.
+  using T = TypeParam;
+  if constexpr (sizeof(T) < 4) {
+    return;
+  } else {
+    Vector<T> valuesVec{this->pool_.get()};
+    for (uint32_t i = 0; i < 256; ++i) {
+      // Only one exception, at row 0. Slicing rows [1, 1 + 100) skips it.
+      valuesVec.push_back(i == 0 ? T{999'999} : T{static_cast<uint32_t>(i)});
+    }
+    Buffer buffer{*this->pool_};
+    const auto encoded = Encoder<PFOREncoding<T>>::encode(
+        buffer,
+        valuesVec,
+        CompressionType::Uncompressed,
+        /*options=*/{},
+        /*realNestedSelection=*/true);
+
+    Buffer sliceBuffer{*this->pool_};
+    const auto sliced = PFOREncoding<T>::slice(
+        encoded, /*offset=*/1, /*length=*/100, sliceBuffer, {});
+    PFOREncoding<T> encoding{*this->pool_, sliced, nullptr, {}};
+    EXPECT_EQ(encoding.rowCount(), 100);
+
+    std::vector<T> output(100);
+    encoding.materialize(100, output.data());
+    EXPECT_THAT(
+        output,
+        testing::ElementsAreArray(
+            valuesVec.begin() + 1, valuesVec.begin() + 101));
+  }
+}
+
+// Extracts the exception-positions sub-stream bytes from a PFOR<T> encoding.
+// Assumes the standard wire layout (see PFOREncoding class docstring): a
+// standard encoding prefix, sizeof(T) baseline bytes, a 1-byte baseBitWidth,
+// a numExceptions varint, then a varint-length-prefixed positions sub-stream.
+template <typename T>
+static std::string_view pforExceptionPositionsBytes(
+    std::string_view encoded,
+    bool useVarintRowCount) {
+  const auto prefixSize =
+      EncodingPrefix::prefixSize(encoded, useVarintRowCount);
+  const char* pos = encoded.data() + prefixSize;
+  pos += sizeof(T);
+  encoding::readChar(pos);
+  varint::readVarint32(&pos);
+  const auto positionsSize = varint::readVarint32(&pos);
+  return {pos, positionsSize};
+}
+
+// Peels the SliceEncoding wrapper the slice path always emits around the
+// exception-positions sub-stream and returns its inner encoding type plus
+// the on-wire value delta.
+struct PforExceptionPositionsSliceInfo {
+  EncodingType outerType;
+  EncodingType innerType;
+  int64_t valueDelta;
+};
+
+template <typename T>
+static PforExceptionPositionsSliceInfo pforExceptionPositionsSliceInfo(
+    std::string_view encoded,
+    const Encoding::Options& options,
+    velox::memory::MemoryPool& pool) {
+  const auto positionsBytes =
+      pforExceptionPositionsBytes<T>(encoded, options.useVarintRowCount);
+  const auto outerType = EncodingPrefix::encodingType(positionsBytes);
+  if (outerType != EncodingType::Slice) {
+    return {.outerType = outerType, .innerType = outerType, .valueDelta = 0};
+  }
+  SliceEncoding<uint32_t> slice{pool, positionsBytes, nullptr, options};
+  return {
+      .outerType = outerType,
+      .innerType = EncodingPrefix::encodingType(slice.innerEncoding()),
+      .valueDelta = slice.valueDelta(),
+  };
+}
+
+TYPED_TEST(PFOREncodingTest, sliceWithTrivialExceptionPositionsFallback) {
+  // Default nested selection makes the exception-positions child Trivial.
+  // The slice path re-emits the retained range through the source's captured
+  // layout, which produces another Trivial<uint32>, and lets SliceEncoding's
+  // Trivial push-down fold the -offset shift into the byte copy -- delta on
+  // the wire is zero.
+  using T = TypeParam;
+  if constexpr (sizeof(T) < 4) {
+    return;
+  } else {
+    Vector<T> valuesVec{this->pool_.get()};
+    for (uint32_t i = 0; i < 300; ++i) {
+      valuesVec.push_back(
+          i % 10 == 7 ? T{100'000 + i}
+                      : T{static_cast<uint32_t>(50 + (i % 64))});
+    }
+    Buffer buffer{*this->pool_};
+    const auto encoded = Encoder<PFOREncoding<T>>::encode(
+        buffer,
+        valuesVec,
+        CompressionType::Uncompressed,
+        /*options=*/{},
+        /*realNestedSelection=*/false);
+
+    // Confirm the source really has a Trivial exception-positions child so
+    // the Trivial fallback branch is exercised.
+    const auto sourcePositionsBytes =
+        pforExceptionPositionsBytes<T>(encoded, /*useVarintRowCount=*/false);
+    ASSERT_EQ(
+        EncodingPrefix::encodingType(sourcePositionsBytes),
+        EncodingType::Trivial);
+
+    Buffer sliceBuffer{*this->pool_};
+    const auto sliced = PFOREncoding<T>::slice(
+        encoded, /*offset=*/50, /*length=*/128, sliceBuffer, {});
+    const auto info = pforExceptionPositionsSliceInfo<T>(
+        sliced, /*options=*/{}, *this->pool_);
+    EXPECT_EQ(info.outerType, EncodingType::Slice);
+    EXPECT_EQ(info.innerType, EncodingType::Trivial);
+    EXPECT_EQ(info.valueDelta, 0);
+
+    PFOREncoding<T> encoding{*this->pool_, sliced, nullptr, {}};
+    ASSERT_EQ(encoding.rowCount(), 128);
+    std::vector<T> output(128);
+    encoding.materialize(128, output.data());
+    EXPECT_THAT(
+        output,
+        testing::ElementsAreArray(
+            valuesVec.begin() + 50, valuesVec.begin() + 178));
+  }
+}
+
+TYPED_TEST(PFOREncodingTest, sliceWithVarintExceptionPositionsFallback) {
+  // Force the exception-positions child to Varint, which has no
+  // SliceEncoding push-down folder. The slice path re-emits the retained
+  // range through the source's captured layout -- another Varint<uint32> --
+  // and hands it to SliceEncoding::wrap. Wrap cannot fold the shift into a
+  // Varint inner, so the -offset delta rides on the wire and the read-time
+  // shift loop applies it.
+  using T = TypeParam;
+  if constexpr (sizeof(T) < 4) {
+    return;
+  } else {
+    Vector<T> valuesVec{this->pool_.get()};
+    for (uint32_t i = 0; i < 300; ++i) {
+      valuesVec.push_back(
+          i % 10 == 7 ? T{100'000 + i}
+                      : T{static_cast<uint32_t>(50 + (i % 64))});
+    }
+
+    // Replay a PFOR layout whose exception-positions child is Varint. The
+    // ReplayedEncodingSelectionPolicy routes the nested encoding through the
+    // child's layout instead of the default read-factor selector.
+    EncodingLayout varintLayout{
+        EncodingType::Varint, {}, CompressionType::Uncompressed};
+    EncodingLayout layout{
+        EncodingType::PFOR,
+        {},
+        CompressionType::Uncompressed,
+        {varintLayout, std::nullopt}};
+    ManualEncodingSelectionPolicyFactory manualFactory;
+    EncodingSelectionPolicyCreator creator =
+        [&manualFactory](DataType dataType) {
+          return manualFactory.createPolicy(dataType);
+        };
+    auto policy = std::make_unique<ReplayedEncodingSelectionPolicy<T>>(
+        std::move(layout), CompressionOptions{}, creator);
+
+    Buffer buffer{*this->pool_};
+    const auto encoded = EncodingFactory::encode<T>(
+        std::move(policy),
+        std::span<const T>{valuesVec.data(), valuesVec.size()},
+        buffer);
+
+    // Confirm the source really has a Varint exception-positions child so
+    // the Varint fallback branch is exercised.
+    const auto sourcePositionsBytes =
+        pforExceptionPositionsBytes<T>(encoded, /*useVarintRowCount=*/false);
+    ASSERT_EQ(
+        EncodingPrefix::encodingType(sourcePositionsBytes),
+        EncodingType::Varint);
+
+    constexpr uint32_t kOffset = 50;
+    constexpr uint32_t kLength = 128;
+    Buffer sliceBuffer{*this->pool_};
+    const auto sliced =
+        PFOREncoding<T>::slice(encoded, kOffset, kLength, sliceBuffer, {});
+    const auto info = pforExceptionPositionsSliceInfo<T>(
+        sliced, /*options=*/{}, *this->pool_);
+    EXPECT_EQ(info.outerType, EncodingType::Slice);
+    // Captured layout preserves the source's Varint shape.
+    EXPECT_EQ(info.innerType, EncodingType::Varint);
+    // Varint has no push-down folder, so the -offset shift lands on the wire.
+    EXPECT_EQ(info.valueDelta, -static_cast<int64_t>(kOffset));
+
+    PFOREncoding<T> encoding{*this->pool_, sliced, nullptr, {}};
+    ASSERT_EQ(encoding.rowCount(), kLength);
+    std::vector<T> output(kLength);
+    encoding.materialize(kLength, output.data());
+    EXPECT_THAT(
+        output,
+        testing::ElementsAreArray(
+            valuesVec.begin() + kOffset,
+            valuesVec.begin() + kOffset + kLength));
+  }
 }
 
 } // namespace facebook::nimble::test

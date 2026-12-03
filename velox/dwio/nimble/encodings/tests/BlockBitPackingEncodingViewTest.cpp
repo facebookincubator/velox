@@ -18,15 +18,20 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+#include <span>
+#include <string>
+#include <vector>
+
 #include "fmt/core.h"
-#include "velox/dwio/nimble/encodings/BlockBitPackingEncoding.h"
+#include "velox/dwio/nimble/common/tests/GTestUtils.h"
+#include "velox/dwio/nimble/encodings/deprecated/BlockBitPackingEncoding.h"
 
 using namespace facebook;
 
-using EncodingViewTest = nimble::test::EncodingViewTest;
 using BlockBitPackingEncodingViewTest = nimble::test::EncodingViewTest;
 
-TEST_F(EncodingViewTest, readsBlockBitPackingEncoding) {
+TEST_P(BlockBitPackingEncodingViewTest, readsBlockBitPackingEncoding) {
   nimble::Vector<int32_t> values{pool_.get()};
   for (auto i = 0; i < 20; ++i) {
     values.push_back(i < 10 ? 500 + i : 9000 + (i % 3));
@@ -34,16 +39,108 @@ TEST_F(EncodingViewTest, readsBlockBitPackingEncoding) {
 
   nimble::Encoding::Options options;
   options.blockBitPackingBlockSize = 8;
-  expectReads<nimble::BlockBitPackingEncoding<int32_t>>(
+  expectReads<nimble::deprecated::BlockBitPackingEncoding<int32_t>>(
       values, {17, 0, 8, 9, 19, 3}, options);
 }
 
-TEST_F(BlockBitPackingEncodingViewTest, concurrent) {
+TEST_P(BlockBitPackingEncodingViewTest, readsInternallyCompressedPayload) {
+  const auto values = randomNarrowUnsigned<uint32_t>(/*seed=*/40);
+  const auto positions = randomizedPositions(/*seed=*/41);
+  nimble::Encoding::Options options;
+  options.blockBitPackingBlockSize = 64;
+  for (const auto compressionType :
+       {nimble::CompressionType::Zstd, nimble::CompressionType::MetaInternal}) {
+    SCOPED_TRACE(nimble::toString(compressionType));
+    expectReads<nimble::deprecated::BlockBitPackingEncoding<uint32_t>>(
+        values, positions, options, compressionType);
+  }
+}
+
+DEBUG_ONLY_TEST_P(
+    BlockBitPackingEncodingViewTest,
+    rejectsTruncatedPackedPayload) {
+  using Encoding = nimble::deprecated::BlockBitPackingEncoding<uint32_t>;
+  const auto values = randomNarrowUnsigned<uint32_t>(/*seed=*/42);
+  nimble::Encoding::Options options;
+  options.blockBitPackingBlockSize = 64;
+  const auto serialized = nimble::test::Encoder<Encoding>::encode(
+      *buffer_, values, nimble::CompressionType::Uncompressed, options);
+  const std::string truncated{serialized.substr(0, serialized.size() - 1)};
+
+  options.cacheEncodingView = cacheEncodingView();
+  if (cacheEncodingView()) {
+    // A cached view checks every block against the payload when it is created.
+    NIMBLE_ASSERT_THROW(
+        nimble::createEncodingView(truncated, pool_.get(), options),
+        "BlockBitPacking block payload exceeds packed payload");
+    return;
+  }
+
+  // Without caching, a read checks the block it reaches.
+  const auto view = nimble::createEncodingView(truncated, pool_.get(), options);
+  uint32_t value;
+  view->readAt(0, &value);
+  NIMBLE_ASSERT_THROW(
+      view->readAt(view->rowCount() - 1, &value),
+      "BlockBitPacking block payload exceeds packed payload");
+}
+
+TEST_P(BlockBitPackingEncodingViewTest, readsIndexedBlockRuns) {
+  using Encoding = nimble::deprecated::BlockBitPackingEncoding<uint32_t>;
+  auto values = makeVector<uint32_t>({
+      42,  42,
+      42,  42,
+      42,  42,
+      42,  42,
+      100, 101,
+      103, 104,
+      108, 110,
+      111, 112,
+      0,   std::numeric_limits<uint32_t>::max(),
+      1,   std::numeric_limits<uint32_t>::max() - 1,
+      2,   std::numeric_limits<uint32_t>::max() - 2,
+      3,   std::numeric_limits<uint32_t>::max() - 3,
+      200, 205,
+      206, 210,
+      211, 212,
+      220, 221,
+  });
+
+  const std::vector<uint32_t> indices{
+      1, 7, 0, 8, 10, 15, 9, 16, 18, 23, 17, 24, 26, 29, 25, 31, 31, 30, 2};
+  std::vector<uint32_t> expected;
+  expected.reserve(indices.size());
+  for (const auto index : indices) {
+    expected.push_back(values[index]);
+  }
+
+  nimble::Encoding::Options baseOptions;
+  baseOptions.blockBitPackingBlockSize = 8;
+  for (const auto useVarintRowCount : {false, true}) {
+    SCOPED_TRACE(fmt::format("useVarintRowCount={}", useVarintRowCount));
+    auto options = baseOptions;
+    options.useVarintRowCount = useVarintRowCount;
+    auto serialized = nimble::test::Encoder<Encoding>::encode(
+        *buffer_, values, nimble::CompressionType::Uncompressed, options);
+    auto view = nimble::createEncodingView(serialized, pool_.get(), options);
+    ASSERT_NE(view, nullptr);
+
+    std::vector<uint32_t> actual(indices.size());
+    view->readAt(
+        std::span<const uint32_t>{indices.data(), indices.size()},
+        actual.data());
+    EXPECT_EQ(actual, expected);
+  }
+}
+
+TEST_P(BlockBitPackingEncodingViewTest, concurrent) {
   nimble::Encoding::Options options;
   options.blockBitPackingBlockSize = 64;
 
-  expectConcurrentReads<nimble::BlockBitPackingEncoding<uint32_t>>(
+  expectConcurrentReads<nimble::deprecated::BlockBitPackingEncoding<uint32_t>>(
       randomNarrowUnsigned<uint32_t>(/*seed=*/23),
       randomizedPositions(/*seed=*/24),
       options);
 }
+
+INSTANTIATE_ENCODING_VIEW_TEST_SUITE(BlockBitPackingEncodingViewTest);

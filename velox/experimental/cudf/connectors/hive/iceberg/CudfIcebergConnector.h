@@ -36,8 +36,10 @@ class CudfIcebergConnector final
       std::shared_ptr<const ConfigBase> config,
       folly::Executor* executor);
 
-  /// Creates a CudfIcebergDataSource when reading from Iceberg tables when cudf
-  /// is registered, otherwise falls back to the base IcebergDataSource.
+  /// Creates a CudfIcebergDataSource when
+  /// CudfHiveDataSource::cannotReadReason() accepts the scan, which requires
+  /// cuDF to be enabled for the catalog being read. Otherwise, falls back to
+  /// the base IcebergDataSource.
   ///
   /// @param outputType The schema of the output data to read.
   /// @param tableHandle The table handle containing table metadata.
@@ -55,7 +57,7 @@ class CudfIcebergConnector final
   }
 
   bool supportsSplitPreload() const override {
-    return false;
+    return true;
   }
 
  private:

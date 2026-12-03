@@ -91,6 +91,10 @@ struct MetaInternalCompressionParameters {
   int16_t decompressionLevel = 0;
   bool useVariableBitWidthCompressor = true;
   MetaInternalCompressionKey compressionKey;
+  /// Copied from
+  /// CompressionOptions::internalDecompressionVerificationRateOverrides.
+  std::vector<std::pair<DataType, int32_t>>
+      decompressionVerificationRateOverrides{};
 };
 
 struct OpenZLCompressionParameters {
@@ -131,16 +135,30 @@ struct CompressionOptions {
   uint32_t internalDecompressionLevel = 2;
   bool useVariableBitWidthCompressor = false;
   MetaInternalCompressionKey metaInternalCompressionKey{};
+  /// Per-data-type rates for the MetaInternal compressor's decompression
+  /// verification, which decompresses the output of one in every `rate`
+  /// compress calls and compares it with the input. Data types without an entry
+  /// skip the verification, as does a rate of 0.
+  std::vector<std::pair<DataType, int32_t>>
+      internalDecompressionVerificationRateOverrides{};
   uint64_t openzlMinCompressionSize = kOpenZLMinCompressionSize;
   int32_t openzlCompressionLevel = 6;
   int32_t openzlDecompressionLevel = 3;
   int32_t openzlFormatVersion = 25;
   /// Per-encoding overrides for compressionAcceptRatio.
-  /// BlockBitPacking default 0.7: data is already well-packed via per-block
-  /// baselines, so compression must save at least 30% to justify CPU cost.
+  /// BlockBitPacking and BlockBitPackingV2 default 0.7: data is already
+  /// well-packed via per-block baselines, so compression must save at least 30%
+  /// to justify CPU cost.
   std::vector<std::pair<EncodingType, float>> compressionAcceptRatioOverrides =
-      {{EncodingType::BlockBitPacking, 0.7f}};
+      {{EncodingType::BlockBitPacking, 0.7f},
+       {EncodingType::BlockBitPackingV2, 0.7f}};
 };
+
+/// Bounds of Encoding::Options::fixedBitWidthTypedLanesOpenzlLevel. The level
+/// is OpenZL's compression level, whose range OpenZL documents as "typically
+/// 1-9" (compressionLevel in openzl/prod/src/openzl/compress/gcparams.h).
+constexpr int32_t kMinTypedLanesOpenzlLevel = 1;
+constexpr int32_t kMaxTypedLanesOpenzlLevel = 9;
 
 class CompressionPolicy {
  public:

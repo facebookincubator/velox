@@ -23,6 +23,7 @@ add_executable(
   PageIndexTest.cpp
   PropertiesTest.cpp
   SchemaTest.cpp
+  SizeStatisticsTest.cpp
   StatisticsTest.cpp
   StringTruncationTest.cpp
   TypesTest.cpp
@@ -40,6 +41,7 @@ target_link_libraries(
   arrow_testing
   velox_dwio_native_parquet_reader
   velox_test_util
+  velox_vector_test_lib
 )
 
 add_library(
@@ -49,6 +51,7 @@ add_library(
   ColumnReader.cpp
   ColumnScanner.cpp
   FileReader.cpp
+  ParquetTestFile.cpp
   TestUtil.cpp
   XxHasher.cpp
 )
@@ -60,6 +63,7 @@ velox_add_test_headers(
   ColumnScanner.h
   FileReader.h
   Hasher.h
+  ParquetTestFile.h
   TestUtil.h
   XxHasher.h
 )
@@ -68,5 +72,7 @@ target_link_libraries(
   velox_dwio_arrow_parquet_writer_test_lib
   arrow
   velox_dwio_arrow_parquet_writer_lib
+  velox_dwio_native_parquet_reader
+  velox_test_util
   GTest::gtest
 )

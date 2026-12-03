@@ -75,6 +75,8 @@ HiveTypeParser::HiveTypeParser() {
       "timestamp with local time zone");
   setupMetadata<TokenType::Timestamp, TypeKind::TIMESTAMP>("timestamp");
   setupMetadata<TokenType::Opaque, TypeKind::OPAQUE>("opaque");
+  // "void" is the Hive/Presto serialization of the Iceberg V3 unknown type.
+  setupMetadata<TokenType::Void, TypeKind::UNKNOWN>("void");
   setupMetadata<TokenType::List, TypeKind::ARRAY>("array");
   setupMetadata<TokenType::Map, TypeKind::MAP>("map");
   setupMetadata<TokenType::Struct, TypeKind::ROW>({"struct", "row"});
@@ -146,6 +148,8 @@ Result HiveTypeParser::parseType() {
       // An instant, not a wall-clock reading: it must not degrade to TIMESTAMP,
       // which would silently drop the UTC contract.
       return Result{TIMESTAMP_WITH_TIME_ZONE()};
+    } else if (nt.metadata->tokenString[0] == "void") {
+      return Result{UNKNOWN()};
     }
     auto scalarType = createScalarType(nt.typeKind());
     VELOX_CHECK_NOT_NULL(

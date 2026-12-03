@@ -18,23 +18,104 @@
 #include <folly/container/F14Set.h>
 #include <algorithm>
 
+#include "velox/exec/MergeJoinStatNames.h"
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/OperatorUtils.h"
 #include "velox/exec/Task.h"
 #include "velox/expression/FieldReference.h"
+#include "velox/vector/FlatMapVector.h"
 
 namespace facebook::velox::exec {
 
 namespace {
+// Copies the rows that delayFlatMapCopy() recorded into the columns of
+// 'target', first making a column that is not a flat map yet into one that
+// keeps its first 'numRows' rows. 'flatMapCopies' is indexed by target column.
+void copyDelayedFlatMap(
+    const RowVectorPtr& target,
+    vector_size_t numRows,
+    std::vector<FlatMapRowCopies>& flatMapCopies) {
+  for (column_index_t channel = 0; channel < flatMapCopies.size(); ++channel) {
+    if (flatMapCopies[channel].empty()) {
+      continue;
+    }
+    auto& targetChild = target->childAt(channel);
+    if (targetChild->encoding() != VectorEncoding::Simple::FLAT_MAP) {
+      auto flatMap = std::make_shared<FlatMapVector>(
+          targetChild->pool(),
+          targetChild->type(),
+          nullptr,
+          targetChild->size(),
+          BaseVector::create(
+              targetChild->type()->asMap().keyType(), 0, targetChild->pool()),
+          std::vector<VectorPtr>{},
+          std::vector<BufferPtr>{});
+      flatMap->copy(targetChild.get(), 0, 0, numRows);
+      targetChild = std::move(flatMap);
+    }
+    for (const auto& [source, ranges] : flatMapCopies[channel]) {
+      targetChild->copyRanges(source.get(), ranges);
+    }
+    flatMapCopies[channel].clear();
+  }
+}
+
+// Records row 'sourceIndex' of the flat map 'source' in 'copies' for
+// copyDelayedFlatMap() to copy into row 'targetIndex' of 'target'. Until then
+// the row is null, or an empty map if 'target' is not a flat map yet.
+void delayFlatMapCopy(
+    const VectorPtr& source,
+    vector_size_t sourceIndex,
+    const VectorPtr& target,
+    vector_size_t targetIndex,
+    FlatMapRowCopies& copies) {
+  if (source->isNullAt(sourceIndex)) {
+    target->setNull(targetIndex, true);
+    return;
+  }
+  target->setNull(targetIndex, false);
+  if (target->encoding() == VectorEncoding::Simple::MAP) {
+    target->asUnchecked<MapVector>()->setOffsetAndSize(targetIndex, 0, 0);
+  }
+  const auto& sourceMap = BaseVector::wrappedVectorShared(source);
+  auto copy = copies.rbegin();
+  while (copy != copies.rend() && copy->first != sourceMap) {
+    ++copy;
+  }
+  auto& ranges = copy == copies.rend()
+      ? copies.emplace_back(sourceMap, std::vector<BaseVector::CopyRange>{})
+            .second
+      : copy->second;
+  const auto row = source->wrappedIndex(sourceIndex);
+  if (!ranges.empty() &&
+      ranges.back().sourceIndex + ranges.back().count == row &&
+      ranges.back().targetIndex + ranges.back().count == targetIndex) {
+    ++ranges.back().count;
+  } else {
+    ranges.push_back({row, targetIndex, 1});
+  }
+}
+
 void copyRow(
     const RowVectorPtr& source,
     vector_size_t sourceIndex,
     const RowVectorPtr& target,
     vector_size_t targetIndex,
-    const std::vector<IdentityProjection>& projections) {
+    const std::vector<IdentityProjection>& projections,
+    std::vector<FlatMapRowCopies>& flatMapCopies) {
   for (const auto& projection : projections) {
     const auto& sourceChild = source->childAt(projection.inputChannel);
     const auto& targetChild = target->childAt(projection.outputChannel);
+    if (sourceChild->wrappedVector()->encoding() ==
+        VectorEncoding::Simple::FLAT_MAP) {
+      delayFlatMapCopy(
+          sourceChild,
+          sourceIndex,
+          targetChild,
+          targetIndex,
+          flatMapCopies[projection.outputChannel]);
+      continue;
+    }
     targetChild->copy(sourceChild.get(), targetIndex, sourceIndex, 1);
   }
 }
@@ -60,6 +141,8 @@ MergeJoin::MergeJoin(
           driverCtx->queryConfig().preferredOutputBatchRows()},
       dynamicOutputBatchSizeEnabled_{
           driverCtx->queryConfig().mergeJoinOutputBatchStartSize() != 0},
+      streamLeftSideEnabled_{
+          driverCtx->queryConfig().mergeJoinStreamLeftSide()},
       joinType_{joinNode->joinType()},
       numKeys_{joinNode->leftKeys().size()},
       rightNodeId_{joinNode->sources()[1]->id()},
@@ -388,7 +471,12 @@ bool MergeJoin::tryAddOutputRowForRightJoin() {
     rawRightOutputIndices_[outputSize_] = rightRowIndex_++;
   } else {
     copyRow(
-        rightInput_, rightRowIndex_++, output_, outputSize_, rightProjections_);
+        rightInput_,
+        rightRowIndex_++,
+        output_,
+        outputSize_,
+        rightProjections_,
+        outputFlatMapCopies_);
   }
 
   for (const auto& projection : leftProjections_) {
@@ -415,8 +503,21 @@ void MergeJoin::flattenRightProjections() {
 
   for (const auto& projection : rightProjections_) {
     auto& currentVector = children[projection.outputChannel];
-    auto newFlat = BaseVector::create(
-        currentVector->type(), outputBatchSize_, operatorCtx_->pool());
+    auto newFlat = currentVector->wrappedVector()->encoding() ==
+            VectorEncoding::Simple::FLAT_MAP
+        ? std::make_shared<FlatMapVector>(
+              operatorCtx_->pool(),
+              currentVector->type(),
+              nullptr,
+              outputBatchSize_,
+              BaseVector::create(
+                  currentVector->type()->asMap().keyType(),
+                  0,
+                  operatorCtx_->pool()),
+              std::vector<VectorPtr>{},
+              std::vector<BufferPtr>{})
+        : BaseVector::create(
+              currentVector->type(), outputBatchSize_, operatorCtx_->pool());
     newFlat->copy(currentVector.get(), 0, 0, outputSize_);
     children[projection.outputChannel] = std::move(newFlat);
   }
@@ -462,7 +563,13 @@ bool MergeJoin::tryAddOutputRow(
     // (rightIndices_).
     rawRightOutputIndices_[outputSize_] = rightRow;
   } else {
-    copyRow(rightBatch, rightRow, output_, outputSize_, rightProjections_);
+    copyRow(
+        rightBatch,
+        rightRow,
+        output_,
+        outputSize_,
+        rightProjections_,
+        outputFlatMapCopies_);
   }
 
   if (filter_) {
@@ -471,13 +578,15 @@ bool MergeJoin::tryAddOutputRow(
         leftRow,
         filterInput_,
         outputSize_,
-        filterLeftInputProjections_);
+        filterLeftInputProjections_,
+        filterFlatMapCopies_);
     copyRow(
         rightBatch,
         rightRow,
         filterInput_,
         outputSize_,
-        filterRightInputProjections_);
+        filterRightInputProjections_,
+        filterFlatMapCopies_);
 
     if (joinTracker_) {
       if (isRightJoin(joinType_) || isRightSemiFilterJoin(joinType_)) {
@@ -532,22 +641,40 @@ bool MergeJoin::prepareOutput(
   rightOutputIndices_ = allocateIndices(outputBatchSize_, pool());
   rawRightOutputIndices_ = rightOutputIndices_->asMutable<vector_size_t>();
 
+  // Output columns without an input batch are flat maps if their input ever
+  // was one.
+  flatMapOutputs_.resize(outputType_->size());
+  auto createColumn = [&](column_index_t channel) {
+    const auto& type = outputType_->childAt(channel);
+    return flatMapOutputs_[channel]
+        ? std::make_shared<FlatMapVector>(
+              operatorCtx_->pool(),
+              type,
+              nullptr,
+              outputBatchSize_,
+              BaseVector::create(
+                  type->asMap().keyType(), 0, operatorCtx_->pool()),
+              std::vector<VectorPtr>{},
+              std::vector<BufferPtr>{})
+        : BaseVector::create(type, outputBatchSize_, operatorCtx_->pool());
+  };
+
   // Create left side projection outputs.
   std::vector<VectorPtr> localColumns(outputType_->size());
   if (left == nullptr) {
     for (const auto& projection : leftProjections_) {
-      localColumns[projection.outputChannel] = BaseVector::create(
-          outputType_->childAt(projection.outputChannel),
-          outputBatchSize_,
-          operatorCtx_->pool());
+      localColumns[projection.outputChannel] =
+          createColumn(projection.outputChannel);
     }
   } else {
     for (const auto& projection : leftProjections_) {
+      const auto& child = left->childAt(projection.inputChannel);
+      if (child->wrappedVector()->encoding() ==
+          VectorEncoding::Simple::FLAT_MAP) {
+        flatMapOutputs_[projection.outputChannel] = true;
+      }
       localColumns[projection.outputChannel] = BaseVector::wrapInDictionary(
-          {},
-          leftOutputIndices_,
-          outputBatchSize_,
-          left->childAt(projection.inputChannel));
+          {}, leftOutputIndices_, outputBatchSize_, child);
     }
   }
   currentLeft_ = left;
@@ -555,19 +682,19 @@ bool MergeJoin::prepareOutput(
   // Create right side projection outputs.
   if (right == nullptr) {
     for (const auto& projection : rightProjections_) {
-      localColumns[projection.outputChannel] = BaseVector::create(
-          outputType_->childAt(projection.outputChannel),
-          outputBatchSize_,
-          operatorCtx_->pool());
+      localColumns[projection.outputChannel] =
+          createColumn(projection.outputChannel);
     }
     isRightFlattened_ = true;
   } else {
     for (const auto& projection : rightProjections_) {
+      const auto& child = right->childAt(projection.inputChannel);
+      if (child->wrappedVector()->encoding() ==
+          VectorEncoding::Simple::FLAT_MAP) {
+        flatMapOutputs_[projection.outputChannel] = true;
+      }
       localColumns[projection.outputChannel] = BaseVector::wrapInDictionary(
-          {},
-          rightOutputIndices_,
-          outputBatchSize_,
-          right->childAt(projection.inputChannel));
+          {}, rightOutputIndices_, outputBatchSize_, child);
     }
     isRightFlattened_ = false;
   }
@@ -580,6 +707,9 @@ bool MergeJoin::prepareOutput(
       outputBatchSize_,
       std::move(localColumns));
   outputSize_ = 0;
+  outputFlatMapCopies_.assign(outputType_->size(), {});
+  filterFlatMapCopies_.assign(
+      filter_ != nullptr ? filterInputType_->size() : 0, {});
 
   if (isFullJoin(joinType_) && filter_) {
     rightRowIds_ = AlignedBuffer::allocate<uint64_t>(outputBatchSize_, pool());
@@ -611,6 +741,8 @@ bool MergeJoin::prepareOutput(
       // reset non-reusable buffers and updates child vectors for reusing.
       if (child->typeKind() == TypeKind::ARRAY) {
         child->as<ArrayVector>()->prepareForReuse();
+      } else if (child->encoding() == VectorEncoding::Simple::FLAT_MAP) {
+        child->as<FlatMapVector>()->prepareForReuse();
       } else if (child->typeKind() == TypeKind::MAP) {
         child->as<MapVector>()->prepareForReuse();
       }
@@ -659,7 +791,7 @@ bool MergeJoin::addToOutputImpl() {
       }
       matchedRightRowIds_.clear();
       leftMatch_.reset();
-      rightMatch_.reset();
+      resetRightMatch();
       return outputSize_ == outputBatchSize_;
     }
   }
@@ -778,10 +910,26 @@ bool MergeJoin::addToOutputImpl() {
       }
       matchedRightRowIds_.clear();
     }
+
+    if (!leftMatch_->complete && canStreamLeftSide()) {
+      // Every left row buffered so far has been emitted, but the group runs on
+      // into batches not read yet. Drop what was consumed and keep the right
+      // group, which the rest of the left rows still join against. The cursors
+      // are normally discarded along with the matches by the reset below; here
+      // the matches survive, so retire them by hand.
+      leftMatch_->cursor.reset();
+      rightMatch_->cursor.reset();
+      releaseConsumedLeftMatchInputs();
+      // outputSize_ is only reset when a new output_ is allocated, so it still
+      // holds the count of a batch already handed off. Without output_ there is
+      // nothing to report as full. doGetOutput() stops on the open group rather
+      // than continuing into the single-side paths.
+      return output_ != nullptr && outputSize_ == outputBatchSize_;
+    }
   }
 
   leftMatch_.reset();
-  rightMatch_.reset();
+  resetRightMatch();
   return outputSize_ == outputBatchSize_;
 }
 
@@ -792,7 +940,13 @@ void MergeJoin::appendProvisionalRightRow(
   if (!isRightFlattened_) {
     rawRightOutputIndices_[outputSize_] = rightRowIndex;
   } else {
-    copyRow(rightBatch, rightRowIndex, output_, outputSize_, rightProjections_);
+    copyRow(
+        rightBatch,
+        rightRowIndex,
+        output_,
+        outputSize_,
+        rightProjections_,
+        outputFlatMapCopies_);
   }
 
   rawLeftOutputIndices_[outputSize_] = 0;
@@ -939,6 +1093,8 @@ RowVectorPtr MergeJoin::getOutput() {
   for (;;) {
     auto output = doGetOutput();
     if (output != nullptr && output->size() > 0) {
+      flushDelayedFlatMapCopies(output, output->size());
+
       // Update the batch size based on the output before filtering.
       updateOutputBatchSize(output);
 
@@ -1078,7 +1234,9 @@ RowVectorPtr MergeJoin::doGetOutput() {
   // match.
   if (leftMatch_ && leftMatch_->cursor) {
     VELOX_CHECK(rightMatch_ && rightMatch_->cursor);
-    VELOX_CHECK(leftMatch_->complete);
+    // When streaming the left side the output batch can fill part-way through
+    // a group whose remaining left rows have not been read yet.
+    VELOX_CHECK(leftMatch_->complete || canStreamLeftSide());
     VELOX_CHECK(rightMatch_->complete);
 
     // Not all rows from the last match fit in the output. Continue producing
@@ -1093,20 +1251,36 @@ RowVectorPtr MergeJoin::doGetOutput() {
   if (leftMatch_) {
     VELOX_CHECK(rightMatch_);
     if (!advanceMatch()) {
-      return nullptr;
+      // When streaming the left side the group is emitted in installments, so
+      // an incomplete left match with a complete right one still has output to
+      // produce. Anything else needs more input first.
+      if (!canStreamLeftSide() || !rightMatch_->complete ||
+          leftMatch_->complete) {
+        return nullptr;
+      }
+    } else {
+      VELOX_CHECK(leftMatch_->complete);
+      VELOX_CHECK(rightMatch_->complete);
     }
-    VELOX_CHECK(leftMatch_->complete);
-    VELOX_CHECK(rightMatch_->complete);
   }
 
   // There is no output-in-progress match, but there can be a complete match
   // ready for output.
   if (leftMatch_) {
-    VELOX_CHECK(leftMatch_->complete);
+    VELOX_CHECK(leftMatch_->complete || canStreamLeftSide());
     VELOX_CHECK(rightMatch_ && rightMatch_->complete);
 
     if (addToOutput()) {
       return std::move(output_);
+    }
+
+    // Only a streamed group survives addToOutput(); the buffered path resets
+    // both matches. It still has left rows that have not been read, so the
+    // single-side paths below must not run: leftHasNoInput() is noMoreInput_
+    // rather than an empty input_, so the inner join branch would reach
+    // clearLeftInput() and drop a batch this group still needs.
+    if (leftMatch_) {
+      return nullptr;
     }
   }
 
@@ -1384,14 +1558,42 @@ RowVectorPtr MergeJoin::handleSingleSideOutput() {
   return nullptr;
 }
 
+bool MergeJoin::canStreamLeftSide() const {
+  return streamLeftSideEnabled_ &&
+      (isInnerJoin(joinType_) || (filter_ == nullptr && isLeftJoin(joinType_)));
+}
+
+void MergeJoin::releaseConsumedLeftMatchInputs() {
+  auto& inputs = leftMatch_->inputs;
+  // The anchor plus the one batch appended since. This bound is what streaming
+  // buys; nothing else here would notice if it were lost.
+  VELOX_CHECK_LE(inputs.size(), 2);
+  // An open group ran to the end of its last batch: both findEndOfMatch() and
+  // the Match constructor leave endRowIndex at the batch size when they report
+  // incomplete, which is what makes the assignment below land past the retained
+  // batch rather than inside it.
+  VELOX_CHECK_EQ(leftMatch_->endRowIndex, inputs.back()->size());
+  if (inputs.size() > 1) {
+    inputs.erase(inputs.begin(), inputs.end() - 1);
+    auto& batchIds = leftMatch_->inputBatchIds;
+    batchIds.erase(batchIds.begin(), batchIds.end() - 1);
+    ++streamedLeftBatches_;
+  }
+  // The retained batch is consumed whether or not earlier ones were dropped.
+  leftMatch_->startRowIndex = leftMatch_->endRowIndex;
+}
+
 bool MergeJoin::advanceMatch() {
   VELOX_CHECK(leftMatch_);
   VELOX_CHECK(rightMatch_);
 
-  if (!advanceLeftMatch()) {
-    return false;
+  if (canStreamLeftSide()) {
+    // Right first: streaming the left replays the right group for every left
+    // row, so it has to be whole before any output is produced. The buffered
+    // order below advances the right only once the left is complete.
+    return advanceRightMatch() && advanceLeftMatch();
   }
-  return advanceRightMatch();
+  return advanceLeftMatch() && advanceRightMatch();
 }
 
 // Template implementation for advancing left or right match completion.
@@ -1471,8 +1673,43 @@ void MergeJoin::clearLeftInput() {
 }
 
 void MergeJoin::clearRightInput() {
+  if (rightInput_ != nullptr &&
+      (!rightMatch_ ||
+       std::find(
+           rightMatch_->inputs.begin(),
+           rightMatch_->inputs.end(),
+           rightInput_) == rightMatch_->inputs.end())) {
+    flushDelayedFlatMapCopies(output_, outputSize_);
+  }
   rightInput_ = nullptr;
   currentRightInputBatchId_ = 0;
+}
+
+void MergeJoin::resetRightMatch() {
+  if (rightMatch_ &&
+      std::any_of(
+          rightMatch_->inputs.begin(),
+          rightMatch_->inputs.end(),
+          [&](const auto& input) { return input != rightInput_; })) {
+    flushDelayedFlatMapCopies(output_, outputSize_);
+  }
+  rightMatch_.reset();
+}
+
+void MergeJoin::flushDelayedFlatMapCopies(
+    const RowVectorPtr& output,
+    vector_size_t numRows) {
+  if (output == nullptr) {
+    return;
+  }
+  copyDelayedFlatMap(output, numRows, outputFlatMapCopies_);
+  if (filterInput_ != nullptr) {
+    for (const auto& [filterChannel, outputChannel] :
+         filterInputToOutputChannel_) {
+      filterInput_->childAt(filterChannel) = output->childAt(outputChannel);
+    }
+    copyDelayedFlatMap(filterInput_, numRows, filterFlatMapCopies_);
+  }
 }
 
 void MergeJoin::updateOutputBatchSize(const RowVectorPtr& output) {
@@ -1597,26 +1834,16 @@ RowVectorPtr MergeJoin::applyFilter(const RowVectorPtr& output) {
       }
     }
 
-    // Every time we start a new left key match, `processFilterResult()` will
-    // check if at least one row from the previous match passed the filter. If
-    // none did, it calls onMiss to add a record with null right projections
-    // to the output.
-    //
-    // Before we leave the current buffer, since we may not have seen the next
-    // left key match yet, the last key match may still be pending to produce
-    // a row (because `processFilterResult()` was not called yet).
-    //
-    // To handle this, we need to call `noMoreFilterResults()` unless the
-    // same current left key match may continue in the next buffer. So there
-    // are two cases to check:
-    //
-    // 1. If leftMatch_ is nullopt, there for sure the next buffer will
-    // contain a different key match.
-    //
-    // 2. leftMatch_ may not be nullopt, but may be related to a different
-    // (subsequent) left key. So we check if the last row in the batch has the
-    // same left row number as the last key match.
-    if (!leftMatch_ || !joinTracker_->isCurrentLeftMatch(numRows - 1)) {
+    // Filter state can span output batches only while the same outer row
+    // continues.
+    const auto& match =
+        isRightJoin(joinType_) || isRightSemiFilterJoin(joinType_) ? rightMatch_
+                                                                   : leftMatch_;
+    const bool continues = !provisionalRightOutputCursor_.has_value() &&
+        match && match->cursor &&
+        joinTracker_->isLastMatch(
+            match->inputs[match->cursor->batchIndex], match->cursor->rowIndex);
+    if (!continues) {
       joinTracker_->noMoreFilterResults(onMiss);
     }
   } else {
@@ -1675,11 +1902,14 @@ void MergeJoin::close() {
   {
     auto lockedStats = stats_.wlock();
     lockedStats->addRuntimeStat(
-        std::string(MergeJoin::kMatchedLeftRows),
+        std::string(MergeJoinStatNames::kMatchedLeftRows),
         RuntimeCounter(matchedLeftRows_));
     lockedStats->addRuntimeStat(
-        std::string(MergeJoin::kMatchedRightRows),
+        std::string(MergeJoinStatNames::kMatchedRightRows),
         RuntimeCounter(matchedRightRows_));
+    lockedStats->addRuntimeStat(
+        std::string(MergeJoinStatNames::kStreamedLeftBatches),
+        RuntimeCounter(streamedLeftBatches_));
   }
   if (rightSource_) {
     rightSource_->close();
@@ -1703,7 +1933,7 @@ void MergeJoin::finishDrain() {
   clearRightInput();
   nextRightInputBatchId_ = 1;
   leftMatch_.reset();
-  rightMatch_.reset();
+  resetRightMatch();
   provisionalRightOutputCursor_.reset();
   matchedRightRowIds_.clear();
   if (joinTracker_.has_value()) {

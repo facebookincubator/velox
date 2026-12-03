@@ -15,6 +15,7 @@
  */
 
 #include <fmt/format.h>
+#include <fmt/ranges.h> // IWYU pragma: keep
 #include <gtest/gtest.h>
 #include <limits>
 
@@ -310,7 +311,7 @@ TEST_F(HashIndexWriterTest, rejectsNonHashIndexName) {
       std::string{kDenseSortedIndexName},
       std::vector<std::string>{"col1"},
       0.7f,
-      std::nullopt,
+      nullptr,
       0);
   const IndexConfig* configs[] = {config.get()};
   NIMBLE_ASSERT_THROW(

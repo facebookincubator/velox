@@ -28,7 +28,7 @@
 #include "velox/dwio/nimble/tablet/Constants.h"
 #include "velox/dwio/nimble/tablet/IndexGenerated.h"
 #include "velox/dwio/nimble/tablet/MetadataBuffer.h"
-#include "velox/dwio/nimble/velox/ChunkedStreamWriter.h"
+#include "velox/dwio/nimble/writer/ChunkedStreamWriter.h"
 #include "velox/dwio/nimble/writer/Writer.h"
 
 namespace facebook::nimble::index::test {
@@ -119,8 +119,12 @@ PartitionStats ClusterIndexTestHelper::partitionStats(
     uint32_t partitionIndex) const {
   PartitionStats stats;
 
+  NIMBLE_CHECK_EQ(
+      clusterIndex_->keyStreamLayout(), KeyStreamLayout::kPartition);
   const auto* partition = clusterIndex_->loadPartition(partitionIndex);
-  const auto* index = partition->index;
+  const auto* index =
+      flatbuffers::GetRoot<serialization::ClusterIndexPartition>(
+          partition->metadata().content().data());
 
   stats.keyStreamOffset = index->key_stream_offset();
   stats.keyStreamSize = index->key_stream_size();
@@ -153,14 +157,14 @@ StreamStats ChunkStatsTestHelper::streamStats(uint32_t streamId) const {
   StreamStats stats;
 
   const auto* root = flatbuffers::GetRoot<serialization::StripeChunkStats>(
-      chunkStats_->metadata_->content().data());
+      chunkStatsGroupV1MetadataForTest(*chunkStats_).content().data());
 
   const auto* streamChunkCounts = root->stream_chunk_counts();
   if (streamChunkCounts == nullptr) {
     return stats;
   }
 
-  const uint32_t streamCount = chunkStats_->streamCount_;
+  const uint32_t streamCount = chunkStats_->numStreams();
   if (streamId >= streamCount) {
     return stats;
   }
@@ -171,7 +175,7 @@ StreamStats ChunkStatsTestHelper::streamStats(uint32_t streamId) const {
   NIMBLE_CHECK_NOT_NULL(chunkOffsets);
   const auto* chunkNullCounts = root->stream_chunk_null_counts();
 
-  const uint32_t stripeCount = chunkStats_->stripeCount_;
+  const uint32_t stripeCount = chunkStats_->numStripes();
   NIMBLE_CHECK_EQ(
       streamChunkCounts->size(),
       static_cast<size_t>(stripeCount) * streamCount);

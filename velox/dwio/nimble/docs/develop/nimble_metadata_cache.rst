@@ -59,7 +59,7 @@ Three Reasons for the Split
      - CachedBufferedInput caches compressed bytes → decompress on every access. CachedMetadataInput caches decompressed → zero-cost on cache hit.
    * - 3
      - Shared component
-     - TabletReader is used by both the selective reader (has CachedBufferedInput ) and batch VeloxReader (has no BufferedInput at all). Can't depend on it.
+     - TabletReader is used by both the selective reader (has CachedBufferedInput ) and batch BatchReader (has no BufferedInput at all). Can't depend on it.
 
 What Goes Where
 ^^^^^^^^^^^^^^^
@@ -81,7 +81,7 @@ What Goes Where
      - Random
      - TabletReader → CachedMetadataInput (lazy)
    * - Cluster / chunk stats
-     - FlatBuffers
+     - FlatBuffers containing raw (V1) or Nimble-encoded (V2) arrays
      - Random
      - TabletReader → CachedMetadataInput
    * - Column data streams
@@ -89,9 +89,9 @@ What Goes Where
      - Sequential
      - ReaderBase → CachedBufferedInput
 
-The boundary isn't metadata vs data
-
-FlatBuffers (contiguous, random access) vs encoded streams (non-contiguous, sequential)
+The boundary isn't metadata vs data. V2 chunk stats embeds Nimble-encoded arrays
+inside FlatBuffer metadata: the container remains randomly addressable while
+the larger numeric arrays use Nimble encoding.
 
 6 Nimble File Layout
 --------------------
@@ -151,7 +151,7 @@ Stripe N
 
 3
 
-Pointers to StripeChunkStats 0, 1…
+Pointers to version-specific chunk stats 0, 1…
 
 
 stripe_indexes: [MetadataSection]
@@ -377,7 +377,9 @@ footerSize, compressionType, checksum, version, magic
     │   Schema         "columnar.schema"          — type tree                 │
     │   Metadata       "columnar.metadata"        — key-value pairs           │
     │   Stats          "columnar.vectorized_stats"— per-column stats          │
-    │   ChunkStats     "columnar.chunk.stats"     — root → per-group blobs   │
+    │   ChunkStats     (at most one version is present):                     │
+    │     V1 "columnar.chunk.stats"     — root → per-group blobs             │
+    │     V2 "columnar.chunk.stats.v2"  — root → per-group blobs             │
     │   FileIndexes    "columnar.indexes"         — named index manifest     │
     │   StrideIndex    "columnar.stride.index"    — root → per-group blobs   │
     ├──────────────────────────────────────────────────────────────────────────┤
@@ -400,11 +402,19 @@ Per-Group FlatBuffer Details
       stream_sizes:    [uint32]   flattened [stripe x stream]
           ↑ locates individual stream bytes within stripe data
 
-    StripeChunkStats (one per group)
+    StripeChunkStats V1 (one per group)
       stream_count:          uint32
       stream_chunk_counts:   [uint32]   prefix-sum [stripe x stream]
       stream_chunk_rows:     [uint32]   prefix-sum row counts per chunk
       stream_chunk_offsets:  [uint32]   byte offset per chunk
+      stream_chunk_null_counts: [uint32]   null count per chunk
+
+    StripeChunkStatsV2 (one per group)
+      stream_count:          uint32
+      stream_chunk_counts:   [uint32]   prefix-sum [stream x stripe]
+      stream_chunk_rows:     EncodedStream   prefix-sum row counts per chunk
+      stream_chunk_offsets:  EncodedStream   byte offset per chunk
+      stream_chunk_null_counts: EncodedStream   null count per chunk
 
     StripeStrideIndex (one per group, *** NEW ***)
       stride_size:           uint32    (e.g. 10,000 rows)
@@ -435,7 +445,8 @@ Footer = Directory of Pointers
                        │                                                {0x9000, 248, Zstd}]
                        │                              optional_sections:
                        │                                "columnar.schema"        → {0xB000, ...}
-                       │                                "columnar.chunk.stats"   → {0xC000, ...}
+                       │                                "columnar.chunk.stats" or
+                       │                                "columnar.chunk.stats.v2" → {0xC000, ...}
                        │                                "columnar.indexes"       → {0xD000, ...}
                        │
                        ├─ 0x8000: StripeGroup 0 blob
@@ -627,7 +638,7 @@ Reader Entry
     init()
     -> initFromCache()
        cached() false?                  -> Cold Path  // no CachedMetadataInput
-       findCachedMetadata(fileSize_) miss? -> Cold Path  // Footer+PS not in AsyncDataCache
+       findCachedMetadata(fileSize_) miss? -> Cold Path  // Footer+PS not in the block cache
        hit                              -> Warm Path
 
     "cold" means the footer is loaded from the file. Other sections, such as
@@ -679,7 +690,7 @@ Cold Path
         pin it
 
     cacheMetadata(buf)                          // no IO
-      decompress -> AsyncDataCache
+      decompress -> block cache
       populates entries for the warm path
 
     Small file: 1 pread
@@ -704,7 +715,7 @@ Warm Path
         RAM hit -> done
         SSD hit -> done
         miss    -> preadv
-      file fallback auto-populates cache through store()
+      file fallback fills the cache entry
 
     initStripes() + initIndexes()               // no IO
       wire up members from loaded FlatBuffers
@@ -732,16 +743,16 @@ Lazy Path
         SSD hit   -> done
         file miss -> coalesced preadv
                      sg + cig are adjacent and use one read
-                     store() -> AsyncDataCache
+                     decompress -> block cache
 
       result stored in stripeGroupCache_ as a weak ptr
 
 8 Cache Write / Read Path Asymmetry
 -----------------------------------
 
-The cache write path ( cacheMetadata ) and read path ( loadFromCache ) use MetadataSection fields differently. Understanding this asymmetry is key to avoiding bugs like the compressed-bytes caching issue (D108389825).
+The cache write path ( cacheMetadata ) and read path ( load ) use MetadataSection fields differently. Understanding this asymmetry is key to avoiding bugs like the compressed-bytes caching issue (D108389825).
 
-cacheSection()
+TabletReader::cacheMetadata()
 
 offset()
 
@@ -767,7 +778,7 @@ section.offset()
 
 // memcpy into cache entry
 
-loadFromCache()
+load()
 
 offset()
 
@@ -783,19 +794,19 @@ Not used — cached data is already decompressed
 
 uncompressedSize()
 
-Required — pre-allocates cache pin at correct decompressed size
+Sizes the cache entry before the read. A section without it is looked up at any size, and cached after the read at the size its compressed bytes start with
 
 uncompressedSize
 
 // if hit → zero-copy MetadataBuffer from cache pin
 
-// if miss → file IO, decompress, promoteCachePin
+// if miss → file IO, decompress into the cache entry, seal
 
 Key Invariant
 
 * The write path must store decompressed data.
-* The read path expects entry- > size() == uncompressedSize .
-* If the write path stores compressed bytes (size S c ) but the read path requests uncompressedSize (S u > S c ): RAM : findOrCreate evicts the stale entry — cache miss on every warm open. SSD : crash via NIMBLE_CHECK_EQ in loadFromSsd() .
+* The read path expects entry- > size() == uncompressedSize when the file records uncompressedSize. A section without it accepts an entry of any size.
+* If the write path stores compressed bytes (size S c ) but the read path requests uncompressedSize (S u > S c ): RAM : findOrCreate evicts the stale entry — cache miss on every warm open. SSD : an entry of another size is a miss.
 
 /visualize
 

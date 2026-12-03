@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <iterator>
@@ -42,6 +43,55 @@ namespace facebook::nimble::test {
 // ============================================================================
 // Data generators
 // ============================================================================
+
+inline Vector<std::string_view> makeFsstData(
+    velox::memory::MemoryPool& pool,
+    std::mt19937& rng,
+    uint32_t rowCount,
+    Buffer* buffer,
+    bool repeated) {
+  std::vector<std::string> alphabet{
+      "",
+      "a",
+      "common/prefix/alpha",
+      "common/prefix/alphabet",
+      std::string("a\0b", 3),
+      std::string("\xff\0\xff", 3),
+      std::string(2'048, 'a'),
+  };
+  for (uint32_t i = 0; i < 16; ++i) {
+    std::string value = "common/prefix/";
+    const auto length = 1 + rng() % 64;
+    for (uint32_t j = 0; j < length; ++j) {
+      value.push_back(static_cast<char>(rng() % 256));
+    }
+    alphabet.push_back(std::move(value));
+  }
+  Vector<std::string_view> data(&pool);
+  data.reserve(rowCount);
+  for (uint32_t i = 0; i < rowCount; ++i) {
+    auto value = alphabet[i < alphabet.size() ? i : rng() % alphabet.size()];
+    if (!repeated) {
+      value.append("/" + std::to_string(i));
+    }
+    data.push_back(buffer->writeString(value));
+  }
+
+  // Now and then a few long strings, since a decode of many strings is cut by
+  // size, and strings above the string page size are decoded another way.
+  if (rng() % 8 == 0) {
+    constexpr std::array<size_t, 3> kLongLengths{
+        70 * 1'024, 130 * 1'024, 300 * 1'024};
+    const auto numLongStrings = 1 + rng() % 3;
+    for (uint32_t i = 0; i < numLongStrings; ++i) {
+      data[rng() % rowCount] = buffer->writeString(
+          std::string(
+              kLongLengths[rng() % kLongLengths.size()],
+              static_cast<char>('a' + rng() % 26)));
+    }
+  }
+  return data;
+}
 
 template <typename T, typename RNG>
 Vector<T> makeMonotonicData(
@@ -181,6 +231,64 @@ Vector<T> makeBitStructuredData(
     for (uint32_t i = 0; i < rowCount; ++i) {
       auto bits =
           static_cast<UintType>(prefix + (folly::Random::rand32(rng) & 0xFFFF));
+      data.push_back(std::bit_cast<T>(bits));
+    }
+  }
+  return data;
+}
+
+// Cycles through masks whose transitions land on every physical bit. This
+// catches section merge bugs that random values rarely isolate, especially at
+// byte boundaries and in floating-point sign and exponent fields.
+template <typename T, typename RNG>
+Vector<T> makeAdversarialBitPatternData(
+    velox::memory::MemoryPool& pool,
+    [[maybe_unused]] RNG& rng,
+    uint32_t rowCount,
+    [[maybe_unused]] Buffer* buffer) {
+  Vector<T> data(&pool);
+  data.reserve(rowCount);
+  if constexpr (
+      std::is_arithmetic_v<T> && !std::is_same_v<T, bool> && sizeof(T) >= 4) {
+    using UintType = std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>;
+    constexpr uint32_t kBitWidth = sizeof(UintType) * 8;
+    constexpr UintType kAlternating = static_cast<UintType>(
+        sizeof(T) == 4 ? 0xAAAAAAAAu : 0xAAAAAAAAAAAAAAAAULL);
+    constexpr UintType kInverseAlternating = ~kAlternating;
+    constexpr UintType kAllBits = ~UintType{0};
+
+    for (uint32_t row = 0; row < rowCount; ++row) {
+      const uint32_t bit = (row / 8) % kBitWidth;
+      const UintType oneBit = UintType{1} << bit;
+      const UintType lowMask = bit + 1 == kBitWidth
+          ? kAllBits
+          : static_cast<UintType>((UintType{1} << (bit + 1)) - 1);
+      UintType bits{0};
+      switch (row % 8) {
+        case 0:
+          break;
+        case 1:
+          bits = kAllBits;
+          break;
+        case 2:
+          bits = kAlternating;
+          break;
+        case 3:
+          bits = kInverseAlternating;
+          break;
+        case 4:
+          bits = oneBit;
+          break;
+        case 5:
+          bits = static_cast<UintType>(~oneBit);
+          break;
+        case 6:
+          bits = lowMask;
+          break;
+        case 7:
+          bits = static_cast<UintType>(~lowMask);
+          break;
+      }
       data.push_back(std::bit_cast<T>(bits));
     }
   }
@@ -543,6 +651,12 @@ class EncodingFuzzer {
       datasets.push_back(
           makeSnowflakeData<T>(*pool_, rng, largeInputRows_, buffer_.get()));
     }
+    if constexpr (
+        Encoder<EncodingClass>::encodingType() == EncodingType::SubIntSplit) {
+      datasets.push_back(
+          makeAdversarialBitPatternData<T>(
+              *pool_, rng, largeInputRows_, buffer_.get()));
+    }
 
     for (auto& data : datasets) {
       if (data.empty()) {
@@ -570,8 +684,17 @@ class EncodingFuzzer {
         throw;
       }
 
-      auto encoding =
-          std::make_unique<EncodingClass>(*pool_, encoded, stringBufferFactory);
+      // encode() may legitimately emit a different, cheaper encoding for some
+      // inputs (e.g. MainlyConstant falls back to Constant when every row is
+      // the common value), so construct EncodingClass only when that is what
+      // was actually written. Experimental encodings are not all registered
+      // with EncodingFactory, so the direct construction stays the default.
+      auto encoding = EncodingPrefix::encodingType(encoded) ==
+              Encoder<EncodingClass>::encodingType()
+          ? std::unique_ptr<Encoding>(std::make_unique<EncodingClass>(
+                *pool_, encoded, stringBufferFactory, options_))
+          : EncodingFactory{}.create(
+                *pool_, encoded, stringBufferFactory, options_);
       EXPECT_EQ(encoding->rowCount(), data.size());
 
       encoding->reset();
@@ -601,6 +724,14 @@ class EncodingFuzzer {
   std::vector<Vector<T>> generateDatasets(std::mt19937& rng) {
     std::vector<Vector<T>> datasets;
     uint32_t rowCount = 1 + folly::Random::rand32(rng) % maxRows_;
+
+    if constexpr (
+        Encoder<EncodingClass>::encodingType() == EncodingType::Fsst) {
+      datasets.push_back(
+          makeFsstData(*pool_, rng, rowCount, buffer_.get(), true));
+      datasets.push_back(
+          makeFsstData(*pool_, rng, rowCount, buffer_.get(), false));
+    }
 
     if constexpr (
         Encoder<EncodingClass>::encodingType() == EncodingType::DeltaBlock) {
@@ -674,6 +805,13 @@ class EncodingFuzzer {
           makeSnowflakeData<T>(*pool_, rng, rowCount, buffer_.get()));
     }
 
+    if constexpr (
+        Encoder<EncodingClass>::encodingType() == EncodingType::SubIntSplit) {
+      datasets.push_back(
+          makeAdversarialBitPatternData<T>(
+              *pool_, rng, rowCount, buffer_.get()));
+    }
+
     if constexpr (std::is_floating_point_v<T>) {
       datasets.push_back(
           makeFloatingPointDecimalData<T>(
@@ -721,8 +859,17 @@ class EncodingFuzzer {
       throw;
     }
 
-    auto encoding =
-        std::make_unique<EncodingClass>(*pool_, encoded, stringBufferFactory);
+    // encode() may legitimately emit a different, cheaper encoding for some
+    // inputs (e.g. MainlyConstant falls back to Constant when every row is the
+    // common value), so construct EncodingClass only when that is what was
+    // actually written. Experimental encodings are not all registered with
+    // EncodingFactory, so the direct construction stays the default.
+    auto encoding = EncodingPrefix::encodingType(encoded) ==
+            Encoder<EncodingClass>::encodingType()
+        ? std::unique_ptr<Encoding>(std::make_unique<EncodingClass>(
+              *pool_, encoded, stringBufferFactory, options_))
+        : EncodingFactory{}.create(
+              *pool_, encoded, stringBufferFactory, options_);
 
     EXPECT_EQ(encoding->dataType(), TypeTraits<T>::dataType);
     EXPECT_EQ(encoding->rowCount(), data.size());

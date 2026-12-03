@@ -16,8 +16,7 @@
 #pragma once
 
 #include <cstdint>
-#include <deque>
-#include <optional>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -28,6 +27,7 @@
 #include <fmt/core.h>
 
 #include "absl/container/flat_hash_map.h"
+#include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
@@ -87,11 +87,23 @@ class SharedDictionaryBuilder {
   /// entries here so callers can estimate alphabet cost.
   class Mapping {
    public:
-    explicit Mapping(velox::memory::MemoryPool* pool) : indices_{pool} {}
+    explicit Mapping(velox::memory::MemoryPool* pool)
+        : indices_{pool}, inDictionary_{pool} {}
 
-    /// Returns one dictionary index for each input value passed to lookup().
+    /// Returns the dictionary index of each input value passed to lookup()
+    /// that the dictionary holds, in input order. That is every value, unless
+    /// inDictionary() is non-empty.
     std::span<const uint32_t> indices() const {
       return indices_;
+    }
+
+    /// Returns one flag per input value, true for a value the dictionary
+    /// holds. Empty when the dictionary holds every value, which is always
+    /// the case for streaming builders. A value the dictionary lacks is a
+    /// miss. E.g. with the alphabet ["us", "ca"], the values ["ca", "mx",
+    /// "us"] give inDictionary() [true, false, true] and indices() [1, 0].
+    std::span<const bool> inDictionary() const {
+      return inDictionary_;
     }
 
     /// Returns how many distinct values lookup() inserted into a streaming
@@ -105,8 +117,11 @@ class SharedDictionaryBuilder {
     friend class StreamingSharedDictionaryBuilder<T>;
     friend class ExternalSharedDictionaryBuilder<T>;
 
-    // One dictionary index per input value.
+    // One dictionary index per input value the dictionary holds.
     Vector<uint32_t> indices_;
+    // One flag per input value, or empty when every value is in the
+    // dictionary.
+    Vector<bool> inDictionary_;
     // Number of distinct values inserted into a streaming dictionary by
     // lookup(), tracked as a count so the values are not copied twice.
     uint32_t newEntryCount_{0};
@@ -136,8 +151,9 @@ class SharedDictionaryBuilder {
   }
 
   /// Maps values to dictionary indices. Streaming builders insert missing
-  /// values immediately; external builders throw because their alphabet is
-  /// prebuilt and cannot grow.
+  /// values immediately. External builders flag them as misses in
+  /// Mapping::inDictionary() because their alphabet is prebuilt and cannot
+  /// grow.
   Mapping lookup(std::span<const T> values) {
     return lookupImpl(values);
   }
@@ -192,6 +208,9 @@ class StreamingSharedDictionaryBuilder final
         scope,
         SharedDictionaryScope::External,
         "Streaming shared dictionary builder cannot use external scope.");
+    if constexpr (std::is_same_v<T, std::string_view>) {
+      stringBuffer_ = std::make_unique<Buffer>(*this->pool());
+    }
   }
 
   Kind kind() const final {
@@ -237,16 +256,19 @@ class StreamingSharedDictionaryBuilder final
   }
 
   void resetImpl() final {
+    // Clear the views before the storage they point into: Buffer::reset()
+    // invalidates every string_view previously handed out.
     alphabet_.clear();
     alphabetIndex_.clear();
-    stringValues_.clear();
+    if constexpr (std::is_same_v<T, std::string_view>) {
+      stringBuffer_->reset();
+    }
   }
 
  private:
   T storeValue(const T& value) {
     if constexpr (std::is_same_v<T, std::string_view>) {
-      stringValues_.emplace_back(value);
-      return stringValues_.back();
+      return stringBuffer_->writeString(value);
     } else {
       return value;
     }
@@ -254,7 +276,14 @@ class StreamingSharedDictionaryBuilder final
 
   Vector<T> alphabet_;
   DictionaryIndexType<T> alphabetIndex_;
-  std::deque<std::string> stringValues_;
+  // Backing storage for the alphabet's string bytes. Both alphabet_ and
+  // alphabetIndex_ hold string_views into it, so it must keep earlier views
+  // valid as it grows; Buffer's chunks never move already-written bytes.
+  // Held by pointer, not by value or optional: Buffer embeds a mutex and its
+  // chunk bookkeeping, and only string alphabets ever need one. Null for
+  // numeric alphabets, which also avoids Buffer allocating its first chunk in
+  // its constructor.
+  std::unique_ptr<Buffer> stringBuffer_;
 };
 
 /// Builder for externally supplied dictionaries.
@@ -283,19 +312,28 @@ class ExternalSharedDictionaryBuilder final
   }
 
  protected:
+  // A pruned dictionary, which keeps only some of a column's values, misses
+  // the rest. Safe to call from several threads at once: the
+  // dictionary never changes.
   Mapping lookupImpl(std::span<const T> values) final {
     Mapping mapping{this->pool()};
     mapping.indices_.reserve(values.size());
-
-    for (const auto& value : values) {
-      const auto it = dictionaryIndex_.find(value);
-      NIMBLE_USER_CHECK(
-          it != dictionaryIndex_.end(),
-          "{} shared dictionary {} does not contain value {}.",
-          this->scope(),
-          this->dictionaryId(),
-          value);
-      mapping.indices_.push_back(it->second);
+    for (size_t i = 0; i < values.size(); ++i) {
+      const auto it = dictionaryIndex_.find(values[i]);
+      const bool found = it != dictionaryIndex_.end();
+      if (found) {
+        mapping.indices_.push_back(it->second);
+        if (!mapping.inDictionary_.empty()) {
+          mapping.inDictionary_.push_back(true);
+        }
+      } else {
+        if (mapping.inDictionary_.empty()) {
+          // Flags start at the first miss: every value before it was found.
+          mapping.inDictionary_.reserve(values.size());
+          mapping.inDictionary_.resize(i, true);
+        }
+        mapping.inDictionary_.push_back(false);
+      }
     }
     return mapping;
   }

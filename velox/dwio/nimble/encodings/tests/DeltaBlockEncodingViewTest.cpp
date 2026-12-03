@@ -17,6 +17,8 @@
 #include "velox/dwio/nimble/encodings/tests/EncodingViewTestUtils.h"
 
 #include <cstdint>
+#include <cstring>
+#include <string>
 
 #include <gtest/gtest.h>
 
@@ -25,9 +27,8 @@
 using namespace facebook;
 
 using DeltaBlockEncodingViewTest = nimble::test::EncodingViewTest;
-using EncodingViewTest = nimble::test::EncodingViewTest;
 
-TEST_F(EncodingViewTest, readsDeltaBlockEncoding) {
+TEST_P(DeltaBlockEncodingViewTest, readsDeltaBlockEncoding) {
   nimble::Encoding::Options options;
   options.deltaBlockSize = 4;
 
@@ -41,7 +42,7 @@ TEST_F(EncodingViewTest, readsDeltaBlockEncoding) {
       options);
 }
 
-TEST_F(DeltaBlockEncodingViewTest, concurrent) {
+TEST_P(DeltaBlockEncodingViewTest, concurrent) {
   nimble::Encoding::Options options;
   options.deltaBlockSize = 64;
 
@@ -56,3 +57,37 @@ TEST_F(DeltaBlockEncodingViewTest, concurrent) {
   expectConcurrentReads<nimble::DeltaBlockEncoding<uint64_t>>(
       values, randomizedPositions(/*seed=*/41), options);
 }
+
+TEST_P(DeltaBlockEncodingViewTest, rebindReadsNewValuesAtTheSameAddress) {
+  using Encoder = nimble::test::Encoder<nimble::DeltaBlockEncoding<int32_t>>;
+  const nimble::Encoding::Options options{
+      .cacheEncodingView = cacheEncodingView()};
+  // The encodings differ only in their block base, so that the second,
+  // written over the first, puts its packed data at the same address.
+  const auto first = Encoder::encode(
+      *buffer_,
+      makeVector<int32_t>({10, 11, 12, 13}),
+      nimble::CompressionType::Uncompressed,
+      options);
+  const auto second = Encoder::encode(
+      *buffer_,
+      makeVector<int32_t>({20, 21, 22, 23}),
+      nimble::CompressionType::Uncompressed,
+      options);
+  ASSERT_EQ(first.size(), second.size());
+  std::string bytes{first};
+  auto view = nimble::createEncodingView(bytes, pool_.get(), options);
+  // Leaves the third row in the read cache of this thread.
+  int32_t value{0};
+  view->readAt(2, &value);
+  ASSERT_EQ(value, 12);
+
+  std::memcpy(bytes.data(), second.data(), second.size());
+  ASSERT_TRUE(view->rebind(bytes, options));
+  view->readAt(2, &value);
+  EXPECT_EQ(value, 22);
+  view->readAt(3, &value);
+  EXPECT_EQ(value, 23);
+}
+
+INSTANTIATE_ENCODING_VIEW_TEST_SUITE(DeltaBlockEncodingViewTest);

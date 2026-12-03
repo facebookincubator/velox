@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -32,42 +33,23 @@
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/FixedBitArray.h"
+#include "velox/dwio/nimble/common/RowRange.h"
 #include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/common/Zigzag.h"
+#include "velox/dwio/nimble/compression/Compression.h"
+#include "velox/dwio/nimble/compression/CompressionPolicy.h"
+#include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
+#include "velox/dwio/nimble/encodings/selection/EncodingSelection.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/serializer/Options.h"
 #include "velox/dwio/nimble/serializer/SerializationHeader.h"
-#include "velox/dwio/nimble/velox/RowRange.h"
-#include "velox/dwio/nimble/velox/StreamData.h"
+#include "velox/dwio/nimble/writer/StreamData.h"
 
 namespace facebook::nimble::serde {
+
 namespace detail {
-
-/// Get total size of a string field
-uint32_t getStringsTotalSize(std::string_view input);
-
-/// Encode a string field with supplied total size
-void encodeStrings(std::string_view input, uint32_t size, char* output);
-
-/// Encode non-string field
-uint32_t
-encode(const SerializerOptions& options, std::string_view input, char* output);
-
-/// Write zeros for missing streams in kLegacy format.
-/// Each missing stream is a zero-length stream (size=0, u32 = 4 bytes).
-template <typename T>
-void writeMissingStreams(T& buffer, uint32_t lastStream, uint32_t nextStream) {
-  NIMBLE_CHECK_LE(lastStream + 1, nextStream, "unexpected stream offset");
-  const auto missingStreamCount = nextStream - lastStream - 1;
-  if (missingStreamCount > 0) {
-    const auto oldByteSize = buffer.size();
-    buffer.resize(oldByteSize + missingStreamCount * sizeof(uint32_t));
-    auto begin = reinterpret_cast<uint32_t*>(buffer.data() + oldByteSize);
-    std::fill(begin, begin + missingStreamCount, 0);
-  }
-}
 
 /// Encode typed values using a given encoding selection policy factory.
 /// When encodingLayout is provided, replays the captured encoding with
@@ -370,6 +352,76 @@ std::string_view encodeTyped(
       options.compressionOptions);
 }
 
+/// Encodes the values `data` holds, of C++ type T, as SharedDictionary with
+/// `dictionaryIndices` into a dictionary the reader supplies. A value the
+/// dictionary lacks is stored inline as an exception.
+template <typename T>
+std::string_view encodeSharedDictionaryTyped(
+    const SerializerOptions& options,
+    std::string_view data,
+    const SharedDictionaryEncodingInput& dictionaryIndices,
+    nimble::Buffer& encodingBuffer,
+    const Encoding::Options& encodingOptions) {
+  const std::span<const T> values{
+      reinterpret_cast<const T*>(data.data()), data.size() / sizeof(T)};
+  // SharedDictionary stores each value the dictionary lacks inline as an
+  // exception.
+  return SharedDictionaryEncoding<T>::encode(
+      makeEncodingPolicy<T>(
+          options.encodingSelectionPolicyCreator,
+          /*encodingLayout=*/nullptr,
+          options.compressionOptions),
+      dictionaryIndices,
+      values,
+      encodingBuffer,
+      encodingOptions);
+}
+
+/// Dispatches encodeSharedDictionaryTyped() on `scalarKind`: integers and
+/// strings, the types a shared dictionary holds.
+inline std::string_view encodeSharedDictionaryScalar(
+    const SerializerOptions& options,
+    ScalarKind scalarKind,
+    std::string_view data,
+    const SharedDictionaryEncodingInput& dictionaryIndices,
+    nimble::Buffer& encodingBuffer,
+    const Encoding::Options& encodingOptions) {
+  switch (scalarKind) {
+    case ScalarKind::Int8:
+      return encodeSharedDictionaryTyped<int8_t>(
+          options, data, dictionaryIndices, encodingBuffer, encodingOptions);
+    case ScalarKind::UInt8:
+      return encodeSharedDictionaryTyped<uint8_t>(
+          options, data, dictionaryIndices, encodingBuffer, encodingOptions);
+    case ScalarKind::Int16:
+      return encodeSharedDictionaryTyped<int16_t>(
+          options, data, dictionaryIndices, encodingBuffer, encodingOptions);
+    case ScalarKind::UInt16:
+      return encodeSharedDictionaryTyped<uint16_t>(
+          options, data, dictionaryIndices, encodingBuffer, encodingOptions);
+    case ScalarKind::Int32:
+      return encodeSharedDictionaryTyped<int32_t>(
+          options, data, dictionaryIndices, encodingBuffer, encodingOptions);
+    case ScalarKind::UInt32:
+      return encodeSharedDictionaryTyped<uint32_t>(
+          options, data, dictionaryIndices, encodingBuffer, encodingOptions);
+    case ScalarKind::Int64:
+      return encodeSharedDictionaryTyped<int64_t>(
+          options, data, dictionaryIndices, encodingBuffer, encodingOptions);
+    case ScalarKind::UInt64:
+      return encodeSharedDictionaryTyped<uint64_t>(
+          options, data, dictionaryIndices, encodingBuffer, encodingOptions);
+    case ScalarKind::String:
+      [[fallthrough]];
+    case ScalarKind::Binary:
+      return encodeSharedDictionaryTyped<std::string_view>(
+          options, data, dictionaryIndices, encodingBuffer, encodingOptions);
+    default:
+      NIMBLE_USER_FAIL(
+          "A shared dictionary holds integers or strings, not {}", scalarKind);
+  }
+}
+
 /// Dispatch to typed nimble encoding based on ScalarKind.
 template <typename Buffer>
 std::string_view encodeScalar(
@@ -549,34 +601,47 @@ std::string_view encodeNullableScalar(
 // StreamDataParser read back.
 //
 // NOTE: `nimble::StreamData` below is the writer-side buffer from
-// velox/dwio/nimble/velox/StreamData.h, NOT `serde::StreamData` from
+// velox/dwio/nimble/writer/StreamData.h, NOT `serde::StreamData` from
 // velox/dwio/nimble/serializer/StreamData.h. Keep every reference explicitly
 // qualified.
 template <typename T>
 class StreamDataWriter {
  public:
-  /// Constructor. For kLegacy, writes the header immediately. For
-  /// kSerialization, writes the compact header prefix (version, row count,
-  /// flags).
+  /// Constructor. Writes the compact header prefix (version, row count,
+  /// flags, and the blob compression byte for kBlob).
   ///
-  /// @param pool Memory pool for encoding buffer allocation.
+  /// @param pool Memory pool for encoding buffer allocation, and for
+  ///        compressing the kBlob body in close().
   /// @param streamEncodingLayouts Optional encoding layouts for replaying
   ///        captured encodings. When provided, looks up EncodingLayout by
   ///        stream offset and uses ReplayedEncodingSelectionPolicy.
+  /// @param sharedDictionaryIndicesMap Optional streams to encode as
+  ///        SharedDictionary, by stream offset: one index per value of the
+  ///        stream into a file or external dictionary that the reader
+  ///        supplies (Encoding::Options::sharedDictionaryAlphabet). E.g.
+  ///        {3: {.indices = [1, 0, 1]}} writes stream 3's values "b", "a",
+  ///        "b" as indices into the dictionary ["a", "b"]. A value the
+  ///        dictionary lacks, flagged false in inDictionary, is stored inline
+  ///        as an exception. Such a stream may hold no nulls. The indices
+  ///        and flags must stay valid until the stream is written.
   StreamDataWriter(
       const SerializerOptions& options,
       T& buffer,
       uint32_t rowCount,
       velox::memory::MemoryPool* pool,
       const std::unordered_map<uint32_t, const EncodingLayout*>*
-          streamEncodingLayouts);
+          streamEncodingLayouts,
+      const std::unordered_map<uint32_t, SharedDictionaryEncodingInput>*
+          sharedDictionaryIndicesMap = nullptr);
 
   /// Write data for a single stream.
   void writeData(const nimble::StreamData& streamData);
 
-  /// Close the writer. For kLegacy, fills trailing zeros up to nodeCount. For
-  /// kSerialization, writes the stream-sizes trailer.
-  void close(uint32_t nodeCount = 0);
+  /// Close the writer, appending the stream-sizes trailer. For
+  /// kBlob, close() then compresses the body, which holds the
+  /// streams and the trailer, in the output buffer, unless
+  /// blobCompressionOptions keeps the body uncompressed.
+  void close();
 
  private:
   void encodeStream(
@@ -585,9 +650,14 @@ class StreamDataWriter {
       std::string_view data,
       std::span<const bool> nonNulls = {});
 
+  // Compresses the kBlob body, which holds the streams and the trailer, in the
+  // output buffer, unless blobCompressionOptions keeps it uncompressed.
+  void compressBlob();
+
   // --- Const members ---
   const SerializerOptions& options_;
-  // Memory pool for encoding scratch buffers.
+  // Memory pool for encoding scratch buffers, and for compressing the
+  // kBlob body in close().
   velox::memory::MemoryPool* const pool_;
   // Scratch buffer holding one encoded stream before it is copied to output.
   const std::unique_ptr<nimble::Buffer> streamEncodingBuffer_;
@@ -595,20 +665,23 @@ class StreamDataWriter {
   // encodings. Only set when options_.encodingLayoutTree is specified.
   const std::unordered_map<uint32_t, const EncodingLayout*>* const
       streamEncodingLayouts_;
+  // Optional map from stream offset to the shared dictionary indices of its
+  // values; see the constructor.
+  const std::unordered_map<uint32_t, SharedDictionaryEncodingInput>* const
+      sharedDictionaryIndicesMap_;
 
   // --- Mutable members ---
   // Final serialized output. Encoded stream bytes and stream metadata are
   // appended here after each stream encode completes.
   T& outputBuffer_;
-  // Track last stream offset for kLegacy format zero-filling.
-  uint32_t lastStream_{0xffffffff};
   // Dense stream sizes. streamSizes_[i] = byte size of stream i (0 for
   // missing/empty).
   std::vector<uint32_t> streamSizes_;
   // Byte offset of the serialization header flags byte, patched in close().
+  // For kBlob, the blob compression byte follows it, and close() sets it to
+  // the codec of the payload.
   size_t headerFlagsOffset_{0};
-  bool writesHeaderFlags_{false};
-  bool requiresNullBarrier_{false};
+  bool requiredBarrier_{false};
 };
 
 template <typename T>
@@ -618,39 +691,44 @@ StreamDataWriter<T>::StreamDataWriter(
     uint32_t rowCount,
     velox::memory::MemoryPool* pool,
     const std::unordered_map<uint32_t, const EncodingLayout*>*
-        streamEncodingLayouts)
+        streamEncodingLayouts,
+    const std::unordered_map<uint32_t, SharedDictionaryEncodingInput>*
+        sharedDictionaryIndicesMap)
     : options_{options},
       pool_{pool},
-      streamEncodingBuffer_{
-          options.enableEncoding() ? std::make_unique<nimble::Buffer>(*pool)
-                                   : nullptr},
+      streamEncodingBuffer_{std::make_unique<nimble::Buffer>(*pool)},
       streamEncodingLayouts_{streamEncodingLayouts},
-      outputBuffer_{buffer} {
-  NIMBLE_CHECK(
-      streamEncodingLayouts_ == nullptr || options_.enableEncoding(),
-      "streamEncodingLayouts can only be set when encoding is enabled");
+      sharedDictionaryIndicesMap_{sharedDictionaryIndicesMap},
+      outputBuffer_{buffer},
+      requiredBarrier_{!options_.hybridFlatMapColumns.empty()} {
   NIMBLE_CHECK_NOT_NULL(pool, "Memory pool cannot be null");
 
-  std::optional<SerializationVersion> version;
-  if (options_.hasVersionHeader()) {
-    version = options_.serializationVersion();
+  const auto version = options_.version;
+  NIMBLE_CHECK(
+      usesCompactHeaderFlags(version),
+      "StreamDataWriter writes require kSerialization, kProjection or kBlob. Got: {}",
+      version);
+
+  // Every reader rejects a kBlob blob with any other codec. The
+  // Serializer checks this at construction. This check covers direct callers.
+  if (version == SerializationVersion::kBlob) {
+    NIMBLE_USER_CHECK(
+        isSupportedBlobCompression(
+            options_.blobCompressionOptions.compressionType),
+        "kBlob blob compression must be Lz4, Zstd, MetaInternal, OpenZL or Uncompressed. Got: {}",
+        options_.blobCompressionOptions.compressionType);
   }
 
-  writesHeaderFlags_ = usesCompactHeaderFlags(version);
-  if (writesHeaderFlags_) {
-    headerFlagsOffset_ =
-        writeSerializationHeader(outputBuffer_, version.value(), rowCount);
-    NIMBLE_CHECK_LT(
-        headerFlagsOffset_,
-        outputBuffer_.size(),
-        "Invalid null barrier flag offset");
-    NIMBLE_CHECK_EQ(
-        static_cast<uint8_t>(outputBuffer_.data()[headerFlagsOffset_]),
-        SerializationHeader::kStreamVarintRowCountFlag,
-        "Non-tablet header should initialize the varint row-count flag");
-  } else {
-    writeLegacySerializationHeader(outputBuffer_, version, rowCount);
-  }
+  headerFlagsOffset_ =
+      writeSerializationHeader(outputBuffer_, version, rowCount);
+  NIMBLE_CHECK_LT(
+      headerFlagsOffset_,
+      outputBuffer_.size(),
+      "Invalid required barrier flag offset");
+  NIMBLE_CHECK_EQ(
+      static_cast<uint8_t>(outputBuffer_.data()[headerFlagsOffset_]),
+      SerializationHeader::kStreamVarintRowCountFlag,
+      "Non-tablet header should initialize the varint row-count flag");
 }
 
 template <typename T>
@@ -666,25 +744,8 @@ void StreamDataWriter<T>::writeData(const nimble::StreamData& streamData) {
     return;
   }
 
-  if (!options_.enableEncoding()) {
-    NIMBLE_CHECK(
-        nonNulls.empty() ||
-            std::all_of(
-                nonNulls.begin(),
-                nonNulls.end(),
-                [](bool notNull) { return notNull; }),
-        "Null values are not supported in legacy serialization formats. "
-        "Use kSerialization for nullable support.");
-
-    NIMBLE_CHECK_LE(lastStream_ + 1, streamOffset, "unexpected stream offset");
-    detail::writeMissingStreams(outputBuffer_, lastStream_, streamOffset);
-    lastStream_ = streamOffset;
-    encodeStream(scalarKind, streamOffset, data);
-    return;
-  }
-
   if (streamData.isNullStream()) {
-    requiresNullBarrier_ |= streamData.hasNullValues();
+    requiredBarrier_ |= streamData.hasNullValues();
     NIMBLE_CHECK(
         data.empty(), "null streams should not carry a separate data payload");
     const auto streamPayload = detail::boolsAsStringView(nonNulls);
@@ -707,27 +768,6 @@ void StreamDataWriter<T>::encodeStream(
     uint32_t streamOffset,
     std::string_view data,
     std::span<const bool> nonNulls) {
-  if (!options_.enableEncoding()) {
-    if (scalarKind == ScalarKind::String || scalarKind == ScalarKind::Binary) {
-      // Legacy string encoding: [total_size:u32][len_0:u32][data_0]...
-      const auto size = detail::getStringsTotalSize(data);
-      auto* pos = detail::extend(outputBuffer_, size + sizeof(uint32_t));
-      detail::encodeStrings(data, size, pos);
-    } else {
-      // Legacy scalar encoding:
-      //   Zstd: [size:u32][compType:i8][data...]
-      //   LZ4:  [size:u32][compType:i8][origSize:u32][data...]
-      const auto bufferStart = outputBuffer_.size();
-      const uint32_t maxSize = data.size() + 2 * sizeof(uint32_t) + 1;
-      auto* pos = detail::extend(outputBuffer_, maxSize);
-      const auto encodedSize = detail::encode(options_, data, pos);
-      if (encodedSize < maxSize) {
-        outputBuffer_.resize(bufferStart + encodedSize);
-      }
-    }
-    return;
-  }
-
   const EncodingLayout* encodingLayout = nullptr;
   if (streamEncodingLayouts_ != nullptr) {
     auto it = streamEncodingLayouts_->find(streamOffset);
@@ -736,8 +776,27 @@ void StreamDataWriter<T>::encodeStream(
     }
   }
 
+  const SharedDictionaryEncodingInput* sharedDictionaryIndices = nullptr;
+  if (sharedDictionaryIndicesMap_ != nullptr) {
+    auto it = sharedDictionaryIndicesMap_->find(streamOffset);
+    if (it != sharedDictionaryIndicesMap_->end()) {
+      sharedDictionaryIndices = &it->second;
+    }
+  }
+
   std::string_view encoded;
-  if (!facebook::nimble::StreamData::hasNullValues(nonNulls)) {
+  if (sharedDictionaryIndices != nullptr) {
+    NIMBLE_USER_CHECK(
+        !facebook::nimble::StreamData::hasNullValues(nonNulls),
+        "A shared dictionary stream may hold no nulls");
+    encoded = detail::encodeSharedDictionaryScalar(
+        options_,
+        scalarKind,
+        data,
+        *sharedDictionaryIndices,
+        *streamEncodingBuffer_,
+        options_.encodingOptions);
+  } else if (!facebook::nimble::StreamData::hasNullValues(nonNulls)) {
     encoded = detail::encodeScalar<T>(
         options_,
         scalarKind,
@@ -769,32 +828,69 @@ void StreamDataWriter<T>::encodeStream(
 }
 
 template <typename T>
-void StreamDataWriter<T>::close(uint32_t nodeCount) {
-  if (!options_.enableEncoding()) {
-    detail::writeMissingStreams(outputBuffer_, lastStream_, nodeCount);
-    return;
-  }
-
-  if (writesHeaderFlags_) {
-    NIMBLE_CHECK_LT(
-        headerFlagsOffset_,
-        outputBuffer_.size(),
-        "Invalid null barrier flag offset");
-    NIMBLE_CHECK(
-        options_.encodingOptions.useVarintRowCount,
-        "Non-tablet writers must use varint stream row counts");
-    outputBuffer_.data()[headerFlagsOffset_] =
-        static_cast<char>(detail::makeFlagsByte(
-            requiresNullBarrier_,
-            /*streamEncodingUsesVarintRowCount=*/true,
-            /*streamHasChunkHeader=*/false));
-  }
+void StreamDataWriter<T>::close() {
+  NIMBLE_CHECK_LT(
+      headerFlagsOffset_,
+      outputBuffer_.size(),
+      "Invalid required barrier flag offset");
+  NIMBLE_CHECK(
+      options_.encodingOptions.useVarintRowCount,
+      "Non-tablet writers must use varint stream row counts");
+  outputBuffer_.data()[headerFlagsOffset_] =
+      static_cast<char>(detail::makeFlagsByte(
+          requiredBarrier_,
+          /*streamEncodingUsesVarintRowCount=*/true,
+          /*streamHasChunkHeader=*/false));
 
   detail::writeTrailer(
       streamSizes_,
       options_.streamIndicesEncodingType,
       options_.streamSizesEncodingType,
       outputBuffer_);
+
+  if (options_.version == SerializationVersion::kBlob) {
+    compressBlob();
+  }
+}
+
+template <typename T>
+void StreamDataWriter<T>::compressBlob() {
+  // writeSerializationHeader() puts the blob compression byte right after the
+  // flags byte, and the body follows it.
+  const size_t blobCompressionOffset = headerFlagsOffset_ + 1;
+  const size_t bodyOffset = blobCompressionOffset + 1;
+  const std::string_view body{
+      outputBuffer_.data() + bodyOffset, outputBuffer_.size() - bodyOffset};
+
+  // Lz4 and Zstd payloads store the body size as a u32, and detail::extend()
+  // takes a u32 size. The limit also covers the other codecs, so that every
+  // codec accepts the same batches.
+  NIMBLE_USER_CHECK_LE(
+      body.size(),
+      size_t{std::numeric_limits<uint32_t>::max()},
+      "kBlob bodies must be smaller than 4 GiB");
+
+  // The encoder keeps the body as is when the codec is Uncompressed, when the
+  // body is below the codec's minimum size, or when compression misses the
+  // accept ratio. With Lz4, it also keeps bodies larger than about 2 GiB,
+  // which Lz4 cannot compress.
+  const auto& blobOptions = options_.blobCompressionOptions;
+  const ReplayedCompressionPolicy blobCompressionPolicy{
+      blobOptions.compressionType, blobOptions};
+  CompressionEncoder<char> blobEncoder{
+      *pool_, blobCompressionPolicy, DataType::Undefined, body};
+  outputBuffer_.data()[blobCompressionOffset] =
+      static_cast<char>(blobEncoder.compressionType());
+  if (blobEncoder.compressionType() == CompressionType::Uncompressed) {
+    return;
+  }
+
+  // The encoder holds the payload in its own buffer, so the body can be
+  // dropped before the payload is copied in.
+  outputBuffer_.resize(bodyOffset);
+  auto* pos = detail::extend(
+      outputBuffer_, static_cast<uint32_t>(blobEncoder.getSize()));
+  blobEncoder.write(pos);
 }
 
 } // namespace facebook::nimble::serde

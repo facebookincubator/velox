@@ -23,12 +23,12 @@
 
 #include "folly/io/Cursor.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
+#include "velox/dwio/nimble/common/SchemaUtils.h"
 #include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
 #include "velox/dwio/nimble/serializer/StreamDataParser.h"
 #include "velox/dwio/nimble/serializer/StreamDataWriter.h"
 #include "velox/dwio/nimble/serializer/legacy/TrailerReader.h"
-#include "velox/dwio/nimble/velox/SchemaUtils.h"
 #include "velox/type/Type.h"
 
 namespace facebook::nimble::serde {
@@ -92,26 +92,28 @@ uint32_t readVarint32(folly::io::Cursor& cursor) {
 inline void setHeaderFlags(
     folly::IOBuf& header,
     size_t flagsOffset,
-    bool outputRequiresNullBarrier,
+    bool outputRequiredBarrier,
     bool streamEncodingUsesVarintRowCount) {
   NIMBLE_CHECK_LT(flagsOffset, header.length(), "Invalid flags byte offset");
   header.writableData()[flagsOffset] = detail::makeFlagsByte(
-      outputRequiresNullBarrier,
+      outputRequiredBarrier,
       streamEncodingUsesVarintRowCount,
       /*streamHasChunkHeader=*/false);
 }
 
-inline void updateRequiresNullBarrier(
-    bool inputRequiresNullBarrier,
+inline void updateRequiredBarrier(
+    bool inputRequiredBarrier,
+    bool hasProjectedHybridFlatMaps,
     uint32_t streamSize,
-    const std::vector<bool>& rowOrFlatMapNullStreams,
+    const std::vector<bool>& barrierStreams,
     size_t outputStreamIdx,
-    bool& outputRequiresNullBarrier) {
-  if (!inputRequiresNullBarrier || streamSize == 0) {
+    bool& outputRequiredBarrier) {
+  if (!inputRequiredBarrier || streamSize == 0) {
     return;
   }
-  NIMBLE_DCHECK_LT(outputStreamIdx, rowOrFlatMapNullStreams.size());
-  outputRequiresNullBarrier |= rowOrFlatMapNullStreams[outputStreamIdx];
+  NIMBLE_DCHECK_LT(outputStreamIdx, barrierStreams.size());
+  outputRequiredBarrier |=
+      hasProjectedHybridFlatMaps || barrierStreams[outputStreamIdx];
 }
 
 // Forward declaration for recursive calls from per-type helpers.
@@ -155,11 +157,14 @@ std::shared_ptr<const Type> updateRowColumnNames(
       nimbleRow.children().begin() + minChildren,
       nimbleRow.children().end());
   return std::make_shared<RowType>(
-      nimbleRow.nullsDescriptor(), std::move(newNames), std::move(newChildren));
+      nimbleRow.nullsDescriptor(),
+      std::move(newNames),
+      std::move(newChildren),
+      nimbleRow.attributes());
 }
 
 // Updates column names within array elements.
-// Handles both Array and ArrayWithOffsets nimble types.
+// Handles Array, ArrayWithOffsets and SlidingWindowArray nimble types.
 std::shared_ptr<const Type> updateArrayColumnNames(
     const std::shared_ptr<const Type>& inputType,
     const velox::ArrayType& veloxArray) {
@@ -173,7 +178,25 @@ std::shared_ptr<const Type> updateArrayColumnNames(
     return std::make_shared<ArrayWithOffsetsType>(
         array.offsetsDescriptor(),
         array.lengthsDescriptor(),
-        std::move(newElements));
+        std::move(newElements),
+        array.attributes());
+  }
+
+  // The renaming walks every column, projected or not, and asArray() below
+  // rejects a sliding window array. Rebuilds the array around the renamed
+  // elements and keeps its offsets and lengths streams.
+  if (inputType->kind() == Kind::SlidingWindowArray) {
+    const auto& array = inputType->asSlidingWindowArray();
+    auto newElements =
+        updateColumnNames(array.elements(), *veloxArray.elementType());
+    if (newElements == array.elements()) {
+      return inputType;
+    }
+    return std::make_shared<SlidingWindowArrayType>(
+        array.offsetsDescriptor(),
+        array.lengthsDescriptor(),
+        std::move(newElements),
+        array.attributes());
   }
   const auto& array = inputType->asArray();
   auto newElements =
@@ -182,7 +205,7 @@ std::shared_ptr<const Type> updateArrayColumnNames(
     return inputType;
   }
   return std::make_shared<ArrayType>(
-      array.lengthsDescriptor(), std::move(newElements));
+      array.lengthsDescriptor(), std::move(newElements), array.attributes());
 }
 
 // Updates column names within FlatMap value types.
@@ -222,6 +245,41 @@ std::shared_ptr<const Type> updateFlatMapColumnNames(
       std::move(newChildren));
 }
 
+// Applies schema-evolution column names from the logical Velox map value to
+// every physical group's value subtree. Group IDs, keys, stream descriptors,
+// and attributes are preserved; returns inputType when no names change.
+std::shared_ptr<const Type> updateHybridFlatMapColumnNames(
+    const std::shared_ptr<const Type>& inputType,
+    const velox::MapType& veloxMap) {
+  const auto& hybridMap = inputType->asHybridFlatMap();
+  bool changed{false};
+  std::vector<HybridFlatMapType::Group> groups;
+  groups.reserve(hybridMap.groupCount());
+  for (size_t i = 0; i < hybridMap.groupCount(); ++i) {
+    const auto& group = hybridMap.groupAt(i);
+    auto valueType = updateColumnNames(group.valueType, *veloxMap.valueType());
+    changed |= valueType != group.valueType;
+    groups.push_back(
+        HybridFlatMapType::Group{
+            .groupId = group.groupId,
+            .groupKeys = group.groupKeys,
+            .keyPresenceDescriptor = group.keyPresenceDescriptor,
+            .inMapDescriptor = group.inMapDescriptor,
+            .valueType = std::move(valueType),
+        });
+  }
+  if (!changed) {
+    return inputType;
+  }
+  // Renaming keeps every group, so the new type shares the groups, whose keys
+  // `groups` borrows, and the key index.
+  return std::make_shared<HybridFlatMapType>(
+      hybridMap.nullsDescriptor(),
+      hybridMap.hybridFlatMap(),
+      std::move(groups),
+      hybridMap.attributes());
+}
+
 // Updates column names within Map/SlidingWindowMap key and value types.
 std::shared_ptr<const Type> updateMapColumnNames(
     const std::shared_ptr<const Type>& inputType,
@@ -238,7 +296,8 @@ std::shared_ptr<const Type> updateMapColumnNames(
           map.offsetsDescriptor(),
           map.lengthsDescriptor(),
           std::move(newKeys),
-          std::move(newValues));
+          std::move(newValues),
+          map.attributes());
     }
     case Kind::Map: {
       const auto& map = inputType->asMap();
@@ -248,7 +307,10 @@ std::shared_ptr<const Type> updateMapColumnNames(
         return inputType;
       }
       return std::make_shared<MapType>(
-          map.lengthsDescriptor(), std::move(newKeys), std::move(newValues));
+          map.lengthsDescriptor(),
+          std::move(newKeys),
+          std::move(newValues),
+          map.attributes());
     }
     default:
       NIMBLE_UNREACHABLE(
@@ -269,6 +331,9 @@ std::shared_ptr<const Type> updateColumnNames(
     case velox::TypeKind::ARRAY:
       return updateArrayColumnNames(inputType, projectType.asArray());
     case velox::TypeKind::MAP:
+      if (inputType->isHybridFlatMap()) {
+        return updateHybridFlatMapColumnNames(inputType, projectType.asMap());
+      }
       if (inputType->isFlatMap()) {
         return updateFlatMapColumnNames(inputType, projectType.asMap());
       }
@@ -276,6 +341,18 @@ std::shared_ptr<const Type> updateColumnNames(
     default:
       return inputType;
   }
+}
+
+// Preserves batch boundaries whenever the projection includes a Hybrid
+// FlatMap, because its per-batch key metadata cannot be merged.
+bool selectsHybridGroup(const NimbleTypeProjection& projection) {
+  const auto& root = projection.nimbleType->asRow();
+  for (size_t i = 0; i < root.childrenCount(); ++i) {
+    if (root.childAt(i)->isHybridFlatMap()) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // kLegacyCompact is read-only post the two-array trailer change. Callers that
@@ -325,11 +402,13 @@ Projector::Projector(
     NIMBLE_CHECK(subfield.valid(), "Invalid subfield: {}", subfield.toString());
   }
 
-  projection_ = buildProjectedNimbleType(inputSchema_.get(), projectSubfields);
+  projection_ =
+      buildProjectedNimbleType(inputSchema_.get(), projectSubfields, pool_);
   NIMBLE_CHECK_EQ(
       projection_.streamOffsets.size(),
-      projection_.rowOrFlatMapNullStreams.size(),
-      "Projected stream indices and Row/FlatMap null stream mask must align");
+      projection_.barrierStreams.size(),
+      "Projected stream indices and decode-barrier stream mask must align");
+  hasProjectedHybridFlatMaps_ = selectsHybridGroup(projection_);
 
   inputStreamsSorted_ = std::is_sorted(
       projection_.streamOffsets.begin(), projection_.streamOffsets.end());
@@ -354,18 +433,20 @@ bool isProjectorInputVersion(SerializationVersion version) {
   return version == SerializationVersion::kLegacyCompact ||
       version == SerializationVersion::kLegacySerialization ||
       version == SerializationVersion::kSerialization ||
-      version == SerializationVersion::kProjection;
+      version == SerializationVersion::kProjection ||
+      version == SerializationVersion::kBlob;
 }
 
 // Validates the input version header is a supported compact non-tablet format.
 // kLegacyCompact is read via the legacy reader; kLegacySerialization,
 // kSerialization, and kProjection use the two-array sparse trailer reader.
 // kTablet is rejected because the Projector does not strip chunk headers.
+// A kBlob body uses the two-array sparse trailer reader once decompressed.
 SerializationVersion getAndValidateInputVersion(const folly::IOBuf& input) {
   const auto version = static_cast<SerializationVersion>(*input.data());
   NIMBLE_CHECK(
       isProjectorInputVersion(version),
-      "Input must be kLegacyCompact, kLegacySerialization, kSerialization, or kProjection; got: {}",
+      "Input must be kLegacyCompact, kLegacySerialization, kSerialization, kProjection, or kBlob; got: {}",
       version);
   return version;
 }
@@ -388,9 +469,10 @@ std::vector<uint32_t> Projector::projectStreamsContiguousUnsorted(
     const std::vector<uint32_t>& streamIndices,
     const std::vector<uint32_t>& streamSizes,
     const std::vector<uint32_t>& selectedStreamIndices,
-    bool inputRequiresNullBarrier,
-    const std::vector<bool>& rowOrFlatMapNullStreams,
-    bool& outputRequiresNullBarrier,
+    bool inputRequiredBarrier,
+    bool hasProjectedHybridFlatMaps,
+    const std::vector<bool>& barrierStreams,
+    bool& outputRequiredBarrier,
     std::unique_ptr<folly::IOBuf>& output) {
   std::vector<uint32_t> outputSizes(selectedStreamIndices.size(), 0);
 
@@ -440,12 +522,13 @@ std::vector<uint32_t> Projector::projectStreamsContiguousUnsorted(
     const auto streamOffset = streamOffsets[sparsePosition];
     outputSizes[i] = streamSize;
     // NOLINTEND(facebook-hte-LocalUncheckedArrayBounds)
-    updateRequiresNullBarrier(
-        inputRequiresNullBarrier,
+    updateRequiredBarrier(
+        inputRequiredBarrier,
+        hasProjectedHybridFlatMaps,
         streamSize,
-        rowOrFlatMapNullStreams,
+        barrierStreams,
         i,
-        outputRequiresNullBarrier);
+        outputRequiredBarrier);
     if (numRunBytes > 0 && streamOffset == runStart + numRunBytes) {
       numRunBytes += streamSize;
     } else {
@@ -469,9 +552,10 @@ std::vector<uint32_t> Projector::projectStreamsContiguousSorted(
     const std::vector<uint32_t>& streamIndices,
     const std::vector<uint32_t>& streamSizes,
     const std::vector<uint32_t>& selectedStreamIndices,
-    bool inputRequiresNullBarrier,
-    const std::vector<bool>& rowOrFlatMapNullStreams,
-    bool& outputRequiresNullBarrier,
+    bool inputRequiredBarrier,
+    bool hasProjectedHybridFlatMaps,
+    const std::vector<bool>& barrierStreams,
+    bool& outputRequiredBarrier,
     std::unique_ptr<folly::IOBuf>& output) {
   std::vector<uint32_t> outputSizes(selectedStreamIndices.size(), 0);
 
@@ -517,12 +601,13 @@ std::vector<uint32_t> Projector::projectStreamsContiguousSorted(
     // NOLINTBEGIN(facebook-hte-LocalUncheckedArrayBounds)
     const auto streamSize = streamSizes[sparsePosition];
     outputSizes[selectedPosition] = streamSize;
-    updateRequiresNullBarrier(
-        inputRequiresNullBarrier,
+    updateRequiredBarrier(
+        inputRequiredBarrier,
+        hasProjectedHybridFlatMaps,
         streamSize,
-        rowOrFlatMapNullStreams,
+        barrierStreams,
         selectedPosition,
-        outputRequiresNullBarrier);
+        outputRequiredBarrier);
     if (numRunBytes > 0 && currentOffset == runStart + numRunBytes) {
       numRunBytes += streamSize;
     } else {
@@ -550,9 +635,10 @@ std::vector<uint32_t> Projector::projectStreamsChainedSorted(
     const std::vector<uint32_t>& streamIndices,
     const std::vector<uint32_t>& streamSizes,
     const std::vector<uint32_t>& selectedStreamIndices,
-    bool inputRequiresNullBarrier,
-    const std::vector<bool>& rowOrFlatMapNullStreams,
-    bool& outputRequiresNullBarrier,
+    bool inputRequiredBarrier,
+    bool hasProjectedHybridFlatMaps,
+    const std::vector<bool>& barrierStreams,
+    bool& outputRequiredBarrier,
     std::unique_ptr<folly::IOBuf>& output) {
   std::vector<uint32_t> outputSizes(selectedStreamIndices.size(), 0);
 
@@ -595,12 +681,13 @@ std::vector<uint32_t> Projector::projectStreamsChainedSorted(
     // NOLINTBEGIN(facebook-hte-LocalUncheckedArrayBounds)
     const auto streamSize = streamSizes[sparsePosition];
     outputSizes[selectedPosition] = streamSize;
-    updateRequiresNullBarrier(
-        inputRequiresNullBarrier,
+    updateRequiredBarrier(
+        inputRequiredBarrier,
+        hasProjectedHybridFlatMaps,
         streamSize,
-        rowOrFlatMapNullStreams,
+        barrierStreams,
         selectedPosition,
-        outputRequiresNullBarrier);
+        outputRequiredBarrier);
     numRunBytes += streamSize;
     // NOLINTEND(facebook-hte-LocalUncheckedArrayBounds)
     ++sparsePosition;
@@ -623,9 +710,10 @@ std::vector<uint32_t> Projector::projectStreamsChainedUnsorted(
     const std::vector<uint32_t>& streamIndices,
     const std::vector<uint32_t>& streamSizes,
     const std::vector<StreamMapping>& sortedStreamMappings,
-    bool inputRequiresNullBarrier,
-    const std::vector<bool>& rowOrFlatMapNullStreams,
-    bool& outputRequiresNullBarrier,
+    bool inputRequiredBarrier,
+    bool hasProjectedHybridFlatMaps,
+    const std::vector<bool>& barrierStreams,
+    bool& outputRequiredBarrier,
     std::unique_ptr<folly::IOBuf>& output) {
   std::vector<uint32_t> outputSizes(sortedStreamMappings.size(), 0);
 
@@ -677,12 +765,13 @@ std::vector<uint32_t> Projector::projectStreamsChainedUnsorted(
       const auto streamSize = streamSizes[sparsePosition + numRunStreams];
       const auto outputStreamIdx = runOutputStreamIdx + numRunStreams;
       outputSizes[outputStreamIdx] = streamSize;
-      updateRequiresNullBarrier(
-          inputRequiresNullBarrier,
+      updateRequiredBarrier(
+          inputRequiredBarrier,
+          hasProjectedHybridFlatMaps,
           streamSize,
-          rowOrFlatMapNullStreams,
+          barrierStreams,
           outputStreamIdx,
-          outputRequiresNullBarrier);
+          outputRequiredBarrier);
       numRunBytes += streamSize;
       // NOLINTEND(facebook-hte-LocalUncheckedArrayBounds)
       ++numRunStreams;
@@ -730,11 +819,44 @@ folly::IOBuf Projector::buildProjectedOutput(
 
 folly::IOBuf Projector::project(const folly::IOBuf& input) const {
   const auto inputVersion = getAndValidateInputVersion(input);
+  if (inputVersion == SerializationVersion::kBlob) {
+    return projectBlob(input);
+  }
 
   if (!input.isChained()) {
     return projectContiguous(input, inputVersion);
   }
   return projectChained(input, inputVersion);
+}
+
+folly::IOBuf Projector::projectBlob(const folly::IOBuf& input) const {
+  // The payload must be contiguous to decompress.
+  const auto blob = input.cloneCoalescedAsValue();
+  const auto* data = reinterpret_cast<const char*>(blob.data());
+  const auto* end = data + blob.length();
+  const auto* pos = data;
+  const auto header = readSerializationHeader(pos, end);
+  if (header.blobCompression == CompressionType::Uncompressed) {
+    return projectContiguous(
+        blob,
+        static_cast<size_t>(pos - data),
+        header.rowCount,
+        header.flags.requiredBarrier,
+        SerializationVersion::kBlob);
+  }
+
+  const auto body = detail::decompressBlob(
+      header.blobCompression, {pos, static_cast<size_t>(end - pos)}, *pool_);
+  auto output = projectContiguous(
+      folly::IOBuf::wrapBufferAsValue(body->as<char>(), body->size()),
+      /*dataOffset=*/0,
+      header.rowCount,
+      header.flags.requiredBarrier,
+      SerializationVersion::kBlob);
+
+  // The selected streams point into the body, which this call frees.
+  output.coalesce();
+  return output;
 }
 
 folly::IOBuf Projector::projectContiguous(
@@ -745,8 +867,20 @@ folly::IOBuf Projector::projectContiguous(
   const auto* pos = data + sizeof(uint8_t);
   const uint32_t rowCount = varint::readVarint32(&pos);
   const auto inputFlags = readHeaderFlags(pos, inputVersion);
-  const bool inputRequiresNullBarrier = inputFlags.requiresNullBarrier;
+  return projectContiguous(
+      input,
+      static_cast<size_t>(pos - data),
+      rowCount,
+      inputFlags.requiredBarrier,
+      inputVersion);
+}
 
+folly::IOBuf Projector::projectContiguous(
+    const folly::IOBuf& input,
+    size_t dataOffset,
+    uint32_t rowCount,
+    bool inputRequiredBarrier,
+    SerializationVersion inputVersion) const {
   IOBufSection header(
       estimateSerializationHeaderSize(options_.projectVersion, rowCount));
   const auto flagsOffset =
@@ -761,8 +895,11 @@ folly::IOBuf Projector::projectContiguous(
       : detail::readTrailerStreamMetadata(input);
 
   // Extract selected streams as zero-copy sub-range clones.
-  const auto dataOffset = static_cast<size_t>(pos - data);
-  bool outputRequiresNullBarrier = false;
+  bool outputRequiredBarrier{false};
+  NIMBLE_CHECK_FILE(
+      !hasProjectedHybridFlatMaps_ || inputRequiredBarrier,
+      "Hybrid FlatMap input must carry a required barrier");
+  outputRequiredBarrier |= hasProjectedHybridFlatMaps_;
   std::vector<uint32_t> outputStreamSizes;
   if (inputStreamsSorted_) {
     outputStreamSizes = projectStreamsContiguousSorted(
@@ -771,9 +908,10 @@ folly::IOBuf Projector::projectContiguous(
         streamIndices,
         streamSizes,
         projection_.streamOffsets,
-        inputRequiresNullBarrier,
-        projection_.rowOrFlatMapNullStreams,
-        outputRequiresNullBarrier,
+        inputRequiredBarrier,
+        hasProjectedHybridFlatMaps_,
+        projection_.barrierStreams,
+        outputRequiredBarrier,
         output);
   } else {
     outputStreamSizes = projectStreamsContiguousUnsorted(
@@ -782,15 +920,16 @@ folly::IOBuf Projector::projectContiguous(
         streamIndices,
         streamSizes,
         projection_.streamOffsets,
-        inputRequiresNullBarrier,
-        projection_.rowOrFlatMapNullStreams,
-        outputRequiresNullBarrier,
+        inputRequiredBarrier,
+        hasProjectedHybridFlatMaps_,
+        projection_.barrierStreams,
+        outputRequiredBarrier,
         output);
   }
   setHeaderFlags(
       *output,
       flagsOffset,
-      outputRequiresNullBarrier,
+      outputRequiredBarrier,
       /*streamEncodingUsesVarintRowCount=*/true);
 
   return buildProjectedOutput(outputStreamSizes, std::move(output));
@@ -804,7 +943,7 @@ folly::IOBuf Projector::projectChained(
   cursor.skip(sizeof(uint8_t));
   const uint32_t rowCount = readVarint32(cursor);
   const auto inputFlags = readHeaderFlags(cursor, inputVersion);
-  const bool inputRequiresNullBarrier = inputFlags.requiresNullBarrier;
+  const bool inputRequiredBarrier = inputFlags.requiredBarrier;
 
   IOBufSection header(
       estimateSerializationHeaderSize(options_.projectVersion, rowCount));
@@ -820,7 +959,11 @@ folly::IOBuf Projector::projectChained(
       : detail::readTrailerStreamMetadata(input);
 
   // Extract selected streams as zero-copy clones via cursor.
-  bool outputRequiresNullBarrier = false;
+  bool outputRequiredBarrier{false};
+  NIMBLE_CHECK_FILE(
+      !hasProjectedHybridFlatMaps_ || inputRequiredBarrier,
+      "Hybrid FlatMap input must carry a required barrier");
+  outputRequiredBarrier |= hasProjectedHybridFlatMaps_;
   std::vector<uint32_t> outputStreamSizes;
   if (inputStreamsSorted_) {
     outputStreamSizes = projectStreamsChainedSorted(
@@ -828,9 +971,10 @@ folly::IOBuf Projector::projectChained(
         streamIndices,
         streamSizes,
         projection_.streamOffsets,
-        inputRequiresNullBarrier,
-        projection_.rowOrFlatMapNullStreams,
-        outputRequiresNullBarrier,
+        inputRequiredBarrier,
+        hasProjectedHybridFlatMaps_,
+        projection_.barrierStreams,
+        outputRequiredBarrier,
         output);
   } else {
     outputStreamSizes = projectStreamsChainedUnsorted(
@@ -838,15 +982,16 @@ folly::IOBuf Projector::projectChained(
         streamIndices,
         streamSizes,
         sortedStreamMappings_,
-        inputRequiresNullBarrier,
-        projection_.rowOrFlatMapNullStreams,
-        outputRequiresNullBarrier,
+        inputRequiredBarrier,
+        hasProjectedHybridFlatMaps_,
+        projection_.barrierStreams,
+        outputRequiredBarrier,
         output);
   }
   setHeaderFlags(
       *output,
       flagsOffset,
-      outputRequiresNullBarrier,
+      outputRequiredBarrier,
       /*streamEncodingUsesVarintRowCount=*/true);
 
   return buildProjectedOutput(outputStreamSizes, std::move(output));

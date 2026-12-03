@@ -19,15 +19,23 @@
 namespace facebook::velox::connector::hive {
 
 std::string HiveConnectorSplit::toString() const {
+  std::string suffix = splitRowRange.has_value()
+      ? fmt::format(
+            " rows {} + {}", splitRowRange->firstRow, splitRowRange->numRows)
+      : "";
+  if (!physicalFilePath.empty()) {
+    suffix += fmt::format(" read from {}", physicalFilePath);
+  }
   if (tableBucketNumber.has_value()) {
     return fmt::format(
-        "Hive: {} {} - {} {}",
+        "Hive: {} {} - {} {}{}",
         filePath,
         start,
         length,
-        tableBucketNumber.value());
+        tableBucketNumber.value(),
+        suffix);
   }
-  return fmt::format("Hive: {} {} - {}", filePath, start, length);
+  return fmt::format("Hive: {} {} - {}{}", filePath, start, length, suffix);
 }
 
 folly::dynamic HiveConnectorSplit::serialize() const {
@@ -102,6 +110,15 @@ folly::dynamic HiveConnectorSplit::serialize() const {
   if (columnMappingMode.has_value()) {
     obj["columnMappingMode"] =
         dwio::common::ColumnMappingModeName::toName(*columnMappingMode);
+  }
+  if (!physicalFilePath.empty()) {
+    obj["physicalFilePath"] = physicalFilePath;
+  }
+  if (splitRowRange.has_value()) {
+    folly::dynamic splitRowRangeObj = folly::dynamic::object;
+    splitRowRangeObj["firstRow"] = splitRowRange->firstRow;
+    splitRowRangeObj["numRows"] = splitRowRange->numRows;
+    obj["splitRowRange"] = splitRowRangeObj;
   }
 
   return obj;
@@ -195,7 +212,7 @@ std::shared_ptr<HiveConnectorSplit> HiveConnectorSplit::create(
     columnMappingMode = *parsedColumnMappingMode;
   }
 
-  return std::make_shared<HiveConnectorSplit>(
+  auto split = std::make_shared<HiveConnectorSplit>(
       connectorId,
       filePath,
       fileFormat,
@@ -213,6 +230,16 @@ std::shared_ptr<HiveConnectorSplit> HiveConnectorSplit::create(
       rowIdProperties,
       bucketConversion,
       columnMappingMode);
+  if (auto it = obj.find("physicalFilePath"); it != obj.items().end()) {
+    split->physicalFilePath = it->second.asString();
+  }
+  if (auto it = obj.find("splitRowRange"); it != obj.items().end()) {
+    split->splitRowRange = dwio::common::SplitRowRange{
+        .firstRow = static_cast<uint64_t>(it->second["firstRow"].asInt()),
+        .numRows = static_cast<uint64_t>(it->second["numRows"].asInt()),
+    };
+  }
+  return split;
 }
 
 // static

@@ -14,10 +14,13 @@
  * limitations under the License.
  */
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <random>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -25,7 +28,12 @@
 #include "velox/dwio/nimble/common/Exceptions.h"
 
 #include "folly/Random.h"
+#include "folly/container/F14Map.h"
 #include "folly/container/F14Set.h"
+#include "velox/dwio/nimble/common/HybridFlatMap.h"
+#include "velox/dwio/nimble/common/SchemaBuilder.h"
+#include "velox/dwio/nimble/common/SchemaSerialization.h"
+#include "velox/dwio/nimble/common/SchemaUtils.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/serializer/Deserializer.h"
@@ -33,17 +41,64 @@
 #include "velox/dwio/nimble/serializer/SerializationHeader.h"
 #include "velox/dwio/nimble/serializer/Serializer.h"
 #include "velox/dwio/nimble/serializer/StreamDataParser.h"
-#include "velox/dwio/nimble/velox/SchemaBuilder.h"
-#include "velox/dwio/nimble/velox/SchemaUtils.h"
 #include "velox/type/Subfield.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/ComplexVector.h"
+#include "velox/vector/DecodedVector.h"
 #include "velox/vector/FlatVector.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
+#include "velox/vector/tests/utils/VectorMaker.h"
+#include "velox/vector/tests/utils/VectorTestBase.h"
 
 using namespace facebook::velox;
+using testing::ElementsAre;
+using testing::FieldsAre;
+using testing::IsEmpty;
+using testing::Optional;
 
 namespace facebook::nimble::serde {
+
+// The Hybrid FlatMap key kind of a map column whose keys are `keyType`.
+ScalarKind keyKindOf(const velox::Type& keyType) {
+  const auto kind = keyType.kind();
+  if (kind == velox::TypeKind::TINYINT) {
+    return ScalarKind::Int8;
+  }
+  if (kind == velox::TypeKind::SMALLINT) {
+    return ScalarKind::Int16;
+  }
+  if (kind == velox::TypeKind::INTEGER) {
+    return ScalarKind::Int32;
+  }
+  if (kind == velox::TypeKind::BIGINT) {
+    return ScalarKind::Int64;
+  }
+  if (kind == velox::TypeKind::VARCHAR) {
+    return ScalarKind::String;
+  }
+  NIMBLE_UNREACHABLE("No Hybrid FlatMap key kind for {}", keyType.toString());
+}
+
+HybridFlatMap makeHybridFlatMap(
+    ScalarKind keyKind,
+    const std::vector<std::vector<std::string>>& explicitGroups,
+    HybridFlatMap::KeyPresenceMode defaultGroupKeyPresenceMode) {
+  std::vector<HybridFlatMap::Group> groups;
+  groups.reserve(explicitGroups.size() + 1);
+  for (uint32_t groupId = 0; groupId < explicitGroups.size(); ++groupId) {
+    groups.push_back(
+        HybridFlatMap::Group{
+            .groupId = groupId,
+            .groupKeys = explicitGroups[groupId],
+        });
+  }
+  groups.push_back(
+      HybridFlatMap::Group{
+          .groupId = HybridFlatMap::kDefaultGroupId,
+          .groupKeys = {},
+      });
+  return HybridFlatMap{keyKind, std::move(groups), defaultGroupKeyPresenceMode};
+}
 
 // Coalesces an IOBuf chain into a single string for test comparisons.
 std::string toString(const folly::IOBuf& buf) {
@@ -55,12 +110,12 @@ std::string toString(const folly::IOBuf& buf) {
   return result;
 }
 
-bool outputRequiresNullBarrier(const folly::IOBuf& buf) {
+bool outputRequiredBarrier(const folly::IOBuf& buf) {
   const auto serialized = toString(buf);
   const char* pos = serialized.data();
   const auto header =
-      readSerializationHeader(pos, serialized.data() + serialized.size(), true);
-  return header.flags.requiresNullBarrier;
+      readSerializationHeader(pos, serialized.data() + serialized.size());
+  return header.flags.requiredBarrier;
 }
 
 // Test parameter: input serialization version and output (project) version.
@@ -69,10 +124,18 @@ struct FormatParam {
   SerializationVersion projectVersion;
   EncodingType streamSizesEncodingType{EncodingType::Trivial};
   size_t bufferPoolCapacity{velox::BufferPool::kDefaultCapacity};
+  // Codec of the whole body of a kBlob input. Other input versions ignore it.
+  CompressionOptions blobCompressionOptions{
+      .compressionType = CompressionType::Lz4};
+  bool rebindEncodings{false};
 
   std::string name() const {
     auto base =
         fmt::format("{}To{}", toString(inputVersion), toString(projectVersion));
+    if (inputVersion == SerializationVersion::kBlob) {
+      base += fmt::format(
+          "_{}Blob", toString(blobCompressionOptions.compressionType));
+    }
     if (streamSizesEncodingType != EncodingType::Trivial) {
       base += fmt::format("_{}StreamSizes", toString(streamSizesEncodingType));
     }
@@ -80,6 +143,9 @@ struct FormatParam {
       base += "_NoBufferPool";
     } else if (bufferPoolCapacity != velox::BufferPool::kDefaultCapacity) {
       base += "_BufferPool" + std::to_string(bufferPoolCapacity);
+    }
+    if (rebindEncodings) {
+      base += "_Rebind";
     }
     return base;
   }
@@ -115,6 +181,24 @@ std::vector<FormatParam> allFormatCombinations() {
        SerializationVersion::kProjection,
        EncodingType::FixedBitWidth,
        /*bufferPoolCapacity=*/0},
+      // kBlob input with a compressed body, and with an uncompressed one. The
+      // accept ratio keeps the compressed bodies of the small test batches.
+      {SerializationVersion::kBlob,
+       SerializationVersion::kProjection,
+       EncodingType::Trivial,
+       velox::BufferPool::kDefaultCapacity,
+       {.compressionAcceptRatio = 2.0F,
+        .compressionType = CompressionType::Lz4,
+        .lz4MinCompressionSize = 0}},
+      {SerializationVersion::kBlob,
+       SerializationVersion::kProjection,
+       EncodingType::Trivial,
+       velox::BufferPool::kDefaultCapacity,
+       {.compressionType = CompressionType::Uncompressed}},
+      // Projected output decoded with encodings rebound across segments.
+      {.inputVersion = SerializationVersion::kSerialization,
+       .projectVersion = SerializationVersion::kProjection,
+       .rebindEncodings = true},
   };
 }
 
@@ -149,8 +233,8 @@ class ProjectorTestBase : public ::testing::Test {
       SerializerOptions options = SerializerOptions{}) {
     Serializer serializer{std::move(options), type, pool_.get()};
     auto sv = serializer.serialize(vec, OrderedRanges::of(0, vec->size()));
-    auto schema =
-        SchemaReader::getSchema(serializer.schemaBuilder().schemaNodes());
+    auto schema = SchemaReader::getSchema(
+        serializer.schemaBuilder().schemaNodes(), pool_.get());
     return {std::string(sv), schema};
   }
 
@@ -161,7 +245,8 @@ class ProjectorTestBase : public ::testing::Test {
       const TypePtr& type,
       SerializerOptions options = SerializerOptions{}) {
     Serializer serializer{std::move(options), type, pool_.get()};
-    return SchemaReader::getSchema(serializer.schemaBuilder().schemaNodes());
+    return SchemaReader::getSchema(
+        serializer.schemaBuilder().schemaNodes(), pool_.get());
   }
 
   // Deserialize a projected buffer with the projected schema.
@@ -318,7 +403,9 @@ class ProjectorFormatTest : public ProjectorTestBase,
  protected:
   // Get serializer options for input format.
   SerializerOptions inputSerializerOptions() const {
-    return SerializerOptions{.version = GetParam().inputVersion};
+    return SerializerOptions{
+        .version = GetParam().inputVersion,
+        .blobCompressionOptions = GetParam().blobCompressionOptions};
   }
 
   // Get projector options for output format.
@@ -332,8 +419,8 @@ class ProjectorFormatTest : public ProjectorTestBase,
   // Get deserializer options for output format.
   DeserializerOptions outputDeserializerOptions() const {
     return {
-        .hasHeader = true,
         .bufferPoolCapacity = GetParam().bufferPoolCapacity,
+        .rebindEncodings = GetParam().rebindEncodings,
     };
   }
 };
@@ -412,7 +499,7 @@ TEST_F(ProjectorTestBase, projectsInputWithoutStreamVarintRowCountFlag) {
   auto inputSchema = getNimbleSchema(type, serializerOptions);
   serialized[sizeof(uint8_t) + varint::varintSize(vec->size())] =
       static_cast<char>(facebook::nimble::serde::detail::makeFlagsByte(
-          /*requiresNullBarrier=*/false,
+          /*requiredBarrier=*/false,
           /*streamEncodingUsesVarintRowCount=*/false,
           /*streamHasChunkHeader=*/false));
 
@@ -429,12 +516,12 @@ TEST_F(ProjectorTestBase, projectsInputWithoutStreamVarintRowCountFlag) {
     auto projectedStr = toString(projected);
 
     const char* pos = projectedStr.data();
-    const auto header = readSerializationHeader(
-        pos, projectedStr.data() + projectedStr.size(), true);
+    const auto header =
+        readSerializationHeader(pos, projectedStr.data() + projectedStr.size());
     EXPECT_TRUE(header.flags.streamEncodingUsesVarintRowCount);
 
-    auto result = deserialize(
-        projectedStr, outputSchema, DeserializerOptions{.hasHeader = true});
+    auto result =
+        deserialize(projectedStr, outputSchema, DeserializerOptions{});
     ASSERT_EQ(result->size(), 3);
     auto resultRow = result->as<RowVector>();
     auto bCol = resultRow->childAt(0)->as<FlatVector<int64_t>>();
@@ -477,12 +564,11 @@ TEST_F(
   auto projectedStr = toString(projected);
   projectedStr[sizeof(uint8_t) + varint::varintSize(vec->size())] =
       static_cast<char>(facebook::nimble::serde::detail::makeFlagsByte(
-          /*requiresNullBarrier=*/false,
+          /*requiredBarrier=*/false,
           /*streamEncodingUsesVarintRowCount=*/false,
           /*streamHasChunkHeader=*/false));
 
-  auto result = deserialize(
-      projectedStr, outputSchema, DeserializerOptions{.hasHeader = true});
+  auto result = deserialize(projectedStr, outputSchema, DeserializerOptions{});
   ASSERT_EQ(result->size(), 3);
   auto bCol = result->as<RowVector>()->childAt(0)->as<FlatVector<int64_t>>();
   EXPECT_EQ(bCol->valueAt(0), 10);
@@ -742,10 +828,13 @@ INSTANTIATE_TEST_SUITE_P(
       return info.param.name();
     });
 
-// Non-parameterized tests for special cases.
-class ProjectorTest : public ProjectorTestBase {};
+// Tests for special cases. The parameterized ones run once per Serializer
+// writer version of their input.
+class ProjectorTest
+    : public ProjectorTestBase,
+      public ::testing::WithParamInterface<SerializationVersion> {};
 
-TEST_F(ProjectorTest, columnProjectionDeserializerBuildsProjectedType) {
+TEST_P(ProjectorTest, columnProjectionDeserializerBuildsProjectedType) {
   auto type = ROW({
       {"a", INTEGER()},
       {"b", BIGINT()},
@@ -760,13 +849,10 @@ TEST_F(ProjectorTest, columnProjectionDeserializerBuildsProjectedType) {
           makeStringVector({"x", "y", "z"}),
       });
 
-  auto serialized =
-      serialize(vec, type, {.version = SerializationVersion::kSerialization});
-  auto inputSchema =
-      getNimbleSchema(type, {.version = SerializationVersion::kSerialization});
+  auto serialized = serialize(vec, type, {.version = GetParam()});
+  auto inputSchema = getNimbleSchema(type, {.version = GetParam()});
 
-  Deserializer deserializer{
-      inputSchema, makeSubfields({"b"}), pool_.get(), {.hasHeader = true}};
+  Deserializer deserializer{inputSchema, makeSubfields({"b"}), pool_.get(), {}};
   VectorPtr output;
   deserializer.deserialize(serialized, output);
 
@@ -783,16 +869,14 @@ TEST_F(ProjectorTest, columnProjectionDeserializerBuildsProjectedType) {
   EXPECT_EQ(b->valueAt(2), 300);
 }
 
-TEST_F(ProjectorTest, columnProjectionDeserializerCanBeReused) {
+TEST_P(ProjectorTest, columnProjectionDeserializerCanBeReused) {
   auto type = ROW({
       {"a", INTEGER()},
       {"b", BIGINT()},
   });
 
-  auto inputSchema =
-      getNimbleSchema(type, {.version = SerializationVersion::kSerialization});
-  Deserializer deserializer{
-      inputSchema, makeSubfields({"b"}), pool_.get(), {.hasHeader = true}};
+  auto inputSchema = getNimbleSchema(type, {.version = GetParam()});
+  Deserializer deserializer{inputSchema, makeSubfields({"b"}), pool_.get(), {}};
 
   auto makeInput = [&](const std::vector<int32_t>& aValues,
                        const std::vector<int64_t>& bValues) {
@@ -804,7 +888,7 @@ TEST_F(ProjectorTest, columnProjectionDeserializerCanBeReused) {
                 makeIntVector<int64_t>(bValues),
             }),
         type,
-        {.version = SerializationVersion::kSerialization});
+        {.version = GetParam()});
   };
 
   VectorPtr firstOutput;
@@ -829,7 +913,7 @@ TEST_F(ProjectorTest, columnProjectionDeserializerCanBeReused) {
   EXPECT_EQ(secondB->valueAt(2), 500);
 }
 
-TEST_F(ProjectorTest, columnProjectionDeserializerProjectsNestedFields) {
+TEST_P(ProjectorTest, columnProjectionDeserializerProjectsNestedFields) {
   auto type = ROW({
       {"outer",
        ROW({
@@ -852,16 +936,11 @@ TEST_F(ProjectorTest, columnProjectionDeserializerProjectsNestedFields) {
           makeIntVector<int64_t>({100, 200}),
       });
 
-  auto serialized =
-      serialize(vec, type, {.version = SerializationVersion::kSerialization});
-  auto inputSchema =
-      getNimbleSchema(type, {.version = SerializationVersion::kSerialization});
+  auto serialized = serialize(vec, type, {.version = GetParam()});
+  auto inputSchema = getNimbleSchema(type, {.version = GetParam()});
 
   Deserializer deserializer{
-      inputSchema,
-      makeSubfields({"outer.inner1"}),
-      pool_.get(),
-      {.hasHeader = true}};
+      inputSchema, makeSubfields({"outer.inner1"}), pool_.get(), {}};
   VectorPtr output;
   deserializer.deserialize(serialized, output);
 
@@ -882,7 +961,7 @@ TEST_F(ProjectorTest, columnProjectionDeserializerProjectsNestedFields) {
   EXPECT_EQ(inner1->valueAt(1), 20);
 }
 
-TEST_F(
+TEST_P(
     ProjectorTest,
     columnProjectionDeserializerEmptySelectionReadsAllFields) {
   auto type = ROW({
@@ -897,12 +976,10 @@ TEST_F(
           makeIntVector<int64_t>({100, 200, 300}),
       });
 
-  auto serialized =
-      serialize(vec, type, {.version = SerializationVersion::kSerialization});
-  auto inputSchema =
-      getNimbleSchema(type, {.version = SerializationVersion::kSerialization});
+  auto serialized = serialize(vec, type, {.version = GetParam()});
+  auto inputSchema = getNimbleSchema(type, {.version = GetParam()});
 
-  Deserializer deserializer{inputSchema, {}, pool_.get(), {.hasHeader = true}};
+  Deserializer deserializer{inputSchema, {}, pool_.get(), {}};
   VectorPtr output;
   deserializer.deserialize(serialized, output);
 
@@ -924,7 +1001,7 @@ TEST_F(
   EXPECT_EQ(b->valueAt(2), 300);
 }
 
-TEST_F(ProjectorTest, columnProjectionDeserializerSelectsAllFieldsExplicitly) {
+TEST_P(ProjectorTest, columnProjectionDeserializerSelectsAllFieldsExplicitly) {
   auto type = ROW({
       {"a", INTEGER()},
       {"b", BIGINT()},
@@ -935,13 +1012,11 @@ TEST_F(ProjectorTest, columnProjectionDeserializerSelectsAllFieldsExplicitly) {
           makeIntVector<int32_t>({1, 2, 3}),
           makeIntVector<int64_t>({100, 200, 300}),
       });
-  auto serialized =
-      serialize(vec, type, {.version = SerializationVersion::kSerialization});
-  auto inputSchema =
-      getNimbleSchema(type, {.version = SerializationVersion::kSerialization});
+  auto serialized = serialize(vec, type, {.version = GetParam()});
+  auto inputSchema = getNimbleSchema(type, {.version = GetParam()});
 
   Deserializer deserializer{
-      inputSchema, makeSubfields({"a", "b"}), pool_.get(), {.hasHeader = true}};
+      inputSchema, makeSubfields({"a", "b"}), pool_.get(), {}};
   VectorPtr output;
   deserializer.deserialize(serialized, output);
 
@@ -952,7 +1027,7 @@ TEST_F(ProjectorTest, columnProjectionDeserializerSelectsAllFieldsExplicitly) {
   EXPECT_TRUE(output->equalValueAt(vec.get(), 2, 2));
 }
 
-TEST_F(ProjectorTest, columnProjectionDeserializerOrdersFieldsByName) {
+TEST_P(ProjectorTest, columnProjectionDeserializerOrdersFieldsByName) {
   auto type = ROW({
       {"c", VARCHAR()},
       {"a", INTEGER()},
@@ -965,13 +1040,11 @@ TEST_F(ProjectorTest, columnProjectionDeserializerOrdersFieldsByName) {
           makeIntVector<int32_t>({1, 2}),
           makeIntVector<int64_t>({100, 200}),
       });
-  auto serialized =
-      serialize(vec, type, {.version = SerializationVersion::kSerialization});
-  auto inputSchema =
-      getNimbleSchema(type, {.version = SerializationVersion::kSerialization});
+  auto serialized = serialize(vec, type, {.version = GetParam()});
+  auto inputSchema = getNimbleSchema(type, {.version = GetParam()});
 
   Deserializer deserializer{
-      inputSchema, makeSubfields({"c", "a"}), pool_.get(), {.hasHeader = true}};
+      inputSchema, makeSubfields({"c", "a"}), pool_.get(), {}};
   VectorPtr output;
   deserializer.deserialize(serialized, output);
 
@@ -983,7 +1056,7 @@ TEST_F(ProjectorTest, columnProjectionDeserializerOrdersFieldsByName) {
       row->childAt(1)->asChecked<FlatVector<StringView>>()->valueAt(0), "x");
 }
 
-TEST_F(ProjectorTest, columnProjectionDeserializerProjectsNestedScenarios) {
+TEST_P(ProjectorTest, columnProjectionDeserializerProjectsNestedScenarios) {
   auto type = ROW({
       {"z",
        ROW({
@@ -1006,16 +1079,14 @@ TEST_F(ProjectorTest, columnProjectionDeserializerProjectsNestedScenarios) {
       {makeStringVector({"p", "q"}), makeIntVector<int32_t>({1, 2})});
   auto input = makeSimpleRowVector(
       {"z", "a", "ignored"}, {z, a, makeIntVector<int64_t>({15, 25})});
-  auto serialized =
-      serialize(input, type, {.version = SerializationVersion::kSerialization});
-  auto inputSchema =
-      getNimbleSchema(type, {.version = SerializationVersion::kSerialization});
+  auto serialized = serialize(input, type, {.version = GetParam()});
+  auto inputSchema = getNimbleSchema(type, {.version = GetParam()});
 
   Deserializer deserializer{
       inputSchema,
       makeSubfields({"z.nested.right", "z.nested.left", "a.first"}),
       pool_.get(),
-      {.hasHeader = true}};
+      {}};
   VectorPtr output;
   deserializer.deserialize(serialized, output);
 
@@ -1040,10 +1111,7 @@ TEST_F(ProjectorTest, columnProjectionDeserializerProjectsNestedScenarios) {
       200);
 
   Deserializer wholeFieldDeserializer{
-      inputSchema,
-      makeSubfields({"z.nested.left", "z"}),
-      pool_.get(),
-      {.hasHeader = true}};
+      inputSchema, makeSubfields({"z.nested.left", "z"}), pool_.get(), {}};
   wholeFieldDeserializer.deserialize(serialized, output);
   EXPECT_TRUE(output->type()->equivalent(*ROW({{"z", type->childAt(0)}})));
   for (vector_size_t row = 0; row < input->size(); ++row) {
@@ -1065,7 +1133,7 @@ TEST_F(ProjectorTest, columnProjectionDeserializerRejectsDuplicateSubfields) {
       "Duplicate column projection subfield");
 }
 
-TEST_F(ProjectorTest, columnProjectionDeserializerNestedFuzzer) {
+TEST_P(ProjectorTest, columnProjectionDeserializerNestedFuzzer) {
   constexpr vector_size_t kBatchSize = 32;
   constexpr int kIterations = 10;
   auto type = ROW({
@@ -1078,13 +1146,12 @@ TEST_F(ProjectorTest, columnProjectionDeserializerNestedFuzzer) {
       {"m", BIGINT()},
       {"unused", VARCHAR()},
   });
-  auto inputSchema =
-      getNimbleSchema(type, {.version = SerializationVersion::kSerialization});
+  auto inputSchema = getNimbleSchema(type, {.version = GetParam()});
   Deserializer deserializer{
       inputSchema,
       makeSubfields({"z.y", "z.x.b", "z.x.a", "a", "m"}),
       pool_.get(),
-      {.hasHeader = true}};
+      {}};
   auto expectedType = ROW({
       {"a", type->childAt(1)},
       {"m", BIGINT()},
@@ -1108,8 +1175,7 @@ TEST_F(ProjectorTest, columnProjectionDeserializerNestedFuzzer) {
     }
     auto input = std::make_shared<RowVector>(
         pool_.get(), type, nullptr, kBatchSize, std::move(inputChildren));
-    auto serialized = serialize(
-        input, type, {.version = SerializationVersion::kSerialization});
+    auto serialized = serialize(input, type, {.version = GetParam()});
     VectorPtr output;
     deserializer.deserialize(serialized, output);
 
@@ -1143,7 +1209,7 @@ TEST_F(ProjectorTest, columnProjectionDeserializerNestedFuzzer) {
   }
 }
 
-TEST_F(ProjectorTest, columnProjectionDeserializerReadsTopLevelFlatMap) {
+TEST_P(ProjectorTest, columnProjectionDeserializerReadsTopLevelFlatMap) {
   auto type = ROW({
       {"id", BIGINT()},
       {"features", MAP(INTEGER(), DOUBLE())},
@@ -1178,15 +1244,12 @@ TEST_F(ProjectorTest, columnProjectionDeserializerReadsTopLevelFlatMap) {
       vec,
       type,
       {
-          .version = SerializationVersion::kSerialization,
+          .version = GetParam(),
           .flatMapColumns = {{"features", {}}},
       });
 
   Deserializer deserializer{
-      inputSchema,
-      makeSubfields({"features"}),
-      pool_.get(),
-      {.hasHeader = true}};
+      inputSchema, makeSubfields({"features"}), pool_.get(), {}};
   VectorPtr output;
   deserializer.deserialize(serialized, output);
 
@@ -1209,7 +1272,7 @@ TEST_F(ProjectorTest, columnProjectionDeserializerReadsTopLevelFlatMap) {
   EXPECT_DOUBLE_EQ(values->valueAt(offset), 1.5);
 }
 
-TEST_F(ProjectorTest, columnProjectionDeserializerReadsFlatMapKey) {
+TEST_P(ProjectorTest, columnProjectionDeserializerReadsFlatMapKey) {
   auto type = ROW({
       {"features", MAP(INTEGER(), DOUBLE())},
   });
@@ -1239,15 +1302,12 @@ TEST_F(ProjectorTest, columnProjectionDeserializerReadsFlatMapKey) {
       vec,
       type,
       {
-          .version = SerializationVersion::kSerialization,
+          .version = GetParam(),
           .flatMapColumns = {{"features", {}}},
       });
 
   Deserializer deserializer{
-      inputSchema,
-      makeSubfields({"features[1]"}),
-      pool_.get(),
-      {.hasHeader = true}};
+      inputSchema, makeSubfields({"features[1]"}), pool_.get(), {}};
   auto expectedType = ROW({{"features", MAP(INTEGER(), DOUBLE())}});
   VectorPtr output;
   deserializer.deserialize(serialized, output);
@@ -1283,15 +1343,6 @@ TEST_F(ProjectorTest, incompatibleFormatsRejected) {
 
   auto inputSchema =
       getNimbleSchema(type, {.version = SerializationVersion::kSerialization});
-
-  // Test kLegacy output version — rejected in constructor.
-  NIMBLE_ASSERT_THROW(
-      Projector(
-          inputSchema,
-          subfields,
-          pool_.get(),
-          {.projectVersion = SerializationVersion::kLegacy}),
-      "Projection output version must be kProjection");
 
   // Test kTablet output version — rejected in constructor.
   NIMBLE_ASSERT_THROW(
@@ -1333,7 +1384,7 @@ TEST_F(ProjectorTest, incompatibleFormatsRejected) {
 
     NIMBLE_ASSERT_THROW(
         projector.project(std::string_view(tabletInput)),
-        "Input must be kLegacyCompact, kLegacySerialization, kSerialization, or kProjection");
+        "Input must be kLegacyCompact, kLegacySerialization, kSerialization, kProjection, or kBlob");
   }
 }
 
@@ -1362,7 +1413,7 @@ TEST_F(ProjectorTest, emptyProjectionInvalid) {
 // Note: this is no longer a byte-level pass-through because input is
 // kSerialization while the Projector's output is kProjection (different
 // version bytes for independent format evolution).
-TEST_F(ProjectorTest, fullProjectionPassThrough) {
+TEST_P(ProjectorTest, fullProjectionPassThrough) {
   auto type = ROW({
       {"a", INTEGER()},
       {"b", BIGINT()},
@@ -1377,7 +1428,7 @@ TEST_F(ProjectorTest, fullProjectionPassThrough) {
           makeStringVector({"x", "y", "z"}),
       });
 
-  SerializerOptions serOpts{.version = SerializationVersion::kSerialization};
+  SerializerOptions serOpts{.version = GetParam()};
   auto serialized = serialize(vec, type, serOpts);
   auto inputSchema = getNimbleSchema(type, serOpts);
 
@@ -1391,8 +1442,7 @@ TEST_F(ProjectorTest, fullProjectionPassThrough) {
     auto projected = projectInput(projector, serialized, useIOBuf);
 
     // Verify can deserialize correctly.
-    auto result =
-        deserialize(toString(projected), outputSchema, {.hasHeader = true});
+    auto result = deserialize(toString(projected), outputSchema, {});
     ASSERT_EQ(result->size(), 3);
 
     auto resultRow = result->as<RowVector>();
@@ -1401,11 +1451,7 @@ TEST_F(ProjectorTest, fullProjectionPassThrough) {
         resultRow->childAt(1)->as<FlatVector<int64_t>>()->valueAt(0), 100);
 
     verifyProjectedSchema(
-        type,
-        subfields,
-        outputSchema,
-        toString(projected),
-        {.hasHeader = true});
+        type, subfields, outputSchema, toString(projected), {});
   }
 }
 
@@ -1451,7 +1497,7 @@ TEST_F(ProjectorTest, unsupportedMapKeyProjection) {
 }
 
 // Test FlatMap serialization/deserialization without projection.
-TEST_F(ProjectorTest, flatMapSerializeDeserializeNoProjction) {
+TEST_P(ProjectorTest, flatMapSerializeDeserializeNoProjction) {
   auto type = ROW({
       {"id", BIGINT()},
       {"features", MAP(INTEGER(), DOUBLE())},
@@ -1502,13 +1548,13 @@ TEST_F(ProjectorTest, flatMapSerializeDeserializeNoProjction) {
 
   // Serialize with FlatMap encoding.
   SerializerOptions serOpts{
-      .version = SerializationVersion::kSerialization,
+      .version = GetParam(),
       .flatMapColumns = {{"features", {}}},
   };
   auto [serialized, inputSchema] = serializeWithSchema(vec, type, serOpts);
 
   // Deserialize directly (no projection).
-  auto result = deserialize(serialized, inputSchema, {.hasHeader = true});
+  auto result = deserialize(serialized, inputSchema, {});
 
   ASSERT_EQ(result->size(), 2);
   auto resultRow = result->as<RowVector>();
@@ -1521,7 +1567,7 @@ TEST_F(ProjectorTest, flatMapSerializeDeserializeNoProjction) {
 }
 
 // Full FlatMap projection (no key subscripts) is not supported.
-TEST_F(ProjectorTest, projectEntireFlatMapColumn) {
+TEST_P(ProjectorTest, projectEntireFlatMapColumn) {
   auto type = ROW({
       {"id", BIGINT()},
       {"features", MAP(INTEGER(), DOUBLE())},
@@ -1570,7 +1616,7 @@ TEST_F(ProjectorTest, projectEntireFlatMapColumn) {
       std::vector<VectorPtr>{ids, mapVector});
 
   SerializerOptions serOpts{
-      .version = SerializationVersion::kSerialization,
+      .version = GetParam(),
       .flatMapColumns = {{"features", {}}},
   };
   auto [serialized, inputSchema] = serializeWithSchema(vec, type, serOpts);
@@ -1587,7 +1633,7 @@ TEST_F(ProjectorTest, projectEntireFlatMapColumn) {
 }
 
 // Test FlatMap full projection (all keys) works.
-TEST_F(ProjectorTest, projectFlatMapAllKeys) {
+TEST_P(ProjectorTest, projectFlatMapAllKeys) {
   auto type = ROW({
       {"id", BIGINT()},
       {"features", MAP(INTEGER(), DOUBLE())},
@@ -1638,7 +1684,7 @@ TEST_F(ProjectorTest, projectFlatMapAllKeys) {
 
   // Serialize with FlatMap encoding.
   SerializerOptions serOpts{
-      .version = SerializationVersion::kSerialization,
+      .version = GetParam(),
       .flatMapColumns = {{"features", {}}},
   };
   auto [serialized, inputSchema] = serializeWithSchema(vec, type, serOpts);
@@ -1653,7 +1699,7 @@ TEST_F(ProjectorTest, projectFlatMapAllKeys) {
       {.projectVersion = SerializationVersion::kProjection});
 
   auto outputSchema = projector.projectedSchema();
-  DeserializerOptions deserOpts{.hasHeader = true};
+  DeserializerOptions deserOpts{};
   for (bool useIOBuf : {false, true}) {
     SCOPED_TRACE(fmt::format("useIOBuf={}", useIOBuf));
     auto projected = projectInput(projector, serialized, useIOBuf);
@@ -1680,7 +1726,7 @@ TEST_F(ProjectorTest, projectFlatMapAllKeys) {
 
 // Test that buildProjectedNimbleType schema matches projector schema for
 // FlatMap key projection, and both decode correctly.
-TEST_F(ProjectorTest, flatMapKeyProjectionSchemaComparison) {
+TEST_P(ProjectorTest, flatMapKeyProjectionSchemaComparison) {
   auto type = ROW({
       {"id", BIGINT()},
       {"features", MAP(INTEGER(), DOUBLE())},
@@ -1728,7 +1774,7 @@ TEST_F(ProjectorTest, flatMapKeyProjectionSchemaComparison) {
       std::vector<VectorPtr>{ids, mapVector});
 
   SerializerOptions serOpts{
-      .version = SerializationVersion::kSerialization,
+      .version = GetParam(),
       .flatMapColumns = {{"features", {}}},
   };
   auto [serialized, inputSchema] = serializeWithSchema(vec, type, serOpts);
@@ -1769,8 +1815,7 @@ TEST_F(ProjectorTest, flatMapKeyProjectionSchemaComparison) {
 
   // Both schemas should decode correctly.
   {
-    auto result =
-        deserialize(projectedStr, projectorSchema, {.hasHeader = true});
+    auto result = deserialize(projectedStr, projectorSchema, {});
     ASSERT_EQ(result->size(), numRows);
     auto* map = result->as<RowVector>()->childAt(0)->as<MapVector>();
     ASSERT_NE(map, nullptr);
@@ -1779,7 +1824,7 @@ TEST_F(ProjectorTest, flatMapKeyProjectionSchemaComparison) {
     }
   }
   {
-    auto result = deserialize(projectedStr, convertSchema, {.hasHeader = true});
+    auto result = deserialize(projectedStr, convertSchema, {});
     ASSERT_EQ(result->size(), numRows);
     auto* map = result->as<RowVector>()->childAt(0)->as<MapVector>();
     ASSERT_NE(map, nullptr);
@@ -1791,7 +1836,7 @@ TEST_F(ProjectorTest, flatMapKeyProjectionSchemaComparison) {
 
 // Full FlatMap projection (no key subscripts) is not supported by
 // buildProjectedNimbleType — it requires explicit key selection.
-TEST_F(ProjectorTest, flatMapFullProjectionSchemaTypeMismatch) {
+TEST_P(ProjectorTest, flatMapFullProjectionSchemaTypeMismatch) {
   auto type = ROW({
       {"id", BIGINT()},
       {"features", MAP(INTEGER(), DOUBLE())},
@@ -1839,7 +1884,7 @@ TEST_F(ProjectorTest, flatMapFullProjectionSchemaTypeMismatch) {
       std::vector<VectorPtr>{ids, mapVector});
 
   SerializerOptions serOpts{
-      .version = SerializationVersion::kSerialization,
+      .version = GetParam(),
       .flatMapColumns = {{"features", {}}},
   };
   auto [serialized, inputSchema] = serializeWithSchema(vec, type, serOpts);
@@ -1856,7 +1901,7 @@ TEST_F(ProjectorTest, flatMapFullProjectionSchemaTypeMismatch) {
 }
 
 // Test FlatMap stream indices are correct.
-TEST_F(ProjectorTest, flatMapStreamIndices) {
+TEST_P(ProjectorTest, flatMapStreamIndices) {
   auto type = ROW({
       {"id", BIGINT()},
       {"features", MAP(INTEGER(), DOUBLE())},
@@ -1907,7 +1952,7 @@ TEST_F(ProjectorTest, flatMapStreamIndices) {
 
   // Serialize with FlatMap encoding.
   SerializerOptions serOpts{
-      .version = SerializationVersion::kSerialization,
+      .version = GetParam(),
       .flatMapColumns = {{"features", {}}},
   };
   auto [serialized, inputSchema] = serializeWithSchema(vec, type, serOpts);
@@ -1976,8 +2021,1335 @@ TEST_F(ProjectorTest, flatMapStreamIndices) {
   EXPECT_EQ(outputFlatMap.inMapDescriptorAt(0).offset(), 3);
 }
 
+TEST_P(ProjectorFormatTest, hybridFlatMapProjectionRoundTrip) {
+  constexpr vector_size_t kRows{2};
+  constexpr vector_size_t kEntries{6};
+  const auto mapType = MAP(INTEGER(), DOUBLE());
+  const auto type = ROW({{"features", mapType}});
+
+  auto mapOffsets = allocateOffsets(kRows, pool_.get());
+  auto mapSizes = allocateSizes(kRows, pool_.get());
+  mapOffsets->asMutable<vector_size_t>()[0] = 0;
+  mapOffsets->asMutable<vector_size_t>()[1] = 3;
+  mapSizes->asMutable<vector_size_t>()[0] = 3;
+  mapSizes->asMutable<vector_size_t>()[1] = 3;
+  auto mapKeys =
+      BaseVector::create<FlatVector<int32_t>>(INTEGER(), kEntries, pool_.get());
+  auto mapValues =
+      BaseVector::create<FlatVector<double>>(DOUBLE(), kEntries, pool_.get());
+  const std::array<int32_t, kEntries> keys{1, 2, 99, 2, 3, 100};
+  const std::array<double, kEntries> values{10, 20, 990, 21, 30, 1000};
+  for (vector_size_t i = 0; i < kEntries; ++i) {
+    mapKeys->set(i, keys[i]);
+    mapValues->set(i, values[i]);
+  }
+  auto inputMap = std::make_shared<MapVector>(
+      pool_.get(),
+      mapType,
+      nullptr,
+      kRows,
+      mapOffsets,
+      mapSizes,
+      mapKeys,
+      mapValues);
+  auto input = std::make_shared<RowVector>(
+      pool_.get(), type, nullptr, kRows, std::vector<VectorPtr>{inputMap});
+
+  auto serializerOptions = inputSerializerOptions();
+  serializerOptions.hybridFlatMapColumns = {
+      {"features",
+       makeHybridFlatMap(
+           ScalarKind::Int32,
+           {{"1", "2"}, {"3"}},
+           HybridFlatMap::KeyPresenceMode::kBitmap)},
+  };
+  Serializer serializer{serializerOptions, type, pool_.get()};
+  const std::string serialized{
+      serializer.serialize(input, OrderedRanges::of(0, kRows))};
+  const auto inputSchema = SchemaReader::getSchema(
+      serializer.schemaBuilder().schemaNodes(), pool_.get());
+
+  Projector projector(
+      inputSchema,
+      makeSubfields({"features[2]", "features[99]"}),
+      pool_.get(),
+      projectorOptions());
+  const auto& sourceHybridMap =
+      inputSchema->asRow().childAt(0)->asHybridFlatMap();
+  const auto& selectedOffsets = projector.testingInputStreamIndices();
+  const auto containsOffset = [&](uint32_t offset) {
+    return std::find(selectedOffsets.begin(), selectedOffsets.end(), offset) !=
+        selectedOffsets.end();
+  };
+  EXPECT_TRUE(containsOffset(
+      sourceHybridMap.groupAt(0).keyPresenceDescriptor.offset()));
+  EXPECT_FALSE(containsOffset(
+      sourceHybridMap.groupAt(1).keyPresenceDescriptor.offset()));
+  EXPECT_TRUE(containsOffset(
+      sourceHybridMap.defaultGroup().keyPresenceDescriptor.offset()));
+  EXPECT_THAT(
+      selectedOffsets,
+      ElementsAre(
+          inputSchema->asRow().nullsDescriptor().offset(),
+          sourceHybridMap.nullsDescriptor().offset(),
+          sourceHybridMap.groupAt(0)
+              .valueType->asScalar()
+              .scalarDescriptor()
+              .offset(),
+          sourceHybridMap.groupAt(0).keyPresenceDescriptor.offset(),
+          sourceHybridMap.groupAt(0).inMapDescriptor.offset(),
+          sourceHybridMap.defaultGroup()
+              .valueType->asScalar()
+              .scalarDescriptor()
+              .offset(),
+          sourceHybridMap.defaultGroup().keyPresenceDescriptor.offset(),
+          sourceHybridMap.defaultGroup().inMapDescriptor.offset()));
+
+  const auto projectedSchema = projector.projectedSchema();
+  const auto& projectedHybridMap =
+      projectedSchema->asRow().childAt(0)->asHybridFlatMap();
+  ASSERT_EQ(projectedHybridMap.groupCount(), 2);
+  EXPECT_EQ(projectedHybridMap.groupAt(0).groupId, 0);
+  EXPECT_EQ(
+      projectedHybridMap.groupAt(1).groupId, HybridFlatMap::kDefaultGroupId);
+  EXPECT_EQ(
+      projectedHybridMap.groupAt(0).groupKeys,
+      (std::vector<std::string>{"1", "2"}));
+  EXPECT_EQ(
+      projectedHybridMap.groupAt(1).groupKeys,
+      (std::vector<std::string>{"99", "100"}));
+
+  for (bool useChained : {false, true}) {
+    const auto projected = projectInput(projector, serialized, useChained);
+    EXPECT_TRUE(outputRequiredBarrier(projected));
+
+    const auto wholeGroups = deserialize(
+        toString(projected), projectedSchema, outputDeserializerOptions());
+    const auto* wholeMap =
+        wholeGroups->as<RowVector>()->childAt(0)->as<MapVector>();
+    ASSERT_NE(wholeMap, nullptr);
+    EXPECT_EQ(wholeMap->sizeAt(0), 3);
+    EXPECT_EQ(wholeMap->sizeAt(1), 2);
+
+    Deserializer filteredDeserializer{
+        projectedSchema,
+        makeSubfields({"features[2]", "features[99]"}),
+        pool_.get(),
+        outputDeserializerOptions()};
+    VectorPtr filtered;
+    filteredDeserializer.deserialize(toString(projected), filtered);
+    const auto* filteredMap =
+        filtered->as<RowVector>()->childAt(0)->as<MapVector>();
+    ASSERT_NE(filteredMap, nullptr);
+    EXPECT_EQ(filteredMap->sizeAt(0), 2);
+    EXPECT_EQ(filteredMap->sizeAt(1), 1);
+  }
+}
+
+TEST_P(ProjectorFormatTest, hybridFlatMapProjectionSkipsAbsentKey) {
+  velox::test::VectorMaker vectorMaker{pool_.get()};
+  const auto makeInput = [&](const std::vector<std::string>& maps) {
+    return vectorMaker.rowVector(
+        {"features", "id"},
+        {vectorMaker.mapVectorFromJson<int64_t, double>(maps),
+         makeIntVector<int64_t>({0, 1, 2, 3})});
+  };
+  const auto input =
+      makeInput({"{1: 10, 9: 90}", "null", "{}", "{2: null, 1: 11}"});
+  auto options = inputSerializerOptions();
+  options.hybridFlatMapColumns = {
+      {"features",
+       makeHybridFlatMap(
+           ScalarKind::Int64,
+           {{"1", "2"}},
+           HybridFlatMap::KeyPresenceMode::kBitmap)},
+  };
+  const auto [serialized, inputSchema] =
+      serializeWithSchema(input, input->type(), std::move(options));
+  const auto& sourceRow = inputSchema->asRow();
+  const auto& sourceHybridMap = sourceRow.childAt(0)->asHybridFlatMap();
+  const auto& configuredGroup = sourceHybridMap.groupAt(0);
+  ASSERT_EQ(
+      sourceHybridMap.defaultGroup().groupKeys,
+      (std::vector<std::string>{"9"}));
+
+  // Key 42 is in no group, so it adds nothing next to configured key 1. In
+  // particular, Default's key 9 stays out of the response.
+  const auto subfields = makeSubfields({"features[1]", "features[42]", "id"});
+  Projector projector{inputSchema, subfields, pool_.get(), projectorOptions()};
+  EXPECT_THAT(
+      projector.testingInputStreamIndices(),
+      ElementsAre(
+          sourceRow.nullsDescriptor().offset(),
+          sourceHybridMap.nullsDescriptor().offset(),
+          configuredGroup.valueType->asScalar().scalarDescriptor().offset(),
+          configuredGroup.keyPresenceDescriptor.offset(),
+          configuredGroup.inMapDescriptor.offset(),
+          sourceRow.childAt(1)->asScalar().scalarDescriptor().offset()));
+  const auto projectedSchema = projector.projectedSchema();
+  const auto& projectedHybridMap =
+      projectedSchema->asRow().childAt(0)->asHybridFlatMap();
+  ASSERT_EQ(projectedHybridMap.groupCount(), 1);
+  EXPECT_EQ(projectedHybridMap.groupAt(0).groupId, 0);
+
+  for (bool useIOBuf : {false, true}) {
+    SCOPED_TRACE(fmt::format("useIOBuf={}", useIOBuf));
+    const auto projectedBytes =
+        toString(projectInput(projector, serialized, useIOBuf));
+    velox::test::assertEqualVectors(
+        makeInput({"{1: 10}", "null", "{}", "{1: 11, 2: null}"}),
+        deserialize(
+            projectedBytes, projectedSchema, outputDeserializerOptions()));
+
+    Deserializer selectedDeserializer{
+        projectedSchema, subfields, pool_.get(), outputDeserializerOptions()};
+    VectorPtr selected;
+    selectedDeserializer.deserialize(projectedBytes, selected);
+    velox::test::assertEqualVectors(
+        makeInput({"{1: 10}", "null", "{}", "{1: 11}"}), selected);
+  }
+}
+
+TEST_P(ProjectorFormatTest, hybridFlatMapKeyListProjectionSelectsDefault) {
+  velox::test::VectorMaker vectorMaker{pool_.get()};
+  const auto makeInput = [&](const std::vector<std::string>& maps) {
+    return vectorMaker.rowVector(
+        {"features", "id"},
+        {vectorMaker.mapVectorFromJson<int64_t, double>(maps),
+         makeIntVector<int64_t>({0, 1, 2, 3})});
+  };
+  const auto input =
+      makeInput({"{1: 10, 9: 90}", "null", "{}", "{7: 70, 2: null, 1: 11}"});
+  auto hybridMap = makeHybridFlatMap(
+      ScalarKind::Int64,
+      {{"1", "2"}},
+      HybridFlatMap::KeyPresenceMode::kKeyList);
+  auto options = inputSerializerOptions();
+  options.hybridFlatMapColumns = {{"features", std::move(hybridMap)}};
+  const auto [serialized, inputSchema] =
+      serializeWithSchema(input, input->type(), std::move(options));
+  const auto& sourceRow = inputSchema->asRow();
+  const auto& sourceHybridMap = sourceRow.childAt(0)->asHybridFlatMap();
+  const auto& configuredGroup = sourceHybridMap.groupAt(0);
+  const auto& defaultGroup = sourceHybridMap.defaultGroup();
+  ASSERT_THAT(defaultGroup.groupKeys, IsEmpty());
+
+  // Key 7 is in no configured group, so any batch's Default may hold it and
+  // the whole Default group is selected next to configured key 1.
+  const auto subfields = makeSubfields({"features[1]", "features[7]", "id"});
+  Projector projector{inputSchema, subfields, pool_.get(), projectorOptions()};
+  EXPECT_THAT(
+      projector.testingInputStreamIndices(),
+      ElementsAre(
+          sourceRow.nullsDescriptor().offset(),
+          sourceHybridMap.nullsDescriptor().offset(),
+          configuredGroup.valueType->asScalar().scalarDescriptor().offset(),
+          configuredGroup.keyPresenceDescriptor.offset(),
+          configuredGroup.inMapDescriptor.offset(),
+          defaultGroup.valueType->asScalar().scalarDescriptor().offset(),
+          defaultGroup.keyPresenceDescriptor.offset(),
+          defaultGroup.inMapDescriptor.offset(),
+          sourceRow.childAt(1)->asScalar().scalarDescriptor().offset()));
+  const auto projectedSchema = projector.projectedSchema();
+  const auto& projectedHybridMap =
+      projectedSchema->asRow().childAt(0)->asHybridFlatMap();
+  EXPECT_EQ(
+      projectedHybridMap.defaultGroupKeyPresenceMode(),
+      HybridFlatMap::KeyPresenceMode::kKeyList);
+  ASSERT_EQ(projectedHybridMap.groupCount(), 2);
+  EXPECT_EQ(projectedHybridMap.groupAt(0).groupId, 0);
+  EXPECT_EQ(
+      projectedHybridMap.groupAt(1).groupId, HybridFlatMap::kDefaultGroupId);
+
+  for (bool useIOBuf : {false, true}) {
+    SCOPED_TRACE(fmt::format("useIOBuf={}", useIOBuf));
+    const auto projectedBytes =
+        toString(projectInput(projector, serialized, useIOBuf));
+    velox::test::assertEqualVectors(
+        input,
+        deserialize(
+            projectedBytes, projectedSchema, outputDeserializerOptions()));
+
+    // The selector drops Default key 9, which the response carries only
+    // because Default is projected whole.
+    Deserializer selectedDeserializer{
+        projectedSchema, subfields, pool_.get(), outputDeserializerOptions()};
+    VectorPtr selected;
+    selectedDeserializer.deserialize(projectedBytes, selected);
+    velox::test::assertEqualVectors(
+        makeInput({"{1: 10}", "null", "{}", "{1: 11, 7: 70}"}), selected);
+  }
+}
+
+TEST_P(ProjectorFormatTest, hybridFlatMapDefaultOnlyProjectionRoundTrip) {
+  velox::test::VectorMaker vectorMaker{pool_.get()};
+  const auto makeInput = [&](const std::vector<std::string>& maps) {
+    return vectorMaker.rowVector(
+        {"features", "id"},
+        {vectorMaker.mapVectorFromJson<int64_t, double>(maps),
+         makeIntVector<int64_t>({0, 1, 2, 3})});
+  };
+  const std::vector<std::string> inputMaps{
+      "{1: 10, 9: 90}", "null", "{}", "{2: null, 1: 11}"};
+  const auto input = makeInput(inputMaps);
+  auto options = inputSerializerOptions();
+  options.hybridFlatMapColumns = {
+      {"features",
+       makeHybridFlatMap(
+           ScalarKind::Int64, {}, HybridFlatMap::KeyPresenceMode::kBitmap)}};
+  const auto [serialized, inputSchema] =
+      serializeWithSchema(input, input->type(), std::move(options));
+  const auto& sourceRow = inputSchema->asRow();
+  const auto& sourceHybridMap = sourceRow.childAt(0)->asHybridFlatMap();
+  ASSERT_EQ(sourceHybridMap.groupCount(), 1);
+  const auto& defaultGroup = sourceHybridMap.defaultGroup();
+
+  // A selected Default key carries the whole Default group. Exact key
+  // filtering happens while decoding. A key in no group yields a keyless
+  // Default group whose slots map to no input stream.
+  const std::vector<uint32_t> defaultStreams{
+      defaultGroup.valueType->asScalar().scalarDescriptor().offset(),
+      defaultGroup.keyPresenceDescriptor.offset(),
+      defaultGroup.inMapDescriptor.offset(),
+  };
+  const std::vector<uint32_t> placeholderStreams(3, UINT32_MAX);
+  const std::vector<std::string> emptyMaps{"{}", "null", "{}", "{}"};
+  struct TestCase {
+    std::string featuresSubfield;
+    // Input streams for the projected Default group's value, key-presence and
+    // in-map slots.
+    std::vector<uint32_t> expectedDefaultStreams;
+    std::vector<std::string> expectedDefaultKeys;
+    // JSON maps that a decode of every projected group returns.
+    std::vector<std::string> expectedWholeMaps;
+    // JSON maps that a decode restricted to the projected subfields returns.
+    std::vector<std::string> expectedMaps;
+  };
+  const std::vector<TestCase> testCases{
+      {.featuresSubfield = "features[1]",
+       .expectedDefaultStreams = defaultStreams,
+       .expectedDefaultKeys = defaultGroup.groupKeys,
+       .expectedWholeMaps = inputMaps,
+       .expectedMaps = {"{1: 10}", "null", "{}", "{1: 11}"}},
+      {.featuresSubfield = "features[99]",
+       .expectedDefaultStreams = placeholderStreams,
+       .expectedDefaultKeys = {},
+       .expectedWholeMaps = emptyMaps,
+       .expectedMaps = emptyMaps},
+      {.featuresSubfield = "features",
+       .expectedDefaultStreams = defaultStreams,
+       .expectedDefaultKeys = defaultGroup.groupKeys,
+       .expectedWholeMaps = inputMaps,
+       .expectedMaps = inputMaps},
+  };
+  for (const auto& testCase : testCases) {
+    SCOPED_TRACE(testCase.featuresSubfield);
+    std::vector<common::Subfield> subfields;
+    subfields.emplace_back(testCase.featuresSubfield);
+    subfields.emplace_back("id");
+    Projector projector{
+        inputSchema, subfields, pool_.get(), projectorOptions()};
+
+    EXPECT_THAT(
+        projector.testingInputStreamIndices(),
+        ElementsAre(
+            sourceRow.nullsDescriptor().offset(),
+            sourceHybridMap.nullsDescriptor().offset(),
+            testCase.expectedDefaultStreams[0],
+            testCase.expectedDefaultStreams[1],
+            testCase.expectedDefaultStreams[2],
+            sourceRow.childAt(1)->asScalar().scalarDescriptor().offset()));
+    const auto projectedSchema = projector.projectedSchema();
+    const auto& projectedHybridMap =
+        projectedSchema->asRow().childAt(0)->asHybridFlatMap();
+    ASSERT_EQ(projectedHybridMap.groupCount(), 1);
+    EXPECT_EQ(
+        projectedHybridMap.groupAt(0).groupId, HybridFlatMap::kDefaultGroupId);
+    EXPECT_EQ(
+        projectedHybridMap.groupAt(0).groupKeys, testCase.expectedDefaultKeys);
+
+    for (bool useIOBuf : {false, true}) {
+      SCOPED_TRACE(fmt::format("useIOBuf={}", useIOBuf));
+      const auto projected = projectInput(projector, serialized, useIOBuf);
+      EXPECT_TRUE(outputRequiredBarrier(projected));
+      const auto projectedBytes = toString(projected);
+      velox::test::assertEqualVectors(
+          makeInput(testCase.expectedWholeMaps),
+          deserialize(
+              projectedBytes, projectedSchema, outputDeserializerOptions()));
+
+      Deserializer selectedDeserializer{
+          projectedSchema, subfields, pool_.get(), outputDeserializerOptions()};
+      VectorPtr selected;
+      selectedDeserializer.deserialize(projectedBytes, selected);
+      velox::test::assertEqualVectors(
+          makeInput(testCase.expectedMaps), selected);
+    }
+  }
+}
+
+TEST_P(ProjectorFormatTest, hybridFlatMapMultipleColumnsRoundTrip) {
+  constexpr vector_size_t kRows{1};
+  const auto mapType = MAP(INTEGER(), BIGINT());
+  const auto type = ROW({{"left", mapType}, {"right", mapType}});
+  const auto makeMap = [&](std::array<int32_t, 2> keys,
+                           std::array<int64_t, 2> values) {
+    auto offsets = allocateOffsets(kRows, pool_.get());
+    auto sizes = allocateSizes(kRows, pool_.get());
+    offsets->asMutable<vector_size_t>()[0] = 0;
+    sizes->asMutable<vector_size_t>()[0] = 2;
+    auto keyVector = makeIntVector<int32_t>({keys[0], keys[1]});
+    auto valueVector = makeIntVector<int64_t>({values[0], values[1]});
+    return std::make_shared<MapVector>(
+        pool_.get(),
+        mapType,
+        nullptr,
+        kRows,
+        std::move(offsets),
+        std::move(sizes),
+        std::move(keyVector),
+        std::move(valueVector));
+  };
+  auto input = std::make_shared<RowVector>(
+      pool_.get(),
+      type,
+      nullptr,
+      kRows,
+      std::vector<VectorPtr>{
+          makeMap({1, 2}, {10, 20}), makeMap({10, 11}, {100, 110})});
+  auto options = inputSerializerOptions();
+  options.hybridFlatMapColumns = {
+      {"left",
+       makeHybridFlatMap(
+           ScalarKind::Int32,
+           {{"1", "2"}},
+           HybridFlatMap::KeyPresenceMode::kBitmap)},
+      {"right",
+       makeHybridFlatMap(
+           ScalarKind::Int32,
+           {{"10", "11"}},
+           HybridFlatMap::KeyPresenceMode::kBitmap)},
+  };
+  auto [serialized, schema] =
+      serializeWithSchema(input, type, std::move(options));
+  Projector projector{
+      schema,
+      makeSubfields({"left[1]", "right[10]"}),
+      pool_.get(),
+      projectorOptions()};
+
+  const auto projected = projector.project(serialized);
+  EXPECT_TRUE(outputRequiredBarrier(projected));
+  const auto output = deserialize(
+      toString(projected),
+      projector.projectedSchema(),
+      outputDeserializerOptions());
+  EXPECT_TRUE(input->equalValueAt(output.get(), 0, 0));
+}
+
+TEST_P(ProjectorFormatTest, hybridFlatMapArrayProjectionRoundTrip) {
+  constexpr vector_size_t kRows{1};
+  constexpr vector_size_t kEntries{2};
+  const auto valueType = ARRAY(BIGINT());
+  const auto mapType = MAP(INTEGER(), valueType);
+  const auto type = ROW({{"features", mapType}});
+  auto arrays = std::make_shared<ArrayVector>(
+      pool_.get(),
+      valueType,
+      nullptr,
+      kEntries,
+      allocateOffsets(kEntries, pool_.get()),
+      allocateSizes(kEntries, pool_.get()),
+      makeIntVector<int64_t>({10, 11, 20}));
+  arrays->mutableOffsets(kEntries)->asMutable<vector_size_t>()[0] = 0;
+  arrays->mutableOffsets(kEntries)->asMutable<vector_size_t>()[1] = 2;
+  arrays->mutableSizes(kEntries)->asMutable<vector_size_t>()[0] = 2;
+  arrays->mutableSizes(kEntries)->asMutable<vector_size_t>()[1] = 1;
+  auto mapOffsets = allocateOffsets(kRows, pool_.get());
+  auto mapSizes = allocateSizes(kRows, pool_.get());
+  mapOffsets->asMutable<vector_size_t>()[0] = 0;
+  mapSizes->asMutable<vector_size_t>()[0] = 2;
+  auto inputMap = std::make_shared<MapVector>(
+      pool_.get(),
+      mapType,
+      nullptr,
+      kRows,
+      std::move(mapOffsets),
+      std::move(mapSizes),
+      makeIntVector<int32_t>({1, 2}),
+      arrays);
+  auto input = std::make_shared<RowVector>(
+      pool_.get(), type, nullptr, kRows, std::vector<VectorPtr>{inputMap});
+  auto options = inputSerializerOptions();
+  options.hybridFlatMapColumns = {
+      {"features",
+       makeHybridFlatMap(
+           ScalarKind::Int32,
+           {{"1", "2"}},
+           HybridFlatMap::KeyPresenceMode::kBitmap)},
+  };
+  auto [serialized, schema] =
+      serializeWithSchema(input, type, std::move(options));
+  Projector projector{
+      schema, makeSubfields({"features[2]"}), pool_.get(), projectorOptions()};
+
+  const auto projected = projector.project(serialized);
+  const auto output = deserialize(
+      toString(projected),
+      projector.projectedSchema(),
+      outputDeserializerOptions());
+  EXPECT_TRUE(input->equalValueAt(output.get(), 0, 0));
+}
+
+namespace {
+
+// Canonical Hybrid FlatMap key of entry 'index' of a TINYINT or VARCHAR key
+// vector.
+std::string hybridFlatMapKeyAt(const DecodedVector& keys, vector_size_t index) {
+  const auto keyKind = keys.base()->typeKind();
+  if (keyKind == TypeKind::TINYINT) {
+    return std::to_string(keys.valueAt<int8_t>(index));
+  }
+  NIMBLE_CHECK_EQ(
+      keyKind, TypeKind::VARCHAR, "Unexpected Hybrid FlatMap key type.");
+  return std::string{keys.valueAt<StringView>(index)};
+}
+
+// Keys of one fuzzed map column and the map shapes it holds.
+struct FuzzedMapKeys {
+  // Distinct keys in first-seen order, so draws from them are reproducible.
+  std::vector<std::string> orderedKeys;
+  // The same keys, for membership checks.
+  folly::F14FastSet<std::string> keys;
+  // Whether some row holds a null map.
+  bool hasNullMap{false};
+  // Whether some row holds a non-null map with no entries.
+  bool hasEmptyMap{false};
+};
+
+FuzzedMapKeys fuzzedMapKeys(const VectorPtr& mapColumn) {
+  const DecodedVector maps{*mapColumn};
+  const auto* base = maps.base()->as<MapVector>();
+  NIMBLE_CHECK_NOT_NULL(base, "Hybrid FlatMap input must be a MapVector.");
+  const DecodedVector keys{*base->mapKeys()};
+  FuzzedMapKeys result;
+  for (vector_size_t row = 0; row < mapColumn->size(); ++row) {
+    if (maps.isNullAt(row)) {
+      result.hasNullMap = true;
+      continue;
+    }
+    const auto index = maps.index(row);
+    const auto begin = base->offsetAt(index);
+    const auto end = begin + base->sizeAt(index);
+    result.hasEmptyMap |= begin == end;
+    for (auto entry = begin; entry < end; ++entry) {
+      auto key = hybridFlatMapKeyAt(keys, entry);
+      if (result.keys.insert(key).second) {
+        result.orderedKeys.push_back(std::move(key));
+      }
+    }
+  }
+  return result;
+}
+
+// Returns 'numKeys' distinct keys no row of the column holds. Candidates are
+// negative integers or 7-character strings, which this test's VectorFuzzer
+// never produces: it draws integers from [0, max] (boost's default
+// uniform_int_distribution range) and 8-character strings. The membership
+// check guards against any overlap regardless.
+std::vector<std::string> unusedHybridFlatMapKeys(
+    TypeKind keyKind,
+    const FuzzedMapKeys& mapKeys,
+    size_t numKeys) {
+  std::vector<std::string> keys;
+  for (int64_t candidate = -1; keys.size() < numKeys; --candidate) {
+    auto key = keyKind == TypeKind::VARCHAR
+        ? fmt::format("nodata{}", -candidate)
+        : std::to_string(candidate);
+    if (!mapKeys.keys.contains(key)) {
+      keys.push_back(std::move(key));
+    }
+  }
+  return keys;
+}
+
+// Returns 'mapColumn' with every map reduced to the entries whose key is in
+// 'keys'. Null maps stay null.
+VectorPtr filterMapKeys(
+    const VectorPtr& mapColumn,
+    const folly::F14FastSet<std::string>& keys,
+    memory::MemoryPool* pool) {
+  const DecodedVector maps{*mapColumn};
+  const auto* base = maps.base()->as<MapVector>();
+  NIMBLE_CHECK_NOT_NULL(base, "Hybrid FlatMap input must be a MapVector.");
+  const DecodedVector mapKeys{*base->mapKeys()};
+  const auto numRows = mapColumn->size();
+  auto nulls = allocateNulls(numRows, pool);
+  auto offsets = allocateOffsets(numRows, pool);
+  auto sizes = allocateSizes(numRows, pool);
+  auto* rawOffsets = offsets->asMutable<vector_size_t>();
+  auto* rawSizes = sizes->asMutable<vector_size_t>();
+  std::vector<vector_size_t> selectedEntries;
+  for (vector_size_t row = 0; row < numRows; ++row) {
+    rawOffsets[row] = static_cast<vector_size_t>(selectedEntries.size());
+    if (maps.isNullAt(row)) {
+      bits::setNull(nulls->asMutable<uint64_t>(), row);
+    } else {
+      const auto index = maps.index(row);
+      const auto begin = base->offsetAt(index);
+      for (auto entry = begin; entry < begin + base->sizeAt(index); ++entry) {
+        if (keys.contains(hybridFlatMapKeyAt(mapKeys, entry))) {
+          selectedEntries.push_back(entry);
+        }
+      }
+    }
+    rawSizes[row] =
+        static_cast<vector_size_t>(selectedEntries.size()) - rawOffsets[row];
+  }
+  const auto numEntries = static_cast<vector_size_t>(selectedEntries.size());
+  auto indices = AlignedBuffer::allocate<vector_size_t>(numEntries, pool);
+  std::copy(
+      selectedEntries.begin(),
+      selectedEntries.end(),
+      indices->asMutable<vector_size_t>());
+  return std::make_shared<MapVector>(
+      pool,
+      mapColumn->type(),
+      std::move(nulls),
+      numRows,
+      std::move(offsets),
+      std::move(sizes),
+      BaseVector::wrapInDictionary(
+          nullptr, indices, numEntries, base->mapKeys()),
+      BaseVector::wrapInDictionary(
+          nullptr, indices, numEntries, base->mapValues()));
+}
+
+// Which of a column's keys the Hybrid FlatMap grouping configures.
+enum class HybridFlatMapGroupingKind {
+  kDefaultOnly,
+  kPartlyConfigured,
+  // Every key is configured, so Default stays empty.
+  kFullyConfigured,
+};
+
+// Unless 'kind' is Default-only, builds a configured group holding only
+// 'keyWithoutData', then splits the configured share of 'mapKeys' over 1-2
+// groups. 'mixedKey', which no row holds either, joins the first of those
+// groups so its key-presence bitmap mixes present and absent keys. Group IDs
+// ascend with random gaps; Default comes last. 'keyKind' is the column's key
+// kind.
+HybridFlatMap makeProjectionGrouping(
+    ScalarKind keyKind,
+    HybridFlatMapGroupingKind kind,
+    const FuzzedMapKeys& mapKeys,
+    std::string_view keyWithoutData,
+    const std::optional<std::string>& mixedKey,
+    std::mt19937& rng) {
+  std::vector<HybridFlatMap::Group> groups;
+  if (kind != HybridFlatMapGroupingKind::kDefaultOnly) {
+    std::vector<std::string> configuredKeys;
+    for (const auto& key : mapKeys.orderedKeys) {
+      if (kind == HybridFlatMapGroupingKind::kFullyConfigured ||
+          folly::Random::oneIn(2, rng)) {
+        configuredKeys.push_back(key);
+      }
+    }
+    std::shuffle(configuredKeys.begin(), configuredKeys.end(), rng);
+    uint32_t groupId{folly::Random::rand32(3, rng)};
+    groups.push_back(
+        {.groupId = groupId, .groupKeys = {std::string{keyWithoutData}}});
+    const auto numGroups = std::min<size_t>(
+        configuredKeys.size(), 1 + folly::Random::rand32(2, rng));
+    for (size_t group = 0; group < numGroups; ++group) {
+      groupId += 1 + folly::Random::rand32(3, rng);
+      groups.push_back({.groupId = groupId, .groupKeys = {}});
+    }
+    for (size_t i = 0; i < configuredKeys.size(); ++i) {
+      groups[1 + i % numGroups].groupKeys.push_back(
+          std::move(configuredKeys[i]));
+    }
+    if (mixedKey.has_value()) {
+      groups[numGroups > 0 ? 1 : 0].groupKeys.push_back(*mixedKey);
+    }
+  }
+  groups.push_back(
+      {.groupId = HybridFlatMap::kDefaultGroupId, .groupKeys = {}});
+  return HybridFlatMap{
+      keyKind,
+      std::move(groups),
+      HybridFlatMap::KeyPresenceMode::kBitmap,
+  };
+}
+
+// Which keys a projection requests from one Hybrid FlatMap column.
+enum class HybridFlatMapRequestKind {
+  kOneGroup,
+  // One key from each of several groups.
+  kSeveralGroups,
+  // Only a key in no group, so the result is empty.
+  kAbsentOnly,
+  kAbsentAndPresent,
+  // The whole column, which returns every feature.
+  kWholeColumn,
+  // The configured key that no row holds.
+  kKeyWithoutData,
+};
+
+// A request for one column and what the projection must return for it.
+struct HybridFlatMapRequest {
+  // Whether the request names the column without a key.
+  bool wholeColumn{false};
+  // Requested keys, in request order. Empty for a whole-column request.
+  std::vector<std::string> keys;
+  // Schema-order indices of the groups the Projector must keep.
+  std::vector<size_t> selectedGroups;
+  // Keys a decode restricted to the request returns.
+  folly::F14FastSet<std::string> requestedKeys;
+  // Keys a decode of every projected group returns.
+  folly::F14FastSet<std::string> selectedGroupKeys;
+};
+
+// Draws a request of shape 'kind' from the groups in 'schema' and derives what
+// the projection must return for it. 'dataKeys' are the keys some row holds,
+// 'absentKey' is in no group and 'keyWithoutData' is a configured key no row
+// holds. Falls back to a simpler shape when the schema lacks the groups 'kind'
+// needs.
+HybridFlatMapRequest drawHybridFlatMapRequest(
+    HybridFlatMapRequestKind kind,
+    const HybridFlatMapType& schema,
+    const folly::F14FastSet<std::string>& dataKeys,
+    std::string_view absentKey,
+    std::string_view keyWithoutData,
+    std::mt19937& rng) {
+  std::vector<size_t> groupsWithKeys;
+  // Configured groups holding a key some row holds.
+  std::vector<size_t> configuredGroupsWithData;
+  for (size_t group = 0; group < schema.groupCount(); ++group) {
+    const auto& [groupId, groupKeys] = std::pair{
+        schema.groupAt(group).groupId,
+        schema.groupAt(group).groupKeys,
+    };
+    if (groupKeys.empty()) {
+      continue;
+    }
+    groupsWithKeys.push_back(group);
+    if (!HybridFlatMap::isDefaultGroup(groupId) &&
+        std::any_of(groupKeys.begin(), groupKeys.end(), [&](const auto& key) {
+          return dataKeys.contains(key);
+        })) {
+      configuredGroupsWithData.push_back(group);
+    }
+  }
+  const auto randomIndex = [&](size_t size) {
+    return folly::Random::rand32(static_cast<uint32_t>(size), rng);
+  };
+  const auto randomKeyOf = [&](size_t group) {
+    const auto& keys = schema.groupAt(group).groupKeys;
+    return keys[randomIndex(keys.size())];
+  };
+
+  HybridFlatMapRequest request;
+  if (kind == HybridFlatMapRequestKind::kWholeColumn) {
+    request.wholeColumn = true;
+  } else if (
+      kind == HybridFlatMapRequestKind::kAbsentOnly || groupsWithKeys.empty()) {
+    request.keys = {std::string{absentKey}};
+  } else if (kind == HybridFlatMapRequestKind::kOneGroup) {
+    // Prefer a configured group with data, so every run covers one.
+    const auto& candidates = configuredGroupsWithData.empty()
+        ? groupsWithKeys
+        : configuredGroupsWithData;
+    auto keys =
+        schema.groupAt(candidates[randomIndex(candidates.size())]).groupKeys;
+    std::shuffle(keys.begin(), keys.end(), rng);
+    keys.resize(
+        std::min<size_t>(keys.size(), 1 + folly::Random::rand32(3, rng)));
+    request.keys = std::move(keys);
+  } else if (kind == HybridFlatMapRequestKind::kSeveralGroups) {
+    std::shuffle(groupsWithKeys.begin(), groupsWithKeys.end(), rng);
+    groupsWithKeys.resize(std::min<size_t>(groupsWithKeys.size(), 3));
+    for (const auto group : groupsWithKeys) {
+      request.keys.push_back(randomKeyOf(group));
+    }
+  } else if (kind == HybridFlatMapRequestKind::kAbsentAndPresent) {
+    request.keys = {
+        std::string{absentKey},
+        randomKeyOf(groupsWithKeys[randomIndex(groupsWithKeys.size())]),
+    };
+  } else if (
+      std::find(
+          schema.groupAt(0).groupKeys.begin(),
+          schema.groupAt(0).groupKeys.end(),
+          keyWithoutData) != schema.groupAt(0).groupKeys.end()) {
+    request.keys = {std::string{keyWithoutData}};
+  } else {
+    request.keys = {randomKeyOf(groupsWithKeys.front())};
+  }
+
+  for (size_t group = 0; group < schema.groupCount(); ++group) {
+    const auto& groupKeys = schema.groupAt(group).groupKeys;
+    const bool selected =
+        request.wholeColumn ||
+        std::any_of(groupKeys.begin(), groupKeys.end(), [&](const auto& key) {
+          return std::find(request.keys.begin(), request.keys.end(), key) !=
+              request.keys.end();
+        });
+    if (selected) {
+      request.selectedGroups.push_back(group);
+      request.selectedGroupKeys.insert(groupKeys.begin(), groupKeys.end());
+    }
+  }
+  request.requestedKeys = request.wholeColumn
+      ? request.selectedGroupKeys
+      : folly::F14FastSet<std::string>(
+            request.keys.begin(), request.keys.end());
+  return request;
+}
+
+// Builds 'column[key]' from path elements, because fuzzed VARCHAR keys may hold
+// characters the subfield parser treats as syntax.
+common::Subfield hybridFlatMapSubfield(
+    std::string_view column,
+    TypeKind keyKind,
+    std::string_view key) {
+  std::vector<std::unique_ptr<common::Subfield::PathElement>> path;
+  path.push_back(
+      std::make_unique<common::Subfield::NestedField>(std::string{column}));
+  if (keyKind == TypeKind::VARCHAR) {
+    path.push_back(
+        std::make_unique<common::Subfield::StringSubscript>(std::string{key}));
+  } else {
+    path.push_back(
+        std::make_unique<common::Subfield::LongSubscript>(
+            std::stol(std::string{key})));
+  }
+  return common::Subfield(std::move(path));
+}
+
+// Returns the Hybrid FlatMap type of top-level column 'name' in 'schema'.
+const HybridFlatMapType& hybridFlatMapColumn(
+    const nimble::Type& schema,
+    std::string_view name) {
+  const auto& row = schema.asRow();
+  const auto index = row.findChild(name);
+  NIMBLE_CHECK(index.has_value(), "Missing Hybrid FlatMap column: {}", name);
+  return row.childAt(*index)->asHybridFlatMap();
+}
+
+// Checks that 'projected' keeps exactly the groups 'request' selects from
+// 'source', in source order with their IDs and keys, or a single keyless
+// Default group when the request selects none.
+void verifyProjectedGroups(
+    const HybridFlatMapType& projected,
+    const HybridFlatMapType& source,
+    const HybridFlatMapRequest& request) {
+  if (request.selectedGroups.empty()) {
+    // A request with only absent keys keeps a keyless Default group.
+    ASSERT_EQ(projected.groupCount(), 1);
+    EXPECT_TRUE(HybridFlatMap::isDefaultGroup(projected.groupAt(0).groupId));
+    EXPECT_THAT(projected.groupAt(0).groupKeys, IsEmpty());
+    return;
+  }
+  ASSERT_EQ(projected.groupCount(), request.selectedGroups.size());
+  for (size_t i = 0; i < projected.groupCount(); ++i) {
+    const auto& sourceGroup = source.groupAt(request.selectedGroups[i]);
+    EXPECT_EQ(projected.groupAt(i).groupId, sourceGroup.groupId);
+    EXPECT_EQ(projected.groupAt(i).groupKeys, sourceGroup.groupKeys);
+  }
+}
+
+} // namespace
+
+TEST_P(ProjectorFormatTest, hybridFlatMapProjectionFuzz) {
+  // Projects fuzzed Hybrid FlatMap batches with random requests. Checks the
+  // projected groups, then decodes the projected bytes twice: every projected
+  // group must return whole groups, and a decode restricted to the request
+  // must return exactly the requested keys. As in production, every batch has
+  // its own Serializer and is projected with its own schema. The test fails if
+  // the fuzzed batches and requests miss any case in 'coverage'.
+  const auto seed = folly::Random::rand32();
+  LOG(INFO) << "hybridFlatMapProjectionFuzz seed: " << seed;
+  SCOPED_TRACE(fmt::format("seed {}", seed));
+  std::mt19937 rng{seed};
+
+  // Columns are in alphabetical order, the order a Deserializer with subfields
+  // returns them in. TINYINT keys repeat across rows.
+  const auto rowType = ROW({
+      {"id", BIGINT()},
+      {"int_features", MAP(TINYINT(), DOUBLE())},
+      {"string_features", MAP(VARCHAR(), ARRAY(BIGINT()))},
+  });
+  const std::vector<std::string> hybridFlatMapColumns{
+      "int_features",
+      "string_features",
+  };
+
+  VectorFuzzer fuzzer(
+      {
+          .vectorSize = 50,
+          // Null maps and null values.
+          .nullRatio = 0.1,
+          // Use fixed non-zero string length to avoid empty string keys.
+          .stringLength = 8,
+          .stringVariableLength = false,
+          .containerLength = 5,
+          .containerVariableLength = true,
+          // Remove duplicate keys from maps.
+          .normalizeMapKeys = true,
+      },
+      pool_.get(),
+      seed);
+
+  // Shapes the batches and requests must include.
+  struct {
+    // Requested keys with data, all in one configured group.
+    bool oneConfiguredGroup{false};
+    // Requested keys spread over several groups.
+    bool severalGroups{false};
+    // A requested key in the Default group.
+    bool defaultGroupKey{false};
+    // Only keys in no group, so the result is empty.
+    bool absentOnly{false};
+    // A key in no group next to keys that are in a group.
+    bool absentAndPresent{false};
+    bool wholeColumn{false};
+    bool wholeColumnWithEmptyDefault{false};
+    // A requested configured key that no row holds.
+    bool keyWithoutData{false};
+    // A configured group whose key-presence bitmap has true and false bits.
+    bool configuredGroupWithPresentAndAbsentKeys{false};
+    // skipConstantHybridFlatMapMetadataStreams on, with a configured group
+    // whose keys are all present, so its key-presence stream is omitted.
+    bool skippedAllPresentKeyPresence{false};
+    bool nullMap{false};
+    bool emptyMap{false};
+  } coverage;
+
+  constexpr int kNumGroupingKinds{3};
+  constexpr int kNumRequestKinds{6};
+  // Each half covers every grouping kind with every request kind; the second
+  // half turns on skipConstantHybridFlatMapMetadataStreams. Within each half,
+  // the second quarter mixes keys no row holds into data groups.
+  constexpr int kIterations{2 * kNumRequestKinds * kNumGroupingKinds};
+  for (int i = 0; i < kIterations; ++i) {
+    SCOPED_TRACE(fmt::format("iteration {}", i));
+    const auto input = fuzzer.fuzzInputRow(rowType);
+    const auto groupingKind =
+        static_cast<HybridFlatMapGroupingKind>(i % kNumGroupingKinds);
+    const bool skipConstantMetadataStreams = i >= kIterations / 2;
+    const bool mixKeysWithoutData = (i / (kIterations / 4)) % 2 == 1;
+
+    auto serializerOptions = inputSerializerOptions();
+    serializerOptions.skipConstantHybridFlatMapMetadataStreams =
+        skipConstantMetadataStreams;
+    folly::F14FastMap<std::string, FuzzedMapKeys> mapKeysByColumn;
+    // Per column: a key in no group, the configured key no row holds, and a
+    // key no row holds that joins a data group.
+    folly::F14FastMap<std::string, std::vector<std::string>> unusedKeysByColumn;
+    for (const auto& column : hybridFlatMapColumns) {
+      const auto& mapColumn = input->childAt(column);
+      auto mapKeys = fuzzedMapKeys(mapColumn);
+      auto unusedKeys = unusedHybridFlatMapKeys(
+          mapColumn->type()->asMap().keyType()->kind(),
+          mapKeys,
+          /*numKeys=*/3);
+      serializerOptions.hybridFlatMapColumns.emplace(
+          column,
+          makeProjectionGrouping(
+              keyKindOf(*mapColumn->type()->asMap().keyType()),
+              groupingKind,
+              mapKeys,
+              unusedKeys[1],
+              mixKeysWithoutData ? std::optional{unusedKeys[2]} : std::nullopt,
+              rng));
+      coverage.nullMap |= mapKeys.hasNullMap;
+      coverage.emptyMap |= mapKeys.hasEmptyMap;
+      mapKeysByColumn.emplace(column, std::move(mapKeys));
+      unusedKeysByColumn.emplace(column, std::move(unusedKeys));
+    }
+    const auto [serialized, inputSchema] =
+        serializeWithSchema(input, rowType, std::move(serializerOptions));
+
+    std::vector<common::Subfield> subfields;
+    subfields.emplace_back("id");
+    folly::F14FastMap<std::string, HybridFlatMapRequest> requests;
+    for (size_t column = 0; column < hybridFlatMapColumns.size(); ++column) {
+      const auto& name = hybridFlatMapColumns[column];
+      const auto keyKind = rowType->findChild(name)->asMap().keyType()->kind();
+      const auto& unusedKeys = unusedKeysByColumn.at(name);
+      auto request = drawHybridFlatMapRequest(
+          static_cast<HybridFlatMapRequestKind>(
+              (i / kNumGroupingKinds + column) % kNumRequestKinds),
+          hybridFlatMapColumn(*inputSchema, name),
+          mapKeysByColumn.at(name).keys,
+          /*absentKey=*/unusedKeys[0],
+          /*keyWithoutData=*/unusedKeys[1],
+          rng);
+      if (request.wholeColumn) {
+        subfields.emplace_back(name);
+      } else {
+        for (const auto& key : request.keys) {
+          subfields.push_back(hybridFlatMapSubfield(name, keyKind, key));
+        }
+      }
+      requests.emplace(name, std::move(request));
+    }
+
+    Projector projector{
+        inputSchema,
+        subfields,
+        pool_.get(),
+        projectorOptions(),
+    };
+    const auto projectedSchema = projector.projectedSchema();
+    for (const auto& [name, request] : requests) {
+      SCOPED_TRACE(name);
+      verifyProjectedGroups(
+          hybridFlatMapColumn(*projectedSchema, name),
+          hybridFlatMapColumn(*inputSchema, name),
+          request);
+    }
+
+    std::vector<VectorPtr> wholeGroupChildren{input->childAt("id")};
+    std::vector<VectorPtr> requestedChildren{input->childAt("id")};
+    for (const auto& name : hybridFlatMapColumns) {
+      const auto& request = requests.at(name);
+      wholeGroupChildren.push_back(filterMapKeys(
+          input->childAt(name), request.selectedGroupKeys, pool_.get()));
+      requestedChildren.push_back(filterMapKeys(
+          input->childAt(name), request.requestedKeys, pool_.get()));
+    }
+    const auto makeExpected = [&](std::vector<VectorPtr> children) {
+      return std::make_shared<RowVector>(
+          pool_.get(), rowType, nullptr, input->size(), std::move(children));
+    };
+
+    const auto projectedBytes =
+        toString(projectInput(projector, serialized, /*useIOBuf=*/i % 2 == 1));
+    velox::test::assertEqualVectors(
+        makeExpected(std::move(wholeGroupChildren)),
+        deserialize(
+            projectedBytes, projectedSchema, outputDeserializerOptions()));
+    Deserializer requestedDeserializer{
+        projectedSchema,
+        subfields,
+        pool_.get(),
+        outputDeserializerOptions(),
+    };
+    VectorPtr requested;
+    requestedDeserializer.deserialize(projectedBytes, requested);
+    velox::test::assertEqualVectors(
+        makeExpected(std::move(requestedChildren)), requested);
+
+    for (const auto& [name, request] : requests) {
+      const auto& source = hybridFlatMapColumn(*inputSchema, name);
+      const auto& dataKeys = mapKeysByColumn.at(name).keys;
+      const auto isDefault = [&](size_t group) {
+        return HybridFlatMap::isDefaultGroup(source.groupAt(group).groupId);
+      };
+      const bool hasAbsentKey = std::any_of(
+          request.keys.begin(), request.keys.end(), [&](const auto& key) {
+            return !source.findGroup(key).has_value();
+          });
+      for (size_t group = 0; group < source.groupCount(); ++group) {
+        if (isDefault(group)) {
+          continue;
+        }
+        const auto& groupKeys = source.groupAt(group).groupKeys;
+        const auto numPresentKeys = std::count_if(
+            groupKeys.begin(), groupKeys.end(), [&](const auto& key) {
+              return dataKeys.contains(key);
+            });
+        const bool allPresent =
+            numPresentKeys == static_cast<int64_t>(groupKeys.size());
+        coverage.configuredGroupWithPresentAndAbsentKeys |=
+            numPresentKeys > 0 && !allPresent;
+        coverage.skippedAllPresentKeyPresence |=
+            skipConstantMetadataStreams && allPresent;
+      }
+      if (request.wholeColumn) {
+        coverage.wholeColumn = true;
+        coverage.wholeColumnWithEmptyDefault |=
+            source.defaultGroup().groupKeys.empty();
+        continue;
+      }
+      coverage.absentOnly |= request.selectedGroups.empty();
+      coverage.absentAndPresent |=
+          hasAbsentKey && !request.selectedGroups.empty();
+      coverage.severalGroups |= request.selectedGroups.size() > 1;
+      coverage.defaultGroupKey |= std::any_of(
+          request.selectedGroups.begin(),
+          request.selectedGroups.end(),
+          isDefault);
+      coverage.oneConfiguredGroup |= request.selectedGroups.size() == 1 &&
+          !isDefault(request.selectedGroups[0]) &&
+          std::any_of(request.keys.begin(),
+                      request.keys.end(),
+                      [&](const auto& key) { return dataKeys.contains(key); });
+      coverage.keyWithoutData |= std::any_of(
+          request.keys.begin(), request.keys.end(), [&](const auto& key) {
+            return source.findGroup(key).has_value() && !dataKeys.contains(key);
+          });
+    }
+  }
+
+  EXPECT_TRUE(coverage.oneConfiguredGroup);
+  EXPECT_TRUE(coverage.severalGroups);
+  EXPECT_TRUE(coverage.defaultGroupKey);
+  EXPECT_TRUE(coverage.absentOnly);
+  EXPECT_TRUE(coverage.absentAndPresent);
+  EXPECT_TRUE(coverage.wholeColumn);
+  EXPECT_TRUE(coverage.wholeColumnWithEmptyDefault);
+  EXPECT_TRUE(coverage.keyWithoutData);
+  EXPECT_TRUE(coverage.configuredGroupWithPresentAndAbsentKeys);
+  EXPECT_TRUE(coverage.skippedAllPresentKeyPresence);
+  EXPECT_TRUE(coverage.nullMap);
+  EXPECT_TRUE(coverage.emptyMap);
+}
+
+// The keys that groups holding none lend to a type builder.
+const std::vector<std::string> kNoGroupKeys;
+
+TEST_F(ProjectorTest, hybridFlatMapProjectTypePreservesAttributes) {
+  SchemaBuilder builder{pool_.get()};
+  auto root = builder.createRowTypeBuilder(1);
+  auto hybridMap = builder.createHybridFlatMapTypeBuilder(
+      ScalarKind::Int64, HybridFlatMap::KeyPresenceMode::kBitmap);
+  hybridMap->setAttributes({{"test.attribute", "preserved"}});
+  const auto makeValueType = [&]() {
+    auto value = builder.createRowTypeBuilder(1);
+    value->addChild(
+        "old_value", builder.createScalarTypeBuilder(ScalarKind::Int64));
+    return value;
+  };
+  const std::vector<std::string> groupKeys{"1"};
+  hybridMap->addGroup(0, groupKeys, makeValueType());
+  hybridMap->addGroup(
+      HybridFlatMap::kDefaultGroupId, kNoGroupKeys, makeValueType());
+  root->addChild("features", hybridMap);
+  const auto inputSchema =
+      SchemaReader::getSchema(builder.schemaNodes(), pool_.get());
+  const auto projectType =
+      ROW({{"features", MAP(BIGINT(), ROW({{"new_value", BIGINT()}}))}});
+  Projector projector{
+      inputSchema,
+      makeSubfields({"features[1]"}),
+      pool_.get(),
+      {.projectVersion = SerializationVersion::kProjection,
+       .projectType = projectType}};
+
+  const auto& projected =
+      projector.projectedSchema()->asRow().childAt(0)->asHybridFlatMap();
+  ASSERT_EQ(projected.groupCount(), 1);
+  EXPECT_EQ(
+      projected.attributes(),
+      (std::vector<std::pair<std::string, std::string>>{
+          {"test.attribute", "preserved"}}));
+  EXPECT_EQ(projected.groupAt(0).valueType->asRow().nameAt(0), "new_value");
+  EXPECT_EQ(projected.groupAt(0).groupKeys, (std::vector<std::string>{"1"}));
+}
+
+TEST_F(ProjectorTest, hybridFlatMapProjectTypeKeepsKeyList) {
+  SchemaBuilder builder{pool_.get()};
+  auto root = builder.createRowTypeBuilder(1);
+  auto hybridMap = builder.createHybridFlatMapTypeBuilder(
+      ScalarKind::Int64, HybridFlatMap::KeyPresenceMode::kKeyList);
+  const auto makeValueType = [&]() {
+    auto value = builder.createRowTypeBuilder(1);
+    value->addChild(
+        "old_value", builder.createScalarTypeBuilder(ScalarKind::Int64));
+    return value;
+  };
+  const std::vector<std::string> groupKeys{"1"};
+  hybridMap->addGroup(0, groupKeys, makeValueType());
+  hybridMap->addGroup(
+      HybridFlatMap::kDefaultGroupId, kNoGroupKeys, makeValueType());
+  root->addChild("features", hybridMap);
+  const auto inputSchema =
+      SchemaReader::getSchema(builder.schemaNodes(), pool_.get());
+  const auto projectType =
+      ROW({{"features", MAP(BIGINT(), ROW({{"new_value", BIGINT()}}))}});
+  // Key 7 is in no configured group, so it selects Default, whose key-presence
+  // stream lists Int64 keys.
+  Projector projector{
+      inputSchema,
+      makeSubfields({"features[7]"}),
+      pool_.get(),
+      {.projectVersion = SerializationVersion::kProjection,
+       .projectType = projectType}};
+
+  const auto& projected =
+      projector.projectedSchema()->asRow().childAt(0)->asHybridFlatMap();
+  EXPECT_EQ(
+      projected.defaultGroupKeyPresenceMode(),
+      HybridFlatMap::KeyPresenceMode::kKeyList);
+  ASSERT_EQ(projected.groupCount(), 1);
+  EXPECT_EQ(projected.groupAt(0).groupId, HybridFlatMap::kDefaultGroupId);
+  EXPECT_EQ(projected.groupAt(0).valueType->asRow().nameAt(0), "new_value");
+}
+
+TEST_F(ProjectorTest, projectTypeRenamesEveryNestedContainerKind) {
+  SchemaBuilder builder;
+  const auto makeNestedRow = [&]() {
+    auto row = builder.createRowTypeBuilder(1);
+    row->addChild(
+        "old_value", builder.createScalarTypeBuilder(ScalarKind::Int64));
+    return row;
+  };
+  auto array = builder.createArrayTypeBuilder();
+  array->setChildren(makeNestedRow());
+  array->setAttributes({{"container", "array"}});
+  auto map = builder.createMapTypeBuilder();
+  map->setChildren(
+      builder.createScalarTypeBuilder(ScalarKind::Int32), makeNestedRow());
+  map->setAttributes({{"container", "map"}});
+  auto slidingMap = builder.createSlidingWindowMapTypeBuilder();
+  slidingMap->setChildren(
+      builder.createScalarTypeBuilder(ScalarKind::Int32), makeNestedRow());
+  slidingMap->setAttributes({{"container", "sliding_map"}});
+  auto flatMap = builder.createFlatMapTypeBuilder(ScalarKind::Int32);
+  flatMap->addChild("1", builder.createScalarTypeBuilder(ScalarKind::Int64));
+
+  auto root = builder.createRowTypeBuilder(5);
+  root->addChild("array", array);
+  root->addChild("map", map);
+  root->addChild("sliding_map", slidingMap);
+  root->addChild("flat_map", flatMap);
+  root->addChild("timestamp", builder.createTimestampMicroNanoTypeBuilder());
+  const auto inputSchema = SchemaReader::getSchema(builder.schemaNodes());
+
+  const auto newRow = ROW({{"new_value", BIGINT()}});
+  const auto projectType = ROW(
+      {{"array", ARRAY(newRow)},
+       {"map", MAP(INTEGER(), newRow)},
+       {"sliding_map", MAP(INTEGER(), newRow)},
+       {"flat_map", MAP(INTEGER(), BIGINT())},
+       {"timestamp", TIMESTAMP()}});
+  Projector projector(
+      inputSchema,
+      makeSubfields(
+          {"array", "map", "sliding_map", "flat_map[1]", "timestamp"}),
+      pool_.get(),
+      {.projectVersion = SerializationVersion::kProjection,
+       .projectType = projectType});
+
+  const auto& projected = projector.projectedSchema()->asRow();
+  EXPECT_EQ(
+      projected.childAt(0)->asArray().elements()->asRow().nameAt(0),
+      "new_value");
+  EXPECT_EQ(
+      projected.childAt(1)->asMap().values()->asRow().nameAt(0), "new_value");
+  EXPECT_EQ(
+      projected.childAt(2)->asSlidingWindowMap().values()->asRow().nameAt(0),
+      "new_value");
+}
+
+// A projection of a schema with encoded integer keys copies the encoded keys
+// of the groups it keeps, so the projected schema stays as small as the
+// source's without encoding the keys again.
+TEST_F(ProjectorTest, hybridFlatMapProjectionKeepsGroupKeysEncoding) {
+  SchemaBuilder builder{pool_.get()};
+  auto root = builder.createRowTypeBuilder(1);
+  auto hybridMap = builder.createHybridFlatMapTypeBuilder(
+      ScalarKind::Int64,
+      HybridFlatMap::KeyPresenceMode::kKeyList,
+      /*projection=*/false,
+      EncodingLayout{
+          EncodingType::FixedBitWidth, {}, CompressionType::Uncompressed});
+  const std::vector<std::string> firstGroupKeys{"1", "2"};
+  const std::vector<std::string> secondGroupKeys{"30"};
+  hybridMap->addGroup(
+      0, firstGroupKeys, builder.createScalarTypeBuilder(ScalarKind::Int64));
+  hybridMap->addGroup(
+      1, secondGroupKeys, builder.createScalarTypeBuilder(ScalarKind::Int64));
+  hybridMap->addGroup(
+      HybridFlatMap::kDefaultGroupId,
+      kNoGroupKeys,
+      builder.createScalarTypeBuilder(ScalarKind::Int64));
+  root->addChild("features", hybridMap);
+  const auto inputSchema =
+      SchemaReader::getSchema(builder.schemaNodes(), pool_.get());
+
+  Projector projector{
+      inputSchema,
+      makeSubfields({"features[2]"}),
+      pool_.get(),
+      {.projectVersion = SerializationVersion::kProjection}};
+  // The projected group copies the stream its keys were recorded in.
+  const auto& sourceGroups = inputSchema->asRow()
+                                 .childAt(0)
+                                 ->asHybridFlatMap()
+                                 .hybridFlatMap()
+                                 .groups();
+  const auto& projectedGroups = projector.projectedSchema()
+                                    ->asRow()
+                                    .childAt(0)
+                                    ->asHybridFlatMap()
+                                    .hybridFlatMap()
+                                    .groups();
+  ASSERT_EQ(projectedGroups.size(), 1);
+  EXPECT_FALSE(projectedGroups[0].encodedKeys.empty());
+  EXPECT_EQ(projectedGroups[0].encodedKeys, sourceGroups[0].encodedKeys);
+
+  // Re-serializing the projected schema copies the stream again.
+  SchemaSerializer schemaSerializer{pool_.get()};
+  const auto reread = SchemaDeserializer::deserialize(
+      schemaSerializer.serialize(*projector.projectedSchema()), pool_.get());
+  const auto& rereadGroups =
+      reread->asRow().childAt(0)->asHybridFlatMap().hybridFlatMap().groups();
+  EXPECT_EQ(rereadGroups[0].encodedKeys, sourceGroups[0].encodedKeys);
+  EXPECT_THAT(rereadGroups[0].groupKeys, ElementsAre("1", "2"));
+}
+
+TEST_F(ProjectorTest, projectTypeKeepsSlidingWindowArrayColumn) {
+  SchemaBuilder builder;
+  auto events = builder.createSlidingWindowArrayTypeBuilder();
+  events->setChildren(builder.createScalarTypeBuilder(ScalarKind::Int64));
+  auto root = builder.createRowTypeBuilder(2);
+  root->addChild("id", builder.createScalarTypeBuilder(ScalarKind::Int64));
+  root->addChild("events", events);
+  const auto inputSchema = SchemaReader::getSchema(builder.schemaNodes());
+
+  // The renaming walks the SlidingWindowArray column that the projection
+  // leaves out.
+  const auto projectType =
+      ROW({{"new_id", BIGINT()}, {"events", ARRAY(BIGINT())}});
+  Projector projector(
+      inputSchema,
+      makeSubfields({"new_id"}),
+      pool_.get(),
+      {.projectVersion = SerializationVersion::kProjection,
+       .projectType = projectType});
+
+  const auto& projected = projector.projectedSchema()->asRow();
+  ASSERT_EQ(projected.childrenCount(), 1);
+  EXPECT_EQ(projected.nameAt(0), "new_id");
+}
+
+TEST_F(ProjectorTest, hybridFlatMapRejectsEmptyProjectedKey) {
+  const auto type = ROW({{"features", MAP(VARCHAR(), DOUBLE())}});
+  SerializerOptions validOptions{
+      .version = SerializationVersion::kSerialization,
+      .hybridFlatMapColumns =
+          {{"features",
+            makeHybridFlatMap(
+                ScalarKind::String,
+                {{"other", "peer"}},
+                HybridFlatMap::KeyPresenceMode::kBitmap)}},
+  };
+  const auto schema = getNimbleSchema(type, validOptions);
+  NIMBLE_ASSERT_THROW(
+      Projector(
+          schema,
+          makeSubfields({"features[\"\"]"}),
+          pool_.get(),
+          {.projectVersion = SerializationVersion::kProjection}),
+      "Hybrid FlatMap key projection cannot use an empty key");
+}
+
 // Test projecting FlatMap with single key.
-TEST_F(ProjectorTest, projectFlatMapSingleKey) {
+TEST_P(ProjectorTest, projectFlatMapSingleKey) {
   auto type = ROW({
       {"id", BIGINT()},
       {"features", MAP(INTEGER(), DOUBLE())},
@@ -2031,7 +3403,7 @@ TEST_F(ProjectorTest, projectFlatMapSingleKey) {
   // Use serializeWithSchema to get schema AFTER serialization (when FlatMap
   // keys are discovered).
   SerializerOptions serOpts{
-      .version = SerializationVersion::kSerialization,
+      .version = GetParam(),
       .flatMapColumns = {{"features", {}}},
   };
   auto [serialized, inputSchema] = serializeWithSchema(vec, type, serOpts);
@@ -2055,7 +3427,7 @@ TEST_F(ProjectorTest, projectFlatMapSingleKey) {
   ASSERT_EQ(outputSchema->asRow().childAt(0)->asFlatMap().nameAt(0), "2");
 
   // Project and deserialize.
-  DeserializerOptions deserOpts{.hasHeader = true};
+  DeserializerOptions deserOpts{};
   for (bool useIOBuf : {false, true}) {
     SCOPED_TRACE(fmt::format("useIOBuf={}", useIOBuf));
     auto projected = projectInput(projector, serialized, useIOBuf);
@@ -2079,7 +3451,7 @@ TEST_F(ProjectorTest, projectFlatMapSingleKey) {
 }
 
 // Test projecting multiple FlatMap keys.
-TEST_F(ProjectorTest, projectFlatMapMultipleKeys) {
+TEST_P(ProjectorTest, projectFlatMapMultipleKeys) {
   auto type = ROW({
       {"id", BIGINT()},
       {"features", MAP(VARCHAR(), INTEGER())},
@@ -2132,7 +3504,7 @@ TEST_F(ProjectorTest, projectFlatMapMultipleKeys) {
   // Serialize with FlatMap encoding.
   // Use serializeWithSchema to get schema AFTER serialization.
   SerializerOptions serOpts{
-      .version = SerializationVersion::kSerialization,
+      .version = GetParam(),
       .flatMapColumns = {{"features", {}}},
   };
   auto [serialized, inputSchema] = serializeWithSchema(vec, type, serOpts);
@@ -2154,7 +3526,7 @@ TEST_F(ProjectorTest, projectFlatMapMultipleKeys) {
   ASSERT_EQ(outputSchema->asRow().childAt(0)->asFlatMap().nameAt(1), "c");
 
   // Project and deserialize.
-  DeserializerOptions deserOpts{.hasHeader = true};
+  DeserializerOptions deserOpts{};
   for (bool useIOBuf : {false, true}) {
     SCOPED_TRACE(fmt::format("useIOBuf={}", useIOBuf));
     auto projected = projectInput(projector, serialized, useIOBuf);
@@ -2180,7 +3552,7 @@ TEST_F(ProjectorTest, projectFlatMapMultipleKeys) {
 // Test projecting FlatMap with only non-existent keys: the projected schema
 // contains a placeholder child per requested key, and the round-trip decoded
 // output produces null values for those keys.
-TEST_F(ProjectorTest, projectFlatMapNonExistentKey) {
+TEST_P(ProjectorTest, projectFlatMapNonExistentKey) {
   auto type = ROW({
       {"id", BIGINT()},
       {"features", MAP(INTEGER(), DOUBLE())},
@@ -2231,7 +3603,7 @@ TEST_F(ProjectorTest, projectFlatMapNonExistentKey) {
 
   // Serialize with FlatMap encoding to discover keys 1, 2, 3.
   SerializerOptions serOpts{
-      .version = SerializationVersion::kSerialization,
+      .version = GetParam(),
       .flatMapColumns = {{"features", {}}},
   };
   auto [serialized, inputSchema] = serializeWithSchema(vec, type, serOpts);
@@ -2260,7 +3632,7 @@ TEST_F(ProjectorTest, projectFlatMapNonExistentKey) {
   // and confirm key 999 decodes to null for every row.
   auto projected = projectInput(projector, serialized, /*useIOBuf=*/false);
   auto projectedStr = toString(projected);
-  DeserializerOptions deserOpts{.hasHeader = true};
+  DeserializerOptions deserOpts{};
   auto result = deserialize(projectedStr, projectedSchema, deserOpts);
   ASSERT_EQ(numRows, result->size());
   auto* features = result->as<RowVector>()->childAt(0)->as<MapVector>();
@@ -2272,7 +3644,7 @@ TEST_F(ProjectorTest, projectFlatMapNonExistentKey) {
   }
 }
 
-TEST_F(ProjectorTest, flatMapMissingKeyDeserializesAsNullField) {
+TEST_P(ProjectorTest, flatMapMissingKeyDeserializesAsNullField) {
   auto type = ROW({
       {"id", BIGINT()},
       {"features", MAP(VARCHAR(), BIGINT())},
@@ -2306,7 +3678,7 @@ TEST_F(ProjectorTest, flatMapMissingKeyDeserializesAsNullField) {
       std::vector<VectorPtr>{makeIntVector<int64_t>({1, 2, 3, 4}), features});
 
   SerializerOptions serOpts{
-      .version = SerializationVersion::kSerialization,
+      .version = GetParam(),
       .flatMapColumns = {{"features", {}}},
   };
   auto [serialized, inputSchema] = serializeWithSchema(input, type, serOpts);
@@ -2319,7 +3691,6 @@ TEST_F(ProjectorTest, flatMapMissingKeyDeserializesAsNullField) {
   auto projected = projectInput(projector, serialized, /*useIOBuf=*/false);
 
   DeserializerOptions deserOpts{
-      .hasHeader = true,
       .outputType = ROW({"features"}, {ROW({"a", "x"}, {BIGINT(), BIGINT()})})};
   auto output =
       deserialize(toString(projected), projector.projectedSchema(), deserOpts);
@@ -2347,8 +3718,9 @@ TEST_F(ProjectorTest, flatMapMissingKeyDeserializesAsNullField) {
 
 // All-missing-keys projection on a FlatMap whose value subtree is a Row.
 // Exercises the `emitPlaceholderOffsets` Row branch end-to-end (Row.nulls +
-// 2 inner scalars = 3 UINT32_MAX value slots + 1 inMap slot per missing key).
-TEST_F(ProjectorTest, projectFlatMapNonExistentKeyRowValue) {
+// 2 inner scalars = 3 kNoSourceStreamOffset value slots + 1 inMap slot per
+// missing key).
+TEST_P(ProjectorTest, projectFlatMapNonExistentKeyRowValue) {
   auto valueRowType = ROW({{"a", INTEGER()}, {"b", VARCHAR()}});
   auto type =
       ROW({{"id", BIGINT()}, {"features", MAP(INTEGER(), valueRowType)}});
@@ -2402,15 +3774,15 @@ TEST_F(ProjectorTest, projectFlatMapNonExistentKeyRowValue) {
       std::vector<VectorPtr>{ids, mapVector});
 
   SerializerOptions serOpts{
-      .version = SerializationVersion::kSerialization,
+      .version = GetParam(),
       .flatMapColumns = {{"features", {}}},
   };
   auto [serialized, inputSchema] = serializeWithSchema(vec, type, serOpts);
 
   // Project a non-existent key (subscript 999 not in source). Should succeed:
   // the projected FlatMap holds "999" as a synthetic child whose value-subtree
-  // is a clone of the source's value Row, with UINT32_MAX placeholders for
-  // every stream in that subtree plus the inMap.
+  // is a clone of the source's value Row, with kNoSourceStreamOffset
+  // placeholders for every stream in that subtree plus the inMap.
   auto subfields = makeSubfields({"features[\"999\"]"});
   Projector projector{
       inputSchema,
@@ -2432,7 +3804,7 @@ TEST_F(ProjectorTest, projectFlatMapNonExistentKeyRowValue) {
   // Round-trip: decoded map should be empty for every row (the inMap stream
   // is all-zero placeholder → gap-fill says "no rows have this key").
   auto projected = projectInput(projector, serialized, /*useIOBuf=*/false);
-  DeserializerOptions deserOpts{.hasHeader = true};
+  DeserializerOptions deserOpts{};
   auto result = deserialize(toString(projected), projectedSchema, deserOpts);
   ASSERT_EQ(numRows, result->size());
   auto* features = result->as<RowVector>()->childAt(0)->as<MapVector>();
@@ -2444,8 +3816,9 @@ TEST_F(ProjectorTest, projectFlatMapNonExistentKeyRowValue) {
 
 // All-missing-keys projection on a FlatMap whose value subtree is an Array.
 // Exercises the `emitPlaceholderOffsets` Array branch end-to-end (Array
-// lengths + 1 element scalar = 2 UINT32_MAX value slots + 1 inMap per key).
-TEST_F(ProjectorTest, projectFlatMapNonExistentKeyArrayValue) {
+// lengths + 1 element scalar = 2 kNoSourceStreamOffset value slots + 1 inMap
+// per key).
+TEST_P(ProjectorTest, projectFlatMapNonExistentKeyArrayValue) {
   auto valueArrayType = ARRAY(INTEGER());
   auto type =
       ROW({{"id", BIGINT()}, {"features", MAP(INTEGER(), valueArrayType)}});
@@ -2509,7 +3882,7 @@ TEST_F(ProjectorTest, projectFlatMapNonExistentKeyArrayValue) {
       std::vector<VectorPtr>{ids, mapVector});
 
   SerializerOptions serOpts{
-      .version = SerializationVersion::kSerialization,
+      .version = GetParam(),
       .flatMapColumns = {{"features", {}}},
   };
   auto [serialized, inputSchema] = serializeWithSchema(vec, type, serOpts);
@@ -2531,7 +3904,7 @@ TEST_F(ProjectorTest, projectFlatMapNonExistentKeyArrayValue) {
   ASSERT_EQ(Kind::Array, projectedFlatMap.childAt(0)->kind());
 
   auto projected = projectInput(projector, serialized, /*useIOBuf=*/false);
-  DeserializerOptions deserOpts{.hasHeader = true};
+  DeserializerOptions deserOpts{};
   auto result = deserialize(toString(projected), projectedSchema, deserOpts);
   ASSERT_EQ(numRows, result->size());
   auto* features = result->as<RowVector>()->childAt(0)->as<MapVector>();
@@ -2552,15 +3925,15 @@ TEST_F(ProjectorTest, projectFlatMapNonExistentKeyArrayValue) {
 //      deserialize the projected blob.
 //
 // The Projector's nimble-schema-based buildProjectedNimbleType emits key "2"
-// as a synthetic child with UINT32_MAX input offsets, so the Projector
-// writes 0-byte placeholder slots into the trailer at positions 4-5. The
-// expanded schema's offsets line up with these positions, and the
+// as a synthetic child with kNoSourceStreamOffset input offsets, so the
+// Projector writes 0-byte placeholder slots into the trailer at positions 4-5.
+// The expanded schema's offsets line up with these positions, and the
 // Deserializer's gap-fill produces a null/absent column for key "2" while
 // keys "1" and "3" decode their real bytes.
 //
 // Asserted end-to-end semantics: data["1"]=10.0, data["2"] absent/null,
 // data["3"]=30.0.
-TEST_F(ProjectorTest, missingKeyInMiddleProducesPlaceholder) {
+TEST_P(ProjectorTest, missingKeyInMiddleProducesPlaceholder) {
   auto type = ROW({{"data", MAP(INTEGER(), DOUBLE())}});
 
   // One row, two entries: keys 1 and 3 (key 2 is intentionally absent).
@@ -2597,7 +3970,7 @@ TEST_F(ProjectorTest, missingKeyInMiddleProducesPlaceholder) {
 
   // Serialize as FlatMap — blob will have streams only for keys "1" and "3".
   SerializerOptions serOpts{
-      .version = SerializationVersion::kSerialization,
+      .version = GetParam(),
       .flatMapColumns = {{"data", {}}},
   };
   auto [blob, sourceSchema] = serializeWithSchema(vec, type, serOpts);
@@ -2628,7 +4001,7 @@ TEST_F(ProjectorTest, missingKeyInMiddleProducesPlaceholder) {
   // all three keys). The Projector emits a 0-byte placeholder slot for key 2
   // so the expanded schema's offsets line up with the projected blob and the
   // Deserializer's gap-fill produces a null column for the missing key.
-  DeserializerOptions deserOpts{.hasHeader = true};
+  DeserializerOptions deserOpts{};
   auto result = deserialize(projectedStr, expandedSchema, deserOpts);
 
   ASSERT_EQ(result->size(), 1);
@@ -2688,55 +4061,54 @@ TEST_F(ProjectorTest, streamIndicesCorrect) {
   EXPECT_EQ(indices[1], 2); // Column b
 }
 
-TEST_F(ProjectorTest, nullBarrierFlagFollowsProjectedNullStreams) {
+TEST_P(ProjectorTest, nullBarrierFlagFollowsProjectedNullStreams) {
   constexpr vector_size_t kRows = 3;
 
   struct SerializedInput {
     std::string_view name;
     std::string serialized;
     std::shared_ptr<const nimble::Type> schema;
-    bool expectedInputRequiresNullBarrier;
+    bool expectedInputRequiredBarrier;
   };
 
-  auto makeNestedRowInput = [&](std::string_view name,
-                                bool profileHasNull,
-                                bool rootHasNull) {
-    auto type = ROW({
-        {"id", BIGINT()},
-        {"profile", ROW({{"score", INTEGER()}})},
-    });
+  auto makeNestedRowInput =
+      [&](std::string_view name, bool profileHasNull, bool rootHasNull) {
+        auto type = ROW({
+            {"id", BIGINT()},
+            {"profile", ROW({{"score", INTEGER()}})},
+        });
 
-    auto ids = makeIntVector<int64_t>({1, 2, 3});
-    auto scores = makeIntVector<int32_t>({10, 20, 30});
-    auto profile = std::make_shared<RowVector>(
-        pool_.get(),
-        ROW({{"score", INTEGER()}}),
-        nullptr,
-        kRows,
-        std::vector<VectorPtr>{scores});
-    if (profileHasNull) {
-      profile->setNull(1, true);
-    }
-    auto input = std::make_shared<RowVector>(
-        pool_.get(),
-        type,
-        nullptr,
-        kRows,
-        std::vector<VectorPtr>{ids, profile});
-    if (rootHasNull) {
-      input->setNull(2, true);
-    }
+        auto ids = makeIntVector<int64_t>({1, 2, 3});
+        auto scores = makeIntVector<int32_t>({10, 20, 30});
+        auto profile = std::make_shared<RowVector>(
+            pool_.get(),
+            ROW({{"score", INTEGER()}}),
+            nullptr,
+            kRows,
+            std::vector<VectorPtr>{scores});
+        if (profileHasNull) {
+          profile->setNull(1, true);
+        }
+        auto input = std::make_shared<RowVector>(
+            pool_.get(),
+            type,
+            nullptr,
+            kRows,
+            std::vector<VectorPtr>{ids, profile});
+        if (rootHasNull) {
+          input->setNull(2, true);
+        }
 
-    SerializerOptions serOpts{.version = SerializationVersion::kSerialization};
-    auto serialized = serialize(input, type, serOpts);
-    auto inputSchema = getNimbleSchema(type, serOpts);
-    return SerializedInput{
-        .name = name,
-        .serialized = std::move(serialized),
-        .schema = std::move(inputSchema),
-        .expectedInputRequiresNullBarrier = profileHasNull || rootHasNull,
-    };
-  };
+        SerializerOptions serOpts{.version = GetParam()};
+        auto serialized = serialize(input, type, serOpts);
+        auto inputSchema = getNimbleSchema(type, serOpts);
+        return SerializedInput{
+            .name = name,
+            .serialized = std::move(serialized),
+            .schema = std::move(inputSchema),
+            .expectedInputRequiredBarrier = profileHasNull || rootHasNull,
+        };
+      };
 
   auto makeFlatMapRowInput = [&](std::string_view name, bool valueRowHasNull) {
     auto valueType = ROW({{"score", INTEGER()}});
@@ -2779,7 +4151,7 @@ TEST_F(ProjectorTest, nullBarrierFlagFollowsProjectedNullStreams) {
         std::vector<VectorPtr>{ids, features});
 
     SerializerOptions serOpts{
-        .version = SerializationVersion::kSerialization,
+        .version = GetParam(),
         .flatMapColumns = {{"features", {}}},
     };
     auto [serialized, inputSchema] = serializeWithSchema(input, type, serOpts);
@@ -2787,7 +4159,7 @@ TEST_F(ProjectorTest, nullBarrierFlagFollowsProjectedNullStreams) {
         .name = name,
         .serialized = std::move(serialized),
         .schema = std::move(inputSchema),
-        .expectedInputRequiresNullBarrier = valueRowHasNull,
+        .expectedInputRequiredBarrier = valueRowHasNull,
     };
   };
 
@@ -2847,18 +4219,18 @@ TEST_F(ProjectorTest, nullBarrierFlagFollowsProjectedNullStreams) {
         kRows,
         std::vector<VectorPtr>{ids, nullableScores, items, attrs});
 
-    SerializerOptions serOpts{.version = SerializationVersion::kSerialization};
+    SerializerOptions serOpts{.version = GetParam()};
     auto [serialized, inputSchema] = serializeWithSchema(input, type, serOpts);
     return SerializedInput{
         .name = name,
         .serialized = std::move(serialized),
         .schema = std::move(inputSchema),
-        .expectedInputRequiresNullBarrier = false,
+        .expectedInputRequiredBarrier = false,
     };
   };
 
-  auto inputRequiresNullBarrier = [](const SerializedInput& input) {
-    return outputRequiresNullBarrier(
+  auto inputRequiredBarrier = [](const SerializedInput& input) {
+    return outputRequiredBarrier(
         folly::IOBuf::wrapBufferAsValue(
             input.serialized.data(), input.serialized.size()));
   };
@@ -2884,14 +4256,11 @@ TEST_F(ProjectorTest, nullBarrierFlagFollowsProjectedNullStreams) {
         &regularDataNulls}) {
     SCOPED_TRACE(input->name);
     EXPECT_EQ(
-        inputRequiresNullBarrier(*input),
-        input->expectedInputRequiresNullBarrier);
+        inputRequiredBarrier(*input), input->expectedInputRequiredBarrier);
   }
 
   auto rootNullResult = deserialize(
-      topLevelRowHasNulls.serialized,
-      topLevelRowHasNulls.schema,
-      {.hasHeader = true});
+      topLevelRowHasNulls.serialized, topLevelRowHasNulls.schema, {});
   ASSERT_EQ(rootNullResult->size(), kRows);
   EXPECT_TRUE(rootNullResult->isNullAt(2));
 
@@ -2899,7 +4268,7 @@ TEST_F(ProjectorTest, nullBarrierFlagFollowsProjectedNullStreams) {
     std::string_view name;
     const SerializedInput* input;
     std::vector<common::Subfield> subfields;
-    bool expectedRequiresNullBarrier;
+    bool expectedRequiredBarrier;
   };
   std::vector<TestCase> testCases;
   testCases.reserve(10);
@@ -2907,61 +4276,61 @@ TEST_F(ProjectorTest, nullBarrierFlagFollowsProjectedNullStreams) {
       .name = "nestedRowNoNulls",
       .input = &nestedRowNoNulls,
       .subfields = makeSubfields({"profile.score"}),
-      .expectedRequiresNullBarrier = false,
+      .expectedRequiredBarrier = false,
   });
   testCases.push_back({
       .name = "nestedRowHasNullsScalarOnly",
       .input = &nestedRowHasNulls,
       .subfields = makeSubfields({"id"}),
-      .expectedRequiresNullBarrier = false,
+      .expectedRequiredBarrier = false,
   });
   testCases.push_back({
       .name = "nestedRowHasNulls",
       .input = &nestedRowHasNulls,
       .subfields = makeSubfields({"profile.score"}),
-      .expectedRequiresNullBarrier = true,
+      .expectedRequiredBarrier = true,
   });
   testCases.push_back({
       .name = "topLevelRowHasNulls",
       .input = &topLevelRowHasNulls,
       .subfields = makeSubfields({"id"}),
-      .expectedRequiresNullBarrier = true,
+      .expectedRequiredBarrier = true,
   });
   testCases.push_back({
       .name = "flatMapRowNoNulls",
       .input = &flatMapRowNoNulls,
       .subfields = makeSubfields({"features[\"a\"].score"}),
-      .expectedRequiresNullBarrier = false,
+      .expectedRequiredBarrier = false,
   });
   testCases.push_back({
       .name = "flatMapRowHasNullsScalarOnly",
       .input = &flatMapRowHasNulls,
       .subfields = makeSubfields({"id"}),
-      .expectedRequiresNullBarrier = false,
+      .expectedRequiredBarrier = false,
   });
   testCases.push_back({
       .name = "flatMapRowHasNulls",
       .input = &flatMapRowHasNulls,
       .subfields = makeSubfields({"features[\"a\"].score"}),
-      .expectedRequiresNullBarrier = true,
+      .expectedRequiredBarrier = true,
   });
   testCases.push_back({
       .name = "regularScalarNulls",
       .input = &regularDataNulls,
       .subfields = makeSubfields({"nullable_score"}),
-      .expectedRequiresNullBarrier = false,
+      .expectedRequiredBarrier = false,
   });
   testCases.push_back({
       .name = "regularArrayNulls",
       .input = &regularDataNulls,
       .subfields = makeSubfields({"items"}),
-      .expectedRequiresNullBarrier = false,
+      .expectedRequiredBarrier = false,
   });
   testCases.push_back({
       .name = "regularMapNulls",
       .input = &regularDataNulls,
       .subfields = makeSubfields({"attrs"}),
-      .expectedRequiresNullBarrier = false,
+      .expectedRequiredBarrier = false,
   });
 
   for (const auto& testCase : testCases) {
@@ -2984,25 +4353,22 @@ TEST_F(ProjectorTest, nullBarrierFlagFollowsProjectedNullStreams) {
             projector.project(std::string_view(testCase.input->serialized));
       }
       EXPECT_EQ(
-          outputRequiresNullBarrier(projected),
-          testCase.expectedRequiresNullBarrier);
-      auto result = deserialize(
-          toString(projected),
-          projector.projectedSchema(),
-          {.hasHeader = true});
+          outputRequiredBarrier(projected), testCase.expectedRequiredBarrier);
+      auto result =
+          deserialize(toString(projected), projector.projectedSchema(), {});
       ASSERT_EQ(result->size(), kRows);
     }
   }
 }
 
-TEST_F(ProjectorTest, projectedRowNullMixedBatchPreserveNulls) {
+TEST_P(ProjectorTest, projectedRowNullMixedBatchPreserveNulls) {
   constexpr vector_size_t kRowsPerBatch = 3;
 
   auto type = ROW({
       {"id", BIGINT()},
       {"score", INTEGER()},
   });
-  SerializerOptions serOpts{.version = SerializationVersion::kSerialization};
+  SerializerOptions serOpts{.version = GetParam()};
   auto inputSchema = getNimbleSchema(type, serOpts);
   Projector projector(
       inputSchema,
@@ -3035,15 +4401,14 @@ TEST_F(ProjectorTest, projectedRowNullMixedBatchPreserveNulls) {
       projectInput(projector, noNullBatch, /*useIOBuf=*/false);
   auto projectedWithNull =
       projectInput(projector, nullBatch, /*useIOBuf=*/false);
-  EXPECT_FALSE(outputRequiresNullBarrier(projectedNoNull));
-  EXPECT_TRUE(outputRequiresNullBarrier(projectedWithNull));
+  EXPECT_FALSE(outputRequiredBarrier(projectedNoNull));
+  EXPECT_TRUE(outputRequiredBarrier(projectedWithNull));
 
   const auto projectedNoNullString = toString(projectedNoNull);
   const auto projectedWithNullString = toString(projectedWithNull);
   std::vector<std::string_view> batches{
       projectedNoNullString, projectedWithNullString};
-  Deserializer deserializer{
-      projector.projectedSchema(), pool_.get(), {.hasHeader = true}};
+  Deserializer deserializer{projector.projectedSchema(), pool_.get(), {}};
   VectorPtr output;
   deserializer.deserialize(batches, output);
 
@@ -3063,14 +4428,14 @@ TEST_F(ProjectorTest, projectedRowNullMixedBatchPreserveNulls) {
   EXPECT_EQ(ids->valueAt(5), 6);
 }
 
-TEST_F(ProjectorTest, projectedNestedRowNullsMixedBatchPreserveNulls) {
+TEST_P(ProjectorTest, projectedNestedRowNullsMixedBatchPreserveNulls) {
   constexpr vector_size_t kRowsPerBatch = 3;
 
   auto type = ROW({
       {"id", BIGINT()},
       {"profile", ROW({{"score", INTEGER()}})},
   });
-  SerializerOptions serOpts{.version = SerializationVersion::kSerialization};
+  SerializerOptions serOpts{.version = GetParam()};
   auto inputSchema = getNimbleSchema(type, serOpts);
   Projector projector(
       inputSchema,
@@ -3107,15 +4472,14 @@ TEST_F(ProjectorTest, projectedNestedRowNullsMixedBatchPreserveNulls) {
       projectInput(projector, noNullBatch, /*useIOBuf=*/false);
   auto projectedWithNull =
       projectInput(projector, nullBatch, /*useIOBuf=*/false);
-  EXPECT_FALSE(outputRequiresNullBarrier(projectedNoNull));
-  EXPECT_TRUE(outputRequiresNullBarrier(projectedWithNull));
+  EXPECT_FALSE(outputRequiredBarrier(projectedNoNull));
+  EXPECT_TRUE(outputRequiredBarrier(projectedWithNull));
 
   const auto projectedNoNullString = toString(projectedNoNull);
   const auto projectedWithNullString = toString(projectedWithNull);
   std::vector<std::string_view> batches{
       projectedNoNullString, projectedWithNullString};
-  Deserializer deserializer{
-      projector.projectedSchema(), pool_.get(), {.hasHeader = true}};
+  Deserializer deserializer{projector.projectedSchema(), pool_.get(), {}};
   VectorPtr output;
   deserializer.deserialize(batches, output);
 
@@ -3137,7 +4501,7 @@ TEST_F(ProjectorTest, projectedNestedRowNullsMixedBatchPreserveNulls) {
   EXPECT_EQ(scores->valueAt(5), 60);
 }
 
-TEST_F(ProjectorTest, projectedFlatMapNullsMixedBatchPreserveNulls) {
+TEST_P(ProjectorTest, projectedFlatMapNullsMixedBatchPreserveNulls) {
   constexpr vector_size_t kRowsPerBatch = 3;
 
   auto valueType = ROW({{"score", INTEGER()}});
@@ -3146,7 +4510,7 @@ TEST_F(ProjectorTest, projectedFlatMapNullsMixedBatchPreserveNulls) {
       {"features", MAP(VARCHAR(), valueType)},
   });
   SerializerOptions serOpts{
-      .version = SerializationVersion::kSerialization,
+      .version = GetParam(),
       .flatMapColumns = {{"features", {}}},
   };
 
@@ -3203,15 +4567,14 @@ TEST_F(ProjectorTest, projectedFlatMapNullsMixedBatchPreserveNulls) {
       projectInput(projector, noNullBatch, /*useIOBuf=*/false);
   auto projectedWithNull =
       projectInput(projector, nullBatch, /*useIOBuf=*/false);
-  EXPECT_FALSE(outputRequiresNullBarrier(projectedNoNull));
-  EXPECT_TRUE(outputRequiresNullBarrier(projectedWithNull));
+  EXPECT_FALSE(outputRequiredBarrier(projectedNoNull));
+  EXPECT_TRUE(outputRequiredBarrier(projectedWithNull));
 
   const auto projectedNoNullString = toString(projectedNoNull);
   const auto projectedWithNullString = toString(projectedWithNull);
   std::vector<std::string_view> batches{
       projectedNoNullString, projectedWithNullString};
-  Deserializer deserializer{
-      projector.projectedSchema(), pool_.get(), {.hasHeader = true}};
+  Deserializer deserializer{projector.projectedSchema(), pool_.get(), {}};
   VectorPtr output;
   deserializer.deserialize(batches, output);
 
@@ -3237,7 +4600,7 @@ TEST_F(ProjectorTest, projectedFlatMapNullsMixedBatchPreserveNulls) {
   EXPECT_EQ(scores->valueAt(features->offsetAt(5)), 60);
 }
 
-TEST_F(ProjectorTest, projectedUnselectedNullColumnDoesNotRequireNullBarrier) {
+TEST_P(ProjectorTest, projectedUnselectedNullColumnDoesNotRequireNullBarrier) {
   constexpr vector_size_t kRowsPerBatch = 4;
 
   auto type = ROW({
@@ -3245,7 +4608,7 @@ TEST_F(ProjectorTest, projectedUnselectedNullColumnDoesNotRequireNullBarrier) {
       {"kept", ROW({{"score", INTEGER()}})},
       {"skipped", ROW({{"score", INTEGER()}})},
   });
-  SerializerOptions serOpts{.version = SerializationVersion::kSerialization};
+  SerializerOptions serOpts{.version = GetParam()};
   auto inputSchema = getNimbleSchema(type, serOpts);
   Projector projector(
       inputSchema,
@@ -3277,12 +4640,11 @@ TEST_F(ProjectorTest, projectedUnselectedNullColumnDoesNotRequireNullBarrier) {
 
   auto serialized = serialize(input, type, serOpts);
   auto projected = projectInput(projector, serialized, /*useIOBuf=*/false);
-  EXPECT_FALSE(outputRequiresNullBarrier(projected));
+  EXPECT_FALSE(outputRequiredBarrier(projected));
 
   const auto projectedString = toString(projected);
   std::vector<std::string_view> batches{projectedString};
-  Deserializer deserializer{
-      projector.projectedSchema(), pool_.get(), {.hasHeader = true}};
+  Deserializer deserializer{projector.projectedSchema(), pool_.get(), {}};
   VectorPtr output;
   deserializer.deserialize(batches, output);
 
@@ -3300,7 +4662,7 @@ TEST_F(ProjectorTest, projectedUnselectedNullColumnDoesNotRequireNullBarrier) {
   EXPECT_EQ(scores->valueAt(3), 40);
 }
 
-TEST_F(ProjectorTest, projectedComplexNullFuzzerPreservesNulls) {
+TEST_P(ProjectorTest, projectedComplexNullFuzzerPreservesNulls) {
   constexpr vector_size_t kRowsPerBatch = 8;
   constexpr int kIterations = 8;
   constexpr int kBatches = 4;
@@ -3345,7 +4707,7 @@ TEST_F(ProjectorTest, projectedComplexNullFuzzerPreservesNulls) {
   });
 
   SerializerOptions serOpts{
-      .version = SerializationVersion::kSerialization,
+      .version = GetParam(),
       .flatMapColumns = {{"flatAttrs", {}}},
   };
   const auto rowType = velox::checkedPointerCast<const velox::RowType>(type);
@@ -3768,7 +5130,7 @@ TEST_F(ProjectorTest, projectedComplexNullFuzzerPreservesNulls) {
       const auto hasNulls = batch % 2 == 1;
       auto projected =
           projectInput(projector, serializedBatches[batch], /*useIOBuf=*/false);
-      EXPECT_EQ(outputRequiresNullBarrier(projected), hasNulls);
+      EXPECT_EQ(outputRequiredBarrier(projected), hasNulls);
       projectedStrings.push_back(toString(projected));
     }
 
@@ -3778,8 +5140,7 @@ TEST_F(ProjectorTest, projectedComplexNullFuzzerPreservesNulls) {
       batches.push_back(projectedString);
     }
 
-    Deserializer deserializer{
-        projector.projectedSchema(), pool_.get(), {.hasHeader = true}};
+    Deserializer deserializer{projector.projectedSchema(), pool_.get(), {}};
     VectorPtr output;
     deserializer.deserialize(batches, output);
     ASSERT_EQ(output->size(), kRowsPerBatch * kBatches);
@@ -3803,7 +5164,7 @@ TEST_F(ProjectorTest, projectedComplexNullFuzzerPreservesNulls) {
 }
 
 // Test auto name mapping via projectType for schema evolution (column renames).
-TEST_F(ProjectorTest, projectWithUpdatedRowType) {
+TEST_P(ProjectorTest, projectWithUpdatedRowType) {
   // Input schema uses old column names.
   auto inputType = ROW({
       {"old_id", INTEGER()},
@@ -3839,7 +5200,7 @@ TEST_F(ProjectorTest, projectWithUpdatedRowType) {
       std::vector<VectorPtr>{ids, names, values});
 
   // Serialize with old column names.
-  SerializerOptions serOpts{.version = SerializationVersion::kSerialization};
+  SerializerOptions serOpts{.version = GetParam()};
   auto [serialized, inputSchema] = serializeWithSchema(vec, inputType, serOpts);
 
   // Query uses new column names from projectType.
@@ -3886,7 +5247,7 @@ TEST_F(ProjectorTest, projectWithUpdatedRowType) {
 }
 
 // Test auto name mapping with nested ROW inside FlatMap value.
-TEST_F(ProjectorTest, projectWithUpdatedNestedRowType) {
+TEST_P(ProjectorTest, projectWithUpdatedNestedRowType) {
   // Input schema has old nested field names.
   auto inputType = ROW({
       {"id", INTEGER()},
@@ -3950,7 +5311,7 @@ TEST_F(ProjectorTest, projectWithUpdatedNestedRowType) {
 
   // Serialize with FlatMap to discover keys.
   SerializerOptions serOpts{
-      .version = SerializationVersion::kSerialization,
+      .version = GetParam(),
       .flatMapColumns = {{"features", {}}},
   };
   auto [serialized, inputSchema] = serializeWithSchema(vec, inputType, serOpts);
@@ -4005,7 +5366,7 @@ TEST_F(ProjectorTest, projectWithUpdatedNestedRowType) {
   EXPECT_EQ(nestedProjectedRow.nameAt(0), "new_value");
 }
 
-TEST_F(ProjectorTest, projectNestedFieldUnderFlatMapValue) {
+TEST_P(ProjectorTest, projectNestedFieldUnderFlatMapValue) {
   // Input schema has old nested field names.
   auto inputType = ROW({
       {"id", INTEGER()},
@@ -4068,7 +5429,7 @@ TEST_F(ProjectorTest, projectNestedFieldUnderFlatMapValue) {
       std::vector<VectorPtr>{ids, mapVector});
 
   SerializerOptions serOpts{
-      .version = SerializationVersion::kSerialization,
+      .version = GetParam(),
       .flatMapColumns = {{"features", {}}},
   };
   auto [serialized, inputSchema] = serializeWithSchema(vec, inputType, serOpts);
@@ -4114,7 +5475,7 @@ TEST_F(ProjectorTest, projectNestedFieldUnderFlatMapValue) {
 // This validates that projected schema offsets match the data layout when
 // input stream offsets from different FlatMap subtrees interleave numerically
 // (e.g., map_b nulls offset falls between map_a nulls and map_a's first child).
-TEST_F(ProjectorTest, projectMultipleFlatMapColumns) {
+TEST_P(ProjectorTest, projectMultipleFlatMapColumns) {
   // Row with two FlatMap columns.
   auto type = ROW({
       {"map_a", MAP(VARCHAR(), INTEGER())},
@@ -4190,7 +5551,7 @@ TEST_F(ProjectorTest, projectMultipleFlatMapColumns) {
 
   // Serialize both maps as FlatMaps.
   SerializerOptions serOpts{
-      .version = SerializationVersion::kSerialization,
+      .version = GetParam(),
       .flatMapColumns = {{"map_a", {}}, {"map_b", {}}},
   };
   auto [serialized, inputSchema] = serializeWithSchema(vec, type, serOpts);
@@ -4234,8 +5595,7 @@ TEST_F(ProjectorTest, projectMultipleFlatMapColumns) {
   for (bool useIOBuf : {false, true}) {
     SCOPED_TRACE(fmt::format("useIOBuf={}", useIOBuf));
     auto projected = projectInput(projector, serialized, useIOBuf);
-    auto result =
-        deserialize(toString(projected), outputSchema, {.hasHeader = true});
+    auto result = deserialize(toString(projected), outputSchema, {});
 
     ASSERT_EQ(result->size(), numRows);
     auto resultRow = result->as<RowVector>();
@@ -4359,8 +5719,8 @@ TEST_F(ProjectorTestBase, flatMapConstantInMapStreams) {
   // Helper to collect stream offsets present in serialized data.
   auto collectStreamOffsets =
       [&](std::string_view data) -> folly::F14FastSet<uint32_t> {
-    DeserializerOptions desOpts{.hasHeader = true};
-    serde::StreamDataParser reader{pool_.get(), desOpts};
+    DeserializerOptions desOpts{};
+    serde::StreamDataParser reader{pool_.get()};
     reader.initialize(data);
     folly::F14FastSet<uint32_t> offsets;
     reader.iterateStreams(
@@ -4430,8 +5790,7 @@ TEST_F(ProjectorTestBase, flatMapConstantInMapStreams) {
     for (bool useIOBuf : {false, true}) {
       SCOPED_TRACE(fmt::format("useIOBuf={}", useIOBuf));
       auto projected = projectInput(projector, serializedData[i], useIOBuf);
-      auto result =
-          deserialize(toString(projected), outputSchema, {.hasHeader = true});
+      auto result = deserialize(toString(projected), outputSchema, {});
       ASSERT_EQ(result->size(), inputs[i]->size());
       for (vector_size_t j = 0; j < inputs[i]->size(); ++j) {
         ASSERT_TRUE(result->equalValueAt(inputs[i].get(), j, j))
@@ -4442,8 +5801,61 @@ TEST_F(ProjectorTestBase, flatMapConstantInMapStreams) {
   }
 }
 
+// A chained kBlob input projects like a contiguous one, with a compressed body
+// and with an uncompressed one.
+TEST_F(ProjectorTest, chainedBlobInput) {
+  auto type = ROW({
+      {"a", INTEGER()},
+      {"b", BIGINT()},
+  });
+  auto vec = makeSimpleRowVector(
+      {"a", "b"},
+      {
+          makeIntVector<int32_t>({1, 2, 3}),
+          makeIntVector<int64_t>({100, 200, 300}),
+      });
+  auto subfields = makeSubfields({"b"});
+
+  for (const auto compressionType :
+       {CompressionType::Lz4, CompressionType::Uncompressed}) {
+    SCOPED_TRACE(fmt::format("compressionType={}", compressionType));
+    const SerializerOptions options{
+        .version = SerializationVersion::kBlob,
+        .blobCompressionOptions = {
+            .compressionAcceptRatio = 2.0F,
+            .compressionType = compressionType,
+            .lz4MinCompressionSize = 0}};
+    const auto serialized = serialize(vec, type, options);
+    const char* pos = serialized.data();
+    ASSERT_EQ(
+        readSerializationHeader(pos, serialized.data() + serialized.size())
+            .blobCompression,
+        compressionType);
+
+    // Splits the blob inside its payload.
+    const auto mid = serialized.size() / 2;
+    auto chainedBuf = folly::IOBuf::copyBuffer(serialized.data(), mid);
+    chainedBuf->appendToChain(
+        folly::IOBuf::copyBuffer(
+            serialized.data() + mid, serialized.size() - mid));
+
+    Projector projector(
+        getNimbleSchema(type, options), subfields, pool_.get(), {});
+    const auto projected = projector.project(*chainedBuf);
+    chainedBuf.reset();
+
+    auto result =
+        deserialize(toString(projected), projector.projectedSchema(), {});
+    ASSERT_EQ(result->size(), 3);
+    auto bCol = result->as<RowVector>()->childAt(0)->as<FlatVector<int64_t>>();
+    EXPECT_EQ(bCol->valueAt(0), 100);
+    EXPECT_EQ(bCol->valueAt(1), 200);
+    EXPECT_EQ(bCol->valueAt(2), 300);
+  }
+}
+
 // Test that chained IOBuf input works correctly.
-TEST_F(ProjectorTest, chainedIOBufInput) {
+TEST_P(ProjectorTest, chainedIOBufInput) {
   auto type = ROW({
       {"a", INTEGER()},
       {"b", BIGINT()},
@@ -4458,7 +5870,7 @@ TEST_F(ProjectorTest, chainedIOBufInput) {
           makeStringVector({"x", "y", "z"}),
       });
 
-  SerializerOptions serOpts{.version = SerializationVersion::kSerialization};
+  SerializerOptions serOpts{.version = GetParam()};
   auto serialized = serialize(vec, type, serOpts);
   auto inputSchema = getNimbleSchema(type, serOpts);
 
@@ -4476,8 +5888,7 @@ TEST_F(ProjectorTest, chainedIOBufInput) {
   auto outputSchema = projector.projectedSchema();
 
   auto projected = projector.project(*chainedBuf);
-  auto result =
-      deserialize(toString(projected), outputSchema, {.hasHeader = true});
+  auto result = deserialize(toString(projected), outputSchema, {});
   ASSERT_EQ(result->size(), 3);
 
   auto resultRow = result->as<RowVector>();
@@ -4487,20 +5898,20 @@ TEST_F(ProjectorTest, chainedIOBufInput) {
   EXPECT_EQ(bCol->valueAt(2), 300);
 
   // Verify projecting all columns from chained IOBuf still deserializes back.
-  // Byte-level equality with `serialized` no longer holds because input is
-  // kSerialization and output is kProjection (different version bytes).
+  // Byte-level equality with `serialized` no longer holds because the output
+  // is kProjection (a different version byte).
   auto allSubfields = makeSubfields({"a", "b", "c"});
   Projector allColumnsProjector(inputSchema, allSubfields, pool_.get(), {});
   auto allColumnsResult = allColumnsProjector.project(*chainedBuf);
-  auto allColumnsDeserialized = deserialize(
-      toString(allColumnsResult), outputSchema, {.hasHeader = true});
+  auto allColumnsDeserialized =
+      deserialize(toString(allColumnsResult), outputSchema, {});
   ASSERT_EQ(allColumnsDeserialized->size(), 3);
 }
 
 // Verifies inputStreamsSorted_ is true for non-FlatMap projections (stream
 // indices are naturally sorted in DFS order) and that the sorted fast path
 // produces correct results for both contiguous and chained IOBuf inputs.
-TEST_F(ProjectorTest, sortedStreamIndicesFastPath) {
+TEST_P(ProjectorTest, sortedStreamIndicesFastPath) {
   auto type = ROW({
       {"a", INTEGER()},
       {"b", BIGINT()},
@@ -4515,7 +5926,7 @@ TEST_F(ProjectorTest, sortedStreamIndicesFastPath) {
           makeStringVector({"x", "y", "z"}),
       });
 
-  SerializerOptions serOpts{.version = SerializationVersion::kSerialization};
+  SerializerOptions serOpts{.version = GetParam()};
   auto serialized = serialize(vec, type, serOpts);
   auto inputSchema = getNimbleSchema(type, serOpts);
 
@@ -4529,7 +5940,7 @@ TEST_F(ProjectorTest, sortedStreamIndicesFastPath) {
 
   auto outputSchema = projector.projectedSchema();
 
-  DeserializerOptions deserOpts{.hasHeader = true};
+  DeserializerOptions deserOpts{};
 
   // Test contiguous path.
   {
@@ -4572,7 +5983,7 @@ TEST_F(ProjectorTest, sortedStreamIndicesFastPath) {
 // Verifies inputStreamsSorted_ is false when multiple FlatMap columns cause
 // interleaved stream indices, and that the reorder path produces correct
 // results for both contiguous and chained IOBuf inputs.
-TEST_F(ProjectorTest, unsortedStreamIndicesReorderPath) {
+TEST_P(ProjectorTest, unsortedStreamIndicesReorderPath) {
   auto type = ROW({
       {"map_a", MAP(VARCHAR(), INTEGER())},
       {"map_b", MAP(VARCHAR(), BIGINT())},
@@ -4642,7 +6053,7 @@ TEST_F(ProjectorTest, unsortedStreamIndicesReorderPath) {
       pool_.get(), type, nullptr, numRows, std::vector<VectorPtr>{mapA, mapB});
 
   SerializerOptions serOpts{
-      .version = SerializationVersion::kSerialization,
+      .version = GetParam(),
       .flatMapColumns = {{"map_a", {}}, {"map_b", {}}},
   };
   auto [serialized, inputSchema] = serializeWithSchema(vec, type, serOpts);
@@ -4678,8 +6089,7 @@ TEST_F(ProjectorTest, unsortedStreamIndicesReorderPath) {
       projected = projector.project(std::string_view(serialized));
     }
 
-    auto result =
-        deserialize(toString(projected), outputSchema, {.hasHeader = true});
+    auto result = deserialize(toString(projected), outputSchema, {});
     ASSERT_EQ(result->size(), numRows);
     auto resultRow = result->as<RowVector>();
 
@@ -4720,7 +6130,7 @@ TEST_F(ProjectorTest, unsortedStreamIndicesReorderPath) {
 // Verifies that a single FlatMap column with sorted keys uses the sorted
 // fast path (keys are alphabetically sorted in projected schema, and file
 // order matches alphabetical order).
-TEST_F(ProjectorTest, singleFlatMapSortedFastPath) {
+TEST_P(ProjectorTest, singleFlatMapSortedFastPath) {
   auto type = ROW({
       {"id", BIGINT()},
       {"features", MAP(VARCHAR(), DOUBLE())},
@@ -4767,7 +6177,7 @@ TEST_F(ProjectorTest, singleFlatMapSortedFastPath) {
       pool_.get(), type, nullptr, numRows, std::vector<VectorPtr>{ids, mapVec});
 
   SerializerOptions serOpts{
-      .version = SerializationVersion::kSerialization,
+      .version = GetParam(),
       .flatMapColumns = {{"features", {}}},
   };
   auto [serialized, inputSchema] = serializeWithSchema(vec, type, serOpts);
@@ -4785,8 +6195,7 @@ TEST_F(ProjectorTest, singleFlatMapSortedFastPath) {
 
   auto outputSchema = projector.projectedSchema();
   auto projected = projector.project(std::string_view(serialized));
-  auto result =
-      deserialize(toString(projected), outputSchema, {.hasHeader = true});
+  auto result = deserialize(toString(projected), outputSchema, {});
   ASSERT_EQ(result->size(), numRows);
 
   auto resultRow = result->as<RowVector>();
@@ -4801,7 +6210,7 @@ TEST_F(ProjectorTest, singleFlatMapSortedFastPath) {
 }
 
 // Verifies that projected output does not compress stream sizes in the trailer.
-TEST_F(ProjectorTest, projectedTrailerNoCompression) {
+TEST_P(ProjectorTest, projectedTrailerNoCompression) {
   // Create a row with many columns to produce a large stream sizes trailer.
   std::vector<std::string> names;
   std::vector<VectorPtr> children;
@@ -4814,7 +6223,7 @@ TEST_F(ProjectorTest, projectedTrailerNoCompression) {
   auto vec = makeSimpleRowVector(names, children);
 
   // Serialize with kLegacyCompact.
-  SerializerOptions serOpts{.version = SerializationVersion::kSerialization};
+  SerializerOptions serOpts{.version = GetParam()};
   auto serialized = serialize(vec, type, serOpts);
   auto inputSchema = getNimbleSchema(type, serOpts);
 
@@ -4867,6 +6276,9 @@ TEST_F(ProjectorTest, fuzzMixedVersionProjection) {
       {.version = SerializationVersion::kSerialization,
        .streamIndicesEncodingType = EncodingType::FixedBitWidth,
        .streamSizesEncodingType = EncodingType::Varint},
+      {.version = SerializationVersion::kBlob},
+      {.version = SerializationVersion::kBlob,
+       .blobCompressionOptions = {.compressionType = CompressionType::Zstd}},
   };
 
   // Output projection versions.
@@ -4941,8 +6353,7 @@ TEST_F(ProjectorTest, fuzzMixedVersionProjection) {
       projectedSVs.push_back(buf);
     }
 
-    Deserializer deserializer(
-        outputSchema, pool_.get(), DeserializerOptions{.hasHeader = true});
+    Deserializer deserializer(outputSchema, pool_.get(), DeserializerOptions{});
     VectorPtr output;
     deserializer.deserialize(projectedSVs, output);
 
@@ -4954,5 +6365,13 @@ TEST_F(ProjectorTest, fuzzMixedVersionProjection) {
     }
   }
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    WriterVersions,
+    ProjectorTest,
+    ::testing::Values(
+        SerializationVersion::kSerialization,
+        SerializationVersion::kBlob),
+    [](const auto& info) { return toString(info.param); });
 
 } // namespace facebook::nimble::serde

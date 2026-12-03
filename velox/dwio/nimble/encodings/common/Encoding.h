@@ -15,9 +15,9 @@
  */
 #pragma once
 
+#include "velox/buffer/Buffer.h"
 #include "velox/buffer/BufferPool.h"
 #include "velox/common/base/BitUtil.h"
-#include "velox/common/base/SimdUtil.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/common/ColumnVisitors.h"
 #include "velox/dwio/common/DecoderUtil.h"
@@ -28,9 +28,13 @@
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/common/EncodingType.h"
 
+#include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
 /// The Encoding class defines an interface for interacting with encodings
 /// (aka vectors, aka arrays) of encoded data. The API is tailored for
@@ -73,8 +77,24 @@ struct DecodingStats;
 
 namespace facebook::nimble {
 
+class DecodedStringBuffers;
 class EncodingBufferPool;
 class SharedDictionaryAlphabet;
+
+/// Writer-provided input for shared dictionary value-stream encoding.
+/// E.g. the values ["b", "c", "a"] against the dictionary ["a", "b"] are
+/// {.indices = [1, 0], .inDictionary = [true, false, true]}, and the writer
+/// stores "c" inline as an exception.
+struct SharedDictionaryEncodingInput {
+  /// One dictionary index for each non-null input value the dictionary
+  /// holds, in value order. That is every value, unless inDictionary is
+  /// non-empty.
+  std::span<const uint32_t> indices;
+  /// One flag per non-null input value, true for a value the dictionary
+  /// holds. Empty when the dictionary holds every value. A pruned dictionary
+  /// misses the rest, and the encoding stores them as exceptions.
+  std::span<const bool> inDictionary{};
+};
 
 template <typename T, typename Filter, typename ExtractValues, bool kIsDense>
 using DecoderVisitor =
@@ -105,6 +125,14 @@ struct ReadWithVisitorParams {
   // Number of rows scanned so far.  Contains rows scanned in previous chunks
   // during this read call as well.
   vector_size_t numScanned;
+
+  // When true, DictionaryEncoding uses a fused DictionaryColumnVisitor
+  // instead of the two-pass DictionaryIndicesHook fallback.
+  bool dictionaryAwareReads{false};
+
+  // When true, encodings use the scan fast path instead of the
+  // per-row slow path.
+  bool scanFastPath{false};
 };
 
 class Encoding {
@@ -150,12 +178,65 @@ class Encoding {
 
     /// When true, FOR-family payloads use the exact required bit width. When
     /// false, FixedBitWidth and PFOR round to byte or bucket boundaries.
+    /// FixedBitWidth chunks that take typed lanes (see fixedBitWidthTypedLanes)
+    /// use the byte-rounded width either way.
     bool fixedBitWidthUseExactBits{false};
 
-    /// EXPERIMENTATION: Allows ALP to participate in nested floating-point
-    /// encoding selection. False by default; do not enable for production
-    /// until ALP is production-ready.
-    bool allowNestedAlpSelection{false};
+    /// When true, DictionaryEncoding orders an integer alphabet by physical
+    /// value instead of by first occurrence. A sorted alphabet ascends, so it
+    /// can be stored with encodings that need ascending input, such as
+    /// DeltaBlock and EliasFano, which store a gap per value instead of the
+    /// full value width. Only the writer reads this option: a reader looks
+    /// indices up in the stored alphabet whatever its order.
+    bool sortDictionaryAlphabet{false};
+
+    /// When true, FixedBitWidthEncoding stores eligible integer chunks as
+    /// typed lanes: values in whole 16-, 32- or type-width lanes, handed to
+    /// compression with a typed DataType instead of Undefined, so typed
+    /// compressors see integers rather than a bit-packed blob. A chunk is
+    /// eligible when it is encoded with an integer type, its bit width rounded
+    /// up to whole bytes is at least 16 (fixedBitWidthUseExactBits does not
+    /// apply to lanes), it has at least
+    /// fixedBitWidthTypedLanesMinValues values and its compression policy's
+    /// compressor reads the payload's DataType (Managed Compression or OpenZL,
+    /// see FixedBitWidthTypedLanes::compressorDataTypeAware()). Readers need no
+    /// option. See FixedBitWidthEncoding.
+    bool fixedBitWidthTypedLanes{false};
+
+    /// Minimum number of values in a chunk for fixedBitWidthTypedLanes.
+    // TODO: Replace this value-count floor with a stream-size threshold in
+    // bytes, so the floor tracks payload size rather than row count.
+    uint64_t fixedBitWidthTypedLanesMinValues{256};
+
+    /// MetaInternal compression level for FixedBitWidth chunks that take typed
+    /// lanes, in place of the compression policy's level. Bit-packed chunks,
+    /// other encodings and other compressors are unaffected. Unset (the
+    /// default) changes nothing. Levels must be in [1, 9]; the writer checks.
+    std::optional<int32_t> fixedBitWidthTypedLanesOpenzlLevel{};
+
+    /// EXPERIMENTATION: Lets SubIntSplit zigzag-delta the stream before
+    /// splitting it into bit ranges, keeping whichever form encodes smaller.
+    ///
+    /// A monotone counter's low bits are maximally random viewed absolutely
+    /// but nearly constant viewed as deltas, so no per-bit-range encoding can
+    /// compress them while the delta form is trivial. This mirrors OpenZL,
+    /// where ZL_NODE_DELTA_INT feeds a downstream graph rather than acting as
+    /// a leaf codec. The zigzag step keeps decreasing runs from wrapping to
+    /// huge unsigned values.
+    ///
+    /// Delta-encoded streams can only be read sequentially from row 0, so
+    /// skip() and readWithVisitor() reject them. Do not enable for production
+    /// until restatement points are added.
+    bool subIntSplitDeltaPreTransform{false};
+
+    /// Reversed estimates a stream only when its values descend between
+    /// adjacent rows more than this many times as often as they ascend. Each
+    /// ascending pair starts a new partition in the reversed values, so
+    /// Reversed rarely shrinks a stream that ascends often. The default of 1
+    /// estimates every stream that descends more often than it ascends. A
+    /// larger ratio skips more streams, saving the copy and the nested
+    /// estimates on each. Only the writer reads this option.
+    double reversedMinDescendingRatio{1.0};
 
     /// Per-column decoding statistics for timing decompression.
     velox::dwio::common::DecodingStats* decodingStats = nullptr;
@@ -173,6 +254,55 @@ class Encoding {
     /// FSST is kept only when its final encoded size is at most this fraction
     /// of the original string bytes.
     double fsstCompressionTargetRatio = 0.6;
+
+    /// Reuses decoded FSST strings whose compressed payload repeats within one
+    /// materialize() or readWithVisitor() call. The cache is never shared
+    /// across calls or FSST encodings because payload bytes are meaningful only
+    /// with the symbol table that encoded them.
+    bool enableFsstDecodeCache{false};
+
+    /// Maximum number of distinct FSST payloads retained by one decode call.
+    uint32_t fsstMaxDecodeCacheEntries{256};
+
+    /// Whether repeated FSST strings can be cached with these options.
+    bool fsstDecodeCacheEnabled() const {
+      return enableFsstDecodeCache && fsstMaxDecodeCacheEntries != 0;
+    }
+
+    /// Makes an encoding view build and keep the structures that make many
+    /// reads cheap, such as offsets, bitmaps and decoded chunks, when it is
+    /// created. Set it for a view that serves many reads, such as a scan or a
+    /// binary search. When unset, the view builds only what one read needs and
+    /// derives the rest for each read, which suits a view that serves a few
+    /// reads and costs more per read. Both settings return the same values, and
+    /// reads stay thread safe. Other encodings ignore it.
+    bool cacheEncodingView{false};
+
+    /// Gives the views created with these options buffers that they share to
+    /// decode strings into, such as the views of the chunks of one stream.
+    /// Their strings then lie in a few buffers instead of at least one for
+    /// each view, so that a caller that keeps the strings it reads by holding
+    /// their buffers, instead of copying them, holds and frees fewer buffers.
+    /// The views do not own it: the caller keeps it alive while the views
+    /// exist. It is not thread-safe, so the caller must not read the views
+    /// that share it at once. The buffers it gives out stay valid while a
+    /// caller holds them. When null, each view decodes into buffers of its
+    /// own. FSST views, cached or not, decode into them the rows of a read
+    /// given an addStringBuffer that they decode for that read alone, and
+    /// cached FSST views also the chunks of rows that they cache. Other
+    /// encodings ignore it.
+    DecodedStringBuffers* decodedStringBuffers{nullptr};
+
+    /// Points to the buffer that holds the bytes that the views created with
+    /// these options read, such as the stream or the decompressed chunk that
+    /// an encoding lies in. A view whose string values point into those bytes
+    /// passes the buffer to the addStringBuffer of its reads, so that a caller
+    /// that holds it keeps the values valid. The views do not own it: the
+    /// caller keeps it alive while the views exist. When null, such a view
+    /// copies its values for those reads instead. A view creates the views of
+    /// its nested encodings, which lie in the same bytes, with the same
+    /// buffer. Other encodings ignore it.
+    velox::Buffer* inputStringBuffer{nullptr};
   };
 
   static constexpr int kEncodingTypeOffset =
@@ -213,6 +343,16 @@ class Encoding {
 
   /// Resets the internal state (e.g. row pointer) to newly constructed form.
   virtual void reset() = 0;
+
+  /// Rebinds this encoding to `data`, another serialized encoding read with
+  /// the construction options, and rewinds it as reset() does, reusing the
+  /// decoder objects and buffers it can. Nested encodings that do not match
+  /// are rebuilt. Returns false, leaving the encoding bound to its segment,
+  /// when `data` has another encoding or data type or the encoding does not
+  /// support rebinding. On success `data` must outlive the reads.
+  bool rebind(
+      std::string_view data,
+      const std::function<void*(uint32_t)>& stringBufferFactory);
 
   /// Advances the row pointer N rows. Note that we don't provide a 'backwards'
   /// iterator; if you need to move your row pointer back, reset() and skip().
@@ -268,6 +408,11 @@ class Encoding {
     NIMBLE_NOT_IMPLEMENTED(typeid(*this).name());
   }
 
+  /// Reads the nulls of the next |rowCount| rows into |nulls|, starting at bit
+  /// |begin|, and skips their values without decoding them. Only called by
+  /// nulls-only reads (ChunkedDecoder::nextNulls).
+  virtual void readNulls(uint32_t rowCount, uint64_t* nulls, int begin);
+
   /// Whether this encoding is nullable, i.e. contains any nulls. This property
   /// modifies how engines need to interpret many of the function results, and a
   /// number of functions are only callable if isNullable() returns true.
@@ -317,6 +462,22 @@ class Encoding {
   virtual std::string debugString(int offset = 0) const;
 
  protected:
+  // Re-reads the encoding-specific part of `data` for rebind(), which has
+  // already checked and read its prefix; returns false, before reading `data`,
+  // when the encoding does not support rebinding.
+  virtual bool rebindImpl(
+      std::string_view /*data*/,
+      const std::function<void*(uint32_t)>& /*stringBufferFactory*/) {
+    return false;
+  }
+
+  // `child` rebound to `data`, or a new encoding of `data` when it does not
+  // rebind.
+  std::unique_ptr<Encoding> rebindChild(
+      std::string_view data,
+      const std::function<void*(uint32_t)>& stringBufferFactory,
+      std::unique_ptr<Encoding> child);
+
   static void serializePrefix(
       EncodingType encodingType,
       DataType dataType,
@@ -381,12 +542,14 @@ class Encoding {
   }
 
   velox::memory::MemoryPool* const pool_;
-  const std::string_view data_;
   const EncodingType encodingType_;
   const Options options_;
   const DataType dataType_;
-  const uint32_t rowCount_;
-  const uint32_t prefixSize_;
+  // data_, rowCount_ and prefixSize_ are not const: rebind() points them at
+  // the next segment.
+  std::string_view data_;
+  uint32_t rowCount_;
+  uint32_t prefixSize_;
 };
 
 // The TypedEncoding<physicalType> class exposes the same interface as the base
@@ -633,12 +796,17 @@ void readSparseMaterializedIndices(
   visitor.setRowIndex(visitor.numRows());
 }
 
-template <typename DecoderVisitor, typename Skip, typename F>
+template <
+    typename DecoderVisitor,
+    typename Skip,
+    typename F,
+    typename Process = std::nullptr_t>
 void readWithVisitorSlow(
     DecoderVisitor& visitor,
     const ReadWithVisitorParams& params,
     Skip skip,
-    F decodeOne) {
+    F decodeOne,
+    Process process = nullptr) {
   using T = typename DecoderVisitor::DataType;
   constexpr bool kExtractToReader = std::is_same_v<
       typename DecoderVisitor::Extract,
@@ -673,7 +841,11 @@ void readWithVisitorSlow(
         visitor.processNull(atEnd);
       }
     } else {
-      visitor.process(castFromPhysicalType<T>(decodeOne()), atEnd);
+      if constexpr (std::is_null_pointer_v<Process>) {
+        visitor.process(castFromPhysicalType<T>(decodeOne()), atEnd);
+      } else {
+        process(decodeOne(), atEnd);
+      }
     }
   }
 }
@@ -701,8 +873,10 @@ void readWithVisitorFast(
   const auto numNonNullsSoFar =
       velox::bits::countNonNulls(nulls, 0, params.numScanned);
   if constexpr (V::dense) {
-    NIMBLE_DCHECK(
-        !visitor.reader().hasNulls() || visitor.reader().returnReaderNulls());
+    if constexpr (kOutputNulls) {
+      NIMBLE_DCHECK(
+          !visitor.reader().hasNulls() || visitor.reader().returnReaderNulls());
+    }
     outerRows.resize(numRows);
     auto numNonNulls = velox::simd::indicesOfSetBits(
         nulls, visitor.rowIndex(), visitor.numRows(), outerRows.data());
@@ -791,6 +965,51 @@ void readWithVisitorFast(
   }
 }
 
+// Post-decode fast path: filters decoded values and routes them to the output.
+//
+// Non-hook paths (ExtractToReader / DropValues):
+//   - Redirects 'values' to the reader's rawValues buffer.
+//   - With filter: SIMD-tests values, compacts passing values and rows.
+//   - Without filter: all rows pass.
+//   - Advances numValues via addNumValues.
+//
+// Hook paths (ExtractToHook / ExtractToGenericHook):
+//   - 'values' stays as the caller's staging buffer (not rawValues).
+//   - Forwards decoded values to hook.addValues().
+//   - Does NOT call addNumValues (hook manages its own output).
+template <bool kScatter, typename T, typename V>
+void applyFixedWidthRun(
+    V& visitor,
+    const vector_size_t* selectedRows,
+    vector_size_t numSelected,
+    const vector_size_t* scatterRows,
+    T* values,
+    vector_size_t numRows) {
+  if constexpr (!V::kHasHook) {
+    values = reinterpret_cast<T*>(visitor.reader().rawValues());
+  }
+  auto numValues = visitor.reader().numValues();
+  int32_t* filterHits = nullptr;
+  if constexpr (V::kHasFilter) {
+    filterHits = visitor.outputRows(numSelected) - numValues;
+  }
+  velox::dwio::common::
+      processFixedWidthRun<T, V::kFilterOnly, kScatter, V::dense>(
+          velox::RowSet(selectedRows, numSelected),
+          0,
+          numSelected,
+          scatterRows,
+          values,
+          filterHits,
+          numValues,
+          visitor.filter(),
+          visitor.hook());
+  if constexpr (!V::kHasHook) {
+    visitor.addNumValues(
+        V::kHasFilter ? numValues - visitor.reader().numValues() : numRows);
+  }
+}
+
 // DataType is the type of DecoderVisitor::DataType.  The corresponding
 // ValueType is the type we store in values buffer of selective column reader.
 template <typename DataType>
@@ -818,6 +1037,41 @@ T* mutableValues(const V& visitor, vector_size_t size) {
         visitor.reader().numValues();
   }
   return values;
+}
+
+// Returns whether a hook explicitly opts in to the encoding bulk fast path.
+template <typename Hook>
+constexpr bool hookAllowsBulkFastPath() {
+  if constexpr (requires { Hook::kBulkFastPath; }) {
+    return Hook::kBulkFastPath;
+  }
+  return false;
+}
+
+// Returns whether visitor 'V' takes the encoding bulk fast path while
+// ReadWithVisitorParams::scanFastPath is off: reads that extract into the
+// reader, and hooks without a filter that opt in through kBulkFastPath.
+template <typename V>
+constexpr bool bulkFastPathByDefault() {
+  return std::is_same_v<
+             typename V::Extract,
+             velox::dwio::common::ExtractToReader> ||
+      (V::kHasHook && !V::kHasFilter &&
+       hookAllowsBulkFastPath<typename V::HookType>());
+}
+
+// Returns whether DictionaryColumnVisitor's bulk read supports value type 'T'
+// and visitor 'V'. These limits belong to the shared visitor, so DWRF and
+// Parquet bulk dictionary reads have them too. Returns true only when both of
+// these hold:
+//   - T is a 2-, 4- or 8-byte numeric type. The visitor has no dictionary index
+//     type for 1-byte values, and strings use StringDictionaryColumnVisitor.
+//   - V's filter is deterministic. The visitor caches one verdict per
+//     dictionary value.
+template <typename T, typename V>
+constexpr bool dictionaryColumnVisitorSupported() {
+  return isNumericType<T>() && sizeof(T) >= sizeof(int16_t) &&
+      V::FilterType::deterministic;
 }
 
 } // namespace detail

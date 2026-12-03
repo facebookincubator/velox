@@ -15,8 +15,10 @@
  */
 
 #include "velox/experimental/torchwave/WaveGraph.h"
+#include "velox/experimental/torchwave/AllocGroup.h"
 #include "velox/experimental/torchwave/Compile.h"
 #include "velox/experimental/torchwave/CompiledOp.h"
+#include "velox/experimental/torchwave/DeviceSymbols.h"
 #include "velox/experimental/torchwave/Executor.h"
 #include "velox/experimental/torchwave/GraphOptimizer.h"
 #include "velox/experimental/torchwave/ParallelExpr.h"
@@ -204,6 +206,12 @@ std::unique_ptr<WaveGraph> WaveGraph::optimizeOnly(
   SCOPE_EXIT {
     waveGraph() = prevWaveGraph;
   };
+  if (WaveConfig::get().reinplaceScatters) {
+    reinplaceScatterChains(graph, *wg);
+  }
+  if (WaveConfig::get().recognizeDisjointCopies) {
+    rewriteDisjointCopies(graph, *wg);
+  }
   wg->normalizeAndAnnotateGraph();
   for (auto* v : graph.values()) {
     wg->idToValue_[v->id()] = v;
@@ -211,6 +219,28 @@ std::unique_ptr<WaveGraph> WaveGraph::optimizeOnly(
   wg->optimizer_ = std::make_unique<Optimizer>(*wg);
   wg->optimizer_->optimizeGraph(wg->graph_);
   return wg;
+}
+
+namespace {
+std::vector<GraphPass>& graphPasses() {
+  static std::vector<GraphPass> passes;
+  return passes;
+}
+} // namespace
+
+void registerGraphPass(GraphPass pass) {
+  graphPasses().push_back(std::move(pass));
+}
+
+namespace {
+std::vector<GraphPass>& decomposedGraphPasses() {
+  static std::vector<GraphPass> passes;
+  return passes;
+}
+} // namespace
+
+void registerDecomposedGraphPass(GraphPass pass) {
+  decomposedGraphPasses().push_back(std::move(pass));
 }
 
 WaveGraph::WaveGraph(ModelContext* modelContext)
@@ -227,6 +257,15 @@ WaveGraph::WaveGraph(ModelContext* modelContext)
 
   initValueTypes(*graph_, types_, metaStorage_);
 
+  if (WaveConfig::get().reinplaceScatters) {
+    reinplaceScatterChains(*graph_, *this);
+  }
+  if (WaveConfig::get().recognizeDisjointCopies) {
+    rewriteDisjointCopies(*graph_, *this);
+  }
+  for (const auto& pass : graphPasses()) {
+    pass(*graph_, *this);
+  }
   normalizeAndAnnotateGraph();
   for (auto* v : graph_->values()) {
     idToValue_[v->id()] = v;
@@ -251,6 +290,15 @@ WaveGraph::WaveGraph(ModelContext* modelContext)
   // duplicateMetadataOps below, which deliberately inserts duplicates this
   // would undo.
   commonSubexpressions(*graph_, types_);
+
+  // Then split list-producing ops into per-tensor nodes, which is what makes
+  // each column visible to the partitioner as its own cost.
+  if (WaveConfig::get().decomposeLists) {
+    decomposeListOps(*graph_, *this);
+  }
+  for (const auto& pass : decomposedGraphPasses()) {
+    pass(*graph_, *this);
+  }
 
   // Last of the pre-partition passes: the clone CSE above merges equal values,
   // which would undo the duplicates this inserts.
@@ -323,8 +371,15 @@ WaveGraph::WaveGraph(ModelContext* modelContext)
     }
     auto* ck = inv->kernel();
     ck->warmup();
-    auto info = ck->kernelInfo();
-    LOG(INFO) << "Kernel " << ck->entryPoint() << ": " << info.toString();
+    for (int32_t entry = 0; entry < ck->numEntries(); ++entry) {
+      LOG(INFO) << "Kernel " << ck->entryInfoString(entry);
+    }
+    // With configPerOp, the same numbers for each op on its own. Waiting here
+    // rather than at construction keeps the per-op compiles overlapped with the
+    // composites'.
+    for (const auto& [entryPoint, opInfo] : ck->perOpKernelInfo()) {
+      LOG(INFO) << "Kernel " << entryPoint << ": " << opInfo.toString();
+    }
   }
 
   // Build standaloneIndices_ by walking all launches across all compiled nodes.
@@ -372,24 +427,78 @@ WaveGraph::WaveGraph(ModelContext* modelContext)
   }
   standaloneStats_.resize(standaloneIndices_.size());
 
+  // The grouping is a function of the compiled grids alone, so it is settled
+  // here rather than on the first execution. What it decides is expressed in
+  // (node, step) pairs of those grids, and the concat pass reads those
+  // decisions back while a concat's kernel is generated -- which has already
+  // happened by the time any execution starts. Left as ensureAllocGroupPlans
+  // rather than a bare call so the first execution still builds the plan for a
+  // graph compiled before the mode was turned on.
+  if (allocGroupEnabled()) {
+    ensureAllocGroupPlans([&] { installGraphAllocGroupPlans(*this, types_); });
+  }
+
+  // Values the rewrites and the kernel variants made after the constraint
+  // pass have no rank; the device path needs one for each value it sizes.
+  const auto noRank = optimizer_->fillMissingRanks();
+  LOG_IF(INFO, noRank > 0) << noRank << " tensor values have no rank";
   optimizer_.reset();
 }
 
 WaveGraph::~WaveGraph() = default;
 
-std::unique_ptr<ExecutionState> WaveGraph::getState() {
+std::unique_ptr<ExecutionState> WaveGraph::getState(
+    bool deviceSymbols,
+    int64_t generation) {
   std::lock_guard<std::mutex> lock(statePoolMutex_);
-  if (!statePool_.empty()) {
-    auto state = std::move(statePool_.back());
-    statePool_.pop_back();
-    return state;
+  if (deviceSymbols) {
+    std::erase_if(statePool_, [&](const auto& state) {
+      return state->deviceSymbolsMode && state->symbolGeneration != generation;
+    });
   }
-  return std::make_unique<ExecutionState>();
+  for (auto it = statePool_.rbegin(); it != statePool_.rend(); ++it) {
+    if ((*it)->deviceSymbolsMode == deviceSymbols) {
+      auto state = std::move(*it);
+      statePool_.erase(std::next(it).base());
+      return state;
+    }
+  }
+  auto state = std::make_unique<ExecutionState>();
+  state->deviceSymbolsMode = deviceSymbols;
+  state->symbolGeneration = generation;
+  return state;
+}
+
+DeviceSymbols* WaveGraph::deviceSymbols() {
+  folly::call_once(deviceSymbolsOnce_, [&] {
+    if (modelContext_ != nullptr && modelContext_->symShapes != nullptr) {
+      deviceSymbols_ =
+          std::make_shared<DeviceSymbols>(modelContext_->symShapes, *this);
+    }
+  });
+  return deviceSymbols_.get();
 }
 
 void WaveGraph::returnState(std::unique_ptr<ExecutionState> state) {
   std::lock_guard<std::mutex> lock(statePoolMutex_);
   statePool_.push_back(std::move(state));
+}
+
+std::vector<int64_t> WaveGraph::lastValueSizes(nativert::ValueId id) {
+  std::lock_guard<std::mutex> lock(statePoolMutex_);
+  if (statePool_.empty()) {
+    return {};
+  }
+  const auto& state = *statePool_.back();
+  if (id < 0 || static_cast<size_t>(id) >= state.valueEntries.size()) {
+    return {};
+  }
+  const auto& entry = state.valueEntries[id];
+  if (entry.generation != state.tableGeneration ||
+      entry.kind != ValueEntry::kTensor) {
+    return {};
+  }
+  return std::vector<int64_t>(entry.t.dims, entry.t.dims + entry.t.rank);
 }
 
 void WaveGraph::normalizeAndAnnotateGraph() {
@@ -420,23 +529,6 @@ void WaveGraph::normalizeAndAnnotateGraph() {
     // Runs after the defaults above, since 'dim' is usually one of them.
     if (md && md->normalizeDimAttr) {
       normalizeDimAttribute(node, types_);
-    }
-
-    if (md && md->makeMultiKernelVariant) {
-      auto* lastNode = md->makeMultiKernelVariant(&node, this);
-      auto inputs = inputValues(&node);
-      std::vector<const nativert::TensorMeta*> inputTypes;
-      inputTypes.reserve(inputs.size());
-      for (const auto* value : inputs) {
-        auto id = value->id();
-        inputTypes.push_back(
-            id < static_cast<int>(types_.types.size()) ? types_.types[id]
-                                                       : nullptr);
-      }
-      multiKernelVariants_[&node] = Subgraph{
-          .root = lastNode,
-          .inputs = std::move(inputs),
-          .inputTypes = std::move(inputTypes)};
     }
   }
 }
@@ -496,7 +588,7 @@ nativert::Value* WaveGraph::newTensorValue(
   return value;
 }
 
-nativert::Value* WaveGraph::newScalarValue(
+nativert::Value* WaveGraph::newSharedScalarValue(
     nativert::Node* node,
     std::string_view name,
     c10::ScalarType dtype) {
@@ -523,6 +615,14 @@ nativert::Value* WaveGraph::newScalarValue(
     types_.constraints.resize(id + 1);
   }
   idToValue_[id] = value;
+  return value;
+}
+
+nativert::Value* WaveGraph::newScalarValue(
+    nativert::Node* node,
+    std::string_view name,
+    c10::ScalarType dtype) {
+  auto* value = newSharedScalarValue(node, name, dtype);
   createdValueDtypes_[value->id()] = dtype;
   return value;
 }
@@ -563,6 +663,12 @@ nativert::Value* WaveGraph::duplicateValue(ValueCP original) {
   nativert::Value* result;
   if (original->type().kind() == nativert::Type::Kind::Tensor) {
     result = newTensorValue(placeholderNode_, original->name(), dtype);
+    // A duplicate stands for its original: the same rank.
+    if (static_cast<size_t>(original->id()) < types_.constraints.size() &&
+        static_cast<size_t>(result->id()) < types_.constraints.size()) {
+      types_.constraints[result->id()].rank =
+          types_.constraints[original->id()].rank;
+    }
   } else {
     result = newScalarValue(placeholderNode_, original->name(), dtype);
   }
@@ -578,12 +684,16 @@ nativert::Value* newVariantTensorValue(
     nativert::Node* node,
     WaveGraph* waveGraph,
     std::string_view name,
-    c10::ScalarType dtype) {
+    c10::ScalarType dtype,
+    int8_t rank) {
   if (!waveGraph->currentVariantGraph()) {
-    return waveGraph->newTensorValue(node, name, dtype);
+    auto* value = waveGraph->newTensorValue(node, name, dtype);
+    waveGraph->types().constraints.at(value->id()).rank = rank;
+    return value;
   }
   auto* mainValue =
       waveGraph->newTensorValue(waveGraph->placeholderNode(), name, dtype);
+  waveGraph->types().constraints.at(mainValue->id()).rank = rank;
   auto* copy =
       node->addOutput(std::string(mainValue->name()), mainValue->type());
   copy->setId(mainValue->id());

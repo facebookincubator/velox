@@ -17,6 +17,8 @@
 #include "velox/exec/SortBuffer.h"
 #include <folly/system/HardwareConcurrency.h>
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <numeric>
 #include "velox/common/base/ConcurrentRuntimeStatWriter.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -25,7 +27,7 @@
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/type/Type.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
-#include "velox/vector/tests/utils/VectorTestBase.h"
+#include "velox/vector/tests/utils/VectorAssertions.h"
 
 using namespace facebook::velox::exec;
 using namespace facebook::velox::exec::test;
@@ -118,7 +120,7 @@ TEST_P(SortBufferTest, singleKey) {
   const RowVectorPtr data = makeRowVector(
       {makeFlatVector<int64_t>({1, 2, 3, 4, 5, 6, 8, 10, 12, 15}),
        makeFlatVector<int32_t>(
-           {17, 16, 15, 14, 13, 10, 8, 7, 4, 3}), // sorted column
+           {15, 17, 16, 13, 14, 10, 8, 7, 3, 4}), // sorted column
        makeFlatVector<int16_t>({1, 2, 3, 4, 5, 6, 8, 10, 12, 15}),
        makeFlatVector<float>(
            {1.1, 2.2, 3.3, 4.4, 5.5, 6.6, 7.7, 8.8, 9.9, 10.1}),
@@ -264,10 +266,143 @@ TEST_P(SortBufferTest, multipleKeys) {
   }
 }
 
-// TODO: enable it later with test utility to compare the sorted result.
-TEST_P(SortBufferTest, DISABLED_randomData) {
+TEST_P(SortBufferTest, presortedInput) {
+  // The rows take more than 256KB, so RowContainer stores them in both small
+  // and huge page allocations. Input order must hold across both.
+  constexpr vector_size_t kNumRows{10'000};
+  constexpr vector_size_t kBatchSize{1'000};
   struct {
-    RowTypePtr inputType;
+    std::string name;
+    // The sort keys, c4 and c1, of the row at each input position.
+    std::function<double(vector_size_t)> firstKey;
+    std::function<int32_t(vector_size_t)> secondKey;
+    bool firstAscending;
+    bool secondAscending;
+    bool presorted;
+
+    std::string debugString() const {
+      return fmt::format(
+          "{}, ascending: {}, {}, presorted: {}",
+          name,
+          firstAscending,
+          secondAscending,
+          presorted);
+    }
+  } testSettings[] = {
+      {"in order, ties in runs of 100",
+       [](auto position) { return position / 100; },
+       [](auto) { return 7; },
+       true,
+       true,
+       true},
+      {"in descending order, ties in runs of 100",
+       [](auto position) { return -(position / 100); },
+       [](auto) { return 7; },
+       false,
+       false,
+       true},
+      {"in order except the last row",
+       [](auto position) { return position == kNumRows - 1 ? -1 : position; },
+       [](auto) { return 7; },
+       true,
+       true,
+       false},
+      {"sorted runs of 2500 rows",
+       [](auto position) { return position % 2'500; },
+       [](auto) { return 7; },
+       true,
+       true,
+       false},
+      {"second key in descending order within ties",
+       [](auto position) { return position / 100; },
+       [](auto position) { return -(position % 100); },
+       true,
+       false,
+       true},
+      {"second key out of order within ties",
+       [](auto position) { return position / 100; },
+       [](auto position) { return -(position % 100); },
+       true,
+       true,
+       false},
+  };
+
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const std::vector<CompareFlags> compareFlags{
+        {true,
+         testData.firstAscending,
+         false,
+         CompareFlags::NullHandlingMode::kNullAsValue},
+        {true,
+         testData.secondAscending,
+         false,
+         CompareFlags::NullHandlingMode::kNullAsValue}};
+    auto sortBuffer = std::make_unique<SortBuffer>(
+        inputType_,
+        sortColumnIndices_,
+        compareFlags,
+        pool_.get(),
+        &nonReclaimableSection_,
+        prefixSortConfig_);
+    // c0 is the input position.
+    for (vector_size_t offset = 0; offset < kNumRows; offset += kBatchSize) {
+      const vector_size_t numRows = std::min(kBatchSize, kNumRows - offset);
+      sortBuffer->addInput(makeRowVector({
+          makeFlatVector<int64_t>(
+              numRows, [&](auto row) { return offset + row; }),
+          makeFlatVector<int32_t>(
+              numRows,
+              [&](auto row) { return testData.secondKey(offset + row); }),
+          makeFlatVector<int16_t>(numRows, [](auto) { return int16_t{0}; }),
+          makeFlatVector<float>(numRows, [](auto) { return 0.0f; }),
+          makeFlatVector<double>(
+              numRows,
+              [&](auto row) { return testData.firstKey(offset + row); }),
+          makeFlatVector<std::string>(
+              numRows, [](auto row) { return std::to_string(row); }),
+      }));
+    }
+    sortBuffer->noMoreInput();
+
+    std::vector<int64_t> positions;
+    // The sort keys, negated where descending, so that they are in ascending
+    // order when the rows are sorted.
+    std::vector<std::pair<double, int32_t>> keys;
+    while (auto output = sortBuffer->getOutput(300)) {
+      for (vector_size_t row = 0; row < output->size(); ++row) {
+        positions.push_back(
+            output->childAt(0)->asFlatVector<int64_t>()->valueAt(row));
+        const auto firstKey =
+            output->childAt(4)->asFlatVector<double>()->valueAt(row);
+        const auto secondKey =
+            output->childAt(1)->asFlatVector<int32_t>()->valueAt(row);
+        keys.emplace_back(
+            testData.firstAscending ? firstKey : -firstKey,
+            testData.secondAscending ? secondKey : -secondKey);
+      }
+    }
+    std::vector<int64_t> inputPositions(kNumRows);
+    std::iota(inputPositions.begin(), inputPositions.end(), 0);
+    const auto stats = statWriter_.runtimeStats();
+    if (testData.presorted) {
+      // Rows that tie stay in input order, since the sort is skipped.
+      ASSERT_EQ(positions, inputPositions);
+      ASSERT_EQ(
+          stats.at(std::string(SortBuffer::kNumPresortedRows)).sum, kNumRows);
+      ASSERT_EQ(stats.count(std::string(PrefixSort::kNumPrefixSortKeys)), 0);
+    } else {
+      ASSERT_TRUE(std::is_sorted(keys.begin(), keys.end()));
+      std::sort(positions.begin(), positions.end());
+      ASSERT_EQ(positions, inputPositions);
+      ASSERT_EQ(stats.count(std::string(SortBuffer::kNumPresortedRows)), 0);
+    }
+    statWriter_.clear();
+  }
+}
+
+TEST_P(SortBufferTest, randomData) {
+  struct {
     std::vector<column_index_t> sortColumnIndices;
     std::vector<CompareFlags> sortCompareFlags;
 
@@ -279,46 +414,24 @@ TEST_P(SortBufferTest, DISABLED_randomData) {
         sortCompareFlagsStr << sortCompareFlag.toString() << ";";
       }
       return fmt::format(
-          "inputType:{}, sortColumnIndices:{}, sortCompareFlags:{}",
-          inputType,
+          "sortColumnIndices:{}, sortCompareFlags:{}",
           sortColumnIndicesStr,
           sortCompareFlagsStr.str());
     }
   } testSettings[] = {
-      {ROW(
-           {{"c0", BIGINT()},
-            {"c1", INTEGER()},
-            {"c2", SMALLINT()},
-            {"c3", REAL()},
-            {"c4", DOUBLE()},
-            {"c5", VARCHAR()}}),
-       {2},
+      {{2},
        {{true, true, false, CompareFlags::NullHandlingMode::kNullAsValue}}},
-      {ROW(
-           {{"c0", BIGINT()},
-            {"c1", INTEGER()},
-            {"c2", SMALLINT()},
-            {"c3", REAL()},
-            {"c4", DOUBLE()},
-            {"c5", VARCHAR()}}),
-       {4, 1},
+      {{4, 1},
        {{true, true, false, CompareFlags::NullHandlingMode::kNullAsValue},
         {true, true, false, CompareFlags::NullHandlingMode::kNullAsValue}}},
-      {ROW(
-           {{"c0", BIGINT()},
-            {"c1", INTEGER()},
-            {"c2", SMALLINT()},
-            {"c3", REAL()},
-            {"c4", DOUBLE()},
-            {"c5", VARCHAR()}}),
-       {4, 1},
+      {{4, 1},
        {{true, true, false, CompareFlags::NullHandlingMode::kNullAsValue},
         {false, false, false, CompareFlags::NullHandlingMode::kNullAsValue}}}};
 
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());
     auto sortBuffer = std::make_unique<SortBuffer>(
-        testData.inputType,
+        inputType_,
         testData.sortColumnIndices,
         testData.sortCompareFlags,
         pool_.get(),
@@ -334,9 +447,32 @@ TEST_P(SortBufferTest, DISABLED_randomData) {
       inputVectors.push_back(input);
     }
     sortBuffer->noMoreInput();
+
+    std::vector<RowVectorPtr> outputs;
+    while (auto output = sortBuffer->getOutput(1'000)) {
+      outputs.push_back(output);
+    }
+
+    std::vector<std::string> orderBy;
+    for (size_t i = 0; i < testData.sortColumnIndices.size(); ++i) {
+      const auto& flags = testData.sortCompareFlags[i];
+      orderBy.push_back(
+          fmt::format(
+              "{} {} {}",
+              inputType_->nameOf(testData.sortColumnIndices[i]),
+              flags.ascending ? "ASC" : "DESC",
+              flags.nullsFirst ? "NULLS FIRST" : "NULLS LAST"));
+    }
+    createDuckDbTable(inputVectors);
+    velox::test::VectorAssertions::equalOrderedBy(
+        duckDbQueryRunner_.executeOrdered(
+            fmt::format(
+                "SELECT * FROM tmp ORDER BY {}", folly::join(", ", orderBy)),
+            inputType_),
+        inputType_,
+        outputs,
+        testData.sortColumnIndices);
     statWriter_.clear();
-    // todo: have a utility function buildExpectedSortResult and verify the
-    // sorting result for random data.
   }
 }
 

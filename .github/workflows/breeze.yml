@@ -46,7 +46,7 @@ jobs:
   ubuntu-debug:
     runs-on: ubuntu-22.04
     # prevent errors when forks ff their main branch
-    if: ${{ github.repository == 'facebookincubator/velox' }}
+    if: ${{ !github.event.repository.fork }}
     name: Ubuntu debug
     defaults:
       run:
@@ -60,7 +60,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
 
       - name: Install Dependencies
         run: |
@@ -124,7 +124,7 @@ jobs:
   ubuntu-gpu-relwithdebinfo:
     runs-on: 4-core-ubuntu-gpu-t4
     # prevent errors when forks ff their main branch
-    if: ${{ github.repository == 'facebookincubator/velox' }}
+    if: ${{ !github.event.repository.fork }}
     name: Ubuntu GPU debug
     env:
       CUDA_VERSION: '12.9'
@@ -140,7 +140,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
 
       - name: Install Dependencies
         run: |

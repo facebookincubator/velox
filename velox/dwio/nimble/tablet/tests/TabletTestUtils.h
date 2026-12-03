@@ -53,6 +53,14 @@ class TabletReaderTestHelper {
     return tabletReader_->stripeGroupsMetadata().size();
   }
 
+  /// Returns the metadata of each stripe of a stripe group with the locations
+  /// of 'streamIds', as the reader gives them to a cluster index.
+  std::vector<StripeMetadata> stripeMetadata(
+      uint32_t stripeGroupIndex,
+      std::span<const uint32_t> streamIds) const {
+    return tabletReader_->stripeMetadata(stripeGroupIndex, streamIds);
+  }
+
   /// Returns the number of cached stripe groups.
   size_t cachedStripeGroupCount() const {
     return tabletReader_->stripeGroupCache_.testingCacheCount();
@@ -84,6 +92,12 @@ class TabletReaderTestHelper {
   /// Returns true if the chunk stats group at the given index is cached.
   bool hasChunkStatsGroupCached(uint32_t groupIndex) const {
     return tabletReader_->chunkStatsCache_.hasCacheEntry(groupIndex);
+  }
+
+  /// Returns the compression type of the specified chunk stats group.
+  CompressionType chunkStatsGroupCompressionType(uint32_t groupIndex) const {
+    return tabletReader_->chunkStats_->groupMetadata(groupIndex)
+        .compressionType();
   }
 
   /// Returns true if the first chunk stats group is cached and it's the only

@@ -18,10 +18,10 @@
 #include <folly/init/Init.h>
 
 #include "velox/common/memory/Memory.h"
+#include "velox/dwio/nimble/common/OrderedRanges.h"
+#include "velox/dwio/nimble/common/SchemaReader.h"
 #include "velox/dwio/nimble/serializer/Deserializer.h"
 #include "velox/dwio/nimble/serializer/Serializer.h"
-#include "velox/dwio/nimble/velox/OrderedRanges.h"
-#include "velox/dwio/nimble/velox/SchemaReader.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/FlatVector.h"
 
@@ -90,7 +90,7 @@ void constructProjectedDeserializer(uint32_t iters) {
         state.schema,
         state.selectedSubfields,
         pool.get(),
-        DeserializerOptions{.hasHeader = true}};
+        DeserializerOptions{}};
     folly::doNotOptimizeAway(deserializer);
   }
 }
@@ -103,7 +103,7 @@ void constructAndDeserialize(uint32_t iters) {
         state.schema,
         state.selectedSubfields,
         pool.get(),
-        DeserializerOptions{.hasHeader = true}};
+        DeserializerOptions{}};
     velox::VectorPtr output;
     deserializer.deserialize(state.serialized, output);
     folly::doNotOptimizeAway(output);

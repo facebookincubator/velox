@@ -17,6 +17,7 @@
 #include "velox/experimental/torchwave/Registry.h"
 #include "velox/experimental/torchwave/CompiledOp.h"
 #include "velox/experimental/torchwave/Utils.h"
+#include "velox/experimental/torchwave/WaveConfig.h"
 
 #include <c10/util/StringUtil.h>
 
@@ -295,6 +296,11 @@ MetadataBuilder& MetadataBuilder::multiBlockReturnBarrier(bool val) {
   return *this;
 }
 
+MetadataBuilder& MetadataBuilder::rowReduction(RowReduction reduction) {
+  md_.rowReduction = std::move(reduction);
+  return *this;
+}
+
 MetadataBuilder& MetadataBuilder::scanOutputReturnBarrier(bool val) {
   md_.scanOutputReturnBarrier = val;
   return *this;
@@ -302,6 +308,18 @@ MetadataBuilder& MetadataBuilder::scanOutputReturnBarrier(bool val) {
 
 MetadataBuilder& MetadataBuilder::alwaysSingleBlock(bool val) {
   md_.alwaysSingleBlock = val;
+  return *this;
+}
+
+MetadataBuilder& MetadataBuilder::gridSizeSumsInputs(bool val) {
+  md_.gridSizeSumsInputs = val;
+  return *this;
+}
+
+MetadataBuilder& MetadataBuilder::gridCount(
+    SizeShortcut kind,
+    std::vector<OperandName> operands) {
+  md_.gridCount = Metadata::GridCount{kind, std::move(operands)};
   return *this;
 }
 
@@ -319,6 +337,12 @@ MetadataBuilder& MetadataBuilder::makeMultiKernelVariant(
 MetadataBuilder& MetadataBuilder::cgVariant(
     std::function<nativert::Node*(NodeCP, WaveGraph*)> func) {
   md_.cgVariant = std::move(func);
+  return *this;
+}
+
+MetadataBuilder& MetadataBuilder::decompose(
+    std::function<bool(NodeCP, WaveGraph&)> func) {
+  md_.decompose = std::move(func);
   return *this;
 }
 
@@ -468,6 +492,12 @@ MetadataBuilder& MetadataBuilder::specialForm(
   return *this;
 }
 
+MetadataBuilder& MetadataBuilder::generateTemplateArg(
+    std::function<std::string(NodeCP, CompileCtx*)> func) {
+  md_.generateTemplateArg = std::move(func);
+  return *this;
+}
+
 MetadataBuilder& MetadataBuilder::headerFile(std::string file) {
   md_.headerFile = std::move(file);
   return *this;
@@ -487,6 +517,37 @@ MetadataBuilder& MetadataBuilder::sharedDecls(
 MetadataBuilder& MetadataBuilder::dynamicSharedDecls(
     std::vector<std::pair<int32_t, std::string>> decls) {
   md_.dynamicSharedDecls = std::move(decls);
+  return *this;
+}
+
+MetadataBuilder& MetadataBuilder::dynamicSharedMemory(
+    std::function<int64_t(NodeCP, int32_t blockSize)> func) {
+  md_.dynamicSharedMemory = std::move(func);
+  return *this;
+}
+
+MetadataBuilder& MetadataBuilder::minBlocksPerSm(int32_t blocks) {
+  md_.minBlocksPerSm = blocks;
+  return *this;
+}
+
+MetadataBuilder& MetadataBuilder::sharedWithinNode(bool value) {
+  md_.sharedWithinNode = value;
+  return *this;
+}
+
+MetadataBuilder& MetadataBuilder::blockSize(int32_t threads) {
+  TORCH_CHECK(
+      threads > 0 && threads <= 1024 && (threads & (threads - 1)) == 0,
+      "block size must be a power of two up to 1024, got ",
+      threads);
+  md_.blockSize = [threads](NodeCP) { return threads; };
+  return *this;
+}
+
+MetadataBuilder& MetadataBuilder::blockSize(
+    std::function<int32_t(NodeCP)> func) {
+  md_.blockSize = std::move(func);
   return *this;
 }
 
@@ -573,6 +634,11 @@ MetadataBuilder& MetadataBuilder::hasBlockInfo(bool val) {
 
 MetadataBuilder& MetadataBuilder::hasOutputArg(bool val) {
   ensureElementwise().hasOutputArg = val;
+  return *this;
+}
+
+MetadataBuilder& MetadataBuilder::hasOwnOutputArg(bool val) {
+  ensureElementwise().hasOwnOutputArg = val;
   return *this;
 }
 

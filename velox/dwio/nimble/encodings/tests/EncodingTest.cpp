@@ -254,12 +254,6 @@ struct EncodingTypeTraits<nimble::RLEEncoding<T>> {
       nimble::EncodingType::RLE;
 };
 
-template <>
-struct EncodingTypeTraits<nimble::SparseBoolEncoding> {
-  static constexpr inline nimble::EncodingType encodingType =
-      nimble::EncodingType::SparseBool;
-};
-
 template <typename T>
 struct EncodingTypeTraits<nimble::TrivialEncoding<T>> {
   static constexpr inline nimble::EncodingType encodingType =
@@ -524,8 +518,19 @@ class EncodingTest : public ::testing::Test {
 
     nimble::Encoding::Options options{.useVarintRowCount = useVarint};
     auto encoded = C::encode(selection, physicalValues, *buffer_, options);
-    return std::make_unique<C>(
-        *this->pool_, encoded, stringBufferFactory, options);
+    // encode() may legitimately emit a different, cheaper encoding for some
+    // inputs (e.g. MainlyConstant falls back to Constant when every row is the
+    // common value, as slice() already does for an all-common range), so
+    // construct C only when that is what was actually written. Experimental
+    // encodings are not all registered with EncodingFactory, so the direct
+    // construction stays the default.
+    if (nimble::EncodingPrefix::encodingType(encoded) ==
+        EncodingTypeGetter<C>::value) {
+      return std::make_unique<C>(
+          *this->pool_, encoded, stringBufferFactory, options);
+    }
+    return nimble::EncodingFactory{options}.create(
+        *this->pool_, encoded, stringBufferFactory);
   }
 
   // Each unit test runs on randomized data this many times before
@@ -2213,8 +2218,15 @@ TYPED_TEST(
     materializeIndicesMainlyConstantDictionaryFuzz) {
   using T = TypeParam;
 
-  for (int run = 0; run < 20; ++run) {
-    auto seed = folly::Random::rand32();
+  // Seeds that previously triggered a failure are replayed first as fixed
+  // regressions; afterwards a single random seed is drawn per process. Drive
+  // repetition with `--stress-runs N`, never an in-process loop.
+  //   - 1946294065: the generator's intended common value (42 of 86 rows)
+  //     came out less frequent than the other value (44), so the encoding
+  //     made the other value its common one.
+  static constexpr std::array<uint32_t, 1> kRegressionSeeds{1946294065u};
+
+  auto runOneSeed = [this](uint32_t seed) {
     std::mt19937 rng(seed);
     const auto numRows = 50 + rng() % 500;
     const auto cardinality = 2 + rng() % 50;
@@ -2256,11 +2268,15 @@ TYPED_TEST(
       }
     }
 
-    SCOPED_TRACE(fmt::format("run={} seed={} numRows={}", run, seed, numRows));
+    SCOPED_TRACE(fmt::format("seed={} numRows={}", seed, numRows));
 
     auto encoding = this->encodeMainlyConstantDictionary(data);
     ASSERT_TRUE(encoding->dictionaryEnabled());
     const uint32_t commonValueIndex = encoding->dictionarySize() - 1;
+    // The encoding's common value is the most frequent value, which the draw
+    // above does not guarantee is the one it favored.
+    const T encodedCommonValue =
+        *static_cast<const T*>(encoding->dictionaryEntry(commonValueIndex));
 
     nimble::Vector<uint32_t> indices{
         this->pool_.get(), static_cast<uint32_t>(numRows)};
@@ -2273,11 +2289,16 @@ TYPED_TEST(
       EXPECT_EQ(*entry, data[i]) << "row=" << i;
 
       // Common-value rows must map to the last alphabet entry.
-      if (data[i] == commonValue) {
+      if (data[i] == encodedCommonValue) {
         EXPECT_EQ(indices[i], commonValueIndex) << "row=" << i;
       }
     }
+  };
+
+  for (const uint32_t seed : kRegressionSeeds) {
+    runOneSeed(seed);
   }
+  runOneSeed(folly::Random::rand32());
 }
 
 TYPED_TEST(DictionaryApiTypedTest, rleDictionaryBasics) {

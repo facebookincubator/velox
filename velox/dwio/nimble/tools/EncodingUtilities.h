@@ -19,9 +19,9 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "velox/dwio/nimble/common/ChunkedStream.h"
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
-#include "velox/dwio/nimble/velox/ChunkedStream.h"
 
 namespace facebook::nimble::tools {
 
@@ -48,6 +48,15 @@ void traverseEncodings(
         std::unordered_map<
             EncodingPropertyType,
             EncodingProperty> /* properties */)> visitor);
+
+/// Visits each stored SharedDictionary child in format order, skipping omitted
+/// children. Supplies the child bytes, index and name so callers can recurse
+/// with their own encoding-property visitor.
+void traverseSharedDictionaryChildren(
+    std::string_view stream,
+    bool useVarintRowCount,
+    const std::function<void(std::string_view, uint32_t, const std::string&)>&
+        visitor);
 
 std::string getStreamInputLabel(nimble::ChunkedStream& stream);
 std::string getEncodingLabel(std::string_view stream);

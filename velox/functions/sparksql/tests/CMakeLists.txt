@@ -26,6 +26,7 @@ add_executable(
   ArraySortTest.cpp
   ArrayShuffleTest.cpp
   ArrayUnionTest.cpp
+  ArraysOverlapTest.cpp
   ArgTypesGeneratorTest.cpp
   AssertNotNullTest.cpp
   AtLeastNNonNullsTest.cpp
@@ -34,6 +35,7 @@ add_executable(
   CharTypeWriteSideCheckTest.cpp
   ComparisonsTest.cpp
   ConcatWsTest.cpp
+  ConvertTimezoneTest.cpp
   DateTimeFunctionsTest.cpp
   DecimalArithmeticTest.cpp
   DecimalCompareTest.cpp
@@ -41,9 +43,11 @@ add_executable(
   DecimalRoundTest.cpp
   DecimalUtilTest.cpp
   ElementAtTest.cpp
+  EncodeTest.cpp
   FactorialTest.cpp
   FilterTest.cpp
   FormatNumberTest.cpp
+  FormatStringTest.cpp
   FromJsonTest.cpp
   FromToJsonRoundTripTest.cpp
   GetArrayStructFieldsTest.cpp
@@ -53,13 +57,17 @@ add_executable(
   InitcapTest.cpp
   InTest.cpp
   IntervalArithmeticTest.cpp
+  JavaFloatingPointTest.cpp
   JsonArrayLengthTest.cpp
   JsonObjectKeysTest.cpp
+  LastWinTest.cpp
   LeastGreatestTest.cpp
   LuhnCheckTest.cpp
+  Main.cpp
   MakeDecimalTest.cpp
   MakeTimestampTest.cpp
   MapConcatTest.cpp
+  MapFromArraysTest.cpp
   MapFromEntriesTest.cpp
   MapTest.cpp
   MaskTest.cpp
@@ -71,6 +79,7 @@ add_executable(
   RandnTest.cpp
   ReadSidePaddingFunctionTest.cpp
   RegexFunctionsTest.cpp
+  RoundTest.cpp
   SequenceTest.cpp
   SliceTest.cpp
   SizeTest.cpp
@@ -82,8 +91,10 @@ add_executable(
   SplitTest.cpp
   StringTest.cpp
   StringToMapTest.cpp
+  SubfieldFilterParserTest.cpp
   ToJsonTest.cpp
   ToPrettyStringTest.cpp
+  TransformKeysTest.cpp
   TransformTest.cpp
   TransformValuesTest.cpp
   UnBase64Test.cpp
@@ -106,7 +117,6 @@ target_link_libraries(
   velox_expression_fuzzer
   fmt::fmt
   GTest::gtest
-  GTest::gtest_main
   GTest::gmock
 )
 

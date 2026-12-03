@@ -19,16 +19,16 @@
 #include "velox/common/file/FileSystems.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/FixedBitArray.h"
+#include "velox/dwio/nimble/common/StreamLabels.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/index/ClusterIndex.h"
+#include "velox/dwio/nimble/reader/BatchReader.h"
+#include "velox/dwio/nimble/stats/ColumnStatistics.h"
+#include "velox/dwio/nimble/stats/VectorizedStatistics.h"
 #include "velox/dwio/nimble/tablet/Constants.h"
 #include "velox/dwio/nimble/tablet/FileLayout.h"
 #include "velox/dwio/nimble/tools/EncodingUtilities.h"
 #include "velox/dwio/nimble/tools/NimbleDslLib.h"
-#include "velox/dwio/nimble/velox/StreamLabels.h"
-#include "velox/dwio/nimble/velox/VeloxReader.h"
-#include "velox/dwio/nimble/velox/stats/ColumnStatistics.h"
-#include "velox/dwio/nimble/velox/stats/VectorizedStatistics.h"
 
 namespace facebook::nimble::tools {
 
@@ -175,8 +175,6 @@ struct HistogramRowCompare {
     }
   }
 };
-
-constexpr uint32_t kContentBufferSize = 1000;
 
 template <typename T>
 void printScalarData(
@@ -345,7 +343,7 @@ void NimbleDslLib::select(
   auto tablet = TabletReader::create(file_, pool_.get(), tabletOptions);
 
   // First create a reader without projection to get the full schema.
-  VeloxReader schemaReader{tablet, *pool_};
+  BatchReader schemaReader{tablet, *pool_};
   const auto& fullType = schemaReader.type();
 
   // If a stripe is specified, compute the row range.
@@ -386,7 +384,7 @@ void NimbleDslLib::select(
         fullType, columns);
   }
 
-  VeloxReader reader{tablet, *pool_, selector};
+  BatchReader reader{tablet, *pool_, selector};
   const auto& projectedType = reader.type();
 
   if (effectiveOffset > 0) {
@@ -449,7 +447,7 @@ void NimbleDslLib::describe() {
   tabletOptions.ioOptions.emplace(pool_.get())
       .setMetadataIoStats(std::make_shared<velox::io::IoStatistics>());
   auto tablet = TabletReader::create(file_, pool_.get(), tabletOptions);
-  VeloxReader reader{tablet, *pool_};
+  BatchReader reader{tablet, *pool_};
   const auto& veloxType = reader.type();
 
   TableFormatter formatter{
@@ -492,6 +490,10 @@ void NimbleDslLib::describe() {
         offsets =
             std::to_string(childType->asFlatMap().nullsDescriptor().offset());
         break;
+      case Kind::HybridFlatMap:
+        offsets = std::to_string(
+            childType->asHybridFlatMap().nullsDescriptor().offset());
+        break;
       case Kind::TimestampMicroNano: {
         const auto& ts = childType->asTimestampMicroNano();
         offsets = "m:" + std::to_string(ts.microsDescriptor().offset()) +
@@ -502,6 +504,12 @@ void NimbleDslLib::describe() {
         const auto& a = childType->asArrayWithOffsets();
         offsets = "o:" + std::to_string(a.offsetsDescriptor().offset()) +
             ",l:" + std::to_string(a.lengthsDescriptor().offset());
+        break;
+      }
+      case Kind::SlidingWindowArray: {
+        const auto& array = childType->asSlidingWindowArray();
+        offsets = "o:" + std::to_string(array.offsetsDescriptor().offset()) +
+            ",l:" + std::to_string(array.lengthsDescriptor().offset());
         break;
       }
       case Kind::SlidingWindowMap: {
@@ -544,7 +552,7 @@ void NimbleDslLib::showStats() {
   tabletOptions.ioOptions.emplace(pool_.get())
       .setMetadataIoStats(std::make_shared<velox::io::IoStatistics>());
   auto tablet = TabletReader::create(file_, pool_.get(), tabletOptions);
-  VeloxReader reader{tablet, *pool_};
+  BatchReader reader{tablet, *pool_};
 
   auto statsSection =
       tablet->loadOptionalSection(tabletOptions.preloadOptionalSections[0]);
@@ -654,7 +662,7 @@ void NimbleDslLib::showEncoding(std::optional<uint32_t> stripeId) {
   tabletOptions.ioOptions.emplace(pool_.get())
       .setMetadataIoStats(std::make_shared<velox::io::IoStatistics>());
   auto tablet = TabletReader::create(file_, pool_.get(), tabletOptions);
-  VeloxReader reader{tablet, *pool_};
+  BatchReader reader{tablet, *pool_};
   StreamLabels labels{reader.schema()};
 
   TableFormatter formatter{

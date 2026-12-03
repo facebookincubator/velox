@@ -81,7 +81,7 @@ class ArrowDataBufferSink : public ::arrow::io::OutputStream {
     return bytesFlushed_ + buffer_.size();
   }
 
-  int64_t bufferedBytes() const {
+  uint64_t bufferedBytes() const {
     return buffer_.size();
   }
 
@@ -124,6 +124,7 @@ void ParquetWriterOptions::merge(
   mergeIfSet(
       parquetWriteTimestampUnit, parquetOverrides->parquetWriteTimestampUnit);
   mergeIfSet(enableDictionary, parquetOverrides->enableDictionary);
+  mergeIfSet(sizeStatisticsLevel, parquetOverrides->sizeStatisticsLevel);
   mergeIfSet(
       enableStoreDecimalAsInteger,
       parquetOverrides->enableStoreDecimalAsInteger);
@@ -133,6 +134,8 @@ void ParquetWriterOptions::merge(
   mergeIfSet(enableWritePageIndex, parquetOverrides->enableWritePageIndex);
   mergeIfSet(dataPageSize, parquetOverrides->dataPageSize);
   mergeIfSet(batchSize, parquetOverrides->batchSize);
+  mergeIfSet(rowGroupSizeBytes, parquetOverrides->rowGroupSizeBytes);
+  mergeIfSet(rowGroupRows, parquetOverrides->rowGroupRows);
   mergeIfSet(createdBy, parquetOverrides->createdBy);
 }
 
@@ -241,6 +244,10 @@ std::shared_ptr<WriterProperties> getArrowParquetWriterOptions(
   }
   if (parquetOptions.createdBy.has_value()) {
     properties = properties->createdBy(parquetOptions.createdBy.value());
+  }
+  if (parquetOptions.sizeStatisticsLevel.has_value()) {
+    properties = properties->setSizeStatisticsLevel(
+        parquetOptions.sizeStatisticsLevel.value());
   }
   return properties->build();
 }
@@ -371,11 +378,44 @@ std::optional<bool> isParquetV2(std::optional<std::string> version) {
   VELOX_FAIL("Unsupported parquet datapage version {}", *version);
 }
 
+std::optional<arrow::SizeStatisticsLevel> toSizeStatisticsLevel(
+    std::optional<std::string> level) {
+  if (!level) {
+    return std::nullopt;
+  }
+  if (*level == "NONE") {
+    return arrow::SizeStatisticsLevel::kNone;
+  }
+  if (*level == "COLUMN_CHUNK") {
+    return arrow::SizeStatisticsLevel::kColumnChunk;
+  }
+  if (*level == "PAGE_AND_COLUMN_CHUNK") {
+    return arrow::SizeStatisticsLevel::kPageAndColumnChunk;
+  }
+  VELOX_USER_FAIL(
+      "Unsupported parquet writer size statistics level {}", *level);
+}
+
 std::optional<int64_t> toParquetPageSize(std::optional<std::string> pageSize) {
   if (!pageSize) {
     return std::nullopt;
   }
   return config::toCapacity(*pageSize, config::CapacityUnit::BYTE);
+}
+
+std::optional<uint64_t> toParquetRowGroupSize(
+    std::optional<std::string> rowGroupSize) {
+  if (!rowGroupSize) {
+    return std::nullopt;
+  }
+  const auto sizeInBytes =
+      config::toCapacity(*rowGroupSize, config::CapacityUnit::BYTE);
+  VELOX_USER_CHECK_GT(
+      sizeInBytes,
+      0,
+      "Parquet writer row group size must be greater than zero: {}",
+      *rowGroupSize);
+  return sizeInBytes;
 }
 
 std::optional<bool> toBoolConfigValue(
@@ -448,7 +488,13 @@ Writer::Writer(
   if (options.flushPolicyFactory) {
     castUniquePointer(options.flushPolicyFactory(), flushPolicy_);
   } else {
-    flushPolicy_ = std::make_unique<DefaultFlushPolicy>();
+    const auto bytesInRowGroup =
+        parquetWriterOptions.rowGroupSizeBytes.value_or(
+            DefaultFlushPolicy::kDefaultBytesInRowGroup);
+    flushPolicy_ = std::make_unique<DefaultFlushPolicy>(
+        parquetWriterOptions.rowGroupRows.value_or(
+            DefaultFlushPolicy::kDefaultRowsInGroup),
+        bytesInRowGroup);
   }
   options_.timestampUnit = static_cast<TimestampUnit>(
       parquetWriteTimestampUnit.value_or(TimestampPrecision::kNanoseconds));
@@ -838,8 +884,20 @@ ParquetWriterFactory::createFormatOptions(
   parquetOptions->enableWritePageIndex = toBoolConfigValue(
       ParquetConfig::writerEnablePageIndex(connectorConfig, session),
       "enable write page index");
+  parquetOptions->sizeStatisticsLevel = toSizeStatisticsLevel(
+      ParquetConfig::writerSizeStatisticsLevel(connectorConfig, session));
   parquetOptions->dataPageSize = toParquetPageSize(
       ParquetConfig::writerPageSize(connectorConfig, session));
+  parquetOptions->rowGroupSizeBytes = toParquetRowGroupSize(
+      ParquetConfig::writerRowGroupSize(connectorConfig, session));
+  parquetOptions->rowGroupRows =
+      ParquetConfig::writerRowGroupRows(connectorConfig, session);
+  if (parquetOptions->rowGroupRows.has_value()) {
+    VELOX_USER_CHECK_GT(
+        *parquetOptions->rowGroupRows,
+        0,
+        "Parquet writer row group rows must be greater than zero");
+  }
   parquetOptions->batchSize = toParquetBatchSize(
       ParquetConfig::writerBatchSize(connectorConfig, session));
   parquetOptions->createdBy = ParquetConfig::writerCreatedBy(connectorConfig);

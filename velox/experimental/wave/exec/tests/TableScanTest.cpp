@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include <cuda_runtime.h> // @manual
+#include <fmt/ranges.h>
 #include "velox/common/base/tests/GTestUtils.h"
 
 #include "velox/exec/ExchangeSource.h"
@@ -35,6 +36,8 @@ DECLARE_int32(wave_reader_rows_per_tb);
 DEFINE_int32(agg_mod1, 50000, "Num distinct in 1st group by");
 
 DEFINE_int32(agg_mod2, 9000, "Num distinct in 2nd group by");
+
+DECLARE_int32(wave_init_group_by_buckets);
 
 DEFINE_int32(max_drivers, 2, "Number of drivers in multidriver tests");
 
@@ -243,10 +246,8 @@ class TableScanTest : public virtual HiveConnectorTestBase,
       const std::string& duckDbSql,
       const int32_t numPrefetchSplit = 1) {
     return AssertQueryBuilder(plan, duckDbQueryRunner_)
-        .config(
-            core::QueryConfig::kMaxSplitPreloadPerDriver,
-            std::to_string(numPrefetchSplit))
-        .splits(splits)
+        .config(core::QueryConfig::kMaxSplitPreloadPerDriver, numPrefetchSplit)
+        .splits(wave::test::copySplits(splits))
         .maxDrivers(numDrivers_)
         .assertResults(duckDbSql);
   }
@@ -393,6 +394,99 @@ TEST_P(TableScanTest, filterInScanNull) {
       plan,
       splits,
       "SELECT c0, c1, c1 + 100000000, c2 + 1, c3, c3 + 2, rn FROM tmp where c0 < 500000000 and c1 + 100000000 < 500000000");
+}
+
+TEST_P(TableScanTest, filterInScanInteger) {
+  auto type =
+      ROW({"c0", "c1", "c2", "rn"}, {INTEGER(), INTEGER(), BIGINT(), BIGINT()});
+  auto splits =
+      makeData(type, numBatches_, batchSize_, false, [&](RowVectorPtr row) {
+        makeRange(row, 1'000'000'000, false);
+      });
+
+  auto plan = PlanBuilder(pool_.get())
+                  .tableScan(type, {"c0 < 1000000000", "c1 > -1000000000"})
+                  .planNode();
+  assertQuery(
+      plan,
+      splits,
+      "SELECT c0, c1, c2, rn FROM tmp WHERE c0 < 1000000000 AND c1 > -1000000000");
+}
+
+TEST_P(TableScanTest, filterOnlyColumn) {
+  auto type = ROW({"c0", "c1", "c2", "rn"}, BIGINT());
+  auto splits = makeData(type, numBatches_, batchSize_);
+
+  auto plan =
+      PlanBuilder(pool_.get())
+          .tableScan(
+              ROW({"c1", "c2", "rn"}, BIGINT()), {"c0 < 500000000"}, "", type)
+          .planNode();
+  assertQuery(plan, splits, "SELECT c1, c2, rn FROM tmp WHERE c0 < 500000000");
+}
+
+TEST_P(TableScanTest, filterOnlyColumnChainedNull) {
+  auto type = ROW({"c0", "c1", "c2", "rn"}, BIGINT());
+  auto splits = makeData(type, numBatches_, batchSize_, false);
+
+  auto plan = PlanBuilder(pool_.get())
+                  .tableScan(
+                      ROW({"c1", "c2", "rn"}, BIGINT()),
+                      {"c0 < 500000000", "c1 < 700000000"},
+                      "",
+                      type)
+                  .planNode();
+  assertQuery(
+      plan,
+      splits,
+      "SELECT c1, c2, rn FROM tmp WHERE c0 < 500000000 AND c1 < 700000000");
+}
+
+TEST_P(TableScanTest, readerKernelCache) {
+  auto type = ROW({"c0", "c1", "c2", "rn"}, BIGINT());
+  auto splits = makeData(type, numBatches_, batchSize_);
+  auto scan = [&](const std::vector<std::string>& columns) {
+    auto plan =
+        PlanBuilder(pool_.get())
+            .tableScan(ROW(columns, BIGINT()), {"c0 < 500000000"}, "", type)
+            .planNode();
+    return assertQuery(
+        plan,
+        splits,
+        fmt::format(
+            "SELECT {} FROM tmp WHERE c0 < 500000000",
+            fmt::join(columns, ", ")));
+  };
+
+  scan({"c0", "c1", "c2", "rn"});
+  auto task = scan({"rn", "c2", "c1", "c0"});
+
+  // The scan with the columns in a different order reuses the kernels of the
+  // first scan.
+  auto stats = getTableScanRuntimeStats(task);
+  EXPECT_LT(0, stats["wave.numReaderKernels"].sum);
+  EXPECT_EQ(0, stats["wave.numNewReaderKernels"].sum);
+}
+
+TEST_P(TableScanTest, sharedReaderTree) {
+  auto type = ROW({"c0", "c1", "rn"}, BIGINT());
+  // More splits than the drivers have WaveStreams.
+  auto splits = makeData(type, 40, 2'000);
+  auto plan = PlanBuilder(pool_.get())
+                  .tableScan(type, {"c0 < 500000000"}, "", type)
+                  .planNode();
+  auto task =
+      assertQuery(plan, splits, "SELECT * FROM tmp WHERE c0 < 500000000");
+
+  // The splits have the same schema. All drivers read them with one tree, and
+  // the bindings of the stripes are reused.
+  auto stats = getTableScanRuntimeStats(task);
+  EXPECT_EQ(1, stats["wave.readerTreesMade"].sum);
+  EXPECT_EQ(
+      splits.size(),
+      stats["wave.stripeBindingsMade"].sum +
+          stats["wave.stripeBindingsReused"].sum);
+  EXPECT_LT(0, stats["wave.stripeBindingsReused"].sum);
 }
 
 TEST_P(TableScanTest, scanAgg) {
@@ -555,6 +649,32 @@ TEST_P(TableScanTest, scan3GroupBy) {
           "SELECT c0 % {}, sum(1), sum(a0) from (SELECT c0, sum(1) as a0, sum(c1), sum(c2), sum(c3), sum(rn) FROM tmp  group by c0) d group by c0 % {}",
           FLAGS_agg_mod2,
           FLAGS_agg_mod2));
+}
+
+// Drivers yield often, so they leave getOutput with kernels in flight while
+// another driver rehashes the shared table.
+TEST_P(TableScanTest, groupByRehashWithYields) {
+  if (numDrivers_ < 2) {
+    return;
+  }
+  gflags::FlagSaver saver;
+  FLAGS_wave_init_group_by_buckets = 16;
+  auto type = ROW({"c0", "c1"}, BIGINT());
+  auto splits =
+      makeData(type, numBatches_ * 4, batchSize_, true, [&](RowVectorPtr row) {
+        makeSeq(row, FLAGS_agg_mod1, true);
+      });
+  auto plan = PlanBuilder(pool_.get())
+                  .tableScan(type)
+                  .singleAggregation({"c0"}, {"sum(1)", "sum(c1)"})
+                  .planNode();
+  for (auto i = 0; i < 10; ++i) {
+    AssertQueryBuilder(plan, duckDbQueryRunner_)
+        .config(core::QueryConfig::kDriverCpuTimeSliceLimitMs, 1)
+        .splits(wave::test::copySplits(splits))
+        .maxDrivers(4)
+        .assertResults("SELECT c0, sum(1), sum(c1) FROM tmp GROUP BY c0");
+  }
 }
 
 VELOX_INSTANTIATE_TEST_SUITE_P(

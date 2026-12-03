@@ -65,9 +65,16 @@ SerializationDump::SerializationStats SerializationDump::serializationStats(
   const char* pos = serialized.data();
   const char* end = pos + serialized.size();
 
-  const auto header = serde::readSerializationHeader(pos, end, true);
+  const auto header = serde::readSerializationHeader(pos, end);
   info.version = header.version;
   info.rowCount = header.rowCount;
+
+  // The streams and the trailer of a kBlob blob may sit inside its
+  // compressed payload.
+  // TODO: Decompress the body and dump its streams.
+  if (header.version == SerializationVersion::kBlob) {
+    NIMBLE_NOT_IMPLEMENTED("SerializationDump does not read kBlob blobs yet.");
+  }
 
   // Walk the sparse (indices, sizes) trailer directly. Emit "empty" entries
   // for gaps between non-zero slots so the offset-indexed view is preserved.

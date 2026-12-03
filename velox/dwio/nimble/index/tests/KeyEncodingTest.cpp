@@ -14,20 +14,63 @@
  * limitations under the License.
  */
 
+#include <limits>
 #include <random>
 #include <thread>
 
 #include <fmt/format.h>
+#include <folly/String.h>
+#include <folly/lang/Bits.h>
 #include <gtest/gtest.h>
 
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Buffer.h"
+#include "velox/dwio/nimble/common/NimbleException.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/index/KeyEncoding.h"
 
 namespace facebook::nimble::index {
 namespace {
+
+// Orders keys that end in an 8-byte little-endian suffix the way RocksDB orders
+// internal keys: the rest of the key bytewise ascending, then the suffix in
+// descending order. For example, ("a", 5) sorts before ("a", 1), which sorts
+// before ("a\0", 9), though bytewise ("a\0", 9) comes first.
+class SuffixDescendingComparator final : public KeyComparator {
+ public:
+  int compare(std::string_view lhs, std::string_view rhs) const override {
+    if (const int result = prefix(lhs).compare(prefix(rhs)); result != 0) {
+      return result;
+    }
+    const auto lhsSuffix = suffix(lhs);
+    const auto rhsSuffix = suffix(rhs);
+    if (lhsSuffix == rhsSuffix) {
+      return 0;
+    }
+    return lhsSuffix > rhsSuffix ? -1 : 1;
+  }
+
+ private:
+  static std::string_view prefix(std::string_view key) {
+    return key.substr(0, key.size() - sizeof(uint64_t));
+  }
+
+  static uint64_t suffix(std::string_view key) {
+    return folly::Endian::little(
+        folly::loadUnaligned<uint64_t>(
+            key.data() + key.size() - sizeof(uint64_t)));
+  }
+};
+
+// Returns 'prefix' followed by 'suffix' as 8 little-endian bytes.
+std::string suffixedKey(std::string_view prefix, uint64_t suffix) {
+  std::string key{prefix};
+  const auto littleEndian = folly::Endian::little(suffix);
+  key.append(
+      reinterpret_cast<const char*>(&littleEndian), sizeof(littleEndian));
+  return key;
+}
 
 class KeyEncodingTest : public ::testing::TestWithParam<EncodingType> {
  protected:
@@ -40,25 +83,63 @@ class KeyEncodingTest : public ::testing::TestWithParam<EncodingType> {
     leafPool_ = pool_->addLeafChild("leaf");
   }
 
+  // Pins the key-stream encoding the way ClusterIndexWriter does. A
+  // selection policy would not: EncodingSizeEstimation has no Prefix case
+  // for std::string_view, so it reports Prefix as incompatible and the
+  // policy silently falls back to Trivial.
+  static EncodingLayout keyEncodingLayout(EncodingType encodingType) {
+    if (encodingType == EncodingType::Prefix) {
+      return EncodingLayout{
+          EncodingType::Prefix, {}, CompressionType::Uncompressed};
+    }
+    return EncodingLayout{
+        EncodingType::Trivial,
+        {},
+        CompressionType::Uncompressed,
+        {EncodingLayout{
+            EncodingType::Trivial, {}, CompressionType::Uncompressed}}};
+  }
+
   std::unique_ptr<KeyEncoding> createKeyEncoding(
       const std::vector<std::string_view>& keys) {
+    return createKeyEncoding(keys, /*comparator=*/nullptr);
+  }
+
+  // Encodes 'keys', which sort under 'comparator', or bytewise when it is
+  // null.
+  std::unique_ptr<KeyEncoding> createKeyEncoding(
+      const std::vector<std::string_view>& keys,
+      const KeyComparator* comparator) {
     Buffer encodingBuffer{*leafPool_};
     auto policy =
-        std::make_unique<ManualEncodingSelectionPolicy<std::string_view>>(
-            std::vector<std::pair<EncodingType, float>>{{GetParam(), 1.0}},
+        std::make_unique<ReplayedEncodingSelectionPolicy<std::string_view>>(
+            keyEncodingLayout(GetParam()),
             CompressionOptions{},
-            std::nullopt);
+            [](DataType) -> std::unique_ptr<EncodingSelectionPolicyBase> {
+              return nullptr;
+            });
     auto encoded = EncodingFactory::encode<std::string_view>(
         std::move(policy), keys, encodingBuffer);
     encodedData_ = std::string(encoded.data(), encoded.size());
     stringBuffers_.clear();
-    return KeyEncoding::create(
-        *leafPool_, encodedData_, [this](uint32_t totalLength) -> void* {
+    auto keyEncoding = KeyEncoding::create(
+        *leafPool_,
+        encodedData_,
+        [this](uint32_t totalLength) -> void* {
           auto& buffer = stringBuffers_.emplace_back(
               velox::AlignedBuffer::allocate<char>(
                   totalLength, leafPool_.get()));
           return buffer->asMutable<void>();
-        });
+        },
+        comparator);
+    // Guards against the encoding silently degrading to Trivial, which would
+    // make the /Prefix instantiation test the same path twice.
+    if (GetParam() == EncodingType::Trivial) {
+      EXPECT_NE(dynamic_cast<TrivialKeyEncoding*>(keyEncoding.get()), nullptr);
+    } else {
+      EXPECT_NE(dynamic_cast<PrefixKeyEncoding*>(keyEncoding.get()), nullptr);
+    }
+    return keyEncoding;
   }
 
   // Generates sorted string values.
@@ -211,6 +292,64 @@ TEST_P(KeyEncodingTest, seekNonExactMatch) {
   }
 }
 
+TEST_P(KeyEncodingTest, seekWithKeyComparator) {
+  const SuffixDescendingComparator comparator;
+  const ComparatorKeyOrder less{&comparator};
+
+  // Prefixes where one is a prefix of another ("a", "a\0", "ab"), and enough
+  // keys to span several Prefix restart intervals of 16.
+  std::vector<std::string> prefixes{
+      "", "a", std::string("a\0", 2), std::string("a\x01", 2), "ab", "b"};
+  for (int i = 0; i < 12; ++i) {
+    prefixes.push_back(fmt::format("p_{:02d}", i));
+  }
+  std::vector<std::string> storage;
+  for (const auto& prefix : prefixes) {
+    for (const uint64_t suffix :
+         {uint64_t{300} << 8 | 1, uint64_t{9}, uint64_t{1}}) {
+      storage.push_back(suffixedKey(prefix, suffix));
+    }
+  }
+  std::sort(storage.begin(), storage.end(), less);
+  const std::vector<std::string_view> keys{storage.begin(), storage.end()};
+  ASSERT_FALSE(std::is_sorted(keys.begin(), keys.end()))
+      << "Keys must not sort bytewise, or the comparator goes untested";
+
+  auto keyEncoding = createKeyEncoding(keys, &comparator);
+
+  // Every stored key, plus keys between, before and after the versions of
+  // each prefix.
+  std::vector<std::string> targets{storage};
+  for (const auto& prefix : prefixes) {
+    for (const uint64_t suffix :
+         {std::numeric_limits<uint64_t>::max(),
+          uint64_t{100},
+          uint64_t{5},
+          uint64_t{0}}) {
+      targets.push_back(suffixedKey(prefix, suffix));
+    }
+  }
+  targets.push_back(suffixedKey("zzz", 0));
+
+  for (const bool inclusive : {true, false}) {
+    SCOPED_TRACE(fmt::format("inclusive={}", inclusive));
+    for (const auto& target : targets) {
+      SCOPED_TRACE(folly::hexlify(target));
+      const auto expected = inclusive
+          ? std::lower_bound(keys.begin(), keys.end(), target, less)
+          : std::upper_bound(keys.begin(), keys.end(), target, less);
+      const auto result = keyEncoding->seek(target, inclusive);
+      if (expected == keys.end()) {
+        EXPECT_FALSE(result.has_value());
+      } else {
+        ASSERT_TRUE(result.has_value());
+        EXPECT_EQ(
+            result.value(), static_cast<uint32_t>(expected - keys.begin()));
+      }
+    }
+  }
+}
+
 TEST_P(KeyEncodingTest, seekBeforeAll) {
   std::vector<std::string_view> values = {"banana", "cherry", "date"};
   auto keyEncoding = createKeyEncoding(values);
@@ -348,6 +487,17 @@ TEST_P(KeyEncodingTest, materializeSubRange) {
   }
 }
 
+TEST_P(KeyEncodingTest, materializeEmptyRangeAtEnd) {
+  // startRow == rowCount with count == 0 is the natural way to ask for
+  // "nothing left", and both encodings must answer it the same way.
+  auto [storage, values] = generateSortedKeys(50);
+  auto keyEncoding = createKeyEncoding(values);
+  ASSERT_EQ(keyEncoding->rowCount(), 50);
+
+  EXPECT_TRUE(keyEncoding->materialize(50, 0).empty());
+  EXPECT_TRUE(keyEncoding->materialize(17, 0).empty());
+}
+
 TEST_P(KeyEncodingTest, materializeSingleRow) {
   std::vector<std::string_view> values = {"aaa", "bbb", "ccc"};
   auto keyEncoding = createKeyEncoding(values);
@@ -355,6 +505,154 @@ TEST_P(KeyEncodingTest, materializeSingleRow) {
   auto result = keyEncoding->materialize(1, 1);
   ASSERT_EQ(result.size(), 1);
   EXPECT_EQ(result[0], "bbb");
+}
+
+// ---------------------------------------------------------------------------
+// cursor() tests
+// ---------------------------------------------------------------------------
+
+TEST_P(KeyEncodingTest, cursorFullScan) {
+  auto [storage, values] = generateSortedKeys(50);
+  auto keyEncoding = createKeyEncoding(values);
+
+  std::vector<std::string> scanned;
+  scanned.reserve(values.size());
+  auto cursor = keyEncoding->cursor(0);
+  for (uint32_t row = 0; row < values.size(); ++row) {
+    scanned.emplace_back(cursor->next());
+  }
+  EXPECT_EQ(scanned, storage);
+}
+
+TEST_P(KeyEncodingTest, cursorFromMiddleRow) {
+  // 50 keys span several prefix restart blocks, so row 19 starts inside a
+  // block rather than on a restart boundary.
+  auto [storage, values] = generateSortedKeys(50);
+  auto keyEncoding = createKeyEncoding(values);
+
+  constexpr uint32_t kStartRow = 19;
+  auto cursor = keyEncoding->cursor(kStartRow);
+  for (uint32_t row = kStartRow; row < values.size(); ++row) {
+    SCOPED_TRACE(fmt::format("row={}", row));
+    EXPECT_EQ(cursor->next(), values[row]);
+  }
+}
+
+TEST_P(KeyEncodingTest, cursorSkipsKeys) {
+  auto [storage, values] = generateSortedKeys(50);
+  auto keyEncoding = createKeyEncoding(values);
+
+  auto cursor = keyEncoding->cursor(0);
+  EXPECT_EQ(cursor->next(), values[0]);
+  cursor->skip(0);
+  EXPECT_EQ(cursor->next(), values[1]);
+  // A skip across prefix restart blocks.
+  cursor->skip(20);
+  EXPECT_EQ(cursor->next(), values[22]);
+  // A skip stops at the end of the cursor.
+  cursor->skip(100);
+  EXPECT_FALSE(cursor->hasNext());
+}
+
+TEST_P(KeyEncodingTest, cursorAcrossRestartBlocks) {
+  // Prefix encoding emits a full key every kDefaultRestartInterval rows, so
+  // 50 keys span four restart blocks. Start on a block boundary, just after
+  // one, and just before the next, and in each case run to the end so the
+  // cursor crosses every later boundary.
+  constexpr uint32_t kNumKeys = 50;
+  auto [storage, values] = generateSortedKeys(kNumKeys);
+  auto keyEncoding = createKeyEncoding(values);
+
+  for (const uint32_t startRow : {0u, 1u, 15u, 16u, 17u, 31u, 32u, 49u}) {
+    SCOPED_TRACE(fmt::format("startRow={}", startRow));
+    auto cursor = keyEncoding->cursor(startRow);
+    for (uint32_t row = startRow; row < kNumKeys; ++row) {
+      ASSERT_TRUE(cursor->hasNext());
+      EXPECT_EQ(cursor->next(), values[row]);
+    }
+    EXPECT_FALSE(cursor->hasNext());
+  }
+}
+
+TEST_P(KeyEncodingTest, cursorReadsKeysInBatches) {
+  // Batches start on, just after and just before prefix restart blocks, and
+  // the longer ones span blocks, so a batch carries the shared prefix across
+  // them. Each batch copies its keys to one allocation, so the keys stay valid
+  // past later batches.
+  constexpr uint32_t kNumKeys = 50;
+  auto [storage, values] = generateSortedKeys(kNumKeys);
+  auto keyEncoding = createKeyEncoding(values);
+
+  for (const uint32_t startRow : {0u, 1u, 15u, 16u, 17u, 49u}) {
+    for (const auto maxKeys : {size_t{1}, size_t{5}, size_t{16}, size_t{100}}) {
+      SCOPED_TRACE(fmt::format("startRow={} maxKeys={}", startRow, maxKeys));
+      auto cursor = keyEncoding->cursor(startRow);
+      std::vector<std::unique_ptr<char[]>> buffers;
+      const KeyCursor::BufferAllocator bufferAllocator = [&](size_t size) {
+        return buffers.emplace_back(std::make_unique<char[]>(size)).get();
+      };
+      std::vector<std::string_view> keys;
+      while (cursor->hasNext()) {
+        const auto numBuffers = buffers.size();
+        const auto numKeys = keys.size();
+        cursor->next(maxKeys, keys, bufferAllocator);
+        EXPECT_EQ(buffers.size(), numBuffers + 1);
+        EXPECT_EQ(
+            keys.size() - numKeys,
+            std::min<size_t>(maxKeys, kNumKeys - startRow - numKeys));
+      }
+
+      // A batch past the end appends nothing and allocates nothing.
+      const auto numBuffers = buffers.size();
+      cursor->next(maxKeys, keys, bufferAllocator);
+      EXPECT_EQ(buffers.size(), numBuffers);
+      EXPECT_EQ(
+          std::vector<std::string>(keys.begin(), keys.end()),
+          std::vector<std::string>(storage.begin() + startRow, storage.end()));
+    }
+  }
+}
+
+TEST_P(KeyEncodingTest, cursorRefusesToAdvancePastTheEnd) {
+  auto [storage, values] = generateSortedKeys(20);
+  auto keyEncoding = createKeyEncoding(values);
+
+  auto cursor = keyEncoding->cursor(18);
+  EXPECT_TRUE(cursor->hasNext());
+  EXPECT_EQ(cursor->next(), values[18]);
+  EXPECT_EQ(cursor->next(), values[19]);
+  EXPECT_FALSE(cursor->hasNext());
+  // Enforced in optimized builds too: over-advancing would read out of
+  // bounds rather than fail.
+  EXPECT_THROW(cursor->next(), NimbleInternalError);
+}
+
+TEST_P(KeyEncodingTest, cursorSingleRow) {
+  std::vector<std::string_view> values = {"only"};
+  auto keyEncoding = createKeyEncoding(values);
+
+  auto cursor = keyEncoding->cursor(0);
+  EXPECT_EQ(cursor->next(), "only");
+}
+
+TEST_P(KeyEncodingTest, cursorsAreIndependent) {
+  auto [storage, values] = generateSortedKeys(50);
+  auto keyEncoding = createKeyEncoding(values);
+
+  auto first = keyEncoding->cursor(0);
+  auto second = keyEncoding->cursor(25);
+  for (uint32_t row = 0; row < 25; ++row) {
+    SCOPED_TRACE(fmt::format("row={}", row));
+    EXPECT_EQ(first->next(), values[row]);
+    EXPECT_EQ(second->next(), values[25 + row]);
+  }
+}
+
+TEST_P(KeyEncodingTest, cursorStartRowOutOfRange) {
+  std::vector<std::string_view> values = {"aaa", "bbb"};
+  auto keyEncoding = createKeyEncoding(values);
+
+  EXPECT_THROW(keyEncoding->cursor(2), NimbleInternalError);
 }
 
 // ---------------------------------------------------------------------------

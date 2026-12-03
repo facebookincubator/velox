@@ -25,6 +25,15 @@ String Functions
 
         SELECT bit_length('123'); -- 24
 
+.. spark:function:: btrim(string) -> varchar
+
+    Alias for ``trim(string) -> varchar``.
+
+.. spark:function:: btrim(trimCharacters, string) -> varchar
+   :noindex:
+
+    Alias for ``trim(trimCharacters, string) -> varchar``.
+
 .. spark:function:: char_type_write_side_check(string, limit) -> varchar
 
     Ensures that input ``string`` fits within the specified length ``limit`` in characters by padding or trimming spaces as needed.
@@ -102,6 +111,20 @@ String Functions
         SELECT conv("11abc", 10, 10); -- '11'
         SELECT conv('H016F', 16, 10); -- '0'
 
+.. spark:function:: elt(n, input1, input2, ...) -> varchar|varbinary (ANSI compliant)
+
+    Returns the ``n``-th input (1-based). The inputs must be all VARCHAR or all VARBINARY,
+    and the result has the same type. Spark's analyzer casts other input types to VARCHAR
+    before calling this function. Returns NULL if ``n`` is NULL or the selected input is NULL.
+    If ``n`` is out of range (zero, negative, or greater than the number of inputs),
+    returns NULL when Spark ANSI mode is disabled and throws an exception when Spark ANSI mode
+    is enabled. ::
+
+        SELECT elt(1, 'hello', 'world'); -- 'hello'
+        SELECT elt(2, 'hello', 'world'); -- 'world'
+        SELECT elt(3, 'hello', 'world'); -- NULL (with ANSI mode disabled)
+        SELECT elt(3, 'hello', 'world'); -- Error (with ANSI mode enabled)
+
 .. spark:function:: empty2null(input) -> varchar
 
     Returns NULL if ``input`` is empty. Otherwise, returns ``input``.
@@ -110,6 +133,58 @@ String Functions
 
         SELECT empty2null(''); -- NULL
         SELECT empty2null('abc'); -- 'abc'
+
+.. spark:function:: encode(string, charset) -> varbinary
+
+    Encodes the first argument into a binary using the provided ``charset``.
+    Returns NULL if either argument is NULL.
+    Supported charsets (case-insensitive) are ``US-ASCII``, ``ISO-8859-1``,
+    ``UTF-8``, ``UTF-16BE``, ``UTF-16LE``, ``UTF-16``, and ``UTF-32``. Throws
+    an exception when ``charset`` is not supported or a character cannot be
+    represented by the selected charset, following Spark 4.0's default behavior.
+    Other charset names and aliases require the opt-in setting below.
+
+    With ``spark.legacy_java_charsets`` enabled, also accepts JDK 17 names and
+    aliases for these standard charsets and the following single-byte encoders:
+    ``IBM037``, ``IBM437``, ``ISO-8859-2`` through ``ISO-8859-9``,
+    ``x-iso-8859-11``, ``ISO-8859-13``, ``ISO-8859-15``, ``ISO-8859-16``,
+    ``KOI8-R``, ``KOI8-U``, and ``windows-1250`` through ``windows-1258``.
+    This setting corresponds to Spark's ``spark.sql.legacy.javaCharsets``.
+    Spark accepts any JDK charset when enabled; Velox raises an error for names
+    outside the subset above.
+    Names match ASCII case-insensitively and accept the Kelvin sign (U+212A),
+    following Spark's locale-independent lowercasing. Unlike Spark on JDK 17,
+    Velox rejects variants containing dotless i (U+0131) or long s (U+017F),
+    even for ``IBM037``, ``windows-1255``, ``windows-1256``, and ``windows-1258``,
+    where JDK 17 accepts such spellings. Names must otherwise match exactly.
+    The allowlist and encoder mappings are generated from JDK 17, including
+    encoder-only mappings. The initial subset covers the ISO-8859 and
+    Windows-125x families above, KOI8-R/U, IBM437 for DOS, and IBM037 for EBCDIC.
+    This is an explicit coverage choice, not every encoder that passes the
+    generator's single-byte checks. Other eligible encoders, including
+    ``IBM850``, ``IBM852``, ``IBM866``, and ``x-IBM737``, remain outside this
+    initial subset.
+    Unlisted multibyte and stateful encodings, such as ``Shift_JIS``, ``Big5``,
+    ``GBK``, ``EUC-JP``, ``EUC-KR``, and ``ISO-2022-JP``, and decode-only
+    charsets remain unsupported.
+
+    ``spark.legacy_coding_error_action`` corresponds to Spark 4.0's
+    ``spark.sql.legacy.codingErrorAction``. When enabled, unmappable characters
+    in the single-byte encoders are replaced with their JDK replacement byte,
+    ``3F`` in hexadecimal. Spark 3.x always replaces unmappable characters; set
+    ``spark.legacy_coding_error_action=true`` to match that behavior for the
+    supported charsets. This does not enable additional JDK charset names or
+    aliases. Unsupported charsets remain errors in either mode.
+    ``UTF-16`` prepends a big-endian byte-order mark; ``UTF-32`` emits big-endian
+    data without a byte-order mark. Empty input returns empty output without a
+    byte-order mark.
+    Malformed UTF-8 in ``string`` is normalized to the replacement character
+    ``U+FFFD`` before encoding. ::
+
+        SELECT encode('Spark SQL', 'UTF-8'); -- [53 70 61 72 6B 20 53 51 4C]
+        SELECT encode('A', 'UTF-16BE'); -- [00 41]
+        SELECT encode('A', 'UTF-16LE'); -- [41 00]
+        SELECT encode('A', 'UTF-32'); -- [00 00 00 41]
 
 .. spark:function:: endswith(left, right) -> boolean
 
@@ -149,6 +224,27 @@ String Functions
         SELECT format_number(-1234567.89, 1); -- '-1,234,567.9'
         SELECT format_number(2.5, 0); -- '2' (HALF_EVEN rounds to even)
         SELECT format_number(123, -1); -- NULL
+
+.. spark:function:: format_string(format, arguments...) -> varchar
+
+    Formats the arguments using a subset of Java's printf-style syntax.
+    ``printf`` is an alias for ``format_string`` and supports the same syntax.
+    See `Spark's format_string documentation
+    <https://spark.apache.org/docs/latest/api/sql/index.html#format_string>`_
+    for the canonical function behavior.
+    ``%%`` produces a literal percent sign. Bare ``%s`` accepts VARCHAR,
+    BOOLEAN, TINYINT, SMALLINT, INTEGER, and BIGINT arguments. The ``%d``,
+    ``%o``, ``%x``, and ``%X`` conversions accept integral arguments.
+    ``%d`` supports the ``-``, ``+``, space, and ``0`` flags; ``%o``, ``%x``,
+    and ``%X`` support ``-`` and ``0``. A width up to 1,048,576 is supported,
+    but precision, argument indexes, and other conversions or flags raise an
+    error.
+
+    A NULL format returns NULL without evaluating the remaining arguments.
+    NULL arguments render as ``null`` (or ``NULL`` for ``%X``). ::
+
+        SELECT format_string('id=%04d', 42); -- 'id=0042'
+        SELECT format_string('%s: %x', 'value', 255); -- 'value: ff'
 
 .. spark:function:: initcap(string) -> varchar
 
@@ -227,11 +323,15 @@ String Functions
     Returns ``string``, left-padded with pad to a length of ``len``. If ``string`` is
     longer than ``len``, the return value is shortened to ``len`` characters or bytes.
     If ``pad`` is not specified, ``string`` will be padded to the left with space characters
-    if it is a character string, and with zeros if it is a byte sequence. ::
+    if it is a character string, and with zeros if it is a byte sequence.
+    If ``pad`` is empty, no padding is added and ``string`` is only shortened to ``len``
+    characters. If ``len`` is negative, the result is an empty string. A byte that
+    does not start a valid UTF-8 character counts as one character. ::
 
         SELECT lpad('hi', 5, '??'); -- ???hi
         SELECT lpad('hi', 1, '??'); -- h
-        SELECT lpad('hi', 4); --   hi
+        SELECT lpad('hi', 4); -- '  hi'
+        SELECT lpad('hi', 5, ''); -- hi
 
 .. spark:function:: ltrim(string) -> varchar
 
@@ -283,6 +383,16 @@ String Functions
         SELECT mask(NULL); -- NULL
         SELECT mask('AbCD123-@$#', NULL, NULL, NULL, NULL); -- "AbCD123-@$#"
 
+.. spark:function:: octet_length(string/binary) -> integer
+
+    Returns the byte length of the specified string or binary value.
+    For strings, this is the UTF-8 encoded byte count (not character count).
+    See the `Spark documentation
+    <https://spark.apache.org/docs/3.5.0/api/sql/index.html#octet_length>`_. ::
+
+        SELECT octet_length('hello'); -- 5
+        SELECT octet_length('€'); -- 3
+
 .. spark:function:: overlay(input, replace, pos, len) -> same as input
 
     Replace a substring of ``input`` starting at ``pos`` character with ``replace`` and
@@ -302,6 +412,10 @@ String Functions
         SELECT overlay('Spark SQL', 'ANSI ', 7, 0); -- "Spark ANSI SQL"
         SELECT overlay('Spark SQL', 'tructured', 2, 4); -- "Structured SQL"
         SELECT overlay('Spark SQL', '_', -6, 3); -- "_Sql"
+
+.. spark:function:: printf(format, arguments...) -> varchar
+
+    Alias for :spark:func:`format_string`.
 
 .. spark:function:: randstr(length, seed) -> varchar
 
@@ -371,16 +485,25 @@ String Functions
 
     Returns input string with characters in reverse order.
 
+.. spark:function:: right(string, length) -> string
+
+    Returns the rightmost ``length`` characters from ``string``.
+    If ``length`` is less than or equal to 0, the result is an empty string.
+
 .. spark:function:: rpad(string, len, pad) -> string
 
     Returns ``string``, right-padded with ``pad`` to a length of ``len``.
     If ``string`` is longer than ``len``, the return value is shortened to ``len`` characters.
     If ``pad`` is not specified, ``string`` will be padded to the right with space characters
-    if it is a character string, and with zeros if it is a binary string. ::
+    if it is a character string, and with zeros if it is a binary string.
+    If ``pad`` is empty, no padding is added and ``string`` is only shortened to ``len``
+    characters. If ``len`` is negative, the result is an empty string. A byte that
+    does not start a valid UTF-8 character counts as one character. ::
 
-        SELECT lpad('hi', 5, '??'); -- ???hi
-        SELECT lpad('hi', 1, '??'); -- h
-        SELECT lpad('hi', 4); -- hi
+        SELECT rpad('hi', 5, '??'); -- hi???
+        SELECT rpad('hi', 1, '??'); -- h
+        SELECT rpad('hi', 4); -- 'hi  '
+        SELECT rpad('hi', 5, ''); -- hi
 
 .. spark:function:: rtrim(string) -> varchar
 
@@ -447,14 +570,17 @@ String Functions
     Returns a map by splitting ``string`` into entries with ``entryDelimiter`` and splitting
     each entry into key/value with ``keyValueDelimiter``.
     ``entryDelimiter`` and ``keyValueDelimiter`` must be constant strings with single ascii
-    character. Allows ``keyValueDelimiter`` not found when splitting an entry. Throws exception
-    when duplicate map keys are found for single row's result, consistent with Spark's default
-    behavior. ::
+    character. Allows ``keyValueDelimiter`` not found when splitting an entry, in which case the
+    whole entry is the key and the value is NULL. When a key is repeated within a single row's
+    result, the behavior depends on the ``throw_exception_on_duplicate_map_keys`` configuration
+    property: if true, throws; otherwise the last value wins and the key keeps the position of its
+    first occurrence. ::
 
         SELECT str_to_map('a:1,b:2,c:3', ',', ':'); -- {"a":"1","b":"2","c":"3"}
         SELECT str_to_map('a', ',', ':'); -- {"a":NULL}
         SELECT str_to_map('', ',', ':'); -- {"":NULL}
         SELECT str_to_map('a:1,b:2,c:3', ',', ','); -- {"a:1":NULL,"b:2":NULL,"c:3":NULL}
+        SELECT str_to_map('a:1,b:2,a:3', ',', ':'); -- {"a":"3","b":"2"} (throws if the property is true)
 
 .. spark:function:: substring(string, start) -> varchar
 

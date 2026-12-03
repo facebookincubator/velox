@@ -21,6 +21,8 @@
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/index/ClusterIndexFactory.h"
 #include "velox/dwio/nimble/index/IndexSerialization.h"
+#include "velox/dwio/nimble/index/VectorIndex.h"
+#include "velox/dwio/nimble/tablet/BlockCache.h"
 #include "velox/dwio/nimble/tablet/ChunkStatsGenerated.h"
 #include "velox/dwio/nimble/tablet/Constants.h"
 #include "velox/dwio/nimble/tablet/FooterGenerated.h"
@@ -34,6 +36,7 @@
 #include <algorithm>
 #include <iterator>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <vector>
 
@@ -56,10 +59,11 @@ std::unique_ptr<MetadataBuffer> tryExtractFromBuffer(
       bufOffset + section.size(),
       footerBuf.size(),
       "Metadata section exceeds speculative read buffer");
-  return std::make_unique<MetadataBuffer>(MetadataBuffer::decompress(
-      footerBuf.substr(bufOffset, section.size()),
-      section.compressionType(),
-      pool));
+  return std::make_unique<MetadataBuffer>(toPinnedBuffer(
+      MetadataBuffer::decompress(
+          footerBuf.substr(bufOffset, section.size()),
+          section.compressionType(),
+          pool)));
 }
 
 // Ensures the buffer has at least the requested capacity.
@@ -83,17 +87,26 @@ TabletReader::Options TabletReader::configureOptions(
   tabletOptions.preloadOptionalSections = {
       std::string(kSchemaSection), std::string(kVectorizedStatsSection)};
   tabletOptions.loadClusterIndex = options.loadClusterIndex();
+  if (!options.clusterIndexName().empty()) {
+    tabletOptions.clusterIndexName = options.clusterIndexName();
+  }
   tabletOptions.preloadIndex = options.preloadIndex();
   tabletOptions.loadChunkStats = options.loadChunkStats();
   if (tabletOptions.loadChunkStats) {
     tabletOptions.preloadOptionalSections.emplace_back(kChunkStatsSection);
+    tabletOptions.preloadOptionalSections.emplace_back(kChunkStatsV2Section);
   }
   tabletOptions.pinMetadata = options.pinMetadata();
   tabletOptions.cacheMetadata = options.cacheMetadata();
   tabletOptions.pinIndex = options.pinIndex();
   tabletOptions.cacheIndex = options.cacheIndex();
   tabletOptions.fileHandle = options.fileHandle();
-  tabletOptions.cache = options.cache();
+
+  // Velox reader options carry the async data cache, not a block cache. The
+  // block cache is keyed by fileHandle->uuid, so it needs the handle too.
+  if (options.fileHandle() != nullptr && options.cache() != nullptr) {
+    tabletOptions.blockCache = getBlockCache(options.cache());
+  }
   tabletOptions.ioOptions = options;
   if (const auto& formatOptions = options.formatSpecificOptions()) {
     if (auto nimbleOptions =
@@ -101,6 +114,10 @@ TabletReader::Options TabletReader::configureOptions(
                 formatOptions)) {
       tabletOptions.externalDictionaryResolver =
           nimbleOptions->externalDictionaryResolver;
+      tabletOptions.cacheKeyEncodingViews =
+          nimbleOptions->cacheKeyEncodingViews;
+      tabletOptions.stripeGroupEncodingViewDeduplicationEnabled =
+          nimbleOptions->stripeGroupEncodingViewDeduplicationEnabled;
     }
   }
 
@@ -185,16 +202,29 @@ MetadataSection toMetadataSection(const T* section) {
                            : std::nullopt};
 }
 
-size_t copyTo(const folly::IOBuf& source, void* target, size_t size) {
-  NIMBLE_DCHECK_LE(
-      source.computeChainDataLength(), size, "Target buffer too small.");
-  size_t offset = 0;
-  for (const auto& chunk : source) {
-    std::copy(chunk.begin(), chunk.end(), static_cast<char*>(target) + offset);
-    offset += chunk.size();
-  }
+// Returns the section's decompressed size, or its stored size when the file
+// did not record one.
+uint64_t decompressedSize(const MetadataSection& section) {
+  return section.uncompressedSize().value_or(section.size());
+}
 
-  return offset;
+// blockCache keys its entries by fileHandle->uuid, so a handle of another file
+// would make the reader serve that file's bytes. Without blockCache the handle
+// is unused, and the file may be a copy, such as the in-memory file of a
+// preloaded small file.
+void checkFileHandle(
+    const TabletReader::Options& options,
+    const velox::ReadFile* file) {
+  if (options.fileHandle == nullptr) {
+    return;
+  }
+  if (options.blockCache == nullptr) {
+    return;
+  }
+  NIMBLE_USER_CHECK_EQ(
+      static_cast<const void*>(file),
+      static_cast<const void*>(options.fileHandle->file.get()),
+      "file and fileHandle->file must point to the same file");
 }
 
 } // namespace
@@ -209,28 +239,45 @@ TabletReader::TabletReader(
       clusterIndexName_{options.clusterIndexName},
       loadChunkStats_{options.loadChunkStats},
       loadDenseIndexes_{options.loadDenseIndexes},
+      stripeGroupEncodingViewDeduplicationEnabled_{
+          options.stripeGroupEncodingViewDeduplicationEnabled},
       ioOptions_{[&]() {
+        checkFileHandle(options, file_.get());
         NIMBLE_CHECK(options.ioOptions.has_value(), "ioOptions is not set.");
         NIMBLE_CHECK_NOT_NULL(
             options.ioOptions->metadataIoStats(), "metadataIoStats is null.");
         return *options.ioOptions;
       }()},
+      fileIoContext_{options.fileIoContext},
       indexOptions_{[&]() {
-        // cacheIndex takes effect only when fileHandle and cache are provided.
-        const bool cacheEnabled =
-            options.cacheIndex && options.fileHandle != nullptr;
-        if (cacheEnabled) {
-          NIMBLE_CHECK_NOT_NULL(options.cache, "cacheIndex requires cache");
-        }
-        return index::IndexLookup::Options{
+        index::IndexLookup::Options indexOptions{
             .file = file_,
             .ioOptions = &ioOptions_,
-            .fileHandle = cacheEnabled ? options.fileHandle : nullptr,
-            .cache = cacheEnabled ? options.cache : nullptr,
+            .maxCacheEntrySize = options.maxCacheEntrySize,
             // preloadIndex requires pinIndex; auto-promote so the caller only
             // needs to flip one knob.
             .pinIndex = options.pinIndex || options.preloadIndex,
-            .preloadIndex = options.preloadIndex};
+            .preloadIndex = options.preloadIndex,
+            .cacheKeyEncodingViews = options.cacheKeyEncodingViews,
+            .fileIoContext = fileIoContext_,
+            .keyStreamLocator = [this](
+                                    uint32_t stripeGroupIndex,
+                                    std::span<const uint32_t> keyStreamIds) {
+              return stripeMetadata(stripeGroupIndex, keyStreamIds);
+            }};
+        if (!options.cacheIndex) {
+          return indexOptions;
+        }
+
+        indexOptions.blockCache = options.blockCache;
+
+        // Only a cache uses the handle. Without one, the handle's file may not
+        // be the reader's file, and a copy would keep it alive.
+        if (indexOptions.blockCache != nullptr &&
+            options.fileHandle != nullptr) {
+          indexOptions.fileHandle = *options.fileHandle;
+        }
+        return indexOptions;
       }()},
       metadataInput_{[&]() {
         MetadataInput::Options metadataOptions{
@@ -238,14 +285,14 @@ TabletReader::TabletReader(
             .ioStats = ioOptions_.metadataIoStats(),
             .maxCoalesceDistance = ioOptions_.maxCoalesceDistance(),
             .maxCoalesceBytes = ioOptions_.maxCoalesceBytes(),
-            .executor = ioOptions_.ioExecutor().get()};
-        // cacheMetadata takes effect only when fileHandle and cache are
-        // provided.
-        if (options.cacheMetadata && options.fileHandle != nullptr) {
-          NIMBLE_CHECK_NOT_NULL(options.cache, "cacheMetadata requires cache");
+            .executor = ioOptions_.ioExecutor().get(),
+            .fileHandle = options.fileHandle,
+            .fileIoContext = fileIoContext_};
+
+        // cacheMetadata takes effect only with blockCache.
+        if (options.cacheMetadata) {
           metadataOptions.maxCacheEntrySize = options.maxCacheEntrySize;
-          metadataOptions.fileHandle = options.fileHandle;
-          metadataOptions.cache = options.cache;
+          metadataOptions.blockCache = options.blockCache;
         }
         return MetadataInput::create(file_.get(), metadataOptions);
       }()},
@@ -254,6 +301,11 @@ TabletReader::TabletReader(
             return loadStripeGroup(stripeGroupIndex);
           },
           options.pinMetadata},
+      vectorIndexCache_{
+          [this](const std::string& columnName) {
+            return loadVectorIndex(columnName);
+          },
+          options.pinIndex},
       chunkStatsCache_{
           [this](uint32_t stripeGroupIndex) {
             return loadChunkStatsGroup(stripeGroupIndex);
@@ -341,6 +393,7 @@ void TabletReader::init(const Options& options) {
   initClusterIndex();
   initChunkStats(footerView, footerOffset);
   initDenseIndexes();
+  initVectorIndexes();
 
   cacheMetadata(footerView, footerOffset);
 }
@@ -387,11 +440,12 @@ void TabletReader::loadFooter(
 
     const uint64_t footerBufOffset =
         footerIoSize - Postscript::kSize - ps_.footerSize();
-    footer_ = std::make_unique<MetadataBuffer>(MetadataBuffer::decompress(
-        std::string_view{
-            footerBuf->as<char>() + footerBufOffset, ps_.footerSize()},
-        ps_.footerCompressionType(),
-        pool_));
+    footer_ = std::make_unique<MetadataBuffer>(toPinnedBuffer(
+        MetadataBuffer::decompress(
+            std::string_view{
+                footerBuf->as<char>() + footerBufOffset, ps_.footerSize()},
+            ps_.footerCompressionType(),
+            pool_)));
   } else {
     // Adaptive mode: read PS first, then footer.
     ensureBuffer(footerBuf, Postscript::kSize, pool_);
@@ -408,8 +462,9 @@ void TabletReader::loadFooter(
     ensureBuffer(footerBuf, ps_.footerSize(), pool_);
     metadataInput_->readRaw(
         footerOffset, ps_.footerSize(), footerBuf->asMutable<char>());
-    footer_ = std::make_unique<MetadataBuffer>(MetadataBuffer::decompress(
-        std::move(footerBuf), ps_.footerCompressionType(), pool_));
+    footer_ = std::make_unique<MetadataBuffer>(toPinnedBuffer(
+        MetadataBuffer::decompress(
+            std::move(footerBuf), ps_.footerCompressionType(), pool_)));
   }
 }
 
@@ -468,6 +523,7 @@ bool TabletReader::initFromCache(const Options& options) {
   initClusterIndex();
   initChunkStats();
   initDenseIndexes();
+  initVectorIndexes();
   return true;
 }
 
@@ -540,7 +596,10 @@ void TabletReader::cacheMetadata(
   }
 
   if (chunkStats_ != nullptr) {
-    auto chunkStatsIt = optionalSections_.find(std::string{kChunkStatsSection});
+    const auto sectionName = chunkStatsVersion_ == ChunkStatsVersion::kV2
+        ? kChunkStatsV2Section
+        : kChunkStatsSection;
+    auto chunkStatsIt = optionalSections_.find(std::string{sectionName});
     NIMBLE_CHECK(chunkStatsIt != optionalSections_.end());
     cacheSection(chunkStatsIt->second);
 
@@ -579,6 +638,7 @@ void TabletReader::loadStripes(
   }
   if (options.loadChunkStats) {
     updateOffset(kChunkStatsSection);
+    updateOffset(kChunkStatsV2Section);
   }
   const uint64_t requiredSize = fileSize_ - requiredOffset;
   if (requiredSize > footerIoSize) {
@@ -690,13 +750,33 @@ void TabletReader::initStripes(
       stripes->group_indices()->size(),
       "Unexpected stripe count");
   stripeOffsets_ = stripes->offsets()->data();
+  stripeSizes_ = stripes->sizes()->data();
 
-  // Build prefix sum for O(log n) rowToStripe lookup.
+  // Build prefix sum for O(log n) rowToStripe lookup. Check that group_indices
+  // starts at 0 and grows by 0 or 1 per stripe: firstStripe(), stripeCount()
+  // and StripeGroup binary search it, and every stripe group must hold a
+  // stripe.
   const auto* rowCounts = stripes->row_counts()->data();
+  const auto* groupIndices = stripes->group_indices();
   stripeRows_.resize(stripeCount_ + 1);
   stripeRows_[0] = 0;
   for (uint32_t i = 0; i < stripeCount_; ++i) {
     stripeRows_[i + 1] = stripeRows_[i] + rowCounts[i];
+    if (i == 0) {
+      NIMBLE_CHECK_FILE_EQ(
+          groupIndices->Get(0),
+          0,
+          "The first stripe must be in stripe group 0.");
+      continue;
+    }
+    NIMBLE_CHECK_FILE_LE(
+        groupIndices->Get(i - 1),
+        groupIndices->Get(i),
+        "Stripe group indices must be non-decreasing.");
+    NIMBLE_CHECK_FILE_LE(
+        groupIndices->Get(i),
+        groupIndices->Get(i - 1) + 1,
+        "Stripe group indices must grow by at most one per stripe.");
   }
 
   // Eagerly pin the first stripe group if covered by the speculative buffer.
@@ -716,7 +796,11 @@ void TabletReader::initStripes(
       stripeGroupCache_.pin(
           0,
           std::make_shared<StripeGroup>(
-              0, *stripes_, std::move(metadataBuffer), pool_));
+              0,
+              *stripes_,
+              std::move(metadataBuffer),
+              stripeGroupEncodingViewDeduplicationEnabled_,
+              pool_));
     }
   }
 }
@@ -775,7 +859,7 @@ void TabletReader::initSharedDictionaries(const Options& options) {
 std::vector<std::string> TabletReader::preloadSectionNames(
     const Options& options) const {
   std::vector<std::string> names;
-  names.reserve(options.preloadOptionalSections.size() + 3);
+  names.reserve(options.preloadOptionalSections.size() + 4);
   auto addName = [&names](std::string name) {
     if (std::find(names.begin(), names.end(), name) == names.end()) {
       names.emplace_back(std::move(name));
@@ -789,6 +873,7 @@ std::vector<std::string> TabletReader::preloadSectionNames(
   }
   addName(std::string{kPropertiesSection});
   addName(std::string{kDictionarySection});
+  addName(std::string{kVectorIndexSection});
   return names;
 }
 
@@ -825,7 +910,7 @@ uint64_t TabletReader::calculateChecksum(
     sizeToRead -= sizeOneRead;
     offset += sizeOneRead;
   }
-  return checksum->getChecksum();
+  return checksum->getChecksum64();
 }
 
 namespace {
@@ -850,17 +935,21 @@ struct LoadTask {
   std::vector<StreamTask> streamTasks;
 };
 
-class PreloadedStreamLoader : public StreamLoader {
+class IOBufStreamLoader : public StreamLoader {
  public:
-  explicit PreloadedStreamLoader(Vector<char>&& stream)
-      : stream_{std::move(stream)} {}
+  explicit IOBufStreamLoader(folly::IOBuf&& stream)
+      : stream_{std::move(stream)} {
+    // getStream() returns a single contiguous view (no-op for single-buffer
+    // reads).
+    stream_.coalesce();
+  }
 
   const std::string_view getStream() const override {
-    return {stream_.data(), stream_.size()};
+    return {reinterpret_cast<const char*>(stream_.data()), stream_.length()};
   }
 
  private:
-  const Vector<char> stream_;
+  folly::IOBuf stream_;
 };
 
 struct RegionHash {
@@ -899,7 +988,11 @@ std::shared_ptr<StripeGroup> TabletReader::loadStripeGroup(
 
   const auto section = toMetadataSection(stripeGroupInfo);
   return std::make_shared<StripeGroup>(
-      stripeGroupIndex, *stripes_, readMetadata(section), pool_);
+      stripeGroupIndex,
+      *stripes_,
+      readMetadata(section),
+      stripeGroupEncodingViewDeduplicationEnabled_,
+      pool_);
 }
 
 std::shared_ptr<StripeGroup> TabletReader::stripeGroup(
@@ -907,36 +1000,99 @@ std::shared_ptr<StripeGroup> TabletReader::stripeGroup(
   return stripeGroupCache_.getOrCreate(stripeGroupIndex);
 }
 
+std::vector<StripeMetadata> TabletReader::stripeMetadata(
+    uint32_t stripeGroupIndex,
+    std::span<const uint32_t> streamIds) const {
+  const auto group = stripeGroup(stripeGroupIndex);
+  std::vector<StripeMetadata> stripes;
+  stripes.reserve(group->stripeCount());
+  const uint32_t endStripe = group->firstStripe() + group->stripeCount();
+  for (uint32_t stripe = group->firstStripe(); stripe < endStripe; ++stripe) {
+    auto& metadata = stripes.emplace_back(
+        StripeMetadata{
+            .stripe = stripe,
+            .offset = stripeOffset(stripe),
+            .numRows = stripeRowCount(stripe),
+            .streams =
+                std::vector<StripeGroup::StreamMetadata>(streamIds.size()),
+        });
+    group->streamLocations(stripe, streamIds, metadata.streams);
+  }
+  return stripes;
+}
+
+std::shared_ptr<ChunkStatsGroup> TabletReader::createChunkStatsGroup(
+    uint32_t firstStripe,
+    uint32_t stripeCount,
+    std::unique_ptr<MetadataBuffer> metadata) const {
+  return ChunkStatsGroup::create(
+      chunkStatsVersion_,
+      firstStripe,
+      stripeCount,
+      std::move(metadata),
+      *pool_);
+}
+
 TabletReader::StripeGroupMetadata TabletReader::loadStripeGroupMetadata(
     uint32_t stripeGroupIndex) const {
+  auto groups =
+      loadStripeGroupMetadata(std::span<const uint32_t>{&stripeGroupIndex, 1});
+  NIMBLE_CHECK_EQ(groups.size(), 1);
+  return std::move(groups.front());
+}
+
+std::vector<TabletReader::StripeGroupMetadata>
+TabletReader::loadStripeGroupMetadata(
+    std::span<const uint32_t> stripeGroupIndices) const {
   const auto* footer = footerRoot(*footer_);
-  const auto groupSection =
-      toMetadataSection(footer->stripe_groups()->Get(stripeGroupIndex));
-
-  const bool hasChunkStats = this->hasChunkStats(stripeGroupIndex);
-
   std::vector<MetadataSection> sections;
-  sections.emplace_back(groupSection);
-  if (hasChunkStats) {
-    sections.emplace_back(chunkStats_->groupMetadata(stripeGroupIndex));
+  sections.reserve(2 * stripeGroupIndices.size());
+  for (const auto stripeGroupIndex : stripeGroupIndices) {
+    sections.push_back(
+        toMetadataSection(footer->stripe_groups()->Get(stripeGroupIndex)));
+    if (hasChunkStats(stripeGroupIndex)) {
+      sections.push_back(chunkStats_->groupMetadata(stripeGroupIndex));
+    }
   }
-
-  auto results = metadataInput_->load(sections);
-
-  auto groupMetadata = std::make_unique<MetadataBuffer>(std::move(*results[0]));
-
-  StripeGroupMetadata result;
-  result.stripeGroup = std::make_shared<StripeGroup>(
-      stripeGroupIndex, *stripes_, std::move(groupMetadata), pool_);
-  if (hasChunkStats) {
-    auto chunkStatsMetadata =
-        std::make_unique<MetadataBuffer>(std::move(*results[1]));
-    result.chunkStats = ChunkStatsGroup::create(
-        result.stripeGroup->firstStripe(),
-        result.stripeGroup->stripeCount(),
-        std::move(chunkStatsMetadata));
+  auto buffers = metadataInput_->load(sections);
+  size_t bufferIndex{0};
+  std::vector<StripeGroupMetadata> groups;
+  groups.reserve(stripeGroupIndices.size());
+  for (const auto stripeGroupIndex : stripeGroupIndices) {
+    auto& group = groups.emplace_back();
+    auto metadata =
+        std::make_unique<MetadataBuffer>(std::move(*buffers[bufferIndex++]));
+    group.stripeGroup = std::make_shared<StripeGroup>(
+        stripeGroupIndex,
+        *stripes_,
+        std::move(metadata),
+        stripeGroupEncodingViewDeduplicationEnabled_,
+        pool_);
+    if (hasChunkStats(stripeGroupIndex)) {
+      auto chunkMetadata =
+          std::make_unique<MetadataBuffer>(std::move(*buffers[bufferIndex++]));
+      group.chunkStats = createChunkStatsGroup(
+          group.stripeGroup->firstStripe(),
+          group.stripeGroup->stripeCount(),
+          std::move(chunkMetadata));
+    }
   }
-  return result;
+  return groups;
+}
+
+TabletReader::StripeGroupMetadata TabletReader::cacheStripeGroupMetadata(
+    uint32_t stripeGroupIndex,
+    StripeGroupMetadata metadata) const {
+  StripeGroupMetadata cached;
+  cached.stripeGroup = stripeGroupCache_.getOrCreate(
+      stripeGroupIndex,
+      [&metadata](uint32_t) { return std::move(metadata.stripeGroup); });
+  if (hasChunkStats(stripeGroupIndex)) {
+    cached.chunkStats = chunkStatsCache_.getOrCreate(
+        stripeGroupIndex,
+        [&metadata](uint32_t) { return std::move(metadata.chunkStats); });
+  }
+  return cached;
 }
 
 uint32_t TabletReader::streamOffset(
@@ -950,14 +1106,14 @@ uint32_t TabletReader::streamSize(
     const StripeIdentifier& stripe,
     uint32_t streamId) const {
   NIMBLE_DCHECK_LT(stripe.stripeId(), stripeCount_, "Stripe is out of range.");
-  // Mirrors streamOffset: StripeGroup::streamSize already returns 0 for an
+  // Mirrors streamOffset: StripeGroup::streamSize already rejects an
   // out-of-range streamId, so delegate without a redundant guard here.
   return stripe.stripeGroup()->streamSize(stripe.stripeId(), streamId);
 }
 
 void TabletReader::streamLocations(
     const StripeIdentifier& stripe,
-    std::span<StreamLocation> locations) const {
+    std::span<StreamMetadata> locations) const {
   NIMBLE_DCHECK_LT(stripe.stripeId(), stripeCount_, "Stripe is out of range.");
   stripe.stripeGroup()->streamLocations(stripe.stripeId(), locations);
 }
@@ -965,15 +1121,40 @@ void TabletReader::streamLocations(
 void TabletReader::streamLocations(
     const StripeIdentifier& stripe,
     std::span<const uint32_t> streamIds,
-    std::span<StreamLocation> locations) const {
+    std::span<StreamMetadata> locations) const {
   NIMBLE_DCHECK_LT(stripe.stripeId(), stripeCount_, "Stripe is out of range.");
   stripe.stripeGroup()->streamLocations(
       stripe.stripeId(), streamIds, locations);
 }
 
+TabletReader::StreamMetadata TabletReader::streamLocation(
+    const StripeIdentifier& stripe,
+    uint32_t streamId) const {
+  NIMBLE_DCHECK_LT(stripe.stripeId(), stripeCount_, "Stripe is out of range.");
+  return stripe.stripeGroup()->streamLocation(stripe.stripeId(), streamId);
+}
+
 uint32_t TabletReader::streamCount(const StripeIdentifier& stripe) const {
   NIMBLE_DCHECK_LT(stripe.stripeId(), stripeCount_, "Stripe is out of range.");
   return stripe.stripeGroup()->streamCount();
+}
+
+std::vector<StripeGroupDescriptor> TabletReader::stripeGroupDescriptors(
+    std::span<const uint32_t> stripes) const {
+  const auto* stripeGroups = footerRoot(*footer_)->stripe_groups();
+  std::vector<StripeGroupDescriptor> descriptors;
+  descriptors.reserve(stripes.size());
+  for (const auto stripe : stripes) {
+    NIMBLE_CHECK_LT(stripe, stripeCount_, "Stripe is out of range.");
+    const auto groupIndex = stripeGroupIndex(stripe);
+    uint64_t metadataSize =
+        decompressedSize(toMetadataSection(stripeGroups->Get(groupIndex)));
+    if (hasChunkStats(groupIndex)) {
+      metadataSize += decompressedSize(chunkStats_->groupMetadata(groupIndex));
+    }
+    descriptors.push_back({.index = groupIndex, .metadataSize = metadataSize});
+  }
+  return descriptors;
 }
 
 StripeIdentifier TabletReader::stripeIdentifier(uint32_t stripeIndex) const {
@@ -998,24 +1179,81 @@ StripeIdentifier TabletReader::stripeIdentifier(uint32_t stripeIndex) const {
         hasChunkStats ? chunkStats(stripeGroupIndex) : nullptr};
   }
 
-  // At least one is not cached — use coalesced loading.
-  auto loaded = loadStripeGroupMetadata(stripeGroupIndex);
+  auto metadata = cacheStripeGroupMetadata(
+      stripeGroupIndex, loadStripeGroupMetadata(stripeGroupIndex));
+  return StripeIdentifier{
+      stripeIndex,
+      std::move(metadata.stripeGroup),
+      std::move(metadata.chunkStats)};
+}
 
-  // Inject into caches using custom builder that returns the already-loaded
-  // objects. This ensures the cache holds the reference.
-  auto cachedStripeGroup = stripeGroupCache_.getOrCreate(
-      stripeGroupIndex,
-      [&loaded](uint32_t) { return std::move(loaded.stripeGroup); });
+std::vector<StripeIdentifier> TabletReader::stripeIdentifiers(
+    uint32_t stripeOffset,
+    uint32_t numStripes) const {
+  NIMBLE_CHECK_LE(stripeOffset, stripeCount_, "Stripe index out of bounds");
+  NIMBLE_CHECK_LE(
+      numStripes,
+      stripeCount_ - stripeOffset,
+      "Stripe load range exceeds the tablet");
+  NIMBLE_CHECK_GT(numStripes, 0);
+  std::vector<uint32_t> stripes(numStripes);
+  std::iota(stripes.begin(), stripes.end(), stripeOffset);
+  return stripeIdentifiers(stripes);
+}
 
-  std::shared_ptr<ChunkStatsGroup> cachedChunkStats;
-  if (hasChunkStats) {
-    cachedChunkStats = chunkStatsCache_.getOrCreate(
-        stripeGroupIndex,
-        [&loaded](uint32_t) { return std::move(loaded.chunkStats); });
+std::vector<StripeIdentifier> TabletReader::stripeIdentifiers(
+    std::span<const uint32_t> stripes) const {
+  // Ascending stripes map to non-decreasing groups, so comparing with the last
+  // group seen is enough to list each group once.
+  std::vector<uint32_t> groupIndices;
+  std::vector<size_t> groupSlots;
+  groupSlots.reserve(stripes.size());
+  for (size_t i{0}; i < stripes.size(); ++i) {
+    NIMBLE_CHECK_LT(stripes[i], stripeCount_, "Stripe is out of range.");
+    if (i > 0) {
+      NIMBLE_CHECK_LT(
+          stripes[i - 1], stripes[i], "Stripes must be strictly ascending.");
+    }
+    const auto groupIndex = stripeGroupIndex(stripes[i]);
+    if (groupIndices.empty() || groupIndices.back() != groupIndex) {
+      groupIndices.push_back(groupIndex);
+    }
+    groupSlots.push_back(groupIndices.size() - 1);
   }
 
-  return StripeIdentifier{
-      stripeIndex, std::move(cachedStripeGroup), std::move(cachedChunkStats)};
+  std::vector<StripeGroupMetadata> groups(groupIndices.size());
+  std::vector<uint32_t> missingGroups;
+  std::vector<size_t> missingSlots;
+  for (size_t i{0}; i < groupIndices.size(); ++i) {
+    const auto groupIndex = groupIndices[i];
+    const bool needsChunkStats = hasChunkStats(groupIndex);
+    if (stripeGroupCache_.hasCacheEntry(groupIndex) &&
+        (!needsChunkStats || chunkStatsCache_.hasCacheEntry(groupIndex))) {
+      groups[i].stripeGroup = stripeGroup(groupIndex);
+      if (needsChunkStats) {
+        groups[i].chunkStats = chunkStats(groupIndex);
+      }
+    } else {
+      missingGroups.push_back(groupIndex);
+      missingSlots.push_back(i);
+    }
+  }
+  if (!missingGroups.empty()) {
+    auto loaded = loadStripeGroupMetadata(missingGroups);
+    for (size_t i{0}; i < loaded.size(); ++i) {
+      groups[missingSlots[i]] =
+          cacheStripeGroupMetadata(missingGroups[i], std::move(loaded[i]));
+    }
+  }
+
+  std::vector<StripeIdentifier> identifiers;
+  identifiers.reserve(stripes.size());
+  for (size_t i{0}; i < stripes.size(); ++i) {
+    const auto& metadata = groups[groupSlots[i]];
+    identifiers.emplace_back(
+        stripes[i], metadata.stripeGroup, metadata.chunkStats);
+  }
+  return identifiers;
 }
 
 std::vector<std::unique_ptr<StreamLoader>> TabletReader::load(
@@ -1040,22 +1278,18 @@ std::vector<std::unique_ptr<StreamLoader>> TabletReader::load(
   regionToStreamIndices.reserve(streamsToLoad);
   uniqueRegions.reserve(streamsToLoad);
 
+  std::vector<StreamMetadata> locations(streamsToLoad);
+  stripeGroup->streamLocations(stripeId, streamIdentifiers, locations);
   for (uint32_t i = 0; i < streamsToLoad; ++i) {
     const uint32_t streamIdentifier = streamIdentifiers[i];
-    if (streamIdentifier >= stripeGroup->streamCount()) {
-      streams[i] = nullptr;
-      continue;
-    }
-
-    const uint32_t streamSize =
-        stripeGroup->streamSize(stripeId, streamIdentifier);
+    const StreamMetadata& location = locations[i];
+    const uint32_t streamSize = location.size;
     if (streamSize == 0) {
       streams[i] = nullptr;
       continue;
     }
 
-    const auto streamStart =
-        stripeOffset + stripeGroup->streamOffset(stripeId, streamIdentifier);
+    const auto streamStart = stripeOffset + location.offset;
 
     auto it = regionToStreamIndices.emplace(
         velox::common::Region{streamStart, streamSize},
@@ -1068,19 +1302,22 @@ std::vector<std::unique_ptr<StreamLoader>> TabletReader::load(
   }
   if (!uniqueRegions.empty()) {
     std::vector<folly::IOBuf> iobufs(uniqueRegions.size());
-    file_->preadv(uniqueRegions, {iobufs.data(), iobufs.size()});
+    file_->preadv(
+        uniqueRegions, {iobufs.data(), iobufs.size()}, fileIoContext_);
     NIMBLE_DCHECK_EQ(
         iobufs.size(), uniqueRegions.size(), "Buffer size mismatch.");
     for (uint32_t i = 0; i < uniqueRegions.size(); ++i) {
       // @lint-ignore CLANGTIDY facebook-hte-LocalUncheckedArrayBounds
-      const auto size = iobufs[i].computeChainDataLength();
+      auto& iobuf = iobufs[i];
       const auto& streamIndices = regionToStreamIndices[uniqueRegions[i]];
-      for (uint32_t streamIndex : streamIndices) {
-        Vector<char> vector{pool_, size};
-        copyTo(iobufs[i], vector.data(), vector.size());
-        streams[streamIndex] =
-            std::make_unique<PreloadedStreamLoader>(std::move(vector));
+      // The last stream mapped to a region takes ownership of the IOBuf;
+      // any others share it via a reference-counted clone.
+      for (size_t j = 0; j + 1 < streamIndices.size(); ++j) {
+        streams[streamIndices[j]] =
+            std::make_unique<IOBufStreamLoader>(iobuf.cloneAsValue());
       }
+      streams[streamIndices.back()] =
+          std::make_unique<IOBufStreamLoader>(std::move(iobuf));
     }
   }
 
@@ -1133,6 +1370,14 @@ bool TabletReader::hasOptionalSection(const std::string& name) const {
   return it != optionalSections_.end();
 }
 
+std::optional<Checkpoint> TabletReader::checkpoint() const {
+  auto section = loadOptionalSection(std::string{kCheckpointSection});
+  if (!section.has_value()) {
+    return std::nullopt;
+  }
+  return Checkpoint::deserialize(section->content());
+}
+
 std::optional<Section> TabletReader::loadOptionalSection(
     const std::string& name,
     bool keepCache) const {
@@ -1156,14 +1401,15 @@ std::optional<Section> TabletReader::loadOptionalSection(
     }
   }
   if (it->second.size() == 0) {
-    return Section{
-        MetadataBuffer{velox::AlignedBuffer::allocate<char>(0, pool_)}};
+    return Section{MetadataBuffer{
+        toPinnedBuffer(velox::AlignedBuffer::allocate<char>(0, pool_))}};
   }
   return Section{std::move(*readMetadata(it->second))};
 }
 
 bool TabletReader::hasChunkStatsSection() const {
-  return hasOptionalSection(std::string{kChunkStatsSection});
+  return hasOptionalSection(std::string{kChunkStatsV2Section}) ||
+      hasOptionalSection(std::string{kChunkStatsSection});
 }
 
 bool TabletReader::hasIndexSection() const {
@@ -1264,6 +1510,39 @@ const index::IndexLookup* TabletReader::denseIndex(
   return denseIndexRegistry_->findIndex(name, columns);
 }
 
+void TabletReader::initVectorIndexes() {
+  auto section = loadOptionalSection(std::string{kVectorIndexSection});
+  if (!section.has_value()) {
+    return;
+  }
+  NIMBLE_CHECK_NULL(
+      vectorIndexDirectory_, "Vector indexes already initialized");
+  vectorIndexDirectory_ = std::make_unique<index::VectorIndexDirectory>(
+      index::VectorIndexDirectory::create(
+          std::move(section.value()), indexOptions_));
+}
+
+bool TabletReader::hasVectorIndex(std::string_view columnName) const {
+  return vectorIndexDirectory_ != nullptr &&
+      vectorIndexDirectory_->contains(columnName);
+}
+
+std::shared_ptr<const index::VectorIndex> TabletReader::vectorIndex(
+    std::string_view columnName) const {
+  if (vectorIndexDirectory_ == nullptr ||
+      !vectorIndexDirectory_->contains(columnName)) {
+    return nullptr;
+  }
+
+  return vectorIndexCache_.getOrCreate(std::string{columnName});
+}
+
+std::shared_ptr<const index::VectorIndex> TabletReader::loadVectorIndex(
+    const std::string& columnName) const {
+  NIMBLE_CHECK_NOT_NULL(vectorIndexDirectory_);
+  return vectorIndexDirectory_->load(columnName);
+}
+
 void TabletReader::initDenseIndexes() {
   if (!loadDenseIndexes_) {
     return;
@@ -1288,15 +1567,23 @@ void TabletReader::initChunkStats(
   if (!loadChunkStats_) {
     return;
   }
-  if (!hasChunkStatsSection()) {
+  // Prefer V2 (Nimble-encoded) over V1 (raw uint32).
+  std::string sectionName;
+  if (hasOptionalSection(std::string{kChunkStatsV2Section})) {
+    sectionName = kChunkStatsV2Section;
+    chunkStatsVersion_ = ChunkStatsVersion::kV2;
+  } else if (hasChunkStatsSection()) {
+    sectionName = kChunkStatsSection;
+    chunkStatsVersion_ = ChunkStatsVersion::kV1;
+  } else {
     return;
   }
 
-  auto section =
-      loadOptionalSection(std::string{kChunkStatsSection}, /*keepCache=*/false);
+  auto section = loadOptionalSection(sectionName, /*keepCache=*/false);
   NIMBLE_CHECK(section.has_value(), "Failed to load chunk stats section.");
 
-  auto chunkStats = ChunkStats::create(std::move(section.value()));
+  auto chunkStats =
+      ChunkStats::create(chunkStatsVersion_, std::move(section.value()));
   if (chunkStats->numGroups() > 0) {
     chunkStats_ = std::move(chunkStats);
   }
@@ -1311,7 +1598,7 @@ void TabletReader::initChunkStats(
       if (metadataBuffer != nullptr) {
         chunkStatsCache_.pin(
             0,
-            ChunkStatsGroup::create(
+            createChunkStatsGroup(
                 firstStripe(0), stripeCount(0), std::move(metadataBuffer)));
       }
     }
@@ -1324,13 +1611,17 @@ uint32_t TabletReader::firstStripe(uint32_t stripeGroupIndex) const {
   const auto* groupIndices = stripesRoot->group_indices();
   NIMBLE_CHECK_NOT_NULL(groupIndices);
 
-  for (uint32_t s = 0; s < stripeCount_; ++s) {
-    if (groupIndices->Get(s) == stripeGroupIndex) {
-      return s;
-    }
-  }
-  NIMBLE_UNREACHABLE(
-      fmt::format("No stripes found for group {}", stripeGroupIndex));
+  // Stripes are assigned to groups in order, so group_indices is
+  // non-decreasing.
+  const auto first = std::lower_bound(
+      groupIndices->begin(), groupIndices->end(), stripeGroupIndex);
+  NIMBLE_CHECK(
+      first != groupIndices->end(),
+      "No stripes found for stripe group {}.",
+      stripeGroupIndex);
+  NIMBLE_CHECK_EQ(
+      *first, stripeGroupIndex, "No stripes found for stripe group.");
+  return static_cast<uint32_t>(first - groupIndices->begin());
 }
 
 uint32_t TabletReader::rowToStripe(uint64_t row) const {
@@ -1355,13 +1646,9 @@ uint32_t TabletReader::stripeCount(uint32_t stripeGroupIndex) const {
   const auto* groupIndices = stripesRoot->group_indices();
   NIMBLE_CHECK_NOT_NULL(groupIndices);
 
-  uint32_t count = 0;
-  for (uint32_t s = 0; s < stripeCount_; ++s) {
-    if (groupIndices->Get(s) == stripeGroupIndex) {
-      ++count;
-    }
-  }
-  return count;
+  const auto [first, last] = std::equal_range(
+      groupIndices->begin(), groupIndices->end(), stripeGroupIndex);
+  return static_cast<uint32_t>(last - first);
 }
 
 std::shared_ptr<ChunkStatsGroup> TabletReader::chunkStats(
@@ -1382,10 +1669,11 @@ std::shared_ptr<ChunkStatsGroup> TabletReader::loadChunkStatsGroup(
     return nullptr;
   }
 
-  return ChunkStatsGroup::create(
+  auto metadata = readMetadata(section);
+  return createChunkStatsGroup(
       this->firstStripe(stripeGroupIndex),
       this->stripeCount(stripeGroupIndex),
-      readMetadata(section));
+      std::move(metadata));
 }
 
 } // namespace facebook::nimble

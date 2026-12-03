@@ -127,6 +127,48 @@ void skipParquetSchemaNode(
   }
 }
 
+// Returns whether 'repeatedGroup', the repeated group child of the
+// LIST-annotated 'list', is the list element itself rather than the middle
+// level of a three-level LIST. Follows the LIST backward-compatibility rules in
+// https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#lists.
+// Uses the physical names and field count so that column pruning and lowercase
+// names do not change the result.
+bool isLegacyListElementGroup(
+    const thrift::SchemaElement& list,
+    const thrift::SchemaElement& repeatedGroup) {
+  return *repeatedGroup.num_children() > 1 ||
+      *repeatedGroup.name() == "array" ||
+      *repeatedGroup.name() == *list.name() + "_tuple";
+}
+
+// A repeated group may be the row element itself or an intermediate LIST
+// wrapper. Pass the requested row type only when the group is the element.
+bool shouldUnwrapArrayOfRow(
+    const TypePtr& requestedType,
+    const thrift::SchemaElement& parent,
+    const thrift::SchemaElement& child,
+    bool parentIsRepeated) {
+  if (parentIsRepeated || !requestedType || !requestedType->isArray() ||
+      !requestedType->asArray().elementType()->isRow()) {
+    return false;
+  }
+  if (!child.repetition_type() ||
+      apache::thrift::can_throw(*child.repetition_type()) !=
+          thrift::FieldRepetitionType::REPEATED ||
+      !child.num_children() ||
+      (child.logicalType() &&
+       child.logicalType()->getType() == thrift::LogicalType::Type::LIST)) {
+    return false;
+  }
+
+  const bool parentIsList =
+      (parent.logicalType() &&
+       parent.logicalType()->getType() == thrift::LogicalType::Type::LIST) ||
+      (parent.converted_type() &&
+       *parent.converted_type() == thrift::ConvertedType::LIST);
+  return parentIsList && isLegacyListElementGroup(parent, child);
+}
+
 // An unannotated array in Parquet is a repeated field that is not explicitly
 // marked as a LIST logical type. If current schema element is a repeated field
 // and the requested type is an array, we treat the current schema element as an
@@ -250,6 +292,8 @@ ParquetReaderFactory::createFormatOptions(
       ParquetConfig::allowInt32Narrowing(connectorConfig, session));
   options->setFooterMemoryTrackingThreshold(
       ParquetConfig::footerMemoryTrackingThreshold(connectorConfig, session));
+  options->setNullStructIfAllFieldsMissing(
+      ParquetConfig::nullStructIfAllFieldsMissing(connectorConfig, session));
   return options;
 }
 
@@ -292,6 +336,10 @@ class ReaderBase {
 
   const std::shared_ptr<const dwio::common::TypeWithId>& schemaWithId() {
     return schemaWithId_;
+  }
+
+  bool nullStructIfAllFieldsMissing() const {
+    return parquetReaderOptions_.nullStructIfAllFieldsMissing();
   }
 
   bool isFileColumnNamesReadAsLowerCase() const {
@@ -606,10 +654,6 @@ std::unique_ptr<ParquetTypeWithId> ReaderBase::getParquetColumnInfo(
   }
 
   const auto mappingMode = options_.columnMappingMode();
-  auto physicalName = *schemaElement.name();
-  if (isFileColumnNamesReadAsLowerCase()) {
-    physicalName = functions::stringImpl::utf8StrToLowerCopy(physicalName);
-  }
   auto name = schemaElementNameOrFieldId(schemaElement, mappingMode);
   if (isFileColumnNamesReadAsLowerCase()) {
     name = functions::stringImpl::utf8StrToLowerCopy(name);
@@ -677,6 +721,25 @@ std::unique_ptr<ParquetTypeWithId> ReaderBase::getParquetColumnInfo(
       TypePtr childRequestedType = nullptr;
       const ParquetFieldId* childRequestedFieldIds = nullptr;
       bool followChild = true;
+
+      if (shouldUnwrapArrayOfRow(
+              requestedType, schemaElement, schema[schemaIdx], isRepeated)) {
+        childRequestedType = requestedType->asArray().elementType();
+        // The repeated group is the element itself, so it takes the element
+        // field IDs and name like the element node of a three-level LIST.
+        if (mappingMode == dwio::common::ColumnMappingMode::kParquetFieldId &&
+            requestedFieldIds != nullptr &&
+            !requestedFieldIds->children.empty()) {
+          childRequestedFieldIds = &requestedFieldIds->children[0];
+          columnNames.emplace_back("element");
+        } else if (
+            mappingMode == dwio::common::ColumnMappingMode::kPosition &&
+            !isParquetReservedKeyword(childName, curSchemaIdx, schemaIdx)) {
+          // Positional mapping has no requested name for the element, and the
+          // element pushes its own name only if it is a reserved keyword.
+          columnNames.emplace_back(childName);
+        }
+      }
 
       if (requestedRowType) {
         if (mappingMode == dwio::common::ColumnMappingMode::kName) {
@@ -886,7 +949,7 @@ std::unique_ptr<ParquetTypeWithId> ReaderBase::getParquetColumnInfo(
               std::nullopt,
               std::nullopt,
               maxRepeat + 1,
-              maxDefine,
+              maxDefine + 1,
               isOptional,
               isRepeated);
         }
@@ -903,14 +966,10 @@ std::unique_ptr<ParquetTypeWithId> ReaderBase::getParquetColumnInfo(
               thrift::FieldRepetitionType::REPEATED) {
         auto convertedType = schema[parentSchemaIdx].converted_type();
         if (convertedType && *convertedType == thrift::ConvertedType::LIST) {
-          // TODO: the group names need to be checked. According to spec,
-          // https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#lists
-          // the name of the schema element being 'array' is
-          // also an indication of this is a list type
-          // child of LIST
+          // Child of LIST.
           VELOX_CHECK_GE(children.size(), 1);
-          if (children.size() == 1 && physicalName != "array" &&
-              physicalName != *schema[parentSchemaIdx].name() + "_tuple") {
+          if (!isLegacyListElementGroup(
+                  schema[parentSchemaIdx], schemaElement)) {
             auto type =
                 TypeFactory<TypeKind::ARRAY>::create(children[0]->type());
             return std::make_unique<ParquetTypeWithId>(
@@ -1104,7 +1163,7 @@ std::unique_ptr<ParquetTypeWithId> ReaderBase::getParquetColumnInfo(
           std::nullopt,
           std::nullopt,
           maxRepeat,
-          maxDefine - 1,
+          maxDefine,
           isOptional,
           isRepeated);
     }
@@ -1131,21 +1190,12 @@ TypePtr ReaderBase::convertType(
       *schemaElement.repetition_type() == thrift::FieldRepetitionType::REPEATED;
   const bool allowNarrowing = parquetReaderOptions_.allowInt32Narrowing();
 
+  // All values in a column with the UNKNOWN annotation are null, and its
+  // physical type carries no meaning, so it can be read as any requested type.
+  // UnknownColumnReader returns nulls of the requested type.
   if (schemaElement.logicalType() &&
       schemaElement.logicalType()->getType() ==
           thrift::LogicalType::Type::UNKNOWN) {
-    VELOX_CHECK(
-        !requestedType ||
-            isCompatible(
-                requestedType,
-                isRepeated,
-                [](const TypePtr& type) {
-                  return type->kind() == TypeKind::UNKNOWN;
-                }),
-        kTypeMappingErrorFmtStr,
-        "UNKNOWN",
-        requestedType->toString(),
-        *schemaElement.name());
     return UNKNOWN();
   }
 
@@ -1233,13 +1283,18 @@ TypePtr ReaderBase::convertType(
             *schemaElement.name());
         return BIGINT();
 
-      case thrift::ConvertedType::DATE:
+      case thrift::ConvertedType::DATE: {
         VELOX_CHECK_EQ(
             *schemaElement.type(),
             thrift::Type::INT32,
             "DATE converted type can only be set for value of thrift::Type::INT32");
+        const bool readAsTimestamp =
+            requestedType &&
+            isCompatible(requestedType, isRepeated, [](const TypePtr& type) {
+              return type->equivalent(*TIMESTAMP_UTC());
+            });
         VELOX_CHECK(
-            !requestedType ||
+            !requestedType || readAsTimestamp ||
                 isCompatible(
                     requestedType,
                     isRepeated,
@@ -1248,7 +1303,10 @@ TypePtr ReaderBase::convertType(
             "DATE",
             requestedType->toString(),
             *schemaElement.name());
-        return DATE();
+        // Use timestamp decoding and statistics for widened dates while
+        // retaining the physical INT32 type and DATE annotation.
+        return readAsTimestamp ? TIMESTAMP_UTC() : DATE();
+      }
 
       case thrift::ConvertedType::TIMESTAMP_MICROS:
       case thrift::ConvertedType::TIMESTAMP_MILLIS:
@@ -1391,7 +1449,8 @@ TypePtr ReaderBase::convertType(
             isCompatibleRequestedType,
             kTypeMappingErrorFmtStr,
             "TIME MICRO UTC",
-            requestedType->toString());
+            requestedType->toString(),
+            *schemaElement.name());
         return TIME_MICRO_UTC();
       }
 
@@ -1658,7 +1717,8 @@ class ParquetRowReader::Impl {
         splitStats_,
         readerBase_->fileMetaData(),
         readerBase->sessionTimezone(),
-        options_.timestampPrecision());
+        options_.timestampPrecision(),
+        readerBase_->nullStructIfAllFieldsMissing());
     requestedType_ = options_.requestedType() ? options_.requestedType()
                                               : readerBase_->schema();
     columnReader_ = ParquetColumnReader::build(
@@ -1719,6 +1779,7 @@ class ParquetRowReader::Impl {
         bits::setBit(res.filterResult.data(), i);
       }
     }
+    applySplitRowRange(rowGroupInRange, res.filterResult.data());
 
     columnReader_->filterRowGroups(0, parquetStatsContext_, res);
     if (auto& metadataFilter = options_.metadataFilter()) {
@@ -1765,6 +1826,53 @@ class ParquetRowReader::Impl {
       // remainder is released by ~ReaderBase.
       readerBase_->releaseThriftBytes(freedThriftSize);
     }
+  }
+
+  // Narrows the row groups in the byte range to those holding rows of the
+  // split row range, if one is set, and records the range in file rows.
+  // Row groups outside it are excluded like row groups outside the byte
+  // range.
+  void applySplitRowRange(
+      std::vector<bool>& rowGroupInRange,
+      uint64_t* excluded) {
+    const auto& splitRowRange = options_.splitRowRange();
+    if (!splitRowRange.has_value()) {
+      return;
+    }
+    // The split's rows are the rows of the row groups in its byte range.
+    std::optional<uint64_t> splitStartRow;
+    uint64_t splitNumRows = 0;
+    uint64_t rowNumber = 0;
+    for (auto i = 0; i < rowGroups_.size(); ++i) {
+      const uint64_t numRows = *rowGroups_[i].num_rows();
+      if (rowGroupInRange[i]) {
+        if (!splitStartRow.has_value()) {
+          splitStartRow = rowNumber;
+        }
+        splitNumRows += numRows;
+      }
+      rowNumber += numRows;
+    }
+    uint64_t startRow = 0;
+    uint64_t endRow = 0;
+    if (splitStartRow.has_value() && splitRowRange->firstRow < splitNumRows) {
+      startRow = *splitStartRow + splitRowRange->firstRow;
+      endRow = startRow +
+          std::min(splitRowRange->numRows,
+                   splitNumRows - splitRowRange->firstRow);
+    }
+    rowNumber = 0;
+    for (auto i = 0; i < rowGroups_.size(); ++i) {
+      const uint64_t numRows = *rowGroups_[i].num_rows();
+      if (rowGroupInRange[i] &&
+          (rowNumber + numRows <= startRow || rowNumber >= endRow)) {
+        rowGroupInRange[i] = false;
+        bits::setBit(excluded, i);
+      }
+      rowNumber += numRows;
+    }
+    splitRowRangeStart_ = startRow;
+    splitRowRangeEnd_ = endRow;
   }
 
   int64_t nextRowNumber() {
@@ -1850,8 +1958,22 @@ class ParquetRowReader::Impl {
     currentRowGroupPtr_ = &rowGroups_[rowGroupIds_[nextRowGroupIdsIdx_]];
     rowsInCurrentRowGroup_ = *currentRowGroupPtr_->num_rows();
     currentRowInGroup_ = 0;
+    const auto firstRow = firstRowOfRowGroup_[nextRowGroupIdsIdx_];
     nextRowGroupIdsIdx_++;
     columnReader_->seekToRowGroup(nextRowGroupIndex);
+    if (splitRowRangeEnd_.has_value()) {
+      // Only the first and last row groups can hold rows outside the range.
+      rowsInCurrentRowGroup_ =
+          std::min(rowsInCurrentRowGroup_, *splitRowRangeEnd_ - firstRow);
+      if (*splitRowRangeStart_ > firstRow) {
+        // Start reading at the range's first row. Columns catch up on the next
+        // read: each reads its repetition and definition levels up to the new
+        // offset and skips to it, as after a batch whose rows all fail a
+        // filter.
+        currentRowInGroup_ = *splitRowRangeStart_ - firstRow;
+        columnReader_->setReadOffset(currentRowInGroup_);
+      }
+    }
     return true;
   }
 
@@ -1870,6 +1992,9 @@ class ParquetRowReader::Impl {
   uint64_t rowsInCurrentRowGroup_;
   uint64_t currentRowInGroup_;
   uint32_t skippedStrides_{0};
+  // File rows [start, end) of the split row range, if one is set.
+  std::optional<uint64_t> splitRowRangeStart_;
+  std::optional<uint64_t> splitRowRangeEnd_;
 
   std::unique_ptr<dwio::common::SelectiveColumnReader> columnReader_;
 

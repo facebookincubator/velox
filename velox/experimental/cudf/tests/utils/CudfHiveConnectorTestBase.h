@@ -22,6 +22,7 @@
 #include "velox/experimental/cudf/connectors/hive/CudfHiveDataSource.h"
 
 #include "velox/common/testutil/TempFilePath.h"
+#include "velox/connectors/Connector.h"
 #include "velox/connectors/hive/HiveConnectorSplit.h"
 #include "velox/connectors/hive/TableHandle.h"
 #include "velox/exec/Operator.h"
@@ -59,6 +60,13 @@ class CudfHiveConnectorTestBase
       const RowTypePtr& rowType,
       int32_t numVectors,
       int32_t rowsPerVector);
+
+  /// Returns a ConnectorQueryCtx that allocates from this fixture's pool and
+  /// hands a connector 'sessionProperties' as its catalog's session
+  /// properties. 'sessionProperties' must outlive the result.
+  std::unique_ptr<facebook::velox::connector::ConnectorQueryCtx>
+  makeConnectorQueryCtx(
+      const facebook::velox::config::ConfigBase* sessionProperties) const;
 
   using facebook::velox::exec::test::OperatorTestBase::assertQuery;
 
@@ -127,9 +135,9 @@ class CudfHiveConnectorTestBase
   makeColumnHandle(
       const std::string& name,
       const TypePtr& type,
-      facebook::velox::connector::hive::FileColumnHandle::ColumnType
-          columnType = facebook::velox::connector::hive::HiveColumnHandle::
-              ColumnType::kRegular,
+      facebook::velox::connector::FileColumnHandle::ColumnType columnType =
+          facebook::velox::connector::hive::HiveColumnHandle::ColumnType::
+              kRegular,
       const std::vector<facebook::velox::common::Subfield>& requiredSubfields =
           {}) {
     return std::make_shared<facebook::velox::connector::hive::HiveColumnHandle>(

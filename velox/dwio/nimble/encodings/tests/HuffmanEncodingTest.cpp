@@ -28,7 +28,6 @@
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
-#include "velox/dwio/nimble/encodings/legacy/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/tests/TestUtils.h"
 
 namespace facebook::nimble::test {
@@ -66,13 +65,9 @@ class HuffmanEncodingTest : public ::testing::Test {
     }
 
     const auto encoded = encodeData(values);
-    for (const auto useLegacy : {false, true}) {
-      SCOPED_TRACE(fmt::format("legacy={}", useLegacy));
-      std::unique_ptr<Encoding> encoding = useLegacy
-          ? legacy::EncodingFactory().create(
-                *pool_, encoded, nullptr, Encoding::Options{})
-          : EncodingFactory().create(
-                *pool_, encoded, nullptr, Encoding::Options{});
+    {
+      std::unique_ptr<Encoding> encoding = EncodingFactory().create(
+          *pool_, encoded, nullptr, Encoding::Options{});
       EXPECT_EQ(encoding->encodingType(), EncodingType::Huffman);
       EXPECT_EQ(encoding->dataType(), TypeTraits<T>::dataType);
       EXPECT_EQ(encoding->rowCount(), values.size());
@@ -191,6 +186,33 @@ TEST_F(HuffmanEncodingTest, signedRoundTrip) {
   EXPECT_TRUE(std::equal(result.begin(), result.end(), values.begin()));
 }
 
+TEST_F(HuffmanEncodingTest, skewedDistributionLengthLimitedRoundTrip) {
+  // Fibonacci frequencies force a maximally skewed Huffman tree whose deepest
+  // code is ~n-1 bits, far beyond kMaxCodeBits. Encoding must length-limit the
+  // tree instead of throwing, and the code must still round-trip exactly. A
+  // successful decode also proves the stored table log is <= kMaxCodeBits,
+  // since the decoder rejects anything deeper.
+  Vector<int32_t> values{pool_.get()};
+  uint64_t previous = 0;
+  uint64_t current = 1;
+  for (int32_t symbol = 0; symbol < 28; ++symbol) {
+    for (uint64_t i = 0; i < current; ++i) {
+      values.push_back(symbol);
+    }
+    const uint64_t next = previous + current;
+    previous = current;
+    current = next;
+  }
+
+  // encode() throwing NIMBLE_INCOMPATIBLE_ENCODING here fails the test, which
+  // is the regression being guarded.
+  auto encoding = encode(values);
+
+  Vector<int32_t> result{pool_.get(), values.size()};
+  encoding->materialize(static_cast<uint32_t>(values.size()), result.data());
+  EXPECT_TRUE(std::equal(result.begin(), result.end(), values.begin()));
+}
+
 TEST_F(HuffmanEncodingTest, skipAndPartialReadsCrossCheckpoints) {
   Vector<uint64_t> values{pool_.get()};
   for (uint32_t i = 0; i < 900; ++i) {
@@ -208,6 +230,38 @@ TEST_F(HuffmanEncodingTest, skipAndPartialReadsCrossCheckpoints) {
   Vector<uint64_t> second{pool_.get(), 300};
   encoding->materialize(static_cast<uint32_t>(second.size()), second.data());
   EXPECT_TRUE(std::equal(second.begin(), second.end(), values.begin() + 510));
+}
+
+TEST_F(HuffmanEncodingTest, interleavedSkipsAndReads) {
+  Vector<uint64_t> values{pool_.get()};
+  for (uint32_t i = 0; i < 900; ++i) {
+    values.push_back((i * 7) % 23);
+  }
+
+  // Each step skips, then reads. Decoding continues from the previous read
+  // within a 256-row checkpoint interval and restarts at a checkpoint once a
+  // skip leaves the interval.
+  struct Step {
+    uint32_t skip;
+    uint32_t read;
+
+    std::string debugString() const {
+      return fmt::format("skip {}, read {}", skip, read);
+    }
+  };
+  const std::vector<Step> steps{
+      {0, 10}, {5, 3}, {250, 20}, {0, 300}, {300, 12}};
+  auto encoding = encode(values);
+  uint32_t row{0};
+  for (const auto& step : steps) {
+    SCOPED_TRACE(step.debugString());
+    encoding->skip(step.skip);
+    row += step.skip;
+    Vector<uint64_t> result{pool_.get(), step.read};
+    encoding->materialize(step.read, result.data());
+    EXPECT_TRUE(std::equal(result.begin(), result.end(), values.begin() + row));
+    row += step.read;
+  }
 }
 
 TEST_F(HuffmanEncodingTest, skipRejectsPastEnd) {
@@ -237,6 +291,36 @@ TEST_F(HuffmanEncodingTest, resetAndMaterializeOneAtATime) {
   Vector<int32_t> result{pool_.get(), values.size()};
   encoding->materialize(static_cast<uint32_t>(values.size()), result.data());
   EXPECT_TRUE(std::equal(result.begin(), result.end(), values.begin()));
+}
+
+TEST_F(HuffmanEncodingTest, encodesSingleSymbolAsConstant) {
+  // A slice or a replayed layout can hand Huffman one row or one symbol.
+  const auto expectConstant = [&](uint32_t numRows) {
+    Vector<int32_t> values{pool_.get()};
+    for (uint32_t i = 0; i < numRows; ++i) {
+      values.push_back(7);
+    }
+    auto encoding = encode(values);
+    EXPECT_EQ(encoding->encodingType(), EncodingType::Constant);
+    ASSERT_EQ(encoding->rowCount(), numRows);
+    Vector<int32_t> result{pool_.get(), numRows};
+    encoding->materialize(numRows, result.data());
+    EXPECT_TRUE(std::equal(result.begin(), result.end(), values.begin()));
+  };
+  {
+    SCOPED_TRACE("one row");
+    expectConstant(1);
+  }
+  {
+    SCOPED_TRACE("one symbol");
+    expectConstant(300);
+  }
+}
+
+TEST_F(HuffmanEncodingTest, encodeRejectsEmptyInput) {
+  const Vector<int32_t> values{pool_.get()};
+  NIMBLE_ASSERT_USER_THROW(
+      encodeData(values), "Huffman encoding cannot be empty");
 }
 
 TEST_F(HuffmanEncodingTest, readWithVisitorDenseAndSparseAcrossCheckpoints) {
@@ -299,7 +383,13 @@ TEST_F(HuffmanEncodingTest, estimateRejectsUnsupportedCardinality) {
       std::nullopt);
 }
 
-TEST_F(HuffmanEncodingTest, estimateRejectsCodeTreePastLimit) {
+// Inverts the former estimateRejectsCodeTreePastLimit, which asserted that
+// encode() throws on a tree deeper than kMaxCodeBits and that estimateSize
+// declines the same input so selection never offers it. encode() now
+// length-limits instead of throwing, so there is nothing left to decline and
+// the depth gate is gone from both sides. Same Fibonacci input, both
+// assertions flipped.
+TEST_F(HuffmanEncodingTest, estimateAcceptsCodeTreePastLimit) {
   constexpr std::array<uint32_t, 14> kFrequencies = {
       1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377};
   Vector<uint32_t> values{pool_.get()};
@@ -310,11 +400,15 @@ TEST_F(HuffmanEncodingTest, estimateRejectsCodeTreePastLimit) {
   }
 
   const std::span<const uint32_t> input{values.data(), values.size()};
-  NIMBLE_ASSERT_THROW(encode(values), "Huffman tree exceeds");
-  EXPECT_EQ(
+  EXPECT_NE(
       HuffmanEncoding<uint32_t>::estimateSize(
           input, Statistics<uint32_t>::create(input)),
       std::nullopt);
+
+  auto encoding = encode(values);
+  Vector<uint32_t> result{pool_.get(), values.size()};
+  encoding->materialize(static_cast<uint32_t>(values.size()), result.data());
+  EXPECT_TRUE(std::equal(result.begin(), result.end(), values.begin()));
 }
 
 TEST_F(HuffmanEncodingTest, estimateSizeIncludesCodesAndCheckpoints) {

@@ -20,6 +20,7 @@
 #include <memory>
 #include <optional>
 
+#include <folly/CancellationToken.h>
 #include <folly/container/F14Map.h>
 #include <folly/dynamic.h>
 
@@ -30,8 +31,8 @@ class IoStatistics;
 }
 
 struct FileProperties {
-  std::optional<int64_t> fileSize;
-  std::optional<int64_t> modificationTime;
+  std::optional<int64_t> fileSize{std::nullopt};
+  std::optional<int64_t> modificationTime{std::nullopt};
   std::optional<int64_t> readRangeHint{std::nullopt};
   std::shared_ptr<std::string> extraFileInfo{nullptr};
   folly::F14FastMap<std::string, std::string> fileReadOps{};
@@ -39,6 +40,10 @@ struct FileProperties {
   /// Non-owning pointer to the statistics of the data source that opened the
   /// file. Set locally by the reader at open time, so 'serialize()' skips it.
   io::IoStatistics* ioStatistics{nullptr};
+
+  /// Cancels opening the file when the query that opens it is canceled. Set
+  /// locally by the reader at open time, so 'serialize()' skips it.
+  folly::CancellationToken cancellationToken{};
 
   folly::dynamic serialize() const;
 

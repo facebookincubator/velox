@@ -16,11 +16,14 @@
 #pragma once
 
 #include <fmt/format.h>
+#include <folly/container/F14Map.h>
+#include <folly/container/F14Set.h>
 
 #include <utility>
 
 #include "velox/common/EnumDeclare.h"
 #include "velox/common/rpc/RPCTypes.h"
+#include "velox/common/vectorindex/VectorIndexMetric.h"
 #include "velox/connectors/Connector.h"
 #include "velox/core/Expressions.h"
 #include "velox/core/QueryConfig.h"
@@ -31,15 +34,24 @@ struct ArrowArrayStream;
 namespace facebook::velox::core {
 
 class PlanNodeVisitor;
+class FixedPointNode;
+class StateSourceNode;
+class StateHashJoinNode;
 class PlanNodeVisitorContext;
 
 using PlanNodeId = std::string;
 
 /// Well-known transport identifiers for exchange between workers. A
-/// PartitionedOutputNode names the transport it sends its results over, and the
-/// runtime resolves the matching output buffer manager and operator from the
-/// registry. In-memory buffering is the default. Other applications may define
-/// additional identifiers without modifying this header.
+/// PartitionedOutputNode names the transport type it uses for sending. An
+/// ExchangeNode the transport type that it uses for receiving.
+/// BufferManager, ExchangeClient, PartitionedOutput operator and Exchange
+/// operator are transport dependent. They are instantiated at runtime, using
+/// the transport types from the plan nodes.
+/// Both ends of an exchange edge must name the same transport. Only the
+/// coordinator building the plan sees both fragments, it is responsible for
+/// generating consistent plan fragments across tasks and workers.
+/// In-memory buffering is the default. Other applications may define additional
+/// identifiers without modifying this header.
 struct TransportKind {
   /// In-memory output buffering (the default). How the buffered bytes are
   /// delivered is decided by the layer above -- read locally, fetched over
@@ -57,12 +69,12 @@ struct TransportKind {
 /// Generic representation of InsertTable
 struct InsertTableHandle {
  public:
+  /// @param notNullColumns Throws a user error if any name is empty.
   InsertTableHandle(
       const std::string& connectorId,
       const connector::ConnectorInsertTableHandlePtr&
-          connectorInsertTableHandle)
-      : connectorId_(connectorId),
-        connectorInsertTableHandle_(connectorInsertTableHandle) {}
+          connectorInsertTableHandle,
+      folly::F14FastSet<std::string> notNullColumns);
 
   const std::string& connectorId() const {
     return connectorId_;
@@ -73,12 +85,19 @@ struct InsertTableHandle {
     return connectorInsertTableHandle_;
   }
 
+  /// Target columns that must not contain nulls. Empty if unconstrained.
+  const folly::F14FastSet<std::string>& notNullColumns() const {
+    return notNullColumns_;
+  }
+
  private:
   // Connector ID
   const std::string connectorId_;
 
   // Write request to a DataSink of that connector type
   const connector::ConnectorInsertTableHandlePtr connectorInsertTableHandle_;
+
+  const folly::F14FastSet<std::string> notNullColumns_;
 };
 
 class SortOrder {
@@ -207,7 +226,9 @@ class PlanNode : public ISerializable {
   /// Returns true if this is a leaf plan node and corresponding operator
   /// requires an ExchangeClient to retrieve data. For instance, TableScanNode
   /// is a leaf node that doesn't require an ExchangeClient. But ExchangeNode is
-  /// a leaf node that requires an ExchangeClient.
+  /// a leaf node that requires an ExchangeClient. Except for MergeExchangeNode,
+  /// the task forwards the node's splits, which must be RemoteConnectorSplits,
+  /// to the client.
   virtual bool requiresExchangeClient() const {
     return false;
   }
@@ -241,6 +262,13 @@ class PlanNode : public ISerializable {
   virtual bool supportsBarrier() const {
     return false;
   }
+
+  /// Classifies how an operator contributes to this plan node's input and
+  /// output totals when the node maps to multiple operators:
+  /// kBoth - counts for both input and output (default).
+  /// kInput - counts for the node's input only.
+  /// kOutput - counts for the node's output only.
+  enum class Boundary { kBoth, kInput, kOutput };
 
   /// Returns a set of leaf plan node IDs.
   std::unordered_set<core::PlanNodeId> leafPlanNodeIds() const;
@@ -302,6 +330,14 @@ class PlanNode : public ISerializable {
   static const PlanNode* findFirstNode(
       const PlanNode* root,
       const std::function<bool(const PlanNode* node)>& predicate);
+
+  /// Returns the first node of type T in the tree under 'root', or nullptr.
+  template <typename T>
+  static const T* findFirstNode(const PlanNode* root) {
+    const PlanNode* node = findFirstNode(
+        root, [](const PlanNode* candidate) { return candidate->is<T>(); });
+    return node == nullptr ? nullptr : node->as<T>();
+  }
 
   /// @return PlanNode with matching ID or nullptr if not found.
   static const PlanNode* findNodeById(
@@ -1171,7 +1207,30 @@ class AggregationNode : public PlanNode {
       const std::vector<Aggregate>& aggregates,
       bool ignoreNullKeys,
       bool noGroupsSpanBatches,
+      std::optional<bool> mayRetainInput,
       PlanNodePtr source);
+
+  AggregationNode(
+      const PlanNodeId& id,
+      Step step,
+      const std::vector<FieldAccessTypedExprPtr>& groupingKeys,
+      const std::vector<FieldAccessTypedExprPtr>& preGroupedKeys,
+      const std::vector<std::string>& aggregateNames,
+      const std::vector<Aggregate>& aggregates,
+      bool ignoreNullKeys,
+      bool noGroupsSpanBatches,
+      PlanNodePtr source)
+      : AggregationNode(
+            id,
+            step,
+            groupingKeys,
+            preGroupedKeys,
+            aggregateNames,
+            aggregates,
+            ignoreNullKeys,
+            noGroupsSpanBatches,
+            /*mayRetainInput=*/std::nullopt,
+            source) {}
 
   /// @param globalGroupingSets Group IDs of the global grouping sets produced
   /// by the preceding GroupId node
@@ -1193,7 +1252,34 @@ class AggregationNode : public PlanNode {
       const std::optional<FieldAccessTypedExprPtr>& groupId,
       bool ignoreNullKeys,
       bool noGroupsSpanBatches,
+      std::optional<bool> mayRetainInput,
       PlanNodePtr source);
+
+  AggregationNode(
+      const PlanNodeId& id,
+      Step step,
+      const std::vector<FieldAccessTypedExprPtr>& groupingKeys,
+      const std::vector<FieldAccessTypedExprPtr>& preGroupedKeys,
+      const std::vector<std::string>& aggregateNames,
+      const std::vector<Aggregate>& aggregates,
+      const std::vector<vector_size_t>& globalGroupingSets,
+      const std::optional<FieldAccessTypedExprPtr>& groupId,
+      bool ignoreNullKeys,
+      bool noGroupsSpanBatches,
+      PlanNodePtr source)
+      : AggregationNode(
+            id,
+            step,
+            groupingKeys,
+            preGroupedKeys,
+            aggregateNames,
+            aggregates,
+            globalGroupingSets,
+            groupId,
+            ignoreNullKeys,
+            noGroupsSpanBatches,
+            /*mayRetainInput=*/std::nullopt,
+            source) {}
 
   class Builder {
    public:
@@ -1210,6 +1296,7 @@ class AggregationNode : public PlanNode {
       groupId_ = other.groupId();
       ignoreNullKeys_ = other.ignoreNullKeys();
       noGroupsSpanBatches_ = other.noGroupsSpanBatches();
+      mayRetainInput_ = other.mayRetainInput();
       VELOX_CHECK_EQ(other.sources().size(), 1);
       source_ = other.sources()[0];
     }
@@ -1265,6 +1352,11 @@ class AggregationNode : public PlanNode {
       return *this;
     }
 
+    Builder& mayRetainInput(std::optional<bool> mayRetainInput) {
+      mayRetainInput_ = mayRetainInput;
+      return *this;
+    }
+
     Builder& source(PlanNodePtr source) {
       source_ = std::move(source);
       return *this;
@@ -1300,6 +1392,7 @@ class AggregationNode : public PlanNode {
           groupId_,
           ignoreNullKeys_.value(),
           noGroupsSpanBatches_,
+          mayRetainInput_,
           source_.value());
     }
 
@@ -1314,6 +1407,7 @@ class AggregationNode : public PlanNode {
     std::optional<FieldAccessTypedExprPtr> groupId_ = kDefaultGroupId;
     std::optional<bool> ignoreNullKeys_;
     bool noGroupsSpanBatches_{false};
+    std::optional<bool> mayRetainInput_;
     std::optional<PlanNodePtr> source_;
   };
 
@@ -1386,6 +1480,25 @@ class AggregationNode : public PlanNode {
     return noGroupsSpanBatches_;
   }
 
+  /// Whether an accumulator is allowed to hold a reference to the input vector
+  /// instead of copying the value out of it. If not set, defaults to
+  /// noGroupsSpanBatches(). This only lifts the operator-level restriction; an
+  /// individual aggregate still opts out when it is sorted or distinct, when
+  /// the step is not raw input, or when the function does not support clustered
+  /// input.
+  ///
+  /// Under noGroupsSpanBatches() the reference is dropped as soon as the
+  /// group's output is produced, which bounds the retention. Setting this to
+  /// true without it means a group pins the whole base vector of every batch
+  /// that fed it until extractValues() runs, and nothing bounds that:
+  /// RowContainer::estimateRowSize() does not measure those bytes, so the
+  /// operator's byte-based output trigger never fires on them. Set it only
+  /// after measuring the retained footprint for the specific plan and input
+  /// shape. It trades memory for CPU and does not affect results.
+  const std::optional<bool>& mayRetainInput() const {
+    return mayRetainInput_;
+  }
+
   std::string_view name() const override {
     return "Aggregation";
   }
@@ -1431,6 +1544,10 @@ class AggregationNode : public PlanNode {
   // the streaming aggregation operator to immediately produce the aggregation
   // result for all the groups in each input batch.
   const bool noGroupsSpanBatches_;
+
+  // Whether accumulators may retain a reference to the input vector. Unset
+  // means follow noGroupsSpanBatches_. See mayRetainInput().
+  const std::optional<bool> mayRetainInput_;
 
   const std::vector<PlanNodePtr> sources_;
   const RowTypePtr outputType_;
@@ -1559,7 +1676,8 @@ class TableWriteNode : public PlanNode {
   ///   - grouping keys must be a subset of 'columns' (partition columns).
   ///   - grouping keys must not contain duplicates.
   /// @param insertTableHandle Connector-specific handle identifying the
-  /// target table and write operation.
+  /// target table and write operation. Its notNullColumns() must be a subset
+  /// of 'columnNames'.
   /// @param hasPartitioningScheme Whether a partitioning scheme is configured
   /// for shuffles. Controls which query config determines the number of
   /// writer operator instances: 'task_partitioned_writer_count' if true,
@@ -2181,8 +2299,27 @@ using GroupIdNodePtr = std::shared_ptr<const GroupIdNode>;
 
 class ExchangeNode : public PlanNode {
  public:
+  ExchangeNode(
+      const PlanNodeId& id,
+      RowTypePtr type,
+      std::string serdeKind,
+      std::string transportKind)
+      : PlanNode(id),
+        outputType_(std::move(type)),
+        serdeKind_(std::move(serdeKind)),
+        transportKind_(std::move(transportKind)) {}
+
+  /// Backward-compatible constructor without an explicit transport; defaults
+  /// to the in-memory transport. Prefer the constructor with an explicit
+  /// transport. This default does not extend to Builder: Builder::build()
+  /// requires transportKind to be set explicitly, the same as it requires id,
+  /// outputType and serdeKind.
   ExchangeNode(const PlanNodeId& id, RowTypePtr type, std::string serdeKind)
-      : PlanNode(id), outputType_(type), serdeKind_(std::move(serdeKind)) {}
+      : ExchangeNode(
+            id,
+            std::move(type),
+            std::move(serdeKind),
+            std::string{TransportKind::kInMemory}) {}
 
   class Builder {
    public:
@@ -2192,6 +2329,7 @@ class ExchangeNode : public PlanNode {
       id_ = other.id();
       outputType_ = other.outputType();
       serdeKind_ = other.serdeKind();
+      transportKind_ = other.transportKind();
     }
 
     Builder& id(PlanNodeId id) {
@@ -2209,21 +2347,32 @@ class ExchangeNode : public PlanNode {
       return *this;
     }
 
+    Builder& transportKind(std::string transportKind) {
+      transportKind_ = std::move(transportKind);
+      return *this;
+    }
+
     std::shared_ptr<ExchangeNode> build() const {
       VELOX_USER_CHECK(id_.has_value(), "ExchangeNode id is not set");
       VELOX_USER_CHECK(
           outputType_.has_value(), "ExchangeNode outputType is not set");
       VELOX_USER_CHECK(
           serdeKind_.has_value(), "ExchangeNode serdeKind is not set");
+      VELOX_USER_CHECK(
+          transportKind_.has_value(), "ExchangeNode transportKind is not set");
 
       return std::make_shared<ExchangeNode>(
-          id_.value(), outputType_.value(), serdeKind_.value());
+          id_.value(),
+          outputType_.value(),
+          serdeKind_.value(),
+          transportKind_.value());
     }
 
    private:
     std::optional<PlanNodeId> id_;
     std::optional<RowTypePtr> outputType_;
     std::optional<std::string> serdeKind_;
+    std::optional<std::string> transportKind_;
   };
 
   const RowTypePtr& outputType() const override {
@@ -2251,6 +2400,13 @@ class ExchangeNode : public PlanNode {
     return serdeKind_;
   }
 
+  /// Transport this node's input is received over; see TransportKind. The
+  /// runtime resolves the matching exchange client and exchange operator from
+  /// ExchangeTransportRegistry.
+  const std::string& transportKind() const {
+    return transportKind_;
+  }
+
   folly::dynamic serialize() const override;
 
   static PlanNodePtr create(const folly::dynamic& obj, void* context);
@@ -2260,6 +2416,7 @@ class ExchangeNode : public PlanNode {
 
   const RowTypePtr outputType_;
   const std::string serdeKind_;
+  const std::string transportKind_;
 };
 
 using ExchangeNodePtr = std::shared_ptr<const ExchangeNode>;
@@ -2271,7 +2428,27 @@ class MergeExchangeNode : public ExchangeNode {
       const RowTypePtr& type,
       const std::vector<FieldAccessTypedExprPtr>& sortingKeys,
       const std::vector<SortOrder>& sortingOrders,
-      std::string serdeKind);
+      std::string serdeKind,
+      std::string transportKind);
+
+  /// Backward-compatible constructor without an explicit transport; defaults
+  /// to the in-memory transport. Prefer the constructor above. This default
+  /// does not extend to Builder: Builder::build() requires transportKind to
+  /// be set explicitly, the same as it requires id, outputType and
+  /// serdeKind.
+  MergeExchangeNode(
+      const PlanNodeId& id,
+      const RowTypePtr& type,
+      const std::vector<FieldAccessTypedExprPtr>& sortingKeys,
+      const std::vector<SortOrder>& sortingOrders,
+      std::string serdeKind)
+      : MergeExchangeNode(
+            id,
+            type,
+            sortingKeys,
+            sortingOrders,
+            std::move(serdeKind),
+            std::string{TransportKind::kInMemory}) {}
 
   class Builder {
    public:
@@ -2283,6 +2460,7 @@ class MergeExchangeNode : public ExchangeNode {
       sortingKeys_ = other.sortingKeys();
       sortingOrders_ = other.sortingOrders();
       serdeKind_ = other.serdeKind();
+      transportKind_ = other.transportKind();
     }
 
     Builder& id(PlanNodeId id) {
@@ -2310,6 +2488,11 @@ class MergeExchangeNode : public ExchangeNode {
       return *this;
     }
 
+    Builder& transportKind(std::string transportKind) {
+      transportKind_ = std::move(transportKind);
+      return *this;
+    }
+
     std::shared_ptr<MergeExchangeNode> build() const {
       VELOX_USER_CHECK(id_.has_value(), "MergeExchangeNode id is not set");
       VELOX_USER_CHECK(
@@ -2321,13 +2504,17 @@ class MergeExchangeNode : public ExchangeNode {
           "MergeExchangeNode sortingOrders is not set");
       VELOX_USER_CHECK(
           serdeKind_.has_value(), "MergeExchangeNode serdeKind is not set");
+      VELOX_USER_CHECK(
+          transportKind_.has_value(),
+          "MergeExchangeNode transportKind is not set");
 
       return std::make_shared<MergeExchangeNode>(
           id_.value(),
           outputType_.value(),
           sortingKeys_.value(),
           sortingOrders_.value(),
-          serdeKind_.value());
+          serdeKind_.value(),
+          transportKind_.value());
     }
 
    private:
@@ -2336,6 +2523,7 @@ class MergeExchangeNode : public ExchangeNode {
     std::optional<std::vector<FieldAccessTypedExprPtr>> sortingKeys_;
     std::optional<std::vector<SortOrder>> sortingOrders_;
     std::optional<std::string> serdeKind_;
+    std::optional<std::string> transportKind_;
   };
 
   const std::vector<FieldAccessTypedExprPtr>& sortingKeys() const {
@@ -3227,6 +3415,16 @@ inline bool isProbeOnlyJoin(JoinType joinType) {
       isCountingJoin(joinType);
 }
 
+/// Returns true if a join of 'joinType' emits its output in the order of the
+/// probe (left) rows within each driver: the output of a probe row comes
+/// before the output of the next one. Holds for joins that emit no unmatched
+/// build rows. A hash join that spills does not keep this order; see
+/// https://github.com/facebookincubator/velox/issues/20613.
+inline bool isPreservingProbeOrder(JoinType joinType) {
+  return joinType == JoinType::kInner || joinType == JoinType::kLeft ||
+      isProbeOnlyJoin(joinType);
+}
+
 inline bool isNullAwareSupported(JoinType joinType) {
   return joinType == JoinType::kAnti ||
       joinType == JoinType::kLeftSemiProject ||
@@ -3379,22 +3577,6 @@ class AbstractJoinNode : public PlanNode {
 
   bool isCountingJoin() const {
     return core::isCountingJoin(joinType_);
-  }
-
-  bool isPreservingProbeOrder() const {
-    return isInnerJoin() || isLeftJoin() || isAntiJoin();
-  }
-
-  /// Indicates if this joinNode can drop duplicate rows with same join key.
-  /// For left semi and anti join, it is not necessary to store duplicate rows.
-  /// For counting joins, duplicates are folded into a per-key count.
-  bool canDropDuplicates() const {
-    // Left semi and anti join with no extra filter only needs to know whether
-    // there is a match. Hence, no need to store entries with duplicate keys.
-    // Counting joins always deduplicate and track counts.
-    return isCountingJoin() ||
-        (!filter() &&
-         (isLeftSemiFilterJoin() || isLeftSemiProjectJoin() || isAntiJoin()));
   }
 
   const std::vector<FieldAccessTypedExprPtr>& leftKeys() const {
@@ -4080,9 +4262,9 @@ bool isIndexLookupJoin(const core::PlanNode* planNode);
 ///
 /// Nested loop join (NLJ) supports both equal and non-equal joins.
 /// Expressions specified in joinCondition are evaluated on every combination
-/// of left/right tuple, to emit result. Results are emitted following the
-/// same input order of probe rows for inner and left joins, for each thread
-/// of execution.
+/// of left/right tuple, to emit result. Results follow the order of the probe
+/// rows for the join types isPreservingProbeOrder() accepts, for each thread of
+/// execution.
 ///
 /// To create Cartesian product of the left/right's output, use the
 /// constructor without `joinType` and `joinCondition` parameter.
@@ -4584,13 +4766,203 @@ class SpatialJoinNode : public PlanNode {
 
 using SpatialJoinNodePtr = std::shared_ptr<const SpatialJoinNode>;
 
+/// Joins rows with query embeddings to the entries of vector indexes nearest to
+/// them. Translates to an exec::BaseVectorSearchJoinProbe and an
+/// exec::BaseVectorSearchJoinBuild, which Velox builds only with
+/// VELOX_ENABLE_FAISS. A separate pipeline is produced for the build side when
+/// generating exec::Operators.
+///
+/// One side has the index rows, the other the query rows; 'indexSide' says
+/// which. Each index row holds a packed local vector index over embeddings with
+/// ids (see common::vectorindex::LocalVectorIndex). A vector index's codec is a
+/// local index over its centroids, with cluster ids as ids. Each query row has
+/// an embedding. The join runs in two steps:
+///
+/// 1. The equality conditions on 'leftKeys' and 'rightKeys' match each query
+///    row to index rows, as in a hash join. With no keys, every query row
+///    matches every index row.
+/// 2. Within each match, the query row's embedding, normalized for the metric,
+///    is searched in the index row's index for its 'k' nearest embeddings. A
+///    query row matching several index rows gets up to 'k' from each.
+///
+/// Each embedding found gives an output row of the query row's and the index
+/// row's columns, the embedding's id and its score: the similarity the metric
+/// defines, where larger is nearer. Rows with a null key, query rows with a
+/// null embedding and index rows with a null index match nothing. An outer
+/// join, left with the query rows on the left or right with the query rows on
+/// the right, outputs a query row that finds no embeddings once, with nulls
+/// for the index row's columns, the id and the score. A join may not preserve
+/// the index rows.
+/// All query embeddings must have the same length and all indexes the same
+/// dimension, equal to it, and no embedding may have a null element; a
+/// violation is a user error. Every query row is checked, whether it matches
+/// an index row or not. An index row that matches no query row may not be
+/// read.
+///
+/// The build side, the right, is held in memory and the probe side, the left,
+/// streams. With the index rows on the build side, each probe batch of query
+/// rows is searched in the indexes it matches. With the index rows on the
+/// probe side, each streaming index is searched with the query rows it
+/// matches, and an index row is decoded once per probe batch.
+///
+/// Unlike the joins isPreservingProbeOrder() accepts, the join does not
+/// preserve the order of the probe rows within an input batch: it outputs the
+/// results of one local index at a time.
+class VectorSearchJoinNode : public PlanNode {
+ public:
+  /// The side of the join with the index rows: the probe side, the left, or
+  /// the build side, the right.
+  enum class IndexSide { kProbe, kBuild };
+
+  VELOX_DECLARE_EMBEDDED_ENUM_NAME(IndexSide);
+
+  /// @param indexSide The side with the index rows. The other side has the
+  /// query rows.
+  /// @param embedding Column of the query side, of type ARRAY(REAL), with the
+  /// query embedding.
+  /// @param index Column of the index side, of type VARBINARY, with the packed
+  /// local index. It may not appear in the output.
+  /// @param format The format of the local indexes: its name in the query's
+  /// common::vectorindex::LocalVectorIndexFormats registry.
+  /// @param metric The metric the indexes were built for.
+  /// @param k The number of embeddings to find in each matching index, at
+  /// least 1. At most the size of the index are found.
+  /// @param searchOptions Search settings that override the ones recorded in
+  /// the indexes. Their keys and values are the format's.
+  /// @param idName Name of the output column with the id of each embedding
+  /// found, of type BIGINT. Not set if the output does not include it.
+  /// @param scoreName Name of the output column with the score of each
+  /// embedding found, of type REAL. Not set if the output does not include it.
+  /// @param outputType Left and right columns, and the id and score columns,
+  /// in any order.
+  VectorSearchJoinNode(
+      const PlanNodeId& id,
+      JoinType joinType,
+      std::vector<FieldAccessTypedExprPtr> leftKeys,
+      std::vector<FieldAccessTypedExprPtr> rightKeys,
+      IndexSide indexSide,
+      FieldAccessTypedExprPtr embedding,
+      FieldAccessTypedExprPtr index,
+      std::string format,
+      common::vectorindex::VectorIndexMetric metric,
+      int64_t k,
+      std::vector<std::pair<std::string, std::string>> searchOptions,
+      std::optional<std::string> idName,
+      std::optional<std::string> scoreName,
+      PlanNodePtr left,
+      PlanNodePtr right,
+      RowTypePtr outputType);
+
+  const std::vector<PlanNodePtr>& sources() const override {
+    return sources_;
+  }
+
+  void accept(const PlanNodeVisitor& visitor, PlanNodeVisitorContext& context)
+      const override;
+
+  const RowTypePtr& outputType() const override {
+    return outputType_;
+  }
+
+  std::string_view name() const override {
+    return "VectorSearchJoin";
+  }
+
+  JoinType joinType() const {
+    return joinType_;
+  }
+
+  const std::vector<FieldAccessTypedExprPtr>& leftKeys() const {
+    return leftKeys_;
+  }
+
+  const std::vector<FieldAccessTypedExprPtr>& rightKeys() const {
+    return rightKeys_;
+  }
+
+  IndexSide indexSide() const {
+    return indexSide_;
+  }
+
+  bool isIndexOnBuild() const {
+    return indexSide_ == IndexSide::kBuild;
+  }
+
+  const RowTypePtr& probeType() const {
+    return sources_[0]->outputType();
+  }
+
+  const RowTypePtr& buildType() const {
+    return sources_[1]->outputType();
+  }
+
+  /// The query embedding column: a column of the side opposite the index.
+  const FieldAccessTypedExprPtr& embedding() const {
+    return embedding_;
+  }
+
+  /// The packed local index column: a column of the side indexSide() names.
+  const FieldAccessTypedExprPtr& index() const {
+    return index_;
+  }
+
+  const std::string& format() const {
+    return format_;
+  }
+
+  common::vectorindex::VectorIndexMetric metric() const {
+    return metric_;
+  }
+
+  int64_t k() const {
+    return k_;
+  }
+
+  const std::vector<std::pair<std::string, std::string>>& searchOptions()
+      const {
+    return searchOptions_;
+  }
+
+  const std::optional<std::string>& idName() const {
+    return idName_;
+  }
+
+  const std::optional<std::string>& scoreName() const {
+    return scoreName_;
+  }
+
+  folly::dynamic serialize() const override;
+
+  static PlanNodePtr create(const folly::dynamic& obj, void* context);
+
+ private:
+  void addDetails(std::stringstream& stream) const override;
+
+  const JoinType joinType_;
+  const std::vector<FieldAccessTypedExprPtr> leftKeys_;
+  const std::vector<FieldAccessTypedExprPtr> rightKeys_;
+  const IndexSide indexSide_;
+  const FieldAccessTypedExprPtr embedding_;
+  const FieldAccessTypedExprPtr index_;
+  const std::string format_;
+  const common::vectorindex::VectorIndexMetric metric_;
+  const int64_t k_;
+  const std::vector<std::pair<std::string, std::string>> searchOptions_;
+  const std::optional<std::string> idName_;
+  const std::optional<std::string> scoreName_;
+  const std::vector<PlanNodePtr> sources_;
+  const RowTypePtr outputType_;
+};
+
+using VectorSearchJoinNodePtr = std::shared_ptr<const VectorSearchJoinNode>;
+
 class TopNNode : public PlanNode {
  public:
   TopNNode(
       const PlanNodeId& id,
       const std::vector<FieldAccessTypedExprPtr>& sortingKeys,
       const std::vector<SortOrder>& sortingOrders,
-      int32_t count,
+      int64_t count,
       bool isPartial,
       const PlanNodePtr& source);
 
@@ -4623,7 +4995,7 @@ class TopNNode : public PlanNode {
       return *this;
     }
 
-    Builder& count(int32_t count) {
+    Builder& count(int64_t count) {
       count_ = count;
       return *this;
     }
@@ -4661,7 +5033,7 @@ class TopNNode : public PlanNode {
     std::optional<PlanNodeId> id_;
     std::optional<std::vector<FieldAccessTypedExprPtr>> sortingKeys_;
     std::optional<std::vector<SortOrder>> sortingOrders_;
-    std::optional<int32_t> count_;
+    std::optional<int64_t> count_;
     std::optional<bool> isPartial_;
     std::optional<PlanNodePtr> source_;
   };
@@ -4689,7 +5061,7 @@ class TopNNode : public PlanNode {
     return !isPartial_;
   }
 
-  int32_t count() const {
+  int64_t count() const {
     return count_;
   }
 
@@ -4710,7 +5082,7 @@ class TopNNode : public PlanNode {
 
   const std::vector<FieldAccessTypedExprPtr> sortingKeys_;
   const std::vector<SortOrder> sortingOrders_;
-  const int32_t count_;
+  const int64_t count_;
   const bool isPartial_;
   const std::vector<PlanNodePtr> sources_;
 };
@@ -4864,7 +5236,9 @@ class UnnestNode : public PlanNode {
   /// or MAP.
   /// @param unnestNames Names to use for unnested outputs: one name for each
   /// array (element); two names for each map (key and value). The output
-  /// names must appear in the same order as unnestVariables.
+  /// names must appear in the same order as unnestVariables. A std::nullopt
+  /// entry prunes the corresponding output column (not emitted, not
+  /// materialized).
   /// @param ordinalityName Optional name for the ordinality columns. If not
   /// present, ordinality column is not produced.
   /// @param markerName Optional name for column which indicates whether an
@@ -4881,7 +5255,7 @@ class UnnestNode : public PlanNode {
       const PlanNodeId& id,
       std::vector<FieldAccessTypedExprPtr> replicateVariables,
       std::vector<FieldAccessTypedExprPtr> unnestVariables,
-      std::vector<std::string> unnestNames,
+      std::vector<std::optional<std::string>> unnestNames,
       std::optional<std::string> ordinalityName,
       std::optional<std::string> markerName,
       const PlanNodePtr& source);
@@ -4890,7 +5264,7 @@ class UnnestNode : public PlanNode {
       const PlanNodeId& id,
       std::vector<FieldAccessTypedExprPtr> replicateVariables,
       std::vector<FieldAccessTypedExprPtr> unnestVariables,
-      std::vector<std::string> unnestNames,
+      std::vector<std::optional<std::string>> unnestNames,
       std::optional<std::string> ordinalityName,
       std::optional<std::string> markerName,
       std::optional<bool> splitOutput,
@@ -4929,7 +5303,7 @@ class UnnestNode : public PlanNode {
       return *this;
     }
 
-    Builder& unnestNames(std::vector<std::string> unnestNames) {
+    Builder& unnestNames(std::vector<std::optional<std::string>> unnestNames) {
       unnestNames_ = std::move(unnestNames);
       return *this;
     }
@@ -4981,7 +5355,7 @@ class UnnestNode : public PlanNode {
     std::optional<PlanNodeId> id_;
     std::optional<std::vector<FieldAccessTypedExprPtr>> replicateVariables_;
     std::optional<std::vector<FieldAccessTypedExprPtr>> unnestVariables_;
-    std::optional<std::vector<std::string>> unnestNames_;
+    std::optional<std::vector<std::optional<std::string>>> unnestNames_;
     std::optional<std::string> ordinalityName_;
     std::optional<std::string> markerName_;
     std::optional<PlanNodePtr> source_;
@@ -5014,7 +5388,7 @@ class UnnestNode : public PlanNode {
     return unnestVariables_;
   }
 
-  const std::vector<std::string>& unnestNames() const {
+  const std::vector<std::optional<std::string>>& unnestNames() const {
     return unnestNames_;
   }
 
@@ -5051,7 +5425,7 @@ class UnnestNode : public PlanNode {
 
   const std::vector<FieldAccessTypedExprPtr> replicateVariables_;
   const std::vector<FieldAccessTypedExprPtr> unnestVariables_;
-  const std::vector<std::string> unnestNames_;
+  const std::vector<std::optional<std::string>> unnestNames_;
   const std::optional<std::string> ordinalityName_;
   const std::optional<std::string> markerName_;
   const std::optional<bool> splitOutput_;
@@ -6006,9 +6380,7 @@ class TopNRowNumberNode : public PlanNode {
     kDenseRank,
   };
 
-  static const char* rankFunctionName(RankFunction function);
-
-  static RankFunction rankFunctionFromName(std::string_view name);
+  VELOX_DECLARE_EMBEDDED_ENUM_NAME(RankFunction);
 
   /// @param rankFunction RanksFunction (row_number, rank, dense_rank) for TopN.
   /// @param partitionKeys Partitioning keys. May be empty.
@@ -6017,10 +6389,15 @@ class TopNRowNumberNode : public PlanNode {
   /// @param sortingOrders Sorting orders, one per sorting key.
   /// @param rowNumberColumnName Optional name of the column containing row
   /// numbers or rank or dense_rank. If not specified, the output doesn't
-  /// include 'row_number' column. This is used when computing partial results.
-  /// @param limit Per-partition limit. The number of
-  /// rows produced by this node will not exceed this value for any given
-  /// partition. Extra rows will be dropped.
+  /// include that column.
+  /// @param limit Per-partition limit. Unless 'partial', the number of rows
+  /// produced by this node will not exceed this value for any given partition.
+  /// Extra rows will be dropped.
+  /// @param partial True for a step that runs on part of each partition's rows
+  /// before a final step that sees them all. A partial step may stop
+  /// filtering and pass its input through, leaving the limit to the final
+  /// step, so it must not have 'rowNumberColumnName'. Any other step applies
+  /// the limit exactly.
   TopNRowNumberNode(
       PlanNodeId id,
       RankFunction function,
@@ -6029,6 +6406,7 @@ class TopNRowNumberNode : public PlanNode {
       std::vector<SortOrder> sortingOrders,
       const std::optional<std::string>& rowNumberColumnName,
       int32_t limit,
+      bool partial,
       PlanNodePtr source);
 
   class Builder {
@@ -6044,6 +6422,7 @@ class TopNRowNumberNode : public PlanNode {
           ? std::make_optional(other.outputType()->names().back())
           : std::nullopt;
       limit_ = other.limit();
+      isPartial_ = other.isPartial();
       VELOX_CHECK_EQ(other.sources().size(), 1);
       source_ = other.sources()[0];
       function_ = other.rankFunction();
@@ -6085,6 +6464,11 @@ class TopNRowNumberNode : public PlanNode {
       return *this;
     }
 
+    Builder& isPartial(bool isPartial) {
+      isPartial_ = isPartial;
+      return *this;
+    }
+
     Builder& source(PlanNodePtr source) {
       source_ = std::move(source);
       return *this;
@@ -6106,6 +6490,8 @@ class TopNRowNumberNode : public PlanNode {
       VELOX_USER_CHECK(
           limit_.has_value(), "TopNRowNumberNode limit is not set");
       VELOX_USER_CHECK(
+          isPartial_.has_value(), "TopNRowNumberNode isPartial is not set");
+      VELOX_USER_CHECK(
           source_.has_value(), "TopNRowNumberNode source is not set");
 
       return std::make_shared<TopNRowNumberNode>(
@@ -6116,6 +6502,7 @@ class TopNRowNumberNode : public PlanNode {
           sortingOrders_.value(),
           rowNumberColumnName_.value(),
           limit_.value(),
+          isPartial_.value(),
           source_.value());
     }
 
@@ -6127,6 +6514,7 @@ class TopNRowNumberNode : public PlanNode {
     std::optional<std::vector<SortOrder>> sortingOrders_;
     std::optional<std::optional<std::string>> rowNumberColumnName_;
     std::optional<int32_t> limit_;
+    std::optional<bool> isPartial_;
     std::optional<PlanNodePtr> source_;
   };
 
@@ -6173,6 +6561,10 @@ class TopNRowNumberNode : public PlanNode {
     return outputType_->size() > sources_[0]->outputType()->size();
   }
 
+  bool isPartial() const {
+    return partial_;
+  }
+
   std::string_view name() const override {
     return "TopNRowNumber";
   }
@@ -6192,6 +6584,8 @@ class TopNRowNumberNode : public PlanNode {
   const std::vector<SortOrder> sortingOrders_;
 
   const int32_t limit_;
+
+  const bool partial_;
 
   const std::vector<PlanNodePtr> sources_;
 
@@ -6418,6 +6812,10 @@ class PlanNodeVisitor {
   virtual void visit(const SpatialJoinNode& node, PlanNodeVisitorContext& ctx)
       const = 0;
 
+  virtual void visit(
+      const VectorSearchJoinNode& node,
+      PlanNodeVisitorContext& ctx) const = 0;
+
   virtual void visit(const OrderByNode& node, PlanNodeVisitorContext& ctx)
       const = 0;
 
@@ -6464,6 +6862,15 @@ class PlanNodeVisitor {
       const = 0;
 
   virtual void visit(const MixedUnionNode& node, PlanNodeVisitorContext& ctx)
+      const = 0;
+
+  virtual void visit(const FixedPointNode& node, PlanNodeVisitorContext& ctx)
+      const = 0;
+
+  virtual void visit(const StateSourceNode& node, PlanNodeVisitorContext& ctx)
+      const = 0;
+
+  virtual void visit(const StateHashJoinNode& node, PlanNodeVisitorContext& ctx)
       const = 0;
 
   /// Used to visit custom PlanNodes that extend the set provided by Velox.
@@ -6518,6 +6925,8 @@ class RPCNode : public PlanNode {
   /// @param streamingMode The streaming mode for RPC execution.
   /// @param dispatchBatchSize For BATCH mode pipelining: fire callBatch()
   ///        every N rows during addInput() instead of collecting all rows.
+  /// @param executionPhase Backend lifecycle phase. SUBMIT, POLL and COLLECT
+  ///        require BATCH dispatch; INLINE executes the original RPC call.
   RPCNode(
       const PlanNodeId& id,
       PlanNodePtr source,
@@ -6525,7 +6934,8 @@ class RPCNode : public PlanNode {
       std::string outputColumn,
       RowTypePtr outputType,
       rpc::RPCStreamingMode streamingMode = rpc::RPCStreamingMode::kPerRow,
-      int32_t dispatchBatchSize = 0);
+      int32_t dispatchBatchSize = 0,
+      std::string executionPhase = "INLINE");
 
   const PlanNodePtr& source() const {
     return sources_[0];
@@ -6556,9 +6966,12 @@ class RPCNode : public PlanNode {
     return dispatchBatchSize_;
   }
 
-  std::string_view name() const override {
-    return "RPC";
+  const std::string& executionPhase() const {
+    return executionPhase_;
   }
+
+  /// Returns the operator name used in phase reporting and plan serialization.
+  std::string_view name() const override;
 
   const RowTypePtr& outputType() const override {
     return outputType_;
@@ -6581,48 +6994,156 @@ class RPCNode : public PlanNode {
   RowTypePtr outputType_;
   rpc::RPCStreamingMode streamingMode_;
   int32_t dispatchBatchSize_{0};
+  // Preserves the lifecycle phase across plan serialization.
+  std::string executionPhase_;
 };
 
 using RPCNodePtr = std::shared_ptr<RPCNode>;
 
+/// Evaluates Python functions, such as Python UDFs, on its input. The calls
+/// run in a Python worker process, one per driver, started in the node's
+/// Python environment; each output row carries the call results next to the
+/// input columns it passes through. velox/exec/python/README.md defines how
+/// Velox values map to Python values.
+///
+/// Each call is a CallTypedExpr that names a function in 'functions', which
+/// holds the function's own name, its pickled code, and whether it is
+/// deterministic. A call
+/// under TRY is wrapped in a 'try' CallTypedExpr: a row whose call fails gets
+/// NULL instead of failing the query. A call's arguments are columns of the
+/// source, constants, or other Python calls: for f(g(c0), c1), the call is
+/// CallTypedExpr f whose inputs are CallTypedExpr g, itself reading
+/// FieldAccessTypedExpr c0, and FieldAccessTypedExpr c1, and 'functions' holds
+/// f and g. The nested call g runs in the same worker, its results reach f
+/// without a round trip through Velox, and it produces no column.
+///
+/// Equal calls run once: calls of the same functions on the same arguments, at
+/// any depth, when every function among them is deterministic. Each call that
+/// involves a nondeterministic function runs on its own, as with other
+/// nondeterministic expressions.
+///
+/// Invariants:
+/// - at least one call;
+/// - 'try' wraps a whole call, never an argument;
+/// - each input of a call, at any depth, is a FieldAccessTypedExpr of a
+///   source column, a ConstantTypedExpr, or a CallTypedExpr of a Python call;
+/// - every call, at any depth, names a function in 'functions', and every
+///   function is called; calls of one function have one result type;
+/// - every function has a name and pickled code, and none is keyed 'try';
+/// - names are unique and differ from the source's column names;
+/// - the output type has each call's column and any source columns needed
+///   above, so that columns only the calls read can be pruned.
+class PythonCallNode : public PlanNode {
+ public:
+  /// A Python function the calls name.
+  struct Function {
+    /// The function's own name, used in error messages. Not necessarily unique
+    /// in the node: calls refer to the function by its key in 'functions'.
+    std::string name;
+
+    /// A pickle of a callable, or of a tuple whose first item is the callable,
+    /// as cloudpickle writes.
+    std::string pickledFunction;
+
+    /// Whether the function returns the same result for the same arguments.
+    bool deterministic{false};
+
+    bool operator==(const Function& other) const = default;
+  };
+
+  /// @param environmentUri URI of the Python environment workers run in, such
+  /// as file://<interpreter path>. Resolved by the environment resolver
+  /// registered for its scheme.
+  /// @param pythonVersion The Python major.minor version the functions were
+  /// pickled with, such as 3.12. The environment's interpreter must run the
+  /// same version.
+  /// @param functions The functions the calls run, each under a key unique in
+  /// the node, which the calls use as their name. A function's own name can't
+  /// serve as the key: two functions can share one, as Python lambdas, all
+  /// named <lambda>, do; and calls of one key must have one result type, so a
+  /// function called for two result types needs two keys.
+  /// @param names Names of the calls' output columns, one per call.
+  /// @param calls The calls: Python calls, each possibly wrapped in 'try'.
+  /// @param outputType Each call's column, and the source columns passed
+  /// through, in any order.
+  PythonCallNode(
+      const PlanNodeId& id,
+      std::string environmentUri,
+      std::string pythonVersion,
+      folly::F14FastMap<std::string, Function> functions,
+      std::vector<std::string> names,
+      std::vector<CallTypedExprPtr> calls,
+      RowTypePtr outputType,
+      PlanNodePtr source);
+
+  const PlanNodePtr& source() const {
+    return sources_[0];
+  }
+
+  const std::string& environmentUri() const {
+    return environmentUri_;
+  }
+
+  const std::string& pythonVersion() const {
+    return pythonVersion_;
+  }
+
+  /// Each function, by the name calls use.
+  const folly::F14FastMap<std::string, Function>& functions() const {
+    return functions_;
+  }
+
+  const std::vector<std::string>& names() const {
+    return names_;
+  }
+
+  const std::vector<CallTypedExprPtr>& calls() const {
+    return calls_;
+  }
+
+  const RowTypePtr& outputType() const override {
+    return outputType_;
+  }
+
+  const std::vector<PlanNodePtr>& sources() const override {
+    return sources_;
+  }
+
+  std::string_view name() const override {
+    return "PythonCall";
+  }
+
+  folly::dynamic serialize() const override;
+
+  static PlanNodePtr create(const folly::dynamic& obj, void* context);
+
+ private:
+  void addDetails(std::stringstream& stream) const override;
+
+  const std::string environmentUri_;
+  const std::string pythonVersion_;
+  const folly::F14FastMap<std::string, Function> functions_;
+  const std::vector<std::string> names_;
+  const std::vector<CallTypedExprPtr> calls_;
+  const RowTypePtr outputType_;
+  const std::vector<PlanNodePtr> sources_;
+};
+
+using PythonCallNodePtr = std::shared_ptr<const PythonCallNode>;
+
 } // namespace facebook::velox::core
 
-template <>
-struct fmt::formatter<facebook::velox::core::PartitionedOutputNode::Kind>
-    : formatter<std::string_view> {
-  auto format(
-      facebook::velox::core::PartitionedOutputNode::Kind s,
-      format_context& ctx) const {
-    return formatter<std::string_view>::format(
-        facebook::velox::core::PartitionedOutputNode::toName(s), ctx);
-  }
-};
-
-template <>
-struct fmt::formatter<facebook::velox::core::JoinType> : formatter<int> {
-  auto format(facebook::velox::core::JoinType s, format_context& ctx) const {
-    return formatter<int>::format(static_cast<int>(s), ctx);
-  }
-};
-
-template <>
-struct fmt::formatter<facebook::velox::core::TopNRowNumberNode::RankFunction>
-    : formatter<std::string> {
-  auto format(
-      facebook::velox::core::TopNRowNumberNode::RankFunction f,
-      format_context& ctx) const {
-    return formatter<std::string>::format(
-        facebook::velox::core::TopNRowNumberNode::rankFunctionName(f), ctx);
-  }
-};
-
-template <>
-struct fmt::formatter<facebook::velox::core::AggregationNode::Step>
-    : formatter<std::string_view> {
-  auto format(
-      facebook::velox::core::AggregationNode::Step s,
-      format_context& ctx) const {
-    return formatter<std::string_view>::format(
-        facebook::velox::core::AggregationNode::toName(s), ctx);
-  }
-};
+VELOX_EMBEDDED_ENUM_FORMATTER(facebook::velox::core::AggregationNode, Step);
+VELOX_EMBEDDED_ENUM_FORMATTER(facebook::velox::core::LocalPartitionNode, Type);
+VELOX_EMBEDDED_ENUM_FORMATTER(
+    facebook::velox::core::PartitionedOutputNode,
+    Kind);
+VELOX_ENUM_FORMATTER(facebook::velox::core::JoinType);
+VELOX_EMBEDDED_ENUM_FORMATTER(
+    facebook::velox::core::VectorSearchJoinNode,
+    IndexSide);
+VELOX_EMBEDDED_ENUM_FORMATTER(facebook::velox::core::WindowNode, WindowType);
+VELOX_EMBEDDED_ENUM_FORMATTER(facebook::velox::core::WindowNode, BoundType);
+VELOX_EMBEDDED_ENUM_FORMATTER(
+    facebook::velox::core::TopNRowNumberNode,
+    RankFunction);

@@ -38,6 +38,7 @@ enum class TokenType {
   HASH_TABLE,
   NUM_FIELDS,
   OFFSETS,
+  FLAT_MAP_PRESENCE,
 };
 
 struct Token {
@@ -72,6 +73,7 @@ class PrestoVectorLexer {
   Status lexVariableWidth();
   Status lexArray();
   Status lexMap();
+  Status lexFlatMap();
   Status lexRow();
   Status lexDictionary();
   Status lexRLE();
@@ -96,7 +98,7 @@ class PrestoVectorLexer {
   }
 
   void assertCommitted() const {
-    assert(committedPtr_ == source_.begin());
+    assert(committedPtr_ == source_.data());
   }
 
   void commit(TokenType tokenType);

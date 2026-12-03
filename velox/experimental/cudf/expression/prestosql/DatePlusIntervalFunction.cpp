@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "velox/experimental/cudf/CudfNoDefaults.h"
+#include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/expression/prestosql/DatePlusIntervalFunction.h"
 
 #include "velox/common/memory/Memory.h"
@@ -43,7 +44,7 @@ DatePlusIntervalFunction::DatePlusIntervalFunction(
       expr->inputs()[1]->type()->isIntervalDayTime(),
       "Second argument to plus must be an interval day to second");
 
-  auto stream = cudf::get_default_stream(cudf::allow_default_stream);
+  auto stream = getDefaultStreamForCurrentThread();
   auto mr = get_temp_mr();
 
   // If the interval is a constant, extract it at construction time and
@@ -65,22 +66,22 @@ DatePlusIntervalFunction::DatePlusIntervalFunction(
       auto days = static_cast<int32_t>(millis / kMillisInDay);
       durationDaysLiteral_ =
           std::make_unique<cudf::duration_scalar<cudf::duration_D>>(
-              days, true, stream, mr);
+              days, true, stream, withTempMr(mr));
     }
   } else {
     // Column interval path: pre-compute the kMillisInDay and zero scalars
     // used by eval() so they aren't reallocated on every batch.
     millisPerDayScalar_ = std::make_unique<cudf::numeric_scalar<int64_t>>(
-        kMillisInDay, true, stream, mr);
+        kMillisInDay, true, stream, withTempMr(mr));
     zeroScalar_ = std::make_unique<cudf::numeric_scalar<int64_t>>(
-        int64_t{0}, true, stream, mr);
+        int64_t{0}, true, stream, withTempMr(mr));
   }
-  stream.synchronize();
+  stream.sync();
 }
 
 ColumnOrView DatePlusIntervalFunction::eval(
     std::vector<ColumnOrView>& inputColumns,
-    rmm::cuda_stream_view stream,
+    cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) const {
   auto dateCol = asView(inputColumns[0]);
 
@@ -92,7 +93,7 @@ ColumnOrView DatePlusIntervalFunction::eval(
         cudf::binary_operator::ADD,
         cudf::data_type(cudf::type_id::TIMESTAMP_DAYS),
         stream,
-        mr);
+        withTempMr(mr));
   }
 
   if (millisPerDayScalar_) {
@@ -106,14 +107,14 @@ ColumnOrView DatePlusIntervalFunction::eval(
         cudf::binary_operator::MOD,
         cudf::data_type(cudf::type_id::INT64),
         stream,
-        mr);
+        withTempMr(mr));
     auto isWholeDays = cudf::binary_operation(
         remainder->view(),
         *zeroScalar_,
         cudf::binary_operator::EQUAL,
         cudf::data_type(cudf::type_id::BOOL8),
         stream,
-        mr);
+        withTempMr(mr));
     checkAllTrue(
         isWholeDays->view(),
         "Cannot add hours, minutes, seconds or milliseconds to a date",
@@ -126,25 +127,27 @@ ColumnOrView DatePlusIntervalFunction::eval(
         cudf::binary_operator::DIV,
         cudf::data_type(cudf::type_id::INT32),
         stream,
-        mr);
+        withTempMr(mr));
 
     auto daysDuration = cudf::cast(
         daysInt->view(),
         cudf::data_type(cudf::type_id::DURATION_DAYS),
         stream,
-        mr);
+        withTempMr(mr));
     return cudf::binary_operation(
         dateCol,
         daysDuration->view(),
         cudf::binary_operator::ADD,
         cudf::data_type(cudf::type_id::TIMESTAMP_DAYS),
         stream,
-        mr);
+        withTempMr(mr));
   }
 
   // Constant-null interval: result is null for every row.
-  cudf::timestamp_scalar<cudf::timestamp_D> nullDate(0, false, stream, mr);
-  return cudf::make_column_from_scalar(nullDate, dateCol.size(), stream, mr);
+  cudf::timestamp_scalar<cudf::timestamp_D> nullDate(
+      0, false, stream, withTempMr(mr));
+  return cudf::make_column_from_scalar(
+      nullDate, dateCol.size(), stream, withTempMr(mr));
 }
 
 } // namespace prestosql

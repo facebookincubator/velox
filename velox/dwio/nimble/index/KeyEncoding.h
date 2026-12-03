@@ -23,11 +23,12 @@
 #include <vector>
 
 #include "velox/common/memory/Memory.h"
-#include "velox/dwio/nimble/common/Types.h"
+#include "velox/dwio/nimble/index/KeyComparator.h"
+#include "velox/dwio/nimble/index/KeyCursor.h"
 
 namespace facebook::nimble::index {
 
-/// Thread-safe random-access key store for index lookups.
+/// Thread-safe random-access reader for a flat encoding of packed keys.
 ///
 /// Provides seek(), get(), and materialize() for key-to-row resolution.
 /// Fully decoupled from the sequential Encoding API — takes raw encoded
@@ -45,7 +46,7 @@ class KeyEncoding {
  public:
   virtual ~KeyEncoding() = default;
 
-  /// Creates the appropriate KeyEncoding from raw encoded data.
+  /// Creates the appropriate flat KeyEncoding from raw encoded data.
   ///
   /// Internally creates a temporary Encoding to parse/decompress the data,
   /// extracts what it needs, then discards the temporary Encoding. The
@@ -54,12 +55,17 @@ class KeyEncoding {
   /// String data buffers are allocated via stringBufferFactory. The caller
   /// must ensure these buffers outlive the returned KeyEncoding (typically
   /// owned by DecodedKeyChunk::stringBuffers).
+  ///
+  /// The keys sort under 'comparator', or bytewise when it is null, which
+  /// seek() relies on. The comparator must outlive the returned KeyEncoding.
   static std::unique_ptr<KeyEncoding> create(
       velox::memory::MemoryPool& pool,
       std::string_view encodedData,
-      std::function<void*(uint32_t)> stringBufferFactory);
+      std::function<void*(uint32_t)> stringBufferFactory,
+      const KeyComparator* comparator);
 
-  /// Returns the row index of the first key matching the target.
+  /// Returns the row index of the first key matching the target, in the key
+  /// order the encoding was created with.
   /// @param inclusive When true, returns first row >= value.
   ///        When false, returns first row > value.
   /// @return Row index if found, std::nullopt if no matching row exists.
@@ -75,7 +81,10 @@ class KeyEncoding {
       uint32_t startRow,
       uint32_t count) const = 0;
 
-  virtual EncodingType encodingType() const = 0;
+  /// Returns a cursor positioned at 'startRow', which must be a valid row.
+  /// The cursor reads through this encoding, which must outlive it.
+  /// Safe to call concurrently; the returned cursor is single-threaded.
+  virtual std::unique_ptr<KeyCursor> cursor(uint32_t startRow) const = 0;
 
   virtual uint32_t rowCount() const = 0;
 };
@@ -85,7 +94,10 @@ class KeyEncoding {
 /// vector for fast binary search and direct index access.
 class TrivialKeyEncoding final : public KeyEncoding {
  public:
-  explicit TrivialKeyEncoding(std::vector<std::string_view> values);
+  /// 'values' sort under 'comparator', or bytewise when it is null.
+  TrivialKeyEncoding(
+      std::vector<std::string_view> values,
+      const KeyComparator* comparator);
 
   std::optional<uint32_t> seek(std::string_view value, bool inclusive)
       const override;
@@ -95,9 +107,7 @@ class TrivialKeyEncoding final : public KeyEncoding {
   std::vector<std::string> materialize(uint32_t startRow, uint32_t count)
       const override;
 
-  EncodingType encodingType() const override {
-    return EncodingType::Trivial;
-  }
+  std::unique_ptr<KeyCursor> cursor(uint32_t startRow) const override;
 
   uint32_t rowCount() const override {
     return static_cast<uint32_t>(values_.size());
@@ -105,6 +115,9 @@ class TrivialKeyEncoding final : public KeyEncoding {
 
  private:
   const std::vector<std::string_view> values_;
+
+  // Order of 'values_', or null for bytewise order.
+  const KeyComparator* const comparator_;
 };
 
 /// Memory-compact key encoding for PrefixEncoding-backed keys.
@@ -112,10 +125,12 @@ class TrivialKeyEncoding final : public KeyEncoding {
 /// restart-point binary search and linear scan with local variables.
 class PrefixKeyEncoding final : public KeyEncoding {
  public:
+  /// The encoded keys sort under 'comparator', or bytewise when it is null.
   PrefixKeyEncoding(
       std::string_view encodedData,
       uint32_t rowCount,
-      uint32_t dataOffset);
+      uint32_t dataOffset,
+      const KeyComparator* comparator);
 
   std::optional<uint32_t> seek(std::string_view value, bool inclusive)
       const override;
@@ -125,17 +140,35 @@ class PrefixKeyEncoding final : public KeyEncoding {
   std::vector<std::string> materialize(uint32_t startRow, uint32_t count)
       const override;
 
-  EncodingType encodingType() const override {
-    return EncodingType::Prefix;
-  }
+  std::unique_ptr<KeyCursor> cursor(uint32_t startRow) const override;
 
   uint32_t rowCount() const override {
     return rowCount_;
   }
 
  private:
-  static std::string_view
-  decodeEntryAt(const char*& pos, uint32_t& row, std::string& decoded);
+  // Reconstructs prefix-compressed keys while retaining capacity across rows.
+  class KeyScratch;
+  class PrefixKeyCursor;
+
+  // Returns a cleared thread-local scratch buffer for non-cursor reads.
+  static KeyScratch& scanScratch();
+
+  // Decodes the entry at 'position' and advances both it and 'row'. 'end'
+  // bounds the encoded data so a corrupt length cannot read past it. The
+  // returned view aliases 'scratch' and is invalidated by the next call.
+  static std::string_view decodeEntryAt(
+      const char*& position,
+      const char* end,
+      uint32_t& row,
+      KeyScratch& scratch);
+
+  // Implements seek() under 'keyOrder', a key order from withKeyOrder().
+  template <typename KeyOrder>
+  std::optional<uint32_t> seekWithOrder(
+      std::string_view targetValue,
+      bool inclusive,
+      KeyOrder keyOrder) const;
 
   uint32_t restartOffset(uint32_t restartIndex) const;
 
@@ -148,6 +181,10 @@ class PrefixKeyEncoding final : public KeyEncoding {
   const uint32_t numRestarts_;
   const char* const restartOffsets_;
   const char* const dataStart_;
+  const char* const dataEnd_;
+
+  // Order of the keys, or null for bytewise order.
+  const KeyComparator* const comparator_;
 };
 
 } // namespace facebook::nimble::index

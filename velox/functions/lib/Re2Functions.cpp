@@ -13,6 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <functional>
+
 #include "velox/functions/lib/Re2Functions.h"
 #include "velox/functions/lib/string/StringImpl.h"
 #include "velox/vector/FunctionVector.h"
@@ -62,7 +64,7 @@ Expected<RE2*> ReCache::tryFindOrCompile(const StringView& pattern) {
 
 RE2* ReCache::findOrCompile(const StringView& pattern) {
   return tryFindOrCompile(pattern).thenOrThrow(
-      folly::identity,
+      std::identity{},
       [&](const Status& status) { VELOX_USER_FAIL("{}", status.message()); });
 }
 
@@ -522,7 +524,7 @@ bool matchExactPattern(
     StringView input,
     const std::string& pattern,
     size_t length) {
-  if (FOLLY_LIKELY(pattern.size() > 0)) {
+  if (pattern.size() > 0) [[likely]] {
     return input.size() == pattern.size() &&
         std::memcmp(input.data(), pattern.data(), length) == 0;
   }
@@ -1870,7 +1872,7 @@ std::vector<std::string> PatternMetadata::parseSubstrings(
   if (RE2::FullMatch(full, fullPattern)) {
     while (RE2::PartialMatch(full, subPattern, &cur)) {
       substrings.push_back(std::string(cur));
-      full = re2::StringPiece(cur.end(), full.end() - cur.end());
+      full = re2::StringPiece(cur.data() + cur.size(), full.end() - cur.end());
     }
   }
   return substrings;
@@ -2073,7 +2075,7 @@ std::optional<std::string> parsePattern(
 
     // Set the 'previousKind' to currentKind if it has not been set yet, which
     // only occur once(the first char) during parsing.
-    if (FOLLY_UNLIKELY(!previousKind.has_value())) {
+    if (!previousKind.has_value()) [[unlikely]] {
       previousKind = currentKind;
     }
 
@@ -2108,7 +2110,7 @@ std::optional<std::string> parsePattern(
 PatternMetadata determinePatternKind(
     std::string_view pattern,
     std::optional<char> escapeChar) {
-  if (FOLLY_UNLIKELY(pattern.empty())) {
+  if (pattern.empty()) [[unlikely]] {
     return PatternMetadata::fixed("");
   }
 

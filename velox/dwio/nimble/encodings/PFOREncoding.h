@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstring>
 #include <span>
+#include <utility>
 
 #include "velox/common/base/BitUtil.h"
 #include "velox/dwio/nimble/common/Buffer.h"
@@ -31,6 +32,7 @@
 #include "velox/dwio/nimble/encodings/common/Encoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
+#include "velox/dwio/nimble/encodings/common/SortedPositionSlots.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingIdentifier.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelection.h"
 
@@ -125,17 +127,21 @@ class PFOREncoding final
     const uint64_t baseValuesSize = baseBitWidth == 0
         ? 0
         : FixedBitArray::bufferSize(rowCount, baseBitWidth);
-    const uint64_t positionsSize = std::min(
-        TrivialEncoding<uint32_t>::estimateSize(numExceptions),
-        FixedBitWidthEncoding<uint32_t>::estimateSize(
-            numExceptions,
-            /*minValue=*/0,
-            /*maxValue=*/rowCount == 0 ? 0 : rowCount - 1,
-            options));
-    const uint64_t valuesSize = std::min(
-        TrivialEncoding<physicalType>::estimateSize(numExceptions),
-        FixedBitWidthEncoding<physicalType>::estimateSize(
-            numExceptions, statistics, options));
+    const uint64_t positionsSize = numExceptions == 0
+        ? 0
+        : std::min(
+              TrivialEncoding<uint32_t>::estimateSize(numExceptions),
+              FixedBitWidthEncoding<uint32_t>::estimateSize(
+                  numExceptions,
+                  /*minValue=*/0,
+                  /*maxValue=*/rowCount == 0 ? 0 : rowCount - 1,
+                  options));
+    const uint64_t valuesSize = numExceptions == 0
+        ? 0
+        : std::min(
+              TrivialEncoding<physicalType>::estimateSize(numExceptions),
+              FixedBitWidthEncoding<physicalType>::estimateSize(
+                  numExceptions, statistics, options));
     const uint64_t outerEncodingSize = EncodingPrefix::kFixedPrefixSize +
         kFixedHeaderSize + varint::varintSize(numExceptions) +
         varint::varintSize(positionsSize) + varint::varintSize(valuesSize);
@@ -193,7 +199,6 @@ class PFOREncoding final
       uint32_t numExceptions,
       uint32_t offset,
       uint32_t length,
-      velox::memory::MemoryPool* pool,
       Buffer& scratchBuffer,
       const Encoding::Options& options);
 
@@ -242,8 +247,8 @@ PFOREncoding<T>::PFOREncoding(
     const std::function<void*(uint32_t)>& stringBufferFactory,
     const Encoding::Options& options)
     : TypedEncoding<T, physicalType>{pool, data, options},
-      exceptionPositions_{this->template getVectorBuffer<uint32_t>()},
-      exceptionValues_{this->template getVectorBuffer<physicalType>()} {
+      exceptionPositions_{&pool},
+      exceptionValues_{&pool} {
   if constexpr (!isIntegralType<physicalType>()) {
     NIMBLE_INCOMPATIBLE_ENCODING(
         "Pfor encoding only supports integral data types.");
@@ -260,6 +265,12 @@ PFOREncoding<T>::PFOREncoding(
         numExceptions_,
         this->rowCount_,
         "Pfor exception count exceeds row count.");
+
+    // Leave unused scratch buffers in the pool for other decoders to reuse.
+    if (numExceptions_ != 0) {
+      exceptionPositions_ = this->template getVectorBuffer<uint32_t>();
+      exceptionValues_ = this->template getVectorBuffer<physicalType>();
+    }
 
     auto readExceptionStream = [&](auto& subStream) {
       subStream.resize(numExceptions_);
@@ -303,11 +314,12 @@ PFOREncoding<T>::PFOREncoding(
       const size_t bitpackedSize =
           FixedBitArray::bufferSize(this->rowCount_, baseBitWidth_);
       NIMBLE_CHECK_GE(
-          static_cast<size_t>(data.end() - pos),
+          static_cast<size_t>(data.data() + data.size() - pos),
           bitpackedSize,
           "Pfor bitpacked region underruns wire data.");
       fixedBitArray_ = FixedBitArray{
-          {pos, static_cast<size_t>(data.end() - pos)}, baseBitWidth_};
+          {pos, static_cast<size_t>(data.data() + data.size() - pos)},
+          baseBitWidth_};
     }
   }
   reset();
@@ -543,51 +555,51 @@ typename PFOREncoding<T>::ExceptionSlice PFOREncoding<T>::sliceExceptions(
     uint32_t numExceptions,
     uint32_t offset,
     uint32_t length,
-    velox::memory::MemoryPool* pool,
     Buffer& scratchBuffer,
     const Encoding::Options& options) {
   if (numExceptions == 0) {
     return {};
   }
 
-  NIMBLE_CHECK_NOT_NULL(pool);
-  ScopedVector<uint32_t> positions{numExceptions, pool, options.bufferPool};
-  auto positionsEncoding =
-      EncodingFactory(options).create(*pool, exceptionPositions, nullptr);
-  positionsEncoding->materialize(numExceptions, positions.data());
+  auto& pool = scratchBuffer.getMemoryPool();
+  const auto rangeEnd = offset + length;
+  const int64_t valueDelta = -static_cast<int64_t>(offset);
 
-  const auto sliceBegin =
-      std::lower_bound(positions.begin(), positions.end(), offset);
-  const auto sliceEnd =
-      std::lower_bound(sliceBegin, positions.end(), offset + length);
-  const auto exceptionOffset =
-      static_cast<uint32_t>(sliceBegin - positions.begin());
-  const auto slicedExceptionCount =
-      static_cast<uint32_t>(sliceEnd - sliceBegin);
+  // Locate exception-position bounds covering rows [offset, offset + length)
+  // through the shared detail::findSortedPositionSlots helper. Slice the
+  // retained range positionally through EncodingFactory::slice with the
+  // value delta. When the sliced inner encoding supports
+  // push-down (FixedBitWidth / PFOR / Constant / Nullable / Trivial), the
+  // wrapper folds |valueDelta| into the inner bytes at write time and the
+  // on-wire delta is zero. Otherwise the delta rides on the wire and the
+  // reader applies it.
+  const auto [slotStart, slotEnd] = detail::findSortedPositionSlots(
+      exceptionPositions, numExceptions, offset, rangeEnd, pool, options);
+  const uint32_t exceptionOffset = slotStart;
+  const uint32_t slicedExceptionCount = slotEnd - slotStart;
   if (slicedExceptionCount == 0) {
     return {};
   }
-
-  ScopedVector<uint32_t> rebasedPositions{
-      slicedExceptionCount, pool, options.bufferPool};
-  for (uint32_t i = 0; i < slicedExceptionCount; ++i) {
-    rebasedPositions[i] = sliceBegin[i] - offset;
-  }
+  const auto slicedPositions = EncodingFactory::slice(
+      exceptionPositions,
+      exceptionOffset,
+      slicedExceptionCount,
+      valueDelta,
+      scratchBuffer,
+      options);
 
   return {
-      .positions = EncodingFactory::encodeWithCapturedLayout<uint32_t>(
-          exceptionPositions,
-          {rebasedPositions.data(), rebasedPositions.size()},
-          scratchBuffer,
-          options,
-          "Captured PFOR exception positions layout"),
+      .positions = slicedPositions,
+      // Exception values are addressed by exception slot, not by row, so they
+      // slice positionally on the same bounds.
       .values = EncodingFactory::slice(
           exceptionValues,
           exceptionOffset,
           slicedExceptionCount,
           scratchBuffer,
           options),
-      .count = slicedExceptionCount};
+      .count = slicedExceptionCount,
+  };
 }
 
 template <typename T>
@@ -597,11 +609,9 @@ std::string_view PFOREncoding<T>::slice(
     uint32_t length,
     Buffer& buffer,
     const Encoding::Options& options) {
-  const auto sourceRowCount =
+  const uint32_t sourceRowCount =
       EncodingPrefix::readRowCount(encoded, options.useVarintRowCount);
-  NIMBLE_CHECK_LE(offset, sourceRowCount);
-  NIMBLE_CHECK_LE(length, sourceRowCount - offset);
-  NIMBLE_CHECK_GT(length, 0, "Cannot slice zero rows.");
+  EncodingPrefix::checkSliceRange(sourceRowCount, offset, length);
 
   auto* pool = &buffer.getMemoryPool();
   const char* readPos = encoded.data() +
@@ -627,7 +637,7 @@ std::string_view PFOREncoding<T>::slice(
   const std::string_view exceptionValues{readPos, exceptionValuesSize};
   readPos += exceptionValuesSize;
   const std::string_view packedData{
-      readPos, static_cast<size_t>(encoded.end() - readPos)};
+      readPos, static_cast<size_t>(encoded.data() + encoded.size() - readPos)};
 
   ScopedEncodingBuffer scopedBuffer{pool, options.encodingBufferPool};
   const auto exceptionSlice = sliceExceptions(
@@ -636,7 +646,6 @@ std::string_view PFOREncoding<T>::slice(
       numExceptions,
       offset,
       length,
-      pool,
       scopedBuffer.get(),
       options);
 

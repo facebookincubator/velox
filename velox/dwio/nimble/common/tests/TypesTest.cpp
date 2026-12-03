@@ -42,6 +42,7 @@ TEST(TypesTest, encodingTypeStringConversion) {
       {EncodingType::MainlyConstant, "MainlyConstant"},
       {EncodingType::Prefix, "Prefix"},
       {EncodingType::ALP, "ALP"},
+      {EncodingType::ALPRD, "ALPRD"},
       {EncodingType::PFOR, "PFOR"},
       {EncodingType::SimdForBitpack, "SimdForBitpack"},
       {EncodingType::BlockBitPacking, "BlockBitPacking"},
@@ -51,6 +52,12 @@ TEST(TypesTest, encodingTypeStringConversion) {
       {EncodingType::Fsst, "Fsst"},
       {EncodingType::Huffman, "Huffman"},
       {EncodingType::DeltaBlock, "DeltaBlock"},
+      {EncodingType::EliasFano, "EliasFano"},
+      {EncodingType::PartitionedEliasFano, "PartitionedEliasFano"},
+      {EncodingType::BlockBitPackingV2, "BlockBitPackingV2"},
+      {EncodingType::Sequence, "Sequence"},
+      {EncodingType::Reversed, "Reversed"},
+      {EncodingType::MainlyInteger, "MainlyInteger"},
   };
   for (const auto& [type, name] : testCases) {
     SCOPED_TRACE(name);
@@ -66,6 +73,14 @@ TEST(TypesTest, encodingTypeToStringUnknown) {
 
 TEST(TypesTest, toEncodingTypeUnknown) {
   EXPECT_ANY_THROW(toEncodingType("unknown"));
+}
+
+TEST(TypesTest, removedBitRangeSplit) {
+  EXPECT_NE(
+      toString(kRemovedBitRangeSplitEncodingType).find("Unknown"),
+      std::string::npos);
+  NIMBLE_ASSERT_USER_THROW(
+      toEncodingType("BitRangeSplit"), "Unknown encoding type: BitRangeSplit");
 }
 
 TEST(TypesTest, readOnlyEncoding) {

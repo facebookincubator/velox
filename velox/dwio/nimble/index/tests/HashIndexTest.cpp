@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <fmt/ranges.h> // IWYU pragma: keep
 #include <gtest/gtest.h>
 #include <deque>
 
@@ -31,10 +32,11 @@
 #include "velox/common/memory/MallocAllocator.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
+#include "velox/dwio/nimble/reader/BatchReader.h"
+#include "velox/dwio/nimble/tablet/BlockCache.h"
 #include "velox/dwio/nimble/tablet/TabletReader.h"
 #include "velox/dwio/nimble/tablet/TabletWriter.h"
 #include "velox/dwio/nimble/tablet/tests/TabletTestUtils.h"
-#include "velox/dwio/nimble/velox/VeloxReader.h"
 #include "velox/dwio/nimble/writer/Writer.h"
 #include "velox/vector/FlatVector.h"
 
@@ -160,7 +162,7 @@ class HashIndexTestBase {
       int32_t idValue) {
     auto key = encodeLookupKey(columns, idValue);
     return index->lookup(
-        IndexLookup::LookupRequest::pointLookup({std::move(key)}));
+        *IndexLookup::LookupRequest::pointLookup({std::move(key)}));
   }
 
   std::string tempFilePath(const std::string& name) {
@@ -358,6 +360,43 @@ TEST_P(HashIndexParamTest, bloomFilterSkips) {
   }
 }
 
+TEST_P(HashIndexParamTest, bloomFilterSkipsWithinKeyRange) {
+  // Two runs of ids with a gap between them, so a probe into the gap falls
+  // inside [minKey, maxKey] and the min/max check cannot skip it. Without the
+  // gap every absent key is out of range and the bloom filter is never
+  // consulted, which hides a filter that silently matches everything.
+  std::vector<velox::VectorPtr> batches;
+  batches.push_back(makeBatch(0, 50));
+  batches.push_back(makeBatch(1'000, 50));
+
+  const auto filePath = tempFilePath("bloom_filter_in_range");
+  // High bitsPerKey drives the false positive rate low enough that every
+  // absent key is expected to be skipped.
+  writeFile(
+      filePath,
+      batches,
+      HashIndexConfigBuilder{}
+          .withKeyColumns(columns())
+          .withBloomFilter(40)
+          .build());
+
+  auto tablet = openTablet(filePath);
+  auto* hashIndex = tablet->denseIndex(columns());
+  ASSERT_NE(hashIndex, nullptr);
+
+  const int32_t kNumNonExistent = 100;
+  for (int32_t key = 500; key < 500 + kNumNonExistent; ++key) {
+    auto result = pointLookup(hashIndex, columns(), key);
+    ASSERT_EQ(result.size(), 1);
+    EXPECT_EQ(result[0].size(), 0);
+  }
+
+  const auto stats = hashIndex->stats();
+  EXPECT_EQ(stats.count(HashIndex::kNumMinMaxSkips), 0);
+  ASSERT_GT(stats.count(HashIndex::kNumBloomFilterSkips), 0);
+  EXPECT_EQ(stats.at(HashIndex::kNumBloomFilterSkips).sum, kNumNonExistent);
+}
+
 TEST_P(HashIndexParamTest, rangeScanThrows) {
   std::vector<velox::VectorPtr> batches;
   batches.push_back(makeBatch(0, 10));
@@ -371,9 +410,8 @@ TEST_P(HashIndexParamTest, rangeScanThrows) {
 
   auto key = encodeLookupKey(columns(), 5);
   NIMBLE_ASSERT_THROW(
-      hashIndex->lookup(
-          IndexLookup::LookupRequest::rangeScan(
-              {velox::serializer::EncodedKeyBounds{key, key}})),
+      hashIndex->lookup(*IndexLookup::LookupRequest::rangeScan(
+          {velox::serializer::EncodedKeyBounds{key, key}})),
       "Hash index only supports point lookups");
 }
 
@@ -553,6 +591,7 @@ TEST_F(HashIndexTest, indexDataReuseWithSameReader) {
       velox::memory::MemoryAllocator::Options{
           .capacity = 1UL << 30, .reservationByteLimit = 0});
   auto cache = velox::cache::AsyncDataCache::create(allocator.get());
+  testingResetBlockCache();
 
   struct TestCase {
     bool cacheIndex;
@@ -604,7 +643,7 @@ TEST_F(HashIndexTest, indexDataReuseWithSameReader) {
       fileHandle->file = readFile;
       fileHandle->uuid = velox::StringIdLease(ids, fileIdStr);
       fileHandle->groupId = velox::StringIdLease(ids, fileIdStr + "_group");
-      options.cache = cache.get();
+      options.blockCache = getBlockCache(cache.get());
       options.fileHandle = fileHandle.get();
     }
 
@@ -626,6 +665,7 @@ TEST_F(HashIndexTest, indexDataReuseWithSameReader) {
     EXPECT_EQ(tablet->denseIndex({"id"}), tablet->denseIndex({"id"}));
   }
 
+  testingResetBlockCache();
   cache->shutdown();
 }
 
@@ -643,6 +683,7 @@ TEST_F(HashIndexTest, indexDataReuseCrossReaders) {
       velox::memory::MemoryAllocator::Options{
           .capacity = 1UL << 30, .reservationByteLimit = 0});
   auto cache = velox::cache::AsyncDataCache::create(allocator.get());
+  testingResetBlockCache();
 
   struct TestCase {
     bool cacheIndex;
@@ -701,7 +742,7 @@ TEST_F(HashIndexTest, indexDataReuseCrossReaders) {
         fileHandle->file = readFile;
         fileHandle->uuid = fileId;
         fileHandle->groupId = groupId;
-        options.cache = cache.get();
+        options.blockCache = getBlockCache(cache.get());
         options.fileHandle = fileHandle.get();
       }
 
@@ -736,6 +777,7 @@ TEST_F(HashIndexTest, indexDataReuseCrossReaders) {
     }
   }
 
+  testingResetBlockCache();
   cache->shutdown();
 }
 

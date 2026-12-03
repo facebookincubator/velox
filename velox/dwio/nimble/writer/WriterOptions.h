@@ -18,18 +18,24 @@
 #include "folly/container/F14Map.h"
 #include "folly/container/F14Set.h"
 #include "velox/dwio/nimble/common/Buffer.h"
+#include "velox/dwio/nimble/common/HybridFlatMap.h"
 #include "velox/dwio/nimble/common/MetricsLogger.h"
+#include "velox/dwio/nimble/common/NimbleConfig.h"
+#include "velox/dwio/nimble/common/SharedDictionaryConfig.h"
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/index/IndexConfig.h"
+#include "velox/dwio/nimble/index/IndexTypes.h"
+#include "velox/dwio/nimble/index/VectorIndexConfig.h"
+#include "velox/dwio/nimble/index/VectorIndexWriter.h" // @manual=//velox/dwio/nimble/index:index
+#include "velox/dwio/nimble/tablet/ChunkStatsWriter.h"
 #include "velox/dwio/nimble/tablet/StripeGroup.h"
-#include "velox/dwio/nimble/velox/BufferGrowthPolicy.h"
-#include "velox/dwio/nimble/velox/NimbleConfig.h"
-#include "velox/dwio/nimble/velox/SharedDictionaryConfig.h"
+#include "velox/dwio/nimble/writer/BufferGrowthPolicy.h"
 #include "velox/dwio/nimble/writer/BufferPolicy.h"
 #include "velox/dwio/nimble/writer/EncodingLayoutTree.h"
 #include "velox/dwio/nimble/writer/FlushPolicy.h"
+#include "velox/dwio/nimble/writer/WriterDefaultMetadata.h"
 
 #include <memory>
 #include <optional>
@@ -42,10 +48,6 @@
 
 namespace facebook::nimble {
 
-namespace detail {
-std::unordered_map<std::string, std::string> defaultMetadata();
-} // namespace detail
-
 /// Options used by Velox writer that affect the output file format.
 /// NOTE: The object could be large when encodingOverrides are supplied. It's
 /// strongly advised to move instead of copying it.
@@ -56,7 +58,14 @@ struct WriterOptions {
         .useVarintRowCount = experimentalCompactRowCountEncoding,
         .blockBitPackingBlockSize = blockBitPackingBlockSize,
         .fixedBitWidthUseExactBits = fixedBitWidthUseExactBits,
-        .allowNestedAlpSelection = allowNestedAlpSelection,
+        .sortDictionaryAlphabet = sortDictionaryAlphabet,
+        .fixedBitWidthTypedLanes = fixedBitWidthTypedLanes,
+        .fixedBitWidthTypedLanesMinValues = fixedBitWidthTypedLanesMinValues,
+        .fixedBitWidthTypedLanesOpenzlLevel =
+            fixedBitWidthTypedLanesOpenzlLevel,
+        .subIntSplitDeltaPreTransform =
+            FLAGS_nimble_subintsplit_delta_pretransform,
+        .reversedMinDescendingRatio = reversedMinDescendingRatio,
         .sharedDictionaryAlphabet = {},
         .fsstCompressionTargetRatio = fsstCompressionTargetRatio};
   }
@@ -64,6 +73,15 @@ struct WriterOptions {
   /// Property bag for storing user metadata in the file.
   std::unordered_map<std::string, std::string> metadata =
       detail::defaultMetadata();
+
+  /// Supplies user metadata that is only known once every row has been
+  /// written, for callers whose value is not final when the writer opens.
+  /// Invoked once from close(), after the last stripe is written and before
+  /// the metadata section is serialized, so it observes the finished file.
+  /// Entries it returns win over `metadata` on a key collision, including
+  /// over the defaults seeded above. Throwing from it fails close().
+  std::function<std::unordered_map<std::string, std::string>()>
+      metadataProvider{};
 
   /// Shared dictionary encoding settings.
   /// EXPERIMENTAL: Shared dictionary encoding is not production-ready. Do not
@@ -78,20 +96,30 @@ struct WriterOptions {
   /// Enable vectorized stats for applicable schema shapes.
   bool enableVectorizedStats{true};
 
-  /// When true, chunk-level position index is built for all streams,
-  /// enabling O(1) chunk-level seeking within stripes. Independent of
-  /// the cluster index (clusterIndexConfig). When clusterIndexConfig is set,
-  /// chunk index is always enabled regardless of this flag.
-  /// EXPERIMENTAL: Not production-ready. Do not enable for production tables
-  /// without consulting the Nimble team (oncall: dwios).
-  // TODO: keeps the chunkIndex name for now; rename to the chunkStats naming
-  // once per-chunk null/min/max stats are fully rolled out.
+  /// Longest string min/max, in bytes, kept in vectorized stats. Longer values
+  /// are written as absent, matching the DWRF writer's default limit.
+  uint32_t vectorizedStatsStringLengthLimit{64};
+
+  /// Legacy alias for enabling V1 chunk statistics. The writer consumes this
+  /// alias before passing the canonical chunk stats options to TabletWriter.
   bool enableChunkIndex{false};
 
+  /// When true, chunk statistics are built for all streams.
+  /// EXPERIMENTAL: Not production-ready. Do not enable for production tables
+  /// without consulting the Nimble team (oncall: dwios).
+  bool enableChunkStats{false};
+
+  /// Selects the on-disk chunk statistics representation.
+  ChunkStatsVersion chunkStatsVersion{ChunkStatsVersion::kV2};
+
   /// Skip writing chunk stats for a stripe group if the average number
-  /// of chunks per stream is below this threshold. 0 disables chunk stats
-  /// skipping.
-  float chunkStatsMinAvgChunks{2};
+  /// of chunks per stream is below this threshold. 0 disables this
+  /// threshold; a stripe group with no streams still gets no chunk stats.
+  float chunkStatsMinAvgChunks{0};
+
+  /// Maximum string or binary value length retained in per-chunk bounds.
+  uint32_t maxChunkStringStatSize{
+      ChunkStatsWriter::Options::kDefaultMaxChunkStringStatSize};
 
   /// NOTE: !!! This is under experimentation and please do not turn on in
   /// production use case !!!
@@ -105,9 +133,28 @@ struct WriterOptions {
   /// encoding per-stripe-group stream offsets/sizes (kStreamMajor). Only
   /// encodings with O(1) stateless point access (via EncodingView) are valid.
   /// Empty (default) lets the writer pick its own candidate set (Constant,
-  /// Trivial, FixedBitWidth).
+  /// Trivial, FixedBitWidth, Dictionary).
   std::vector<std::pair<EncodingType, float>>
       experimentalStripeGroupEncodingLayoutReadFactors{};
+
+  /// NOTE: !!! This is under experimentation and please do not turn on in
+  /// production use case !!!
+  /// When true, kStreamMajor stripe-group metadata encodes each distinct
+  /// offsets or sizes array once per stripe group, and streams with identical
+  /// arrays reference the same copy. Existing readers read such files.
+  /// Enabling this can increase temporary writer memory.
+  bool experimentalStripeGroupMetadataDeduplication{false};
+
+  /// NOTE: !!! This is under experimentation and please do not turn on in
+  /// production use case !!!
+  /// When true, kStreamMajor stripe groups use the sparse layout: each stream
+  /// holds its stripe list, the stripes where it has data, and stripe-group
+  /// offsets and sizes only for those stripes. Streams with identical arrays
+  /// share one copy. Requires experimentalStripeGroupEncodingLayout to be
+  /// kStreamMajor. A reader that predates it cannot read such a file, except
+  /// when every stream has data in every stripe, so every reader must support
+  /// it before a writer enables it.
+  bool experimentalStripeGroupSparseLayout{false};
 
   /// If set, the cluster index on the specified columns will be built during
   /// writing. It is the primary index over key-ordered data and stores
@@ -123,6 +170,20 @@ struct WriterOptions {
   /// production tables without consulting the Nimble team (oncall: dwios).
   bool experimentalOmitClusterIndexKeyColumnStorage{false};
 
+  /// Where the cluster index stores its key chunks. kStripe stores the keys of
+  /// each stripe as one key chunk in the stripe's first stream, so that one
+  /// read can load a stripe's keys together with its data, and ignores the
+  /// maxRowsPerKeyChunk of clusterIndexConfig. Readers that predate kStripe
+  /// read the stripes of its files, but fail to open the cluster index.
+  /// kStripe requires clusterIndexConfig, and a cluster index whose factory
+  /// supports it. Such an index can store more data of each stripe in more
+  /// index streams after the key stream: see
+  /// ClusterIndexFactory::numIndexStreams().
+  /// EXPERIMENTAL: Cluster index is not production-ready. Do not enable for
+  /// production tables without consulting the Nimble team (oncall: dwios).
+  index::KeyStreamLayout clusterIndexKeyStreamLayout{
+      index::KeyStreamLayout::kPartition};
+
   /// Enables compact varint row-count encoding for encoded data streams. The
   /// value is persisted in file properties so readers can select the matching
   /// decoding behavior.
@@ -136,6 +197,19 @@ struct WriterOptions {
   /// EXPERIMENTAL: Dense indexes are not production-ready. Do not enable for
   /// production tables without consulting the Nimble team (oncall: dwios).
   std::vector<std::shared_ptr<const index::IndexConfig>> denseIndexConfigs{};
+
+  /// Vector index configurations. Each entry builds a FAISS similarity index
+  /// over a top-level ARRAY<REAL> column, where each row contains one vector of
+  /// floating-point values. Every array must have exactly the configured
+  /// dimensions; null rows and null elements are rejected.
+  /// EXPERIMENTAL: Vector indexes are not production-ready. Do not enable for
+  /// production tables without consulting the Nimble team (oncall: dwios).
+  std::vector<VectorIndexConfig> vectorIndexConfigs{};
+
+  /// Builds the writer for vectorIndexConfigs. Required when
+  /// vectorIndexConfigs is non-empty. Set it to
+  /// index::VectorIndexWriter::create
+  index::VectorIndexWriterFactory vectorIndexWriterFactory{};
 
   /// Columns that should be encoded as flat maps. Maps column name to a set
   /// of predefined key strings. When the set is empty, the column is
@@ -186,6 +260,33 @@ struct WriterOptions {
   /// using dictionary maps.
   folly::F14FastSet<std::string> deduplicatedMapColumns{};
 
+  /// Columns whose arrays are written as sliding window arrays: each row is a
+  /// window over one shared elements stream, so a row that slides the
+  /// previous row stores only its new elements. Suits sliding-window event
+  /// features. Supports arrays of fixed-width scalars. A column must not also
+  /// be in dictionaryArrayColumns.
+  /// NOTE: For each column, ALL the arrays inside this column are written as
+  /// sliding window arrays.
+  /// EXPERIMENTAL: Not production-ready. Readers built before this schema kind
+  /// cannot read the files it writes. Do not enable for production tables
+  /// without consulting the Nimble team (oncall: dwios).
+  folly::F14FastSet<std::string> slidingWindowArrayColumns{};
+
+  /// Top-level MAP columns written as Hybrid FlatMaps, each grouping its keys
+  /// as its HybridFlatMap says. Each grouping lists its groups in ascending
+  /// group ID order, ending with Default, which may be the only group and then
+  /// holds every key. A stripe stores one key-major batch of each such column,
+  /// so a stripe must hold the rows of one write. Without a
+  /// bufferPolicyFactory, call flush() after each write(). With one, each
+  /// BufferRange it emits must hold one input. StripeRawSizeBufferPolicy can
+  /// put several inputs in one range.
+  /// Top-level null rows are rejected unless ignoreTopLevelNulls is set. A
+  /// column listed here cannot also be in flatMapColumns or be targeted by a
+  /// shared dictionary. dictionaryArrayColumns, slidingWindowArrayColumns and
+  /// deduplicatedMapColumns apply to the arrays and maps in its values.
+  /// Experimental: Hybrid FlatMap files are not production-ready yet.
+  folly::F14FastMap<std::string, HybridFlatMap> hybridFlatMapColumns{};
+
   /// The metric logger would come populated with access descriptor information,
   /// application generated query id or specific sampling configs.
   std::shared_ptr<MetricsLogger> metricsLogger{};
@@ -207,6 +308,16 @@ struct WriterOptions {
   /// encodings, based on history data.
   std::optional<EncodingLayoutTree> encodingLayoutTree{};
 
+  /// Velox subfield paths whose INTEGER, BIGINT, REAL and DOUBLE value streams
+  /// are pinned to SubIntSplit. Paths identify fields in the input schema and
+  /// are resolved to the matching stored data streams during construction;
+  /// nested ROW fields use '.', while ARRAY elements and MAP values use '[*]'.
+  /// Field names containing Velox subfield separators such as '.' are not
+  /// addressable as literal names through this interface. Cluster-index keys,
+  /// duplicate targets and shared dictionary collisions are rejected.
+  /// Explicit encodingLayoutTree entries take precedence.
+  std::vector<std::string> subIntSplitEncodingSubfields{};
+
   /// Compression settings to be used when encoding and compressing data streams
   CompressionOptions compressionOptions{};
 
@@ -225,16 +336,42 @@ struct WriterOptions {
 
   /// When true, FOR-family payloads use the exact required bit width. When
   /// false, FixedBitWidth and PFOR round to byte or bucket boundaries.
+  /// FixedBitWidth chunks that take typed lanes (see fixedBitWidthTypedLanes)
+  /// use the byte-rounded width either way.
   bool fixedBitWidthUseExactBits{false};
+
+  /// When true, integer dictionary alphabets are sorted by value. See
+  /// Encoding::Options::sortDictionaryAlphabet.
+  /// EXPERIMENTAL: Not production-ready. Do not enable for production tables
+  /// without consulting the Nimble team (oncall: dwios).
+  bool sortDictionaryAlphabet{false};
+
+  /// Stores eligible FixedBitWidth chunks as typed lanes (see
+  /// Encoding::Options::fixedBitWidthTypedLanes). Applies to every chunk the
+  /// writer encodes as FixedBitWidth: freshly selected, replayed from
+  /// encodingLayoutTree or the selection cache, and nested. Off by default.
+  bool fixedBitWidthTypedLanes{false};
+
+  /// Minimum number of values in a chunk for fixedBitWidthTypedLanes.
+  uint64_t fixedBitWidthTypedLanesMinValues{256};
+
+  /// MetaInternal compression level for FixedBitWidth chunks that take typed
+  /// lanes (see Encoding::Options::fixedBitWidthTypedLanesOpenzlLevel). Like
+  /// the typed lanes, it reaches every chunk the writer encodes through
+  /// buildEncodingOptions(), whatever encodingSelectionPolicyCreator was built
+  /// from: fresh, replayed, shared-dictionary and nested chunks alike. It must
+  /// be in [1, 9] and requires compressionOptions.compressionType to be
+  /// MetaInternal; the writer rejects anything else. Unset by default.
+  std::optional<int32_t> fixedBitWidthTypedLanesOpenzlLevel{};
 
   /// FSST is kept only when its final encoded size is at most this fraction of
   /// the original string bytes.
   double fsstCompressionTargetRatio{0.6};
 
-  /// EXPERIMENTATION: Allows ALP to participate in nested floating-point
-  /// encoding selection. False by default; do not enable for production until
-  /// ALP is production-ready.
-  bool allowNestedAlpSelection{false};
+  /// Reversed estimates a stream only when its values descend between adjacent
+  /// rows more than this many times as often as they ascend. See
+  /// Encoding::Options::reversedMinDescendingRatio.
+  double reversedMinDescendingRatio{1.0};
 
   /// Maximum number of scratch vector buffers retained by each per-encode-task
   /// scratch pool. 0 disables scratch vector buffer caching. Disabled by
@@ -255,12 +392,19 @@ struct WriterOptions {
   /// TODO: This options should be removed and integrated into the
   /// inputGrowthPolicyFactory option (e.g. allow the caller to set an
   /// ExactGrowthPolicy, as defined here:
-  /// velox/dwio/nimble/velox/BufferGrowthPolicy.h)
+  /// velox/dwio/nimble/writer/BufferGrowthPolicy.h)
   bool lowMemoryMode{false};
 
   /// If present, metadata sections above this threshold size will be
   /// compressed.
   std::optional<uint32_t> metadataCompressionThreshold{};
+
+  /// If present, overrides how much estimated stripe group metadata the tablet
+  /// writer accumulates before closing a stripe group. One index partition is
+  /// emitted per stripe group, so lowering this is the only way to produce a
+  /// multi-partition index without writing enough stripes to reach the 8MB
+  /// default.
+  std::optional<uint32_t> metadataFlushThreshold{};
 
   /// When flushing data streams into chunks, streams with raw data size smaller
   /// than this threshold will not be flushed.
@@ -278,6 +422,18 @@ struct WriterOptions {
   /// When the number of schema nodes exceeds this threshold we use
   /// wideSchemaMaxStreamChunkRawSize in place of maxStreamChunkRawSize.
   size_t largeSchemaThreshold{500};
+
+  /// Chunks a stream once it exceeds maxStreamChunkRawSize, rather than only
+  /// when the writer is also under aggregate memory pressure. Off by default:
+  /// it changes chunk boundaries, and therefore stripe boundaries, for every
+  /// writer with chunking enabled.
+  ///
+  /// Without it, maxStreamChunkRawSize is only consulted once shouldChunk()
+  /// reports pressure on the writer's total footprint, so a single stream can
+  /// grow far past the cap. That is costly: a stream buffer grows by ~1.19x
+  /// and holds the old and new allocations across the move, so a regrow
+  /// transiently needs about twice the buffer.
+  bool eagerChunking{false};
 
   /// Number of streams to try chunking between memory pressure evaluations.
   /// Note: this is ignored when it is time to flush a stripe.
@@ -365,11 +521,13 @@ struct WriterOptions {
   /// until all KeepAlive references are destructed.
   folly::Executor::KeepAlive<> encodingExecutor{};
 
-  /// When maxEncodeParallelism > 0 and encodingExecutor is set,
-  /// FieldWriter::write() operations will be parallelized using coroutines
-  /// scheduled on encodingExecutor.
+  /// Caps concurrent stream-encoding tasks. Callers should not set this above
+  /// the executor's available thread count.
   uint32_t maxEncodeParallelism{0};
-  uint32_t minStreamsPerEncodeUnit{1};
+
+  /// Targets at least this many streams per parallel encoding task. Zero is
+  /// treated as one.
+  uint32_t minStreamsPerEncodingTask{1};
 
   bool enableChunking{true};
 
@@ -383,16 +541,17 @@ struct WriterOptions {
 
   bool enableStreamDeduplication{true};
 
+  /// When true, follows each non-empty stream's on-disk bytes with a 4-byte
+  /// checksum of them, so a reader can verify an individual stream without
+  /// reading the whole file. The checksum sits in the stripe data, outside the
+  /// stream's recorded size, and costs no metadata. Readers that predate it
+  /// read such files unverified. The whole-file checksum in the postscript is
+  /// written either way.
+  bool enableStreamChecksums{false};
+
   /// When true, string fields use per-field buffers instead of a shared buffer.
   /// This enables incremental memory reclamation during chunking.
   bool disableSharedStringBuffers{false};
-
-  /// When true, enables consistency check between fileRawSize (accumulated via
-  /// RawSizeUtils) and the root column statistics during file close.
-  /// This is used to validate that column statistics accurately track raw
-  /// sizes, with the goal of eventually replacing RawSizeUtils accumulation
-  /// with column statistics for non-deduplicated columns.
-  bool enableStatsConsistencyCheck{true};
 
   // Cache the encoding layout from the first encoding of each stream and
   // replay it on subsequent chunks/stripes, skipping the full encoding

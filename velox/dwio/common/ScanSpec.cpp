@@ -18,6 +18,7 @@
 #include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 
 #include "velox/core/Expressions.h"
+#include "velox/dwio/common/Reader.h"
 #include "velox/dwio/common/Statistics.h"
 
 namespace facebook::velox::common {
@@ -31,6 +32,8 @@ std::string_view ScanSpec::columnTypeString(ScanSpec::ColumnType columnType) {
       return "ROW_INDEX";
     case ScanSpec::ColumnType::kComposite:
       return "COMPOSITE";
+    case ScanSpec::ColumnType::kReadRange:
+      return "READ_RANGE";
     default:
       VELOX_UNREACHABLE(
           "Unrecognized ColumnType: {}", static_cast<int8_t>(columnType));
@@ -38,14 +41,17 @@ std::string_view ScanSpec::columnTypeString(ScanSpec::ColumnType columnType) {
 }
 
 ScanSpec* ScanSpec::getOrCreateChild(const std::string& name) {
+  std::lock_guard<std::mutex> lock(mutex_);
   if (auto it = this->childByFieldName_.find(name);
       it != this->childByFieldName_.end()) {
     return it->second;
   }
-  this->children_.push_back(std::make_unique<ScanSpec>(name));
-  auto* child = this->children_.back().get();
-  this->childByFieldName_[child->fieldName()] = child;
-  return child;
+  this->children_.push_back(std::make_shared<ScanSpec>(name));
+  const auto& child = this->children_.back();
+  this->childByFieldName_[child->fieldName()] = child.get();
+  stableOrder_.push_back(child);
+  stableChildren_.reset();
+  return child.get();
 }
 
 ScanSpec* ScanSpec::getOrCreateChild(const Subfield& subfield) {
@@ -121,8 +127,6 @@ void ScanSpec::reorder() {
   if (children_.empty()) {
     return;
   }
-  // Make sure 'stableChildren_' is initialized.
-  stableChildren();
   std::sort(
       children_.begin(),
       children_.end(),
@@ -140,13 +144,14 @@ void ScanSpec::enableFilterInSubTree(bool value) {
   }
 }
 
-const std::vector<ScanSpec*>& ScanSpec::stableChildren() {
-  std::lock_guard<std::mutex> l(mutex_);
-  if (stableChildren_.empty()) {
-    stableChildren_.reserve(children_.size());
-    for (auto& child : children_) {
-      stableChildren_.push_back(child.get());
-    }
+ScanSpec::StableChildren ScanSpec::stableChildren() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  // Every child goes into both vectors. The prefix property depends on it.
+  VELOX_DCHECK_EQ(children_.size(), stableOrder_.size());
+  if (stableChildren_ == nullptr) {
+    stableChildren_ =
+        std::make_shared<const std::vector<std::shared_ptr<ScanSpec>>>(
+            stableOrder_);
   }
   return stableChildren_;
 }
@@ -173,12 +178,16 @@ bool ScanSpec::hasFilter() const {
 }
 
 bool ScanSpec::hasFilterApplicableToConstant() const {
+  return hasFilterIgnoringDisabled();
+}
+
+bool ScanSpec::hasFilterIgnoringDisabled() const {
   if (filter_) {
     return true;
   }
   for (auto& child : children_) {
     if (!child->isArrayElementOrMapEntry_ &&
-        child->hasFilterApplicableToConstant()) {
+        child->hasFilterIgnoringDisabled()) {
       return true;
     }
   }
@@ -448,6 +457,26 @@ bool testFilter(
       break;
   }
 
+  return true;
+}
+
+bool testFilters(const ScanSpec& scanSpec, const dwio::common::Reader& reader) {
+  const auto numRows = reader.numberOfRows();
+  const auto& fileType = reader.typeWithId();
+  const auto& rowType = reader.rowType();
+  for (const auto& child : scanSpec.children()) {
+    if (child->filter() == nullptr || child->isConstant() ||
+        !rowType->containsChild(child->fieldName())) {
+      continue;
+    }
+    const auto& column = fileType->childByName(child->fieldName());
+    const auto stats = reader.columnStatistics(column->id());
+    if (stats != nullptr &&
+        !testFilter(
+            child->filter(), stats.get(), numRows.value(), column->type())) {
+      return false;
+    }
+  }
   return true;
 }
 

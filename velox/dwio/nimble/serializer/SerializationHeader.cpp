@@ -25,12 +25,12 @@ namespace {
 inline SerializationVersion validateVersion(uint8_t versionByte) {
   const auto version = static_cast<SerializationVersion>(versionByte);
   NIMBLE_CHECK(
-      version == SerializationVersion::kLegacy ||
-          version == SerializationVersion::kLegacyCompact ||
+      version == SerializationVersion::kLegacyCompact ||
           version == SerializationVersion::kLegacySerialization ||
           version == SerializationVersion::kTablet ||
           version == SerializationVersion::kSerialization ||
-          version == SerializationVersion::kProjection,
+          version == SerializationVersion::kProjection ||
+          version == SerializationVersion::kBlob,
       "Unsupported version {}",
       versionByte);
   return version;
@@ -43,7 +43,7 @@ TabletChunkHeader extractTabletChunkHeader(const char*& pos, const char* end) {
 
   NIMBLE_CHECK_GT(end, pos, "Truncated chunk header (flags)");
   const auto flags = readHeaderFlags(pos, SerializationVersion::kTablet);
-  header.requiresNullBarrier = flags.requiresNullBarrier;
+  header.requiredBarrier = flags.requiredBarrier;
   header.streamEncodingUsesVarintRowCount =
       flags.streamEncodingUsesVarintRowCount;
   header.streamHasChunkHeader = flags.streamHasChunkHeader;
@@ -75,20 +75,17 @@ TabletChunkHeader extractTabletChunkHeader(const char*& pos, const char* end) {
 
 // ---- Generic serialization header ----
 
-SerializationHeader
-readSerializationHeader(const char*& pos, const char* end, bool hasHeader) {
+SerializationHeader readSerializationHeader(const char*& pos, const char* end) {
   SerializationHeader header;
 
-  if (hasHeader) {
-    NIMBLE_CHECK_GE(end - pos, 1, "Truncated header (version)");
-    header.version = validateVersion(static_cast<uint8_t>(*pos++));
-  }
+  NIMBLE_CHECK_GE(end - pos, 1, "Truncated header (version)");
+  header.version = validateVersion(static_cast<uint8_t>(*pos++));
 
   if (isTabletVersion(header.version)) {
     auto tablet = extractTabletChunkHeader(pos, end);
     header.rowCount = tablet.rowCount;
     header.flags = {
-        .requiresNullBarrier = tablet.requiresNullBarrier,
+        .requiredBarrier = tablet.requiredBarrier,
         .streamEncodingUsesVarintRowCount =
             tablet.streamEncodingUsesVarintRowCount,
         .streamHasChunkHeader = tablet.streamHasChunkHeader,
@@ -100,13 +97,17 @@ readSerializationHeader(const char*& pos, const char* end, bool hasHeader) {
     return header;
   }
 
-  if (usesVarintRowCount(header.version)) {
-    header.rowCount = varint::readVarint32(&pos);
-  } else {
-    header.rowCount = encoding::readUint32(pos);
-  }
-
+  header.rowCount = varint::readVarint32(&pos);
   header.flags = readHeaderFlags(pos, header.version);
+
+  if (header.version == SerializationVersion::kBlob) {
+    NIMBLE_CHECK_FILE_GE(end - pos, 1, "Truncated header (blob compression)");
+    header.blobCompression = static_cast<CompressionType>(*pos++);
+    NIMBLE_CHECK_FILE(
+        isSupportedBlobCompression(header.blobCompression),
+        "Unsupported kBlob blob compression: {}",
+        header.blobCompression);
+  }
 
   return header;
 }
@@ -137,7 +138,7 @@ folly::IOBuf createTabletChunkHeader(const TabletChunkHeader& header) {
   *pos++ = static_cast<char>(SerializationVersion::kTablet);
   varint::writeVarint(/*val=*/header.rowCount, &pos);
   *pos++ = static_cast<char>(detail::makeFlagsByte(
-      header.requiresNullBarrier,
+      header.requiredBarrier,
       header.streamEncodingUsesVarintRowCount,
       header.streamHasChunkHeader));
   varint::writeVarint(/*val=*/header.rowRange.startRow, &pos);

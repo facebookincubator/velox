@@ -17,7 +17,8 @@
 #include <arrow/io/memory.h>
 #include <arrow/type.h>
 #include <folly/init/Init.h>
-#include "velox/dwio/parquet/writer/arrow/tests/TestUtil.h"
+#include <gmock/gmock.h>
+#include <thrift/lib/cpp2/protocol/Serializer.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
@@ -32,9 +33,10 @@
 #include "velox/dwio/parquet/reader/ParquetTypeWithId.h"
 #include "velox/dwio/parquet/tests/ParquetTestBase.h"
 #include "velox/dwio/parquet/writer/arrow/PageIndex.h"
+#include "velox/dwio/parquet/writer/arrow/SizeStatistics.h"
 #include "velox/dwio/parquet/writer/arrow/tests/ColumnReader.h"
 #include "velox/dwio/parquet/writer/arrow/tests/FileReader.h"
-#include "velox/exec/Cursor.h"
+#include "velox/dwio/parquet/writer/arrow/tests/TestUtil.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/exec/tests/utils/QueryAssertions.h"
@@ -80,6 +82,16 @@ class ParquetWriterTest : public ParquetTestBase {
     auto data = makeRowVector({makeFlatVector<Timestamp>(
         rows, [](auto row) { return Timestamp(row, row); })});
     return data;
+  }
+
+  // Creates an all-null flat vector without a values buffer.
+  template <typename T>
+  std::shared_ptr<FlatVector<T>> makeAllNullFlatVector(
+      const TypePtr& type,
+      vector_size_t size,
+      const BufferPtr& nulls) {
+    return std::make_shared<FlatVector<T>>(
+        leafPool_.get(), type, nulls, size, nullptr, std::vector<BufferPtr>{});
   }
 
   // Builds a dictionary column of 'size' rows over 'values', mapping each row
@@ -248,6 +260,7 @@ TEST_F(ParquetWriterTest, createFormatOptions) {
       {"hive.parquet.writer.page-size", "2KB"},
       {"hive.parquet.writer.created-by", "test-writer"},
       {"hive.parquet.writer.enable-page-index", "true"},
+      {"hive.parquet.writer.size-statistics-level", "COLUMN_CHUNK"},
       {"iceberg.parquet.writer.page-size", "4KB"},
   });
   config::ConfigBase session({
@@ -266,14 +279,18 @@ TEST_F(ParquetWriterTest, createFormatOptions) {
   ASSERT_TRUE(parquetOptions->batchSize.has_value());
   ASSERT_TRUE(parquetOptions->createdBy.has_value());
   ASSERT_TRUE(parquetOptions->enableWritePageIndex.has_value());
+  ASSERT_TRUE(parquetOptions->sizeStatisticsLevel.has_value());
   EXPECT_FALSE(parquetOptions->enableDictionary.value());
   EXPECT_EQ(parquetOptions->dataPageSize.value(), 2 * 1024);
   EXPECT_EQ(parquetOptions->batchSize.value(), 97);
   EXPECT_EQ(parquetOptions->createdBy.value(), "test-writer");
   EXPECT_TRUE(parquetOptions->enableWritePageIndex.value());
+  EXPECT_EQ(
+      parquetOptions->sizeStatisticsLevel.value(),
+      parquetArrow::SizeStatisticsLevel::kColumnChunk);
 
   // When unset in both connector and session config, the option is left unset
-  // so the writer falls back to its default (page index off).
+  // so the writer falls back to its default (page index on).
   {
     auto defaultOptions =
         checkedPointerCast<ParquetWriterOptions>(factory.createFormatOptions(
@@ -308,10 +325,14 @@ TEST_F(ParquetWriterTest, dictionaryEncodingWithDictionaryPageSize) {
         if (isFirstPage) {
           return readPageHeader(sinkPtr, 0);
         }
-        constexpr int64_t kFirstDataPageCompressedSize = 1291;
-        constexpr int64_t kFirstDataPageHeaderSize = 48;
+        const auto firstPageHeader = readPageHeader(sinkPtr, 0);
+        const auto firstPageHeaderSize =
+            apache::thrift::CompactSerializer::serialize<std::string>(
+                firstPageHeader)
+                .size();
         return readPageHeader(
-            sinkPtr, kFirstDataPageCompressedSize + kFirstDataPageHeaderSize);
+            sinkPtr,
+            firstPageHeaderSize + *firstPageHeader.compressed_page_size());
       };
 
   // Test default config (i.e., no explicit config)
@@ -803,8 +824,8 @@ TEST_F(ParquetWriterTest, writePageIndex) {
     return {columnChunk.hasColumnIndex(), columnChunk.hasOffsetIndex()};
   };
 
-  // Unset leaves the page index off (default behavior).
-  EXPECT_EQ(writeAndReadPageIndex(std::nullopt), std::make_pair(false, false));
+  // Unset leaves the page index on (default behavior).
+  EXPECT_EQ(writeAndReadPageIndex(std::nullopt), std::make_pair(true, true));
   // Explicitly disabled leaves the page index off.
   EXPECT_EQ(writeAndReadPageIndex(false), std::make_pair(false, false));
   // Enabled writes both the column index and the offset index.
@@ -977,6 +998,75 @@ TEST_F(ParquetWriterTest, writerMagic) {
 
   EXPECT_EQ("PAR1", std::string(fileData.data(), 4));
   EXPECT_EQ("PAR1", std::string(fileData.data() + fileData.size() - 4, 4));
+}
+
+TEST_F(ParquetWriterTest, sizeStatistics) {
+  const auto data =
+      makeRowVector({makeFlatVector<std::string>({"a", "bb", "ccc"})});
+
+  const auto verify =
+      [&](std::optional<parquetArrow::SizeStatisticsLevel> level,
+          bool expectSizeStatistics,
+          bool enableDictionary) {
+        SCOPED_TRACE(enableDictionary);
+        ParquetWriterOptions writerOptions;
+        writerOptions.enableDictionary = enableDictionary;
+        writerOptions.sizeStatisticsLevel = level;
+
+        const auto* sinkPtr = write(data, writerOptions);
+        std::string_view sinkData(sinkPtr->data(), sinkPtr->size());
+        auto arrowBufferReader = std::make_shared<::arrow::io::BufferReader>(
+            std::make_shared<::arrow::Buffer>(
+                reinterpret_cast<const uint8_t*>(sinkData.data()),
+                sinkData.size()));
+        auto fileReader =
+            parquetArrow::ParquetFileReader::open(arrowBufferReader);
+
+        const auto columnChunk =
+            fileReader->metadata()->rowGroup(0)->columnChunk(0);
+        if (enableDictionary) {
+          EXPECT_THAT(
+              columnChunk->encodings(),
+              ::testing::Contains(parquetArrow::Encoding::kRleDictionary));
+        }
+
+        const auto sizeStatistics = columnChunk->sizeStatistics();
+        if (expectSizeStatistics) {
+          ASSERT_NE(sizeStatistics, nullptr);
+          ASSERT_TRUE(sizeStatistics->unencodedByteArrayDataBytes.has_value());
+          EXPECT_EQ(*sizeStatistics->unencodedByteArrayDataBytes, 6);
+        } else {
+          EXPECT_EQ(sizeStatistics, nullptr);
+        }
+
+        auto pageIndexReader = fileReader->getPageIndexReader();
+        ASSERT_NE(pageIndexReader, nullptr);
+        auto rowGroupIndexReader = pageIndexReader->rowGroup(0);
+        ASSERT_NE(rowGroupIndexReader, nullptr);
+        auto offsetIndex = rowGroupIndexReader->getOffsetIndex(0);
+        ASSERT_NE(offsetIndex, nullptr);
+        if (level == parquetArrow::SizeStatisticsLevel::kPageAndColumnChunk ||
+            !level.has_value()) {
+          EXPECT_THAT(
+              offsetIndex->unencodedByteArrayDataBytes(),
+              ::testing::ElementsAre(6));
+        } else {
+          EXPECT_TRUE(offsetIndex->unencodedByteArrayDataBytes().empty());
+        }
+      };
+
+  for (const bool enableDictionary : {false, true}) {
+    verify(parquetArrow::SizeStatisticsLevel::kNone, false, enableDictionary);
+    verify(
+        parquetArrow::SizeStatisticsLevel::kColumnChunk,
+        true,
+        enableDictionary);
+    verify(
+        parquetArrow::SizeStatisticsLevel::kPageAndColumnChunk,
+        true,
+        enableDictionary);
+    verify(std::nullopt, true, enableDictionary);
+  }
 }
 
 TEST_F(ParquetWriterTest, flushWhenStreamBuffersGrow) {
@@ -1328,21 +1418,20 @@ DEBUG_ONLY_TEST_F(ParquetWriterTest, timestampUnitAndTimeZone) {
       10'000, [](auto row) { return Timestamp(row, row); })});
   const auto outputDirectory = TempDirectoryPath::create();
 
-  auto parquetOptions = std::make_shared<ParquetWriterOptions>();
-  parquetOptions->parquetWriteTimestampUnit = TimestampPrecision::kMicroseconds;
-  auto writerOptions = std::make_shared<dwio::common::WriterOptions>();
-  writerOptions->formatSpecificOptions = parquetOptions;
-
-  const auto plan = PlanBuilder()
-                        .values({data})
-                        .tableWrite(
-                            outputDirectory->getPath(),
-                            dwio::common::FileFormat::PARQUET,
-                            {},
-                            writerOptions)
-                        .planNode();
+  const auto plan =
+      PlanBuilder()
+          .values({data})
+          .tableWrite(
+              outputDirectory->getPath(), dwio::common::FileFormat::PARQUET)
+          .planNode();
   AssertQueryBuilder(plan)
       .config(core::QueryConfig::kSessionTimezone, "America/New_York")
+      .connectorSessionProperty(
+          kHiveConnectorId,
+          dwio::common::formatConfigPrefix(
+              dwio::common::FileFormat::PARQUET, "_") +
+              ParquetConfig::kWriterTimestampUnitSession,
+          "6")
       .copyResults(pool_.get());
 }
 #endif
@@ -1953,29 +2042,54 @@ TEST_F(ParquetWriterTest, selectiveFlatteningMixedEncodings) {
 }
 
 TEST_F(ParquetWriterTest, allNulls) {
-  auto schema = ROW({"c0"}, {INTEGER()});
-  const int64_t kRows = 4096;
-  // Create a column with all elements being null.
-  auto nulls = makeNulls(kRows, [](auto /*row*/) { return true; });
-  auto flatVector = std::make_shared<FlatVector<int32_t>>(
-      pool_.get(),
-      schema->childAt(0),
-      nulls,
-      kRows,
-      /*values=*/nullptr,
-      std::vector<BufferPtr>());
-  auto data = std::make_shared<RowVector>(
-      pool_.get(), schema, nullptr, kRows, std::vector<VectorPtr>{flatVector});
+  auto rowType = ROW({
+      {"bool_col", BOOLEAN()},
+      {"tinyint_col", TINYINT()},
+      {"smallint_col", SMALLINT()},
+      {"int_col", INTEGER()},
+      {"bigint_col", BIGINT()},
+      {"float_col", REAL()},
+      {"double_col", DOUBLE()},
+      {"string_col", VARCHAR()},
+      {"binary_col", VARBINARY()},
+      {"date_col", DATE()},
+      {"timestamp_col", TIMESTAMP()},
+      {"decimal_col", DECIMAL(10, 2)},
+  });
 
-  auto* sinkPtr = write(data);
+  const int64_t kRows = 100;
+
+  // Share an all-null bitmap across every column.
+  BufferPtr nulls = makeNulls(kRows, [](auto /*row*/) { return true; });
+
+  auto vector = std::make_shared<RowVector>(
+      leafPool_.get(),
+      rowType,
+      nullptr,
+      kRows,
+      std::vector<VectorPtr>{
+          makeAllNullFlatVector<bool>(BOOLEAN(), kRows, nulls),
+          makeAllNullFlatVector<int8_t>(TINYINT(), kRows, nulls),
+          makeAllNullFlatVector<int16_t>(SMALLINT(), kRows, nulls),
+          makeAllNullFlatVector<int32_t>(INTEGER(), kRows, nulls),
+          makeAllNullFlatVector<int64_t>(BIGINT(), kRows, nulls),
+          makeAllNullFlatVector<float>(REAL(), kRows, nulls),
+          makeAllNullFlatVector<double>(DOUBLE(), kRows, nulls),
+          makeAllNullFlatVector<StringView>(VARCHAR(), kRows, nulls),
+          makeAllNullFlatVector<StringView>(VARBINARY(), kRows, nulls),
+          makeAllNullFlatVector<int32_t>(DATE(), kRows, nulls),
+          makeAllNullFlatVector<Timestamp>(TIMESTAMP(), kRows, nulls),
+          makeAllNullFlatVector<int64_t>(DECIMAL(10, 2), kRows, nulls),
+      });
+
+  auto sinkPtr = write(vector);
 
   auto reader = createReaderInMemory(*sinkPtr);
-
   ASSERT_EQ(reader->numberOfRows(), kRows);
-  ASSERT_EQ(*reader->rowType(), *schema);
+  ASSERT_EQ(*reader->rowType(), *rowType);
 
-  auto rowReader = createRowReaderFromReader(*reader, schema);
-  assertReadWithReaderAndExpected(schema, *rowReader, data, *leafPool_);
+  auto rowReader = createRowReaderFromReader(*reader, rowType);
+  assertReadWithReaderAndExpected(rowType, *rowReader, vector, *leafPool_);
 }
 
 // Verifies that close() without any prior write() does not crash.
@@ -2156,6 +2270,102 @@ TEST_F(ParquetWriterTest, flushEstimationFlatColumns) {
   // The second write triggers a flush because the first batch (~600KB)
   // exceeds the 500KB threshold.
   ASSERT_EQ(reader->fileMetaData().numRowGroups(), 2);
+}
+
+TEST_F(ParquetWriterTest, rowGroupSizeConfig) {
+  constexpr int64_t kRows = 1'000;
+  constexpr int64_t kBatchRows = 100;
+
+  std::vector<RowVectorPtr> batches;
+  batches.reserve(kRows / kBatchRows);
+
+  for (int64_t offset = 0; offset < kRows; offset += kBatchRows) {
+    const auto rows = std::min<int64_t>(kBatchRows, kRows - offset);
+    batches.push_back(makeRowVector({
+        makeFlatVector<int64_t>(
+            rows, [offset](auto row) { return offset + row; }),
+        makeFlatVector<int64_t>(
+            rows, [offset](auto row) { return (offset + row) * 2; }),
+        makeFlatVector<int64_t>(
+            rows, [offset](auto row) { return (offset + row) * 3; }),
+    }));
+  }
+
+  const auto writeBatchesWithConfig =
+      [&](std::unordered_map<std::string, std::string> configFromFile,
+          std::unordered_map<std::string, std::string> sessionProperties) {
+        auto sink = std::make_unique<MemorySink>(
+            200 * 1024 * 1024,
+            dwio::common::FileSink::Options{.pool = leafPool_.get()});
+        auto* sinkPtr = sink.get();
+
+        dwio::common::WriterOptions options;
+        options.memoryPool = rootPool_.get();
+
+        ParquetWriterFactory factory;
+        options.formatSpecificOptions = factory.createFormatOptions(
+            config::ConfigBase(std::move(configFromFile)),
+            config::ConfigBase(std::move(sessionProperties)));
+
+        auto writer = std::make_unique<parquet::Writer>(
+            std::move(sink), options, batches[0]->rowType());
+
+        for (const auto& batch : batches) {
+          writer->write(batch);
+        }
+
+        writer->close();
+        writers_.push_back(std::move(writer));
+
+        return sinkPtr;
+      };
+  std::unordered_map<std::string, std::string> defaultConfig;
+  std::unordered_map<std::string, std::string> defaultSession;
+
+  auto* defaultSinkPtr = writeBatchesWithConfig(defaultConfig, defaultSession);
+  auto defaultReader = createReaderInMemory(*defaultSinkPtr);
+
+  EXPECT_EQ(kRows, defaultReader->numberOfRows());
+  EXPECT_EQ(defaultReader->fileMetaData().numRowGroups(), 1);
+
+  std::unordered_map<std::string, std::string> generalConfig = {
+      {std::string(parquet::ParquetConfig::kWriterRowGroupSize), "1KB"}};
+
+  auto* sinkPtr = writeBatchesWithConfig(generalConfig, defaultSession);
+  auto reader = createReaderInMemory(*sinkPtr);
+
+  EXPECT_EQ(kRows, reader->numberOfRows());
+  EXPECT_EQ(10, reader->fileMetaData().numRowGroups());
+
+  std::unordered_map<std::string, std::string> sessionConfig = {
+      {std::string(parquet::ParquetConfig::kWriterRowGroupSizeSession), "1MB"}};
+
+  auto* sessionSinkPtr = writeBatchesWithConfig(generalConfig, sessionConfig);
+  auto sessionReader = createReaderInMemory(*sessionSinkPtr);
+
+  EXPECT_EQ(kRows, sessionReader->numberOfRows());
+  EXPECT_EQ(1, sessionReader->fileMetaData().numRowGroups());
+}
+
+TEST_F(ParquetWriterTest, rowGroupSizeConfigValidation) {
+  ParquetWriterFactory factory;
+  const config::ConfigBase session(
+      std::unordered_map<std::string, std::string>{});
+
+  const config::ConfigBase zeroSizeConfig({
+      {std::string(ParquetConfig::kWriterRowGroupSize), "0B"},
+  });
+  VELOX_ASSERT_THROW(
+      factory.createFormatOptions(zeroSizeConfig, session),
+      "must be greater than zero");
+
+  const config::ConfigBase largeSizeConfig({
+      {std::string(ParquetConfig::kWriterRowGroupSize), "9000PB"},
+  });
+  const auto options = checkedPointerCast<ParquetWriterOptions>(
+      factory.createFormatOptions(largeSizeConfig, session));
+  ASSERT_TRUE(options->rowGroupSizeBytes.has_value());
+  EXPECT_EQ(options->rowGroupSizeBytes.value(), 10'133'099'161'583'616'000ULL);
 }
 
 } // namespace

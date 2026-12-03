@@ -16,24 +16,40 @@
 
 /// Basic end-to-end read tests for the cudf Iceberg connector.
 
+#include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
+#include "velox/experimental/cudf/connectors/hive/CudfHiveDataSource.h"
+#include "velox/experimental/cudf/connectors/hive/iceberg/CudfIcebergDataSource.h"
+#include "velox/experimental/cudf/expression/PrestoFunctions.h"
 #include "velox/experimental/cudf/tests/iceberg/CudfDeletionVectorTestUtils.h"
 #include "velox/experimental/cudf/tests/iceberg/CudfIcebergTestBase.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/encode/Base64.h"
 #include "velox/common/file/FileSystems.h"
-#include "velox/connectors/hive/BufferedInputBuilder.h"
+#include "velox/connectors/ConnectorRegistry.h"
+#include "velox/connectors/common/BufferedInputBuilder.h"
 #include "velox/connectors/hive/HiveConfig.h"
 #include "velox/connectors/hive/TableHandle.h"
+#include "velox/connectors/hive/iceberg/IcebergColumnHandle.h"
+#include "velox/connectors/hive/iceberg/IcebergDataSource.h"
 #include "velox/connectors/hive/iceberg/IcebergDeleteFile.h"
 #include "velox/connectors/hive/iceberg/IcebergMetadataColumns.h"
 #include "velox/connectors/hive/iceberg/IcebergSplit.h"
+#include "velox/connectors/hive/iceberg/tests/utils/IcebergPlanBuilder.h"
+#include "velox/dwio/common/FileSink.h"
 #include "velox/dwio/common/tests/utils/DataFiles.h"
+#include "velox/dwio/parquet/RegisterParquetReader.h"
+#include "velox/dwio/parquet/writer/Writer.h"
 #include "velox/exec/PlanNodeStats.h"
+#include "velox/exec/TableScan.h"
+#include "velox/exec/TableScanStatNames.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/type/Timestamp.h"
 #include "velox/type/TimestampConversion.h"
+
+#include <cudf/types.hpp>
 
 #include <folly/Random.h>
 #include <folly/ScopeGuard.h>
@@ -48,16 +64,17 @@ using namespace facebook::velox::connector::hive::iceberg;
 using namespace facebook::velox::cudf_velox::iceberg::test;
 using facebook::velox::common::testutil::TempFilePath;
 using facebook::velox::connector::hive::HiveColumnHandle;
+using facebook::velox::connector::hive::iceberg::test::IcebergPlanBuilder;
 
 namespace facebook::velox::cudf_velox::exec::test {
 
 namespace {
 
 class CountingBufferedInputBuilder final
-    : public ::facebook::velox::connector::hive::BufferedInputBuilder {
+    : public ::facebook::velox::connector::BufferedInputBuilder {
  public:
   explicit CountingBufferedInputBuilder(
-      std::shared_ptr<::facebook::velox::connector::hive::BufferedInputBuilder>
+      std::shared_ptr<::facebook::velox::connector::BufferedInputBuilder>
           delegate)
       : delegate_(std::move(delegate)) {}
 
@@ -86,8 +103,7 @@ class CountingBufferedInputBuilder final
   }
 
  private:
-  std::shared_ptr<::facebook::velox::connector::hive::BufferedInputBuilder>
-      delegate_;
+  std::shared_ptr<::facebook::velox::connector::BufferedInputBuilder> delegate_;
   std::atomic_uint64_t createCount_{0};
 };
 
@@ -96,6 +112,28 @@ class CountingBufferedInputBuilder final
 class CudfIcebergReadTest : public CudfIcebergTestBase {
  protected:
   static constexpr int rowCount = 20000;
+
+  void writeCompactDecimalParquet(
+      const std::string& filePath,
+      const RowVectorPtr& vector) {
+    auto fs = filesystems::getFileSystem(filePath, {});
+    auto sink = std::make_unique<dwio::common::WriteFileSink>(
+        fs->openFileForWrite(
+            filePath,
+            {.shouldCreateParentDirectories = true,
+             .shouldThrowOnFileAlreadyExists = false}),
+        filePath);
+    auto writerPool = rootPool_->addAggregateChild("CompactDecimalWriter");
+    dwio::common::WriterOptions options;
+    options.memoryPool = writerPool.get();
+    auto parquetOptions = std::make_shared<parquet::ParquetWriterOptions>();
+    parquetOptions->enableStoreDecimalAsInteger = true;
+    options.formatSpecificOptions = std::move(parquetOptions);
+    parquet::Writer writer(
+        std::move(sink), options, writerPool, vector->rowType());
+    writer.write(vector);
+    writer.close();
+  }
 
   static std::vector<int64_t> makeContinuousIncreasingValues(
       int64_t begin,
@@ -181,11 +219,13 @@ class CudfIcebergReadTest : public CudfIcebergTestBase {
                     .planNode();
     auto task = assertQuery(plan, splits, duckdbSql, numPrefetchSplits);
 
-    auto planStats = toPlanStats(task->taskStats());
-    auto it = planStats.find(plan->id());
-    ASSERT_TRUE(it != planStats.end());
+    const auto scanStats =
+        PlanNodeStats::extract(task->taskStats(), plan->id());
+    if (numPrefetchSplits > 0) {
+      EXPECT_GT(scanStats.customSum(TableScanStatNames::kPreloadedSplits), 0);
+    }
     // TODO (mh): enable once we start to track gpu memory
-    // ASSERT_TRUE(it->second.peakMemoryBytes > 0);
+    // ASSERT_TRUE(scanStats.peakMemoryBytes > 0);
   }
 
   void assertSingleBaseFileSingleDeleteFile(
@@ -441,6 +481,55 @@ class CudfIcebergReadTest : public CudfIcebergTestBase {
       IcebergMetadataColumn::icebergDeletePosColumn();
 };
 
+TEST_F(CudfIcebergReadTest, ignoreMissingFiles) {
+  auto file = TempFilePath::create();
+  auto data = makeRowVector({"c0"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  writeToFile(file->getPath(), {data});
+  auto plan = makeTableScanPlan(data->rowType());
+  // The delete file is missing too. Opening it would fail the query, so this
+  // checks that delete-file setup is skipped for a missing data file.
+  auto missing = [&]() {
+    return std::make_shared<HiveIcebergSplit>(
+        kCudfIcebergConnectorId,
+        file->getPath() + ".missing",
+        dwio::common::FileFormat::PARQUET,
+        0,
+        123,
+        std::unordered_map<std::string, std::optional<std::string>>{},
+        std::nullopt,
+        std::unordered_map<std::string, std::string>{},
+        nullptr,
+        true,
+        std::vector<IcebergDeleteFile>{IcebergDeleteFile(
+            FileContent::kPositionalDeletes,
+            file->getPath() + ".missing-delete",
+            dwio::common::FileFormat::PARQUET,
+            1,
+            1024)});
+  };
+  for (const auto preload : {0, 4}) {
+    auto splits = makeIcebergSplits(file->getPath());
+    splits.insert(splits.begin(), missing());
+    splits.push_back(missing());
+    auto task = AssertQueryBuilder(plan)
+                    .maxDrivers(1)
+                    .config(
+                        core::QueryConfig::kMaxSplitPreloadPerDriver,
+                        std::to_string(preload))
+                    .connectorSessionProperty(
+                        kCudfIcebergConnectorId,
+                        ::facebook::velox::connector::hive::HiveConfig::
+                            kIgnoreMissingFilesSession,
+                        "true")
+                    .splits(splits)
+                    .assertResults({data});
+    const auto stats = PlanNodeStats::extract(task->taskStats(), plan->id());
+    EXPECT_FALSE(stats.hasCustomStat("skippedSplits"));
+    EXPECT_FALSE(stats.hasCustomStat("skippedSplitBytes"));
+    EXPECT_EQ(stats.customSum("processedSplits"), 1);
+  }
+}
+
 /// Basic read without any deletes.
 TEST_F(CudfIcebergReadTest, basicRead) {
   auto rowType = ROW({"c0"}, {BIGINT()});
@@ -471,6 +560,53 @@ TEST_F(CudfIcebergReadTest, basicRead) {
   AssertQueryBuilder(plan).splits(splits).assertResults({expected});
 }
 
+// Like the Hive connector, the Iceberg one has to follow the query's
+// 'cudf.enabled' and not just this process': a query the driver adapter left
+// on the CPU cannot consume the CudfVectors of a CudfIcebergDataSource.
+TEST_F(CudfIcebergReadTest, dataSourceFollowsQueryCudfEnabled) {
+  const auto icebergConnector =
+      facebook::velox::connector::ConnectorRegistry::tryGet(
+          kCudfIcebergConnectorId);
+  ASSERT_NE(icebergConnector, nullptr);
+
+  auto rowType = ROW("c0", BIGINT());
+  auto tableHandle =
+      std::make_shared<facebook::velox::connector::hive::HiveTableHandle>(
+          kCudfIcebergConnectorId,
+          "iceberg_table",
+          /*subfieldFilters=*/facebook::velox::common::SubfieldFilters{},
+          /*remainingFilter=*/nullptr,
+          /*dataColumns=*/rowType);
+  const auto assignments = makeAssignments(rowType, {});
+
+  // Nothing set: the worker-level default, which this fixture leaves enabled.
+  const facebook::velox::config::ConfigBase defaultProperties{{}};
+  const auto defaultQueryCtx = makeConnectorQueryCtx(&defaultProperties);
+  const auto gpuDataSource = icebergConnector->createDataSource(
+      rowType, tableHandle, assignments, defaultQueryCtx.get());
+  EXPECT_NE(
+      dynamic_cast<facebook::velox::cudf_velox::connector::hive::iceberg::
+                       CudfIcebergDataSource*>(gpuDataSource.get()),
+      nullptr);
+
+  // The query opted out, so the CPU data source reads the same table.
+  const facebook::velox::config::ConfigBase disabledProperties{
+      {{std::string(facebook::velox::cudf_velox::CudfConfig::kCudfEnabled),
+        "false"}}};
+  const auto disabledQueryCtx = makeConnectorQueryCtx(&disabledProperties);
+  const auto cpuDataSource = icebergConnector->createDataSource(
+      rowType, tableHandle, assignments, disabledQueryCtx.get());
+  EXPECT_EQ(
+      dynamic_cast<facebook::velox::cudf_velox::connector::hive::iceberg::
+                       CudfIcebergDataSource*>(cpuDataSource.get()),
+      nullptr);
+  EXPECT_NE(
+      dynamic_cast<
+          facebook::velox::connector::hive::iceberg::IcebergDataSource*>(
+          cpuDataSource.get()),
+      nullptr);
+}
+
 TEST_F(CudfIcebergReadTest, reusesFooterMetadataDuringReaderSetup) {
   auto rowType = ROW({"c0"}, {BIGINT()});
   auto data = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
@@ -478,13 +614,13 @@ TEST_F(CudfIcebergReadTest, reusesFooterMetadataDuringReaderSetup) {
   writeToFile(dataFile->getPath(), data);
 
   auto originalBuilder =
-      ::facebook::velox::connector::hive::BufferedInputBuilder::getInstance();
+      ::facebook::velox::connector::BufferedInputBuilder::getInstance();
   auto countingBuilder =
       std::make_shared<CountingBufferedInputBuilder>(originalBuilder);
-  ::facebook::velox::connector::hive::BufferedInputBuilder::registerBuilder(
+  ::facebook::velox::connector::BufferedInputBuilder::registerBuilder(
       countingBuilder);
   SCOPE_EXIT {
-    ::facebook::velox::connector::hive::BufferedInputBuilder::registerBuilder(
+    ::facebook::velox::connector::BufferedInputBuilder::registerBuilder(
         originalBuilder);
   };
 
@@ -710,6 +846,159 @@ TEST_F(CudfIcebergReadTest, columnAliasUsesPhysicalFileName) {
       .assertResults({expected});
 }
 
+/// If a partition field shares a physical column's name, read the physical
+/// column instead of substituting the name-keyed partition value, whether the
+/// column is projected or only read as an equality-delete key.
+TEST_F(CudfIcebergReadTest, transformedPartitionNameCollision) {
+  // Every part_col value maps to bucket[4] = 2.
+  auto data = makeRowVector(
+      {"part_col", "value"},
+      {
+          makeFlatVector<int64_t>({4, 16, 19}),
+          makeFlatVector<std::string>({"a", "b", "c"}),
+      });
+  auto dataFile = TempFilePath::create();
+  writeToFile(dataFile->getPath(), data);
+
+  // Simulate bucket[4](part_col) with the partition field named after its
+  // source column. part_col is present in the data file, so its physical
+  // values win over the name-keyed partition value.
+  const std::unordered_map<std::string, std::optional<std::string>>
+      partitionKeys = {{"part_col", "2"}};
+  const auto rowType = asRowType(data->type());
+
+  auto plan = PlanBuilder()
+                  .startTableScan()
+                  .connectorId(kCudfIcebergConnectorId)
+                  .outputType(rowType)
+                  .dataColumns(rowType)
+                  .subfieldFilter("part_col = 16")
+                  .endTableScan()
+                  .planNode();
+  AssertQueryBuilder(plan)
+      .splits(makeIcebergSplits(dataFile->getPath(), {}, partitionKeys))
+      .assertResults({makeRowVector(
+          {"part_col", "value"},
+          {
+              makeFlatVector<int64_t>({16}),
+              makeFlatVector<std::string>({"b"}),
+          })});
+
+  // An equality delete keyed on the non-projected part_col reads the physical
+  // column rather than rejecting it as a partition column.
+  auto deleteFile = TempFilePath::create();
+  writeDeleteFile(
+      DeleteFileFormat::PARQUET,
+      deleteFile->getPath(),
+      {makeRowVector({"part_col"}, {makeFlatVector<int64_t>({16})})});
+  IcebergDeleteFile equalityDelete(
+      FileContent::kEqualityDeletes,
+      deleteFile->getPath(),
+      dwio::common::FileFormat::PARQUET,
+      1,
+      getFileSize(deleteFile->getPath()),
+      /*equalityFieldIds=*/{1});
+
+  auto valueOnlyPlan = PlanBuilder()
+                           .startTableScan()
+                           .connectorId(kCudfIcebergConnectorId)
+                           .outputType(ROW({"value"}, {VARCHAR()}))
+                           .dataColumns(rowType)
+                           .endTableScan()
+                           .planNode();
+  AssertQueryBuilder(valueOnlyPlan)
+      .splits(makeIcebergSplits(
+          dataFile->getPath(), {equalityDelete}, partitionKeys))
+      .assertResults({makeRowVector(
+          {"value"}, {makeFlatVector<std::string>({"a", "c"})})});
+}
+
+/// A data column added after a file was written reads as NULL from that file,
+/// even if a transformed partition field shares its name.
+TEST_F(CudfIcebergReadTest, schemaEvolutionTransformedPartitionNameCollision) {
+  // The file predates the `shard` column. Its partition spec is
+  // bucket[4](user_id) with the partition field named `shard`, and every
+  // user_id maps to bucket 2.
+  auto oldData =
+      makeRowVector({"user_id"}, {makeFlatVector<int64_t>({4, 16, 19})});
+  auto dataFile = TempFilePath::create();
+  writeToFile(dataFile->getPath(), oldData);
+
+  auto plan = PlanBuilder()
+                  .startTableScan()
+                  .connectorId(kCudfIcebergConnectorId)
+                  .outputType(ROW({"shard"}, {BIGINT()}))
+                  .dataColumns(ROW({"user_id", "shard"}, {BIGINT(), BIGINT()}))
+                  .endTableScan()
+                  .planNode();
+
+  // `shard` is a regular column, so the bucket ordinal cannot supply it.
+  const std::unordered_map<std::string, std::optional<std::string>>
+      partitionKeys = {{"shard", "2"}};
+  AssertQueryBuilder(plan)
+      .splits(makeIcebergSplits(dataFile->getPath(), {}, partitionKeys))
+      .assertResults({makeRowVector(
+          {"shard"}, {makeNullConstant(TypeKind::BIGINT, oldData->size())})});
+}
+
+/// Old Hive-migrated files still obtain identity values from their own
+/// partition spec after the current spec stops partitioning by that column.
+TEST_F(CudfIcebergReadTest, partitionEvolutionPreservesMigratedIdentityColumn) {
+  auto data = makeRowVector({"c0"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  auto dataFile = TempFilePath::create();
+  writeToFile(dataFile->getPath(), data);
+
+  auto tableType = ROW({{"c0", BIGINT()}, {"country", VARCHAR()}});
+  // Both current-schema handles are regular after dropping the partition
+  // field. The old file's country value is still supplied by its identity
+  // partition metadata, keyed by source field ID 2.
+  const auto countryHandle = std::make_shared<IcebergColumnHandle>(
+      "country",
+      HiveColumnHandle::ColumnType::kRegular,
+      VARCHAR(),
+      dwio::common::ParquetFieldId{.fieldId = 2, .children = {}});
+  ::facebook::velox::connector::ColumnHandleMap fileAssignments;
+  fileAssignments["c0"] = std::make_shared<IcebergColumnHandle>(
+      "c0",
+      HiveColumnHandle::ColumnType::kRegular,
+      BIGINT(),
+      dwio::common::ParquetFieldId{.fieldId = 1, .children = {}});
+  auto fullAssignments = fileAssignments;
+  fullAssignments["country"] = countryHandle;
+
+  const std::unordered_map<std::string, std::optional<std::string>>
+      partitionKeys = {{"country", "US"}};
+  for (bool filterOnly : {false, true}) {
+    SCOPED_TRACE(filterOnly ? "filter-only" : "projected");
+    auto plan =
+        PlanBuilder()
+            .startTableScan()
+            .connectorId(kCudfIcebergConnectorId)
+            .outputType(filterOnly ? asRowType(data->type()) : tableType)
+            .dataColumns(tableType)
+            .assignments(filterOnly ? fileAssignments : fullAssignments)
+            .filterColumnHandles({countryHandle})
+            .subfieldFilters(
+                filterOnly ? std::vector<std::string>{"country = 'US'"}
+                           : std::vector<std::string>{})
+            .endTableScan()
+            .planNode();
+    auto splits = makeIcebergSplits(dataFile->getPath(), {}, partitionKeys);
+    for (const auto& split : splits) {
+      auto icebergSplit = std::dynamic_pointer_cast<HiveIcebergSplit>(split);
+      ASSERT_NE(icebergSplit, nullptr);
+      icebergSplit->identityPartitionKeys = {{2, "US"}};
+    }
+    auto expected = filterOnly
+        ? data
+        : makeRowVector(
+              tableType->names(),
+              {data->childAt(0),
+               makeFlatVector<std::string>({"US", "US", "US"})});
+    AssertQueryBuilder(plan).splits(splits).assertResults({expected});
+  }
+}
+
 /// A nonempty data file in a NULL partition must return one NULL partition
 /// value per row
 TEST_F(CudfIcebergReadTest, nullPartitionColumn) {
@@ -778,13 +1067,14 @@ TEST_F(CudfIcebergReadTest, partitionOnlyProjection) {
   auto tableType = ROW({"c0", "country"}, {BIGINT(), VARCHAR()});
   auto outputType = ROW({"country"}, {VARCHAR()});
 
-  facebook::velox::connector::ColumnHandleMap assignments;
-  assignments["country"] = std::make_shared<HiveColumnHandle>(
+  const auto countryHandle = std::make_shared<HiveColumnHandle>(
       "country",
       HiveColumnHandle::ColumnType::kPartitionKey,
       VARCHAR(),
       VARCHAR(),
       std::vector<common::Subfield>{});
+  facebook::velox::connector::ColumnHandleMap assignments;
+  assignments["country"] = countryHandle;
 
   std::unordered_map<std::string, std::optional<std::string>> partitionKeys = {
       {"country", "US"}};
@@ -896,7 +1186,8 @@ TEST_F(CudfIcebergReadTest, partitionOnlyProjection) {
       .splits(makeIcebergSplits(dataFile->getPath(), {}, partitionKeys))
       .assertResults({mixedMatchExpected});
 
-  // Filter-only partition (not in output): inject, filter, then strip.
+  // Filter-only partition (not in output): inject, filter, then strip. The
+  // filter-only handle declares `country` as a partition key.
   auto fileOnlyAssignments = facebook::velox::connector::ColumnHandleMap{};
   fileOnlyAssignments["c0"] = mixedAssignments["c0"];
   auto fileOnlyOutput = ROW({"c0"}, {BIGINT()});
@@ -907,6 +1198,7 @@ TEST_F(CudfIcebergReadTest, partitionOnlyProjection) {
                                  .outputType(fileOnlyOutput)
                                  .dataColumns(tableType)
                                  .assignments(fileOnlyAssignments)
+                                 .filterColumnHandles({countryHandle})
                                  .subfieldFilter("country = 'US'")
                                  .endTableScan()
                                  .planNode();
@@ -921,6 +1213,7 @@ TEST_F(CudfIcebergReadTest, partitionOnlyProjection) {
                                    .outputType(fileOnlyOutput)
                                    .dataColumns(tableType)
                                    .assignments(fileOnlyAssignments)
+                                   .filterColumnHandles({countryHandle})
                                    .subfieldFilter("country = 'CA'")
                                    .endTableScan()
                                    .planNode();
@@ -929,16 +1222,6 @@ TEST_F(CudfIcebergReadTest, partitionOnlyProjection) {
       .splits(makeIcebergSplits(dataFile->getPath(), {}, partitionKeys))
       .assertResults({makeRowVector(
           {"c0"}, {makeFlatVector<int64_t>(std::vector<int64_t>{})})});
-
-  // Experimental hybrid reader must also support injected-only projections.
-  AssertQueryBuilder(plan)
-      .connectorSessionProperty(
-          kCudfIcebergConnectorId,
-          cudf_velox::connector::hive::CudfHiveConfig::
-              kUseExperimentalCudfReaderSession,
-          "true")
-      .splits(makeIcebergSplits(dataFile->getPath(), {}, partitionKeys))
-      .assertResults({expected});
 }
 
 /// All-injected projection with positional deletes and a subfield filter,
@@ -1040,6 +1323,56 @@ TEST_F(CudfIcebergReadTest, allInjectedProjectionWithPositionalDeletes) {
       .assertResults({emptyExpected});
 }
 
+/// Verifies that a `count(*)` with no projected columns counts the footer rows
+/// that survive positional deletes.
+TEST_F(CudfIcebergReadTest, countStarWithPositionalDeletes) {
+  auto data =
+      makeRowVector({"c0"}, {makeFlatVector<int64_t>({10, 20, 30, 40, 50})});
+  auto dataFile = TempFilePath::create();
+  writeToFile(dataFile->getPath(), data);
+
+  // Positional delete removing file rows 0 and 2.
+  auto deleteFilePath = TempFilePath::create();
+  auto pathColumn = IcebergMetadataColumn::icebergDeleteFilePathColumn();
+  auto posColumn = IcebergMetadataColumn::icebergDeletePosColumn();
+  auto deleteVector = makeRowVector(
+      {pathColumn->name, posColumn->name},
+      {
+          makeFlatVector<std::string>(
+              2, [&](vector_size_t) { return dataFile->getPath(); }),
+          makeFlatVector<int64_t>({0, 2}),
+      });
+  writeDeleteFile(
+      DeleteFileFormat::DWRF, deleteFilePath->getPath(), {deleteVector});
+  IcebergDeleteFile deleteFile(
+      FileContent::kPositionalDeletes,
+      deleteFilePath->getPath(),
+      dwio::common::FileFormat::DWRF,
+      2,
+      getFileSize(deleteFilePath->getPath()));
+
+  auto plan = PlanBuilder()
+                  .startTableScan()
+                  .connectorId(kCudfIcebergConnectorId)
+                  .outputType(ROW({}, {}))
+                  .dataColumns(data->rowType())
+                  .endTableScan()
+                  .singleAggregation({}, {"count(1)"})
+                  .planNode();
+
+  const auto countRows =
+      [&](const std::vector<IcebergDeleteFile>& deleteFiles) {
+        auto result =
+            AssertQueryBuilder(plan)
+                .splits(makeIcebergSplits(dataFile->getPath(), deleteFiles))
+                .copyResults(pool());
+        return result->childAt(0)->as<SimpleVector<int64_t>>()->valueAt(0);
+      };
+
+  EXPECT_EQ(countRows({}), 5);
+  EXPECT_EQ(countRows({deleteFile}), 3);
+}
+
 /// A filter that does not reference an injected column is pushed with rebased
 /// column indices and is not reapplied after the read. A wrong rebase filters
 /// on the wrong column, so the physical columns hold values that select
@@ -1128,6 +1461,473 @@ TEST_F(CudfIcebergReadTest, physicalFilterRebasedPastInjectedColumn) {
       .splits(
           makeIcebergSplits(dataFile->getPath(), {deleteFile}, partitionKeys))
       .assertResults({deletedExpected});
+}
+
+TEST_F(CudfIcebergReadTest, normalizeDecimalsWithInjectedColumn) {
+  auto dataFile = TempFilePath::create();
+  auto data = makeRowVector(
+      {"id", "price"},
+      {makeFlatVector<int64_t>({1, 2, 3, 4}),
+       makeNullableFlatVector<int64_t>(
+           {100, -500, std::nullopt, -700}, DECIMAL(5, 2))});
+  writeCompactDecimalParquet(dataFile->getPath(), data);
+  auto tableType =
+      ROW({{"country", VARCHAR()}, {"id", BIGINT()}, {"price", DECIMAL(5, 2)}});
+  facebook::velox::connector::ColumnHandleMap assignments;
+  assignments["country"] = std::make_shared<HiveColumnHandle>(
+      "country",
+      HiveColumnHandle::ColumnType::kPartitionKey,
+      VARCHAR(),
+      VARCHAR(),
+      std::vector<common::Subfield>{});
+  for (const auto& name : {"id", "price"}) {
+    const auto& type = tableType->findChild(name);
+    assignments[name] = std::make_shared<HiveColumnHandle>(
+        name,
+        HiveColumnHandle::ColumnType::kRegular,
+        type,
+        type,
+        std::vector<common::Subfield>{});
+  }
+  const std::unordered_map<std::string, std::optional<std::string>>
+      partitionKeys{{"country", "US"}};
+
+  auto deletePath = TempFilePath::create();
+  auto deletedPosition = makeRowVector(
+      {IcebergMetadataColumn::icebergDeleteFilePathColumn()->name,
+       IcebergMetadataColumn::icebergDeletePosColumn()->name},
+      {makeFlatVector<std::string>({dataFile->getPath()}),
+       makeFlatVector<int64_t>({3})});
+  writeDeleteFile(
+      DeleteFileFormat::DWRF, deletePath->getPath(), {deletedPosition});
+  IcebergDeleteFile deleteFile(
+      FileContent::kPositionalDeletes,
+      deletePath->getPath(),
+      dwio::common::FileFormat::DWRF,
+      1,
+      getFileSize(deletePath->getPath()));
+
+  for (const bool projectPrice : {false, true}) {
+    auto outputType = projectPrice
+        ? tableType
+        : ROW({{"country", VARCHAR()}, {"id", BIGINT()}});
+    for (const bool deferred : {false, true}) {
+      // Decimal literals defer the filter when injected columns are present.
+      // IS NOT NULL needs no physical-width literal and remains pushed,
+      // exercising the prepended row index when positional deletes apply.
+      auto plan = PlanBuilder(pool())
+                      .startTableScan()
+                      .connectorId(kCudfIcebergConnectorId)
+                      .outputType(outputType)
+                      .dataColumns(tableType)
+                      .assignments(assignments)
+                      .subfieldFilter(
+                          deferred ? "price < CAST('0.00' AS DECIMAL(5, 2))"
+                                   : "price IS NOT NULL")
+                      .endTableScan()
+                      .planNode();
+      for (const bool withDeletes : {false, true}) {
+        SCOPED_TRACE(
+            fmt::format(
+                "projectPrice={}, deferred={}, deletes={}",
+                projectPrice,
+                deferred,
+                withDeletes));
+        std::vector<int64_t> ids =
+            deferred ? std::vector<int64_t>{2} : std::vector<int64_t>{1, 2};
+        std::vector<int64_t> prices = deferred
+            ? std::vector<int64_t>{-500}
+            : std::vector<int64_t>{100, -500};
+        if (!withDeletes) {
+          ids.push_back(4);
+          prices.push_back(-700);
+        }
+        std::vector<VectorPtr> columns{
+            makeFlatVector<std::string>(ids.size(), [](auto) { return "US"; }),
+            makeFlatVector<int64_t>(ids)};
+        if (projectPrice) {
+          columns.push_back(makeFlatVector<int64_t>(prices, DECIMAL(5, 2)));
+        }
+        auto expected = makeRowVector(outputType->names(), columns);
+        AssertQueryBuilder(plan)
+            .splits(makeIcebergSplits(
+                dataFile->getPath(),
+                withDeletes ? std::vector<IcebergDeleteFile>{deleteFile}
+                            : std::vector<IcebergDeleteFile>{},
+                partitionKeys))
+            .assertResults({expected});
+      }
+    }
+  }
+}
+
+// A filter-only compact decimal is read after an injected partition column.
+// The pushed filter must use the Parquet DECIMAL32 type. A remaining filter
+// involving the injected column must see the normalized DECIMAL64 column.
+TEST_F(CudfIcebergReadTest, compactDecimalFilterWithInjectedColumn) {
+  auto dataFile = TempFilePath::create();
+  auto data = makeRowVector(
+      {"id", "price"},
+      {makeFlatVector<int64_t>({1, 2, 3, 4}),
+       makeFlatVector<int64_t>({100, -500, -700, -500}, DECIMAL(5, 2))});
+  writeCompactDecimalParquet(dataFile->getPath(), data);
+
+  auto tableType =
+      ROW({{"country", VARCHAR()}, {"id", BIGINT()}, {"price", DECIMAL(5, 2)}});
+  auto outputType = ROW({{"country", VARCHAR()}, {"id", BIGINT()}});
+  facebook::velox::connector::ColumnHandleMap assignments;
+  assignments["country"] = std::make_shared<HiveColumnHandle>(
+      "country",
+      HiveColumnHandle::ColumnType::kPartitionKey,
+      VARCHAR(),
+      VARCHAR(),
+      std::vector<common::Subfield>{});
+  assignments["id"] = std::make_shared<HiveColumnHandle>(
+      "id",
+      HiveColumnHandle::ColumnType::kRegular,
+      BIGINT(),
+      BIGINT(),
+      std::vector<common::Subfield>{});
+
+  auto filters = common::test::SubfieldFiltersBuilder()
+                     .add(
+                         "country",
+                         std::make_unique<common::BytesRange>(
+                             "US", false, false, "US", false, false, false))
+                     .add(
+                         "price",
+                         std::make_unique<common::BigintRange>(
+                             int64_t{-500},
+                             int64_t{-500},
+                             /*nullAllowed*/ false))
+                     .build();
+  auto plan =
+      PlanBuilder(pool())
+          .startTableScan()
+          .connectorId(kCudfIcebergConnectorId)
+          .outputType(outputType)
+          .dataColumns(tableType)
+          .assignments(assignments)
+          .subfieldFiltersMap(filters)
+          .remainingFilter(
+              "country = 'CA' OR (price < CAST('-4.00' AS DECIMAL(5, 2)) AND id != 2)")
+          .endTableScan()
+          .planNode();
+
+  const std::unordered_map<std::string, std::optional<std::string>>
+      partitionKeys = {{"country", "US"}};
+  auto expected = makeRowVector(
+      {"country", "id"},
+      {makeFlatVector<std::string>({"US"}), makeFlatVector<int64_t>({4})});
+
+  // Delete the second matching row. With a pushed filter, positional deletes
+  // prepend a row-index column that must not shift decimal type alignment.
+  auto deleteFilePath = TempFilePath::create();
+  auto pathColumn = IcebergMetadataColumn::icebergDeleteFilePathColumn();
+  auto posColumn = IcebergMetadataColumn::icebergDeletePosColumn();
+  auto deleteVector = makeRowVector(
+      {pathColumn->name, posColumn->name},
+      {makeFlatVector<std::string>(
+           1, [&](vector_size_t) { return dataFile->getPath(); }),
+       makeFlatVector<int64_t>({3})});
+  writeDeleteFile(
+      DeleteFileFormat::DWRF, deleteFilePath->getPath(), {deleteVector});
+  IcebergDeleteFile deleteFile(
+      FileContent::kPositionalDeletes,
+      deleteFilePath->getPath(),
+      dwio::common::FileFormat::DWRF,
+      1,
+      getFileSize(deleteFilePath->getPath()));
+  auto deletedExpected = makeRowVector(
+      {"country", "id"},
+      {makeFlatVector<std::string>({}), makeFlatVector<int64_t>({})});
+
+  AssertQueryBuilder(plan)
+      .splits(makeIcebergSplits(dataFile->getPath(), {}, partitionKeys))
+      .assertResults({expected});
+  AssertQueryBuilder(plan)
+      .splits(
+          makeIcebergSplits(dataFile->getPath(), {deleteFile}, partitionKeys))
+      .assertResults({deletedExpected});
+}
+
+/// A predicate on an injected column holds for the whole split or for none of
+/// it.
+TEST_F(CudfIcebergReadTest, injectedColumnPredicateFolds) {
+  auto data = makeRowVector(
+      {"c0", "c1"},
+      {
+          makeFlatVector<int64_t>({1, 2, 3, 4, 5}),
+          makeFlatVector<int64_t>({10, 20, 30, 40, 50}),
+      });
+  auto dataFile = TempFilePath::create();
+  writeToFile(dataFile->getPath(), data);
+
+  // 'country' is a Hive-migrated partition column and 'added' was added after
+  // the file was written, so both are injected rather than read.
+  auto tableType =
+      ROW({"country", "c0", "c1", "added"},
+          {VARCHAR(), BIGINT(), BIGINT(), BIGINT()});
+  facebook::velox::connector::ColumnHandleMap assignments;
+  assignments["country"] = std::make_shared<HiveColumnHandle>(
+      "country",
+      HiveColumnHandle::ColumnType::kPartitionKey,
+      VARCHAR(),
+      VARCHAR(),
+      std::vector<common::Subfield>{});
+  for (const auto& name : {"c0", "c1", "added"}) {
+    assignments[name] = std::make_shared<HiveColumnHandle>(
+        name,
+        HiveColumnHandle::ColumnType::kRegular,
+        BIGINT(),
+        BIGINT(),
+        std::vector<common::Subfield>{});
+  }
+  std::unordered_map<std::string, std::optional<std::string>> partitionKeys = {
+      {"country", "US"}};
+
+  // The pool lets the plan builder parse the IN-list literal below.
+  const auto scan = [&](const std::vector<std::string>& filters) {
+    return PlanBuilder(pool())
+        .startTableScan()
+        .connectorId(kCudfIcebergConnectorId)
+        .outputType(tableType)
+        .dataColumns(tableType)
+        .assignments(assignments)
+        .subfieldFilters(filters)
+        .endTableScan()
+        .planNode();
+  };
+  const auto makeSplits = [&] {
+    return makeIcebergSplits(dataFile->getPath(), {}, partitionKeys);
+  };
+
+  // Expected rows after the physical predicate 'c1 > 20'.
+  auto expected = makeRowVector(
+      {"country", "c0", "c1", "added"},
+      {
+          makeFlatVector<std::string>({"US", "US", "US"}),
+          makeFlatVector<int64_t>({3, 4, 5}),
+          makeFlatVector<int64_t>({30, 40, 50}),
+          makeNullConstant(TypeKind::BIGINT, 3),
+      });
+
+  // The partition value fails the filter, so the split holds no matching row
+  // and none of its data pages are read.
+  auto rejectedPlan = scan({"country = 'CA'", "c1 > 20"});
+  auto task = AssertQueryBuilder(rejectedPlan)
+                  .splits(makeSplits())
+                  .assertEmptyResults();
+  const auto scanStats =
+      PlanNodeStats::extract(task->taskStats(), rejectedPlan->id());
+  EXPECT_EQ(scanStats.rawInputRows, 0);
+
+  // A rejected split counts as skipped rather than processed.
+  EXPECT_EQ(scanStats.customSum("skippedSplits"), 1);
+  EXPECT_FALSE(scanStats.hasCustomStat("processedSplits"));
+
+  // A column missing from the file is NULL for every row of the split.
+  AssertQueryBuilder(scan({"added IS NULL", "c1 > 20"}))
+      .splits(makeSplits())
+      .assertResults({expected});
+
+  // A NULL that passes only because the filter admits NULLs passes for the
+  // whole split too, so the split is read rather than skipped and every row
+  // survives. Stands for 'added BETWEEN 5 AND 10 OR added IS NULL', which the
+  // SQL parser does not reduce to a subfield filter.
+  common::SubfieldFilters nullAllowedFilters;
+  nullAllowedFilters[common::Subfield("added")] =
+      std::make_unique<common::BigintRange>(5, 10, /*nullAllowed=*/true);
+  auto nullAllowedPlan = PlanBuilder(pool())
+                             .startTableScan()
+                             .connectorId(kCudfIcebergConnectorId)
+                             .outputType(tableType)
+                             .dataColumns(tableType)
+                             .assignments(assignments)
+                             .subfieldFiltersMap(nullAllowedFilters)
+                             .endTableScan()
+                             .planNode();
+  auto allRows = makeRowVector(
+      {"country", "c0", "c1", "added"},
+      {
+          makeFlatVector<std::string>({"US", "US", "US", "US", "US"}),
+          makeFlatVector<int64_t>({1, 2, 3, 4, 5}),
+          makeFlatVector<int64_t>({10, 20, 30, 40, 50}),
+          makeNullConstant(TypeKind::BIGINT, 5),
+      });
+  auto nullAllowedTask = AssertQueryBuilder(nullAllowedPlan)
+                             .splits(makeSplits())
+                             .assertResults({allRows});
+  const auto nullAllowedStats = PlanNodeStats::extract(
+      nullAllowedTask->taskStats(), nullAllowedPlan->id());
+  EXPECT_EQ(nullAllowedStats.customSum("processedSplits"), 1);
+  EXPECT_FALSE(nullAllowedStats.hasCustomStat("skippedSplits"));
+
+  // An IN-list folds as well, though it reaches the filter as a disjunction
+  // over several references to the same column.
+  AssertQueryBuilder(scan({"country IN ('CA', 'MX')", "c1 > 20"}))
+      .splits(makeSplits())
+      .assertEmptyResults();
+  AssertQueryBuilder(scan({"country IN ('US', 'MX')", "c1 > 20"}))
+      .splits(makeSplits())
+      .assertResults({expected});
+}
+
+/// A split the filter rejects must neither read a delete file nor validate its
+/// metadata.
+TEST_F(CudfIcebergReadTest, rejectedSplitReadsNoDeleteFile) {
+  auto data = makeRowVector({"c0"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  auto dataFile = TempFilePath::create();
+  writeToFile(dataFile->getPath(), data);
+
+  auto tableType = ROW({"country", "c0"}, {VARCHAR(), BIGINT()});
+  facebook::velox::connector::ColumnHandleMap assignments;
+  assignments["country"] = std::make_shared<HiveColumnHandle>(
+      "country",
+      HiveColumnHandle::ColumnType::kPartitionKey,
+      VARCHAR(),
+      VARCHAR(),
+      std::vector<common::Subfield>{});
+  assignments["c0"] = std::make_shared<HiveColumnHandle>(
+      "c0",
+      HiveColumnHandle::ColumnType::kRegular,
+      BIGINT(),
+      BIGINT(),
+      std::vector<common::Subfield>{});
+  std::unordered_map<std::string, std::optional<std::string>> partitionKeys = {
+      {"country", "US"}};
+
+  const auto scan = [&](const std::string& filter) {
+    return PlanBuilder()
+        .startTableScan()
+        .connectorId(kCudfIcebergConnectorId)
+        .outputType(tableType)
+        .dataColumns(tableType)
+        .assignments(assignments)
+        .subfieldFilter(filter)
+        .endTableScan()
+        .planNode();
+  };
+
+  // Each delete file makes a retained split fail, in the reader it needs or in
+  // the metadata it validates, and a rejected split has to reach neither.
+  const auto assertRejectedSplitSucceeds =
+      [&](const IcebergDeleteFile& deleteFile, const std::string& error) {
+        AssertQueryBuilder(scan("country = 'CA'"))
+            .splits(makeIcebergSplits(
+                dataFile->getPath(), {deleteFile}, partitionKeys))
+            .assertEmptyResults();
+        VELOX_ASSERT_THROW(
+            AssertQueryBuilder(scan("country = 'US'"))
+                .splits(makeIcebergSplits(
+                    dataFile->getPath(), {deleteFile}, partitionKeys))
+                .copyResults(pool()),
+            error);
+      };
+
+  // A positional delete file whose path does not exist.
+  assertRejectedSplitSucceeds(
+      IcebergDeleteFile(
+          FileContent::kPositionalDeletes,
+          TempFilePath::create()->getPath() + ".missing",
+          dwio::common::FileFormat::DWRF,
+          1,
+          1024),
+      "No such file or directory");
+
+  // A positional delete file whose position bounds do not decode.
+  assertRejectedSplitSucceeds(
+      IcebergDeleteFile(
+          FileContent::kPositionalDeletes,
+          TempFilePath::create()->getPath(),
+          dwio::common::FileFormat::DWRF,
+          1,
+          1024,
+          /*equalityFieldIds=*/{},
+          /*lowerBounds=*/{},
+          /*upperBounds=*/
+          {{IcebergMetadataColumn::kPosId,
+            encoding::Base64::encode("truncated")}}),
+      "Unexpected decoded size for positional delete bound.");
+
+  // An equality delete file keyed on the partition column, which is not stored
+  // in the data file.
+  assertRejectedSplitSucceeds(
+      IcebergDeleteFile(
+          FileContent::kEqualityDeletes,
+          TempFilePath::create()->getPath(),
+          dwio::common::FileFormat::DWRF,
+          1,
+          1024,
+          /*equalityFieldIds=*/{1}),
+      "Equality deletes on partition columns or columns missing from the data file are not yet supported: country");
+}
+
+/// An injected column folds against the merged subfield filter, not the table
+/// handle's own weaker one, which would drop a predicate that still holds.
+TEST_F(CudfIcebergReadTest, injectedColumnFoldsAgainstExtractedFilter) {
+  auto data = makeRowVector(
+      {"c0", "c1"},
+      {
+          makeFlatVector<int64_t>({1, 2, 3, 4, 5}),
+          makeFlatVector<int64_t>({10, 20, 30, 40, 50}),
+      });
+  auto dataFile = TempFilePath::create();
+  writeToFile(dataFile->getPath(), data);
+
+  auto tableType =
+      ROW({"country", "c0", "c1"}, {VARCHAR(), BIGINT(), BIGINT()});
+  facebook::velox::connector::ColumnHandleMap assignments;
+  assignments["country"] = std::make_shared<HiveColumnHandle>(
+      "country",
+      HiveColumnHandle::ColumnType::kPartitionKey,
+      VARCHAR(),
+      VARCHAR(),
+      std::vector<common::Subfield>{});
+  for (const auto& name : {"c0", "c1"}) {
+    assignments[name] = std::make_shared<HiveColumnHandle>(
+        name,
+        HiveColumnHandle::ColumnType::kRegular,
+        BIGINT(),
+        BIGINT(),
+        std::vector<common::Subfield>{});
+  }
+
+  // The remaining filter narrows the IN-list down to 'CA', so a split in the
+  // 'US' partition holds no matching row.
+  auto plan = PlanBuilder(pool())
+                  .startTableScan()
+                  .connectorId(kCudfIcebergConnectorId)
+                  .outputType(tableType)
+                  .dataColumns(tableType)
+                  .assignments(assignments)
+                  .subfieldFilters({"country IN ('US', 'CA')"})
+                  .remainingFilter("country = 'CA'")
+                  .endTableScan()
+                  .planNode();
+
+  std::unordered_map<std::string, std::optional<std::string>> rejected = {
+      {"country", "US"}};
+  auto task = AssertQueryBuilder(plan)
+                  .splits(makeIcebergSplits(dataFile->getPath(), {}, rejected))
+                  .assertEmptyResults();
+  const auto scanStats = PlanNodeStats::extract(task->taskStats(), plan->id());
+  EXPECT_EQ(scanStats.rawInputRows, 0);
+  EXPECT_EQ(scanStats.customSum("skippedSplits"), 1);
+
+  // The merged filter accepts this partition, so every row survives.
+  std::unordered_map<std::string, std::optional<std::string>> accepted = {
+      {"country", "CA"}};
+  auto expected = makeRowVector(
+      {"country", "c0", "c1"},
+      {
+          makeFlatVector<std::string>({"CA", "CA", "CA", "CA", "CA"}),
+          makeFlatVector<int64_t>({1, 2, 3, 4, 5}),
+          makeFlatVector<int64_t>({10, 20, 30, 40, 50}),
+      });
+  AssertQueryBuilder(plan)
+      .splits(makeIcebergSplits(dataFile->getPath(), {}, accepted))
+      .assertResults({expected});
 }
 
 /// Verifies a deletion vector with an injected-only projection.
@@ -1420,6 +2220,173 @@ TEST_F(CudfIcebergReadTest, timestampPartitionHonorsLocalTimeSetting) {
 
   // Interpret the partition string as local time and convert it to UTC.
   assertValue(true, localTimestamp);
+}
+
+// A TIMESTAMP partition column the split reader injects takes the type the
+// reader gives file timestamps, whatever unit cuDF expressions default to, so
+// an expression can combine the two.
+TEST_F(CudfIcebergReadTest, partitionTimestampMixedWithFileTimestamp) {
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+
+  auto input = makeRowVector(
+      {"flag", "file_ts"},
+      {makeFlatVector<bool>({true, false}),
+       makeFlatVector<Timestamp>(
+           {Timestamp(1'700'000'000, 0), Timestamp(1'700'000'001, 0)})});
+  auto dataFile = TempFilePath::create();
+  writeToFile(dataFile->getPath(), input);
+  const auto tableType =
+      ROW({"flag", "file_ts", "partition_ts"},
+          {BOOLEAN(), TIMESTAMP(), TIMESTAMP()});
+  const auto fileValues = makeRowVector({input->childAt(1)});
+  const auto caseValues = makeRowVector({makeFlatVector<Timestamp>(
+      {Timestamp(1'577'836'800, 0), Timestamp(1'700'000'001, 0)})});
+
+  // The reader's timestamp type is pinned through the session to a unit
+  // distinct from both default units below, so each scan proves the column
+  // follows the reader rather than a fixed unit. The setting takes the
+  // enumerator's integer value.
+  const auto readerTimestampType = std::to_string(
+      static_cast<int32_t>(cudf::type_id::TIMESTAMP_MICROSECONDS));
+
+  // Projects 'projection' over the file and partition timestamps of a split
+  // in the partition 'partitionValue', expecting 'expected'.
+  const auto check = [&](const std::string& projection,
+                         const std::optional<std::string>& partitionValue,
+                         const RowVectorPtr& expected) {
+    SCOPED_TRACE(projection);
+    auto plan = PlanBuilder()
+                    .startTableScan()
+                    .connectorId(kCudfIcebergConnectorId)
+                    .outputType(tableType)
+                    .dataColumns(tableType)
+                    .assignments(makeAssignments(tableType, {"partition_ts"}))
+                    .endTableScan()
+                    .project({projection})
+                    .planNode();
+    AssertQueryBuilder(plan)
+        .connectorSessionProperty(
+            kCudfIcebergConnectorId,
+            facebook::velox::connector::hive::HiveConfig::
+                kReadTimestampPartitionValueAsLocalTimeSession,
+            "false")
+        .connectorSessionProperty(
+            kCudfIcebergConnectorId,
+            cudf_velox::connector::hive::CudfHiveConfig::kTimestampTypeSession,
+            readerTimestampType)
+        .splits(makeIcebergSplits(
+            dataFile->getPath(), {}, {{"partition_ts", partitionValue}}))
+        .assertResults(expected);
+  };
+
+  for (const auto& [unit, label] :
+       {std::pair{cudf::type_id::TIMESTAMP_MILLISECONDS, "ms default unit"},
+        std::pair{cudf::type_id::TIMESTAMP_NANOSECONDS, "ns default unit"}}) {
+    SCOPED_TRACE(label);
+    config.timestampUnit = unit;
+    check("file_ts", std::nullopt, fileValues);
+    check("coalesce(partition_ts, file_ts)", std::nullopt, fileValues);
+    check(
+        "CASE WHEN flag THEN partition_ts ELSE file_ts END",
+        "2020-01-01 00:00:00",
+        caseValues);
+  }
+}
+
+// The Iceberg connector shares the Hive data source's support check, so a
+// remaining filter that casts from VARCHAR stays on the CPU data source.
+TEST_F(CudfIcebergReadTest, remainingFilterCastFromVarchar) {
+  // The GPU cast from VARCHAR follows Presto's rules and is on in a session
+  // with the Presto functions registered.
+  cudf_velox::registerPrestoFunctions(
+      cudf_velox::CudfConfig::getInstance().functionNamePrefix);
+  // The CPU data source reads Parquet through the Velox reader, which the
+  // other tests in this suite do not need.
+  parquet::registerParquetReaderFactory();
+  SCOPE_EXIT {
+    parquet::unregisterParquetReaderFactory();
+  };
+
+  auto rowType = ROW({{"c0", VARCHAR()}, {"c1", BIGINT()}});
+  const auto data = makeRowVector(
+      {"c0", "c1"},
+      {makeFlatVector<std::string>({"1.5", "x", "inf"}),
+       makeFlatVector<int64_t>({1, 2, 3})});
+
+  auto testFilter =
+      [&](const std::string& filter,
+          const std::unordered_map<std::string, std::string>& sessionConfig,
+          const RowVectorPtr& expected,
+          bool expectCudfScan) {
+        SCOPED_TRACE(filter);
+
+        // The CPU Iceberg data source requires an IcebergTableHandle.
+        auto plan = IcebergPlanBuilder()
+                        .startTableScan(kCudfIcebergConnectorId)
+                        .outputType(rowType)
+                        .dataColumns(rowType)
+                        .remainingFilter(filter)
+                        .endTableScan()
+                        .planNode();
+
+        // A file no earlier scan read, since only a read from storage reports
+        // kDwioStorageReadBytes.
+        const auto dataFile = TempFilePath::create();
+        writeToFile(dataFile->getPath(), data);
+
+        auto task = AssertQueryBuilder(plan)
+                        .config(CudfConfig::kCudfEnabled, true)
+                        .configs(sessionConfig)
+                        .splits(makeIcebergSplits(dataFile->getPath()))
+                        .assertResults(expected);
+
+        // The adapter adds a CudfToVelox operator after a GPU scan, and only
+        // the cuDF data source reports kDwioStorageReadBytes, so the two show
+        // that the adapter and the connector agree.
+        const auto scanStats =
+            PlanNodeStats::extract(task->taskStats(), plan->id());
+        EXPECT_EQ(
+            scanStats.operatorStats.count("CudfToVelox") > 0, expectCudfScan);
+        EXPECT_EQ(
+            scanStats.hasCustomStat(
+                cudf_velox::connector::hive::CudfHiveDataSource::
+                    kDwioStorageReadBytes),
+            expectCudfScan);
+      };
+
+  const std::string tryCastFilter = "try_cast(c0 as double) > 1.0";
+  testFilter(
+      tryCastFilter,
+      {},
+      makeRowVector(
+          {"c0", "c1"},
+          {makeFlatVector<std::string>({"1.5"}), makeFlatVector<int64_t>({1})}),
+      false);
+
+  // The GPU cast would follow Presto's strict rules and drop 'inf', which
+  // this session accepts.
+  testFilter(
+      tryCastFilter,
+      {{core::QueryConfig::kCastStringToFloatingPointLenientInfNan, "true"}},
+      makeRowVector(
+          {"c0", "c1"},
+          {makeFlatVector<std::string>({"1.5", "inf"}),
+           makeFlatVector<int64_t>({1, 3})}),
+      false);
+
+  // A filter without a cast from VARCHAR keeps the scan on the GPU.
+  testFilter(
+      "c1 % 2 = 1",
+      {},
+      makeRowVector(
+          {"c0", "c1"},
+          {makeFlatVector<std::string>({"1.5", "inf"}),
+           makeFlatVector<int64_t>({1, 3})}),
+      true);
 }
 
 /// A remaining filter is allowed with positional deletes
@@ -2289,6 +3256,39 @@ TEST_F(CudfIcebergReadTest, nonProjectedDeleteKeyColumn) {
   assertEqualResults({expected}, {result});
 }
 
+TEST_F(CudfIcebergReadTest, normalizeHiddenDecimalEqualityKey) {
+  auto data = makeRowVector(
+      {"price", "id"},
+      {makeNullableFlatVector<int64_t>(
+           {100, -500, std::nullopt, -700}, DECIMAL(5, 2)),
+       makeFlatVector<int64_t>({1, 2, 3, 4})});
+  auto dataFile = TempFilePath::create();
+  writeCompactDecimalParquet(dataFile->getPath(), data);
+  auto deletePath = TempFilePath::create();
+  auto keys = makeRowVector(
+      {"price"},
+      {makeNullableFlatVector<int64_t>({-500, std::nullopt}, DECIMAL(5, 2))});
+  writeDeleteFile(DeleteFileFormat::PARQUET, deletePath->getPath(), {keys});
+  IcebergDeleteFile deleteFile(
+      FileContent::kEqualityDeletes,
+      deletePath->getPath(),
+      dwio::common::FileFormat::PARQUET,
+      2,
+      getFileSize(deletePath->getPath()),
+      /*equalityFieldIds=*/{1});
+  auto plan = PlanBuilder()
+                  .startTableScan()
+                  .connectorId(kCudfIcebergConnectorId)
+                  .outputType(ROW("id", BIGINT()))
+                  .dataColumns(data->rowType())
+                  .endTableScan()
+                  .planNode();
+  auto expected = makeRowVector({"id"}, {makeFlatVector<int64_t>({1, 4})});
+  AssertQueryBuilder(plan)
+      .splits(makeIcebergSplits(dataFile->getPath(), {deleteFile}))
+      .assertResults({expected});
+}
+
 /// Insert-delete-insert interleaving: data written after a delete (higher
 /// sequence number) should NOT be affected by that delete.
 TEST_F(CudfIcebergReadTest, insertDeleteInsertInterleaving) {
@@ -2422,7 +3422,6 @@ TEST_F(CudfIcebergReadTest, schemaEvolutionAddColumns) {
 // Hive-migrated partition columns: values come from the partitionKeys map,
 // not the data file, and are injected by adaptColumns.
 TEST_F(CudfIcebergReadTest, partitionColumnsFromHive) {
-  auto fileRowType = ROW({"c0", "c1"}, {BIGINT(), INTEGER()});
   auto tableRowType =
       ROW({"c0", "c1", "region", "year"},
           {BIGINT(), INTEGER(), VARCHAR(), INTEGER()});
@@ -2443,20 +3442,7 @@ TEST_F(CudfIcebergReadTest, partitionColumnsFromHive) {
   auto icebergSplits =
       makeIcebergSplits(dataFilePath->getPath(), {}, partitionKeys);
 
-  // Build column handles marking partition columns.
-  facebook::velox::connector::ColumnHandleMap assignments;
-  for (uint32_t i = 0; i < tableRowType->size(); ++i) {
-    const auto& name = tableRowType->nameOf(i);
-    auto columnType = (i >= fileRowType->size())
-        ? HiveColumnHandle::ColumnType::kPartitionKey
-        : HiveColumnHandle::ColumnType::kRegular;
-    assignments[name] = std::make_shared<HiveColumnHandle>(
-        name,
-        columnType,
-        tableRowType->childAt(i),
-        tableRowType->childAt(i),
-        std::vector<common::Subfield>{});
-  }
+  const auto assignments = makeAssignments(tableRowType, {"region", "year"});
 
   // Expected result: c0 and c1 from file, region and year from partition keys.
   auto expected = makeRowVector(
@@ -2485,7 +3471,6 @@ TEST_F(CudfIcebergReadTest, partitionColumnsFromHive) {
 // while Iceberg-native tables store days-since-epoch ("20244"). Both must
 // decode to the same DATE result.
 TEST_F(CudfIcebergReadTest, partitionColumnsDate) {
-  auto fileRowType = ROW({"c0"}, {BIGINT()});
   auto tableRowType = ROW({"c0", "partitiondate"}, {BIGINT(), DATE()});
 
   // Write a data file with only the non-partition column c0.
@@ -2498,20 +3483,7 @@ TEST_F(CudfIcebergReadTest, partitionColumnsDate) {
   // 2025-06-05 is 20244 days since the Unix epoch.
   const int32_t kDays = DATE()->toDays("2025-06-05");
 
-  // Build column handles marking partitiondate as a partition key.
-  facebook::velox::connector::ColumnHandleMap assignments;
-  for (uint32_t i = 0; i < tableRowType->size(); ++i) {
-    const auto& name = tableRowType->nameOf(i);
-    auto columnType = (i >= fileRowType->size())
-        ? HiveColumnHandle::ColumnType::kPartitionKey
-        : HiveColumnHandle::ColumnType::kRegular;
-    assignments[name] = std::make_shared<HiveColumnHandle>(
-        name,
-        columnType,
-        tableRowType->childAt(i),
-        tableRowType->childAt(i),
-        std::vector<common::Subfield>{});
-  }
+  const auto assignments = makeAssignments(tableRowType, {"partitiondate"});
 
   auto expected = makeRowVector(
       tableRowType->names(),

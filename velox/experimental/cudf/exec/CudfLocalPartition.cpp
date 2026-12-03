@@ -32,6 +32,12 @@
 namespace facebook::velox::cudf_velox {
 
 namespace {
+// Remote UCX output uses DEFAULT_HASH_SEED. Reusing that hash locally makes
+// divisible partition counts correlate (e.g. four remote partitions -> two
+// local drivers), leaving local drivers empty. Keep one distinct local seed
+// across operators so equal keys and paired local join inputs remain colocated.
+constexpr auto kLocalExchangeHashSeed = cudf::DEFAULT_HASH_SEED ^ 0x9e3779b9U;
+
 template <class... Deriveds, class Base>
 bool isAnyOf(const Base* p) {
   return ((dynamic_cast<const Deriveds*>(p) != nullptr) || ...);
@@ -218,13 +224,13 @@ void CudfLocalPartition::doAddInput(RowVectorPtr input) {
             partitionKeyIndices,
             numPartitions_,
             cudf::hash_id::HASH_MURMUR3,
-            cudf::DEFAULT_HASH_SEED,
+            kLocalExchangeHashSeed,
             stream,
-            get_temp_mr());
+            tempMrs());
       } else if (
           partitionFunctionType_ == PartitionFunctionType::kRoundRobinRow) {
         auto result = cudf::round_robin_partition(
-            tableView, numPartitions_, counter_, stream, get_temp_mr());
+            tableView, numPartitions_, counter_, stream, tempMrs());
         counter_ = (counter_ + cudfVector->size()) % numPartitions_;
         return result;
       }
@@ -260,7 +266,8 @@ void CudfLocalPartition::doAddInput(RowVectorPtr input) {
           pool(),
           outputType_,
           partitionData.num_rows(),
-          std::make_unique<cudf::table>(partitionData, stream, get_output_mr()),
+          std::make_unique<cudf::table>(
+              partitionData, stream, withTempMr(get_output_mr())),
           stream);
       enqueuePartition(i, partitionCudfVector);
     }

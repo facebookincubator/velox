@@ -68,8 +68,7 @@ Merge::Merge(
 
 void Merge::initialize() {
   Operator::initialize();
-  VELOX_CHECK_EQ(mergeStats_.streamingSourceReadStartTimeUs, 0);
-  mergeStats_.streamingSourceReadStartTimeUs = getCurrentTimeMicro();
+  mergeStats_.readWatch.reset();
 }
 
 BlockingReason Merge::isBlocked(ContinueFuture* future) {
@@ -165,6 +164,7 @@ void Merge::setupSpillMerger() {
               spillFile,
               spillConfig_->readBufferSize,
               pool(),
+              spillConfig_->executor,
               spillStats_.get()));
     }
     spillReadFilesGroups.push_back(std::move(spillReadFiles));
@@ -231,8 +231,8 @@ RowVectorPtr Merge::getOutputFromSpill() {
       return;
     }
     finished_ = true;
-    VELOX_CHECK_EQ(mergeStats_.spilledSourceReadEndTimeUs, 0);
-    mergeStats_.spilledSourceReadEndTimeUs = getCurrentTimeMicro();
+    VELOX_CHECK(!mergeStats_.spilledSourceReadNanos.has_value());
+    mergeStats_.spilledSourceReadNanos = mergeStats_.readWatch.lap().count();
   };
   return std::move(output_);
 }
@@ -241,6 +241,12 @@ RowVectorPtr Merge::getOutputFromSource() {
   VELOX_CHECK_NULL(spillMerger_);
   bool atEnd = false;
   output_ = sourceMerger_->getOutput(sourceBlockingFutures_, atEnd);
+  // The spill path re-reads rows already counted here, so record only on the
+  // streaming path.
+  if (output_ != nullptr && recordsSourceInput()) {
+    stats_.wlock()->addInputVector(
+        output_->estimateFlatSize(), output_->size());
+  }
   if (needSpill()) {
     spill();
     VELOX_CHECK_NULL(output_);
@@ -256,8 +262,8 @@ RowVectorPtr Merge::getOutputFromSource() {
     return nullptr;
   }
 
-  VELOX_CHECK_EQ(mergeStats_.streamingSourceReadEndTimeUs, 0);
-  mergeStats_.streamingSourceReadEndTimeUs = getCurrentTimeMicro();
+  VELOX_CHECK(!mergeStats_.streamingSourceReadNanos.has_value());
+  mergeStats_.streamingSourceReadNanos = mergeStats_.readWatch.lap().count();
 
   if (numSpilledRows_ > 0) {
     setupSpillMerger();
@@ -292,32 +298,20 @@ void Merge::close() {
 
 void Merge::recordMergeStats() {
   auto lockedStats = stats_.wlock();
-  if (mergeStats_.streamingSourceReadEndTimeUs > 0) {
-    VELOX_CHECK_GT(mergeStats_.streamingSourceReadStartTimeUs, 0);
-    VELOX_CHECK_GE(
-        mergeStats_.streamingSourceReadEndTimeUs,
-        mergeStats_.streamingSourceReadStartTimeUs);
+  if (mergeStats_.streamingSourceReadNanos.has_value()) {
     lockedStats->addRuntimeStat(
         kStreamingSourceReadWallNanos,
         RuntimeCounter(
-            (mergeStats_.streamingSourceReadEndTimeUs -
-             mergeStats_.streamingSourceReadStartTimeUs) *
-                1'000,
+            *mergeStats_.streamingSourceReadNanos,
             RuntimeCounter::Unit::kNanos));
   }
-  if (mergeStats_.spilledSourceReadEndTimeUs > 0) {
-    VELOX_CHECK_GT(mergeStats_.streamingSourceReadEndTimeUs, 0);
-    VELOX_CHECK_GE(
-        mergeStats_.spilledSourceReadEndTimeUs,
-        mergeStats_.streamingSourceReadEndTimeUs);
+  if (mergeStats_.spilledSourceReadNanos.has_value()) {
+    VELOX_CHECK(mergeStats_.streamingSourceReadNanos.has_value());
     VELOX_CHECK_GT(numSpilledRows_, 0);
     lockedStats->addRuntimeStat(
         kSpilledSourceReadWallNanos,
         RuntimeCounter(
-            (mergeStats_.spilledSourceReadEndTimeUs -
-             mergeStats_.streamingSourceReadEndTimeUs) *
-                1'000,
-            RuntimeCounter::Unit::kNanos));
+            *mergeStats_.spilledSourceReadNanos, RuntimeCounter::Unit::kNanos));
   }
 }
 
@@ -642,67 +636,66 @@ void SpillMerger::finishSource(size_t streamIdx) const {
 }
 
 void SpillMerger::readFromSpillFileStream(
-    const std::weak_ptr<SpillMerger>& mergeHolder,
+    const std::weak_ptr<SpillMerger>& weakMerger,
     size_t streamIdx) {
-  TestValue::adjust(
-      "facebook::velox::exec::SpillMerger::readFromSpillFileStream", nullptr);
-  const auto merger = mergeHolder.lock();
+  const auto merger = weakMerger.lock();
   if (merger == nullptr) {
-    LOG(ERROR) << "SpillMerger is destroyed, abandon reading from batch stream";
     return;
   }
+  TestValue::adjust(
+      "facebook::velox::exec::SpillMerger::readFromSpillFileStream", nullptr);
 
   try {
-    if (hasError()) {
-      finishSource(streamIdx);
+    if (merger->hasError()) {
+      merger->finishSource(streamIdx);
       return;
     }
 
     RowVectorPtr vector;
-    if (!batchStreams_[streamIdx]->nextBatch(vector)) {
+    if (!merger->batchStreams_[streamIdx]->nextBatch(vector)) {
       VELOX_CHECK_NULL(vector);
-      finishSource(streamIdx);
+      merger->finishSource(streamIdx);
       return;
     }
 
     ContinueFuture future{ContinueFuture::makeEmpty()};
     const auto blockingReason =
-        sources_[streamIdx]->enqueue(std::move(vector), &future);
+        merger->sources_[streamIdx]->enqueue(std::move(vector), &future);
     if (blockingReason == BlockingReason::kNotBlocked) {
       VELOX_CHECK(!future.valid());
-      readFromSpillFileStream(mergeHolder, streamIdx);
+      readFromSpillFileStream(weakMerger, streamIdx);
     } else {
       VELOX_CHECK(future.valid());
       std::move(future)
-          .via(executor_)
-          .thenValue([this, mergeHolder, streamIdx](auto&&) {
-            readFromSpillFileStream(mergeHolder, streamIdx);
+          .via(merger->executor_)
+          .thenValue([weakMerger, streamIdx](auto&&) {
+            readFromSpillFileStream(weakMerger, streamIdx);
           })
           .thenError(
               folly::tag_t<std::exception>{},
-              [this, mergeHolder, streamIdx](const std::exception& e) {
-                const auto merger = mergeHolder.lock();
-                if (merger != nullptr) {
+              [weakMerger, streamIdx](const std::exception& e) {
+                if (const auto merger = weakMerger.lock()) {
                   LOG(ERROR) << "Stop the " << streamIdx
                              << " th source on error: " << e.what();
-                  setError(std::make_exception_ptr(e));
-                  finishSource(streamIdx);
+                  merger->setError(std::make_exception_ptr(e));
+                  merger->finishSource(streamIdx);
                 }
               });
     }
   } catch (const std::exception& e) {
     LOG(ERROR) << "The " << streamIdx
                << " spill stream failed with error: " << e.what();
-    setError(std::current_exception());
-    finishSource(streamIdx);
+    merger->setError(std::current_exception());
+    merger->finishSource(streamIdx);
   }
 }
 
 void SpillMerger::scheduleAsyncSpillFileStreamReads() {
   VELOX_CHECK_EQ(batchStreams_.size(), sources_.size());
+  const auto weakMerger = weak_from_this();
   for (auto i = 0; i < batchStreams_.size(); ++i) {
-    executor_->add([&, streamIdx = i]() {
-      readFromSpillFileStream(std::weak_ptr(shared_from_this()), streamIdx);
+    executor_->add([weakMerger, streamIdx = i]() {
+      readFromSpillFileStream(weakMerger, streamIdx);
     });
   }
 }
@@ -848,8 +841,8 @@ BlockingReason MergeExchange::addMergeSources(ContinueFuture* future) {
       }
     }
     // TODO Delay this call until all input data has been processed.
-    operatorCtx_->task()->multipleSplitsFinished(
-        false, remoteSourceTaskIds_.size(), 0);
+    operatorCtx_->task()->splitsFinished(
+        planNodeId(), *operatorCtx_->driverCtx());
     return BlockingReason::kNotBlocked;
   }
 }

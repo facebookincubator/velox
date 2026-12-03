@@ -17,21 +17,29 @@
 #include "velox/experimental/torchwave/Executor.h"
 
 #include "velox/experimental/torchwave/AllocGroup.h"
+#include "velox/experimental/torchwave/DeviceGrid.h"
+#include "velox/experimental/torchwave/DeviceSymbols.h"
+#include "velox/experimental/torchwave/GroupAlloc.h"
+#include "velox/experimental/torchwave/StepProgram.h"
+#include "velox/experimental/torchwave/StepSupport.h"
 
 #include <ATen/ATen.h>
 #include <c10/core/CachingDeviceAllocator.h>
+#include <fmt/format.h>
 #include <folly/CppAttributes.h>
 #include <folly/ScopeGuard.h>
 #include <folly/chrono/Hardware.h>
 #include <gflags/gflags.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
-#include <unordered_set>
+#include <random>
+#include <thread>
 #include "velox/common/base/SuccinctPrinter.h"
 #include "velox/experimental/torchwave/NodePrinter.h"
 #include "velox/experimental/torchwave/Registry.h"
@@ -48,7 +56,7 @@
 // Owned by velox/experimental/wave/common/Compile.cu; see initialize().
 DECLARE_bool(cuda_lineinfo);
 
-// Forward declaration of the CUDA runtime call used to synchronize the default
+// Forward declaration of the CUDA runtime call used to synchronize the torch
 // stream. This translation unit is built in a CPU-configured target without the
 // CUDA headers; the symbol resolves from the CUDA runtime linked into the final
 // binary. PyTorch dispatches eager standalone ops to the default stream.
@@ -64,6 +72,13 @@ c10::DeviceIndex current_device();
 } // namespace c10::cuda
 
 namespace torch::wave {
+
+std::atomic<int64_t> gDemandChecks{0};
+std::atomic<int64_t> gDemandMismatches{0};
+std::atomic<int64_t> gDeviceAllocStepRuns{0};
+std::atomic<int64_t> gDeviceAllocRestarts{0};
+std::atomic<int64_t> gBatchedSetups{0};
+std::atomic<int64_t> gSkippedDeviceGrids{0};
 
 namespace {
 
@@ -86,10 +101,17 @@ bool isSymFloatOp(std::string_view target) {
 
 thread_local WaveThreadInfo threadInfo;
 
-// Synchronizes the CUDA default stream (stream 0), where eager ATen standalone
-// ops are dispatched, so they are complete before executeWave returns.
+// The calling thread's torch stream (setTorchStream), a cudaStream_t; nullptr
+// is the legacy default stream. tlsTorchStreamWrapper wraps it when it is not
+// nullptr.
+thread_local void* tlsTorchStream{nullptr};
+thread_local std::unique_ptr<facebook::velox::wave::Stream>
+    tlsTorchStreamWrapper;
+
+// Synchronizes the torch stream, where eager ATen standalone ops are
+// dispatched, so they are complete before executeWave returns.
 void syncTorchDefaultStream() {
-  cudaStreamSynchronize(nullptr);
+  syncTorchStream();
 }
 
 // Resets the torch CUDA caching allocator's peak stats on the active device so
@@ -109,6 +131,17 @@ int64_t peakAllocatedBytes() {
       .allocated_bytes[static_cast<size_t>(
           c10::CachingAllocator::StatType::AGGREGATE)]
       .peak;
+}
+
+// Bytes the torch CUDA caching allocator has allocated now, on the active
+// device.
+int64_t currentAllocatedBytes() {
+  auto* allocator = c10::getDeviceAllocator(c10::DeviceType::CUDA);
+  auto stats = allocator->getDeviceStats(c10::cuda::current_device());
+  return stats
+      .allocated_bytes[static_cast<size_t>(
+          c10::CachingAllocator::StatType::AGGREGATE)]
+      .current;
 }
 
 struct GlobalResources {
@@ -174,24 +207,128 @@ double tscTicksPerMicro() {
 }
 
 namespace {
+// Ticks, not microseconds: most allocator calls take under a microsecond, and
+// rounding each one down undercounted them.
 // NOLINTNEXTLINE(facebook-avoid-non-const-global-variables)
-thread_local int64_t tAllocCallUs = 0;
+thread_local int64_t tAllocCallTicks = 0;
+// NOLINTNEXTLINE(facebook-avoid-non-const-global-variables)
+thread_local SetupCounters tSetupCounters;
+// Which setup phases are open on this thread, one bit per SetupPhase, so a
+// nested phase of the same kind does not count its time twice.
+// NOLINTNEXTLINE(facebook-avoid-non-const-global-variables)
+thread_local uint32_t tOpenPhases = 0;
+// Allocator calls made under ScopedAllocCall, counted with the timing.
+// NOLINTNEXTLINE(facebook-avoid-non-const-global-variables)
+thread_local int64_t tAllocCalls = 0;
+
+bool setupTiming() {
+  return WaveConfig::get().printTiming ||
+      (WaveConfig::get().trace & WaveConfig::kTiming);
+}
 } // namespace
 
 int64_t threadAllocCallUs() {
-  return tAllocCallUs;
+  return static_cast<int64_t>(
+      static_cast<double>(tAllocCallTicks) / tscTicksPerMicro());
+}
+
+int64_t threadAllocCalls() {
+  return tAllocCalls;
 }
 
 ScopedAllocCall::ScopedAllocCall()
-    : timing_(
-          WaveConfig::get().printTiming ||
-          (WaveConfig::get().trace & WaveConfig::kTiming)),
-      start_(timing_ ? folly::hardware_timestamp() : 0) {}
+    : timing_(setupTiming()),
+      start_(timing_ ? folly::hardware_timestamp() : 0) {
+  if (timing_) {
+    ++tAllocCalls;
+  }
+}
 
 ScopedAllocCall::~ScopedAllocCall() {
   if (timing_) {
-    tAllocCallUs += static_cast<int64_t>(
-        (folly::hardware_timestamp() - start_) / tscTicksPerMicro());
+    tAllocCallTicks +=
+        static_cast<int64_t>(folly::hardware_timestamp() - start_);
+  }
+}
+
+SetupCounters SetupCounters::operator-(const SetupCounters& other) const {
+  SetupCounters d;
+  d.reserveTicks = reserveTicks - other.reserveTicks;
+  d.reserveCalls = reserveCalls - other.reserveCalls;
+  d.sizeExprTicks = sizeExprTicks - other.sizeExprTicks;
+  d.sizeExprCalls = sizeExprCalls - other.sizeExprCalls;
+  d.tensorTicks = tensorTicks - other.tensorTicks;
+  d.tensorCalls = tensorCalls - other.tensorCalls;
+  d.viewTicks = viewTicks - other.viewTicks;
+  d.viewCalls = viewCalls - other.viewCalls;
+  d.carveTicks = carveTicks - other.carveTicks;
+  d.carveCalls = carveCalls - other.carveCalls;
+  d.frameWrites = frameWrites - other.frameWrites;
+  d.fills = fills - other.fills;
+  return d;
+}
+
+SetupCounters& SetupCounters::operator+=(const SetupCounters& other) {
+  reserveTicks += other.reserveTicks;
+  reserveCalls += other.reserveCalls;
+  sizeExprTicks += other.sizeExprTicks;
+  sizeExprCalls += other.sizeExprCalls;
+  tensorTicks += other.tensorTicks;
+  tensorCalls += other.tensorCalls;
+  viewTicks += other.viewTicks;
+  viewCalls += other.viewCalls;
+  carveTicks += other.carveTicks;
+  carveCalls += other.carveCalls;
+  frameWrites += other.frameWrites;
+  fills += other.fills;
+  return *this;
+}
+
+SetupCounters& threadSetupCounters() {
+  return tSetupCounters;
+}
+
+namespace {
+std::pair<int64_t SetupCounters::*, int64_t SetupCounters::*> phaseFields(
+    SetupPhase phase) {
+  switch (phase) {
+    case SetupPhase::kReserve:
+      return {&SetupCounters::reserveTicks, &SetupCounters::reserveCalls};
+    case SetupPhase::kSizeExpr:
+      return {&SetupCounters::sizeExprTicks, &SetupCounters::sizeExprCalls};
+    case SetupPhase::kTensor:
+      return {&SetupCounters::tensorTicks, &SetupCounters::tensorCalls};
+    case SetupPhase::kView:
+      return {&SetupCounters::viewTicks, &SetupCounters::viewCalls};
+    case SetupPhase::kCarve:
+      return {&SetupCounters::carveTicks, &SetupCounters::carveCalls};
+  }
+  return {&SetupCounters::viewTicks, &SetupCounters::viewCalls};
+}
+} // namespace
+
+ScopedSetupPhase::ScopedSetupPhase(SetupPhase phase) : phase_(phase) {
+  ++(tSetupCounters.*(phaseFields(phase).second));
+  const uint32_t bit = 1u << static_cast<uint32_t>(phase);
+  outermost_ = (tOpenPhases & bit) == 0;
+  if (outermost_) {
+    tOpenPhases |= bit;
+    if (setupTiming()) {
+      start_ = folly::hardware_timestamp();
+      allocTicksBefore_ = tAllocCallTicks;
+    }
+  }
+}
+
+ScopedSetupPhase::~ScopedSetupPhase() {
+  if (!outermost_) {
+    return;
+  }
+  tOpenPhases &= ~(1u << static_cast<uint32_t>(phase_));
+  if (start_ != 0) {
+    tSetupCounters.*(phaseFields(phase_).first) +=
+        static_cast<int64_t>(folly::hardware_timestamp() - start_) -
+        (tAllocCallTicks - allocTicksBefore_);
   }
 }
 
@@ -261,7 +398,28 @@ void initialize() {
 }
 
 facebook::velox::wave::Stream& torchStream() {
-  return *globals()->torchStreamWrapper;
+  if (tlsTorchStream == nullptr) {
+    return *globals()->torchStreamWrapper;
+  }
+  return *tlsTorchStreamWrapper;
+}
+
+void setTorchStream(void* stream) {
+  if (stream == tlsTorchStream) {
+    return;
+  }
+  tlsTorchStream = stream;
+  tlsTorchStreamWrapper = stream == nullptr
+      ? nullptr
+      : facebook::velox::wave::Stream::external(stream);
+}
+
+void* torchStreamHandle() {
+  return tlsTorchStream;
+}
+
+void syncTorchStream() {
+  cudaStreamSynchronize(tlsTorchStream);
 }
 
 void waitForTorchStream(facebook::velox::wave::Stream& stream) {
@@ -287,14 +445,70 @@ StepEvents& newStepEvents(ExecutionState& state, int32_t seq, int32_t stepIdx) {
   StepEvents events;
   events.sequenceNumber = seq;
   events.stepIdx = stepIdx;
+  if (WaveConfig::get().completionCounters) {
+    if (state.completionHost == nullptr) {
+      void* device = nullptr;
+      auto* host = static_cast<volatile int64_t*>(
+          facebook::velox::wave::allocateHostMapped(
+              2 * sizeof(int64_t), &device));
+      state.completionHost.reset(host, [](volatile int64_t* p) {
+        facebook::velox::wave::freeHostMapped(const_cast<int64_t*>(p));
+      });
+      state.completionDevice = device;
+    }
+    events.ticket = ++state.lastTicket;
+    events.counters = state.completionDevice;
+  }
   events.waveDone = pool->get();
   events.standaloneDone = pool->get();
   if (doEventTiming) {
     events.waveBegin = pool->get();
     events.standaloneBegin = pool->get();
   }
+  std::unique_lock<std::mutex> lock(state.stallReportMutex, std::defer_lock);
+  if (WaveConfig::get().stallReportSeconds > 0) {
+    lock.lock();
+  }
   state.stepEvents.push_back(std::move(events));
   return state.stepEvents.back();
+}
+
+void recordStepDone(
+    StepEvents& events,
+    facebook::velox::wave::Stream& stream,
+    bool wave) {
+  (wave ? events.waveDone : events.standaloneDone)->record(stream);
+  (wave ? events.usesWave : events.usesTorch) = true;
+  if (events.counters != nullptr) {
+    stream.writeValue64(
+        static_cast<int64_t*>(events.counters) + (wave ? 0 : 1),
+        static_cast<uint64_t>(events.ticket));
+  }
+}
+
+bool stepDone(const ExecutionState& state, const StepEvents& events) {
+  if (events.counters != nullptr) {
+    const auto* counters = state.completionHost.get();
+    return (!events.usesWave ||
+            __atomic_load_n(&counters[0], __ATOMIC_ACQUIRE) >= events.ticket) &&
+        (!events.usesTorch ||
+         __atomic_load_n(&counters[1], __ATOMIC_ACQUIRE) >= events.ticket);
+  }
+  auto pending = [](const EventP& event) {
+    return event && event->recorded() && !event->query();
+  };
+  return !pending(events.waveDone) && !pending(events.standaloneDone);
+}
+
+void waitOnce(
+    facebook::velox::wave::Event* event,
+    facebook::velox::wave::Stream& stream,
+    facebook::velox::wave::Event*& waitedFor) {
+  if (WaveConfig::get().skipRepeatedWaits && event == waitedFor) {
+    return;
+  }
+  event->wait(stream);
+  waitedFor = event;
 }
 
 void releaseStepEvents(ExecutionState& state) {
@@ -318,8 +532,10 @@ void releaseStepEvents(ExecutionState& state) {
   give(state.timelineBase);
   state.lastWaveDone = nullptr;
   state.lastStandaloneDone = nullptr;
+  state.torchWaitedFor = nullptr;
+  state.waveWaitedFor = nullptr;
   state.syncedCursor = 0;
-  state.returnedAtStep.clear();
+  state.clearReturned();
   state.executedSteps = 0;
 }
 
@@ -512,6 +728,12 @@ void executeNode(
     LOG(ERROR) << "Error in node: " << standaloneToString(node);
     throw;
   }
+  // The kernel wrote its outputs into the frame itself.
+  for (auto* output : node->outputs()) {
+    if (output != nullptr) {
+      publishFromFrame(frame, output->id());
+    }
+  }
   // Trace requested output (produced) values after the op runs.
   if (traceState != nullptr && !traceState->empty()) {
     std::vector<nativert::ValueId> ids;
@@ -601,6 +823,9 @@ void runStandalones(
       ++state.numStandalonesRun;
       executeNode(
           actualNode, kernelIt->second, *state.frame, &state.traceState);
+    }
+    if (!metadataOnly && WaveConfig::get().serializeStandalones) {
+      syncTorchDefaultStream();
     }
     if (timing) {
       // Per-op GPU attribution needs a sync after each op, which serializes the
@@ -692,7 +917,7 @@ WaveGraphExecutor::WaveGraphExecutor(std::unique_ptr<ModelContext> modelContext)
     std::unique_ptr<nativert::OpKernel> kernel;
     if (nativert::PrimKernelRegistry()->Has(target)) {
       kernel = nativert::PrimKernelRegistry()->Create(target, node);
-    } else if (c10::starts_with(target, "torch.ops")) {
+    } else if (target.starts_with("torch.ops")) {
       kernel = std::make_unique<nativert::C10Kernel>(node);
     } else if (isScalarBinaryOp(target)) {
       kernel = std::make_unique<nativert::ScalarBinaryOpKernel>(node);
@@ -766,10 +991,14 @@ std::unique_ptr<nativert::ExecutionFrame> WaveGraphExecutor::getFrame() {
   return framePool_->get();
 }
 
+void WaveGraphExecutor::resetFrame(nativert::ExecutionFrame& frame) {
+  frame.clearNonPersistentValues();
+  ++frameGeneration_;
+}
+
 void WaveGraphExecutor::returnFrame(
     std::unique_ptr<nativert::ExecutionFrame> frame) {
-  frame->clearNonPersistentValues();
-  ++frameGeneration_;
+  resetFrame(*frame);
   framePool_->put(std::move(frame));
 }
 
@@ -790,6 +1019,52 @@ std::vector<c10::IValue> WaveGraphExecutor::runInputs(
   };
   fillUserInputs(*pooledFrame, std::move(inputs));
   return executeWithPrefilledFrame(*pooledFrame);
+}
+
+std::vector<c10::IValue> WaveGraphExecutor::runInputsReuse(
+    std::vector<c10::IValue> inputs) {
+  std::lock_guard<std::mutex> reuseLock(reuseMutex_);
+  // Create the held frame on first use (makeDeviceFrame copies weights and
+  // constants to device once); subsequent calls keep it resident so the
+  // weights/constants are not re-copied and no pooled frame is
+  // fetched/returned. The prior run's non-persistent (intermediate/output)
+  // values must still be cleared each call: successive batches have different
+  // data-dependent shapes, so a stale-sized intermediate would otherwise be
+  // reused (e.g. a view onto a buffer sized for a previous batch).
+  // Weights/constants are persistent and survive the clear.
+  const bool timeIt = std::getenv("TW_TIME_EXEC") != nullptr;
+  using Clock = std::chrono::high_resolution_clock;
+  auto ms = [](Clock::time_point a, Clock::time_point b) {
+    return static_cast<double>(
+               std::chrono::duration_cast<std::chrono::microseconds>(b - a)
+                   .count()) /
+        1000.0;
+  };
+  auto t0 = Clock::now();
+  // A cleared reuse frame (freed intermediate buffers) -- or a freshly obtained
+  // one -- invalidates the launch cache's resolved value pointers/offsets, just
+  // as returnFrame's clear does on the pooled path. Bump the generation so
+  // executeWithPrefilledFrame rebuilds that cache; otherwise the reuse path
+  // launches kernels against stale/freed buffers -> illegal memory access on
+  // the second reuse call.
+  if (!reuseFrame_) {
+    reuseFrame_ = getFrame();
+    ++frameGeneration_;
+  } else {
+    resetFrame(*reuseFrame_);
+  }
+  auto t1 = Clock::now();
+  fillUserInputs(*reuseFrame_, std::move(inputs));
+  auto t2 = Clock::now();
+  auto out = executeWithPrefilledFrame(*reuseFrame_);
+  if (timeIt) {
+    syncTorchDefaultStream();
+    auto t3 = Clock::now();
+    LOG(ERROR) << "runInputsReuse ms: clear/getFrame=" << ms(t0, t1)
+               << " fillUserInputs=" << ms(t1, t2)
+               << " exec+sync=" << ms(t2, t3);
+  }
+  return out;
 }
 
 std::vector<c10::IValue> WaveGraphExecutor::executeWithPrefilledFrame(
@@ -824,7 +1099,19 @@ std::vector<c10::IValue> WaveGraphExecutor::executeWithPrefilledFrame(
     }
   }
 
-  executeWave(frame, *waveGraph_);
+  // A value above its capacity leaves the run's results invalid; the
+  // capacities have grown to what was seen, so the rerun binds a state sized
+  // for it. A value computed from a skipped op can itself come out short, so
+  // a few rounds may be needed.
+  constexpr int32_t kMaxSymbolReruns = 4;
+  for (int32_t attempt = 0; !executeWave(frame, *waveGraph_); ++attempt) {
+    TORCH_CHECK(
+        attempt < kMaxSymbolReruns,
+        "Device symbols: capacities still exceeded after ",
+        kMaxSymbolReruns,
+        " reruns");
+    ++numSymbolReruns_;
+  }
   if (WaveConfig::get().trace & WaveConfig::kTensors) {
     for (auto* value : graph_.outputs()) {
       const auto& iv = frame.getIValue(value->id());
@@ -845,13 +1132,22 @@ std::vector<c10::IValue> WaveGraphExecutor::executeWithPrefilledFrame(
   // move outputs whose graph-level default is Constant(None) -- in that case
   // the result slot stays None even though the frame has a computed tensor
   // (e.g. dynamic-shape outputs computed on device). The loop below copies
-  // these non-moved outputs from the frame into the results.
+  // these non-moved outputs from the frame into the results. The results are
+  // indexed like userOutputs(), which also holds the graph's constant outputs;
+  // the output node lists only the values, so the k-th value of userOutputs()
+  // is outputValues[k].
   auto results = frame.tryMoveUserOutputs();
   auto outputValues = graph_.outputs();
-  for (size_t i = 0; i < results.size() && i < outputValues.size(); ++i) {
-    TORCH_CHECK(i < results.size() && i < outputValues.size());
+  const auto& userOutputs = graph_.userOutputs();
+  for (size_t i = 0, k = 0;
+       i < results.size() && i < userOutputs.size() && k < outputValues.size();
+       ++i) {
+    if (!std::holds_alternative<nativert::Value*>(userOutputs[i])) {
+      continue;
+    }
+    const auto* output = outputValues.at(k++);
     if (results.at(i).isNone()) {
-      const auto& iv = frame.getIValue(outputValues.at(i)->id());
+      const auto& iv = frame.getIValue(output->id());
       if (!iv.isNone()) {
         results.at(i) = iv;
       }
@@ -862,11 +1158,8 @@ std::vector<c10::IValue> WaveGraphExecutor::executeWithPrefilledFrame(
   // metadata-only view (e.g. view(x, [-1]) of an already-contiguous tensor):
   // wave aliases such a view to its input and never writes the view's own
   // value, so a graph-output view stays None even though its input tensor is
-  // present. The loop above cannot reach these when userOutputs() is longer
-  // than the output-node operand list (graph_.outputs()), so recover them here
-  // directly from the flattened user-output list, materializing the view from
-  // its input.
-  const auto& userOutputs = graph_.userOutputs();
+  // present. Recover them from the flattened user-output list, materializing
+  // the view from its input.
   for (size_t i = 0; i < results.size() && i < userOutputs.size(); ++i) {
     if (!results.at(i).isNone()) {
       continue;
@@ -919,6 +1212,10 @@ void freeFrameValue(
     nativert::ValueId id,
     facebook::velox::wave::Stream* stream,
     ExecutionState* state) {
+  unpublish(id);
+  if (state != nullptr && state->tableOnlyActive) {
+    releaseOwner(*state, id);
+  }
   // A released value leaves an empty frame slot, which is indistinguishable
   // from one that was never produced. Record it so the coverage report can
   // tell the two apart.
@@ -927,9 +1224,9 @@ void freeFrameValue(
   }
   if (allocTraceEnabled()) {
     const auto& iv = frame.getIValue(id);
-    // Only a solely-owned CUDA storage is donatable: another frame slot or a
-    // view holding the same storage means the buffer does not actually become
-    // free here. Same ownership test the debugSingleOps poison uses below.
+    // Only a solely-owned CUDA storage becomes free here: another frame slot or
+    // a view holding the same storage keeps the buffer alive. Same ownership
+    // test the debugSingleOps poison uses below.
     if (iv.isTensor()) {
       const at::Tensor& t = iv.toTensor();
       if (t.defined() && t.has_storage() && t.is_cuda() && t.use_count() == 1 &&
@@ -970,130 +1267,7 @@ void freeFrameValue(
       }
     }
   }
-  // Offer the buffer to the donation pool before clearing the slot: the slot
-  // goes either way, and the pool only accepts storage nothing else references.
-  if (state != nullptr) {
-    const auto& iv = frame.getIValue(id);
-    if (iv.isTensor()) {
-      donateFreedTensor(*state, iv.toTensor());
-    }
-  }
   frame.setIValue(id, c10::IValue());
-}
-
-// Pool key: byte size in the high bits, dtype in the low bits. Buffers only
-// swap between values of the same width, which is what makes the hit path a
-// non-reallocating resize_.
-int64_t donationKey(int64_t bytes, c10::ScalarType dtype) {
-  return (bytes << 8) | static_cast<int64_t>(dtype);
-}
-
-// Donation hands a freed buffer to the next same-size request, which assumes
-// one allocation per output. Allocation groups carve many outputs out of one
-// buffer, so a group's slots are never solely-owned storages to begin with and
-// the pool would only add bookkeeping to a path built to avoid it.
-bool donationActive() {
-  return WaveConfig::get().donateBuffers && !allocGroupEnabled();
-}
-
-bool donateFreedTensor(ExecutionState& state, const at::Tensor& tensor) {
-  if (!donationActive()) {
-    return false;
-  }
-  // Sole ownership is the whole safety argument on the donor side: another
-  // frame slot or a view over the same storage means someone still reads it.
-  if (!tensor.defined() || !tensor.has_storage() || !tensor.is_cuda() ||
-      tensor.use_count() != 1 || tensor.storage().use_count() != 1) {
-    return false;
-  }
-  const auto bytes = static_cast<int64_t>(tensor.storage().nbytes());
-  if (bytes <= 0) {
-    return false;
-  }
-  const uint64_t start = folly::hardware_timestamp();
-  state.donatable[donationKey(bytes, tensor.scalar_type())].push_back(tensor);
-  state.donatableBytes += bytes;
-  state.donationUs += static_cast<int64_t>(
-      static_cast<double>(folly::hardware_timestamp() - start) /
-      tscTicksPerMicro());
-  return true;
-}
-
-at::Tensor takeDonatedTensor(
-    ExecutionState& state,
-    int64_t bytes,
-    c10::ScalarType dtype,
-    c10::IntArrayRef dims) {
-  // An empty pool is the common case on the first steps of a run; keep that
-  // path down to one branch.
-  if (!donationActive() || bytes <= 0 || state.donatable.empty()) {
-    return {};
-  }
-  const uint64_t start = folly::hardware_timestamp();
-  at::Tensor result;
-  // Keyed by byte size AND dtype so a hit is a single resize_ that cannot
-  // reallocate (same element count, same width), rather than rebuilding a
-  // tensor over the storage -- two dispatcher calls would cost more than the
-  // allocation being avoided.
-  auto it = state.donatable.find(donationKey(bytes, dtype));
-  if (it != state.donatable.end() && !it->second.empty()) {
-    result = std::move(it->second.back());
-    it->second.pop_back();
-    if (it->second.empty()) {
-      state.donatable.erase(it);
-    }
-    state.donatableBytes -= bytes;
-    if (result.sizes() != dims) {
-      result.resize_(dims);
-    }
-    ++state.donationHits;
-  } else {
-    ++state.donationMisses;
-  }
-  state.donationUs += static_cast<int64_t>(
-      static_cast<double>(folly::hardware_timestamp() - start) /
-      tscTicksPerMicro());
-  return result;
-}
-
-void evictDonatable(ExecutionState& state, int64_t limitBytes) {
-  if (state.donatableBytes <= limitBytes || state.donatable.empty()) {
-    return;
-  }
-  const uint64_t start = folly::hardware_timestamp();
-  // Shed the big buffers first: they are what the ceiling is about, and one
-  // pass is enough. Take the largest size present and drop everything at least
-  // half that big, rather than sorting the whole table on every miss.
-  while (state.donatableBytes > limitBytes && !state.donatable.empty()) {
-    int64_t largest = 0;
-    for (const auto& [key, buffers] : state.donatable) {
-      largest = std::max(largest, key >> 8);
-    }
-    const int64_t threshold = largest / 2;
-    for (auto it = state.donatable.begin(); it != state.donatable.end();) {
-      const int64_t sizeBytes = it->first >> 8;
-      if (sizeBytes < threshold) {
-        ++it;
-        continue;
-      }
-      state.donatableBytes -=
-          sizeBytes * static_cast<int64_t>(it->second.size());
-      state.donationEvictions += static_cast<int64_t>(it->second.size());
-      it = state.donatable.erase(it);
-    }
-    // A threshold of 0 would leave the table untouched and spin.
-    if (threshold == 0) {
-      break;
-    }
-  }
-  state.donationUs += static_cast<int64_t>(
-      static_cast<double>(folly::hardware_timestamp() - start) /
-      tscTicksPerMicro());
-}
-
-void clearDonationPool(ExecutionState& state) {
-  state.donatable.clear();
-  state.donatableBytes = 0;
 }
 
 // If a reference frame is loaded, compares the current contents of frame value
@@ -1119,7 +1293,7 @@ void checkValueBeforeFree(
   if (it == ref->end() || !it->second.isTensor()) {
     return;
   }
-  const auto& iv = frame.getIValue(id);
+  const auto iv = debugValue(frame, id);
   std::optional<at::Tensor> actual = iv.isTensor()
       ? std::optional<at::Tensor>(iv.toTensor())
       : scalarLikeToTensor(iv);
@@ -1139,6 +1313,115 @@ void checkValueBeforeFree(
   }
 }
 
+namespace {
+// Logs, for a step whose kernel does not finish, each op's blocks in the
+// device block table against their numBlocksInOp, and the op's barrier
+// counters. Reads the device buffer on a stream of its own, beside the hung
+// kernel.
+void reportStalledBlocks(const StepVectors& sv) {
+  if (sv.deviceBase == nullptr || sv.deviceGridBlocks <= 0) {
+    return;
+  }
+  const int64_t bytes = sv.blockInfoOffset +
+      static_cast<int64_t>(sv.deviceGridBlocks) *
+          static_cast<int64_t>(sizeof(BlockInfo));
+  std::vector<uint8_t> host(bytes);
+  facebook::velox::wave::Stream copyStream;
+  copyStream.deviceToHostAsync(host.data(), sv.deviceBase, bytes);
+  copyStream.wait();
+  const auto* blocks =
+      reinterpret_cast<const BlockInfo*>(host.data() + sv.blockInfoOffset);
+  for (size_t k = 0; k < sv.kernels.size(); ++k) {
+    const auto* launch = sv.kernels[k].launch;
+    if (launch == nullptr || launch->op == nullptr ||
+        k >= sv.paramOffsets.size()) {
+      continue;
+    }
+    const auto* params = sv.deviceBase + sv.paramOffsets[k];
+    int32_t numBlocks = 0;
+    int32_t minInOp = INT32_MAX;
+    int32_t maxInOp = 0;
+    int32_t maxBlockInOp = -1;
+    for (int32_t b = 0; b < sv.deviceGridBlocks; ++b) {
+      if (blocks[b].params != params) {
+        continue;
+      }
+      ++numBlocks;
+      minInOp = std::min(minInOp, blocks[b].numBlocksInOp);
+      maxInOp = std::max(maxInOp, blocks[b].numBlocksInOp);
+      maxBlockInOp = std::max(maxBlockInOp, blocks[b].blockInOp);
+    }
+    const auto& barriers = launch->op->barrierCounters();
+    const bool mismatch = numBlocks > 0 &&
+        (minInOp != maxInOp || maxInOp != numBlocks ||
+         maxBlockInOp + 1 != numBlocks);
+    if (barriers.empty() && launch->op->counters().empty() && !mismatch) {
+      continue;
+    }
+    std::string counters;
+    for (const auto* offsets : {&barriers, &launch->op->counters()}) {
+      for (auto offset : *offsets) {
+        counters += fmt::format(
+            " {}",
+            *reinterpret_cast<const int32_t*>(
+                host.data() + sv.paramOffsets[k] + offset));
+      }
+      counters += " |";
+    }
+    LOG(ERROR) << "Stalled blocks: launch " << k << " opcode "
+               << launch->op->opCode() << ": " << numBlocks
+               << " blocks, numBlocksInOp " << minInOp << "-" << maxInOp
+               << ", max blockInOp " << maxBlockInOp
+               << ", barrier | other counters:" << counters
+               << (mismatch ? " MISMATCH" : "") << " "
+               << launch->op->toString().substr(0, 200);
+  }
+}
+
+// Logs the steps whose wave work has not completed: the first is the one a
+// hung kernel sits in.
+void reportStalledSteps(const ExecutionState& state) {
+  int32_t numReported = 0;
+  for (size_t ordinal = 0;
+       ordinal < state.ordinalEvents.size() && numReported < 3;
+       ++ordinal) {
+    const auto* events = state.ordinalEvents.at(ordinal);
+    auto pending = [](const EventP& event) {
+      return event != nullptr && event->recorded() && !event->query();
+    };
+    if (events == nullptr ||
+        (!pending(events->waveDone) && !pending(events->standaloneDone))) {
+      continue;
+    }
+    ++numReported;
+    const auto& sv =
+        state.stepVectors.at(events->sequenceNumber).at(events->stepIdx);
+    LOG(ERROR) << "Stalled: ordinal " << ordinal << " step "
+               << events->sequenceNumber << "." << events->stepIdx << " began="
+               << (events->waveBegin != nullptr && events->waveBegin->recorded()
+                       ? (events->waveBegin->query() ? 1 : 0)
+                       : -1)
+               << " waveDone pending=" << pending(events->waveDone)
+               << " standaloneDone pending=" << pending(events->standaloneDone)
+               << " onDeviceGrid=" << sv.onDeviceGrid
+               << " isCgGrid=" << sv.isCgGrid
+               << " deviceGridBlocks=" << sv.deviceGridBlocks
+               << " kernels=" << sv.kernels.size();
+    if (numReported == 1) {
+      reportStalledBlocks(sv);
+    }
+    for (size_t k = 0; k < sv.kernels.size() && k < 8; ++k) {
+      const auto* launch = sv.kernels[k].launch;
+      if (launch != nullptr && launch->op != nullptr) {
+        LOG(ERROR) << "  kernel " << k << ": "
+                   << launch->op->toString().substr(0, 300);
+      }
+    }
+  }
+}
+
+} // namespace
+
 void resolvePendingReturns(ExecutionState& state, int32_t throughStep) {
   while (!state.pendingReturns.empty() &&
          state.pendingReturns.front().executedStep <= throughStep) {
@@ -1147,6 +1430,11 @@ void resolvePendingReturns(ExecutionState& state, int32_t throughStep) {
     if (pending.waveDone != nullptr) {
       pending.waveDone->wait();
     }
+    checkSetupFailure(
+        state,
+        state.stepVectors.at(pending.sequenceNumber)
+            .at(pending.stepIdx)
+            .stepOrdinal);
     auto& buffer =
         state.pinnedBuffers.at(pending.sequenceNumber).at(pending.stepIdx);
     TORCH_CHECK(
@@ -1278,6 +1566,102 @@ bool enforceDelayedFreeLimit(ExecutionState& state) {
   return true;
 }
 
+namespace {
+
+// Replaces the clock buffer with one of at least 'needed' words, twice the old
+// size and a full wave for every step, so that it rarely grows again. The words
+// of the old buffer, the error count with them, move to the start of the new
+// one once the launches that write them are done.
+void growBlockClocks(ExecutionState& state, int64_t needed) {
+  auto& buffer = state.blockClocks;
+  int64_t wavePerStep = kBlockClockHeaderWords;
+  for (const auto& steps : state.stepVectors) {
+    for (const auto& sv : steps) {
+      wavePerStep += 2 * static_cast<int64_t>(sv.blockCapacity);
+    }
+  }
+  const int64_t capacity = std::max({needed, 2 * buffer.capacity, wavePerStep});
+  constexpr auto kWordBytes = static_cast<int64_t>(sizeof(int64_t));
+  auto device = state.deviceArena->allocateBytes(capacity * kWordBytes);
+  auto pinned = state.pinnedArena->allocateBytes(capacity * kWordBytes);
+  auto& stream = *state.stream;
+  if (buffer.capacity > 0) {
+    // Only wave kernels write the buffer, and they all run on state.stream, so
+    // waiting for it finishes every write before the old buffer goes.
+    stream.wait();
+    stream.deviceToHostAsync(
+        pinned->as<int64_t>(),
+        buffer.device->as<int64_t>(),
+        buffer.capacity * kWordBytes);
+    stream.wait();
+    stream.hostToDeviceAsync(
+        device->as<int64_t>(),
+        pinned->as<int64_t>(),
+        buffer.capacity * kWordBytes);
+  }
+  stream.memset(
+      device->as<int64_t>() + buffer.capacity,
+      0,
+      (capacity - buffer.capacity) * kWordBytes);
+  stream.wait();
+  buffer.device = std::move(device);
+  buffer.pinned = std::move(pinned);
+  buffer.capacity = capacity;
+}
+
+} // namespace
+
+void jitterBlockClocks(ExecutionState& state) {
+  const auto seed = WaveConfig::get().deviceGridJitter;
+  auto& buffer = state.blockClocks;
+  if (seed == 0 || buffer.capacity <= kBlockClockHeaderWords ||
+      state.stream == nullptr) {
+    return;
+  }
+  static std::atomic<int64_t> numJittered{0};
+  std::mt19937_64 random(
+      static_cast<uint64_t>(seed) * 1'000'003 + numJittered++);
+  constexpr auto kWordBytes = static_cast<int64_t>(sizeof(int64_t));
+  auto& stream = *state.stream;
+  auto* host = buffer.pinned->as<int64_t>();
+  stream.deviceToHostAsync(
+      host, buffer.device->as<int64_t>(), buffer.capacity * kWordBytes);
+  stream.wait();
+  for (int64_t i = kBlockClockHeaderWords; i < buffer.capacity; ++i) {
+    const auto draw = random() % 10;
+    if (draw < 2) {
+      host[i] *= 8;
+    } else if (draw < 4) {
+      host[i] /= 8;
+    }
+  }
+  stream.hostToDeviceAsync(
+      buffer.device->as<int64_t>(), host, buffer.capacity * kWordBytes);
+  stream.wait();
+}
+
+int64_t reserveLaunchClocks(ExecutionState& state, int32_t numBlocks) {
+  auto& buffer = state.blockClocks;
+  const int64_t offset = buffer.fill;
+  const int64_t end = offset + 2 * static_cast<int64_t>(numBlocks);
+  if (end > buffer.capacity) {
+    growBlockClocks(state, end);
+  }
+  buffer.fill = end;
+  return offset;
+}
+
+int64_t reserveLaunchClocks(
+    ExecutionState& state,
+    int32_t numBlocks,
+    int64_t preferredOffset) {
+  auto& buffer = state.blockClocks;
+  if (preferredOffset >= buffer.fill) {
+    buffer.fill = preferredOffset;
+  }
+  return reserveLaunchClocks(state, numBlocks);
+}
+
 void sampleRunAhead(ExecutionState& state) {
   if (!(WaveConfig::get().trace & WaveConfig::kTiming)) {
     return;
@@ -1285,13 +1669,10 @@ void sampleRunAhead(ExecutionState& state) {
   // Walk back from the newest step and stop at the first one the device has
   // finished: steps complete in order, so the run of incomplete ones at the end
   // is the depth. query() does not block.
-  auto inFlight = [](const EventP& event) {
-    return event && event->recorded() && !event->query();
-  };
   int32_t depth = 0;
   for (auto it = state.stepEvents.rbegin(); it != state.stepEvents.rend();
        ++it) {
-    if (!inFlight(it->waveDone) && !inFlight(it->standaloneDone)) {
+    if (stepDone(state, *it)) {
       break;
     }
     ++depth;
@@ -1355,7 +1736,7 @@ void advanceSyncedStages(ExecutionState& state) {
     if (state.stream != nullptr) {
       state.stream->wait();
     }
-    cudaStreamSynchronize(nullptr);
+    syncTorchStream();
   }
 
   // kFrame trace: collect the graph-output value ids (outputNode's inputs), so
@@ -1398,7 +1779,8 @@ void advanceSyncedStages(ExecutionState& state) {
     auto& steps = state.stepVectors[seq];
     for (size_t step = 0; step < steps.size(); ++step) {
       auto& sv = steps[step];
-      if (sv.executionStage != ExecutionStage::kAllocated) {
+      if (sv.executionStage != ExecutionStage::kAllocated ||
+          !setupCertified(state, sv)) {
         continue;
       }
       // The wave stream was just waited on, so this step's kernels are done and
@@ -1463,14 +1845,11 @@ void advanceCompletedStages(ExecutionState& state) {
   // every step of the run on every launch, which is quadratic in the step
   // count -- a few thousand cudaEventQuery calls per run on the ROO graph.
   auto& frame = *state.frame;
-  auto pending = [](const EventP& event) {
-    return event && event->recorded() && !event->query();
-  };
   while (state.syncedCursor < state.stepEvents.size()) {
     // The loop condition above bounds syncedCursor.
     // NOLINTNEXTLINE(facebook-hte-ParameterUncheckedArrayBounds)
     const auto& events = state.stepEvents[state.syncedCursor];
-    if (pending(events.waveDone) || pending(events.standaloneDone)) {
+    if (!stepDone(state, events)) {
       return;
     }
     auto* svPtr = findStepVectors(state, events.sequenceNumber, events.stepIdx);
@@ -1489,7 +1868,8 @@ void advanceCompletedStages(ExecutionState& state) {
     // The step being issued right now already has its events but is not marked
     // kAllocated until its outputs exist. Stop rather than step over it, or its
     // lastUseIds would never be freed.
-    if (sv.executionStage != ExecutionStage::kAllocated) {
+    if (sv.executionStage != ExecutionStage::kAllocated ||
+        !setupCertified(state, sv)) {
       return;
     }
     ++state.syncedCursor;
@@ -1511,7 +1891,788 @@ void advanceCompletedStages(ExecutionState& state) {
   }
 }
 
-void WaveGraphExecutor::executeWave(
+namespace {
+
+// Builds every node's step programs for 'state': the launches of all nodes
+// first, so the second pass knows every value a transfer can bring back.
+void bindGraph(ExecutionState& state, WaveGraph& waveGraph) {
+  if (allocGroupEnabled()) {
+    waveGraph.ensureAllocGroupPlans(
+        [&] { installGraphAllocGroupPlans(waveGraph, *state.valueTypes); });
+  }
+  folly::F14FastSet<int32_t> returned;
+  for (const auto& node : waveGraph.nodes()) {
+    if (auto* invocation = node->kernels()) {
+      invocation->bindLaunches(state, returned);
+    }
+  }
+  auto* deviceSymbols =
+      state.deviceSymbolsMode ? waveGraph.deviceSymbols() : nullptr;
+  // The values some sizing reads the elements of get a host copy in the step
+  // that produces them, and count as returned there.
+  folly::F14FastSet<int32_t> hostIds;
+  for (const auto& steps : state.stepVectors) {
+    for (const auto& sv : steps) {
+      for (const auto& data : sv.kernels) {
+        for (const auto& desc : data.actualOutputDescs) {
+          for (auto id : hostTensorIds(desc, data.invocation->bindings())) {
+            hostIds.insert(id);
+          }
+        }
+      }
+    }
+  }
+  for (auto& steps : state.stepVectors) {
+    for (auto& sv : steps) {
+      sv.hostCopies.clear();
+      for (const auto& data : sv.kernels) {
+        for (auto id : data.actualOutputs) {
+          if (hostIds.erase(id) != 0) {
+            sv.hostCopies.push_back({.id = id});
+            returned.insert(id);
+          }
+        }
+      }
+    }
+  }
+  TORCH_CHECK(
+      hostIds.empty(),
+      "A value sizing reads the elements of has no producing kernel launch");
+  if (deviceSymbols != nullptr) {
+    deviceSymbols->selectSubstitutions(state, returned);
+  }
+  for (const auto& node : waveGraph.nodes()) {
+    if (auto* invocation = node->kernels()) {
+      invocation->bindPrograms(state, returned);
+    }
+  }
+  bindTableOnly(state, waveGraph);
+  folly::F14FastMap<int32_t, std::vector<int64_t>> producersOf;
+  for (size_t node = 0; node < state.stepVectors.size(); ++node) {
+    const auto& steps = state.stepVectors[node];
+    for (size_t step = 0; step < steps.size(); ++step) {
+      const auto key =
+          stepKey(static_cast<int32_t>(node), static_cast<int32_t>(step));
+      for (const auto& data : steps[step].kernels) {
+        for (auto id : data.returnValues) {
+          // A value device symbols runs on its capacity is not waited for.
+          if (deviceSymbols == nullptr || returned.count(id) != 0) {
+            producersOf[id].push_back(key);
+          }
+        }
+      }
+      for (const auto& copy : steps[step].hostCopies) {
+        producersOf[copy.id].push_back(key);
+      }
+    }
+  }
+  if (deviceSymbols != nullptr) {
+    deviceSymbols->resolveSources(state);
+    if (WaveConfig::get().checkSizeExprs) {
+      LOG(INFO) << "Size expressions: "
+                << deviceSymbols->inferReserveShapes(state)
+                << " shapes from symbolic reserves";
+    }
+  }
+  for (auto& steps : state.stepVectors) {
+    for (auto& sv : steps) {
+      if (sv.program != nullptr) {
+        packStepCode(
+            *sv.program,
+            state.tableOnly,
+            *state.valueTypes,
+            producersOf,
+            sv.readIds);
+        if (deviceSymbols != nullptr) {
+          deviceSymbols->bindFixups(state, *sv.program);
+        }
+      }
+    }
+  }
+  if (WaveConfig::get().deviceSizeCheck &&
+      waveGraph.deviceSymbols() != nullptr) {
+    waveGraph.deviceSymbols()->bindSizeChecks(state);
+  }
+  if (deviceSymbols != nullptr &&
+      std::getenv("TW_DEVICE_SYMBOLS_TRACE") != nullptr) {
+    deviceSymbols->traceWaits(state, returned);
+  }
+  state.bound = true;
+}
+
+// Compares the bytes each group's setup computed it needs with the buffer the
+// host gave it, for the groups carved in this execution. With host sizing the
+// two must be equal.
+void checkDemands(ExecutionState& state) {
+  if (!state.demandTable.defined() || state.groupHostBytes.empty()) {
+    return;
+  }
+  state.stream->wait();
+  const auto demands = state.demandTable.cpu();
+  const auto* demand = demands.data_ptr<int64_t>();
+  int64_t numChecked = 0;
+  int64_t numDiffering = 0;
+  for (size_t slot = 0; slot < state.groupHostBytes.size(); ++slot) {
+    const auto hostBytes = state.groupHostBytes[slot];
+    if (hostBytes < 0 || state.groupHasDemand[slot] == 0) {
+      continue;
+    }
+    ++numChecked;
+    if (state.groupHasDemand[slot] == 2 ? demand[slot] > hostBytes
+                                        : demand[slot] != hostBytes) {
+      if (++numDiffering <= 10) {
+        LOG(ERROR) << "Group slot " << slot << " demand " << demand[slot]
+                   << " host bytes " << hostBytes;
+      }
+    }
+  }
+  gDemandChecks += numChecked;
+  gDemandMismatches += numDiffering;
+  std::fill(state.groupHostBytes.begin(), state.groupHostBytes.end(), -1);
+}
+
+// Gives the graph outputs steps on the device path made frame tensors over
+// their groups' buffers, from the descriptors their setups wrote.
+void fetchGraphOutputs(ExecutionState& state) {
+  if (state.outputFetches.empty()) {
+    return;
+  }
+  waitForFetches(state, state.outputFetches);
+  auto& table = state.valueTable;
+  for (const auto& fetch : state.outputFetches) {
+    if (!table.valid(fetch.id)) {
+      const auto& from = state.stepVectors.at(fetch.node).at(fetch.step);
+      auto& entry = state.valueEntries.at(fetch.id);
+      std::memcpy(
+          &entry.t, from.pinnedBase + fetch.offset, sizeof(TableTensor));
+      entry.kind = ValueEntry::kTensor;
+      entry.flags = 0;
+      entry.generation = state.tableGeneration;
+    }
+    // A view the setup placed: its owner is its storage's.
+    if (fetch.base >= 0 && state.valueCold.at(fetch.id).owner < 0) {
+      takeOwner(state, fetch.id, fetch.base);
+    }
+    materializeEntry(state, fetch.id, fetch.id);
+  }
+}
+
+// Keeps each group's largest demand so far, which sizes it on the device
+// path.
+void recordDemands(ExecutionState& state) {
+  if (!state.demandTable.defined() || state.recordedDemand.empty()) {
+    return;
+  }
+  state.stream->wait();
+  if (state.deviceAllocActive) {
+    LOG(INFO) << "Device alloc: " << state.numFetchWaits << " fetch waits, "
+              << state.numHostFetches << " host fetches ("
+              << state.numHostFetchMismatches << " differ), "
+              << state.numDemandProbes << " demand probes, "
+              << state.numHostSizedGroups << " of "
+              << state.groupHostDemand.size() << " groups host-sized, "
+              << state.numCertifyWaits << " waits for setup failures, "
+              << state.numPathParamUploads << " of " << state.numPathLaunches
+              << " path steps uploaded parameters in the execution, "
+              << state.numSetupBatches << " setup batches, "
+              << state.numSetupsWithoutClocks
+              << " device grids without previous clocks, " << state.numRestarts
+              << " restarts after a failed setup";
+    if (auto* deviceSymbols = state.waveGraph->deviceSymbols()) {
+      deviceSymbols->planSetupBatches(state);
+    }
+  }
+  // The device grids' counts bound the next launches.
+  for (auto& steps : state.stepVectors) {
+    for (auto& sv : steps) {
+      if (!sv.gridCountsPending) {
+        continue;
+      }
+      sv.gridCountsPending = false;
+      const auto* counts = sv.gridCountsPinned.data_ptr<int64_t>();
+      for (size_t i = 0; i < sv.kernels.size() &&
+           i < static_cast<size_t>(sv.gridCountsPinned.numel());
+           ++i) {
+        sv.kernels[i].numElements = std::max<int64_t>(counts[i], 1);
+      }
+    }
+  }
+  const auto demands = state.demandTable.cpu();
+  const auto* demand = demands.data_ptr<int64_t>();
+  for (size_t slot = 0; slot < state.recordedDemand.size(); ++slot) {
+    if (state.groupHasDemand[slot] != 0 && slot < state.hostDemand.size() &&
+        state.hostDemand[slot] >= 0 && demand[slot] != state.hostDemand[slot]) {
+      LOG_EVERY_N(ERROR, 100)
+          << "Device alloc: group slot " << slot << " demanded " << demand[slot]
+          << " bytes, the host computed " << state.hostDemand[slot];
+    }
+    if (state.groupHasDemand[slot] != 0) {
+      state.recordedDemand[slot] =
+          std::max(state.recordedDemand[slot], demand[slot]);
+      if (WaveConfig::get().testShrinkDemands) {
+        state.recordedDemand[slot] = demand[slot] / 2;
+      }
+    }
+  }
+}
+
+// Whether the steps on the device path skip host sizing in this execution:
+// each needs its device grid, made without host counts if it has none yet.
+// A group with no recorded demand gets one from a probe of its setup.
+void beginDeviceAlloc(ExecutionState& state, WaveGraph& waveGraph) {
+  const auto& config = WaveConfig::get();
+  state.deviceAllocActive = false;
+  state.numFetchWaits = 0;
+  state.numCertifyWaits = 0;
+  state.numHostSizedGroups = 0;
+  state.numHostFetches = 0;
+  state.numHostFetchMismatches = 0;
+  state.numDemandProbes = 0;
+  state.numPathLaunches = 0;
+  state.numSetupBatches = 0;
+  state.numSetupsWithoutClocks = 0;
+  state.numPathParamUploads = 0;
+  state.hostDemand.assign(state.groupHostDemand.size(), -1);
+  // Reference checking reads values from the frame and table, which the
+  // path does not fill (spec C22 to come).
+  if (!config.deviceAlloc || !state.tableOnlyActive || config.debugSingleOps ||
+      config.launchPerOp || config.referenceFrame != nullptr) {
+    return;
+  }
+  int32_t numOnPath = 0;
+  for (const auto& node : waveGraph.nodes()) {
+    auto* invocation = node->kernels();
+    if (invocation == nullptr) {
+      continue;
+    }
+    const auto seq = invocation->sequenceNumber();
+    if (seq >= static_cast<int32_t>(state.stepVectors.size())) {
+      continue;
+    }
+    for (size_t step = 0; step < state.stepVectors[seq].size(); ++step) {
+      auto& sv = state.stepVectors[seq][step];
+      if (!sv.deviceAllocStep) {
+        continue;
+      }
+      ++numOnPath;
+      if (sv.program->launches.empty()) {
+        continue;
+      }
+      if (!invocation->prepareCountFreeGrid(sv)) {
+        // The selection keeps steps that cannot get a device grid off the
+        // path; one that still has none here is a bug.
+        DCHECK(false) << "Device alloc step " << seq << "." << step
+                      << " has no device grid";
+        LOG_EVERY_N(ERROR, 100)
+            << "Device alloc: step " << seq << "." << step
+            << " on the path has no device grid ("
+            << (sv.segments.size() > 1         ? "segments"
+                    : sv.deviceGrid == nullptr ? "not packed"
+                                               : "stale")
+            << ", " << sv.kernels.size() << " launches, descriptor "
+            << sv.program->grid.launches.size() << " with "
+            << std::count_if(
+                   sv.program->grid.launches.begin(),
+                   sv.program->grid.launches.end(),
+                   [](const auto& launch) {
+                     return launch.count == GridLaunchDesc::Count::kHost;
+                   })
+            << " host counts, target blocks " << sv.program->grid.targetBlocks
+            << " of " << sv.blockCapacity
+            << "); the execution runs on the host path";
+        return;
+      }
+    }
+  }
+  state.deviceAllocActive = numOnPath > 0;
+  if (!state.deviceAllocActive) {
+    return;
+  }
+  // The symbols and demands change only with the capacities and input sizes.
+  std::vector<int64_t> key(
+      state.symbolCapacities.begin(), state.symbolCapacities.end());
+  key.insert(
+      key.end(),
+      state.inputSymbolValues.begin(),
+      state.inputSymbolValues.end());
+  key.push_back(config.hostSizedGroups);
+  if (key != state.hostSymbolsKey) {
+    state.hostSymbolsKey = std::move(key);
+    state.hostSymbols.clear();
+    for (size_t i = 0; i < state.symbolCapacities.size(); ++i) {
+      state.hostSymbols["c" + std::to_string(i)] = state.symbolCapacities[i];
+    }
+    for (size_t i = 0; i < state.inputSymbolValues.size(); ++i) {
+      state.hostSymbols["i" + std::to_string(i)] = state.inputSymbolValues[i];
+    }
+    state.hostDemandCache.assign(state.groupHostDemand.size(), -1);
+    std::vector<std::string> names;
+    for (size_t slot = 0;
+         config.hostSizedGroups && slot < state.groupHostDemand.size();
+         ++slot) {
+      const auto& expr = state.groupHostDemand.at(slot);
+      if (!expr) {
+        continue;
+      }
+      // A symbol the size check covers has no capacity.
+      names.clear();
+      expr->collectSymbols(names);
+      const bool bounded =
+          std::none_of(names.begin(), names.end(), [&](const auto& name) {
+            auto it = state.hostSymbols.find(name);
+            return it != state.hostSymbols.end() &&
+                it->second == std::numeric_limits<int64_t>::max();
+          });
+      const auto demand = bounded ? expr->evaluate(state.hostSymbols)
+                                  : std::optional<int64_t>();
+      if (demand && *demand >= 0) {
+        state.hostDemandCache.at(slot) = *demand;
+      }
+    }
+  }
+  // A group the host sizes gets at least its demand, so its setup cannot
+  // fail and needs no probe.
+  for (size_t slot = 0; slot < state.hostDemandCache.size(); ++slot) {
+    const auto demand = state.hostDemandCache[slot];
+    if (demand >= 0) {
+      state.hostDemand[slot] = demand;
+      ++state.numHostSizedGroups;
+      state.recordedDemand[slot] = std::max(state.recordedDemand[slot], demand);
+    }
+  }
+}
+
+// The text of the launch of node 'sequenceNumber' whose op code is 'opCode'.
+std::string kernelOpText(
+    const WaveGraph& waveGraph,
+    int32_t sequenceNumber,
+    int32_t opCode) {
+  for (const auto& node : waveGraph.nodes()) {
+    const auto* composite = node->kernels();
+    if (composite == nullptr || composite->sequenceNumber() != sequenceNumber) {
+      continue;
+    }
+    for (const auto& op : composite->ops()) {
+      auto* projectOp = op.projectOp();
+      for (const auto* grid :
+           {&projectOp->grid(),
+            &projectOp->singleBlockGrid(),
+            &projectOp->cgGrid()}) {
+        for (const auto& step : *grid) {
+          for (const auto& launch : step) {
+            if (launch.op != nullptr && launch.op->opCode() == opCode) {
+              return launch.toString();
+            }
+          }
+        }
+      }
+    }
+  }
+  return "unknown op";
+}
+
+// A failure slot the launch's copy back has not written yet.
+constexpr int32_t kSlotUnknown = -2;
+
+// Starts the execution's restart state: no launch logged or certified.
+void beginSetupRestarts(ExecutionState& state) {
+  state.launchLog.clear();
+  state.ordinalEvents.clear();
+  state.certifiedThrough = -1;
+  state.lastFallibleOrdinal = -1;
+  state.fallibleOrdinals.clear();
+  state.restartedOrdinals.clear();
+  state.numRestarts = 0;
+  std::fill(
+      state.deviceGroupStep.begin(),
+      state.deviceGroupStep.end(),
+      std::pair<int32_t, int32_t>{-1, -1});
+  if (state.deviceAllocActive && !state.failureSlots.defined()) {
+    state.failureSlots = at::empty(
+        {2 * 1024}, at::TensorOptions().dtype(at::kInt).pinned_memory(true));
+    std::fill_n(
+        state.failureSlots.data_ptr<int32_t>(),
+        state.failureSlots.numel(),
+        kSlotUnknown);
+  }
+}
+
+// Gives the groups of the step at ordinal 'failed' the memory their setup
+// demanded, clears the failure words, and issues the logged launches from
+// the failed one to the last one issued again (spec S5, C7, C8). The skipped
+// kernels wrote nothing and every free stamped on them is held (C16), so the
+// launches find their inputs as they were. Host bookkeeping is not repeated.
+void recoverFailedSetup(ExecutionState& state, int32_t failed) {
+  const auto [failedNode, failedStep] = state.ordinalSteps.at(failed);
+  TORCH_CHECK(
+      std::find(
+          state.restartedOrdinals.begin(),
+          state.restartedOrdinals.end(),
+          failed) == state.restartedOrdinals.end(),
+      "The setup of step ",
+      failed,
+      " of the execution (node ",
+      failedNode,
+      " step ",
+      failedStep,
+      ") failed again after its groups got the memory they demanded");
+  state.stream->wait();
+  if (state.setupStream != nullptr) {
+    state.setupStream->wait();
+  }
+  syncTorchDefaultStream();
+  const auto demands = state.demandTable.cpu();
+  const auto* demand = demands.data_ptr<int64_t>();
+  const auto* words = state.addressPinned.data_ptr<int64_t>();
+  std::string grown;
+  for (size_t slot = 0; slot < state.deviceGroupStep.size(); ++slot) {
+    if (state.deviceGroupStep[slot] !=
+            std::pair<int32_t, int32_t>{failedNode, failedStep} ||
+        state.groupHasDemand[slot] == 0) {
+      continue;
+    }
+    const auto capacity = words[state.groupCapacityBase + slot];
+    if (demand[slot] <= capacity) {
+      continue;
+    }
+    grown +=
+        fmt::format(" slot {} {} -> {} bytes;", slot, capacity, demand[slot]);
+    regrowDeviceGroup(state, static_cast<int32_t>(slot), demand[slot]);
+  }
+  TORCH_CHECK(
+      !grown.empty(),
+      "The setup of step ",
+      failed,
+      " of the execution (node ",
+      failedNode,
+      " step ",
+      failedStep,
+      ") failed with no group over its capacity");
+  ++state.numRestarts;
+  ++gDeviceAllocRestarts;
+  VLOG(1) << "Device alloc: restart from step " << failedNode << "."
+          << failedStep << " (ordinal " << failed << ") through ordinal "
+          << state.nextStepOrdinal - 1 << ":" << grown;
+  int32_t clean[kNumFailureWords] = {};
+  clean[0] = kNoFailedStep;
+  state.stream->hostToDeviceAsync(
+      state.failureWords.data_ptr<int32_t>(), clean, sizeof(clean));
+  copyAddresses(state, *state.stream);
+  const auto savedOrdinal = state.stepOrdinal;
+  const auto savedBatch = state.activeSetupBatch;
+  state.activeSetupBatch = -1;
+  state.replayingLaunches = true;
+  for (int32_t ordinal = failed; ordinal < state.nextStepOrdinal; ++ordinal) {
+    TORCH_CHECK(
+        static_cast<size_t>(ordinal) < state.launchLog.size() &&
+            state.launchLog[ordinal],
+        "No logged launch for step ",
+        ordinal,
+        " of the execution to restart");
+    // Replay issues logged ordinals again and never grows ordinalEvents, so
+    // it needs no stallReportMutex.
+    auto* events = state.ordinalEvents.at(ordinal);
+    // Completion counters only grow: the launch issued again completes
+    // after the ones issued so far.
+    if (events != nullptr && events->counters != nullptr) {
+      events->ticket = ++state.lastTicket;
+    }
+    const auto [node, step] = state.ordinalSteps.at(ordinal);
+    state.stepVectors.at(node).at(step).setUpInBatch = false;
+    state.stepOrdinal = ordinal;
+    state.launchLog[ordinal]();
+  }
+  state.replayingLaunches = false;
+  // A setup batch also prepared and set up steps not issued yet, over the
+  // groups before the restart: they fill, carve and set up when issued, as a
+  // step outside a batch does.
+  for (auto& steps : state.stepVectors) {
+    for (auto& sv : steps) {
+      if (sv.setUpInBatch) {
+        sv.setUpInBatch = false;
+        sv.residentBase = nullptr;
+        sv.preparedEarly = false;
+      }
+    }
+  }
+  state.stepOrdinal = savedOrdinal;
+  state.activeSetupBatch = savedBatch;
+  state.restartedOrdinals.push_back(failed);
+  // The events were recorded again; a wait on them is not a repeat.
+  state.torchWaitedFor = nullptr;
+  state.waveWaitedFor = nullptr;
+}
+
+// The last ordinal at or before 'ordinal' whose setup can fail, or -1.
+int32_t lastFallibleAt(const ExecutionState& state, int32_t ordinal) {
+  auto it = std::upper_bound(
+      state.fallibleOrdinals.begin(), state.fallibleOrdinals.end(), ordinal);
+  return it == state.fallibleOrdinals.begin() ? -1 : *std::prev(it);
+}
+
+} // namespace
+
+void logLaunch(
+    ExecutionState& state,
+    StepEvents* events,
+    std::function<void()> launch) {
+  const auto ordinal = state.stepOrdinal;
+  std::unique_lock<std::mutex> lock(state.stallReportMutex, std::defer_lock);
+  if (WaveConfig::get().stallReportSeconds > 0) {
+    lock.lock();
+  }
+  if (state.launchLog.size() <= static_cast<size_t>(ordinal)) {
+    state.launchLog.resize(ordinal + 1);
+    state.ordinalEvents.resize(ordinal + 1, nullptr);
+  }
+  // NOLINTNEXTLINE(facebook-hte-ParameterUncheckedArrayBounds)
+  state.launchLog[ordinal] = std::move(launch);
+  state.ordinalEvents[ordinal] = events;
+}
+
+void issueLogged(ExecutionState& state, std::function<void()> issue) {
+  issue();
+  const auto ordinal = state.stepOrdinal;
+  if (!state.deviceAllocActive || ordinal < 0 ||
+      static_cast<size_t>(ordinal) >= state.launchLog.size() ||
+      !state.launchLog[ordinal]) {
+    return;
+  }
+  state.launchLog[ordinal] = [first = std::move(state.launchLog[ordinal]),
+                              issue = std::move(issue)]() {
+    first();
+    issue();
+  };
+}
+
+void copyFailureSlot(
+    ExecutionState& state,
+    facebook::velox::wave::Stream& stream) {
+  if (!state.deviceAllocActive || !state.failureWords.defined() ||
+      !state.failureSlots.defined() || state.stepOrdinal < 0) {
+    return;
+  }
+  const auto ordinal = state.stepOrdinal;
+  if (2 * (static_cast<int64_t>(ordinal) + 1) > state.failureSlots.numel()) {
+    // The copies into the old slots must land before it goes. They were made
+    // on the step stream or the setup stream.
+    state.stream->wait();
+    if (state.setupStream != nullptr) {
+      state.setupStream->wait();
+    }
+    auto grown = at::empty(
+        {4 * (static_cast<int64_t>(ordinal) + 1)},
+        at::TensorOptions().dtype(at::kInt).pinned_memory(true));
+    const auto oldNumel = state.failureSlots.numel();
+    std::memcpy(
+        grown.data_ptr<int32_t>(),
+        state.failureSlots.data_ptr<int32_t>(),
+        oldNumel * sizeof(int32_t));
+    std::fill_n(
+        grown.data_ptr<int32_t>() + oldNumel,
+        grown.numel() - oldNumel,
+        kSlotUnknown);
+    state.failureSlots = std::move(grown);
+  }
+  auto* slot = state.failureSlots.data_ptr<int32_t>() + 2 * ordinal;
+  slot[0] = kSlotUnknown;
+  stream.deviceToHostAsync(
+      slot, state.failureWords.data_ptr<int32_t>(), 2 * sizeof(int32_t));
+}
+
+void checkSetupFailure(ExecutionState& state, int32_t through) {
+  if (!state.deviceAllocActive || through < 0 ||
+      through <= state.certifiedThrough || !state.failureSlots.defined()) {
+    return;
+  }
+  for (;;) {
+    const auto fallible = lastFallibleAt(state, through);
+    if (fallible <= state.certifiedThrough) {
+      state.certifiedThrough = through;
+      return;
+    }
+    const auto* slot = state.failureSlots.data_ptr<int32_t>() + 2 * fallible;
+    // Both words have landed only once the launch is done.
+    if (slot[0] != kNoFailedStep) {
+      TORCH_CHECK(
+          static_cast<size_t>(fallible) < state.ordinalEvents.size() &&
+              state.ordinalEvents[fallible] != nullptr,
+          "No completion events for a fallible step ordinal: ",
+          fallible);
+      state.ordinalEvents[fallible]->waveDone->wait();
+      ++state.numCertifyWaits;
+    }
+    if (slot[0] == kNoFailedStep) {
+      state.certifiedThrough = through;
+      return;
+    }
+    // A kernel error is reported at the end of the execution.
+    if (slot[1] != 0 || slot[0] < 0 || slot[0] > fallible) {
+      return;
+    }
+    recoverFailedSetup(state, slot[0]);
+    TORCH_CHECK(
+        static_cast<size_t>(through) < state.ordinalEvents.size() &&
+            state.ordinalEvents[through] != nullptr,
+        "No completion events for a restarted step ordinal: ",
+        through);
+    state.ordinalEvents[through]->waveDone->wait();
+  }
+}
+
+void syncForSetupFailure(ExecutionState& state) {
+  const auto fallible = state.lastFallibleOrdinal;
+  if (!state.deviceAllocActive || fallible <= state.certifiedThrough ||
+      static_cast<size_t>(fallible) >= state.ordinalEvents.size() ||
+      state.ordinalEvents[fallible] == nullptr) {
+    return;
+  }
+  state.ordinalEvents[fallible]->waveDone->wait();
+  checkSetupFailure(state, fallible);
+}
+
+bool setupCertified(ExecutionState& state, const StepVectors& sv) {
+  const auto ordinal = sv.issueOrdinal;
+  if (!state.deviceAllocActive || ordinal < 0 ||
+      ordinal <= state.certifiedThrough || !state.failureSlots.defined()) {
+    return true;
+  }
+  // The step is done, so the last fallible launch before it has landed its
+  // slot.
+  const auto fallible = lastFallibleAt(state, ordinal);
+  if (fallible <= state.certifiedThrough ||
+      state.failureSlots.data_ptr<int32_t>()[2 * fallible] == kNoFailedStep) {
+    state.certifiedThrough = ordinal;
+    return true;
+  }
+  return false;
+}
+
+namespace {
+
+// Reads the failure words at the end of the execution. Returns the error of a
+// kernel that hit a bad operand, naming its step, op and line (spec S6, C20),
+// or an empty string. The words are reset, so the compiled graph stays usable
+// for the next execution.
+std::string checkFailureWords(
+    ExecutionState& state,
+    const WaveGraph& waveGraph) {
+  if (!state.failureWords.defined() || state.nextStepOrdinal == 0) {
+    return {};
+  }
+  if (!state.failurePinned.defined()) {
+    state.failurePinned = at::empty(
+        {kNumFailureWords},
+        at::TensorOptions().dtype(at::kInt).pinned_memory(true));
+  }
+  auto* words = state.failurePinned.data_ptr<int32_t>();
+  state.stream->deviceToHostAsync(
+      words,
+      state.failureWords.data_ptr<int32_t>(),
+      kNumFailureWords * sizeof(int32_t));
+  state.stream->wait();
+  if (words[0] == kNoFailedStep ||
+      (state.failureWordsPreset && words[1] == 0)) {
+    return {};
+  }
+  const std::vector<int32_t> seen(words, words + kNumFailureWords);
+  int32_t clean[kNumFailureWords] = {};
+  clean[0] = kNoFailedStep;
+  state.stream->hostToDeviceAsync(
+      state.failureWords.data_ptr<int32_t>(), clean, sizeof(clean));
+  state.stream->wait();
+  if (seen[1] != 0) {
+    const auto ordinal = seen[2];
+    const auto [sequenceNumber, stepIdx] =
+        ordinal >= 0 && static_cast<size_t>(ordinal) < state.ordinalSteps.size()
+        ? state.ordinalSteps[ordinal]
+        : std::pair<int32_t, int32_t>{-1, -1};
+    return c10::str(
+        "Wave kernel error in node ",
+        sequenceNumber,
+        " step ",
+        stepIdx,
+        " (step ",
+        ordinal,
+        " of the execution), op code ",
+        seen[3],
+        ", line ",
+        seen[4],
+        ": ",
+        kernelOpText(waveGraph, sequenceNumber, seen[3]),
+        ". A bad operand, such as an index out of range; the later steps did "
+        "not run. Run with stats for the values.");
+  }
+  // The groups whose demand exceeds their capacity.
+  std::string groups;
+  if (state.demandTable.defined()) {
+    const auto demands = state.demandTable.cpu();
+    const auto* demand = demands.data_ptr<int64_t>();
+    const auto* addresses = state.addressPinned.data_ptr<int64_t>();
+    for (size_t slot = 0; slot < state.groupHasDemand.size(); ++slot) {
+      const auto capacity = addresses[state.groupCapacityBase + slot];
+      if (state.groupHasDemand[slot] != 0 && demand[slot] > capacity) {
+        groups += fmt::format(
+            " group slot {}: demand {}, capacity {}, recorded {}; members by "
+            "the setup's dims:{};",
+            slot,
+            demand[slot],
+            capacity,
+            slot < state.recordedDemand.size() ? state.recordedDemand[slot]
+                                               : -1,
+            slot < state.groupSlotText.size() ? state.groupSlotText[slot] : "");
+      }
+    }
+  }
+  const auto failed = seen[0];
+  const auto [failedNode, failedStep] =
+      failed >= 0 && static_cast<size_t>(failed) < state.ordinalSteps.size()
+      ? state.ordinalSteps[failed]
+      : std::pair<int32_t, int32_t>{-1, -1};
+  TORCH_CHECK(
+      false,
+      "Step ",
+      failed,
+      " of the execution (node ",
+      failedNode,
+      " step ",
+      failedStep,
+      failedNode >= 0 &&
+              state.stepVectors[failedNode][failedStep].deviceAllocStep &&
+              state.deviceAllocActive
+          ? ", on the device path"
+          : "",
+      ") needs more memory than its allocation group was given; restarting "
+      "from the failed step is not implemented yet.",
+      groups);
+}
+
+// Starts the execution's step numbering. The failure words are written only
+// when they are created or a test presets them: no step fails otherwise.
+void beginFailureWords(ExecutionState& state) {
+  state.nextStepOrdinal = 0;
+  state.stepOrdinal = 0;
+  state.ordinalSteps.clear();
+  const int32_t preset = WaveConfig::get().testFailedStep;
+  if (state.failureWords.defined() && preset < 0 && !state.failureWordsPreset) {
+    return;
+  }
+  int32_t words[kNumFailureWords] = {};
+  words[0] = preset >= 0 ? preset : kNoFailedStep;
+  if (!state.failureWords.defined()) {
+    state.failureWords = at::empty(
+        {kNumFailureWords},
+        at::TensorOptions().dtype(at::kInt).device(at::kCUDA));
+  }
+  state.stream->hostToDeviceAsync(
+      state.failureWords.data_ptr<int32_t>(), words, sizeof(words));
+  state.stream->wait();
+  state.failureWordsPreset = preset >= 0;
+}
+
+} // namespace
+
+bool WaveGraphExecutor::executeWave(
     nativert::ExecutionFrame& frame,
     WaveGraph& waveGraph) {
   // Ensure the thread's CUDA device is set for tensor allocation.
@@ -1540,10 +2701,14 @@ void WaveGraphExecutor::executeWave(
   // Verify the assumption here and fail loudly rather than produce silently
   // wrong results.
   if (WaveConfig::get().inputContiguous) {
-    for (const auto* value : graph_.values()) {
-      if (value == nullptr || value->producer() != nullptr) {
-        continue;
+    folly::call_once(producerlessOnce_, [&] {
+      for (const auto* value : graph_.values()) {
+        if (value != nullptr && value->producer() == nullptr) {
+          producerlessValues_.push_back(value);
+        }
       }
+    });
+    for (const auto* value : producerlessValues_) {
       const auto& iv = frame.getIValue(value->id());
       if (iv.isTensor()) {
         const auto& tensor = iv.toTensor();
@@ -1562,12 +2727,21 @@ void WaveGraphExecutor::executeWave(
   auto* g = globals();
 
   // Get a reusable ExecutionState from the pool.
-  auto statePtr = waveGraph.getState();
+  auto* deviceSymbols =
+      WaveConfig::get().deviceSymbols ? waveGraph.deviceSymbols() : nullptr;
+  auto statePtr = waveGraph.getState(
+      deviceSymbols != nullptr && deviceSymbols->ready() &&
+          !WaveConfig::get().debugSingleOps,
+      deviceSymbols != nullptr ? deviceSymbols->generation() : 0);
   auto& state = *statePtr;
   state.launchDebugInfos.clear();
+  state.blockClocks.fill = kBlockClockHeaderWords;
   SCOPE_EXIT {
     if (statePtr->stream) {
       statePtr->streamPool->put(std::move(statePtr->stream));
+    }
+    if (statePtr->setupStream) {
+      statePtr->streamPool->put(std::move(statePtr->setupStream));
     }
     waveGraph.returnState(std::move(statePtr));
   };
@@ -1578,7 +2752,6 @@ void WaveGraphExecutor::executeWave(
   if (state.lastFrameGeneration != frameGeneration_) {
     for (auto& steps : state.stepVectors) {
       for (auto& sv : steps) {
-        sv.hasLaunchCache = false;
         for (auto& data : sv.kernels) {
           data.tensorsInFrame.clear();
           data.tensorOffsets.clear();
@@ -1609,6 +2782,7 @@ void WaveGraphExecutor::executeWave(
   // allocator is free to hand this run's first outputs. A blocking wave stream
   // used to cover both implicitly.
   waitForTorchStream(*state.stream);
+  jitterBlockClocks(state);
   state.kernelMap = &kernelMap_;
   state.waveGraph = &waveGraph;
   state.standaloneIndices = &waveGraph.standaloneIndices();
@@ -1622,6 +2796,87 @@ void WaveGraphExecutor::executeWave(
   state.traceState.traced.clear();
   state.verifiedIds.clear();
 
+  // The tensor table starts each execution empty, then takes the graph inputs
+  // and weights, which enter the frame before the interpreter runs.
+  setCurrentExecutionState(&state);
+  state.tableActive = true;
+  ++state.tableGeneration;
+  ensureTableSize(state, waveGraph.graph()->numValues());
+  state.valueTable.generation = state.tableGeneration;
+  if (state.tableRoots.empty()) {
+    for (const auto& [id, value] : waveGraph.idToValue()) {
+      auto* producer = value->producer();
+      if (producer == nullptr || producer == waveGraph.graph()->inputNode()) {
+        state.tableRoots.push_back(id);
+      }
+    }
+  }
+  for (auto id : state.tableRoots) {
+    publishFromFrame(frame, id);
+  }
+  if (WaveConfig::get().checkSizeExprs &&
+      waveGraph.deviceSymbols() != nullptr) {
+    waveGraph.deviceSymbols()->reportSizeExprs(state.sizeExprSymbols);
+  }
+  if (WaveConfig::get().deviceSizeCheck &&
+      waveGraph.deviceSymbols() != nullptr) {
+    waveGraph.deviceSymbols()->reportSizeChecks(state);
+  }
+  if (!state.bound) {
+    bindGraph(state, waveGraph);
+  }
+  if (WaveConfig::get().deviceSizeCheck &&
+      waveGraph.deviceSymbols() != nullptr) {
+    waveGraph.deviceSymbols()->writeInputSymbols(frame, state);
+  }
+  state.tableOnlyActive = !WaveConfig::get().debugSingleOps;
+  if (state.deviceSymbolsMode) {
+    deviceSymbols->beginExecution(state);
+  }
+  state.sizeExprSymbols.clear();
+  beginGroupArena(state);
+  if (state.groupArena != nullptr) {
+    poisonGroupBytes(state.groupArena->buffer);
+  }
+  beginFailureWords(state);
+  beginDeviceAlloc(state, waveGraph);
+  beginSetupRestarts(state);
+  std::atomic<bool> executionDone{false};
+  std::thread stallWatchdog;
+  if (WaveConfig::get().stallReportSeconds > 0) {
+    stallWatchdog = std::thread([&]() {
+      const auto deadline = std::chrono::steady_clock::now() +
+          std::chrono::seconds(WaveConfig::get().stallReportSeconds);
+      while (!executionDone && std::chrono::steady_clock::now() < deadline) {
+        // NOLINTNEXTLINE(facebook-hte-BadCall-sleep_for)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+      if (!executionDone) {
+        // Debug only. The lock orders this with the growth of ordinalEvents
+        // and launchLog. The step vectors are read unlocked: past the
+        // deadline the execution thread is blocked on the stalled step.
+        std::lock_guard<std::mutex> lock(state.stallReportMutex);
+        reportStalledSteps(state);
+      }
+    });
+  }
+  SCOPE_EXIT {
+    executionDone = true;
+    if (stallWatchdog.joinable()) {
+      stallWatchdog.join();
+    }
+  };
+  SCOPE_EXIT {
+    // Values never released -- nothing read them last in a node -- still hold
+    // their allocations. Every stream has been drained by now on the normal
+    // path.
+    releaseAllAllocations(state);
+    endGroupArena(state);
+    state.tableOnlyActive = false;
+    state.tableActive = false;
+    setCurrentExecutionState(nullptr);
+  };
+
   // Per-step GPU timeline events. releaseStepEvents pools them on the normal
   // path, after the final stream syncs, so none is recycled while still
   // pending. This guard is the exception path: those syncs may not have run, so
@@ -1632,8 +2887,10 @@ void WaveGraphExecutor::executeWave(
   state.timelineBase.reset();
   state.lastWaveDone = nullptr;
   state.lastStandaloneDone = nullptr;
+  state.torchWaitedFor = nullptr;
+  state.waveWaitedFor = nullptr;
   state.syncedCursor = 0;
-  state.returnedAtStep.clear();
+  state.clearReturned();
   state.executedSteps = 0;
   state.pendingReturns.clear();
   SCOPE_EXIT {
@@ -1641,8 +2898,10 @@ void WaveGraphExecutor::executeWave(
     state.timelineBase.reset();
     state.lastWaveDone = nullptr;
     state.lastStandaloneDone = nullptr;
+    state.torchWaitedFor = nullptr;
+    state.waveWaitedFor = nullptr;
     state.syncedCursor = 0;
-    state.returnedAtStep.clear();
+    state.clearReturned();
     state.executedSteps = 0;
     // Exception path only: on the normal path everything has been parsed
     // below. Dropping an entry here is safe -- the frame is abandoned with the
@@ -1666,6 +2925,8 @@ void WaveGraphExecutor::executeWave(
   // only this run's transient high-water mark.
   if (WaveConfig::get().trace & WaveConfig::kTiming) {
     resetPeakAllocatedBytes();
+    state.startAllocatedBytes = currentAllocatedBytes();
+    state.allocCallsAtStart = threadAllocCalls();
   }
 
   // Reset per-step lifecycle stages (step vectors are pooled across runs) so
@@ -1673,6 +2934,8 @@ void WaveGraphExecutor::executeWave(
   state.numLastUseEarly = 0;
   state.numLastUseAtNodeEnd = 0;
   state.numDeferredReturns = 0;
+  state.numReturnWaits = 0;
+  state.returnWaitUs = 0;
   state.deferredStepSpan = 0;
   state.runAheadSum = 0;
   state.runAheadSamples = 0;
@@ -1681,29 +2944,9 @@ void WaveGraphExecutor::executeWave(
   state.delayedFreeBytes = 0;
   state.numMemoryStalls = 0;
   state.maxDelayedFreeSeen = 0;
-  state.numDeferredOps = 0;
-  state.numDeferredSteps = 0;
-  state.numGridRedos = 0;
   state.freeUs = 0;
-  // donatableBytes is deliberately not reset: the pool outlives the execution,
-  // so the byte accounting has to stay attached to what it actually holds.
-  state.donationHits = 0;
-  state.donationMisses = 0;
-  state.donationEvictions = 0;
-  state.donationUs = 0;
   state.freedValueIds.clear();
   state.releasedAtStep.clear();
-  // Runs after the closing stream syncs on the normal path, and on any throw.
-  // The pool is kept across executions -- the next run of this graph allocates
-  // the same shapes, so a warm pool is where the hit rate comes from -- but it
-  // is trimmed to the ceiling here so the memory it holds between runs stays
-  // bounded. Whatever survives is released when the ExecutionState dies.
-  SCOPE_EXIT {
-    const auto cap = WaveConfig::get().donationCarryBytes;
-    if (cap >= 0) {
-      evictDonatable(state, cap);
-    }
-  };
   if (WaveConfig::get().freeIntermediates) {
     for (auto& steps : state.stepVectors) {
       for (auto& sv : steps) {
@@ -1720,6 +2963,21 @@ void WaveGraphExecutor::executeWave(
   // The last steps' transfers may still be outstanding under
   // WaveConfig::deferD2h. Everything below reads the frame, so parse them now.
   resolveAllPendingReturns(state);
+  if (state.deviceAllocActive) {
+    syncForSetupFailure(state);
+    fetchGraphOutputs(state);
+  }
+  const auto kernelError = checkFailureWords(state, waveGraph);
+  if (WaveConfig::get().checkDemands) {
+    checkDemands(state);
+  }
+  if (WaveConfig::get().deviceAlloc && kernelError.empty()) {
+    recordDemands(state);
+  }
+  bool symbolsFit = true;
+  if (deviceSymbols != nullptr) {
+    symbolsFit = deviceSymbols->endExecution(state);
+  }
 
   // Sanity check (replaces the former deferred-standalone retry pass): every
   // standalone must have executed in place during the composite passes above.
@@ -1834,19 +3092,78 @@ void WaveGraphExecutor::executeWave(
       // high-water mark (reset at the start of the run above), so it captures
       // transient intra-step peaks rather than just the per-step samples.
       threadInfo.peakBytes = peakAllocatedBytes();
+      threadInfo.startBytes = state.startAllocatedBytes;
+      threadInfo.allocCalls = threadAllocCalls() - state.allocCallsAtStart;
       threadInfo.perfReport = makePerfReport(state, wallUs);
+    }
+    // Print the report on the same thread that produced it (avoids relying on a
+    // cross-thread thread_local read). Env-guarded so it does not perturb
+    // executor_test, which retrieves waveThreadInfo().perfReport itself.
+    if (std::getenv("TW_PRINT_PERF")) {
+      // The counters, not the whole report: it is tens of kilobytes and every
+      // execution produces one, so logging them all would cost more than the
+      // run being measured.
+      LOG(ERROR) << "[TW_PRINT_PERF] trace=" << WaveConfig::get().trace
+                 << " override="
+                 << (torch::wave::waveConfigOverride() != nullptr)
+                 << " perfReport.size=" << threadInfo.perfReport.size()
+                 << " runAheadMean="
+                 << (threadInfo.runAheadSamples > 0
+                         ? static_cast<double>(threadInfo.runAheadSum) /
+                             threadInfo.runAheadSamples
+                         : 0.0)
+                 << " runAheadMax=" << threadInfo.runAheadMax
+                 << " drainedStarts=" << threadInfo.numDrainedStarts << "/"
+                 << threadInfo.runAheadSamples
+                 << " peakBytes=" << threadInfo.peakBytes;
+    }
+    if (!kernelError.empty()) {
+      threadInfo.errors = kernelError + "\n" + threadInfo.errors;
     }
     if (WaveConfig::get().throwOnError && !threadInfo.errors.empty()) {
       TORCH_CHECK(false, "Wave kernel error:\n", threadInfo.errors);
     }
   }
+  TORCH_CHECK(
+      kernelError.empty() || !WaveConfig::get().throwOnError, kernelError);
   // Both streams have been waited on and collectDebugInfo has read the elapsed
   // times, so the events can go back to their pools for the next run.
   releaseStepEvents(state);
+  return symbolsFit;
 }
 
 const WaveThreadInfo& waveThreadInfo() {
   return threadInfo;
+}
+
+const int64_t* launchClocks(const WaveThreadInfo& info, size_t launch) {
+  const auto& data = info.launches.at(launch);
+  return info.clocks != nullptr && data.clockOffset >= 0
+      ? info.clocks + data.clockOffset
+      : nullptr;
+}
+
+std::vector<std::vector<BlockDebugInfo>> blockDebugInfos() {
+  std::vector<std::vector<BlockDebugInfo>> result(threadInfo.launches.size());
+  for (size_t i = 0; i < threadInfo.launches.size(); ++i) {
+    const auto& launch = threadInfo.launches[i];
+    auto& blocks = result[i];
+    blocks.resize(std::max(launch.numBlocks, 0));
+    const auto* clocks = launchClocks(threadInfo, i);
+    for (int32_t b = 0; b < launch.numBlocks; ++b) {
+      auto& block = blocks[b];
+      if (clocks != nullptr) {
+        block.clocks = clocks[b];
+        block.barrierClocks = clocks[launch.numBlocks + b];
+      }
+      if (threadInfo.errorCount != 0 && launch.pinnedInfo != nullptr) {
+        block.info = launch.pinnedInfo[b];
+      } else if (launch.pinnedBlocks != nullptr) {
+        block.info.op = launch.pinnedBlocks[b].op;
+      }
+    }
+  }
+  return result;
 }
 
 bool allocTraceEnabled() {
@@ -1943,14 +3260,240 @@ void computeGpuTimeline(ExecutionState& state) {
 
 } // namespace
 
+namespace {
+
+// Copies the execution's clock buffer to its pinned copy in one transfer, and
+// the DebugInfos of every launch only when a block recorded an error, after
+// which the error count starts again from 0. Synchronous: the streams the
+// kernels ran on have been waited for, and the next execution overwrites both.
+void readBackBlockClocks(ExecutionState& state) {
+  auto& buffer = state.blockClocks;
+  if (buffer.device == nullptr) {
+    return;
+  }
+  auto stream = state.streamPool->get();
+  stream->deviceToHostAsync(
+      buffer.pinned->as<int64_t>(),
+      buffer.device->as<int64_t>(),
+      buffer.fill * static_cast<int64_t>(sizeof(int64_t)));
+  stream->wait();
+  if (buffer.pinned->as<int64_t>()[0] != 0) {
+    for (const auto& info : state.launchDebugInfos) {
+      if (info.pinnedInfo != nullptr && info.numBlocks > 0) {
+        stream->deviceToHostAsync(
+            info.pinnedInfo,
+            info.deviceInfo,
+            info.numBlocks * sizeof(DebugInfo));
+      }
+    }
+    stream->memset(buffer.device->as<int64_t>(), 0, sizeof(int64_t));
+    stream->wait();
+  }
+  state.streamPool->put(std::move(stream));
+}
+
+// Records how many thread-block clocks one unit of the step's modelled cost
+// bought, so the next execution of the same step can express a minimum block
+// size in microseconds rather than in cost units. Total block time over total
+// modelled work: both scale with the step's size, so the ratio survives a
+// change of batch.
+void recordStepClockRate(
+    ExecutionState& state,
+    const LaunchDebugInfo& info,
+    const int64_t* blockClocks) {
+  if (blockClocks == nullptr || info.numBlocks <= 0 ||
+      info.sequenceNumber < 0 ||
+      info.sequenceNumber >= static_cast<int32_t>(state.stepVectors.size())) {
+    return;
+  }
+  auto& steps = state.stepVectors.at(info.sequenceNumber);
+  if (info.stepIdx < 0 || info.stepIdx >= static_cast<int32_t>(steps.size())) {
+    return;
+  }
+  auto& sv = steps.at(info.stepIdx);
+  double totalCost = 0;
+  for (auto cost : sv.costs) {
+    totalCost += cost;
+  }
+  if (totalCost <= 0) {
+    return;
+  }
+  int64_t totalClocks = 0;
+  int64_t maxClocks = 0;
+  for (int32_t block = 0; block < info.numBlocks; ++block) {
+    const auto clocks = blockClocks[block];
+    totalClocks += clocks;
+    maxClocks = std::max(maxClocks, clocks);
+  }
+  if (totalClocks > 0) {
+    sv.clocksPerCost = static_cast<double>(totalClocks) / totalCost;
+  }
+  // Same figure the balance line prints: mean block clocks over the slowest.
+  if (maxClocks > 0) {
+    sv.measuredUtil = static_cast<double>(totalClocks) /
+        (static_cast<double>(maxClocks) * info.numBlocks);
+    sv.measuredBlocks = info.numBlocks;
+    sv.measuredMaxClocks = maxClocks;
+  }
+  // A split step runs its launches one after another, so its makespan is the
+  // sum of each launch's slowest block.
+  int64_t makespan = 0;
+  int32_t covered = 0;
+  for (const auto& segment : sv.segments) {
+    int64_t segmentMax = 0;
+    for (int32_t b = segment.firstBlock;
+         b < segment.firstBlock + segment.numBlocks && b < info.numBlocks;
+         ++b) {
+      segmentMax = std::max(segmentMax, blockClocks[b]);
+    }
+    makespan += segmentMax;
+    covered += segment.numBlocks;
+  }
+  if (sv.segments.size() <= 1 || covered != info.numBlocks) {
+    sv.unsplitMakespanClocks = maxClocks;
+    sv.measureUnsplit = false;
+  } else if (sv.unsplitMakespanClocks == 0) {
+    sv.measureUnsplit = true;
+  } else {
+    const double savedUs =
+        static_cast<double>(sv.unsplitMakespanClocks - makespan) *
+        kNsPerBlockClock / 1000.0;
+    if (savedUs < WaveConfig::get().launchSplitMinUs) {
+      sv.splitRejected = true;
+    }
+  }
+}
+
+} // namespace
+
+void setWaveTrace(int32_t trace) {
+  WaveConfig::get().trace = trace;
+}
+
+int32_t getWaveTrace() {
+  return WaveConfig::get().trace;
+}
+
+void setFreeIntermediates(bool on) {
+  WaveConfig::get().freeIntermediates = on;
+}
+
+void setAutoAdjustCost(bool on) {
+  WaveConfig::get().autoAdjustCost = on;
+}
+
+void setIsCg(bool on) {
+  WaveConfig::get().isCg = on;
+}
+
+void setTwMad(bool on) {
+  WaveConfig::get().twMad = on;
+}
+
+void setPackInputs(bool on) {
+  WaveConfig::get().packInputs = on;
+}
+
+void setTwFusedMad(bool on) {
+  WaveConfig::get().twFusedMad = on;
+}
+
+void setMadChains(bool on) {
+  WaveConfig::get().madChains = on;
+}
+
+void setSinglePassSelect(bool on) {
+  WaveConfig::get().singlePassSelect = on;
+}
+
+void setFoldSharedChains(bool on) {
+  WaveConfig::get().foldSharedChains = on;
+}
+
+void setOrderBlocksByCost(bool on) {
+  WaveConfig::get().orderBlocksByCost = on;
+}
+
+void setPartitionLaunches(bool on) {
+  WaveConfig::get().partitionLaunches = on;
+}
+
+void setMaxLaunchWaves(int32_t waves) {
+  WaveConfig::get().maxLaunchWaves = waves;
+}
+
+void setLaunchSkewThreshold(double skew) {
+  WaveConfig::get().launchSkewThreshold = static_cast<float>(skew);
+}
+
+void setMinBlockUs(double us) {
+  WaveConfig::get().minBlockUs = static_cast<float>(us);
+}
+
+void setKernelCacheDir(const std::string& dir) {
+  WaveConfig::get().kernelCacheDir = dir;
+}
+
+void setAllStandalone(bool on) {
+  WaveConfig::get().allStandalone = on;
+}
+
+void setBlockSize(int32_t blockSize) {
+  WaveConfig::get().blockSize = blockSize;
+}
+
+void setNumSms(int32_t numSms) {
+  WaveConfig::get().numSms = numSms;
+}
+
+void setEnableReuse(bool on) {
+  WaveConfig::get().enableReuse = on;
+}
+
+void setElideClones(bool on) {
+  WaveConfig::get().elideClones = on;
+}
+
+void setStepLastUse(bool on) {
+  WaveConfig::get().stepLastUse = on;
+}
+
+void setSyncEachStep(bool on) {
+  WaveConfig::get().syncEachStep = on;
+}
+
+void setDeferD2h(bool on) {
+  WaveConfig::get().deferD2h = on;
+}
+
+void setRunAhead(bool on) {
+  WaveConfig::get().runAhead = on;
+}
+
+void setMaxDelayedFree(int64_t bytes) {
+  WaveConfig::get().maxDelayedFree = bytes;
+}
+
+void setDuplicateMetadata(bool on) {
+  WaveConfig::get().duplicateMetadata = on;
+}
+
+void setPerOpStandaloneTiming(bool on) {
+  WaveConfig::get().perOpStandaloneTiming = on;
+}
+
 void WaveGraphExecutor::collectDebugInfo(ExecutionState& state) {
   auto& infos = state.launchDebugInfos;
-  threadInfo.debugInfo.clear();
+  threadInfo.launches = infos;
+  threadInfo.clocks = nullptr;
+  threadInfo.errorCount = 0;
   threadInfo.launchMeta.clear();
   threadInfo.gpuIdleUs = 0;
   threadInfo.numLastUseEarly = state.numLastUseEarly;
   threadInfo.numLastUseAtNodeEnd = state.numLastUseAtNodeEnd;
   threadInfo.numDeferredReturns = state.numDeferredReturns;
+  threadInfo.numReturnWaits = state.numReturnWaits;
+  threadInfo.returnWaitUs = state.returnWaitUs;
   threadInfo.deferredStepSpan = state.deferredStepSpan;
   threadInfo.runAheadSum = state.runAheadSum;
   threadInfo.runAheadSamples = state.runAheadSamples;
@@ -1958,39 +3501,24 @@ void WaveGraphExecutor::collectDebugInfo(ExecutionState& state) {
   threadInfo.numDrainedStarts = state.numDrainedStarts;
   threadInfo.numMemoryStalls = state.numMemoryStalls;
   threadInfo.maxDelayedFreeSeen = state.maxDelayedFreeSeen;
-  threadInfo.numDeferredOps = state.numDeferredOps;
-  threadInfo.numDeferredSteps = state.numDeferredSteps;
-  threadInfo.numGridRedos = state.numGridRedos;
   threadInfo.freeUs = state.freeUs;
-  threadInfo.donationHits = state.donationHits;
-  threadInfo.donationMisses = state.donationMisses;
-  threadInfo.donationEvictions = state.donationEvictions;
-  threadInfo.donationUs = state.donationUs;
   if (WaveConfig::get().trace & WaveConfig::kTiming) {
     computeGpuTimeline(state);
   }
   if (infos.empty()) {
     return;
   }
-  auto stream = state.streamPool->get();
-  for (auto& info : infos) {
-    if (info.pinnedInfo && info.numBlocks > 0) {
-      stream->deviceToHostAsync(
-          info.pinnedInfo, info.deviceInfo, info.numBlocks * sizeof(DebugInfo));
-    }
-  }
-  stream->wait();
-  state.streamPool->put(std::move(stream));
+  readBackBlockClocks(state);
+  threadInfo.clocks = state.blockClocks.pinned != nullptr
+      ? state.blockClocks.pinned->as<int64_t>()
+      : nullptr;
+  threadInfo.errorCount =
+      threadInfo.clocks != nullptr ? threadInfo.clocks[0] : 0;
 
-  threadInfo.debugInfo.reserve(infos.size());
   threadInfo.launchMeta.reserve(infos.size());
-  for (auto& info : infos) {
-    if (info.pinnedInfo && info.numBlocks > 0) {
-      threadInfo.debugInfo.emplace_back(
-          info.pinnedInfo, info.pinnedInfo + info.numBlocks);
-    } else {
-      threadInfo.debugInfo.emplace_back();
-    }
+  for (size_t i = 0; i < infos.size(); ++i) {
+    const auto& info = infos[i];
+    recordStepClockRate(state, info, launchClocks(threadInfo, i));
     LaunchMeta meta;
     meta.sequenceNumber = info.sequenceNumber;
     meta.stepIdx = info.stepIdx;
@@ -2003,7 +3531,9 @@ void WaveGraphExecutor::collectDebugInfo(ExecutionState& state) {
         meta.gridUs = sv.gridUs;
         meta.allocUs = sv.allocUs;
         meta.allocCallUs = sv.allocCallUs;
+        meta.setup = sv.setup;
         meta.fillUs = sv.fillUs;
+        meta.blockInfoUs = sv.blockInfoUs;
         meta.kernelUs = sv.kernelUs;
         meta.standaloneUs = sv.standaloneUs;
         meta.shortcutUs = sv.shortcutUs;
@@ -2029,6 +3559,8 @@ void WaveGraphExecutor::collectDebugInfo(ExecutionState& state) {
         meta.numFused = static_cast<int32_t>(sv.kernels.size());
         meta.numStandalone = static_cast<int32_t>(sv.standalones.size());
         meta.numShortcut = static_cast<int32_t>(sv.shortcutStandalones.size());
+        meta.gridStats = sv.gridStats;
+        meta.segments = sv.segments;
       }
     }
     threadInfo.launchMeta.push_back(std::move(meta));
@@ -2085,30 +3617,35 @@ void WaveGraphExecutor::adjustCosts(ExecutionState& state) {
       continue;
     }
     auto& sv = state.stepVectors[seq][step];
-    if (sv.kernels.empty() || mi >= info.debugInfo.size() ||
-        info.debugInfo[mi].empty()) {
+    // The device updates its own multipliers.
+    if (sv.onDeviceGrid || sv.kernels.empty() || mi >= info.launches.size() ||
+        info.launches[mi].numBlocks <= 0) {
       continue;
     }
-    const auto& debugBlocks = info.debugInfo[mi];
+    const auto* blockClocks = launchClocks(info, mi);
+    if (blockClocks == nullptr) {
+      continue;
+    }
+    const auto numBlocks = static_cast<size_t>(info.launches[mi].numBlocks);
 
-    // Sum clocks per launch using block position, not opcode matching.
-    // Block 0..numBlocksPerLaunch[0]-1 belong to launch 0, etc.
-    std::vector<int64_t> launchClocks(sv.kernels.size(), 0);
-    int32_t blockStart = 0;
-    for (size_t li = 0; li < sv.kernels.size(); ++li) {
-      int32_t nBlocks =
-          li < sv.numBlocksPerLaunch.size() ? sv.numBlocksPerLaunch.at(li) : 0;
-      for (int32_t b = 0; b < nBlocks; ++b) {
-        auto idx = blockStart + b;
-        if (idx < static_cast<int32_t>(debugBlocks.size())) {
-          launchClocks[li] += debugBlocks[idx].clocks;
-        }
+    // Sum clocks per launch through launchIndices rather than opcode matching.
+    // The blocks of one launch are not necessarily a contiguous run: the emit
+    // order follows projected latency, and a partitioned step splits an op
+    // across launches.
+    const bool countWait = WaveConfig::get().costCountsBarrierWait;
+    std::vector<int64_t> clocksPerLaunch(sv.kernels.size(), 0);
+    for (size_t b = 0; b < numBlocks && b < sv.launchIndices.size(); ++b) {
+      const auto launchIdx = sv.launchIndices[b];
+      if (launchIdx >= 0 &&
+          launchIdx < static_cast<int32_t>(clocksPerLaunch.size())) {
+        clocksPerLaunch[launchIdx] += countWait
+            ? blockClocks[b]
+            : blockClocks[b] - blockClocks[numBlocks + b];
       }
-      blockStart += nBlocks;
     }
 
     int64_t totalActualClocks = 0;
-    for (auto c : launchClocks) {
+    for (auto c : clocksPerLaunch) {
       totalActualClocks += c;
     }
     if (totalActualClocks == 0) {
@@ -2127,7 +3664,7 @@ void WaveGraphExecutor::adjustCosts(ExecutionState& state) {
 
     bool redoGrid = false;
     for (size_t i = 0; i < sv.kernels.size(); ++i) {
-      float actualFraction = static_cast<float>(launchClocks[i]) /
+      float actualFraction = static_cast<float>(clocksPerLaunch[i]) /
           static_cast<float>(totalActualClocks);
       float expectedFraction =
           i < sv.costs.size() ? sv.costs[i] / totalExpectedCost : 0;
@@ -2183,6 +3720,7 @@ std::string WaveGraphExecutor::makePerfReport(
     ExecutionState& state,
     int64_t wallUs) const {
   const auto& info = waveThreadInfo();
+  const auto launchBlocks = blockDebugInfos();
   std::stringstream ss;
 
   // Compute total input size from user inputs.
@@ -2223,6 +3761,50 @@ std::string WaveGraphExecutor::makePerfReport(
   }
 
   ss << "=== Performance Report ===\n";
+  if (WaveConfig::get().deviceAlloc) {
+    // Host interpretation time on and off the device path, and the steps off
+    // it that take the most, with why each is off.
+    int64_t pathUs = 0;
+    int64_t offUs = 0;
+    int32_t numPath = 0;
+    std::vector<std::tuple<int64_t, int32_t, int32_t>> off;
+    for (const auto& m : info.launchMeta) {
+      const auto us = m.gatherUs + m.gridUs + m.allocUs + m.fillUs;
+      if (m.sequenceNumber < 0 ||
+          static_cast<size_t>(m.sequenceNumber) >= state.stepVectors.size() ||
+          static_cast<size_t>(m.stepIdx) >=
+              state.stepVectors[m.sequenceNumber].size()) {
+        continue;
+      }
+      if (state.deviceAllocActive &&
+          state.stepVectors.at(m.sequenceNumber)
+              .at(m.stepIdx)
+              .deviceAllocStep) {
+        pathUs += us;
+        ++numPath;
+      } else {
+        offUs += us;
+        off.emplace_back(us, m.sequenceNumber, m.stepIdx);
+      }
+    }
+    std::sort(off.rbegin(), off.rend());
+    ss << fmt::format(
+        "Device alloc: host interpretation {} us on the path ({} steps), {} us off it ({} steps); costliest off the path:",
+        pathUs,
+        numPath,
+        offUs,
+        off.size());
+    for (size_t i = 0; i < off.size() && i < 12; ++i) {
+      const auto& [us, node, step] = off.at(i);
+      ss << fmt::format(
+          " {}.{} {} us ({});",
+          node,
+          step,
+          us,
+          state.stepVectors.at(node).at(step).offPathReason);
+    }
+    ss << "\n";
+  }
   if (refChecking) {
     ss << "WARNING reference frame checking is on.\n";
   }
@@ -2242,7 +3824,11 @@ std::string WaveGraphExecutor::makePerfReport(
         static_cast<double>(totalDataBytes) / 1e6);
   }
   ss << fmt::format(
-      "Peak GPU RAM: {}\n", facebook::velox::succinctBytes(info.peakBytes));
+      "Peak GPU RAM: {} ({} over the {} allocated at the run's start)\n",
+      facebook::velox::succinctBytes(info.peakBytes),
+      facebook::velox::succinctBytes(
+          std::max<int64_t>(0, info.peakBytes - info.startBytes)),
+      facebook::velox::succinctBytes(info.startBytes));
   if (WaveConfig::get().freeIntermediates) {
     ss << fmt::format(
         "Last-use release: {} values, {} before their node's last step\n",
@@ -2261,11 +3847,6 @@ std::string WaveGraphExecutor::makePerfReport(
         info.numDrainedStarts,
         info.runAheadSamples);
   }
-  if (info.numGridRedos > 0) {
-    ss << fmt::format(
-        "Grid redos: {} steps changed variant and redid their setup pass\n",
-        info.numGridRedos);
-  }
   {
     // What the grouping actually bought: every group is one allocator call in
     // place of one per tensor it covers, so the saving is the difference.
@@ -2282,12 +3863,25 @@ std::string WaveGraphExecutor::makePerfReport(
           tensors,
           tensors - groups);
     }
-  }
-  if (info.numDeferredSteps > 0) {
+    // The saving above is over the grouped tensors only; this is every call
+    // the step path made, singles included.
     ss << fmt::format(
-        "Deferred setup: {} ops over {} steps needed a second pass\n",
-        info.numDeferredOps,
-        info.numDeferredSteps);
+        "Allocator calls on the step path: {} (eager standalone ops not "
+        "counted)\n",
+        info.allocCalls);
+    if (state.deviceSymbolsMode && waveGraph_ != nullptr &&
+        waveGraph_->deviceSymbols() != nullptr) {
+      ss << waveGraph_->deviceSymbols()->report(state);
+    }
+    if (const auto* arena = state.groupArena.get()) {
+      ss << fmt::format(
+          "Group arena: {} carves from its slots, {} by the allocator, {} "
+          "buffer\n",
+          arena->hits,
+          arena->misses,
+          facebook::velox::succinctBytes(
+              arena->buffer.defined() ? arena->buffer.numel() : int64_t{0}));
+    }
   }
   if (info.maxDelayedFreeSeen > 0) {
     // The high-water mark is what the run-ahead adds to the peak; the stall
@@ -2299,6 +3893,10 @@ std::string WaveGraphExecutor::makePerfReport(
         info.numMemoryStalls,
         facebook::velox::succinctBytes(WaveConfig::get().maxDelayedFree));
   }
+  ss << fmt::format(
+      "Host waits on returned values: {} steps, {} us\n",
+      info.numReturnWaits,
+      info.returnWaitUs);
   if (info.numDeferredReturns > 0) {
     // A span of 1 is a transfer the very next step consumed, which is what
     // waiting at the producer already gave; the excess over 1 is the run-ahead
@@ -2323,14 +3921,24 @@ std::string WaveGraphExecutor::makePerfReport(
     double kernelUs = 0.0;
     int64_t standaloneUs = 0;
     int64_t interpUs = 0;
+    int64_t gatherUs = 0;
+    int64_t gridUs = 0;
+    int64_t fillUs = 0;
+    int64_t blockInfoUs = 0;
     int64_t allocUs = 0;
     int64_t allocCallUs = 0;
     int64_t gpuIdleUs = 0;
+    SetupCounters setup;
     for (size_t i = 0; i < info.launchMeta.size(); ++i) {
       const auto& m = info.launchMeta[i];
       interpUs += m.gatherUs + m.gridUs + m.allocUs + m.fillUs;
+      gatherUs += m.gatherUs;
+      gridUs += m.gridUs;
+      fillUs += m.fillUs;
+      blockInfoUs += m.blockInfoUs;
       allocUs += m.allocUs;
       allocCallUs += m.allocCallUs;
+      setup += m.setup;
       gpuIdleUs += m.gpuIdleUs;
       if (m.standaloneGpuUs > 0) {
         standaloneUs += m.standaloneGpuUs;
@@ -2341,8 +3949,8 @@ std::string WaveGraphExecutor::makePerfReport(
         kernelUs += static_cast<double>(m.kernelGpuUs);
       } else if (m.standaloneBound) {
         int64_t maxClocks = 0;
-        if (i < info.debugInfo.size()) {
-          for (const auto& b : info.debugInfo[i]) {
+        if (i < launchBlocks.size()) {
+          for (const auto& b : launchBlocks[i]) {
             maxClocks = std::max(maxClocks, b.clocks);
           }
         }
@@ -2358,6 +3966,13 @@ std::string WaveGraphExecutor::makePerfReport(
         gpuIdleUs,
         interpUs,
         info.freeUs);
+    ss << fmt::format(
+        "  interpretation by phase: gather {} us, grid {} us, allocation {} us, fill {} us (BlockInfo {} us)\n",
+        gatherUs,
+        gridUs,
+        allocUs,
+        fillUs,
+        blockInfoUs);
     // The allocation phase split in two, because the halves are fixed by
     // different things: the calls by allocating fewer and larger buffers (or a
     // bigger arena), the setup by cheaper shape arithmetic and view building.
@@ -2366,16 +3981,29 @@ std::string WaveGraphExecutor::makePerfReport(
         allocUs,
         allocCallUs,
         allocUs - allocCallUs);
-    if (info.donationHits + info.donationMisses > 0) {
-      ss << fmt::format(
-          "Buffer donation: {} hits, {} misses ({:.0f}% of kernel allocations), {} evicted, {} us in the pool\n",
-          info.donationHits,
-          info.donationMisses,
-          100.0 * static_cast<double>(info.donationHits) /
-              static_cast<double>(info.donationHits + info.donationMisses),
-          info.donationEvictions,
-          info.donationUs);
-    }
+    // What a pre-resolved tensor table would replace, by kind. Times exclude
+    // the allocator calls made inside them; sizing also runs outside the
+    // allocation phase (gather), so these do not add up to the line above.
+    const auto setupUs = [](int64_t ticks) {
+      return static_cast<int64_t>(
+          static_cast<double>(ticks) / tscTicksPerMicro());
+    };
+    ss << fmt::format(
+        "  setup by kind: reserve {} us ({} calls), size exprs {} us ({}), "
+        "tensors {} us ({}), host views {} us ({}), group carving {} us "
+        "({}); {} frame writes, {} tensor fills\n",
+        setupUs(setup.reserveTicks),
+        setup.reserveCalls,
+        setupUs(setup.sizeExprTicks),
+        setup.sizeExprCalls,
+        setupUs(setup.tensorTicks),
+        setup.tensorCalls,
+        setupUs(setup.viewTicks),
+        setup.viewCalls,
+        setupUs(setup.carveTicks),
+        setup.carveCalls,
+        setup.frameWrites,
+        setup.fills);
     if (WaveConfig::get().perOpStandaloneTiming) {
       ss << "WARNING per-op standalone timing is on: it syncs after every eager "
             "op, which serializes the streams and inflates idle.\n";
@@ -2424,6 +4052,70 @@ std::string WaveGraphExecutor::makePerfReport(
     }
     ss << fmt::format(
         "  fused outputs built by a host-side view: {}\n", viewDescs);
+  }
+  // How far each step's grid is from a balanced, fully occupied wave, and
+  // which of the two pathologies it suffers from. They need different fixes:
+  // starvation is ops stuck on one block once a step has as many ops as the
+  // wave has blocks, poisoning is one shared-memory-hungry op cutting the
+  // occupancy of a step whose work sits elsewhere.
+  {
+    const std::array<float, 4> kSkewBuckets{1.1f, 1.5f, 2.0f, 4.0f};
+    std::array<int32_t, 5> skewHistogram{};
+    int32_t measuredSteps = 0;
+    int32_t starvedSteps = 0;
+    int64_t starvedOps = 0;
+    int32_t poisonedSteps = 0;
+    int32_t splitSteps = 0;
+    float worstSkew = 0;
+    int32_t worstSeq = -1;
+    int32_t worstStep = -1;
+    for (const auto& m : info.launchMeta) {
+      const auto& stats = m.gridStats;
+      if (stats.numOps == 0) {
+        continue;
+      }
+      ++measuredSteps;
+      size_t bucket = 0;
+      while (bucket < kSkewBuckets.size() &&
+             stats.skew >= kSkewBuckets[bucket]) {
+        ++bucket;
+      }
+      ++skewHistogram[bucket];
+      if (stats.numStarved > 0) {
+        ++starvedSteps;
+        starvedOps += stats.numStarved;
+      }
+      if (stats.occupancy < stats.bestOccupancy) {
+        ++poisonedSteps;
+      }
+      if (stats.numSegments > 1) {
+        ++splitSteps;
+      }
+      if (stats.skew > worstSkew) {
+        worstSkew = stats.skew;
+        worstSeq = m.sequenceNumber;
+        worstStep = m.stepIdx;
+      }
+    }
+    if (measuredSteps > 0) {
+      ss << fmt::format(
+          "Grid balance: {} steps; skew <1.1 {}, <1.5 {}, <2 {}, <4 {}, >=4 {}; worst {:.1f} at node {} step {}\n",
+          measuredSteps,
+          skewHistogram[0],
+          skewHistogram[1],
+          skewHistogram[2],
+          skewHistogram[3],
+          skewHistogram[4],
+          worstSkew,
+          worstSeq,
+          worstStep);
+      ss << fmt::format(
+          "  block starvation: {} steps, {} ops left on one block that could use more; shared-memory poisoning: {} steps; split into several launches: {}\n",
+          starvedSteps,
+          starvedOps,
+          poisonedSteps,
+          splitSteps);
+    }
   }
   ss << "WaveConfig: " << WaveConfig::get().toString() << "\n";
 
@@ -2627,8 +4319,9 @@ std::string WaveGraphExecutor::makePerfReport(
       ss << "\n";
 
       // Thread block balance for this step.
-      if (idx < info.debugInfo.size() && !info.debugInfo[idx].empty()) {
-        const auto& blocks = info.debugInfo[idx];
+      if (idx < launchBlocks.size() && !launchBlocks[idx].empty()) {
+        const auto& blocks = launchBlocks[idx];
+        const auto numBlocks = static_cast<int32_t>(blocks.size());
         int64_t maxClocks = 0;
         int64_t totalClocks = 0;
         int64_t totalBarrier = 0;
@@ -2637,17 +4330,93 @@ std::string WaveGraphExecutor::makePerfReport(
           totalClocks += b.clocks;
           totalBarrier += b.barrierClocks;
         }
-        double util = maxClocks > 0 ? 100.0 * totalClocks /
-                (maxClocks * static_cast<int64_t>(blocks.size()))
-                                    : 0.0;
         double syncPct =
             totalClocks > 0 ? 100.0 * totalBarrier / totalClocks : 0.0;
-        ss << fmt::format(
-            "    balance: util={:.1f}% sync={:.1f}% maxClk={} blocks={}\n",
-            util,
-            syncPct,
-            maxClocks,
-            blocks.size());
+
+        // The launches of a split step run back to back on one stream, so the
+        // step's makespan is the sum of their maxima rather than the largest
+        // block anywhere in it, and a block is only idle relative to the
+        // launch it actually ran in. Scoring the whole step against one global
+        // max reads a short launch queued behind a long one as imbalance: on
+        // the ROO graph node 36 step 3 reported 70% while both of its launches
+        // were above 75%. Each launch owns a contiguous range of this block
+        // array, so score them one at a time and add the rectangles up.
+        struct Span {
+          int32_t first;
+          int32_t count;
+          int64_t max{0};
+          int64_t sum{0};
+        };
+        std::vector<Span> spans;
+        for (const auto& s : m.segments) {
+          if (s.firstBlock >= 0 && s.numBlocks > 0 &&
+              s.firstBlock + s.numBlocks <= numBlocks) {
+            spans.push_back({s.firstBlock, s.numBlocks});
+          }
+        }
+        // A step the packer left whole, or one whose segments do not describe
+        // this array, is one launch over all of it -- which makes the numbers
+        // below identical to scoring the step as a single rectangle.
+        int32_t covered = 0;
+        for (const auto& s : spans) {
+          covered += s.count;
+        }
+        if (spans.empty() || covered != numBlocks) {
+          spans.assign(1, Span{0, numBlocks});
+        }
+        int64_t makespan = 0;
+        int64_t rectangles = 0;
+        for (auto& s : spans) {
+          for (int32_t b = s.first; b < s.first + s.count; ++b) {
+            s.max = std::max(s.max, blocks[b].clocks);
+            s.sum += blocks[b].clocks;
+          }
+          makespan += s.max;
+          rectangles += s.max * s.count;
+        }
+        double util = rectangles > 0
+            ? 100.0 * static_cast<double>(totalClocks) /
+                static_cast<double>(rectangles)
+            : 0.0;
+
+        if (spans.size() == 1) {
+          ss << fmt::format(
+              "    balance: util={:.1f}% sync={:.1f}% maxClk={} blocks={}\n",
+              util,
+              syncPct,
+              maxClocks,
+              numBlocks);
+        } else {
+          ss << fmt::format(
+              "    balance: util={:.1f}% sync={:.1f}% makespan={} maxClk={} "
+              "blocks={} launches={}\n",
+              util,
+              syncPct,
+              makespan,
+              maxClocks,
+              numBlocks,
+              spans.size());
+          // targetBlocks is one wave at the occupancy the step launches with,
+          // so this says whether a launch is also several hardware waves --
+          // the same effect one level down, and invisible in the block count.
+          const int32_t wave = m.gridStats.targetBlocks;
+          for (size_t li = 0; li < spans.size(); ++li) {
+            const auto& s = spans[li];
+            ss << fmt::format(
+                "      launch {}: util={:.1f}% max={} blocks={} first={}",
+                li,
+                s.max > 0 ? 100.0 * static_cast<double>(s.sum) /
+                        static_cast<double>(s.max * s.count)
+                          : 0.0,
+                s.max,
+                s.count,
+                s.first);
+            if (wave > 0) {
+              ss << fmt::format(" waves={}", (s.count + wave - 1) / wave);
+            }
+            ss << "\n";
+          }
+        }
 
         // Per-op breakdown sorted by max clocks descending.
         struct OpStats {
@@ -2658,18 +4427,35 @@ std::string WaveGraphExecutor::makePerfReport(
           int64_t opBarrier{0};
           int64_t count{0};
           int64_t numElements{0};
+          /// Blocks this op contributed to each launch, parallel to 'spans'.
+          /// Which launch an op landed in is the thing that decides whether it
+          /// is holding one up: an op is only measured against the others it
+          /// actually ran beside.
+          std::vector<int32_t> perLaunch;
         };
+        // Block index -> launch, from the contiguous ranges above.
+        std::vector<int32_t> blockLaunch(numBlocks, 0);
+        for (size_t li = 0; li < spans.size(); ++li) {
+          for (int32_t b = spans[li].first;
+               b < spans[li].first + spans[li].count;
+               ++b) {
+            blockLaunch[b] = static_cast<int32_t>(li);
+          }
+        }
         std::map<int32_t, OpStats> opMap;
-        for (const auto& b : blocks) {
-          auto& s = opMap[b.op];
-          s.op = b.op;
+        for (int32_t i = 0; i < numBlocks; ++i) {
+          const auto& b = blocks[i];
+          auto& s = opMap[b.info.op];
+          s.op = b.info.op;
           s.opMin = std::min(s.opMin, b.clocks);
           s.opMax = std::max(s.opMax, b.clocks);
           s.opSum += b.clocks;
           s.opBarrier += b.barrierClocks;
           s.count++;
-          referencedOps.insert(b.op);
-          opTotalClocks[b.op] += b.clocks;
+          s.perLaunch.resize(spans.size(), 0);
+          ++s.perLaunch[blockLaunch[i]];
+          referencedOps.insert(b.info.op);
+          opTotalClocks[b.info.op] += b.clocks;
         }
         // Get per-op element counts from step vectors.
         if (auto* sv = findStepVectors(state, m.sequenceNumber, m.stepIdx)) {
@@ -2703,7 +4489,7 @@ std::string WaveGraphExecutor::makePerfReport(
         for (auto& s : sortedOps) {
           auto opAvg = s.opSum / s.count;
           ss << fmt::format(
-              "      op {} ({} blocks, {}): clk max/avg/min={}/{}/{} barrier={}\n",
+              "      op {} ({} blocks, {}): clk max/avg/min={}/{}/{} barrier={}",
               s.op,
               s.count,
               fmtSize(s.numElements),
@@ -2711,6 +4497,15 @@ std::string WaveGraphExecutor::makePerfReport(
               opAvg,
               s.opMin,
               s.opBarrier);
+          if (spans.size() > 1) {
+            ss << " in";
+            for (size_t li = 0; li < s.perLaunch.size(); ++li) {
+              if (s.perLaunch[li] > 0) {
+                ss << fmt::format(" L{}={}", li, s.perLaunch[li]);
+              }
+            }
+          }
+          ss << "\n";
         }
       }
     }
@@ -2828,9 +4623,10 @@ std::string WaveGraphExecutor::makePerfReport(
 
 std::string WaveGraphExecutor::errorString() const {
   const auto& info = waveThreadInfo();
-  if (info.debugInfo.empty()) {
+  if (info.errorCount == 0) {
     return {};
   }
+  const auto launchBlocks = blockDebugInfos();
 
   struct ErrorEntry {
     int32_t sequenceNumber{0};
@@ -2846,12 +4642,16 @@ std::string WaveGraphExecutor::errorString() const {
   using Key = std::pair<int32_t, int32_t>;
   std::map<Key, std::vector<ErrorEntry>> errorsByOp;
 
-  for (size_t li = 0; li < info.debugInfo.size(); ++li) {
+  for (size_t li = 0; li < launchBlocks.size(); ++li) {
     const auto& meta = info.launchMeta[li];
-    const auto& blocks = info.debugInfo[li];
+    const auto& blocks = launchBlocks[li];
     for (size_t bi = 0; bi < blocks.size(); ++bi) {
-      const auto& dbg = blocks[bi];
-      if (dbg.line != 0) {
+      const auto& dbg = blocks[bi].info;
+      // The test LEAVE counts errors by: a site may set only a message, and
+      // LEAVE reads its first 8 bytes as one word.
+      int64_t messageWord{0};
+      std::memcpy(&messageWord, dbg.message, sizeof(messageWord));
+      if (dbg.line != 0 || messageWord != 0) {
         ErrorEntry entry;
         entry.sequenceNumber = meta.sequenceNumber;
         entry.stepIdx = meta.stepIdx;

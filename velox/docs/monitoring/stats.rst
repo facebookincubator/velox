@@ -150,6 +150,71 @@ These stats are reported only by TableWriter operator
    * - writeCompressionWallNanos
      - nanos
      - The walltime spent on file write data compression.
+   * - sortWriterDedupedRows
+     -
+     - The number of duplicate rows dropped by the sort writer. Reported only
+       when the session property ``sort_writer_num_unique_key_columns`` is
+       above zero.
+   * - sortWriterDedupeNanos
+     - nanos
+     - The walltime spent by the sort writer on dropping duplicate rows.
+       Reported only when ``sort_writer_num_unique_key_columns`` is above zero.
+
+Nimble Writer
+~~~~~~~~~~~~~
+These stats are reported by TableWriter when writing Nimble files. Encoding
+CPU time is summed across encoding worker threads and can exceed the
+corresponding wall time when parallel encoding is enabled.
+
+.. list-table::
+   :widths: 50 25 50
+   :header-rows: 1
+
+   * - Stats
+     - Unit
+     - Description
+   * - nimble.writtenBytes
+     - bytes
+     - Total number of bytes written to the Nimble file.
+   * - nimble.inputBytes
+     - bytes
+     - Uncompressed size of the input written to the Nimble file.
+   * - nimble.writeCpuNanos
+     - nanos
+     - CPU time spent writing encoded stripes through the tablet writer.
+   * - nimble.writeWallNanos
+     - nanos
+     - Wall time spent writing encoded stripes through the tablet writer.
+   * - nimble.ingestionCpuNanos
+     - nanos
+     - CPU time spent ingesting input vectors into field-writer buffers.
+   * - nimble.ingestionWallNanos
+     - nanos
+     - Wall time spent ingesting input vectors into field-writer buffers.
+   * - nimble.encodingCpuNanos
+     - nanos
+     - CPU time spent encoding and compressing streams, summed across all
+       encoding worker threads.
+   * - nimble.encodingWallNanos
+     - nanos
+     - Wall time spent encoding and compressing streams.
+   * - nimble.encodingSelectionCpuNanos
+     - nanos
+     - CPU time spent selecting encodings. This is a subset of
+       ``nimble.encodingCpuNanos``.
+   * - nimble.rowsPerStripe
+     -
+     - Distribution of row counts per stripe. The metric count is the number
+       of stripes written.
+   * - nimble.chunkSizeBytes
+     - bytes
+     - Distribution of encoded chunk sizes.
+   * - nimble.duplicateStreamCount
+     -
+     - Number of streams deduplicated by the tablet writer.
+   * - nimble.duplicateStreamBytes
+     - bytes
+     - Number of encoded bytes deduplicated by the tablet writer.
 
 LookupIndexJoin
 ---------------
@@ -240,6 +305,34 @@ These stats are reported only by Merge operator
        produce the final output. This only applies when spilling is enabled for local
        merge.
 
+PythonCall
+----------
+These stats are reported only by PythonCall operator.
+
+.. list-table::
+   :widths: 50 25 50
+   :header-rows: 1
+
+   * - Stats
+     - Unit
+     - Description
+   * - pythonNumFunctions
+     -
+     - The number of distinct Python functions the worker runs. Each driver's worker reports it, so
+       the max, not the sum, is the node's count.
+   * - pythonUnpickleWallNanos
+     - nanos
+     - The time the worker took to unpickle the functions and the modules they import.
+   * - pythonFunctionWallNanos
+     - nanos
+     - The time the worker spent in the functions, per batch.
+   * - pythonWorkerCpuNanos
+     - nanos
+     - The CPU time of the worker process, user and system.
+   * - pythonWorkerPeakMemoryBytes
+     - bytes
+     - The peak resident memory of the worker process.
+
 Spilling
 --------
 These stats are reported by operators that support spilling.
@@ -311,8 +404,8 @@ These stats are reported by shuffle operators.
      - Description
    * - shuffleSerdeKind
      -
-     - Indicates the vector serde kind used by an operator for shuffle with 1
-       for Presto, 2 for CompactRow, 3 for UnsafeRow. It is reported by Exchange,
+     - Indicates the vector serde kind used by an operator for shuffle with 0
+       for Presto, 1 for CompactRow, 2 for UnsafeRow. It is reported by Exchange,
        MergeExchange and PartitionedOutput operators for now.
    * - shuffleCompressionKind
      -
@@ -451,6 +544,12 @@ These stats are reported only by connector data or index sources.
      - The number of distinct stripes loaded across the lifetime of the index
        reader. Comparing with numStripeLoads (which counts every load call)
        reveals redundant loads of the same stripe.
+   * - numReusedFlatMapKeyNodes
+     -
+     - The number of FlatMap key readers that a stripe reused from an earlier
+       stripe instead of building new ones (Nimble). The index reader keeps the
+       readers of each FlatMap key it read, and rebinds them to the next stripe
+       that has the key. Reported only when greater than zero.
    * - indexStripeLoadWallNanos
      - nanos
      - Wall time spent loading stripes (or equivalent format-specific load

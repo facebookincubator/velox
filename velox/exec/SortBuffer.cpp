@@ -15,6 +15,7 @@
  */
 
 #include "SortBuffer.h"
+#include "velox/common/base/RuntimeMetrics.h"
 #include "velox/exec/MemoryReclaimer.h"
 #include "velox/exec/Spiller.h"
 
@@ -82,10 +83,7 @@ SortBuffer::SortBuffer(
   // listRowsFast speedup is not worth this failure mode; listRows() falls back
   // to scanning when the index is absent.
   data_ = std::make_unique<RowContainer>(
-      sortedColumnTypes,
-      nonSortedColumnTypes,
-      /*useListRowIndex=*/false,
-      pool_);
+      sortedColumnTypes, nonSortedColumnTypes, pool_);
   spillerStoreType_ =
       ROW(std::move(sortedSpillColumnNames), std::move(sortedSpillColumnTypes));
 }
@@ -118,6 +116,37 @@ void SortBuffer::addInput(const VectorPtr& input) {
   numInputRows_ += allRows.size();
 }
 
+namespace {
+// Returns true if 'rows' are in the order of 'compareFlags'. Ties may be in any
+// order.
+bool isSorted(
+    const RowContainer& data,
+    const std::vector<CompareFlags>& compareFlags,
+    std::span<char* const> rows) {
+  // Compares rows spread across 'rows' before comparing every neighbor, so
+  // that most input that is not in order is rejected after a few comparisons.
+  // Any small number works. 10 costs 9 comparisons, which is little next to a
+  // sort or a full scan.
+  constexpr size_t kNumSamples{10};
+  if (rows.size() > kNumSamples) {
+    for (size_t i = 1; i < kNumSamples; ++i) {
+      if (data.compareRows(
+              rows[rows.size() * (i - 1) / kNumSamples],
+              rows[rows.size() * i / kNumSamples],
+              compareFlags) > 0) {
+        return false;
+      }
+    }
+  }
+  for (size_t i = 1; i < rows.size(); ++i) {
+    if (data.compareRows(rows[i - 1], rows[i], compareFlags) > 0) {
+      return false;
+    }
+  }
+  return true;
+}
+} // namespace
+
 void SortBuffer::noMoreInput() {
   velox::common::testutil::TestValue::adjust(
       "facebook::velox::exec::SortBuffer::noMoreInput", this);
@@ -142,9 +171,20 @@ void SortBuffer::noMoreInput() {
     // TODO: Reuse 'RowContainer::rowPointers_'.
     sortedRows_.resize(numInputRows_);
     RowContainerIterator iter;
-    data_->listRows(&iter, numInputRows_, sortedRows_.data());
-    PrefixSort::sort(
-        data_.get(), sortCompareFlags_, prefixSortConfig_, pool_, sortedRows_);
+    // Rows are listed in input order, since none were erased.
+    data_->listRows(&iter, std::span(sortedRows_.data(), numInputRows_));
+    if (isSorted(*data_, sortCompareFlags_, sortedRows_)) {
+      addThreadLocalRuntimeStat(
+          kNumPresortedRows,
+          RuntimeCounter(numInputRows_, RuntimeCounter::Unit::kNone));
+    } else {
+      PrefixSort::sort(
+          data_.get(),
+          sortCompareFlags_,
+          prefixSortConfig_,
+          pool_,
+          sortedRows_);
+    }
   } else {
     // Spill the remaining in-memory state to disk if spilling has been
     // triggered on this sort buffer. This is to simplify query OOM prevention
@@ -231,9 +271,7 @@ void SortBuffer::ensureInputFits(const VectorPtr& input) {
     return;
   }
 
-  auto [freeRows, outOfLineFreeBytes] = data_->freeSpace();
-  const auto outOfLineBytes =
-      data_->stringAllocator().retainedSize() - outOfLineFreeBytes;
+  const auto outOfLineBytes = data_->usedVariableWidthBytes();
   const int64_t flatInputBytes = input->estimateFlatSize();
 
   // Test-only spill path.
@@ -247,12 +285,11 @@ void SortBuffer::ensureInputFits(const VectorPtr& input) {
       currentMemoryUsage * spillConfig_->minSpillableReservationPct / 100;
   const auto availableReservationBytes = pool_->availableReservation();
   const int64_t estimatedIncrementalBytes =
-      data_->sizeIncrement(input->size(), outOfLineBytes ? flatInputBytes : 0);
+      data_->maxGrowthBytes(input->size(), outOfLineBytes ? flatInputBytes : 0);
   if (availableReservationBytes > minReservationBytes) {
     // If we have enough free rows for input rows and enough variable length
     // free space for the vector's flat size, no need for spilling.
-    if (freeRows > input->size() &&
-        (outOfLineBytes == 0 || outOfLineFreeBytes >= flatInputBytes)) {
+    if (estimatedIncrementalBytes == 0) {
       return;
     }
 
@@ -447,10 +484,10 @@ void SortBuffer::getOutputWithSpill() {
     SpillMergeStream* stream = spillMerger_->next();
     VELOX_CHECK_NOT_NULL(stream);
 
-    spillSources_[outputSize] = &stream->current();
+    spillSources_[outputSize] = stream->current().get();
     spillSourceRows_[outputSize] = stream->currentIndex(&isEndOfBatch);
     ++outputSize;
-    if (FOLLY_UNLIKELY(isEndOfBatch)) {
+    if (isEndOfBatch) [[unlikely]] {
       // The stream is at end of input batch. Need to copy out the rows before
       // fetching next batch in 'pop'.
       gatherCopy(
@@ -468,7 +505,7 @@ void SortBuffer::getOutputWithSpill() {
   }
   VELOX_CHECK_EQ(outputRow + outputSize, output_->size());
 
-  if (FOLLY_LIKELY(outputSize != 0)) {
+  if (outputSize != 0) [[likely]] {
     gatherCopy(
         output_.get(),
         outputRow,
