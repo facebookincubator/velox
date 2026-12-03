@@ -78,6 +78,16 @@ TEST(TimestampWithTimeZoneFilterTest, rangeBoundRules) {
     EXPECT_TRUE(millis->testingEquals(BigintRange(5, 9, false)))
         << millis->toString();
   }
+  // The documented inexact case: an inclusive lower bound from a non-UTC
+  // literal rounds up, so it drops its own millisecond. Presto normalizes such
+  // bounds upstream.
+  {
+    const auto la = tz::getTimeZoneID("America/Los_Angeles");
+    const auto millis = TimestampWithTimeZoneFilter::toMillisFilter(
+        BigintRange(pack(5, la), std::numeric_limits<int64_t>::max(), false));
+    EXPECT_TRUE(millis->testingEquals(BigintRange(6, kMaxMillisUtc, false)))
+        << millis->toString();
+  }
 }
 
 TEST(TimestampWithTimeZoneFilterTest, unboundedRange) {
@@ -119,6 +129,31 @@ TEST(TimestampWithTimeZoneFilterTest, multiRangeMergesTouchingImages) {
     EXPECT_TRUE(millis->testingEquals(BigintRange(5, 9, false)))
         << millis->toString();
   }
+}
+
+TEST(TimestampWithTimeZoneFilterTest, multiRangeWithoutMillisecondIsEmpty) {
+  // Each piece lies strictly inside one millisecond, so the ceiling of its
+  // lower bound exceeds the floor of its upper bound.
+  std::vector<std::unique_ptr<BigintRange>> ranges;
+  ranges.push_back(
+      std::make_unique<BigintRange>(pack(5, 0) + 1, pack(5, 0) + 2, false));
+  ranges.push_back(
+      std::make_unique<BigintRange>(pack(7, 0) + 1, pack(7, 0) + 2, false));
+  const auto millis = TimestampWithTimeZoneFilter::toMillisFilter(
+      BigintMultiRange(std::move(ranges), true));
+  ASSERT_EQ(millis->kind(), FilterKind::kBigintRange) << millis->toString();
+  const auto& range = static_cast<const BigintRange&>(*millis);
+  EXPECT_GT(range.lower(), range.upper());
+  EXPECT_TRUE(range.testNull());
+}
+
+TEST(TimestampWithTimeZoneFilterTest, negatedRangeMembership) {
+  const auto millis = TimestampWithTimeZoneFilter::toMillisFilter(
+      NegatedBigintRange(pack(5, 0), pack(9, 0), false));
+  EXPECT_FALSE(millis->testInt64(5));
+  EXPECT_FALSE(millis->testInt64(9));
+  EXPECT_TRUE(millis->testInt64(4));
+  EXPECT_TRUE(millis->testInt64(10));
 }
 
 TEST(TimestampWithTimeZoneFilterTest, preservesNullAllowed) {
@@ -197,6 +232,46 @@ TEST(TimestampWithTimeZoneFilterTest, tickRangeTruncatesTowardZero) {
     EXPECT_TRUE(ticks.testingEquals(BigintRange(-1'999, -1'000, false)))
         << ticks.toString();
   }
+}
+
+TEST(TimestampWithTimeZoneFilterTest, millisStatisticsTruncateTowardZero) {
+  const dwio::common::IntegerColumnStatistics rawStatistics(
+      /*valueCount=*/10,
+      /*hasNull=*/true,
+      /*rawSize=*/std::nullopt,
+      /*size=*/std::nullopt,
+      /*min=*/-499'999,
+      /*max=*/1'623'758'400'123'456,
+      /*sum=*/42);
+  const auto millis = TimestampWithTimeZoneFilter::toMillisStatistics(
+      rawStatistics, TimestampPrecision::kMicroseconds);
+  const auto* integerStatistics =
+      dynamic_cast<const dwio::common::IntegerColumnStatistics*>(millis.get());
+  ASSERT_NE(integerStatistics, nullptr);
+  EXPECT_EQ(integerStatistics->getMinimum(), -499);
+  EXPECT_EQ(integerStatistics->getMaximum(), 1'623'758'400'123);
+  EXPECT_EQ(integerStatistics->getNumberOfValues(), 10);
+  EXPECT_EQ(integerStatistics->hasNull(), true);
+  EXPECT_EQ(integerStatistics->getSum(), std::nullopt);
+}
+
+TEST(TimestampWithTimeZoneFilterTest, millisStatisticsKeepAbsentBounds) {
+  const dwio::common::IntegerColumnStatistics rawStatistics(
+      /*valueCount=*/0,
+      /*hasNull=*/true,
+      /*rawSize=*/std::nullopt,
+      /*size=*/std::nullopt,
+      /*min=*/std::nullopt,
+      /*max=*/std::nullopt,
+      /*sum=*/std::nullopt);
+  const auto millis = TimestampWithTimeZoneFilter::toMillisStatistics(
+      rawStatistics, TimestampPrecision::kMicroseconds);
+  const auto* integerStatistics =
+      dynamic_cast<const dwio::common::IntegerColumnStatistics*>(millis.get());
+  ASSERT_NE(integerStatistics, nullptr);
+  EXPECT_EQ(integerStatistics->getMinimum(), std::nullopt);
+  EXPECT_EQ(integerStatistics->getMaximum(), std::nullopt);
+  EXPECT_EQ(integerStatistics->getNumberOfValues(), 0);
 }
 
 TEST(TimestampWithTimeZoneFilterTest, packedStatisticsBoundEveryZoneKey) {
