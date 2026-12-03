@@ -32,6 +32,7 @@
 #include <bit>
 
 #include "folly/Random.h"
+#include "velox/common/Casts.h"
 #include "velox/common/io/IoStatistics.h"
 #include "velox/dwio/common/ColumnVisitors.h"
 #include "velox/dwio/common/SeekableInputStream.h"
@@ -45,6 +46,7 @@
 #include "velox/dwio/nimble/encodings/ALPEncoding.h"
 #include "velox/dwio/nimble/encodings/ALPRDEncoding.h"
 #include "velox/dwio/nimble/encodings/NullableEncoding.h"
+#include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/SubIntSplitEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
@@ -5107,7 +5109,16 @@ TEST_F(ReadWithVisitorTest, encodingLevelSharedDictionaryAlwaysTrueDense) {
   reader->doPrepareRead<int32_t>(0, rows, nullptr);
 
   Buffer buffer(*pool());
-  const auto encoded = test::encodeSharedDictionary(buffer, indices);
+  // Every row is in the dictionary, so the encoding stores none of the values.
+  const std::vector<int32_t> values(indices.size());
+  const ManualEncodingSelectionPolicyFactory factory{
+      {{EncodingType::FixedBitWidth, 1.0}}, std::nullopt};
+  const auto encoded = SharedDictionaryEncoding<int32_t>::encode(
+      velox::checkedPointerCast<EncodingSelectionPolicy<int32_t>>(
+          factory.createPolicy(DataType::Int32)),
+      SharedDictionaryEncodingInput{.indices = indices},
+      values,
+      buffer);
   Encoding::Options options;
   options.sharedDictionaryAlphabet =
       test::createSharedDictionaryAlphabet<int32_t>(
@@ -5138,8 +5149,14 @@ TEST_F(ReadWithVisitorTest, encodingLevelSharedDictionaryExceptions) {
   const std::vector<int32_t> alphabet{10, 20, 30, 40};
   std::vector<int32_t> data;
   data.reserve(50);
+  std::vector<uint32_t> indices;
+  std::array<bool, 50> inDictionary{};
   for (int32_t i = 0; i < 50; ++i) {
-    data.push_back(i % 4 == 1 ? 100 + i : alphabet[i % 4]);
+    inDictionary[i] = i % 4 != 1;
+    if (inDictionary[i]) {
+      indices.push_back(i % 4);
+    }
+    data.push_back(inDictionary[i] ? alphabet[i % 4] : 100 + i);
   }
   const auto kRows = static_cast<int>(data.size());
 
@@ -5168,8 +5185,15 @@ TEST_F(ReadWithVisitorTest, encodingLevelSharedDictionaryExceptions) {
     reader->doPrepareRead<int32_t>(0, rows, nullptr);
 
     Buffer buffer(*pool());
-    const auto encoded = test::encodeSharedDictionaryWithExceptions<int32_t>(
-        alphabet, data, buffer);
+    const ManualEncodingSelectionPolicyFactory factory{
+        {{EncodingType::FixedBitWidth, 1.0}}, std::nullopt};
+    const auto encoded = SharedDictionaryEncoding<int32_t>::encode(
+        velox::checkedPointerCast<EncodingSelectionPolicy<int32_t>>(
+            factory.createPolicy(DataType::Int32)),
+        SharedDictionaryEncodingInput{
+            .indices = indices, .inDictionary = inDictionary},
+        data,
+        buffer);
     Encoding::Options options;
     options.sharedDictionaryAlphabet =
         test::createSharedDictionaryAlphabet<int32_t>(
@@ -5235,7 +5259,17 @@ TEST_F(ReadWithVisitorTest, encodingLevelSharedDictionaryIndexOutsideAlphabet) {
   reader->doPrepareRead<int32_t>(0, rows, nullptr);
 
   Buffer buffer(*pool());
-  const auto encoded = test::encodeSharedDictionary(buffer, {0, 2, 1});
+  const std::vector<uint32_t> indices{0, 2, 1};
+  // Every row is in the dictionary, so the encoding stores none of the values.
+  const std::vector<int32_t> values(indices.size());
+  const ManualEncodingSelectionPolicyFactory factory{
+      {{EncodingType::FixedBitWidth, 1.0}}, std::nullopt};
+  const auto encoded = SharedDictionaryEncoding<int32_t>::encode(
+      velox::checkedPointerCast<EncodingSelectionPolicy<int32_t>>(
+          factory.createPolicy(DataType::Int32)),
+      SharedDictionaryEncodingInput{.indices = indices},
+      values,
+      buffer);
   Encoding::Options options;
   options.sharedDictionaryAlphabet =
       test::createSharedDictionaryAlphabet<int32_t>(
