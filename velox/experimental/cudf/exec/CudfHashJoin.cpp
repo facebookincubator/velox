@@ -602,9 +602,8 @@ void CudfHashJoinProbe::appendProbeRowsOutput(
   auto buildIndices = cudf::make_column_from_scalar(
       sentinelScalar, probeIndices->size(), stream, tempMrs());
 
-  // Skip filter_join_indices: it passes pairs with a JoinNoMatch index through
-  // unchanged, and its LEFT_JOIN mode would re-add the probe rows that are not
-  // in probeIndices.
+  // All build indices are JoinNoMatch: NULLIFY yields NULL build columns and
+  // there is no pair for a filter to reject.
   cudfOutputs.push_back(unfilteredOutput(
       leftTableView,
       probeIndices->view(),
