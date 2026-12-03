@@ -29,6 +29,7 @@
 #include "velox/dwio/parquet/reader/ParquetColumnReader.h"
 #include "velox/dwio/parquet/reader/ParquetStatsContext.h"
 #include "velox/dwio/parquet/reader/StructColumnReader.h"
+#include "velox/dwio/parquet/reader/TimestampWithTimeZoneFilter.h"
 #include "velox/dwio/parquet/thrift/ParquetThrift.h"
 #include "velox/functions/lib/string/StringImpl.h"
 #include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
@@ -2105,6 +2106,14 @@ std::unique_ptr<dwio::common::ColumnStatistics> ParquetReader::columnStatistics(
     builder->merge(*rowGroupStats);
   }
 
+  if (isTimestampWithTimeZoneType(parquetNode.type())) {
+    // File-level filters are tested over the column type, so report packed
+    // values rather than the file's raw ticks.
+    return TimestampWithTimeZoneFilter::toPackedStatistics(
+        *builder->build(),
+        TimestampWithTimeZoneFilter::filePrecision(
+            parquetNode.logicalType_.value()));
+  }
   return builder->build();
 }
 

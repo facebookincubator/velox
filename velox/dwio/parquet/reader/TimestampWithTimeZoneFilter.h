@@ -76,6 +76,16 @@ class TimestampWithTimeZoneFilter {
   static std::unique_ptr<dwio::common::ColumnStatistics> toMillisStatistics(
       const dwio::common::ColumnStatistics& rawStatistics,
       TimestampPrecision filePrecision);
+
+  /// Returns 'rawStatistics' with min and max converted to packed TIMESTAMP
+  /// WITH TIME ZONE values, the domain of the column type. The min packs with
+  /// the UTC key and the max with the largest zone key, so the bounds cover
+  /// every packed value of the same millisecond. A bound that does not fit a
+  /// packed value is dropped. Integer statistics keep their counts and lose the
+  /// sum. Any other kind of statistics comes back as a plain copy.
+  static std::unique_ptr<dwio::common::ColumnStatistics> toPackedStatistics(
+      const dwio::common::ColumnStatistics& rawStatistics,
+      TimestampPrecision filePrecision);
 };
 
 } // namespace facebook::velox::parquet

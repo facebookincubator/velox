@@ -3884,6 +3884,55 @@ TEST_F(ParquetReaderTest, icebergTimestamptzIsNullRowGroupPruning) {
   EXPECT_EQ(skippedStrides, 2);
 }
 
+// File-level statistics are tested against the column's own type, so they must
+// be in the packed domain of the filter. Pruning a file on raw ticks would drop
+// a split whose every row matches.
+TEST_F(ParquetReaderTest, icebergTimestamptzFileStatisticsPruning) {
+  const auto schema =
+      ROW({"id", "ts"}, {INTEGER(), TIMESTAMP_WITH_TIME_ZONE()});
+  const auto utc = tz::getTimeZoneID("UTC");
+  const auto la = tz::getTimeZoneID("America/Los_Angeles");
+
+  auto readerOptions = makeDefaultReaderOptions();
+  readerOptions.setFileSchema(schema);
+  auto input = std::make_unique<dwio::common::BufferedInput>(
+      std::make_shared<LocalReadFile>(
+          getExampleFilePath("timestamptz_micros_rowgroups.parquet")),
+      FileIoContext{.pool = leafPool_.get()});
+  ParquetReader reader(std::move(input), readerOptions);
+
+  const auto testFileFilter = [&](std::unique_ptr<common::Filter> filter) {
+    auto scanSpec = makeScanSpec(schema);
+    scanSpec->getOrCreateChild(common::Subfield("ts"))
+        ->setFilter(std::move(filter));
+    return common::testFilters(*scanSpec, reader);
+  };
+
+  {
+    SCOPED_TRACE("ts >= 2021-01-01T00:00:00Z matches the last row group");
+    EXPECT_TRUE(testFileFilter(
+        std::make_unique<common::BigintRange>(
+            pack(1609459200000, utc),
+            std::numeric_limits<int64_t>::max(),
+            false)));
+  }
+
+  {
+    SCOPED_TRACE("ts >= 2030-01-01T00:00:00Z is above every row");
+    EXPECT_FALSE(testFileFilter(
+        std::make_unique<common::BigintRange>(
+            pack(1893456000000, utc),
+            std::numeric_limits<int64_t>::max(),
+            false)));
+  }
+
+  {
+    SCOPED_TRACE("A non-UTC key for a 2020 instant");
+    EXPECT_TRUE(testFileFilter(
+        common::createBigintValues({pack(1577836800000, la)}, false)));
+  }
+}
+
 // A timestamptz inside a struct, and as an array element. This is where the
 // requested type has to survive the nested schema walk: visitSchemaElement
 // derives each childRequestedType from the parent (by name, by parquet field

@@ -198,3 +198,77 @@ TEST(TimestampWithTimeZoneFilterTest, tickRangeTruncatesTowardZero) {
         << ticks.toString();
   }
 }
+
+TEST(TimestampWithTimeZoneFilterTest, packedStatisticsBoundEveryZoneKey) {
+  const dwio::common::IntegerColumnStatistics rawStatistics(
+      /*valueCount=*/10,
+      /*hasNull=*/true,
+      /*rawSize=*/std::nullopt,
+      /*size=*/std::nullopt,
+      /*min=*/-499'999,
+      /*max=*/1'623'758'400'123'456,
+      /*sum=*/42);
+  const auto packed = TimestampWithTimeZoneFilter::toPackedStatistics(
+      rawStatistics, TimestampPrecision::kMicroseconds);
+  const auto* integerStatistics =
+      dynamic_cast<const dwio::common::IntegerColumnStatistics*>(packed.get());
+  ASSERT_NE(integerStatistics, nullptr);
+  EXPECT_EQ(integerStatistics->getMinimum(), pack(-499, 0));
+  EXPECT_EQ(
+      integerStatistics->getMaximum(), pack(1'623'758'400'123, kTimezoneMask));
+  EXPECT_EQ(integerStatistics->getNumberOfValues(), 10);
+  EXPECT_EQ(integerStatistics->hasNull(), true);
+  EXPECT_EQ(integerStatistics->getSum(), std::nullopt);
+}
+
+TEST(TimestampWithTimeZoneFilterTest, packedStatisticsKeepAbsentBounds) {
+  const dwio::common::IntegerColumnStatistics rawStatistics(
+      /*valueCount=*/0,
+      /*hasNull=*/true,
+      /*rawSize=*/std::nullopt,
+      /*size=*/std::nullopt,
+      /*min=*/std::nullopt,
+      /*max=*/std::nullopt,
+      /*sum=*/std::nullopt);
+  const auto packed = TimestampWithTimeZoneFilter::toPackedStatistics(
+      rawStatistics, TimestampPrecision::kMicroseconds);
+  const auto* integerStatistics =
+      dynamic_cast<const dwio::common::IntegerColumnStatistics*>(packed.get());
+  ASSERT_NE(integerStatistics, nullptr);
+  EXPECT_EQ(integerStatistics->getMinimum(), std::nullopt);
+  EXPECT_EQ(integerStatistics->getMaximum(), std::nullopt);
+  EXPECT_EQ(integerStatistics->getNumberOfValues(), 0);
+}
+
+// A bound outside the packable millisecond range is dropped, because packing it
+// would throw.
+TEST(TimestampWithTimeZoneFilterTest, packedStatisticsDropUnpackableBounds) {
+  const dwio::common::IntegerColumnStatistics rawStatistics(
+      /*valueCount=*/10,
+      /*hasNull=*/false,
+      /*rawSize=*/std::nullopt,
+      /*size=*/std::nullopt,
+      /*min=*/std::numeric_limits<int64_t>::min(),
+      /*max=*/std::numeric_limits<int64_t>::max(),
+      /*sum=*/std::nullopt);
+  const auto packed = TimestampWithTimeZoneFilter::toPackedStatistics(
+      rawStatistics, TimestampPrecision::kMicroseconds);
+  const auto* integerStatistics =
+      dynamic_cast<const dwio::common::IntegerColumnStatistics*>(packed.get());
+  ASSERT_NE(integerStatistics, nullptr);
+  EXPECT_EQ(integerStatistics->getMinimum(), std::nullopt);
+  EXPECT_EQ(integerStatistics->getMaximum(), std::nullopt);
+  EXPECT_EQ(integerStatistics->getNumberOfValues(), 10);
+}
+
+TEST(TimestampWithTimeZoneFilterTest, packedStatisticsOfOtherKindsKeepCounts) {
+  const dwio::common::ColumnStatistics rawStatistics(
+      /*valueCount=*/7,
+      /*hasNull=*/true,
+      /*rawSize=*/std::nullopt,
+      /*size=*/std::nullopt);
+  const auto packed = TimestampWithTimeZoneFilter::toPackedStatistics(
+      rawStatistics, TimestampPrecision::kMicroseconds);
+  EXPECT_EQ(packed->getNumberOfValues(), 7);
+  EXPECT_EQ(packed->hasNull(), true);
+}

@@ -262,27 +262,64 @@ std::unique_ptr<common::Filter> TimestampWithTimeZoneFilter::toMillisFilter(
   }
 }
 
-// static
-std::unique_ptr<dwio::common::ColumnStatistics>
-TimestampWithTimeZoneFilter::toMillisStatistics(
+namespace {
+
+// Returns 'rawStatistics' with min and max mapped through 'mapMin' and
+// 'mapMax', and no sum. Other kinds of statistics come back as a plain copy.
+template <typename MapMin, typename MapMax>
+std::unique_ptr<dwio::common::ColumnStatistics> mapIntegerBounds(
     const dwio::common::ColumnStatistics& rawStatistics,
-    TimestampPrecision filePrecision) {
+    MapMin mapMin,
+    MapMax mapMax) {
   const auto* integerStatistics =
       dynamic_cast<const dwio::common::IntegerColumnStatistics*>(
           &rawStatistics);
   if (integerStatistics == nullptr) {
     return std::make_unique<dwio::common::ColumnStatistics>(rawStatistics);
   }
-  const auto narrow = [&](std::optional<int64_t> ticks) {
-    return ticks.has_value()
-        ? std::optional<int64_t>(toMillisUtc(ticks.value(), filePrecision))
-        : std::nullopt;
-  };
+  const auto minimum = integerStatistics->getMinimum();
+  const auto maximum = integerStatistics->getMaximum();
   return std::make_unique<dwio::common::IntegerColumnStatistics>(
       rawStatistics,
-      narrow(integerStatistics->getMinimum()),
-      narrow(integerStatistics->getMaximum()),
+      minimum.has_value() ? mapMin(minimum.value()) : std::nullopt,
+      maximum.has_value() ? mapMax(maximum.value()) : std::nullopt,
       /*sum=*/std::nullopt);
+}
+
+// Packs 'millisUtc' with 'zoneKey', or returns nullopt when it does not fit.
+std::optional<int64_t> packOrDrop(int64_t millisUtc, int64_t zoneKey) {
+  if (millisUtc < kMinMillisUtc || millisUtc > kMaxMillisUtc) {
+    return std::nullopt;
+  }
+  return pack(millisUtc, static_cast<TimeZoneKey>(zoneKey));
+}
+
+} // namespace
+
+// static
+std::unique_ptr<dwio::common::ColumnStatistics>
+TimestampWithTimeZoneFilter::toMillisStatistics(
+    const dwio::common::ColumnStatistics& rawStatistics,
+    TimestampPrecision filePrecision) {
+  const auto narrow = [&](int64_t ticks) -> std::optional<int64_t> {
+    return toMillisUtc(ticks, filePrecision);
+  };
+  return mapIntegerBounds(rawStatistics, narrow, narrow);
+}
+
+// static
+std::unique_ptr<dwio::common::ColumnStatistics>
+TimestampWithTimeZoneFilter::toPackedStatistics(
+    const dwio::common::ColumnStatistics& rawStatistics,
+    TimestampPrecision filePrecision) {
+  return mapIntegerBounds(
+      rawStatistics,
+      [&](int64_t ticks) {
+        return packOrDrop(toMillisUtc(ticks, filePrecision), 0);
+      },
+      [&](int64_t ticks) {
+        return packOrDrop(toMillisUtc(ticks, filePrecision), kTimezoneMask);
+      });
 }
 
 } // namespace facebook::velox::parquet
