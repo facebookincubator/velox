@@ -201,4 +201,27 @@ VectorPtr importFromArrowAsOwner(
     ArrowArray& arrowArray,
     memory::MemoryPool* pool);
 
+/// Imports an ArrowArray into a Velox vector like importFromArrowAsViewer
+/// without 'rows', but copies or converts only the rows selected by 'rows'.
+/// The result has arrowArray.length rows. Rows that 'rows' does not select
+/// hold valid but unspecified values, such as empty strings, so the result can
+/// be copied whole, but only the selected rows hold the Arrow values. Types
+/// imported without a copy are returned whole, as without 'rows'.
+///
+/// Throws if 'rows' select a row at or beyond arrowArray.length.
+VectorPtr importFromArrowAsViewer(
+    const ArrowSchema& arrowSchema,
+    const ArrowArray& arrowArray,
+    const SelectivityVector& rows,
+    memory::MemoryPool* pool);
+
+/// Imports an ArrowArray into a Velox vector like importFromArrowAsOwner
+/// without 'rows', copying or converting only the rows selected by 'rows' like
+/// importFromArrowAsViewer with 'rows'.
+VectorPtr importFromArrowAsOwner(
+    ArrowSchema& arrowSchema,
+    ArrowArray& arrowArray,
+    const SelectivityVector& rows,
+    memory::MemoryPool* pool);
+
 } // namespace facebook::velox

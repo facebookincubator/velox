@@ -737,11 +737,78 @@ VectorPtr createFlatVector(
 using WrapInBufferViewFunc =
     std::function<BufferPtr(const void* buffer, size_t length)>;
 
+// Rows of an Arrow array to import: all its rows, or the rows a
+// SelectivityVector selects.
+class ImportRows {
+ public:
+  // Selects all 'length' rows.
+  static ImportRows all(int64_t length) {
+    return ImportRows(nullptr, length);
+  }
+
+  // Selects the rows 'selected' selects. 'selected' must outlive this.
+  explicit ImportRows(const SelectivityVector& selected)
+      : ImportRows(&selected, selected.end()) {}
+
+  // Calls func(row) for every selected row, in order.
+  template <typename Func>
+  void forEach(Func func) const {
+    if (selected_ == nullptr) {
+      // Copied to a local so that the compiler can vectorize the loop.
+      const auto end = end_;
+      for (vector_size_t row = 0; row < end; ++row) {
+        func(row);
+      }
+    } else {
+      selected_->applyToSelected(func);
+    }
+  }
+
+  // Returns whether every row of an array of 'length' rows is selected. The
+  // rows can be fewer than the array's: a caller may select fewer rows, and a
+  // struct's child, imported with the struct's rows, can be longer than the
+  // struct.
+  bool selectsAll(int64_t length) const {
+    if (selected_ == nullptr) {
+      return end_ == length;
+    }
+    return selected_->size() == length && selected_->isAllSelected();
+  }
+
+  // Returns one past the last selected row.
+  vector_size_t end() const {
+    return end_;
+  }
+
+ private:
+  ImportRows(const SelectivityVector* selected, vector_size_t end)
+      : selected_(selected), end_(end) {}
+
+  // nullptr when all rows are selected.
+  const SelectivityVector* const selected_;
+  const vector_size_t end_;
+};
+
+// Allocates 'length' values of which only 'rows' are set. The others are
+// zeroed, so that they hold valid values such as empty strings and empty
+// arrays.
+template <typename T>
+BufferPtr allocateValues(
+    vector_size_t length,
+    const ImportRows& rows,
+    memory::MemoryPool* pool) {
+  if (rows.selectsAll(length)) {
+    return AlignedBuffer::allocate<T>(length, pool);
+  }
+  return AlignedBuffer::allocate<T>(length, pool, T());
+}
+
 VectorPtr createStringFlatVectorFromUtf8View(
     memory::MemoryPool* pool,
     const TypePtr& type,
     BufferPtr nulls,
     const ArrowArray& arrowArray,
+    const ImportRows& rows,
     WrapInBufferViewFunc wrapInBufferView) {
   int64_t num_buffers = arrowArray.n_buffers;
   VELOX_USER_CHECK_GE(
@@ -761,14 +828,14 @@ VectorPtr createStringFlatVectorFromUtf8View(
   }
 
   BufferPtr stringViews =
-      AlignedBuffer::allocate<StringView>(arrowArray.length, pool);
+      allocateValues<StringView>(arrowArray.length, rows, pool);
   auto* rawStringViews = stringViews->asMutable<uint64_t>();
 
   // Full copy for inline strings (length <= 12). For non-inline strings,
   // convert 16-byte Arrow Utf8View [4-byte length, 4-byte prefix, 4-byte
   // buffer-index, 4-byte buffer-offset] to 16-byte Velox StringView [4-byte
   // length, 4-byte prefix, 8-byte buffer-ptr]
-  for (int32_t idx_64 = 0; idx_64 < arrowArray.length; ++idx_64) {
+  rows.forEach([&](vector_size_t idx_64) {
     auto* view = reinterpret_cast<const uint32_t*>(&(
         reinterpret_cast<const uint64_t*>(arrowArray.buffers[1]))[2 * idx_64]);
     rawStringViews[2 * idx_64] = *reinterpret_cast<const uint64_t*>(view);
@@ -785,7 +852,7 @@ VectorPtr createStringFlatVectorFromUtf8View(
       rawStringViews[2 * idx_64 + 1] =
           *reinterpret_cast<const uint64_t*>(&view[2]);
     }
-  }
+  });
 
   return std::make_shared<FlatVector<StringView>>(
       pool,
@@ -805,15 +872,16 @@ VectorPtr createStringFlatVector(
     const TypePtr& type,
     BufferPtr nulls,
     vector_size_t length,
+    const ImportRows& rows,
     const TOffset* offsets,
     const char* values,
     int64_t nullCount,
     WrapInBufferViewFunc wrapInBufferView) {
-  BufferPtr stringViews = AlignedBuffer::allocate<StringView>(length, pool);
+  BufferPtr stringViews = allocateValues<StringView>(length, rows, pool);
   auto rawStringViews = stringViews->asMutable<StringView>();
   bool shouldAcquireStringBuffer = false;
 
-  for (size_t i = 0; i < length; ++i) {
+  rows.forEach([&](vector_size_t i) {
     const auto rowBytes = offsets[i + 1] - offsets[i];
     if constexpr (!std::is_same_v<TOffset, int32_t>) {
       VELOX_CHECK(
@@ -825,7 +893,7 @@ VectorPtr createStringFlatVector(
 
     rawStringViews[i] = StringView(values + offsets[i], rowBytes);
     shouldAcquireStringBuffer |= !rawStringViews[i].isInline();
-  }
+  });
 
   std::vector<BufferPtr> stringViewBuffers;
   if (shouldAcquireStringBuffer) {
@@ -850,6 +918,7 @@ VectorPtr createStringFlatVectorFromFixedSizeBinary(
     const TypePtr& type,
     BufferPtr nulls,
     const ArrowArray& arrowArray,
+    const ImportRows& rows,
     int32_t width,
     const WrapInBufferViewFunc& wrapInBufferView) {
   VELOX_USER_CHECK_EQ(
@@ -862,12 +931,12 @@ VectorPtr createStringFlatVectorFromFixedSizeBinary(
       length == 0 || values != nullptr,
       "Fixed-size binary values buffer can't be null.");
 
-  BufferPtr stringViews = AlignedBuffer::allocate<StringView>(length, pool);
+  BufferPtr stringViews = allocateValues<StringView>(length, rows, pool);
   auto* rawStringViews = stringViews->asMutable<StringView>();
-  for (vector_size_t i = 0; i < length; ++i) {
+  rows.forEach([&](vector_size_t i) {
     rawStringViews[i] =
         StringView(values + static_cast<int64_t>(i) * width, width);
-  }
+  });
 
   std::vector<BufferPtr> stringViewBuffers;
   if (length > 0 && !StringView::isInline(width)) {
@@ -2214,6 +2283,7 @@ TimestampUnit getTimestampUnit(const ArrowSchema& arrowSchema) {
 VectorPtr importFromArrowImpl(
     ArrowSchema& arrowSchema,
     ArrowArray& arrowArray,
+    const ImportRows& rows,
     memory::MemoryPool* pool,
     bool isViewer);
 
@@ -2223,6 +2293,7 @@ RowVectorPtr createRowVector(
     BufferPtr nulls,
     const ArrowSchema& arrowSchema,
     const ArrowArray& arrowArray,
+    const ImportRows& rows,
     bool isViewer) {
   VELOX_CHECK_EQ(arrowArray.n_children, rowType->size());
 
@@ -2230,9 +2301,21 @@ RowVectorPtr createRowVector(
   std::vector<VectorPtr> childrenVector;
   childrenVector.reserve(arrowArray.n_children);
 
+  // A child can be longer than the struct, so when the struct imports all its
+  // rows, the child imports all of its own, as without a selection.
+  const bool allRows = rows.selectsAll(arrowArray.length);
   for (size_t i = 0; i < arrowArray.n_children; ++i) {
-    childrenVector.push_back(importFromArrowImpl(
-        *arrowSchema.children[i], *arrowArray.children[i], pool, isViewer));
+    auto& childSchema = *arrowSchema.children[i];
+    auto& childArray = *arrowArray.children[i];
+    childrenVector.push_back(
+        allRows ? importFromArrowImpl(
+                      childSchema,
+                      childArray,
+                      ImportRows::all(childArray.length),
+                      pool,
+                      isViewer)
+                : importFromArrowImpl(
+                      childSchema, childArray, rows, pool, isViewer));
   }
   return std::make_shared<RowVector>(
       pool,
@@ -2272,7 +2355,11 @@ ArrayVectorPtr createArrayVector(
   auto sizes =
       computeSizes(offsets->as<vector_size_t>(), arrowArray.length, pool);
   auto elements = importFromArrowImpl(
-      *arrowSchema.children[0], *arrowArray.children[0], pool, isViewer);
+      *arrowSchema.children[0],
+      *arrowArray.children[0],
+      ImportRows::all(arrowArray.children[0]->length),
+      pool,
+      isViewer);
   return std::make_shared<ArrayVector>(
       pool,
       type,
@@ -2300,7 +2387,11 @@ MapVectorPtr createMapVector(
       computeSizes(offsets->as<vector_size_t>(), arrowArray.length, pool);
   // Arrow wraps keys and values into a struct.
   auto entries = importFromArrowImpl(
-      *arrowSchema.children[0], *arrowArray.children[0], pool, isViewer);
+      *arrowSchema.children[0],
+      *arrowArray.children[0],
+      ImportRows::all(arrowArray.children[0]->length),
+      pool,
+      isViewer);
   VELOX_CHECK(entries->type()->isRow());
   const auto& rows = *entries->asUnchecked<RowVector>();
   VELOX_CHECK_EQ(rows.childrenSize(), 2);
@@ -2335,7 +2426,11 @@ VectorPtr createDictionaryVector(
       arrowArray.buffers[1], arrowArray.length * sizeof(vector_size_t));
   auto type = importFromArrow(*arrowSchema.dictionary);
   auto wrapped = importFromArrowImpl(
-      *arrowSchema.dictionary, *arrowArray.dictionary, pool, isViewer);
+      *arrowSchema.dictionary,
+      *arrowArray.dictionary,
+      ImportRows::all(arrowArray.dictionary->length),
+      pool,
+      isViewer);
   return BaseVector::wrapInDictionary(
       std::move(nulls),
       std::move(indices),
@@ -2355,7 +2450,11 @@ VectorPtr createVectorFromReeArray(
   VELOX_CHECK_EQ(arrowArray.null_count, 0);
 
   auto values = importFromArrowImpl(
-      *arrowSchema.children[1], *arrowArray.children[1], pool, isViewer);
+      *arrowSchema.children[1],
+      *arrowArray.children[1],
+      ImportRows::all(arrowArray.children[1]->length),
+      pool,
+      isViewer);
 
   const auto& runEndSchema = *arrowSchema.children[0];
   auto runEndType = importFromArrowImpl(runEndSchema.format, runEndSchema);
@@ -2398,32 +2497,31 @@ VectorPtr createVectorFromReeArray(
 // Set valid timestamp values according to the input and timestamp unit.
 void setTimestamps(
     const int64_t* input,
-    int64_t length,
+    const ImportRows& rows,
     TimestampUnit unit,
     Timestamp* rawTimestamps) {
   switch (unit) {
     case TimestampUnit::kSecond: {
-      for (int64_t i = 0; i < length; ++i) {
-        rawTimestamps[i] = Timestamp(input[i], 0);
-      }
+      rows.forEach(
+          [&](vector_size_t i) { rawTimestamps[i] = Timestamp(input[i], 0); });
       break;
     }
     case TimestampUnit::kMilli: {
-      for (int64_t i = 0; i < length; ++i) {
+      rows.forEach([&](vector_size_t i) {
         rawTimestamps[i] = Timestamp::fromMillis(input[i]);
-      }
+      });
       break;
     }
     case TimestampUnit::kMicro: {
-      for (int64_t i = 0; i < length; ++i) {
+      rows.forEach([&](vector_size_t i) {
         rawTimestamps[i] = Timestamp::fromMicros(input[i]);
-      }
+      });
       break;
     }
     case TimestampUnit::kNano: {
-      for (int64_t i = 0; i < length; ++i) {
+      rows.forEach([&](vector_size_t i) {
         rawTimestamps[i] = Timestamp::fromNanos(input[i]);
-      }
+      });
       break;
     }
     default:
@@ -2436,41 +2534,41 @@ void setTimestamps(
 void setTimestamps(
     const int64_t* input,
     BufferPtr nulls,
-    int64_t length,
+    const ImportRows& rows,
     TimestampUnit unit,
     Timestamp* rawTimestamps) {
   const auto* rawNulls = nulls->as<const uint64_t>();
   switch (unit) {
     case TimestampUnit::kSecond: {
-      for (size_t i = 0; i < length; ++i) {
+      rows.forEach([&](vector_size_t i) {
         if (!bits::isBitNull(rawNulls, i)) {
           rawTimestamps[i] = Timestamp(input[i], 0);
         }
-      }
+      });
       break;
     }
     case TimestampUnit::kMilli: {
-      for (size_t i = 0; i < length; ++i) {
+      rows.forEach([&](vector_size_t i) {
         if (!bits::isBitNull(rawNulls, i)) {
           rawTimestamps[i] = Timestamp::fromMillis(input[i]);
         }
-      }
+      });
       break;
     }
     case TimestampUnit::kMicro: {
-      for (size_t i = 0; i < length; ++i) {
+      rows.forEach([&](vector_size_t i) {
         if (!bits::isBitNull(rawNulls, i)) {
           rawTimestamps[i] = Timestamp::fromMicros(input[i]);
         }
-      }
+      });
       break;
     }
     case TimestampUnit::kNano: {
-      for (size_t i = 0; i < length; ++i) {
+      rows.forEach([&](vector_size_t i) {
         if (!bits::isBitNull(rawNulls, i)) {
           rawTimestamps[i] = Timestamp::fromNanos(input[i]);
         }
-      }
+      });
       break;
     }
     default:
@@ -2487,36 +2585,37 @@ VectorPtr createTimeVectorFromArrow(
     BufferPtr nulls,
     const TArrowTime* input,
     vector_size_t length,
+    const ImportRows& rows,
     int64_t nullCount) {
-  BufferPtr times = AlignedBuffer::allocate<int64_t>(length, pool);
+  BufferPtr times = allocateValues<int64_t>(length, rows, pool);
   auto* rawTimes = times->asMutable<int64_t>();
 
   // Convert from Arrow time unit to Velox TIME (int64_t milliseconds).
   if (nulls == nullptr) {
     switch (unit) {
       case TimeUnit::kSecond:
-        for (auto i = 0; i < length; ++i) {
+        rows.forEach([&](vector_size_t i) {
           rawTimes[i] = static_cast<int64_t>(input[i]) *
               1'000; // seconds to milliseconds.
-        }
+        });
         break;
       case TimeUnit::kMilli:
-        for (auto i = 0; i < length; ++i) {
+        rows.forEach([&](vector_size_t i) {
           rawTimes[i] =
               static_cast<int64_t>(input[i]); // already in milliseconds.
-        }
+        });
         break;
       case TimeUnit::kMicro:
-        for (auto i = 0; i < length; ++i) {
+        rows.forEach([&](vector_size_t i) {
           rawTimes[i] = static_cast<int64_t>(input[i]) /
               1'000; // microseconds to milliseconds.
-        }
+        });
         break;
       case TimeUnit::kNano:
-        for (auto i = 0; i < length; ++i) {
+        rows.forEach([&](vector_size_t i) {
           rawTimes[i] = static_cast<int64_t>(input[i]) /
               1'000'000; // nanoseconds to milliseconds.
-        }
+        });
         break;
       default:
         VELOX_UNREACHABLE();
@@ -2525,32 +2624,32 @@ VectorPtr createTimeVectorFromArrow(
     const auto* rawNulls = nulls->as<const uint64_t>();
     switch (unit) {
       case TimeUnit::kSecond:
-        for (auto i = 0; i < length; ++i) {
+        rows.forEach([&](vector_size_t i) {
           if (!bits::isBitNull(rawNulls, i)) {
             rawTimes[i] = static_cast<int64_t>(input[i]) * 1'000;
           }
-        }
+        });
         break;
       case TimeUnit::kMilli:
-        for (auto i = 0; i < length; ++i) {
+        rows.forEach([&](vector_size_t i) {
           if (!bits::isBitNull(rawNulls, i)) {
             rawTimes[i] = static_cast<int64_t>(input[i]);
           }
-        }
+        });
         break;
       case TimeUnit::kMicro:
-        for (auto i = 0; i < length; ++i) {
+        rows.forEach([&](vector_size_t i) {
           if (!bits::isBitNull(rawNulls, i)) {
             rawTimes[i] = static_cast<int64_t>(input[i]) / 1'000;
           }
-        }
+        });
         break;
       case TimeUnit::kNano:
-        for (auto i = 0; i < length; ++i) {
+        rows.forEach([&](vector_size_t i) {
           if (!bits::isBitNull(rawNulls, i)) {
             rawTimes[i] = static_cast<int64_t>(input[i]) / 1'000'000;
           }
-        }
+        });
         break;
       default:
         VELOX_UNREACHABLE();
@@ -2576,6 +2675,7 @@ VectorPtr createTimeVector(
     BufferPtr nulls,
     const void* input,
     vector_size_t length,
+    const ImportRows& rows,
     int64_t nullCount,
     bool isTime32) {
   if (isTime32) {
@@ -2586,6 +2686,7 @@ VectorPtr createTimeVector(
         nulls,
         static_cast<const int32_t*>(input),
         length,
+        rows,
         nullCount);
   }
   return createTimeVectorFromArrow<int64_t>(
@@ -2595,6 +2696,7 @@ VectorPtr createTimeVector(
       nulls,
       static_cast<const int64_t*>(input),
       length,
+      rows,
       nullCount);
 }
 
@@ -2605,13 +2707,14 @@ VectorPtr createTimestampVector(
     BufferPtr nulls,
     const int64_t* input,
     vector_size_t length,
+    const ImportRows& rows,
     int64_t nullCount) {
-  BufferPtr timestamps = AlignedBuffer::allocate<Timestamp>(length, pool);
+  BufferPtr timestamps = allocateValues<Timestamp>(length, rows, pool);
   auto* rawTimestamps = timestamps->asMutable<Timestamp>();
   if (nulls == nullptr) {
-    setTimestamps(input, length, unit, rawTimestamps);
+    setTimestamps(input, rows, unit, rawTimestamps);
   } else if (length > nullCount) {
-    setTimestamps(input, nulls, length, unit, rawTimestamps);
+    setTimestamps(input, nulls, rows, unit, rawTimestamps);
   }
   return std::make_shared<FlatVector<Timestamp>>(
       pool,
@@ -2650,20 +2753,21 @@ VectorPtr createShortDecimalVectorFromInt32Decimals(
     BufferPtr nulls,
     const int32_t* input,
     vector_size_t length,
+    const ImportRows& rows,
     int64_t nullCount) {
   auto values = AlignedBuffer::allocate<int64_t>(length, pool, 0);
   auto* rawValues = values->asMutable<int64_t>();
   if (nulls == nullptr) {
-    for (vector_size_t i = 0; i < length; ++i) {
+    rows.forEach([&](vector_size_t i) {
       rawValues[i] = static_cast<int64_t>(input[i]);
-    }
+    });
   } else if (length > nullCount) {
     const auto* rawNulls = nulls->as<const uint64_t>();
-    for (vector_size_t i = 0; i < length; ++i) {
+    rows.forEach([&](vector_size_t i) {
       if (!bits::isBitNull(rawNulls, i)) {
         rawValues[i] = static_cast<int64_t>(input[i]);
       }
-    }
+    });
   }
 
   return createFlatVector<TypeKind::BIGINT>(
@@ -2676,12 +2780,13 @@ VectorPtr createShortDecimalVectorFromLongDecimals(
     BufferPtr nulls,
     const int128_t* input,
     vector_size_t length,
+    const ImportRows& rows,
     int64_t nullCount) {
-  auto values = AlignedBuffer::allocate<int64_t>(length, pool);
+  auto values = allocateValues<int64_t>(length, rows, pool);
   auto rawValues = values->asMutable<int64_t>();
-  for (size_t i = 0; i < length; ++i) {
+  rows.forEach([&](vector_size_t i) {
     memcpy(rawValues + i, input + i, sizeof(int64_t));
-  }
+  });
 
   return createFlatVector<TypeKind::BIGINT>(
       pool, type, std::move(nulls), length, values, nullCount);
@@ -2696,6 +2801,7 @@ VectorPtr createLongDecimalVector(
     BufferPtr nulls,
     const int128_t* input,
     vector_size_t length,
+    const ImportRows& rows,
     int64_t nullCount,
     WrapInBufferViewFunc wrapInBufferView) {
   if ((reinterpret_cast<uintptr_t>(input) & 0xf) == 0) {
@@ -2709,9 +2815,11 @@ VectorPtr createLongDecimalVector(
         nullCount);
   }
 
-  auto values = AlignedBuffer::allocate<int128_t>(length, pool);
+  auto values = allocateValues<int128_t>(length, rows, pool);
   auto rawValues = values->asMutable<int128_t>();
-  memcpy(rawValues, input, length * sizeof(int128_t));
+  rows.forEach([&](vector_size_t i) {
+    memcpy(rawValues + i, input + i, sizeof(int128_t));
+  });
 
   return createFlatVector<TypeKind::HUGEINT>(
       pool, type, std::move(nulls), length, values, nullCount);
@@ -2724,6 +2832,7 @@ bool isREE(const ArrowSchema& arrowSchema) {
 VectorPtr importFromArrowImpl(
     ArrowSchema& arrowSchema,
     ArrowArray& arrowArray,
+    const ImportRows& rows,
     memory::MemoryPool* pool,
     bool isViewer,
     WrapInBufferViewFunc wrapInBufferView) {
@@ -2735,6 +2844,10 @@ VectorPtr importFromArrowImpl(
       "Offsets are not supported during arrow conversion yet.");
   VELOX_CHECK_GE(
       arrowArray.length, 0, "Array length needs to be non-negative.");
+  VELOX_USER_CHECK_LE(
+      rows.end(),
+      arrowArray.length,
+      "Selected rows must be within the Arrow array.");
 
   // First parse and generate a Velox type.
   auto type = importFromArrow(arrowSchema);
@@ -2783,7 +2896,7 @@ VectorPtr importFromArrowImpl(
     // Import StringView from Utf8View/BinaryView (Zero-copy)
     if (arrowSchema.format[0] == 'v') {
       return createStringFlatVectorFromUtf8View(
-          pool, type, nulls, arrowArray, wrapInBufferView);
+          pool, type, nulls, arrowArray, rows, wrapInBufferView);
     }
 
     if (arrowSchema.format[0] == 'w') {
@@ -2792,6 +2905,7 @@ VectorPtr importFromArrowImpl(
           type,
           nulls,
           arrowArray,
+          rows,
           parseFixedSizeBinaryWidth(arrowSchema.format),
           wrapInBufferView);
     }
@@ -2807,6 +2921,7 @@ VectorPtr importFromArrowImpl(
           type,
           nulls,
           arrowArray.length,
+          rows,
           static_cast<const int64_t*>(arrowArray.buffers[1]), // offsets
           static_cast<const char*>(arrowArray.buffers[2]), // values
           arrowArray.null_count,
@@ -2817,6 +2932,7 @@ VectorPtr importFromArrowImpl(
         type,
         nulls,
         arrowArray.length,
+        rows,
         static_cast<const int32_t*>(arrowArray.buffers[1]), // offsets
         static_cast<const char*>(arrowArray.buffers[2]), // values
         arrowArray.null_count,
@@ -2829,6 +2945,7 @@ VectorPtr importFromArrowImpl(
         nulls,
         static_cast<const int64_t*>(arrowArray.buffers[1]),
         arrowArray.length,
+        rows,
         arrowArray.null_count);
   } else if (type->isTime()) {
     VELOX_DCHECK(type->equivalent(*TIME()));
@@ -2842,6 +2959,7 @@ VectorPtr importFromArrowImpl(
         nulls,
         arrowArray.buffers[1],
         arrowArray.length,
+        rows,
         arrowArray.null_count,
         isTime32);
   } else if (type->isShortDecimal()) {
@@ -2854,6 +2972,7 @@ VectorPtr importFromArrowImpl(
           nulls,
           static_cast<const int32_t*>(arrowArray.buffers[1]),
           arrowArray.length,
+          rows,
           arrowArray.null_count);
     }
     if (bitWidth == 64) {
@@ -2879,6 +2998,7 @@ VectorPtr importFromArrowImpl(
         nulls,
         static_cast<const int128_t*>(arrowArray.buffers[1]),
         arrowArray.length,
+        rows,
         arrowArray.null_count);
   } else if (type->isLongDecimal()) {
     // Validate that the format is actually 128.
@@ -2895,6 +3015,7 @@ VectorPtr importFromArrowImpl(
         nulls,
         static_cast<const int128_t*>(arrowArray.buffers[1]),
         arrowArray.length,
+        rows,
         arrowArray.null_count,
         wrapInBufferView);
   } else if (type->isRow()) {
@@ -2905,6 +3026,7 @@ VectorPtr importFromArrowImpl(
         nulls,
         arrowSchema,
         arrowArray,
+        rows,
         isViewer);
   } else if (type->isArray()) {
     return createArrayVector(
@@ -2944,11 +3066,17 @@ VectorPtr importFromArrowImpl(
 VectorPtr importFromArrowImpl(
     ArrowSchema& arrowSchema,
     ArrowArray& arrowArray,
+    const ImportRows& rows,
     memory::MemoryPool* pool,
     bool isViewer) {
   if (isViewer) {
     return importFromArrowImpl(
-        arrowSchema, arrowArray, pool, isViewer, wrapInBufferViewAsViewer);
+        arrowSchema,
+        arrowArray,
+        rows,
+        pool,
+        isViewer,
+        wrapInBufferViewAsViewer);
   }
 
   // This Vector will take over the ownership of `arrowSchema` and `arrowArray`
@@ -2982,6 +3110,7 @@ VectorPtr importFromArrowImpl(
   return importFromArrowImpl(
       *schemaReleaser,
       *arrayReleaser,
+      rows,
       pool,
       /*isViewer=*/false,
       [&schemaReleaser, &arrayReleaser](const void* buffer, size_t length) {
@@ -2999,6 +3128,7 @@ VectorPtr importFromArrowAsViewer(
   return importFromArrowImpl(
       const_cast<ArrowSchema&>(arrowSchema),
       const_cast<ArrowArray&>(arrowArray),
+      ImportRows::all(arrowArray.length),
       pool,
       true);
 }
@@ -3007,7 +3137,30 @@ VectorPtr importFromArrowAsOwner(
     ArrowSchema& arrowSchema,
     ArrowArray& arrowArray,
     memory::MemoryPool* pool) {
-  return importFromArrowImpl(arrowSchema, arrowArray, pool, false);
+  return importFromArrowImpl(
+      arrowSchema, arrowArray, ImportRows::all(arrowArray.length), pool, false);
+}
+
+VectorPtr importFromArrowAsViewer(
+    const ArrowSchema& arrowSchema,
+    const ArrowArray& arrowArray,
+    const SelectivityVector& rows,
+    memory::MemoryPool* pool) {
+  return importFromArrowImpl(
+      const_cast<ArrowSchema&>(arrowSchema),
+      const_cast<ArrowArray&>(arrowArray),
+      ImportRows(rows),
+      pool,
+      true);
+}
+
+VectorPtr importFromArrowAsOwner(
+    ArrowSchema& arrowSchema,
+    ArrowArray& arrowArray,
+    const SelectivityVector& rows,
+    memory::MemoryPool* pool) {
+  return importFromArrowImpl(
+      arrowSchema, arrowArray, ImportRows(rows), pool, false);
 }
 
 } // namespace facebook::velox
