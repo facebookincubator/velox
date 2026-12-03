@@ -21,6 +21,7 @@
 #include "velox/common/Casts.h"
 #include "velox/common/base/RandomUtil.h"
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/dwio/common/BufferedInput.h"
 #include "velox/dwio/common/Mutation.h"
 #include "velox/dwio/parquet/common/ParquetRuntimeStats.h"
 #include "velox/dwio/parquet/reader/ParquetColumnReader.h"
@@ -108,6 +109,49 @@ class ParquetReaderTest : public ParquetTestBase {
     parquetOptions->setFooterMemoryTrackingThreshold(1);
     readerOptions.setFormatSpecificOptions(std::move(parquetOptions));
     return readerOptions;
+  }
+
+  // Reads the file at 'filePath' to exhaustion across ALL row groups with
+  // 'filter' (none if null) pushed down onto column 'ts' of 'schema', and
+  // returns the rows that survive. assertReadWithReaderAndExpected cannot be
+  // used for this: it stops as soon as it has seen as many rows as expected and
+  // then requires EOF, which only holds when the matches happen to live in the
+  // last row group.
+  RowVectorPtr readSurviving(
+      const std::string& filePath,
+      const RowTypePtr& schema,
+      std::unique_ptr<common::Filter> filter) {
+    auto readerOptions = makeDefaultReaderOptions();
+    readerOptions.setFileSchema(schema);
+    auto input = std::make_unique<dwio::common::BufferedInput>(
+        std::make_shared<LocalReadFile>(filePath),
+        FileIoContext{.pool = leafPool_.get()});
+    auto reader =
+        std::make_unique<ParquetReader>(std::move(input), readerOptions);
+    auto scanSpec = makeScanSpec(schema);
+    scanSpec->getOrCreateChild(common::Subfield("ts"))
+        ->setFilter(std::move(filter));
+    auto rowReaderOpts = makeRowReaderOpts(schema);
+    rowReaderOpts.setScanSpec(scanSpec);
+    auto rowReader = reader->createRowReader(rowReaderOpts);
+
+    auto surviving = std::dynamic_pointer_cast<RowVector>(
+        BaseVector::create(schema, 0, leafPool_.get()));
+    VectorPtr batch = BaseVector::create(schema, 0, leafPool_.get());
+    while (rowReader->next(1'000, batch) > 0) {
+      // next() reports rows SCANNED, so a row group in which nothing survives
+      // still returns a positive count with an empty batch whose children are
+      // not allocated. Skip those rather than dereferencing them.
+      auto* row = batch->as<RowVector>();
+      if (row == nullptr || row->size() == 0) {
+        continue;
+      }
+      row->loadedVector();
+      const auto offset = surviving->size();
+      surviving->resize(offset + row->size());
+      surviving->copy(row, offset, 0, row->size());
+    }
+    return surviving;
   }
 };
 
@@ -3583,109 +3627,82 @@ TEST_F(ParquetReaderTest, icebergTimestamptzRowGroupPruning) {
   const auto schema =
       ROW({"id", "ts"}, {INTEGER(), TIMESTAMP_WITH_TIME_ZONE()});
   const auto utc = tz::getTimeZoneID("UTC");
-  auto readerOptions = makeDefaultReaderOptions();
-  readerOptions.setFileSchema(schema);
-
-  // Reads to exhaustion across ALL row groups and returns the surviving rows.
-  // assertReadWithReaderAndExpected cannot be used here: it stops as soon as it
-  // has seen as many rows as expected and then requires EOF, which only holds
-  // when the matches happen to live in the last row group.
-  const auto readSurviving = [&](std::unique_ptr<common::Filter> filter) {
-    auto reader =
-        createReader("timestamptz_micros_rowgroups.parquet", readerOptions);
-    auto scanSpec = makeScanSpec(schema);
-    scanSpec->getOrCreateChild(common::Subfield("ts"))
-        ->setFilter(std::move(filter));
-    auto rowReaderOpts = makeRowReaderOpts(schema);
-    rowReaderOpts.setScanSpec(scanSpec);
-    auto rowReader = reader->createRowReader(rowReaderOpts);
-
-    std::vector<int32_t> ids;
-    std::vector<int64_t> packedValues;
-    VectorPtr result = BaseVector::create(schema, 0, leafPool_.get());
-    while (rowReader->next(1000, result) > 0) {
-      // next() reports rows SCANNED, so a row group in which nothing survives
-      // still returns a positive count with an empty batch whose children are
-      // not allocated. Skip those rather than dereferencing them.
-      auto* row = result->as<RowVector>();
-      if (row == nullptr || row->size() == 0) {
-        continue;
-      }
-      auto* idColumn =
-          row->childAt(0)->loadedVector()->as<SimpleVector<int32_t>>();
-      auto* tsColumn =
-          row->childAt(1)->loadedVector()->as<SimpleVector<int64_t>>();
-      // ASSERT_* cannot be used in a value-returning lambda: it expands to a
-      // bare `return`.
-      if (idColumn == nullptr || tsColumn == nullptr) {
-        ADD_FAILURE() << "unexpected vector encoding in the scan output";
-        break;
-      }
-      for (auto i = 0; i < row->size(); ++i) {
-        ids.push_back(idColumn->valueAt(i));
-        packedValues.push_back(tsColumn->valueAt(i));
-      }
-    }
-    return std::make_pair(ids, packedValues);
-  };
+  const auto filePath =
+      getExampleFilePath("timestamptz_micros_rowgroups.parquet");
 
   // ts >= 2021-01-01T00:00:00Z: only the last row group qualifies.
   {
-    auto [ids, values] = readSurviving(
+    auto surviving = readSurviving(
+        filePath,
+        schema,
         std::make_unique<common::BigintRange>(
             pack(1609459200000, utc),
             std::numeric_limits<int64_t>::max(),
             false));
-    EXPECT_EQ(ids, std::vector<int32_t>({7, 8, 9}));
-    EXPECT_EQ(
-        values,
-        std::vector<int64_t>(
-            {pack(1609459200000, utc),
-             pack(1623758400123, utc),
-             pack(1640995199999, utc)}));
+    test::assertEqualVectors(
+        makeRowVector({
+            makeFlatVector<int32_t>({7, 8, 9}),
+            makeFlatVector<int64_t>(
+                {pack(1609459200000, utc),
+                 pack(1623758400123, utc),
+                 pack(1640995199999, utc)},
+                TIMESTAMP_WITH_TIME_ZONE()),
+        }),
+        surviving);
   }
 
   // ts < 2020-01-01T00:00:00Z: only the FIRST row group qualifies. Pruning in
   // the other direction, so a guard that merely happened to keep the last group
   // would not satisfy both halves.
   {
-    auto [ids, values] = readSurviving(
+    auto surviving = readSurviving(
+        filePath,
+        schema,
         std::make_unique<common::BigintRange>(
             std::numeric_limits<int64_t>::min(),
             pack(1577836800000, utc) - 1,
             false));
-    EXPECT_EQ(ids, std::vector<int32_t>({1, 2, 3}));
-    EXPECT_EQ(
-        values,
-        std::vector<int64_t>(
-            {pack(1546300800000, utc),
-             pack(1560600000000, utc),
-             pack(1577836799999, utc)}));
+    test::assertEqualVectors(
+        makeRowVector({
+            makeFlatVector<int32_t>({1, 2, 3}),
+            makeFlatVector<int64_t>(
+                {pack(1546300800000, utc),
+                 pack(1560600000000, utc),
+                 pack(1577836799999, utc)},
+                TIMESTAMP_WITH_TIME_ZONE()),
+        }),
+        surviving);
   }
 
   // A middle-group predicate: matches must come from row group 1 only, and the
   // NULL that lives there must not survive a value predicate.
   {
-    auto [ids, values] = readSurviving(
+    auto surviving = readSurviving(
+        filePath,
+        schema,
         std::make_unique<common::BigintRange>(
             pack(1577836800000, utc), pack(1609459199999, utc), false));
-    EXPECT_EQ(ids, std::vector<int32_t>({4, 6}));
-    EXPECT_EQ(
-        values,
-        std::vector<int64_t>(
-            {pack(1577836800000, utc), pack(1609459199999, utc)}));
+    test::assertEqualVectors(
+        makeRowVector({
+            makeFlatVector<int32_t>({4, 6}),
+            makeFlatVector<int64_t>(
+                {pack(1577836800000, utc), pack(1609459199999, utc)},
+                TIMESTAMP_WITH_TIME_ZONE()),
+        }),
+        surviving);
   }
 
   // A predicate that genuinely matches nothing must still return nothing: the
   // guard declines to prune, it must not turn an empty result into rows.
   {
-    auto [ids, values] = readSurviving(
+    auto surviving = readSurviving(
+        filePath,
+        schema,
         std::make_unique<common::BigintRange>(
             pack(1893456000000, utc), // 2030-01-01
             std::numeric_limits<int64_t>::max(),
             false));
-    EXPECT_TRUE(ids.empty());
-    EXPECT_TRUE(values.empty());
+    EXPECT_EQ(surviving->size(), 0);
   }
 }
 
@@ -3898,6 +3915,86 @@ TEST_F(ParquetReaderTest, legacyRepeatedTimestamptzAsArray) {
     VELOX_ASSERT_THROW(
         buildReader(filePath),
         "Cannot read Parquet column 'ts' as TIMESTAMP WITH TIME ZONE");
+  }
+}
+
+// A NANOS file can hold ticks that no packed TIMESTAMP WITH TIME ZONE value
+// maps to: INT64_MAX ticks is 9'223'372'036'854ms, so a filter that starts
+// at 9'223'372'036'855ms matches nothing in the file. Clamping the translated
+// tick window to int64 must not turn such a disjoint range into one that keeps
+// the extreme rows.
+TEST_F(ParquetReaderTest, icebergTimestamptzNanosRangeOutsideInt64) {
+  using TimeUnit = parquet_arrow::LogicalType::TimeUnit;
+
+  const auto schema = ROW("ts", TIMESTAMP_WITH_TIME_ZONE());
+  const auto utc = tz::getTimeZoneID("UTC");
+  const auto filePath = tempPath_->getPath() + "/nanos_extremes.parquet";
+  writeInt64TimestampColumn(
+      filePath,
+      parquet_arrow::Repetition::kOptional,
+      /*isAdjustedToUtc=*/true,
+      TimeUnit::kNanos,
+      {std::numeric_limits<int64_t>::min(),
+       -1,
+       0,
+       std::numeric_limits<int64_t>::max()},
+      {1, 1, 1, 1},
+      {});
+
+  const auto makeExpected = [&](const std::vector<int64_t>& millis) {
+    std::vector<int64_t> packed;
+    for (const auto value : millis) {
+      packed.push_back(pack(value, utc));
+    }
+    return makeRowVector({
+        makeFlatVector<int64_t>(packed, TIMESTAMP_WITH_TIME_ZONE()),
+    });
+  };
+
+  {
+    SCOPED_TRACE("No filter");
+    test::assertEqualVectors(
+        makeExpected({-9'223'372'036'854, 0, 0, 9'223'372'036'854}),
+        readSurviving(filePath, schema, nullptr));
+  }
+
+  {
+    SCOPED_TRACE("Range starts above every tick in the file");
+    test::assertEqualVectors(
+        makeExpected({}),
+        readSurviving(
+            filePath,
+            schema,
+            std::make_unique<common::BigintRange>(
+                pack(9'223'372'036'855, utc),
+                std::numeric_limits<int64_t>::max(),
+                false)));
+  }
+
+  {
+    SCOPED_TRACE("Range ends below every tick in the file");
+    test::assertEqualVectors(
+        makeExpected({}),
+        readSurviving(
+            filePath,
+            schema,
+            std::make_unique<common::BigintRange>(
+                std::numeric_limits<int64_t>::min(),
+                pack(-9'223'372'036'855, utc),
+                false)));
+  }
+
+  {
+    SCOPED_TRACE("Range starts at the last millisecond the file can hold");
+    test::assertEqualVectors(
+        makeExpected({9'223'372'036'854}),
+        readSurviving(
+            filePath,
+            schema,
+            std::make_unique<common::BigintRange>(
+                pack(9'223'372'036'854, utc),
+                std::numeric_limits<int64_t>::max(),
+                false)));
   }
 }
 

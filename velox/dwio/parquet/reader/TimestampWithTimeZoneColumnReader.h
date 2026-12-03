@@ -18,39 +18,13 @@
 
 #include "velox/dwio/parquet/reader/IntegerColumnReader.h"
 #include "velox/dwio/parquet/reader/ParquetColumnReader.h"
+#include "velox/dwio/parquet/reader/TimestampWithTimeZoneFilter.h"
 #include "velox/dwio/parquet/thrift/ParquetThrift.h"
 #include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/type/tz/TimeZoneMap.h"
 
 namespace facebook::velox::parquet {
 namespace detail {
-
-/// Narrows one raw Parquet timestamp value to milliseconds since the epoch.
-///
-/// Truncates toward zero, deliberately. Presto's Java reader for the same
-/// column (presto-parquet LongTimestampMicrosColumnReader) computes
-///     long utcMillis = MICROSECONDS.toMillis(value);
-///     packDateTimeWithZone(utcMillis, UTC_KEY);
-/// and TimeUnit.toMillis truncates toward zero, so -499'999us becomes -499ms
-/// there. A native worker has to return the same value as a Java worker reading
-/// the same file, so this follows Java rather than Velox's Timestamp, which
-/// keeps a non-negative nanos field and would floor to -500ms. The two differ
-/// only for pre-epoch instants with sub-millisecond precision.
-inline int64_t toMillisUtc(int64_t value, TimestampPrecision filePrecision) {
-  switch (filePrecision) {
-    case TimestampPrecision::kMilliseconds:
-      return value;
-    case TimestampPrecision::kMicroseconds:
-      return value / 1'000;
-    case TimestampPrecision::kNanoseconds:
-      return value / 1'000'000;
-    default:
-      VELOX_USER_FAIL(
-          "Unsupported Parquet timestamp precision for TIMESTAMP WITH TIME "
-          "ZONE: {}",
-          static_cast<int32_t>(filePrecision));
-  }
-}
 
 /// Applies a filter that is expressed over PACKED TIMESTAMP WITH TIME ZONE
 /// values to the raw Parquet values this reader actually sees, by converting
@@ -145,7 +119,9 @@ class PackedFilterAdapter final : public velox::common::Filter {
         utcZoneKey_{utcZoneKey} {}
 
   int64_t toPacked(int64_t value) const {
-    return pack(toMillisUtc(value, filePrecision_), utcZoneKey_);
+    return pack(
+        TimestampWithTimeZoneFilter::toMillisUtc(value, filePrecision_),
+        utcZoneKey_);
   }
 
   // Set only for clones, which own their delegate.
@@ -192,23 +168,7 @@ class TimestampWithTimeZoneColumnReader : public IntegerColumnReader {
         *logicalType->get_TIMESTAMP().isAdjustedToUTC(),
         "TIMESTAMP WITH TIME ZONE requires isAdjustedToUTC=true");
 
-    // By value, not const ref: see the note in ParquetReader.cpp -- a
-    // const-qualified thrift field_ref uses a deprecated operator->.
-    auto unit = logicalType->get_TIMESTAMP().unit();
-    switch (unit->getType()) {
-      case thrift::TimeUnit::Type::MILLIS:
-        filePrecision_ = TimestampPrecision::kMilliseconds;
-        break;
-      case thrift::TimeUnit::Type::MICROS:
-        filePrecision_ = TimestampPrecision::kMicroseconds;
-        break;
-      case thrift::TimeUnit::Type::NANOS:
-        filePrecision_ = TimestampPrecision::kNanoseconds;
-        break;
-      default:
-        VELOX_USER_FAIL(
-            "Unsupported Parquet TIMESTAMP unit for TIMESTAMP WITH TIME ZONE");
-    }
+    filePrecision_ = TimestampWithTimeZoneFilter::filePrecision(*logicalType);
   }
 
   void read(
@@ -227,20 +187,6 @@ class TimestampWithTimeZoneColumnReader : public IntegerColumnReader {
     // Reader = this class, so readHelper below translates pushed-down filters.
     readCommon<TimestampWithTimeZoneColumnReader, true>(rows);
     readOffset_ += rows.back() + 1;
-  }
-
-  /// Number of file ticks in one millisecond.
-  int64_t ticksPerMilli() const {
-    switch (filePrecision_) {
-      case TimestampPrecision::kMilliseconds:
-        return 1;
-      case TimestampPrecision::kMicroseconds:
-        return 1'000;
-      case TimestampPrecision::kNanoseconds:
-        return 1'000'000;
-      default:
-        VELOX_UNREACHABLE();
-    }
   }
 
   /// Rewrites a range expressed over PACKED TIMESTAMP WITH TIME ZONE values
@@ -281,37 +227,13 @@ class TimestampWithTimeZoneColumnReader : public IntegerColumnReader {
         ceilDiv(static_cast<__int128_t>(filter.lower()) - key, kPackUnit);
     const __int128_t millisHigh =
         floorDiv(static_cast<__int128_t>(filter.upper()) - key, kPackUnit);
-    if (millisLow > millisHigh) {
-      // No instant can satisfy the range: lower > upper matches nothing.
-      return velox::common::BigintRange(1, 0, filter.nullAllowed());
-    }
-    const __int128_t ticks = ticksPerMilli();
-    // toMillisUtc truncates toward zero, so the tick window mapping to
-    // millisecond m is
-    //     [m*ticks,             m*ticks + ticks - 1]  for m > 0
-    //     [m*ticks - ticks + 1, m*ticks + ticks - 1]  for m == 0
-    //     [m*ticks - ticks + 1, m*ticks]              for m < 0
-    // Millisecond 0 straddles zero because both -999us and +999us truncate to
-    // 0ms, which is why the boundary tests below are <= 0 and >= 0 rather than
-    // < 0. The union over a contiguous millisecond range is itself contiguous,
-    // so the low edge comes from millisLow and the high edge from millisHigh.
-    const __int128_t lowEdge =
-        millisLow <= 0 ? millisLow * ticks - ticks + 1 : millisLow * ticks;
-    const __int128_t highEdge =
-        millisHigh >= 0 ? millisHigh * ticks + ticks - 1 : millisHigh * ticks;
-    // Clamping is safe in both directions: if a true bound falls outside int64,
-    // every representable file value is on the passing side of it.
-    const auto clamp = [](__int128_t v) -> int64_t {
-      if (v < static_cast<__int128_t>(std::numeric_limits<int64_t>::min())) {
-        return std::numeric_limits<int64_t>::min();
-      }
-      if (v > static_cast<__int128_t>(std::numeric_limits<int64_t>::max())) {
-        return std::numeric_limits<int64_t>::max();
-      }
-      return static_cast<int64_t>(v);
-    };
-    return velox::common::BigintRange(
-        clamp(lowEdge), clamp(highEdge), filter.nullAllowed());
+    // Both quotients fit int64 because the packed bounds do and kPackUnit > 1.
+    return TimestampWithTimeZoneFilter::toTickRange(
+        velox::common::BigintRange(
+            static_cast<int64_t>(millisLow),
+            static_cast<int64_t>(millisHigh),
+            filter.nullAllowed()),
+        filePrecision_);
   }
 
   template <
@@ -373,8 +295,10 @@ class TimestampWithTimeZoneColumnReader : public IntegerColumnReader {
       if ((*result)->isNullAt(i)) {
         continue;
       }
-      rawValues[i] =
-          pack(detail::toMillisUtc(rawValues[i], filePrecision_), utcZoneKey_);
+      rawValues[i] = pack(
+          TimestampWithTimeZoneFilter::toMillisUtc(
+              rawValues[i], filePrecision_),
+          utcZoneKey_);
     }
   }
 
