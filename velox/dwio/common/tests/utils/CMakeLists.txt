@@ -34,6 +34,7 @@ velox_add_test_headers(
 
 target_link_libraries(
   velox_dwio_common_test_utils
+  velox_parse_utils
   Folly::folly
   fmt::fmt
   glog::glog
