@@ -340,7 +340,7 @@ TEST_F(AdapterOperatorTest, declinedOperatorIsRejectedWithoutFallback) {
   std::shared_ptr<exec::Task> task;
   VELOX_ASSERT_THROW(
       AssertQueryBuilder(plan).copyResults(pool(), task),
-      "Replacement with cuDF operator failed");
+      "Replacement with cuDF operator failed: declined by adapter Declining");
 }
 
 // Verify that fallback keeps FilterProject on CPU.
@@ -439,7 +439,8 @@ TEST_F(AdapterOperatorTest, customComparisonKeyIsRejectedWithoutFallback) {
 
   VELOX_ASSERT_THROW(
       AssertQueryBuilder(plan).copyResults(pool()),
-      "Replacement with cuDF operator failed: keys need custom comparison");
+      "Replacement with cuDF operator failed: keys need custom comparison: "
+      "\"c0\" of type BIGINT TYPE WITH CUSTOM COMPARISON");
 }
 
 TEST_F(AdapterOperatorTest, customComparisonKeyRunsOnCpuWithFallback) {
@@ -448,11 +449,17 @@ TEST_F(AdapterOperatorTest, customComparisonKeyRunsOnCpuWithFallback) {
 
   auto data =
       makeNamedRowVector("c0", makeFlatVector<int64_t>({1, 2, 3, 4, 5}));
+  core::PlanNodeId beforeId;
   core::PlanNodeId projNodeId;
+  core::PlanNodeId afterId;
   auto plan = PlanBuilder()
                   .values({data})
+                  .orderBy({"c0"}, false)
+                  .capturePlanNodeId(beforeId)
                   .project({"c0 * 2 as x"})
                   .capturePlanNodeId(projNodeId)
+                  .orderBy({"x"}, false)
+                  .capturePlanNodeId(afterId)
                   .planNode();
 
   std::shared_ptr<exec::Task> task;
@@ -467,6 +474,9 @@ TEST_F(AdapterOperatorTest, customComparisonKeyRunsOnCpuWithFallback) {
   EXPECT_EQ(projStats.operatorStats.count("CudfFilterProject"), 0);
   EXPECT_EQ(projStats.operatorStats.count("CudfFromVelox"), 0);
   EXPECT_EQ(projStats.operatorStats.count("CudfToVelox"), 0);
+  // The GPU operators on either side convert to and from the CPU operator.
+  EXPECT_EQ(stats.at(beforeId).operatorStats.count("CudfToVelox"), 1);
+  EXPECT_EQ(stats.at(afterId).operatorStats.count("CudfFromVelox"), 1);
 }
 
 TEST_F(AdapterOperatorTest, keyedAdaptersDeclareComparisonKeys) {
@@ -527,10 +537,14 @@ TEST_F(AdapterOperatorTest, keyedAdaptersDeclareComparisonKeys) {
     for (const auto& [adapterNames, plan] : makePlans(keyType)) {
       for (const auto& name : adapterNames) {
         SCOPED_TRACE(fmt::format("{}: {}", name, plan->toString(true, false)));
-        EXPECT_EQ(
-            adapters.at(name)->needsCustomComparison(
-                plan, queryCtx.get(), pool()),
-            expected);
+        const auto key = adapters.at(name)->findCustomComparisonKey(
+            plan, queryCtx.get(), pool());
+        if (!expected) {
+          EXPECT_EQ(key, nullptr);
+          continue;
+        }
+        ASSERT_TRUE(key && key->isFieldAccessKind());
+        EXPECT_EQ(key->asUnchecked<core::FieldAccessTypedExpr>()->name(), "k");
       }
     }
   }

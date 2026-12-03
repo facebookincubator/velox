@@ -91,18 +91,22 @@ bool containsCustomComparison(const TypePtr& type) {
   return false;
 }
 
-bool containsCustomComparison(const core::TypedExprPtr& expression) {
+// Returns 'expression', or the first expression within it, whose type or
+// nested type provides custom comparison, or nullptr if there is none.
+core::TypedExprPtr findCustomComparison(const core::TypedExprPtr& expression) {
   // The input row holds every column, not just the ones the expression reads.
   if (expression->isInputKind()) {
-    return false;
+    return nullptr;
   }
   if (containsCustomComparison(expression->type())) {
-    return true;
+    return expression;
   }
-  return std::any_of(
-      expression->inputs().begin(),
-      expression->inputs().end(),
-      [](const auto& input) { return containsCustomComparison(input); });
+  for (const auto& input : expression->inputs()) {
+    if (auto found = findCustomComparison(input)) {
+      return found;
+    }
+  }
+  return nullptr;
 }
 
 bool subtreeHasUnsupportedType(const core::PlanNodePtr& root) {
@@ -132,14 +136,17 @@ std::vector<core::TypedExprPtr> localMergeComparisonKeys(
 
 } // namespace
 
-bool OperatorAdapter::needsCustomComparison(
+core::TypedExprPtr OperatorAdapter::findCustomComparisonKey(
     const core::PlanNodePtr& planNode,
     core::QueryCtx* queryCtx,
     memory::MemoryPool* pool) const {
-  const auto keys = comparisonKeys(planNode);
-  return std::any_of(keys.begin(), keys.end(), [&](const auto& key) {
-    return containsCustomComparison(expression::optimize(key, queryCtx, pool));
-  });
+  for (const auto& key : comparisonKeys(planNode)) {
+    if (auto found =
+            findCustomComparison(expression::optimize(key, queryCtx, pool))) {
+      return found;
+    }
+  }
+  return nullptr;
 }
 
 /// OperatorAdapterRegistry Implementation

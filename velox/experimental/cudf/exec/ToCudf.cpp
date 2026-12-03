@@ -105,10 +105,10 @@ bool CompileState::compile(bool allowCpuFallback) {
     // the first operator.
     bool inputTypesConvertible = true;
     bool outputTypesConvertible = true;
-    bool keysNeedCustomComparison = false;
+    core::TypedExprPtr customComparisonKey;
 
     bool eligible() const {
-      return outputTypesConvertible && !keysNeedCustomComparison;
+      return outputTypesConvertible && !customComparisonKey;
     }
     bool eligibleToRunOnGpu() const {
       return canRunOnGPU && eligible();
@@ -130,7 +130,7 @@ bool CompileState::compile(bool allowCpuFallback) {
         if (adapter && props.planNode) {
           static_cast<OperatorAdapter::Properties&>(props) =
               adapter->properties(op, props.planNode, ctx);
-          props.keysNeedCustomComparison = adapter->needsCustomComparison(
+          props.customComparisonKey = adapter->findCustomComparisonKey(
               props.planNode, ctx->task->queryCtx().get(), op->pool());
         }
         if (isAnyOf<CudfOperator>(op)) {
@@ -300,8 +300,8 @@ bool CompileState::compile(bool allowCpuFallback) {
                 << thisOpProps.inputTypesConvertible
                 << ", outputTypesConvertible = "
                 << thisOpProps.outputTypesConvertible
-                << ", keysNeedCustomComparison = "
-                << thisOpProps.keysNeedCustomComparison
+                << ", customComparisonKey = "
+                << bool(thisOpProps.customComparisonKey)
                 << ", planNode = " << bool(planNode);
     }
     std::string reason;
@@ -312,15 +312,19 @@ bool CompileState::compile(bool allowCpuFallback) {
         reason = "the operator has no plan node";
       } else if (inputTypesSkippedGpu) {
         reason = skipGpuReason;
+      } else if (thisOpProps.customComparisonKey) {
+        // Checked before the output types, which a key column passed through
+        // to the output also makes unconvertible.
+        reason = fmt::format(
+            "keys need custom comparison: {} of type {}",
+            thisOpProps.customComparisonKey->toString(),
+            thisOpProps.customComparisonKey->type()->toString());
       } else if (!thisOpProps.outputTypesConvertible) {
         reason = "output types are not convertible to cuDF";
-      } else if (thisOpProps.keysNeedCustomComparison) {
-        reason = "keys need custom comparison";
-      } else if (skipGpuReplacement) {
-        reason = "an earlier operator stayed on CPU: " + skipGpuReason;
+      } else if (!thisOpProps.canRunOnGPU) {
+        reason = fmt::format("declined by adapter {}", adapter->name());
       } else {
-        reason = fmt::format(
-            "the {} adapter declined the operator", adapter->name());
+        reason = "an earlier operator stayed on CPU: " + skipGpuReason;
       }
 
       LOG(WARNING) << "Replacement with cuDF operator failed. "

@@ -67,10 +67,11 @@ class OperatorAdapter {
     return {};
   }
 
-  /// Returns whether any of comparisonKeys(), or any expression within them,
-  /// has a type or nested type that provides custom comparison. Keys are
-  /// constant folded first, as the operators do before evaluating them.
-  bool needsCustomComparison(
+  /// Returns the first of comparisonKeys(), or expression within them, whose
+  /// type or nested type provides custom comparison, or nullptr if there is
+  /// none. Keys are constant folded first, as the operators do before
+  /// evaluating them.
+  core::TypedExprPtr findCustomComparisonKey(
       const core::PlanNodePtr& planNode,
       core::QueryCtx* queryCtx,
       memory::MemoryPool* pool) const;
