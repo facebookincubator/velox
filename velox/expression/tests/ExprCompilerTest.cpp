@@ -16,6 +16,7 @@
 #include "gtest/gtest.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/Expressions.h"
+#include "velox/expression/ConstantExpr.h"
 #include "velox/expression/Expr.h"
 #include "velox/expression/FieldReference.h"
 #include "velox/expression/VectorFunctionListener.h"
@@ -23,6 +24,7 @@
 #include "velox/functions/prestosql/types/JsonType.h"
 #include "velox/parse/ExpressionsParser.h"
 #include "velox/parse/TypeResolver.h"
+#include "velox/vector/VectorSaver.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
 namespace facebook::velox::exec::test {
@@ -278,6 +280,100 @@ TEST_F(ExprCompilerTest, constantFromFlatVector) {
 
   auto exprSet = compile(expression);
   ASSERT_EQ("137:BIGINT", compile(expression)->toString());
+}
+
+TEST_F(ExprCompilerTest, complexConstantCopy) {
+  // Returns the value of the ConstantExpr compiled from plan constant 'value'.
+  auto compiledValue = [](const VectorPtr& value, core::ExecCtx* execCtx) {
+    ExprSet exprSet(
+        std::vector<core::TypedExprPtr>{
+            std::make_shared<core::ConstantTypedExpr>(value)},
+        execCtx);
+    return std::dynamic_pointer_cast<ConstantExpr>(exprSet.expr(0))->value();
+  };
+  const auto maxBytes = queryCtx_->queryConfig().exprMaxPrivateConstantBytes();
+
+  const auto emptyArray =
+      BaseVector::wrapInConstant(1, 0, makeArrayVector<int64_t>({{}}));
+  const auto array = BaseVector::wrapInConstant(
+      1, 0, makeArrayVector<int64_t>({{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}}));
+
+  // Small complex constants are copied into each ExprSet.
+  for (const auto& value : {emptyArray, array}) {
+    SCOPED_TRACE(value->toString(0));
+    ASSERT_LE(value->retainedSize(), maxBytes);
+
+    auto first = compiledValue(value, execCtx_.get());
+    auto second = compiledValue(value, execCtx_.get());
+    ASSERT_NE(first->valueVector().get(), value->valueVector().get());
+    ASSERT_NE(second->valueVector().get(), value->valueVector().get());
+    ASSERT_NE(first->valueVector().get(), second->valueVector().get());
+    velox::test::assertEqualVectors(value, first);
+    velox::test::assertEqualVectors(value, second);
+  }
+
+  // 0 disables the copy.
+  {
+    auto queryCtx = core::QueryCtx::create(
+        nullptr,
+        core::QueryConfig{
+            {{core::QueryConfig::kExprMaxPrivateConstantBytes, "0"}}});
+    core::ExecCtx execCtx(pool_.get(), queryCtx.get());
+    ASSERT_EQ(compiledValue(emptyArray, &execCtx).get(), emptyArray.get());
+  }
+
+  // The copy is flat, so small constants with other encodings stay shared to
+  // keep their encoding.
+  {
+    const auto dictionaryArray = BaseVector::wrapInConstant(
+        1,
+        0,
+        makeArrayVector(
+            {0},
+            wrapInDictionary(
+                makeIndices({2, 0, 1}), makeFlatVector<int32_t>({1, 2, 3}))));
+    const auto flatMap = BaseVector::wrapInConstant(
+        1, 0, makeFlatMapVectorFromJson<int64_t, int64_t>({"{2:99, 7:70}"}));
+    for (const auto& value : {dictionaryArray, flatMap}) {
+      SCOPED_TRACE(value->toString(0));
+      ASSERT_LE(value->retainedSize(), maxBytes);
+      ASSERT_EQ(compiledValue(value, execCtx_.get()).get(), value.get());
+    }
+  }
+
+  // Copying a non-inlined string into another pool allocates a new string
+  // buffer larger than the default limit, so the constant stays shared even
+  // when its own string buffer is small.
+  {
+    std::stringstream serialized;
+    saveVector(
+        *makeArrayVector<std::string>({{"a string longer than 12 bytes"}}),
+        serialized);
+    const auto planPool = rootPool_->addLeafChild("plan");
+    const auto array = BaseVector::wrapInConstant(
+        1, 0, restoreVector(serialized, planPool.get()));
+    ASSERT_LE(array->retainedSize(), maxBytes);
+    ASSERT_EQ(compiledValue(array, execCtx_.get()).get(), array.get());
+  }
+
+  // A map with non-inlined string keys holds a string buffer larger than the
+  // default limit, so it stays shared.
+  {
+    std::vector<std::string> keys;
+    keys.reserve(11);
+    for (auto i = 0; i < 11; ++i) {
+      keys.push_back(fmt::format("string_map_key_{:03}", i));
+    }
+    const auto map = BaseVector::wrapInConstant(
+        1,
+        0,
+        makeMapVector(
+            {0},
+            makeFlatVector<std::string>(keys),
+            makeFlatVector<int64_t>(11, [](auto row) { return row; })));
+    ASSERT_GT(map->retainedSize(), maxBytes);
+    ASSERT_EQ(compiledValue(map, execCtx_.get()).get(), map.get());
+  }
 }
 
 TEST_F(ExprCompilerTest, customTypeConstant) {
