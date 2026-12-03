@@ -2545,19 +2545,20 @@ TEST_F(VectorTest, transposeIndicesAtEndOfMapping) {
 #if !XSIMD_WITH_AVX2
   GTEST_SKIP() << "The transposes need AVX2.";
 #endif
-  // The result indices may end right before an unmapped page, so the
-  // transposes store only the first 'size' of them.
+  // The wrap and result indices may end right before an unmapped page, so the
+  // transposes read and store only the first 'size' of them.
   std::vector<vector_size_t> baseIndices(100);
   std::iota(baseIndices.begin(), baseIndices.end(), 1'000);
-  // Room for a full batch of indices, which the transposes load.
-  std::vector<vector_size_t> wrapIndices(16);
-  for (auto i = 0; i < wrapIndices.size(); ++i) {
-    wrapIndices[i] = 99 - i * 7;
-  }
   const uint64_t baseNulls[2] = {~0ULL, ~0ULL};
+  common::testutil::PageBeforeGuard wrapPage;
   common::testutil::PageBeforeGuard page;
   for (const vector_size_t size : {5, 13}) {
     SCOPED_TRACE(fmt::format("size {}", size));
+    std::vector<vector_size_t> indices(size);
+    for (auto i = 0; i < size; ++i) {
+      indices[i] = 99 - i * 7;
+    }
+    const auto wrapIndices = wrapPage.copyToEnd(indices);
     std::vector<vector_size_t> expected(size);
     for (auto i = 0; i < size; ++i) {
       expected[i] = baseIndices[wrapIndices[i]];

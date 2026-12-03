@@ -975,21 +975,13 @@ TEST_F(OperatorUtilsTest, wrapOneWithMappingAtEndOfPage) {
 #endif
   // A mapping that wraps external memory is a BufferView, which may end right
   // before an unmapped page.
-  struct NoopReleaser {
-    void addRef() const {}
-    void release() const {}
-  };
   constexpr vector_size_t kSize = 100;
   std::vector<vector_size_t> rawMapping(kSize);
   for (auto i = 0; i < kSize; ++i) {
     rawMapping[i] = 2 * kSize - 1 - 2 * i;
   }
   common::testutil::PageBeforeGuard page;
-  const auto placed = page.copyToEnd(rawMapping);
-  BufferPtr mapping = BufferView<NoopReleaser>::create(
-      reinterpret_cast<const uint8_t*>(placed.data()),
-      placed.size_bytes(),
-      NoopReleaser{});
+  BufferPtr mapping = copyToEndOfPage(page, rawMapping);
   auto base = makeFlatVector<int32_t>(2 * kSize, [](auto row) { return row; });
   auto indices = makeIndices(2 * kSize, [](auto row) { return row; });
   for (const bool hasBaseNulls : {false, true}) {
