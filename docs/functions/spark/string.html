@@ -295,11 +295,16 @@ separator, and <code class="docutils literal notranslate"><span class="pre">deci
 <code class="docutils literal notranslate"><span class="pre">#,###,###,###,###,###,##0</span></code>. Returns NULL if <code class="docutils literal notranslate"><span class="pre">decimalPlaces</span></code> is negative.</p>
 <p>Unlike <code class="docutils literal notranslate"><span class="pre">CAST(number</span> <span class="pre">AS</span> <span class="pre">VARCHAR)</span></code>, this adds thousands separators and
 fixed decimal places. Supports tinyint, smallint, integer, bigint, float,
-and double.</p>
+and double. Like Java’s <code class="docutils literal notranslate"><span class="pre">DecimalFormat</span></code>, a floating-point <code class="docutils literal notranslate"><span class="pre">number</span></code> is
+formatted from the decimal digits Java derives for it rather than from its
+exact binary value, so any further decimal places are zeros. Spark on Java
+before 25.0.3 rounds <code class="docutils literal notranslate"><span class="pre">format_number(5E-5D,</span> <span class="pre">4)</span></code> and similar values down to
+‘0.0000’ (JDK-8369050). Velox returns ‘0.0001’.</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">SELECT</span> <span class="n">format_number</span><span class="p">(</span><span class="mf">12345.678</span><span class="p">,</span> <span class="mi">2</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'12,345.68'</span>
 <span class="n">SELECT</span> <span class="n">format_number</span><span class="p">(</span><span class="mi">12345</span><span class="p">,</span> <span class="mi">0</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'12,345'</span>
 <span class="n">SELECT</span> <span class="n">format_number</span><span class="p">(</span><span class="o">-</span><span class="mf">1234567.89</span><span class="p">,</span> <span class="mi">1</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'-1,234,567.9'</span>
 <span class="n">SELECT</span> <span class="n">format_number</span><span class="p">(</span><span class="mf">2.5</span><span class="p">,</span> <span class="mi">0</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'2'</span> <span class="p">(</span><span class="n">HALF_EVEN</span> <span class="n">rounds</span> <span class="n">to</span> <span class="n">even</span><span class="p">)</span>
+<span class="n">SELECT</span> <span class="n">format_number</span><span class="p">(</span><span class="mi">1</span><span class="n">D</span> <span class="o">/</span> <span class="mi">3</span><span class="p">,</span> <span class="mi">20</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'0.33333333333333330000'</span>
 <span class="n">SELECT</span> <span class="n">format_number</span><span class="p">(</span><span class="mi">123</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">);</span> <span class="o">--</span> <span class="n">NULL</span>
 </pre></div>
 </div>
