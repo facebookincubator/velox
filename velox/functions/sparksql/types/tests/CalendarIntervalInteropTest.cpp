@@ -61,24 +61,27 @@ TEST_F(CalendarIntervalInteropTest, concurrentTypeRegistration) {
 
 TEST_F(CalendarIntervalInteropTest, formattingThroughBaseType) {
   const auto value = CalendarInterval(14, -5, 3'723'000'001).pack();
-  const std::string expected =
+  const std::string sparkExpected =
       "1 years 2 months -5 days 1 hours 2 minutes 3.000001 seconds";
+  const std::string nativeExpected = "68677228223314148792312266766";
   TypePtr type = CALENDAR_INTERVAL();
-  EXPECT_EQ(type->valueToString<int128_t>(value), expected);
-  EXPECT_EQ(Variant(value).toString(type), expected);
-  EXPECT_EQ(Variant(value).toJson(*type), '"' + expected + '"');
-  EXPECT_EQ(Variant(value).toJsonUnsafe(type), '"' + expected + '"');
+  EXPECT_EQ(type->valueToString<int128_t>(value), nativeExpected);
+  EXPECT_EQ(Variant(value).toString(type), nativeExpected);
+  EXPECT_EQ(Variant(value).toJson(*type), nativeExpected);
+  EXPECT_EQ(Variant(value).toJsonUnsafe(type), nativeExpected);
   auto flat = makeFlatVector<int128_t>({value}, type);
-  EXPECT_EQ(flat->toString(0), expected);
+  EXPECT_EQ(flat->toString(0), nativeExpected);
   auto constant = BaseVector::wrapInConstant(3, 0, flat);
-  EXPECT_EQ(constant->toString(1), expected);
+  EXPECT_EQ(constant->toString(1), nativeExpected);
   EXPECT_EQ(
-      exec::ConstantExpr(constant).toSql(), "INTERVAL '" + expected + "'");
+      exec::ConstantExpr(constant).toSql(),
+      "'" + nativeExpected + "'::INTERVAL");
   EXPECT_EQ(HUGEINT()->valueToString<int128_t>(123), "123");
   EXPECT_EQ(DECIMAL(18, 2)->valueToString<int128_t>(123), "1.23");
   EXPECT_EQ(DECIMAL(20, 2)->valueToString<int128_t>(123), "1.23");
   EXPECT_EQ(Variant(int128_t{123}).toString(HUGEINT()), "123");
   EXPECT_EQ(Variant(int128_t{123}).toJson(*DECIMAL(20, 2)), "1.23");
+  EXPECT_EQ(CalendarInterval::unpack(value).toString(), sparkExpected);
 }
 
 TEST_F(CalendarIntervalInteropTest, customCast) {

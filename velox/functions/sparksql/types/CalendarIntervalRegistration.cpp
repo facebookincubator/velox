@@ -50,7 +50,7 @@ class CalendarIntervalCastOperator final : public exec::CastOperator {
     const auto* intervals = input.as<SimpleVector<int128_t>>();
     context.applyToSelectedNoThrow(rows, [&](auto row) {
       const auto text =
-          CALENDAR_INTERVAL()->valueToString(intervals->valueAt(row));
+          CalendarInterval::unpack(intervals->valueAt(row)).toString();
       output->set(row, StringView(text));
     });
   }

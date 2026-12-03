@@ -191,10 +191,8 @@ TEST_F(CalendarIntervalTest, typeSerde) {
 }
 
 TEST_F(CalendarIntervalTest, valueToString) {
-  auto type = CALENDAR_INTERVAL();
   CalendarInterval interval(14, 5, 3723000000L);
-  auto packed = interval.pack();
-  auto str = type->valueToString(packed);
+  auto str = interval.toString();
   EXPECT_EQ(str, "1 years 2 months 5 days 1 hours 2 minutes 3 seconds");
 }
 

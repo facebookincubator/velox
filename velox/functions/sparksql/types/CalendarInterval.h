@@ -129,13 +129,6 @@ class CalendarIntervalType final : public HugeintType {
     return name();
   }
 
-  /// Formats a packed interval using Spark's interval representation.
-  std::string hugeintValueToString(int128_t value) const override;
-
-  std::string valueToJson(int128_t value) const override;
-
-  std::optional<std::string> valueToSql(int128_t value) const override;
-
   folly::dynamic serialize() const override {
     folly::dynamic obj = folly::dynamic::object;
     obj["name"] = "Type";
