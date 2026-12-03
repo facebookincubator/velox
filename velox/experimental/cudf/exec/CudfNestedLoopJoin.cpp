@@ -215,9 +215,7 @@ void CudfNestedLoopJoinProbe::initialize() {
 }
 
 void CudfNestedLoopJoinProbe::doClose() {
-  // Host-wait for this instance's reads before releasing the state they use.
-  // buildData_ is shared, so whichever holder drops the last reference may
-  // free it in any stream's order.
+  // Wait for this probe's reads before releasing the state they read.
   readTracker_.waitForCompletion();
   Operator::close();
   buildData_.reset();
@@ -282,7 +280,7 @@ void CudfNestedLoopJoinProbe::doNoMoreInput() {
     // GPU stream synchronization: allPeersArrived synchronizes CPU threads
     // but not GPU streams. A peer's CPU thread may have returned from
     // getOutput() while its GPU work (updating buildMatchedFlags_) is still
-    // in flight. join_streams establishes GPU-side ordering.
+    // in flight. joinPeerStreams() establishes GPU-side ordering.
     std::vector<std::optional<cuda::stream_ref>> probeStreams{lastProbeStream_};
     for (const auto& peer : peerOperators) {
       auto* probe = peer->as<CudfNestedLoopJoinProbe>();
@@ -569,13 +567,11 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::joinWithBuildBatch(
     }
 
     // Track which probe rows matched for left/full join mismatch handling.
-    // Uses cudf::contains to check which probe row indices [0..N) appear
-    // in the join result.
     if (isLeftOrFullJoin()) {
       // The build side is concatenated into a single table (see
       // CudfNestedLoopJoinBuild::buildAndPublish), so joinWithBuildBatch runs
       // exactly once per probe input. probeMatchedFlags_ is the result of
-      // this single contains() call; no cross-batch BITWISE_OR is needed.
+      // this single matchedFlags() call; no cross-batch BITWISE_OR is needed.
       probeMatchedFlags_ = CudfJoinMatchTracker::matchedFlags(
           leftIndicesView, probeTableView.num_rows(), stream, get_temp_mr());
     }
@@ -749,8 +745,7 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
   auto cudfInput = std::dynamic_pointer_cast<CudfVector>(input_);
   VELOX_CHECK_NOT_NULL(cudfInput);
   auto stream = cudfInput->stream();
-  // Covers the rest of doGetOutput(): the LeftSemiProject path below and
-  // joinWithBuildBatch() further down both read buildData_ on this stream.
+  // Covers every read in the rest of doGetOutput(), which all use this stream.
   auto readGuard = readTracker_.beginRead(stream);
   lastProbeStream_ = stream;
 
@@ -826,8 +821,6 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
       }
 
       if (matchedIndicesSize > 0) {
-        // Build a sequence [0..numProbeRows) and check which indices
-        // appear in the semi-join result.
         auto matchedInBatch = CudfJoinMatchTracker::matchedFlags(
             matchedIndicesView, numProbeRows, stream, get_temp_mr());
 

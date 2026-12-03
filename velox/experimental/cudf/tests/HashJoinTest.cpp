@@ -148,7 +148,7 @@ TEST_F(HashJoinTest, countStarOverNonAstFilteredJoinWithZeroColumnOutput) {
        makeFlatVector<double>({2.0, 5.0, 1.0, 1.0})});
 
   // The cross-side CASE expression is not AST-supported, so this exercises
-  // filteredOutput() instead of the filteredOutputIndices() path.
+  // filteredOutput().
   auto plan = countStarOverZeroColumnHashJoinPlan(
       probe,
       build,
@@ -2268,7 +2268,7 @@ TEST_P(MultiThreadedHashJoinTest, leftJoinBatchedBuildWithFilter) {
 }
 
 // Left join with a non-AST filter (lower() is not supported by cuDF AST)
-// and multiple build batches. Tests the filterFunc lambda match tracking path.
+// and multiple build batches. Tests match tracking through filteredOutput().
 TEST_P(MultiThreadedHashJoinTest, leftJoinBatchedBuildWithNonAstFilter) {
   auto& cudfConfig = cudf_velox::CudfConfig::getInstance();
   auto savedMin = cudfConfig.batchSizeMinThreshold;

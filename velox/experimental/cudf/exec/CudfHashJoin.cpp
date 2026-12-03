@@ -431,7 +431,7 @@ void CudfHashJoinProbe::doNoMoreInput() {
       // The allPeersArrived barrier above synchronizes CPU threads, but not
       // GPU streams. A driver's CPU thread may return from getOutput() while
       // its GPU work (updating rightMatchedFlags_) is still in flight.
-      // join_streams establishes GPU-side ordering so that all probe stream
+      // joinPeerStreams() orders the GPU work so that all probe stream
       // operations complete before the BITWISE_OR reads below.
       // Drivers without lastProbeStream_ (no probe batches) are skipped:
       // their flags are all-false from host-synchronized init with no pending
@@ -602,16 +602,9 @@ void CudfHashJoinProbe::appendProbeRowsOutput(
   auto buildIndices = cudf::make_column_from_scalar(
       sentinelScalar, probeIndices->size(), stream, tempMrs());
 
-  // Emit the rows directly via unfilteredOutput for two reasons:
-  // (1) We cannot use filter_join_indices(LEFT_JOIN) here because it ensures
-  //     every row in the left *table* appears at least once. Since our left
-  //     indices are a subset of probe rows (e.g. only the unmatched ones),
-  //     LEFT_JOIN would re-add all the probe rows that are absent from this
-  //     subset.
-  // (2) Using unfilteredOutput is safe because all right indices are
-  //     JoinNoMatch. Per filter_join_indices semantics, input pairs with
-  //     JoinNoMatch in either position pass through unchanged (the predicate
-  //     cannot be evaluated), so filtering would be a no-op anyway.
+  // Skip filter_join_indices: it passes pairs with a JoinNoMatch index through
+  // unchanged, and its LEFT_JOIN mode would re-add the probe rows that are not
+  // in probeIndices.
   cudfOutputs.push_back(unfilteredOutput(
       leftTableView,
       probeIndices->view(),
@@ -745,8 +738,6 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::leftJoin(
           extendedBuildTable(buildBatchIdx, rightTableView);
 
       if (useAstFilter_) {
-        // Inline filter_join_indices so we can access post-filter left indices
-        // for match tracking.
         auto [filteredLeftJoinIndices, filteredRightJoinIndices] =
             CudfJoinIndices::filter(
                 extendedLeftView,
@@ -840,8 +831,6 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::rightJoin(
     auto [leftJoinIndices, rightJoinIndices] = hb->inner_join(
         leftTableView.select(leftKeyIndices_), std::nullopt, stream, tempMrs());
     if (!joinNode_->filter()) {
-      // Mark matched build rows by checking which row indices appear in
-      // rightJoinIndices. Use contains to avoid scatter with duplicate indices.
       rightMatchedFlags_[i].update(
           CudfJoinIndices::view(*rightJoinIndices), stream, get_temp_mr());
     }
@@ -851,8 +840,7 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::rightJoin(
     std::vector<std::unique_ptr<cudf::column>> joinedCols;
 
     if (joinNode_->filter()) {
-      // For streaming right join, after applying filter, we record matched
-      // right indices to update matched flags
+      // filteredOutput() marks the build rows that pass the filter as matched.
       cudfOutputs.push_back(filteredOutput(
           leftTableView,
           leftIndicesCol,
@@ -1199,13 +1187,7 @@ CudfHashJoinProbe::leftSemiProjectJoin(
       matchedProbeIndices = leftIndicesCol;
     }
 
-    // Step 3: Create match flags using cudf::contains. For each probe row index
-    // in [0, numProbeRows), check if it appears in matchedProbeIndices.
-    // This handles duplicates correctly - if a probe row matches multiple build
-    // rows, it appears multiple times in matchedProbeIndices, but contains()
-    // returns true if it appears at least once.
-    // Step 4: Accumulate matches across build table batches using OR.
-    // A probe row's final match value is true if it matched in ANY batch.
+    // Steps 3-4: Mark the probe rows matched in this build batch.
     probeTracker.update(matchedProbeIndices, stream, get_output_mr());
   }
   auto matchCol = probeTracker.releaseFlags();
