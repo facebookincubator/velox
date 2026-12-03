@@ -336,7 +336,9 @@ void InMemoryExchangeClient::request(std::vector<RequestSpec>&& requestSpecs) {
                 if (self->closed_) {
                   return;
                 }
+                // 'sources_' holds every source until close().
                 source = weakSource.lock();
+                VELOX_CHECK_NOT_NULL(source);
                 if (!response.atEnd) {
                   if (!response.remainingBytes.empty()) {
                     for (auto bytes : response.remainingBytes) {
