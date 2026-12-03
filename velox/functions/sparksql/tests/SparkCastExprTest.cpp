@@ -22,6 +22,7 @@
 #include "velox/functions/prestosql/tests/CastBaseTest.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/registration/Register.h"
+#include "velox/functions/sparksql/tests/TimestampParsingTestCases.h"
 #include "velox/parse/TypeResolver.h"
 
 using namespace facebook::velox;
@@ -2096,6 +2097,192 @@ TEST_F(SparkCastExprTest, stringToTimestampAdditionalValidForms) {
     ASSERT_FALSE(result->isNullAt(2));
     EXPECT_EQ(result->valueAt(0), result->valueAt(1));
     EXPECT_EQ(result->valueAt(0), result->valueAt(2));
+  }
+}
+
+TEST_F(SparkCastExprTest, stringToTimestampParsingCompatibility) {
+  const auto valid = makeRowVector({makeFlatVector<std::string>({
+      "1970-01-01T01",
+      "1970-01-01 10:20",
+      "1970-01-01T00:00:00 UTC",
+      "1970-01-01T00:00:00Z",
+      "1970-01-01T00:00:00 GMT",
+      "1970-01-01T00:00:00 UT",
+      "1970-01-01T00:00:00 UTC+01:00",
+      "1970-01-01T00:00:00 GMT+01:00",
+      "1970-01-01T00:00:00 UT+01:00",
+      "1970-01-01T00:00:00 Etc/GMT+1",
+      "1970-01-01T00:00:00 Etc/UTC",
+      "1970-01-01T00:00:00 America/Los_Angeles",
+      "1970-01-01T00:00:00 US/Pacific",
+  })});
+  const auto expected = makeFlatVector<Timestamp>({
+      Timestamp(3'600, 0),
+      Timestamp(37'200, 0),
+      Timestamp(0, 0),
+      Timestamp(0, 0),
+      Timestamp(0, 0),
+      Timestamp(0, 0),
+      Timestamp(-3'600, 0),
+      Timestamp(-3'600, 0),
+      Timestamp(-3'600, 0),
+      Timestamp(3'600, 0),
+      Timestamp(0, 0),
+      Timestamp(28'800, 0),
+      Timestamp(28'800, 0),
+  });
+  const std::vector<std::pair<std::string, std::string>> invalid = {
+      {"1970-01-01T01Z", "Unable to parse timestamp value:"},
+      {"1970-01-01T01+01:00", "Unable to parse timestamp value:"},
+      {"1970-01-01T10:20Z", "Unable to parse timestamp value:"},
+      {"1970-01-01T10:20 UTC", "Unable to parse timestamp value:"},
+      {"T01Z", "Unable to parse timestamp value:"},
+      {"10:20Z", "Unable to parse timestamp value:"},
+      {"10:20:300", "Unable to parse timestamp value:"},
+      {"2016-12-31T23:59:60Z", "Unable to parse timestamp value:"},
+      {"1970-01-01T00:00:000Z", "Unable to parse timestamp value:"},
+      {"1970-01-01T00:00:00 utc", "Unknown timezone value: \"utc\""},
+      {"1970-01-01T00:00:00 Utc", "Unknown timezone value: \"Utc\""},
+      {"1970-01-01T00:00:00z", "Unknown timezone value: \"z\""},
+      {"1970-01-01T00:00:00 gmt", "Unknown timezone value: \"gmt\""},
+      {"1970-01-01T00:00:00 ut", "Unknown timezone value: \"ut\""},
+      {"1970-01-01T00:00:00 utc+01:00",
+       "Unknown timezone value: \"utc+01:00\""},
+      {"1970-01-01T00:00:00 gmt+01:00",
+       "Unknown timezone value: \"gmt+01:00\""},
+      {"1970-01-01T00:00:00 GmT+01:00",
+       "Unknown timezone value: \"GmT+01:00\""},
+      {"1970-01-01T00:00:00 ut+01:00", "Unknown timezone value: \"ut+01:00\""},
+      {"1970-01-01T00:00:00 etc/gmt+1",
+       "Unknown timezone value: \"etc/gmt+1\""},
+      {"1970-01-01T00:00:00 Etc/gmt+1",
+       "Unknown timezone value: \"Etc/gmt+1\""},
+      {"1970-01-01T00:00:00 etc/utc", "Unknown timezone value: \"etc/utc\""},
+      {"1970-01-01T00:00:00 Etc/Utc", "Unknown timezone value: \"Etc/Utc\""},
+      {"1970-01-01T00:00:00 america/los_angeles",
+       "Unknown timezone value: \"america/los_angeles\""},
+      {"1970-01-01T00:00:00 us/pacific",
+       "Unknown timezone value: \"us/pacific\""},
+  };
+  for (const auto ansiEnabled : {false, true}) {
+    SCOPED_TRACE(ansiEnabled);
+    queryCtx_->testingOverrideConfigUnsafe({
+        {SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled),
+         std::to_string(ansiEnabled)},
+        {core::QueryConfig::kSessionTimezone, "UTC"},
+        {core::QueryConfig::kAdjustTimestampToTimezone, "true"},
+    });
+    for (const auto isTryCast : {false, true}) {
+      assertEqualVectors(
+          expected, evaluateCast(VARCHAR(), TIMESTAMP(), valid, isTryCast));
+    }
+    for (const auto& [value, expectedError] : invalid) {
+      SCOPED_TRACE(value);
+      const auto input = makeRowVector({makeFlatVector<std::string>({value})});
+      EXPECT_TRUE(
+          evaluateCast(VARCHAR(), TIMESTAMP(), input, true)->isNullAt(0));
+      if (ansiEnabled) {
+        VELOX_ASSERT_THROW(
+            evaluateCast(VARCHAR(), TIMESTAMP(), input), expectedError);
+      } else {
+        EXPECT_TRUE(evaluateCast(VARCHAR(), TIMESTAMP(), input)->isNullAt(0));
+      }
+    }
+  }
+}
+
+TEST_F(SparkCastExprTest, stringToTimestampTimeZoneResolution) {
+  using namespace functions::sparksql::test;
+  for (const auto ansiEnabled : {false, true}) {
+    SCOPED_TRACE(ansiEnabled);
+    for (const auto& testCase : kTimestampTimeZoneTestCases) {
+      SCOPED_TRACE(testCase.input);
+      SCOPED_TRACE(testCase.timeZone);
+      for (const auto explicitTimeZone : {false, true}) {
+        SCOPED_TRACE(explicitTimeZone);
+        queryCtx_->testingOverrideConfigUnsafe({
+            {SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled),
+             std::to_string(ansiEnabled)},
+            {core::QueryConfig::kSessionTimezone,
+             explicitTimeZone ? "America/New_York" : testCase.timeZone},
+            {core::QueryConfig::kAdjustTimestampToTimezone, "true"},
+        });
+        const auto value =
+            testCase.input + (explicitTimeZone ? " " + testCase.timeZone : "");
+        const auto input =
+            makeRowVector({makeFlatVector<std::string>({value})});
+        for (const auto isTryCast : {false, true}) {
+          SCOPED_TRACE(isTryCast);
+          assertEqualVectors(
+              makeFlatVector<Timestamp>({testCase.expectedTimestamp}),
+              evaluateCast(VARCHAR(), TIMESTAMP(), input, isTryCast));
+          // CAST to TIMESTAMP_UTC ignores valid timezone suffixes and retains
+          // the local fields, including times inside gaps and overlaps.
+          assertEqualVectors(
+              makeFlatVector<Timestamp>(
+                  {testCase.expectedTimestampUtc}, TIMESTAMP_UTC()),
+              evaluateCast(VARCHAR(), TIMESTAMP_UTC(), input, isTryCast));
+        }
+      }
+    }
+  }
+}
+
+TEST_F(SparkCastExprTest, stringToTimestampTimeOnly) {
+  using namespace functions::sparksql::test;
+  for (const auto ansiEnabled : {false, true}) {
+    queryCtx_->testingOverrideConfigUnsafe({
+        {SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled),
+         std::to_string(ansiEnabled)},
+        {core::QueryConfig::kSessionTimezone, "America/Los_Angeles"},
+        {core::QueryConfig::kAdjustTimestampToTimezone, "true"},
+    });
+    for (const auto& testCase : kTimeOnlyTimestampTestCases) {
+      SCOPED_TRACE(testCase.input);
+      const auto input =
+          makeRowVector({makeFlatVector<std::string>({testCase.input})});
+      for (const auto isTryCast : {false, true}) {
+        assertTimeOnlyTimestamp(testCase, [&] {
+          return evaluateCast(VARCHAR(), TIMESTAMP(), input, isTryCast);
+        });
+      }
+      EXPECT_TRUE(
+          evaluateCast(VARCHAR(), TIMESTAMP_UTC(), input, true)->isNullAt(0));
+      if (ansiEnabled) {
+        VELOX_ASSERT_THROW(
+            evaluateCast(VARCHAR(), TIMESTAMP_UTC(), input),
+            "Unable to parse timestamp value");
+      } else {
+        EXPECT_TRUE(
+            evaluateCast(VARCHAR(), TIMESTAMP_UTC(), input)->isNullAt(0));
+      }
+    }
+  }
+}
+
+TEST_F(SparkCastExprTest, stringToTimestampTimeOnlyWhitespace) {
+  using namespace functions::sparksql::test;
+  for (const auto ansiEnabled : {false, true}) {
+    SCOPED_TRACE(ansiEnabled);
+    queryCtx_->testingOverrideConfigUnsafe({
+        {SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled),
+         std::to_string(ansiEnabled)},
+        {core::QueryConfig::kSessionTimezone, "America/Los_Angeles"},
+        {core::QueryConfig::kAdjustTimestampToTimezone, "true"},
+    });
+    for (const auto& value : kInvalidTimeOnlyTimestampInputs) {
+      SCOPED_TRACE(value);
+      const auto input = makeRowVector({makeFlatVector<std::string>({value})});
+      EXPECT_TRUE(
+          evaluateCast(VARCHAR(), TIMESTAMP(), input, true)->isNullAt(0));
+      if (ansiEnabled) {
+        VELOX_ASSERT_THROW(
+            evaluateCast(VARCHAR(), TIMESTAMP(), input),
+            "Unable to parse timestamp value");
+      } else {
+        EXPECT_TRUE(evaluateCast(VARCHAR(), TIMESTAMP(), input)->isNullAt(0));
+      }
+    }
   }
 }
 
