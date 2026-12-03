@@ -262,4 +262,27 @@ std::unique_ptr<common::Filter> TimestampWithTimeZoneFilter::toMillisFilter(
   }
 }
 
+// static
+std::unique_ptr<dwio::common::ColumnStatistics>
+TimestampWithTimeZoneFilter::toMillisStatistics(
+    const dwio::common::ColumnStatistics& rawStatistics,
+    TimestampPrecision filePrecision) {
+  const auto* integerStatistics =
+      dynamic_cast<const dwio::common::IntegerColumnStatistics*>(
+          &rawStatistics);
+  if (integerStatistics == nullptr) {
+    return std::make_unique<dwio::common::ColumnStatistics>(rawStatistics);
+  }
+  const auto narrow = [&](std::optional<int64_t> ticks) {
+    return ticks.has_value()
+        ? std::optional<int64_t>(toMillisUtc(ticks.value(), filePrecision))
+        : std::nullopt;
+  };
+  return std::make_unique<dwio::common::IntegerColumnStatistics>(
+      rawStatistics,
+      narrow(integerStatistics->getMinimum()),
+      narrow(integerStatistics->getMaximum()),
+      /*sum=*/std::nullopt);
+}
+
 } // namespace facebook::velox::parquet

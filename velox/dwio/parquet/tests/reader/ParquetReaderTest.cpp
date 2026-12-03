@@ -111,13 +111,18 @@ class ParquetReaderTest : public ParquetTestBase {
     return readerOptions;
   }
 
+  struct SurvivingRows {
+    RowVectorPtr rows;
+    int64_t skippedStrides;
+  };
+
   // Reads the file at 'filePath' to exhaustion across ALL row groups with
   // 'filter' (none if null) pushed down onto column 'ts' of 'schema', and
-  // returns the rows that survive. assertReadWithReaderAndExpected cannot be
-  // used for this: it stops as soon as it has seen as many rows as expected and
-  // then requires EOF, which only holds when the matches happen to live in the
-  // last row group.
-  RowVectorPtr readSurviving(
+  // returns the rows that survive and the number of row groups the statistics
+  // skipped. assertReadWithReaderAndExpected cannot be used for this: it stops
+  // as soon as it has seen as many rows as expected and then requires EOF,
+  // which only holds when the matches happen to live in the last row group.
+  SurvivingRows readSurviving(
       const std::string& filePath,
       const RowTypePtr& schema,
       std::unique_ptr<common::Filter> filter) {
@@ -151,7 +156,9 @@ class ParquetReaderTest : public ParquetTestBase {
       surviving->resize(offset + row->size());
       surviving->copy(row, offset, 0, row->size());
     }
-    return surviving;
+    dwio::common::RuntimeStats stats;
+    rowReader->updateRuntimeStats(stats);
+    return {std::move(surviving), stats.skippedStrides};
   }
 
   // Reads 'id' and 'ts' of timestamptz_micros.parquet with 'filter' pushed down
@@ -3730,12 +3737,13 @@ TEST_F(ParquetReaderTest, icebergTimestamptzRowGroupPruning) {
   // ts >= 2021-01-01T00:00:00Z: only the last row group qualifies.
   {
     auto surviving = readSurviving(
-        filePath,
-        schema,
-        std::make_unique<common::BigintRange>(
-            pack(1609459200000, utc),
-            std::numeric_limits<int64_t>::max(),
-            false));
+                         filePath,
+                         schema,
+                         std::make_unique<common::BigintRange>(
+                             pack(1609459200000, utc),
+                             std::numeric_limits<int64_t>::max(),
+                             false))
+                         .rows;
     test::assertEqualVectors(
         makeRowVector({
             makeFlatVector<int32_t>({7, 8, 9}),
@@ -3753,12 +3761,13 @@ TEST_F(ParquetReaderTest, icebergTimestamptzRowGroupPruning) {
   // would not satisfy both halves.
   {
     auto surviving = readSurviving(
-        filePath,
-        schema,
-        std::make_unique<common::BigintRange>(
-            std::numeric_limits<int64_t>::min(),
-            pack(1577836800000, utc) - 1,
-            false));
+                         filePath,
+                         schema,
+                         std::make_unique<common::BigintRange>(
+                             std::numeric_limits<int64_t>::min(),
+                             pack(1577836800000, utc) - 1,
+                             false))
+                         .rows;
     test::assertEqualVectors(
         makeRowVector({
             makeFlatVector<int32_t>({1, 2, 3}),
@@ -3774,11 +3783,13 @@ TEST_F(ParquetReaderTest, icebergTimestamptzRowGroupPruning) {
   // A middle-group predicate: matches must come from row group 1 only, and the
   // NULL that lives there must not survive a value predicate.
   {
-    auto surviving = readSurviving(
-        filePath,
-        schema,
-        std::make_unique<common::BigintRange>(
-            pack(1577836800000, utc), pack(1609459199999, utc), false));
+    auto surviving =
+        readSurviving(
+            filePath,
+            schema,
+            std::make_unique<common::BigintRange>(
+                pack(1577836800000, utc), pack(1609459199999, utc), false))
+            .rows;
     test::assertEqualVectors(
         makeRowVector({
             makeFlatVector<int32_t>({4, 6}),
@@ -3793,14 +3804,84 @@ TEST_F(ParquetReaderTest, icebergTimestamptzRowGroupPruning) {
   // guard declines to prune, it must not turn an empty result into rows.
   {
     auto surviving = readSurviving(
-        filePath,
-        schema,
-        std::make_unique<common::BigintRange>(
-            pack(1893456000000, utc), // 2030-01-01
-            std::numeric_limits<int64_t>::max(),
-            false));
+                         filePath,
+                         schema,
+                         std::make_unique<common::BigintRange>(
+                             pack(1893456000000, utc), // 2030-01-01
+                             std::numeric_limits<int64_t>::max(),
+                             false))
+                         .rows;
     EXPECT_EQ(surviving->size(), 0);
   }
+}
+
+// The statistics test must agree with the reader about which row groups can
+// hold a match, so a predicate that selects the last group skips the other two
+// instead of reading them and filtering every row.
+TEST_F(ParquetReaderTest, icebergTimestamptzRowGroupPruningSkipsGroups) {
+  const auto schema =
+      ROW({"id", "ts"}, {INTEGER(), TIMESTAMP_WITH_TIME_ZONE()});
+  const auto utc = tz::getTimeZoneID("UTC");
+
+  auto [surviving, skippedStrides] = readSurviving(
+      getExampleFilePath("timestamptz_micros_rowgroups.parquet"),
+      schema,
+      std::make_unique<common::BigintRange>(
+          pack(1609459200000, utc),
+          std::numeric_limits<int64_t>::max(),
+          false));
+  test::assertEqualVectors(
+      makeRowVector({
+          makeFlatVector<int32_t>({7, 8, 9}),
+          makeFlatVector<int64_t>(
+              {pack(1609459200000, utc),
+               pack(1623758400123, utc),
+               pack(1640995199999, utc)},
+              TIMESTAMP_WITH_TIME_ZONE()),
+      }),
+      surviving);
+  EXPECT_EQ(skippedStrides, 2);
+}
+
+// A key that carries a non-UTC zone matches by instant, so the statistics test
+// must prune on the key's millisecond, not on its packed value.
+TEST_F(ParquetReaderTest, icebergTimestamptzNonUtcInListRowGroupPruning) {
+  const auto schema =
+      ROW({"id", "ts"}, {INTEGER(), TIMESTAMP_WITH_TIME_ZONE()});
+  const auto utc = tz::getTimeZoneID("UTC");
+  const auto la = tz::getTimeZoneID("America/Los_Angeles");
+
+  auto [surviving, skippedStrides] = readSurviving(
+      getExampleFilePath("timestamptz_micros_rowgroups.parquet"),
+      schema,
+      common::createBigintValues({pack(1577836800000, la)}, false));
+  test::assertEqualVectors(
+      makeRowVector({
+          makeFlatVector<int32_t>({4}),
+          makeFlatVector<int64_t>(
+              {pack(1577836800000, utc)}, TIMESTAMP_WITH_TIME_ZONE()),
+      }),
+      surviving);
+  EXPECT_EQ(skippedStrides, 2);
+}
+
+// Only the middle row group holds a NULL, so IS NULL prunes the other two.
+TEST_F(ParquetReaderTest, icebergTimestamptzIsNullRowGroupPruning) {
+  const auto schema =
+      ROW({"id", "ts"}, {INTEGER(), TIMESTAMP_WITH_TIME_ZONE()});
+
+  auto [surviving, skippedStrides] = readSurviving(
+      getExampleFilePath("timestamptz_micros_rowgroups.parquet"),
+      schema,
+      std::make_unique<common::IsNull>());
+  test::assertEqualVectors(
+      makeRowVector({
+          makeFlatVector<int32_t>({5}),
+          makeNullableFlatVector<int64_t>(
+              {std::nullopt}, TIMESTAMP_WITH_TIME_ZONE()),
+      }),
+      surviving);
+  EXPECT_EQ(skippedStrides, 2);
 }
 
 // A timestamptz inside a struct, and as an array element. This is where the
@@ -4052,7 +4133,7 @@ TEST_F(ParquetReaderTest, icebergTimestamptzNanosRangeOutsideInt64) {
     SCOPED_TRACE("No filter");
     test::assertEqualVectors(
         makeExpected({-9'223'372'036'854, 0, 0, 9'223'372'036'854}),
-        readSurviving(filePath, schema, nullptr));
+        readSurviving(filePath, schema, nullptr).rows);
   }
 
   {
@@ -4065,7 +4146,8 @@ TEST_F(ParquetReaderTest, icebergTimestamptzNanosRangeOutsideInt64) {
             std::make_unique<common::BigintRange>(
                 pack(9'223'372'036'855, utc),
                 std::numeric_limits<int64_t>::max(),
-                false)));
+                false))
+            .rows);
   }
 
   {
@@ -4078,7 +4160,8 @@ TEST_F(ParquetReaderTest, icebergTimestamptzNanosRangeOutsideInt64) {
             std::make_unique<common::BigintRange>(
                 std::numeric_limits<int64_t>::min(),
                 pack(-9'223'372'036'855, utc),
-                false)));
+                false))
+            .rows);
   }
 
   {
@@ -4091,7 +4174,8 @@ TEST_F(ParquetReaderTest, icebergTimestamptzNanosRangeOutsideInt64) {
             std::make_unique<common::BigintRange>(
                 pack(9'223'372'036'854, utc),
                 std::numeric_limits<int64_t>::max(),
-                false)));
+                false))
+            .rows);
   }
 }
 

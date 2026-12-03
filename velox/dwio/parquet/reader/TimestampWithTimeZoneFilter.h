@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "velox/dwio/common/Statistics.h"
 #include "velox/dwio/parquet/thrift/ParquetThrift.h"
 #include "velox/type/Filter.h"
 #include "velox/type/Timestamp.h"
@@ -67,6 +68,14 @@ class TimestampWithTimeZoneFilter {
   /// keyed to another zone is off by one millisecond.
   static std::unique_ptr<common::Filter> toMillisFilter(
       const common::Filter& packedFilter);
+
+  /// Returns 'rawStatistics' with min and max narrowed to UTC milliseconds.
+  /// Narrowing is monotone, so the narrowed bounds still bound every value.
+  /// Integer statistics keep their counts and lose the sum. Any other kind of
+  /// statistics comes back as a plain copy, which only prunes on nulls.
+  static std::unique_ptr<dwio::common::ColumnStatistics> toMillisStatistics(
+      const dwio::common::ColumnStatistics& rawStatistics,
+      TimestampPrecision filePrecision);
 };
 
 } // namespace facebook::velox::parquet

@@ -15,7 +15,6 @@
  */
 
 #include "velox/dwio/common/ScanSpec.h"
-#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 
 #include "velox/core/Expressions.h"
 #include "velox/dwio/common/Reader.h"
@@ -406,14 +405,6 @@ bool testFilter(
   }
 
   if (mayHaveNull && filter->testNull()) {
-    return true;
-  }
-  if (isTimestampWithTimeZoneType(type)) {
-    // The filter bounds are packed TIMESTAMP WITH TIME ZONE values
-    // ((millisUtc << 12) | zoneKey) while these statistics are raw timestamps
-    // in the file's own unit. Comparing the two would prune row groups that do
-    // contain matching rows, so decline to prune. The column reader applies the
-    // translated filter to the values themselves.
     return true;
   }
 
