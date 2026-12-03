@@ -23,81 +23,12 @@ namespace facebook::velox::aggregate::prestosql {
 
 namespace {
 
-template <typename T>
-class BitwiseOrAggregate : public BitwiseAggregateBase<T> {
- public:
-  explicit BitwiseOrAggregate(TypePtr resultType)
-      : BitwiseAggregateBase<T>(
-            resultType,
-            /* initialValue = */ 0) {}
-
-  void addRawInput(
-      char** groups,
-      const SelectivityVector& rows,
-      const std::vector<VectorPtr>& args,
-      bool mayPushdown) override {
-    SimpleNumericAggregate<T, T, T>::template updateGroups<true>(
-        groups,
-        rows,
-        args[0],
-        [](T& result, T value) { result |= value; },
-        mayPushdown);
+std::vector<std::string> inputTypes(bool onlyPrestoSignatures) {
+  if (onlyPrestoSignatures) {
+    return {"bigint"};
   }
-
-  void addSingleGroupRawInput(
-      char* group,
-      const SelectivityVector& rows,
-      const std::vector<VectorPtr>& args,
-      bool mayPushdown) override {
-    SimpleNumericAggregate<T, T, T>::updateOneGroup(
-        group,
-        rows,
-        args[0],
-        [](T& result, T value) { result |= value; },
-        [](T& result, T value, int /* unused */
-        ) { result |= value; },
-        mayPushdown,
-        this->initialValue_);
-  }
-};
-
-template <typename T>
-class BitwiseAndAggregate : public BitwiseAggregateBase<T> {
- public:
-  explicit BitwiseAndAggregate(TypePtr resultType)
-      : BitwiseAggregateBase<T>(
-            resultType,
-            /* initialValue = */ -1) {}
-
-  void addRawInput(
-      char** groups,
-      const SelectivityVector& rows,
-      const std::vector<VectorPtr>& args,
-      bool mayPushdown) override {
-    SimpleNumericAggregate<T, T, T>::template updateGroups<true>(
-        groups,
-        rows,
-        args[0],
-        [](T& result, T value) { result &= value; },
-        mayPushdown);
-  }
-
-  void addSingleGroupRawInput(
-      char* group,
-      const SelectivityVector& rows,
-      const std::vector<VectorPtr>& args,
-      bool mayPushdown) override {
-    SimpleNumericAggregate<T, T, T>::updateOneGroup(
-        group,
-        rows,
-        args[0],
-        [](T& result, T value) { result &= value; },
-        [](T& result, T value, int /* unused */
-        ) { result &= value; },
-        mayPushdown,
-        this->initialValue_);
-  }
-};
+  return {"tinyint", "smallint", "integer", "bigint"};
+}
 
 } // namespace
 
@@ -107,7 +38,11 @@ void registerBitwiseAndAggregate(
     bool onlyPrestoSignatures,
     bool overwrite) {
   registerBitwise<BitwiseAndAggregate>(
-      names, true, withCompanionFunctions, onlyPrestoSignatures, overwrite);
+      names,
+      inputTypes(onlyPrestoSignatures),
+      /*ignoreDuplicates=*/true,
+      withCompanionFunctions,
+      overwrite);
 }
 
 void registerBitwiseOrAggregate(
@@ -116,7 +51,11 @@ void registerBitwiseOrAggregate(
     bool onlyPrestoSignatures,
     bool overwrite) {
   registerBitwise<BitwiseOrAggregate>(
-      names, true, withCompanionFunctions, onlyPrestoSignatures, overwrite);
+      names,
+      inputTypes(onlyPrestoSignatures),
+      /*ignoreDuplicates=*/true,
+      withCompanionFunctions,
+      overwrite);
 }
 
 } // namespace facebook::velox::aggregate::prestosql

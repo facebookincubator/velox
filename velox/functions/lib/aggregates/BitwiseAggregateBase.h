@@ -69,19 +69,96 @@ class BitwiseAggregateBase : public SimpleNumericAggregate<T, T, T> {
   const T initialValue_;
 };
 
+/// Computes the bitwise OR of all non-null input values.
+template <typename T>
+class BitwiseOrAggregate : public BitwiseAggregateBase<T> {
+ public:
+  explicit BitwiseOrAggregate(TypePtr resultType)
+      : BitwiseAggregateBase<T>(
+            resultType,
+            /* initialValue = */ 0) {}
+
+  void addRawInput(
+      char** groups,
+      const SelectivityVector& rows,
+      const std::vector<VectorPtr>& args,
+      bool mayPushdown) override {
+    SimpleNumericAggregate<T, T, T>::template updateGroups<true>(
+        groups,
+        rows,
+        args[0],
+        [](T& result, T value) { result |= value; },
+        mayPushdown);
+  }
+
+  void addSingleGroupRawInput(
+      char* group,
+      const SelectivityVector& rows,
+      const std::vector<VectorPtr>& args,
+      bool mayPushdown) override {
+    SimpleNumericAggregate<T, T, T>::updateOneGroup(
+        group,
+        rows,
+        args[0],
+        [](T& result, T value) { result |= value; },
+        [](T& result, T value, int /* unused */
+        ) { result |= value; },
+        mayPushdown,
+        this->initialValue_);
+  }
+};
+
+/// Computes the bitwise AND of all non-null input values.
+template <typename T>
+class BitwiseAndAggregate : public BitwiseAggregateBase<T> {
+ public:
+  explicit BitwiseAndAggregate(TypePtr resultType)
+      : BitwiseAggregateBase<T>(
+            resultType,
+            /* initialValue = */ -1) {}
+
+  void addRawInput(
+      char** groups,
+      const SelectivityVector& rows,
+      const std::vector<VectorPtr>& args,
+      bool mayPushdown) override {
+    SimpleNumericAggregate<T, T, T>::template updateGroups<true>(
+        groups,
+        rows,
+        args[0],
+        [](T& result, T value) { result &= value; },
+        mayPushdown);
+  }
+
+  void addSingleGroupRawInput(
+      char* group,
+      const SelectivityVector& rows,
+      const std::vector<VectorPtr>& args,
+      bool mayPushdown) override {
+    SimpleNumericAggregate<T, T, T>::updateOneGroup(
+        group,
+        rows,
+        args[0],
+        [](T& result, T value) { result &= value; },
+        [](T& result, T value, int /* unused */
+        ) { result &= value; },
+        mayPushdown,
+        this->initialValue_);
+  }
+};
+
+/// Registers aggregate 'T' under 'names' with one signature per type in
+/// 'inputTypes', each returning its input type. Supported input types are
+/// tinyint, smallint, integer and bigint.
 template <template <typename U> class T>
 std::vector<exec::AggregateRegistrationResult> registerBitwise(
     const std::vector<std::string>& names,
+    const std::vector<std::string>& inputTypes,
     bool ignoreDuplicates,
     bool withCompanionFunctions,
-    bool onlyPrestoSignatures,
     bool overwrite) {
   std::vector<std::shared_ptr<exec::AggregateFunctionSignature>> signatures;
-  std::vector<std::string> typeList{"tinyint", "smallint", "integer", "bigint"};
-  if (onlyPrestoSignatures) {
-    typeList = {"bigint"};
-  }
-  for (const auto& inputType : typeList) {
+  for (const auto& inputType : inputTypes) {
     signatures.push_back(
         exec::AggregateFunctionSignatureBuilder()
             .returnType(inputType)

@@ -342,8 +342,8 @@ class SpillMerger : public std::enable_shared_from_this<SpillMerger> {
 
   void finishSource(size_t streamIdx) const;
 
-  void readFromSpillFileStream(
-      const std::weak_ptr<SpillMerger>& mergeHolder,
+  static void readFromSpillFileStream(
+      const std::weak_ptr<SpillMerger>& weakMerger,
       size_t streamIdx);
 
   void scheduleAsyncSpillFileStreamReads();

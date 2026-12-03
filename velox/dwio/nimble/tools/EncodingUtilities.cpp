@@ -455,19 +455,20 @@ void traverseEncodings(
       break;
     }
     case EncodingType::SharedDictionary: {
-      const char* pos = stream.data() + prefixSize(stream, useVarintRowCount);
-      const auto indicesOffset = static_cast<size_t>(pos - stream.data());
-      NIMBLE_CHECK_LT(
-          indicesOffset,
-          stream.size(),
-          "Shared dictionary encoding is missing its indices.");
-      traverseEncodings(
-          {pos, stream.size() - indicesOffset},
-          level + 1,
-          0,
-          "Indices",
+      traverseSharedDictionaryChildren(
+          stream,
           useVarintRowCount,
-          visitor);
+          [&](std::string_view child,
+              uint32_t childIndex,
+              const std::string& childName) {
+            traverseEncodings(
+                child,
+                level + 1,
+                childIndex,
+                childName,
+                useVarintRowCount,
+                visitor);
+          });
       break;
     }
     case EncodingType::RLE: {
@@ -587,6 +588,28 @@ void traverseEncodings(
             EncodingPropertyType,
             EncodingProperty> /* properties */)> visitor) {
   traverseEncodings(stream, 0, 0, "", /*useVarintRowCount=*/false, visitor);
+}
+
+void traverseSharedDictionaryChildren(
+    std::string_view stream,
+    bool useVarintRowCount,
+    const std::function<void(std::string_view, uint32_t, const std::string&)>&
+        visitor) {
+  // A child the stream omits is not traversed.
+  std::string_view body = stream.substr(prefixSize(stream, useVarintRowCount));
+  const auto indices = encoding::readLengthPrefixedBytes(body);
+  if (!indices.empty()) {
+    visitor(indices, /*index=*/0, "Indices");
+  }
+  const auto inDictionary = encoding::readLengthPrefixedBytes(body);
+  if (!inDictionary.empty()) {
+    visitor(inDictionary, /*index=*/1, "InDictionary");
+  }
+
+  // The exceptions run to the end of the stream.
+  if (!body.empty()) {
+    visitor(body, /*index=*/2, "Exceptions");
+  }
 }
 
 std::string getStreamInputLabel(nimble::ChunkedStream& stream) {

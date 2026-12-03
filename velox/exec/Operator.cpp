@@ -15,6 +15,7 @@
  */
 
 #include "velox/exec/Operator.h"
+
 #include "velox/common/base/Counters.h"
 #include "velox/common/base/StatsReporter.h"
 #include "velox/common/base/SuccinctPrinter.h"
@@ -46,10 +47,26 @@ memory::MemoryPool* OperatorCtx::customPool(std::string_view tag) const {
   return it == customPools_.end() ? nullptr : it->second;
 }
 
+namespace {
+// Returns the driver's id among the drivers of its pipeline in all tasks of the
+// stage, or nullopt if the task has no unique id. Distinct across tasks if
+// every task of the stage runs the pipeline with the same number of drivers.
+std::optional<int64_t> driverUniqueId(const DriverCtx& driverCtx) {
+  const auto taskUniqueId = driverCtx.task->planFragment().taskUniqueId;
+  if (!taskUniqueId.has_value()) {
+    return std::nullopt;
+  }
+  VELOX_CHECK_GE(*taskUniqueId, 0);
+  return int64_t{*taskUniqueId} *
+      driverCtx.task->numTotalDrivers(driverCtx.pipelineId) +
+      driverCtx.driverId;
+}
+} // namespace
+
 core::ExecCtx* OperatorCtx::execCtx() const {
   if (!execCtx_) {
     execCtx_ = std::make_unique<core::ExecCtx>(
-        pool_, driverCtx_->task->queryCtx().get());
+        pool_, driverCtx_->task->queryCtx().get(), driverUniqueId(*driverCtx_));
   }
   return execCtx_.get();
 }
@@ -71,7 +88,9 @@ OperatorCtx::createConnectorQueryCtx(
           .prefixSortConfig(driverCtx_->prefixSortConfig())
           .expressionEvaluator(
               std::make_unique<SimpleExpressionEvaluator>(
-                  execCtx()->queryCtx(), execCtx()->pool()))
+                  execCtx()->queryCtx(),
+                  execCtx()->pool(),
+                  execCtx()->driverUniqueId()))
           .asyncDataCache(task->queryCtx()->cache())
           .queryId(task->queryCtx()->queryId())
           .taskId(taskId())

@@ -51,6 +51,7 @@ extensions = [
     "pr",
     "spark",
     "iceberg",
+    "flink",
     "delta",
     "sphinx.ext.autodoc",
     "sphinx.ext.doctest",

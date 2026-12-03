@@ -73,7 +73,20 @@ struct DecodeSignature {
   /// C++ text of the statement that executes a GpuDecode 'op' with this
   /// signature in a TB of 'blockSize' threads.
   std::string call(int32_t blockSize) const;
+
+  /// Lines of text that explain what the op does, for comments in the
+  /// generated source.
+  std::vector<std::string> describe() const;
 };
+
+/// Returns a process wide id for a comma separated list of accessor types of
+/// a file format, e.g. "NFbw<uint64_t>, NConstant" for Nimble. Column ops
+/// carry the id of the accessors of their chunks in ColumnAccess::accessorsId
+/// and the signature carries it in 'variant'.
+int32_t accessorListId(const std::string& accessors);
+
+/// Returns the accessor list for an id from accessorListId().
+std::string accessorList(int32_t id);
 
 /// Returns the signature of 'op'. Throws if 'op' has a combination of step,
 /// type, encoding and filter that has no device implementation.
