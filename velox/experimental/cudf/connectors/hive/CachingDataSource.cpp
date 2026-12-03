@@ -174,6 +174,16 @@ bool isPerThreadDefaultStream(cuda::stream_ref stream) {
 #endif
 }
 
+// Returns cuDF's pinned memory resource. The first
+// cudf::get_pinned_memory_resource() call in a process creates cuDF's pinned
+// pool. PinnedBufferPool therefore calls this function only to allocate or free
+// a buffer, so that a PinnedBufferPool that never lent a buffer allocates
+// nothing.
+rmm::host_device_async_resource_ref pinnedResource() {
+  static const auto resource = cudf::get_pinned_memory_resource();
+  return resource;
+}
+
 class PinnedBuffer;
 
 // Pinned host memory used as a bounce buffer for copies from the async data
@@ -212,8 +222,6 @@ class PinnedBufferPool {
  private:
   PinnedBufferPool() = default;
 
-  rmm::host_device_async_resource_ref allocator_ =
-      cudf::get_pinned_memory_resource();
   std::mutex mutex_;
   // Free memory, one list per device.
   std::unordered_map<int, std::vector<Memory>> free_;
@@ -276,8 +284,8 @@ PinnedBuffer PinnedBufferPool::get(int device) {
     // The memory may still be in use by its last copy to the GPU.
     CUDF_CUDA_TRY(cudaEventSynchronize(memory.lastCopy));
     if (memory.data == nullptr) {
-      memory.data =
-          static_cast<uint8_t*>(allocator_.allocate_sync(kPinnedBufferBytes));
+      memory.data = static_cast<uint8_t*>(
+          pinnedResource().allocate_sync(kPinnedBufferBytes));
     }
   } catch (...) {
     // Keep what is left of the memory for later use.
@@ -306,7 +314,7 @@ void PinnedBufferPool::freeAll() {
         CUDF_CUDA_TRY(cudaEventDestroy(memory.lastCopy));
       }
       if (memory.data != nullptr) {
-        allocator_.deallocate_sync(memory.data, kPinnedBufferBytes);
+        pinnedResource().deallocate_sync(memory.data, kPinnedBufferBytes);
       }
     }
   }
