@@ -31,6 +31,7 @@
 #include "velox/type/Timestamp.h"
 
 #include <cmath>
+#include <functional>
 
 namespace facebook::velox::exec::test {
 
@@ -343,6 +344,20 @@ int64_t streamingGroupbyStatSum(
   }
   const auto statIt = planIt->second.customStats.find(std::string{name});
   return statIt == planIt->second.customStats.end() ? 0 : statIt->second.sum;
+}
+
+// Returns 'plan', whose root is a final aggregation, with that aggregation
+// ignoring null keys. A final aggregation built over a partial one copies the
+// flag from it, and a partial aggregation that ignores null keys passes none
+// on. This is the way to send null keys to a final step that ignores them.
+core::PlanNodePtr ignoreNullKeysInFinal(const core::PlanNodePtr& plan) {
+  const auto* finalNode =
+      dynamic_cast<const core::AggregationNode*>(plan.get());
+  VELOX_CHECK_NOT_NULL(finalNode);
+  VELOX_CHECK_EQ(finalNode->step(), core::AggregationNode::Step::kFinal);
+  return core::AggregationNode::Builder(*finalNode)
+      .ignoreNullKeys(true)
+      .build();
 }
 
 TEST_F(AggregationTest, global) {
@@ -1322,16 +1337,25 @@ TEST_F(AggregationTest, finalAggregationPartitionedBufferedState) {
   };
   createDuckDbTable(vectors);
 
+  core::PlanNodeId finalAggId;
   auto plan = PlanBuilder()
                   .values(vectors)
                   .partialAggregation({"c0"}, {"count(1)"})
                   .finalAggregation()
+                  .capturePlanNodeId(finalAggId)
                   .planNode();
 
-  AssertQueryBuilder(duckDbQueryRunner_)
-      .config(QueryConfig::kMaxPartialAggregationMemory, 1)
-      .plan(plan)
-      .assertResults("SELECT c0, count(1) FROM tmp GROUP BY 1");
+  auto task = AssertQueryBuilder(duckDbQueryRunner_)
+                  .maxDrivers(1)
+                  .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, 2)
+                  .config(QueryConfig::kMaxPartialAggregationMemory, 1)
+                  .plan(plan)
+                  .assertResults("SELECT c0, count(1) FROM tmp GROUP BY 1");
+  // Six groups with at most four in a partition.
+  EXPECT_GE(
+      streamingGroupbyStatSum(
+          task, finalAggId, cudf_velox::kGroupbyStatePartitionsStat),
+      2);
 }
 
 TEST_F(AggregationTest, singleAggregationPartitionedBufferedState) {
@@ -1346,14 +1370,23 @@ TEST_F(AggregationTest, singleAggregationPartitionedBufferedState) {
   };
   createDuckDbTable(vectors);
 
+  core::PlanNodeId aggregationId;
   auto plan = PlanBuilder()
                   .values(vectors)
                   .singleAggregation({"c0"}, {"count(1)"})
+                  .capturePlanNodeId(aggregationId)
                   .planNode();
 
-  AssertQueryBuilder(duckDbQueryRunner_)
-      .plan(plan)
-      .assertResults("SELECT c0, count(1) FROM tmp GROUP BY 1");
+  auto task = AssertQueryBuilder(duckDbQueryRunner_)
+                  .maxDrivers(1)
+                  .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, 2)
+                  .plan(plan)
+                  .assertResults("SELECT c0, count(1) FROM tmp GROUP BY 1");
+  // Six groups with at most four in a partition.
+  EXPECT_GE(
+      streamingGroupbyStatSum(
+          task, aggregationId, cudf_velox::kGroupbyStatePartitionsStat),
+      2);
 }
 
 TEST_F(AggregationTest, finalAggregationRecursivePartitioning) {
@@ -1365,20 +1398,31 @@ TEST_F(AggregationTest, finalAggregationRecursivePartitioning) {
   }
   createDuckDbTable(vectors);
 
+  core::PlanNodeId finalAggId;
   auto plan = PlanBuilder()
                   .values(vectors)
                   .partialAggregation({"c0"}, {"count(1)"})
                   .finalAggregation()
+                  .capturePlanNodeId(finalAggId)
                   .planNode();
 
-  AssertQueryBuilder(duckDbQueryRunner_)
-      .config(QueryConfig::kMaxPartialAggregationMemory, 1)
-      .plan(plan)
-      .assertResults("SELECT c0, count(1) FROM tmp GROUP BY 1");
+  auto task = AssertQueryBuilder(duckDbQueryRunner_)
+                  .maxDrivers(1)
+                  .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, 1)
+                  .config(QueryConfig::kMaxPartialAggregationMemory, 1)
+                  .plan(plan)
+                  .assertResults("SELECT c0, count(1) FROM tmp GROUP BY 1");
+  // Six groups with at most three in a partition.
+  EXPECT_GE(
+      streamingGroupbyStatSum(
+          task, finalAggId, cudf_velox::kGroupbyStatePartitionsStat),
+      2);
 }
 
 // Many more groups than fit in one leaf of the buffered state, so the leaves
 // are split several times and later batches are routed to the split leaves.
+// The states of every kind of aggregate, and fixed-width and variable-width
+// keys, are read from slices of the routed batches.
 TEST_F(AggregationTest, partitionedBufferedStateDeepSplits) {
   struct {
     int32_t maxRowsPerLeaf;
@@ -1387,52 +1431,100 @@ TEST_F(AggregationTest, partitionedBufferedStateDeepSplits) {
     int32_t numKeys;
   } settings[] = {{16, 20, 50, 400}, {4, 40, 4, 100}};
 
+  struct {
+    std::string key;
+    // The step that receives the null keys drops them.
+    bool ignoreNullKeys;
+  } cases[] = {{"c0", false}, {"c3", false}, {"c0", true}};
+
   for (const auto& setting : settings) {
-    SCOPED_TRACE(
-        fmt::format(
-            "maxRowsPerLeaf {} batchSize {}",
-            setting.maxRowsPerLeaf,
-            setting.batchSize));
     setBatchSizeMaxThreshold(setting.maxRowsPerLeaf);
     std::vector<RowVectorPtr> vectors;
     for (int32_t batch = 0; batch < setting.numBatches; ++batch) {
+      auto keyAt = [&](auto row) {
+        return (batch * 31 + row * 7) % setting.numKeys;
+      };
       vectors.push_back(makeRowVector({
+          // Some batches have null keys only. They come after the first
+          // splits, so each is routed as a whole to one leaf.
           makeFlatVector<int64_t>(
               setting.batchSize,
+              keyAt,
               [&](auto row) {
-                return (batch * 31 + row * 7) % setting.numKeys;
+                return batch % 10 == 9 || (batch + row) % 13 == 0;
               }),
           makeFlatVector<int64_t>(
               setting.batchSize, [&](auto row) { return batch + row; }),
           makeFlatVector<double>(
               setting.batchSize, [&](auto row) { return (batch + row) * 0.5; }),
+          makeFlatVector<std::string>(
+              setting.batchSize,
+              [&](auto row) {
+                return fmt::format("a key longer than 12 bytes {}", keyAt(row));
+              }),
       }));
     }
     createDuckDbTable(vectors);
 
     const std::vector<std::string> aggregates{
-        "count(1)", "sum(c1)", "avg(c2)", "min(c1)", "max(c2)"};
-    const std::string sql =
-        "SELECT c0, count(1), sum(c1), avg(c2), min(c1), max(c2) "
-        "FROM tmp GROUP BY 1";
+        "count(1)",
+        "sum(c1)",
+        "avg(c2)",
+        "min(c1)",
+        "max(c2)",
+        "stddev_samp(c2)"};
 
-    AssertQueryBuilder(duckDbQueryRunner_)
-        .config(QueryConfig::kMaxPartialAggregationMemory, 1)
-        .plan(
-            PlanBuilder()
-                .values(vectors)
-                .partialAggregation({"c0"}, aggregates)
-                .finalAggregation()
-                .planNode())
-        .assertResults(sql);
+    for (const auto& testCase : cases) {
+      const std::string sql = fmt::format(
+          "SELECT {0}, count(1), sum(c1), avg(c2), min(c1), max(c2), "
+          "stddev_samp(c2) FROM tmp {1} GROUP BY 1",
+          testCase.key,
+          testCase.ignoreNullKeys ? "WHERE c0 IS NOT NULL" : "");
 
-    AssertQueryBuilder(duckDbQueryRunner_)
-        .plan(
-            PlanBuilder()
-                .values(vectors)
-                .singleAggregation({"c0"}, aggregates)
-                .planNode())
-        .assertResults(sql);
+      for (bool single : {false, true}) {
+        SCOPED_TRACE(
+            fmt::format(
+                "maxRowsPerLeaf {} batchSize {} key {} ignoreNullKeys {} "
+                "single {}",
+                setting.maxRowsPerLeaf,
+                setting.batchSize,
+                testCase.key,
+                testCase.ignoreNullKeys,
+                single));
+        core::PlanNodeId aggregationId;
+        auto builder = PlanBuilder().values(vectors);
+        if (single) {
+          builder.aggregation(
+              {testCase.key},
+              aggregates,
+              {},
+              core::AggregationNode::Step::kSingle,
+              testCase.ignoreNullKeys);
+        } else {
+          builder.partialAggregation({testCase.key}, aggregates)
+              .finalAggregation();
+        }
+        auto plan = builder.capturePlanNodeId(aggregationId).planNode();
+        if (!single && testCase.ignoreNullKeys) {
+          plan = ignoreNullKeysInFinal(plan);
+        }
+
+        auto task = AssertQueryBuilder(duckDbQueryRunner_)
+                        .maxDrivers(1)
+                        .config(
+                            cudf_velox::CudfFromVelox::kGpuBatchSizeRows,
+                            setting.batchSize)
+                        .config(QueryConfig::kMaxPartialAggregationMemory, 1)
+                        .plan(plan)
+                        .assertResults(sql);
+        // No partition holds more groups than the limit. Not every key
+        // occurs, so the bound is half of what all of them would need.
+        EXPECT_GE(
+            streamingGroupbyStatSum(
+                task, aggregationId, cudf_velox::kGroupbyStatePartitionsStat),
+            setting.numKeys / setting.maxRowsPerLeaf / 2);
+      }
+    }
   }
 }
 
@@ -1527,23 +1619,30 @@ TEST_F(AggregationTest, partitionedDistinctDeepSplits) {
 
     const std::string sql = "SELECT DISTINCT c0, c1 FROM tmp";
 
-    AssertQueryBuilder(duckDbQueryRunner_)
-        .config(QueryConfig::kMaxPartialAggregationMemory, 1)
-        .plan(
-            PlanBuilder()
-                .values(vectors)
-                .partialAggregation({"c0", "c1"}, {})
-                .finalAggregation()
-                .planNode())
-        .assertResults(sql);
-
-    AssertQueryBuilder(duckDbQueryRunner_)
-        .plan(
-            PlanBuilder()
-                .values(vectors)
-                .singleAggregation({"c0", "c1"}, {})
-                .planNode())
-        .assertResults(sql);
+    for (bool single : {false, true}) {
+      SCOPED_TRACE(single);
+      core::PlanNodeId aggregationId;
+      auto builder = PlanBuilder().values(vectors);
+      if (single) {
+        builder.singleAggregation({"c0", "c1"}, {});
+      } else {
+        builder.partialAggregation({"c0", "c1"}, {}).finalAggregation();
+      }
+      auto task = AssertQueryBuilder(duckDbQueryRunner_)
+                      .maxDrivers(1)
+                      .config(
+                          cudf_velox::CudfFromVelox::kGpuBatchSizeRows,
+                          setting.batchSize)
+                      .config(QueryConfig::kMaxPartialAggregationMemory, 1)
+                      .plan(builder.capturePlanNodeId(aggregationId).planNode())
+                      .assertResults(sql);
+      // There are at least as many distinct rows as values of c0, and no
+      // partition holds more of them than the limit.
+      EXPECT_GE(
+          streamingGroupbyStatSum(
+              task, aggregationId, cudf_velox::kGroupbyStatePartitionsStat),
+          (setting.numKeys - 1) / setting.maxRowsPerLeaf);
+    }
   }
 }
 
@@ -2043,6 +2142,94 @@ TEST_F(StreamingGroupbyAggregationTest, ignoreNullKeysWithSplitTables) {
       streamingGroupbyStatSum(
           task, finalAggId, cudf_velox::kStreamingGroupbySplitsStat),
       3);
+}
+
+// The partial step keeps null keys and the final step ignores them, so the
+// tables of the final step receive rows with null keys.
+TEST_F(StreamingGroupbyAggregationTest, finalStepIgnoresNullKeys) {
+  constexpr int32_t kBatchRows = 8;
+  constexpr int32_t kNumBatches = 16;
+  cudf_velox::CudfConfig::getInstance().streamingGroupbyMaxPartitionKeys = 4;
+
+  struct {
+    std::string name;
+    // Whether the first key of 'row' in 'batch' is null.
+    std::function<bool(int32_t batch, int32_t row)> isNullKey;
+    // The second key of the rows whose first key is null.
+    std::function<int32_t(int32_t batch, int32_t row)> secondKeyOfNull;
+    bool splits;
+  } cases[] = {
+      // The only table never holds a group.
+      {"every key is null",
+       [](auto, auto) { return true; },
+       [](auto, auto) { return 0; },
+       false},
+      // The first table starts without groups, and batches of null keys only
+      // arrive again after the tables have split.
+      {"batches of null keys before and after the splits",
+       [](auto batch, auto row) {
+         return batch < 2 || batch % 4 == 3 || row % 3 == 0;
+       },
+       [](auto, auto) { return 0; },
+       true},
+      // The second key differs from one ignored row to the next, so these
+      // rows hash to all parts of the bucket range. Some reach a part that
+      // holds no group, and the table made for them stays without groups
+      // while tables after it hold groups that must still be returned.
+      {"ignored rows in every part of the bucket range",
+       [](auto, auto row) { return row % 2 == 0; },
+       [](auto batch, auto row) { return 1 + batch * kBatchRows + row; },
+       true},
+  };
+
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(testCase.name);
+    std::vector<RowVectorPtr> vectors;
+    for (int32_t batch = 0; batch < kNumBatches; ++batch) {
+      vectors.push_back(makeRowVector({
+          makeFlatVector<int32_t>(
+              kBatchRows,
+              [&](auto row) { return (batch * 5 + row) % 40; },
+              [&](auto row) { return testCase.isNullKey(batch, row); }),
+          makeFlatVector<int32_t>(
+              kBatchRows,
+              [&](auto row) {
+                return testCase.isNullKey(batch, row)
+                    ? testCase.secondKeyOfNull(batch, row)
+                    : 0;
+              }),
+          makeFlatVector<int32_t>(
+              kBatchRows, [&](auto row) { return batch - row; }),
+      }));
+    }
+    createDuckDbTable(vectors);
+
+    core::PlanNodeId finalAggId;
+    auto plan = ignoreNullKeysInFinal(
+        PlanBuilder()
+            .values(vectors)
+            .partialAggregation({"c0", "c1"}, {"sum(c2)", "count(c2)"})
+            .finalAggregation()
+            .capturePlanNodeId(finalAggId)
+            .planNode());
+    auto task =
+        AssertQueryBuilder(duckDbQueryRunner_)
+            .maxDrivers(1)
+            .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, kBatchRows)
+            .config(QueryConfig::kMaxPartialAggregationMemory, 1)
+            .plan(plan)
+            .assertResults(
+                "SELECT c0, c1, sum(c2), count(c2) FROM tmp "
+                "WHERE c0 IS NOT NULL GROUP BY c0, c1");
+
+    EXPECT_TRUE(hasStreamingGroupbyStat(
+        task, finalAggId, cudf_velox::kStreamingGroupbyUsedStat));
+    // A table without groups records no split.
+    EXPECT_EQ(
+        streamingGroupbyStatSum(
+            task, finalAggId, cudf_velox::kStreamingGroupbySplitsStat) > 0,
+        testCase.splits);
+  }
 }
 
 TEST_F(

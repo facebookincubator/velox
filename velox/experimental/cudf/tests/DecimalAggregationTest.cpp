@@ -19,6 +19,7 @@
 #include "velox/experimental/cudf/exec/CudfGroupby.h"
 #include "velox/experimental/cudf/exec/CudfReduce.h"
 #include "velox/experimental/cudf/exec/DecimalAggregationState.h"
+#include "velox/experimental/cudf/exec/PartitionedBufferedState.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
@@ -935,6 +936,98 @@ TEST_F(CudfDecimalTest, streamingDecimalSumAndAvg) {
       EXPECT_GT(
           customStats.at(std::string{kStreamingGroupbyRebuildsStat}).sum, 0);
     }
+  }
+}
+
+// The buffered state of the regular group-by is split, so the decimal sum and
+// average states are read from slices of the routed batches.
+TEST_F(CudfDecimalTest, partitionedDecimalSumAndAvg) {
+  auto& config = CudfConfig::getInstance();
+  const auto savedEnabled = config.streamingGroupbyEnabled;
+  const auto savedBatchSizeMaxThreshold = config.batchSizeMaxThreshold;
+  config.streamingGroupbyEnabled = false;
+  config.batchSizeMaxThreshold = 4;
+  SCOPE_EXIT {
+    config.streamingGroupbyEnabled = savedEnabled;
+    config.batchSizeMaxThreshold = savedBatchSizeMaxThreshold;
+  };
+
+  constexpr int32_t kNumKeys = 40;
+  constexpr int32_t kBatchRows = 8;
+  constexpr int32_t kNumBatches = 15;
+  // Every row of a key has the same value, so the average is that value. The
+  // values of some keys are all null.
+  auto keyAt = [](int32_t batch, int32_t row) {
+    return (batch * 5 + row * 3) % kNumKeys;
+  };
+  auto isNullKeyValue = [](int32_t key) { return key % 7 == 3; };
+  auto valueOf = [](int32_t key) { return int64_t{key} * 100 - 1'234; };
+
+  std::vector<RowVectorPtr> batches;
+  std::vector<int64_t> counts(kNumKeys, 0);
+  for (int32_t batch = 0; batch < kNumBatches; ++batch) {
+    for (int32_t row = 0; row < kBatchRows; ++row) {
+      ++counts[keyAt(batch, row)];
+    }
+    batches.push_back(makeRowVector({
+        makeFlatVector<int32_t>(
+            kBatchRows, [&](auto row) { return keyAt(batch, row); }),
+        makeFlatVector<int64_t>(
+            kBatchRows,
+            [&](auto row) { return valueOf(keyAt(batch, row)); },
+            [&](auto row) { return isNullKeyValue(keyAt(batch, row)); },
+            DECIMAL(12, 2)),
+        makeFlatVector<int128_t>(
+            kBatchRows,
+            [&](auto row) { return int128_t{valueOf(keyAt(batch, row))}; },
+            [&](auto row) { return isNullKeyValue(keyAt(batch, row)); },
+            DECIMAL(20, 2)),
+    }));
+  }
+  for (auto count : counts) {
+    ASSERT_GT(count, 0);
+  }
+
+  auto isNullAt = [&](auto key) { return isNullKeyValue(key); };
+  auto sumAt = [&](auto key) { return int128_t{valueOf(key)} * counts[key]; };
+  auto expected = makeRowVector({
+      makeFlatVector<int32_t>(kNumKeys, [](auto key) { return key; }),
+      makeFlatVector<int128_t>(kNumKeys, sumAt, isNullAt, DECIMAL(38, 2)),
+      makeFlatVector<int64_t>(
+          kNumKeys,
+          [&](auto key) { return valueOf(key); },
+          isNullAt,
+          DECIMAL(12, 2)),
+      makeFlatVector<int128_t>(kNumKeys, sumAt, isNullAt, DECIMAL(38, 2)),
+      makeFlatVector<int128_t>(
+          kNumKeys,
+          [&](auto key) { return int128_t{valueOf(key)}; },
+          isNullAt,
+          DECIMAL(20, 2)),
+  });
+
+  const std::vector<std::string> aggregates{
+      "sum(c1)", "avg(c1)", "sum(c2)", "avg(c2)"};
+  for (bool single : {true, false}) {
+    SCOPED_TRACE(single);
+    auto builder = exec::test::PlanBuilder().values(batches);
+    if (single) {
+      builder.singleAggregation({"c0"}, aggregates);
+    } else {
+      builder.partialAggregation({"c0"}, aggregates).finalAggregation();
+    }
+    auto plan = builder.planNode();
+    auto task = exec::test::AssertQueryBuilder(plan)
+                    .maxDrivers(1)
+                    .config(CudfFromVelox::kGpuBatchSizeRows, kBatchRows)
+                    .config(core::QueryConfig::kMaxPartialAggregationMemory, 1)
+                    .assertResults(expected);
+    const auto stats = exec::toPlanStats(task->taskStats());
+    const auto& customStats = stats.at(plan->id()).customStats;
+    EXPECT_FALSE(customStats.contains(std::string{kStreamingGroupbyUsedStat}));
+    ASSERT_TRUE(customStats.contains(std::string{kGroupbyStatePartitionsStat}));
+    // Forty groups with at most four in a partition.
+    EXPECT_GE(customStats.at(std::string{kGroupbyStatePartitionsStat}).sum, 10);
   }
 }
 
