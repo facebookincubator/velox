@@ -1991,6 +1991,137 @@ TEST_F(StreamingGroupbyAggregationTest, splitsTableAtKeyLimit) {
       3);
 }
 
+// A first batch with more keys than a table may hold is divided among the
+// tables before any of them is made, instead of filling one table of the size
+// of the batch that is then split.
+TEST_F(StreamingGroupbyAggregationTest, oversizedFirstBatchIsDividedFirst) {
+  constexpr int32_t kBatchRows = 128;
+  auto vectors = makeHighCardinalityBatches(kBatchRows, 1);
+  createDuckDbTable(vectors);
+
+  struct {
+    std::string name;
+    std::optional<int32_t> maxPartitionKeys;
+    std::optional<uint64_t> maxPartitionBytes;
+  } settings[] = {
+      {"key limit", 16, std::nullopt},
+      // As in splitsTableAtByteLimit, 128 keys do not fit in one table.
+      {"byte limit", std::nullopt, 2048},
+  };
+
+  for (const auto& setting : settings) {
+    SCOPED_TRACE(setting.name);
+    auto& config = cudf_velox::CudfConfig::getInstance();
+    config.streamingGroupbyMaxPartitionKeys = setting.maxPartitionKeys;
+    config.groupbyMaxPartitionBytes = setting.maxPartitionBytes;
+
+    core::PlanNodeId finalAggId;
+    auto task =
+        AssertQueryBuilder(duckDbQueryRunner_)
+            .maxDrivers(1)
+            .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, kBatchRows)
+            .config(QueryConfig::kMaxPartialAggregationMemory, 1)
+            .plan(
+                PlanBuilder()
+                    .values(vectors)
+                    .partialAggregation({"c0"}, {"sum(c1)"})
+                    .finalAggregation()
+                    .capturePlanNodeId(finalAggId)
+                    .planNode())
+            .assertResults("SELECT c0, sum(c1) FROM tmp GROUP BY c0");
+
+    EXPECT_TRUE(hasStreamingGroupbyStat(
+        task, finalAggId, cudf_velox::kStreamingGroupbyUsedStat));
+    EXPECT_GT(
+        streamingGroupbyStatSum(
+            task, finalAggId, cudf_velox::kGroupbyStatePartitionsStat),
+        1);
+    // No table was filled and then split, and none had to grow.
+    EXPECT_FALSE(hasStreamingGroupbyStat(
+        task, finalAggId, cudf_velox::kStreamingGroupbySplitsStat));
+    EXPECT_FALSE(hasStreamingGroupbyStat(
+        task, finalAggId, cudf_velox::kStreamingGroupbyRebuildsStat));
+  }
+}
+
+// A first batch with more rows than a table may hold keys, all of one key, is
+// aggregated into one table after one division that separates nothing.
+TEST_F(StreamingGroupbyAggregationTest, oversizedFirstBatchOfOneKey) {
+  constexpr int32_t kBatchRows = 128;
+  constexpr int32_t kMaxPartitionKeys = 4;
+  // Partial sums of one key. A partial step would send one row for the key,
+  // so the final step reads these from the values directly.
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>(kBatchRows, [](auto /*row*/) { return 7; }),
+      makeFlatVector<int64_t>(kBatchRows, [](auto row) { return row; }),
+  });
+  createDuckDbTable({data});
+  cudf_velox::CudfConfig::getInstance().streamingGroupbyMaxPartitionKeys =
+      kMaxPartitionKeys;
+
+  core::PlanNodeId finalAggId;
+  auto task =
+      AssertQueryBuilder(duckDbQueryRunner_)
+          .maxDrivers(1)
+          .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, kBatchRows)
+          .plan(
+              PlanBuilder()
+                  .values({data})
+                  .finalAggregation({"c0"}, {"sum(c1)"}, {{BIGINT()}})
+                  .capturePlanNodeId(finalAggId)
+                  .planNode())
+          .assertResults("SELECT c0, sum(c1) FROM tmp GROUP BY c0");
+
+  EXPECT_TRUE(hasStreamingGroupbyStat(
+      task, finalAggId, cudf_velox::kStreamingGroupbyUsedStat));
+  EXPECT_FALSE(hasStreamingGroupbyStat(
+      task, finalAggId, cudf_velox::kStreamingGroupbySplitsStat));
+  // The state keeps its one table, so later batches need no routing.
+  EXPECT_EQ(
+      streamingGroupbyStatSum(
+          task, finalAggId, cudf_velox::kGroupbyStatePartitionsStat),
+      1);
+}
+
+// A table that cannot be split, and needs room for more rows than the key
+// limit, keeps growing geometrically, so it is not rebuilt for every batch.
+TEST_F(StreamingGroupbyAggregationTest, unsplittableTableGrowsGeometrically) {
+  constexpr int32_t kMaxPartitionKeys = 4;
+  // Partial sums of one key, in batches that each need a little more room
+  // than the one before.
+  std::vector<RowVectorPtr> vectors;
+  for (auto rows : {8, 16, 17, 18, 19, 20}) {
+    vectors.push_back(makeRowVector({
+        makeFlatVector<int64_t>(rows, [](auto /*row*/) { return 7; }),
+        makeFlatVector<int64_t>(rows, [](auto row) { return row; }),
+    }));
+  }
+  createDuckDbTable(vectors);
+  cudf_velox::CudfConfig::getInstance().streamingGroupbyMaxPartitionKeys =
+      kMaxPartitionKeys;
+
+  core::PlanNodeId finalAggId;
+  auto task = AssertQueryBuilder(duckDbQueryRunner_)
+                  .maxDrivers(1)
+                  .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, 8)
+                  .plan(
+                      PlanBuilder()
+                          .values(vectors)
+                          .finalAggregation({"c0"}, {"sum(c1)"}, {{BIGINT()}})
+                          .capturePlanNodeId(finalAggId)
+                          .planNode())
+                  .assertResults("SELECT c0, sum(c1) FROM tmp GROUP BY c0");
+
+  EXPECT_TRUE(hasStreamingGroupbyStat(
+      task, finalAggId, cudf_velox::kStreamingGroupbyUsedStat));
+  // Growing by exactly what each batch needs would rebuild for all five
+  // batches after the first.
+  EXPECT_LE(
+      streamingGroupbyStatSum(
+          task, finalAggId, cudf_velox::kStreamingGroupbyRebuildsStat),
+      2);
+}
+
 TEST_F(StreamingGroupbyAggregationTest, noSplitBelowKeyLimit) {
   constexpr int32_t kBatchRows = 8;
   constexpr int32_t kNumBatches = 16;

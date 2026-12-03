@@ -18,6 +18,8 @@
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/PartitionedBufferedState.h"
 
+#include "velox/common/base/XxHashInline.h"
+
 #include <cudf/copying.hpp>
 #include <cudf/utilities/traits.hpp>
 
@@ -157,6 +159,11 @@ CudfVectorPtr releaseChunk(InputChunk chunk) {
   return table;
 }
 
+// static
+uint32_t PartitionedBufferedState::hashSeedFor(std::string_view planNodeId) {
+  return XXH32(planNodeId.data(), planNodeId.size(), kDefaultHashSeed);
+}
+
 PartitionedBufferedState::PartitionedBufferedState(
     std::unique_ptr<BufferedStateOps> ops,
     const Options& options)
@@ -230,13 +237,19 @@ bool PartitionedBufferedState::empty() const {
 
 void PartitionedBufferedState::insert(
     size_t leafIndex,
-    InputChunk bufferedInput) {
+    InputChunk bufferedInput,
+    bool divideFirst) {
   if (bufferedInput.empty()) {
     return;
   }
 
-  // If the leaf is empty, initialize it with the input.
+  // If the leaf is empty, initialize it with the input, unless the leaf that
+  // makes could be past a limit. Then divide the input first.
   if (!leaves_[leafIndex].state) {
+    if (divideFirst && newLeafCouldPassLimits(leafIndex, bufferedInput)) {
+      splitLeafAndAddInput(leafIndex, std::move(bufferedInput));
+      return;
+    }
     auto state = ops_->createLeaf(std::move(bufferedInput));
     if (state) {
       auto& leaf = leaves_[leafIndex];
@@ -274,7 +287,9 @@ void PartitionedBufferedState::insert(
 void PartitionedBufferedState::splitLeafAndAddInput(
     size_t leafIndex,
     InputChunk bufferedInput) {
-  VELOX_CHECK_NOT_NULL(leaves_[leafIndex].state);
+  const bool hasState = leaves_[leafIndex].state != nullptr;
+  // An empty leaf is only divided together with its first input.
+  VELOX_CHECK(hasState || !bufferedInput.empty());
 
   const auto bucketBegin = leaves_[leafIndex].bucketBegin;
   const auto bucketEnd = leaves_[leafIndex].bucketEnd;
@@ -285,6 +300,7 @@ void PartitionedBufferedState::splitLeafAndAddInput(
     // A single bucket cannot be divided, so the leaf takes the input for as
     // long as that keeps it within the hard limit.
     auto& leaf = leaves_[leafIndex];
+    VELOX_CHECK(hasState);
     VELOX_CHECK_LE(
         totalRows,
         options_.hardMaxRowsPerLeaf,
@@ -306,10 +322,15 @@ void PartitionedBufferedState::splitLeafAndAddInput(
   auto requiredChildren =
       (totalRows + options_.maxRowsPerLeaf - 1) / options_.maxRowsPerLeaf;
   if (hasByteLimit()) {
-    const auto& state = *leaves_[leafIndex].state;
-    const auto totalBytes = bufferedInput.empty()
-        ? ops_->leafFlatSize(state)
-        : ops_->estimatedMergedBytesUpperBound(state, bufferedInput);
+    uint64_t totalBytes;
+    if (!hasState) {
+      totalBytes = ops_->newLeafSizeUpperBound(bufferedInput)->bytes;
+    } else if (bufferedInput.empty()) {
+      totalBytes = ops_->leafFlatSize(*leaves_[leafIndex].state);
+    } else {
+      totalBytes = ops_->estimatedMergedBytesUpperBound(
+          *leaves_[leafIndex].state, bufferedInput);
+    }
     requiredChildren = std::max<size_t>(
         requiredChildren,
         totalBytes / options_.maxBytesPerLeaf +
@@ -329,13 +350,29 @@ void PartitionedBufferedState::splitLeafAndAddInput(
         static_cast<int32_t>(numLeafBuckets * child / numChildren));
   }
 
-  auto storedPartitions =
-      ops_->repartitionLeaf(std::move(leaves_[leafIndex].state), split);
+  auto storedPartitions = hasState
+      ? ops_->repartitionLeaf(std::move(leaves_[leafIndex].state), split)
+      : std::vector<std::unique_ptr<BufferedState>>(numChildren);
   auto incomingPartitions = bufferedInput.empty()
       ? std::vector<InputChunk>(numChildren)
       : ops_->routeInput(bufferedInput, split);
   VELOX_CHECK_EQ(storedPartitions.size(), numChildren);
   VELOX_CHECK_EQ(incomingPartitions.size(), numChildren);
+  // If the first input of an empty leaf stays together, dividing it again
+  // would most likely keep it together down to a single bucket, as when its
+  // rows share one key. The leaf keeps its bucket range and takes the input
+  // whole. It is checked against the limits once it knows its keys.
+  if (!hasState &&
+      std::any_of(
+          incomingPartitions.begin(),
+          incomingPartitions.end(),
+          [&](const InputChunk& part) {
+            return part.size() == bufferedInput.size();
+          })) {
+    incomingPartitions.clear();
+    insert(leafIndex, std::move(bufferedInput), false);
+    return;
+  }
   bufferedInput = InputChunk{};
 
   // The children take the place of the leaf, in bucket order.
@@ -404,6 +441,21 @@ bool PartitionedBufferedState::pastLimits(size_t leafIndex) const {
   return leaf.rows > options_.maxRowsPerLeaf ||
       (hasByteLimit() &&
        ops_->leafFlatSize(*leaf.state) > options_.maxBytesPerLeaf);
+}
+
+bool PartitionedBufferedState::newLeafCouldPassLimits(
+    size_t leafIndex,
+    const InputChunk& input) const {
+  const auto& leaf = leaves_[leafIndex];
+  if (leaf.bucketEnd - leaf.bucketBegin == 1) {
+    return false;
+  }
+  const auto bound = ops_->newLeafSizeUpperBound(input);
+  if (!bound.has_value()) {
+    return false;
+  }
+  return bound->rows > options_.maxRowsPerLeaf ||
+      (hasByteLimit() && bound->bytes > options_.maxBytesPerLeaf);
 }
 
 void PartitionedBufferedState::updateRouting() {

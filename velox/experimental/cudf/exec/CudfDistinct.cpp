@@ -264,6 +264,7 @@ void CudfDistinct::initialize() {
         maxPartialAggregationMemoryUsage_);
   } else {
     PartitionedBufferedState::Options options;
+    options.hashSeed = PartitionedBufferedState::hashSeedFor(planNodeId());
     options.maxRowsPerLeaf = maxBufferedRows;
     options.maxBytesPerLeaf = cudfConfig.groupbyMaxPartitionBytes.value_or(
         PartitionedBufferedState::kNoByteLimit);

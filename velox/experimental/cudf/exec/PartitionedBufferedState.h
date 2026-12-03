@@ -23,6 +23,7 @@
 #include <deque>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -157,6 +158,25 @@ class BufferedStateOps {
       const BufferedState& leaf,
       const InputChunk& input) const = 0;
 
+  // The most rows and bytes that a leaf can have.
+  struct LeafSizeBound {
+    size_t rows{0};
+    uint64_t bytes{0};
+  };
+
+  // Return a cheap, conservative upper bound on the size of the leaf that
+  // createLeaf() makes of `input`. This is for a strategy whose new leaf
+  // takes memory for every input row before it knows how many of them share
+  // a key. PBS divides an input whose bound is over a limit among parts of
+  // the bucket range first, so that no leaf is created over a limit and then
+  // split. A strategy that returns nothing gets its first chunk in one leaf,
+  // which PBS checks against the limits afterwards. That suits a leaf that
+  // merges its first chunk, or only buffers it.
+  virtual std::optional<LeafSizeBound> newLeafSizeUpperBound(
+      const InputChunk& /*input*/) const {
+    return std::nullopt;
+  }
+
   // Create a new leaf from the first chunk routed to it.
   virtual std::unique_ptr<BufferedState> createLeaf(InputChunk input) = 0;
 
@@ -229,6 +249,12 @@ class BufferedStateOps {
 // the hard row limit. The byte limit is a target only: sizes are estimates,
 // and passing it never fails.
 //
+// A strategy may bound the size of a new leaf by its input. The first input of
+// an empty leaf that is over a limit by that bound is then divided among parts
+// of the leaf's bucket range, and no leaf is created for the whole of it. If
+// all of the input stays in one part, its rows mostly share their keys, and
+// the leaf takes them whole and keeps its bucket range.
+//
 // A strategy may take input into a leaf without merging it. Before such a leaf
 // is split it is asked to merge what it buffers. It is kept if the input then
 // fits in half of each limit, so that the cost of merging is spread over at
@@ -251,6 +277,13 @@ class PartitionedBufferedState {
   // says nothing about the buckets used here.
   static constexpr uint32_t kDefaultHashSeed =
       cudf::DEFAULT_HASH_SEED ^ 0xc2b2ae35U;
+
+  // Returns the routing hash seed for the operator of the plan node
+  // 'planNodeId'. The seed is a hash of the id, so operators of different
+  // plan nodes rarely share one, and a batch that an upstream operator emitted
+  // from one of its leaves spreads over the buckets of the operator that
+  // receives it. All drivers of a plan node get the same seed.
+  static uint32_t hashSeedFor(std::string_view planNodeId);
 
   // cudf::hash_partition() has a fast path for up to this many partitions.
   static constexpr int32_t kDefaultNumBuckets = 1024;
@@ -293,8 +326,15 @@ class PartitionedBufferedState {
     std::unique_ptr<BufferedState> state;
   };
 
-  void insert(size_t leafIndex, InputChunk bufferedInput);
+  // Adds 'bufferedInput' to the leaf. With 'divideFirst', the first input of
+  // an empty leaf is divided among parts of its bucket range when the leaf it
+  // makes could be past a limit.
+  void
+  insert(size_t leafIndex, InputChunk bufferedInput, bool divideFirst = true);
 
+  // Replaces the leaf by leaves for parts of its bucket range and gives each
+  // its share of the leaf's state and of 'bufferedInput'. The leaf may be
+  // empty if the strategy bounds the size of a new leaf.
   void splitLeafAndAddInput(size_t leafIndex, InputChunk bufferedInput);
 
   void ensureLeafWithinLimit(size_t leafIndex);
@@ -312,6 +352,11 @@ class PartitionedBufferedState {
 
   // True if the leaf is past the row limit or the byte limit.
   bool pastLimits(size_t leafIndex) const;
+
+  // True if the strategy bounds the size of a new leaf, a leaf created from
+  // 'input' could be past the row limit or the byte limit, and the empty leaf
+  // has more than one bucket to divide the input among.
+  bool newLeafCouldPassLimits(size_t leafIndex, const InputChunk& input) const;
 
   // Rebuilds the bucket bounds of the leaves after a split.
   void updateRouting();

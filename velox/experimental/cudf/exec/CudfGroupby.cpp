@@ -1838,8 +1838,13 @@ struct StreamingGroupbyLeafState final : public BufferedState {
 class CudfGroupby::StreamingGroupbyBufferedStateOps final
     : public BufferedStateOps {
  public:
-  StreamingGroupbyBufferedStateOps(CudfGroupby& owner, uint64_t maxBytesPerLeaf)
-      : owner_(owner), maxBytesPerLeaf_(maxBytesPerLeaf) {
+  StreamingGroupbyBufferedStateOps(
+      CudfGroupby& owner,
+      size_t maxKeysPerLeaf,
+      uint64_t maxBytesPerLeaf)
+      : owner_(owner),
+        maxKeysPerLeaf_(maxKeysPerLeaf),
+        maxBytesPerLeaf_(maxBytesPerLeaf) {
     // makeStreamingGroupbyInputView() puts the keys first.
     keyIndices_.resize(owner_.groupingKeyInputChannels_.size());
     std::iota(keyIndices_.begin(), keyIndices_.end(), 0);
@@ -1883,6 +1888,16 @@ class CudfGroupby::StreamingGroupbyBufferedStateOps final
                state.inputRows + input.size());
   }
 
+  std::optional<LeafSizeBound> newLeafSizeUpperBound(
+      const InputChunk& input) const override {
+    // createLeaf() allocates a table with room for every input row before
+    // it has seen their keys.
+    return LeafSizeBound{
+        input.size(),
+        tableBytes(input.size()) +
+            keyBytes(input.size(), input.flatSize, input.size())};
+  }
+
   std::unique_ptr<BufferedState> createLeaf(InputChunk input) override {
     auto leaf = std::make_unique<StreamingGroupbyLeafState>();
     leaf->inputBytes = input.flatSize;
@@ -1892,8 +1907,12 @@ class CudfGroupby::StreamingGroupbyBufferedStateOps final
     // configured multiplier controls both this initial logical headroom and
     // subsequent geometric growth, within the byte limit.
     leaf->capacity = limitCapacityByBytes(
-        scaleStreamingGroupbyCapacity(
-            input.size(), capacityMultiplier(), streamingGroupbySafeCapacity()),
+        limitHeadroomByKeys(
+            scaleStreamingGroupbyCapacity(
+                input.size(),
+                capacityMultiplier(),
+                streamingGroupbySafeCapacity()),
+            input.size()),
         input.size(),
         *leaf);
     leaf->groupby = owner_.createStreamingGroupby(leaf->capacity);
@@ -1918,7 +1937,10 @@ class CudfGroupby::StreamingGroupbyBufferedStateOps final
     // Growing geometrically must not be what takes the table past the byte
     // limit.
     const auto newCapacity = limitCapacityByBytes(
-        std::min(std::max(requiredCapacity, geometricCapacity), safeCapacity),
+        limitHeadroomByKeys(
+            std::min(
+                std::max(requiredCapacity, geometricCapacity), safeCapacity),
+            requiredCapacity),
         requiredCapacity,
         state);
 
@@ -2043,6 +2065,9 @@ class CudfGroupby::StreamingGroupbyBufferedStateOps final
       std::vector<cudf::groupby::aggregation_result>>;
 
   CudfGroupby& owner_;
+  // The keys that a table may hold before it is split, unless it is down to a
+  // single hash bucket.
+  const size_t maxKeysPerLeaf_;
   const uint64_t maxBytesPerLeaf_;
   std::vector<cudf::size_type> keyIndices_;
   // Column types of a prepared input.
@@ -2093,6 +2118,15 @@ class CudfGroupby::StreamingGroupbyBufferedStateOps final
         ? 0
         : static_cast<uint64_t>(
               static_cast<double>(inputBytes) / inputRows * numKeys);
+  }
+
+  // Returns 'capacity' lowered to the keys that a table may hold before it is
+  // split. Only a table that cannot be split uses room for more keys than
+  // that. A table that already needs more is one, and keeps 'capacity', so
+  // that it does not grow with every batch.
+  size_t limitHeadroomByKeys(size_t capacity, size_t numKeys) const {
+    return numKeys > maxKeysPerLeaf_ ? capacity
+                                     : std::min(capacity, maxKeysPerLeaf_);
   }
 
   // Returns 'capacity' lowered to what keeps a table of 'numKeys' keys within
@@ -2547,6 +2581,7 @@ void CudfGroupby::initialize() {
     VELOX_CHECK_GT(maxBufferedRows, 0);
     if (isFinalOrSingle) {
       PartitionedBufferedState::Options options;
+      options.hashSeed = PartitionedBufferedState::hashSeedFor(planNodeId());
       options.maxRowsPerLeaf = maxBufferedRows;
       options.maxBytesPerLeaf = cudfConfig.groupbyMaxPartitionBytes.value_or(
           PartitionedBufferedState::kNoByteLimit);
@@ -2571,6 +2606,7 @@ void CudfGroupby::initialize() {
     const auto maxPartitionKeys =
         CudfConfig::getInstance().streamingGroupbyMaxPartitionKeys;
     PartitionedBufferedState::Options options;
+    options.hashSeed = PartitionedBufferedState::hashSeedFor(planNodeId());
     options.maxRowsPerLeaf = maxPartitionKeys.has_value()
         ? std::min<size_t>(*maxPartitionKeys, safeCapacity)
         : safeCapacity;
@@ -2580,7 +2616,7 @@ void CudfGroupby::initialize() {
             PartitionedBufferedState::kNoByteLimit);
     streamingBufferedState_ = std::make_unique<PartitionedBufferedState>(
         std::make_unique<StreamingGroupbyBufferedStateOps>(
-            *this, options.maxBytesPerLeaf),
+            *this, options.maxRowsPerLeaf, options.maxBytesPerLeaf),
         options);
   }
 

@@ -29,6 +29,8 @@
 #include <cudf/partitioning.hpp>
 #include <cudf/scalar/scalar.hpp>
 
+#include <gmock/gmock.h>
+
 #include <algorithm>
 #include <chrono>
 #include <functional>
@@ -76,7 +78,18 @@ class IdentityBufferedStateOps final : public BufferedStateOps {
     return (asLeaf(leaf).chunk.size() + input.size()) * kRowBytes;
   }
 
+  // Bounds a new leaf by its input if setBoundsNewLeaves() was called, like a
+  // strategy that allocates a leaf for every row of its first chunk.
+  std::optional<LeafSizeBound> newLeafSizeUpperBound(
+      const InputChunk& input) const override {
+    if (!boundsNewLeaves_) {
+      return std::nullopt;
+    }
+    return LeafSizeBound{input.size(), input.size() * kRowBytes};
+  }
+
   std::unique_ptr<BufferedState> createLeaf(InputChunk input) override {
+    maxCreatedLeafRows_ = std::max(maxCreatedLeafRows_, input.size());
     return std::make_unique<TableLeafState>(std::move(input));
   }
 
@@ -193,6 +206,15 @@ class IdentityBufferedStateOps final : public BufferedStateOps {
     compactsLeaves_ = true;
   }
 
+  void setBoundsNewLeaves() {
+    boundsNewLeaves_ = true;
+  }
+
+  // The most rows that createLeaf() was given at once.
+  size_t maxCreatedLeafRows() const {
+    return maxCreatedLeafRows_;
+  }
+
   size_t numCompactions() const {
     return numCompactions_;
   }
@@ -222,6 +244,8 @@ class IdentityBufferedStateOps final : public BufferedStateOps {
   size_t numRoutedRows_{0};
   bool compactsLeaves_{false};
   size_t numCompactions_{0};
+  bool boundsNewLeaves_{false};
+  size_t maxCreatedLeafRows_{0};
 
   TableLeafState& asLeaf(BufferedState& leaf) const {
     return static_cast<TableLeafState&>(leaf);
@@ -518,6 +542,74 @@ TEST_F(PartitionedBufferedStateTest, mergesOversizedFirstBatch) {
   EXPECT_EQ(drainAll(state), (std::vector<std::vector<int64_t>>{{1, 2}}));
 }
 
+TEST_F(PartitionedBufferedStateTest, oversizedFirstBatchIsDividedFirst) {
+  const auto rowBytes = IdentityBufferedStateOps::kRowBytes;
+  const PartitionedBufferedState::Options settings[] = {
+      {.maxRowsPerLeaf = 3, .numBuckets = 8},
+      {.maxRowsPerLeaf = 100, .maxBytesPerLeaf = 3 * rowBytes, .numBuckets = 8},
+  };
+
+  for (const auto& options : settings) {
+    SCOPED_TRACE(options.maxRowsPerLeaf);
+    {
+      auto ops =
+          makeHostOps([](int64_t key) { return static_cast<uint32_t>(key); });
+      ops->setBoundsNewLeaves();
+      auto* opsPtr = ops.get();
+      PartitionedBufferedState state(std::move(ops), options);
+
+      // Eight rows are over the limit of three, so the buckets are divided
+      // in three parts before a leaf is created.
+      state.addInput(makeCudfVector({0, 1, 2, 3, 4, 5, 6, 7}));
+      EXPECT_EQ(opsPtr->maxCreatedLeafRows(), 3);
+      EXPECT_EQ(state.numLeaves(), 3);
+      EXPECT_EQ(
+          drainAll(state),
+          (std::vector<std::vector<int64_t>>{{0, 1}, {2, 3, 4}, {5, 6, 7}}));
+    }
+    {
+      auto ops =
+          makeHostOps([](int64_t key) { return static_cast<uint32_t>(key); });
+      ops->setBoundsNewLeaves();
+      auto* opsPtr = ops.get();
+      PartitionedBufferedState state(std::move(ops), options);
+
+      // Every row is in bucket 0. The buckets are divided until that bucket
+      // is alone, and its leaf takes the rows although they are over the
+      // limit.
+      state.addInput(makeCudfVector({0, 8, 16, 24}));
+      EXPECT_EQ(opsPtr->maxCreatedLeafRows(), 4);
+      EXPECT_EQ(state.numLeaves(), 4);
+      EXPECT_EQ(
+          drainAll(state), (std::vector<std::vector<int64_t>>{{0, 8, 16, 24}}));
+    }
+  }
+}
+
+TEST_F(PartitionedBufferedStateTest, firstBatchOfOneKeyIsDividedOnce) {
+  auto ops =
+      makeHostOps([](int64_t key) { return static_cast<uint32_t>(key); });
+  ops->setBoundsNewLeaves();
+  ops->setCompactsLeaves();
+  auto* opsPtr = ops.get();
+  PartitionedBufferedState state(
+      std::move(ops), {.maxRowsPerLeaf = 3, .numBuckets = 8});
+
+  // Four rows are over the limit, so they are divided, and stay together.
+  // The leaf takes them whole, finds a single key and keeps every bucket.
+  state.addInput(makeCudfVector({5, 5, 5, 5}));
+  EXPECT_EQ(opsPtr->numRouteCalls(), 1);
+  EXPECT_EQ(opsPtr->maxCreatedLeafRows(), 4);
+  EXPECT_EQ(opsPtr->numCompactions(), 1);
+  EXPECT_EQ(state.numLeaves(), 1);
+
+  // With one leaf, later batches are not routed. The leaf is within its
+  // limit, so the new row is not compacted into the one already there.
+  state.addInput(makeCudfVector({5}));
+  EXPECT_EQ(opsPtr->numRouteCalls(), 1);
+  EXPECT_EQ(drainAll(state), (std::vector<std::vector<int64_t>>{{5, 5}}));
+}
+
 TEST_F(PartitionedBufferedStateTest, byteLimitSplitsLeaf) {
   const auto rowBytes = IdentityBufferedStateOps::kRowBytes;
 
@@ -674,6 +766,50 @@ TEST_F(PartitionedBufferedStateTest, deviceRoutingIsConsistent) {
       ASSERT_EQ(parts[i], -1) << "key " << keys[i];
     }
   }
+}
+
+// A batch that one operator emits from one of its leaves must not stay in one
+// part of the bucket range of the operator that receives it. Each operator
+// routes with its own seed for that.
+TEST_F(PartitionedBufferedStateTest, operatorsRouteWithDifferentSeeds) {
+  const auto upstreamSeed = PartitionedBufferedState::hashSeedFor("1");
+  const auto downstreamSeed = PartitionedBufferedState::hashSeedFor("2");
+  EXPECT_NE(upstreamSeed, downstreamSeed);
+  EXPECT_EQ(upstreamSeed, PartitionedBufferedState::hashSeedFor("1"));
+
+  std::vector<int64_t> keys(1'000);
+  std::iota(keys.begin(), keys.end(), 0);
+  auto input = makeChunk(keys);
+
+  HashRouting halves;
+  halves.keyIndices = {0};
+  halves.numBuckets = 16;
+  halves.bucketBounds = {0, 8, 16};
+
+  // The lower half of the buckets of the upstream operator.
+  halves.seed = upstreamSeed;
+  auto [upstream, upstreamOffsets] =
+      partitionByHashRouting(input.view, halves, input.stream, get_output_mr());
+  const auto leaf = cudf::slice(
+      upstream->view(),
+      std::vector<cudf::size_type>{upstreamOffsets[0], upstreamOffsets[1]},
+      input.stream)[0];
+  ASSERT_GT(leaf.num_rows(), 400);
+
+  // Returns the rows of 'leaf' in each half of the buckets under 'seed'.
+  auto rowsPerHalf = [&](uint32_t seed) {
+    halves.seed = seed;
+    auto [table, offsets] =
+        partitionByHashRouting(leaf, halves, input.stream, get_output_mr());
+    return std::vector<int32_t>{
+        offsets[1] - offsets[0], offsets[2] - offsets[1]};
+  };
+
+  EXPECT_THAT(
+      rowsPerHalf(upstreamSeed), testing::ElementsAre(leaf.num_rows(), 0));
+  EXPECT_THAT(
+      rowsPerHalf(downstreamSeed),
+      testing::Each(testing::Gt(leaf.num_rows() / 4)));
 }
 
 // cuDF hashes a nested key differently when its batch has nulls, so routing
