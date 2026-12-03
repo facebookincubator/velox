@@ -153,7 +153,8 @@ TEST_F(WriterChunkingFuzzTest, fuzzComplex) {
         validateChunkSize(
             reader,
             writerOptions.minStreamChunkRawSize,
-            writerOptions.maxStreamChunkRawSize);
+            writerOptions.maxStreamChunkRawSize,
+            /*chunkCountsPerStripe=*/nullptr);
       }
     }
   }
