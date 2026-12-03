@@ -166,7 +166,6 @@ void waitForStream(cuda::stream_ref stream, int device) {
   }
 }
 
-// Borrowed from RMM.
 bool isPerThreadDefaultStream(cuda::stream_ref stream) {
 #ifdef CUDA_API_PER_THREAD_DEFAULT_STREAM
   return stream.get() == cudaStreamPerThread || stream.get() == nullptr;
