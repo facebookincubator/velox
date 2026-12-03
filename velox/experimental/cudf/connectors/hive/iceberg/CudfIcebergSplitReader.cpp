@@ -98,7 +98,8 @@ CudfIcebergSplitReader::CudfIcebergSplitReader(
     const std::shared_ptr<io::IoStatistics>& ioStatistics,
     const std::shared_ptr<IoStats>& ioStats,
     const cudf::ast::expression* subfieldFilterAst,
-    const common::SubfieldFilters* subfieldFilters)
+    const common::SubfieldFilters* subfieldFilters,
+    RowTypePtr subfieldFilterType)
     : CudfSplitReader(
           std::move(split),
           std::move(tableHandle),
@@ -110,14 +111,13 @@ CudfIcebergSplitReader::CudfIcebergSplitReader(
           cudfHiveConfig,
           ioStatistics,
           ioStats,
-          subfieldFilterAst),
+          subfieldFilterAst,
+          subfieldFilters,
+          std::move(subfieldFilterType)),
       icebergSplit_(std::move(icebergSplit)),
       partitionColumnNames_(std::move(partitionColumnNames)),
       sourceFieldIds_(std::move(sourceFieldIds)),
-      hiveConfig_(hiveConfig),
-      subfieldFilters_(subfieldFilters) {
-  VELOX_CHECK_NOT_NULL(subfieldFilters_);
-}
+      hiveConfig_(hiveConfig) {}
 
 void CudfIcebergSplitReader::resetSplit() {
   positionalDeleteFiles_.clear();
