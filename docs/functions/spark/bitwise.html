@@ -76,9 +76,12 @@ Supported types are: TINYINT, SMALLINT, INTEGER and BIGINT.</p>
 <dl class="spark function">
 <dt class="sig sig-object spark" id="bit_count">
 <span class="sig-name descname"><span class="pre">bit_count</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">integer</span></span></span><a class="headerlink" href="#bit_count" title="Link to this definition">¶</a></dt>
-<dd><p>Returns the number of bits that are set in the argument <code class="docutils literal notranslate"><span class="pre">x</span></code> as an unsigned 64-bit integer,
+<dd><p>Returns the number of bits that are set in the argument <code class="docutils literal notranslate"><span class="pre">x</span></code> sign-extended to 64 bits,
 or NULL if the argument is NULL.
 Supported types are: BOOLEAN, TINYINT, SMALLINT, INTEGER and BIGINT.</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">SELECT</span> <span class="n">bit_count</span><span class="p">(</span><span class="n">CAST</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span> <span class="n">AS</span> <span class="n">TINYINT</span><span class="p">));</span> <span class="o">--</span> <span class="mi">64</span>
+</pre></div>
+</div>
 </dd></dl>
 
 <dl class="spark function">
