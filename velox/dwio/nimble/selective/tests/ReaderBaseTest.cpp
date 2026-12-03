@@ -816,17 +816,39 @@ TEST_P(StripeStreamsMultiStripeTest, locateStreams) {
 }
 
 TEST_P(StripeStreamsMultiStripeTest, preloadCollapsesStripeReads) {
+  class StatsRecordingReadFile : public velox::tests::utils::CountingReadFile {
+   public:
+    using CountingReadFile::CountingReadFile;
+
+    std::string_view pread(
+        uint64_t offset,
+        uint64_t length,
+        void* buffer,
+        const velox::FileIoContext& context) const override {
+      if (context.ioStats != nullptr) {
+        ++trackedReads;
+      }
+      return CountingReadFile::pread(offset, length, buffer, context);
+    }
+
+    mutable std::atomic_uint64_t trackedReads{0};
+  };
   constexpr uint32_t kStripeCount = 3;
 
   auto preadsReadingAllStripes = [&](uint64_t preloadThreshold) {
-    auto countingFile =
-        std::make_shared<velox::tests::utils::CountingReadFile>(fileData_);
+    auto countingFile = std::make_shared<StatsRecordingReadFile>(fileData_);
+    velox::IoStats fileIoStats;
     auto opts = makeReaderOptions();
     opts.setFilePreloadThreshold(preloadThreshold);
     auto input = std::make_unique<velox::dwio::common::BufferedInput>(
-        countingFile, velox::FileIoContext{.pool = pool_.get()});
+        countingFile,
+        velox::FileIoContext{.ioStats = &fileIoStats, .pool = pool_.get()});
     auto reader = ReaderBase::create(std::move(input), opts);
     EXPECT_EQ(reader->tablet().stripeCount(), kStripeCount);
+    if (preloadThreshold > 0) {
+      EXPECT_EQ(
+          reader->input().getInputStream()->fileIoContext().ioStats, nullptr);
+    }
 
     StripeStreams streams(reader);
     const auto numStreams = reader->nimbleSchema()->asRow().childrenCount() + 1;
@@ -841,6 +863,7 @@ TEST_P(StripeStreamsMultiStripeTest, preloadCollapsesStripeReads) {
       }
       streams.load();
     }
+    EXPECT_EQ(countingFile->trackedReads.load(), countingFile->numReads());
     return countingFile->numReads();
   };
 

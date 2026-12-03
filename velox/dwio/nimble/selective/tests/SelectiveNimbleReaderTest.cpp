@@ -28,7 +28,9 @@
 
 #include <fmt/format.h>
 
+#include <folly/Random.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
+#include <glog/logging.h>
 
 #include "velox/common/caching/AsyncDataCache.h"
 #include "velox/common/caching/FileHandle.h"
@@ -51,6 +53,7 @@
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
+#include "velox/dwio/nimble/encodings/selection/tests/RandomEncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/reader/BatchReader.h"
 #include "velox/dwio/nimble/selective/ReaderBase.h"
 #include "velox/dwio/nimble/stats/VectorizedStatistics.h"
@@ -1216,6 +1219,59 @@ TEST_P(SelectiveNimbleReaderTest, sharedDictionary) {
             /*batchSize=*/127,
             [](auto /*row*/) { return true; });
       }
+    }
+  }
+}
+
+// A pruned External dictionary holds every fourth value, so about half the
+// written values miss. The writer stores the values it misses as exceptions,
+// and the selective reader reads them back.
+TEST_P(SelectiveNimbleReaderTest, sharedDictionaryPrunedExternal) {
+  const auto valueUniverse = sharedDictionaryValueUniverse();
+  std::vector<int32_t> prunedValues;
+  for (size_t i = 0; i < valueUniverse.size(); i += 4) {
+    prunedValues.push_back(valueUniverse[i]);
+  }
+  constexpr uint32_t kDictionaryId{17};
+  std::shared_ptr<const ExternalDictionaryResolver> resolver =
+      std::make_shared<SharedDictionaryTestResolver>(
+          std::vector<std::pair<uint32_t, std::vector<int32_t>>>{
+              {kDictionaryId, prunedValues}},
+          pool());
+  const std::vector<SharedDictionarySource> sources{{
+      .columnName = "c0",
+      .dictionaryKey = 10,
+      .scope = SharedDictionaryScope::External,
+      .dictionaryId = kDictionaryId,
+  }};
+
+  for (const bool nullableData : {false, true}) {
+    auto input = makeSharedDictionaryInput(
+        pool(), /*rowCount=*/2'000, sources, valueUniverse, nullableData);
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*input->type());
+    const auto file = test::createNimbleFile(
+        *rootPool(),
+        input,
+        sharedDictionaryWriterOptions(
+            sources, {.externalDictionaryResolver = resolver}));
+
+    for (const bool lazyColumnIo : {false, true}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "nullableData={}, lazyColumnIo={}", nullableData, lazyColumnIo));
+      auto readers = makeReaders(
+          input,
+          file,
+          scanSpec,
+          /*preserveFlatMapsInMemory=*/false,
+          lazyColumnIo,
+          resolver);
+      validate(
+          *input,
+          *readers.rowReader,
+          /*batchSize=*/127,
+          [](auto /*row*/) { return true; });
     }
   }
 }
@@ -5184,6 +5240,262 @@ TEST_F(SmallFilePreloadTest, cachePresentSkipsPreload) {
   cache->shutdown();
 
   EXPECT_GT(countingFile->numReads(), 1);
+}
+
+// Resolves dictionary `dictionaryId` to the alphabet over `entries`.
+template <typename Entry>
+class FixedAlphabetResolver final : public ExternalDictionaryResolver {
+ public:
+  FixedAlphabetResolver(
+      uint32_t dictionaryId,
+      std::span<const Entry> entries,
+      memory::MemoryPool* pool)
+      : dictionaryId_{dictionaryId} {
+    Buffer buffer{*pool};
+    auto encodedOwner = std::make_shared<const std::string>(
+        SharedDictionaryAlphabet::encode<Entry>(
+            entries, std::span<const EncodingType>{}, buffer));
+    const std::string_view encoded{*encodedOwner};
+    alphabet_ = SharedDictionaryAlphabet::create(
+        encoded, std::move(encodedOwner), pool);
+  }
+
+  std::shared_ptr<const SharedDictionaryAlphabet> resolve(
+      uint32_t dictionaryId,
+      DataType dataType) const final {
+    NIMBLE_CHECK_EQ(dictionaryId, dictionaryId_);
+    NIMBLE_CHECK_EQ(dataType, TypeTraits<Entry>::dataType);
+    return alphabet_;
+  }
+
+ private:
+  const uint32_t dictionaryId_;
+  std::shared_ptr<const SharedDictionaryAlphabet> alphabet_;
+};
+
+// Seeds of earlier randomized runs that hit distinct shapes. They run before
+// the random seed.
+constexpr std::array<uint32_t, 5> kPrunedSharedDictionaryRegressionSeeds{
+    // Strings without misses. Failed FlatVector::validate() when strings were
+    // longer than 12 bytes.
+    4066122799,
+    // Every bigint row misses, with random child encodings.
+    1847984478,
+    // A single bigint row that misses, with nulls.
+    4093153033,
+    // Sparse string misses and nulls in File scope.
+    1074034644,
+    // A one-entry dictionary that every integer row misses, with nulls.
+    2442925792,
+};
+
+// A random column c0 written with a pruned External dictionary, or a File
+// dictionary over a provided alphabet, that keeps some of its values. The file
+// has several stripes and chunks. The selective reader reads it back in full,
+// with random rows selected by a filter on c1, and with a filter on c0's
+// values. c0 is a top-level column, so it decodes through readWithVisitor().
+TEST_P(SelectiveNimbleReaderTest, prunedSharedDictionaryRandomized) {
+  // V is the column's C++ type, Entry the dictionary's.
+  const auto runSeed = [&]<typename V, typename Entry>(uint32_t seed) {
+    SCOPED_TRACE(
+        fmt::format(
+            "seed={}, type={}", seed, CppToType<V>::create()->toString()));
+    std::mt19937 rng{seed};
+    const auto draw = [&](uint32_t low, uint32_t high) {
+      return std::uniform_int_distribution<uint32_t>{low, high}(rng);
+    };
+
+    // Distinct values, shuffled: the first `entryCount` are the dictionary,
+    // the rest are misses.
+    const uint32_t distinctCount = draw(2, 200);
+    std::vector<V> distinct;
+    if constexpr (std::is_same_v<V, std::string>) {
+      for (uint32_t i = 0; i < distinctCount; ++i) {
+        // The empty string is a value like any other. At most 12 bytes, so
+        // each is inlined in its StringView: the selective reader returns
+        // dictionary strings that point into the alphabet without adding its
+        // buffer to the vector, which fails FlatVector::validate() for longer
+        // strings.
+        distinct.push_back(
+            i == 0 ? std::string{}
+                   : fmt::format("v{}{}", i, std::string(draw(0, 8), 'x')));
+      }
+    } else {
+      std::set<V> seen{
+          std::numeric_limits<V>::lowest(), std::numeric_limits<V>::max()};
+      std::uniform_int_distribution<int64_t> distribution{
+          std::numeric_limits<V>::lowest(), std::numeric_limits<V>::max()};
+      while (seen.size() < distinctCount) {
+        seen.insert(static_cast<V>(distribution(rng)));
+      }
+      distinct.assign(seen.begin(), seen.end());
+    }
+    std::shuffle(distinct.begin(), distinct.end(), rng);
+    const uint32_t entryCount =
+        draw(0, 3) == 0 ? 1 : draw(1, distinct.size() - 1);
+    const std::vector<Entry> entries{
+        distinct.begin(), distinct.begin() + entryCount};
+
+    // 1 row is a shape of its own.
+    const auto rowCount =
+        static_cast<vector_size_t>(draw(0, 9) == 0 ? 1 : draw(2, 3'000));
+    // No misses, every row a miss, or each row a miss with some probability.
+    const uint32_t missMode = draw(0, 2);
+    const double missProbability = missMode == 0
+        ? 0.0
+        : (missMode == 1 ? 1.0
+                         : std::uniform_real_distribution<double>{0, 1}(rng));
+    const bool missFirstRow = missMode != 0 && draw(0, 1) == 0;
+    const bool missLastRow = missMode != 0 && draw(0, 1) == 0;
+    const double nullProbability = draw(0, 1) == 0
+        ? 0.0
+        : std::uniform_real_distribution<double>{0, 1}(rng);
+    const auto scope = draw(0, 1) == 0 ? SharedDictionaryScope::External
+                                       : SharedDictionaryScope::File;
+    const bool randomEncodings = draw(0, 1) == 0;
+    const bool lazyColumnIo = draw(0, 1) == 0;
+    const auto shape = fmt::format(
+        "entries={}, misses={}, rows={}, missProbability={}, "
+        "missFirstRow={}, missLastRow={}, nullProbability={}, scope={}, "
+        "randomEncodings={}, lazyColumnIo={}",
+        entries.size(),
+        distinct.size() - entries.size(),
+        rowCount,
+        missProbability,
+        missFirstRow,
+        missLastRow,
+        nullProbability,
+        scope,
+        randomEncodings,
+        lazyColumnIo);
+    SCOPED_TRACE(shape);
+    LOG(INFO) << shape;
+
+    std::vector<std::optional<V>> values(rowCount);
+    std::vector<int64_t> selected(rowCount);
+    std::bernoulli_distribution missDistribution{missProbability};
+    std::bernoulli_distribution nullDistribution{nullProbability};
+    for (vector_size_t row = 0; row < rowCount; ++row) {
+      selected[row] = draw(0, 1);
+      const bool forcedMiss =
+          (missFirstRow && row == 0) || (missLastRow && row + 1 == rowCount);
+      if (!forcedMiss && nullDistribution(rng)) {
+        continue;
+      }
+      values[row] = forcedMiss || missDistribution(rng)
+          ? distinct[draw(entryCount, distinct.size() - 1)]
+          : distinct[draw(0, entryCount - 1)];
+    }
+    auto input = makeRowVector(
+        {"c0", "c1"},
+        {makeNullableFlatVector<V>(values), makeFlatVector<int64_t>(selected)});
+
+    constexpr uint32_t kDictionaryId{17};
+    std::shared_ptr<const ExternalDictionaryResolver> resolver =
+        std::make_shared<FixedAlphabetResolver<Entry>>(
+            kDictionaryId, entries, pool());
+    WriterOptions options;
+    if (randomEncodings) {
+      options.encodingSelectionPolicyCreator =
+          [factory = testing::RandomEncodingSelectionPolicyFactory{seed}](
+              DataType dataType) { return factory.createPolicy(dataType); };
+    }
+    // Small chunks, so a stripe has several.
+    options.maxStreamChunkRawSize = draw(64, 4'096);
+    options.minStreamChunkRawSize = 1;
+    options.experimentalSharedDictionaryEncoding =
+        SharedDictionaryEncodingConfig::builder()
+            .setExternalResolver(resolver)
+            .addColumnDictionary(
+                "c0",
+                SharedDictionaryConfig{
+                    .scope = scope,
+                    .dictionaryId = kDictionaryId,
+                    .useExternalAlphabet =
+                        scope == SharedDictionaryScope::File})
+            .build();
+    const auto file =
+        writeWithRandomStripes(rootPool(), input, std::move(options), seed);
+
+    const auto read = [&](const std::shared_ptr<common::ScanSpec>& scanSpec,
+                          const auto& passes) {
+      auto readers = makeReaders(
+          input,
+          file,
+          scanSpec,
+          /*preserveFlatMapsInMemory=*/false,
+          lazyColumnIo,
+          resolver);
+      validate(*input, *readers.rowReader, draw(1, 500), passes);
+    };
+    const auto makeScanSpec = [&] {
+      auto scanSpec = std::make_shared<common::ScanSpec>("root");
+      scanSpec->addAllChildFields(*input->type());
+      return scanSpec;
+    };
+    {
+      SCOPED_TRACE("full read");
+      read(makeScanSpec(), [](auto /*row*/) { return true; });
+    }
+    {
+      SCOPED_TRACE("random rows");
+      auto scanSpec = makeScanSpec();
+      scanSpec->childByName("c1")->setFilter(
+          std::make_unique<common::BigintRange>(1, 1, false));
+      read(scanSpec, [&](auto row) { return selected[row] == 1; });
+    }
+    {
+      SCOPED_TRACE("value filter");
+      // Some values of either kind pass.
+      std::vector<V> passing{distinct};
+      std::shuffle(passing.begin(), passing.end(), rng);
+      passing.resize(draw(1, passing.size()));
+      const bool nullAllowed = draw(0, 1) == 0;
+      auto scanSpec = makeScanSpec();
+      if constexpr (std::is_same_v<V, std::string>) {
+        scanSpec->childByName("c0")->setFilter(
+            std::make_unique<common::BytesValues>(passing, nullAllowed));
+        read(scanSpec, [&](auto row) {
+          return values[row].has_value()
+              ? std::find(passing.begin(), passing.end(), *values[row]) !=
+                  passing.end()
+              : nullAllowed;
+        });
+      } else {
+        // The range from the smallest to the largest passing value.
+        const auto [lower, upper] =
+            std::minmax_element(passing.begin(), passing.end());
+        scanSpec->childByName("c0")->setFilter(
+            std::make_unique<common::BigintRange>(*lower, *upper, nullAllowed));
+        read(scanSpec, [&](auto row) {
+          return values[row].has_value()
+              ? *lower <= *values[row] && *values[row] <= *upper
+              : nullAllowed;
+        });
+      }
+    }
+  };
+
+  const auto run = [&](uint32_t seed) {
+    switch (seed % 5) {
+      case 0:
+        return runSeed.template operator()<int8_t, int8_t>(seed);
+      case 1:
+        return runSeed.template operator()<int16_t, int16_t>(seed);
+      case 2:
+        return runSeed.template operator()<int32_t, int32_t>(seed);
+      case 3:
+        return runSeed.template operator()<int64_t, int64_t>(seed);
+      default:
+        return runSeed.template operator()<std::string, std::string_view>(seed);
+    }
+  };
+  for (const auto seed : kPrunedSharedDictionaryRegressionSeeds) {
+    run(seed);
+  }
+  const auto seed = folly::Random::secureRand32();
+  LOG(INFO) << "seed=" << seed;
+  run(seed);
 }
 
 } // namespace

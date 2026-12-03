@@ -120,6 +120,7 @@ std::unique_ptr<velox::dwio::common::BufferedInput> maybePreloadInput(
       velox::dwio::common::MetricsLog::voidLog(),
       options.dataIoStats().get(),
       velox::FileIoContext{
+          .ioStats = inputContext.ioStats,
           .fileOpts = inputContext.fileOpts,
           .cancellationToken = inputContext.cancellationToken})
       .read(

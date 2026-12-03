@@ -253,6 +253,7 @@ std::shared_ptr<wave::WaveDataSource> HiveDataSource::toWaveDataSource() {
         connectorQueryCtx_,
         hiveConfig_,
         dataIoStats_,
+        ioStats_,
         remainingFilterExprSet(),
         metadataFilter());
   }

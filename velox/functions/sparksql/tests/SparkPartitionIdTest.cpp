@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include "velox/exec/tests/utils/AssertQueryBuilder.h"
+#include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 namespace facebook::velox::functions::sparksql::test {
@@ -25,7 +27,6 @@ class SparkPartitionIdTest : public SparkFunctionBaseTest {
     setSparkPartitionId(partitionId);
     auto result =
         evaluate("spark_partition_id()", makeRowVector(ROW({}), vectorSize));
-    ASSERT_TRUE(result->isConstantEncoding());
     velox::test::assertEqualVectors(
         makeConstant(partitionId, vectorSize), result);
   }
@@ -36,6 +37,22 @@ TEST_F(SparkPartitionIdTest, basic) {
   testSparkPartitionId(100, 1);
   testSparkPartitionId(0, 100);
   testSparkPartitionId(100, 100);
+}
+
+// In a task with a unique id, each driver has its own partition id, not the
+// config's.
+TEST_F(SparkPartitionIdTest, drivers) {
+  const auto plan = exec::test::PlanBuilder(pool())
+                        .values(
+                            {makeRowVector({makeFlatVector<int32_t>({0})})},
+                            /*parallelizable=*/true)
+                        .project({"spark_partition_id()"})
+                        .planNode();
+  exec::test::AssertQueryBuilder(plan)
+      .config(SparkQueryConfig::qualify(SparkQueryConfig::kPartitionId), "100")
+      .maxDrivers(4)
+      .taskUniqueId(1)
+      .assertResults(makeRowVector({makeFlatVector<int32_t>({4, 5, 6, 7})}));
 }
 
 } // namespace

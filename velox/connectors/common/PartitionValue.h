@@ -61,8 +61,10 @@ class PartitionValue {
   ///   'timestampMode'.
   /// - DATE: parsed per 'dateMode'.
   ///
-  /// Fails for a non-scalar type, and for a value that does not parse as
-  /// 'type'.
+  /// - ARRAY: a JSON array, with elements parsed as the element type.
+  ///   Supports null elements and nested arrays.
+  ///
+  /// Fails for unsupported types and values that do not parse as 'type'.
   static Variant fromString(
       std::string_view value,
       const Type& type,

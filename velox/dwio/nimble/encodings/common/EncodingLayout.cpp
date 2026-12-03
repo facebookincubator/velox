@@ -412,16 +412,27 @@ EncodingLayout EncodingLayoutCapture::capture(
       break;
     }
     case EncodingType::SharedDictionary: {
-      children.reserve(1);
-      const char* pos = encoding.data() + prefixSize;
-      const auto indicesOffset = static_cast<size_t>(pos - encoding.data());
-      NIMBLE_CHECK_LT(
-          indicesOffset,
-          encoding.size(),
-          "Shared dictionary encoding is missing its indices.");
-      children.emplace_back(
-          EncodingLayoutCapture::capture(
-              {pos, encoding.size() - indicesOffset}, options));
+      // Children by EncodingIdentifiers::SharedDictionary: indices,
+      // inDictionary, exceptions. A stream without misses has only indices.
+      // A child the stream omits has no layout.
+      std::string_view body = encoding.substr(prefixSize);
+      const auto indices = encoding::readLengthPrefixedBytes(body);
+      const auto inDictionary = encoding::readLengthPrefixedBytes(body);
+      const auto captureSharedDictionaryChild = [&](std::string_view child) {
+        const char* pos = child.data();
+        captureChild(
+            children, pos, static_cast<uint32_t>(child.size()), options);
+      };
+      if (inDictionary.empty()) {
+        children.reserve(1);
+        captureSharedDictionaryChild(indices);
+        break;
+      }
+      children.reserve(3);
+      captureSharedDictionaryChild(indices);
+      captureSharedDictionaryChild(inDictionary);
+      // The exceptions run to the end of the encoding.
+      captureSharedDictionaryChild(body);
       break;
     }
     case EncodingType::RLE: {

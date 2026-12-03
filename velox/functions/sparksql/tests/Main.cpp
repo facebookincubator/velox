@@ -13,19 +13,11 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <folly/init/Init.h>
+#include <gtest/gtest.h>
 
-#pragma once
-
-#include <string>
-#include <vector>
-
-#include "velox/exec/AggregateUtil.h"
-
-namespace facebook::velox::functions::aggregate::sparksql {
-
-std::vector<exec::AggregateRegistrationResult> registerBitwiseXorAggregate(
-    const std::string& name,
-    bool withCompanionFunctions,
-    bool overwrite);
-
-} // namespace facebook::velox::functions::aggregate::sparksql
+int main(int argc, char** argv) {
+  testing::InitGoogleTest(&argc, argv);
+  folly::Init init(&argc, &argv, false);
+  return RUN_ALL_TESTS();
+}

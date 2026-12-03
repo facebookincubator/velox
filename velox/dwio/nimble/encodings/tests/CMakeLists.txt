@@ -13,7 +13,6 @@
 # limitations under the License.
 add_library(
   nimble_encodings_tests_utils
-  SharedDictionaryEncodingTestUtils.cpp
   TestUtils.cpp
   ../selection/tests/RandomEncodingSelectionPolicy.cpp
   TestUtils.h
@@ -84,6 +83,7 @@ add_executable(
   SequenceEncodingTest.cpp
   SequenceEncodingViewTest.cpp
   SharedDictionaryBuilderTest.cpp
+  SharedDictionaryEncodingRandomizedTest.cpp
   SharedDictionaryEncodingTest.cpp
   SimdForBitpackEncodingViewTest.cpp
   SliceEncodingTest.cpp

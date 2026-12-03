@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "velox/functions/sparksql/aggregates/BitwiseXorAggregate.h"
+#include "velox/functions/sparksql/aggregates/BitwiseAggregates.h"
 
 #include "velox/functions/lib/aggregates/BitwiseAggregateBase.h"
 
@@ -65,12 +65,34 @@ class BitwiseXorAggregate : public BitwiseAggregateBase<T> {
 
 } // namespace
 
-std::vector<exec::AggregateRegistrationResult> registerBitwiseXorAggregate(
+void registerBitwiseAggregates(
     const std::string& prefix,
     bool withCompanionFunctions,
     bool overwrite) {
-  return functions::aggregate::registerBitwise<BitwiseXorAggregate>(
-      {prefix + "bit_xor"}, false, withCompanionFunctions, false, overwrite);
+  const std::vector<std::string> inputTypes{
+      "tinyint",
+      "smallint",
+      "integer",
+      "bigint",
+  };
+  registerBitwise<BitwiseAndAggregate>(
+      {prefix + "bit_and"},
+      inputTypes,
+      /*ignoreDuplicates=*/true,
+      withCompanionFunctions,
+      overwrite);
+  registerBitwise<BitwiseOrAggregate>(
+      {prefix + "bit_or"},
+      inputTypes,
+      /*ignoreDuplicates=*/true,
+      withCompanionFunctions,
+      overwrite);
+  registerBitwise<BitwiseXorAggregate>(
+      {prefix + "bit_xor"},
+      inputTypes,
+      /*ignoreDuplicates=*/false,
+      withCompanionFunctions,
+      overwrite);
 }
 
 } // namespace facebook::velox::functions::aggregate::sparksql

@@ -523,6 +523,61 @@ TEST_F(VectorMakerTest, nestedArrayVectorFromJson) {
   test::assertEqualVectors(expectedVector, elementsOfArrayVector);
 }
 
+TEST_F(VectorMakerTest, rowVectorFromJson) {
+  // A row per JSON array, a value per field; null is a null row.
+  auto expected = maker_.rowVector({
+      maker_.flatVectorNullable<int64_t>({1, 2, std::nullopt}),
+      maker_.flatVectorNullable<std::string>({"a", std::nullopt, std::nullopt}),
+      maker_.flatVectorNullable<bool>({true, false, std::nullopt}),
+  });
+  expected->setNull(2, true);
+  test::assertEqualVectors(
+      expected,
+      maker_.rowVectorFromJson<int64_t, std::string, bool>(
+          {R"([1, "a", true])", "[2, null, false]", "null"}));
+
+  // One type gives every field that type, as many fields as the rows have.
+  test::assertEqualVectors(
+      maker_.rowVector({
+          maker_.flatVector<int64_t>({1, 2}),
+          maker_.flatVector<int64_t>({5, 1}),
+      }),
+      maker_.rowVectorFromJson<int64_t>({"[1, 5]", "[2, 1]"}));
+
+  // The number of fields comes from the non-null rows.
+  auto withNullFirst = maker_.rowVector({
+      maker_.flatVectorNullable<int64_t>({std::nullopt, 1}),
+      maker_.flatVectorNullable<int64_t>({std::nullopt, 5}),
+  });
+  withNullFirst->setNull(0, true);
+  test::assertEqualVectors(
+      withNullFirst, maker_.rowVectorFromJson<int64_t>({"null", "[1, 5]"}));
+
+  VELOX_ASSERT_THROW(
+      maker_.rowVectorFromJson<int64_t>({"[1, 5]", "[2]"}),
+      "Rows must have the same number of fields");
+  VELOX_ASSERT_THROW(
+      (maker_.rowVectorFromJson<int64_t, bool>({"[1]"})),
+      "A row must have one value per field type");
+  VELOX_ASSERT_THROW(
+      maker_.rowVectorFromJson<int64_t>({"null"}),
+      "Without a row type, at least one row must be non-null");
+
+  // A row type gives the fields' logical types and names.
+  auto dates = maker_.rowVector(
+      {"a", "b"},
+      {maker_.flatVectorNullable<int32_t>({1, std::nullopt}, DATE()),
+       maker_.flatVectorNullable<int32_t>({5, std::nullopt}, DATE())});
+  dates->setNull(1, true);
+  test::assertEqualVectors(
+      dates,
+      maker_.rowVectorFromJson<int32_t>(
+          {"[1, 5]", "null"}, ROW({"a", "b"}, DATE())));
+  VELOX_ASSERT_THROW(
+      maker_.rowVectorFromJson<int32_t>({"[1]"}, ROW({"a", "b"}, DATE())),
+      "Rows must have the same number of fields");
+}
+
 TEST_F(VectorMakerTest, arrayOfRowVector) {
   std::vector<std::vector<variant>> data = {
       {
