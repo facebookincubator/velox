@@ -153,6 +153,40 @@ class ParquetReaderTest : public ParquetTestBase {
     }
     return surviving;
   }
+
+  // Reads 'id' and 'ts' of timestamptz_micros.parquet with 'filter' pushed down
+  // onto 'ts' and checks that exactly the rows 'expectedIds' survive, in file
+  // order. The reader labels every value UTC, so the expected values are too.
+  void assertTimestamptzMicrosPushdown(
+      std::unique_ptr<common::Filter> filter,
+      const std::vector<int32_t>& expectedIds) {
+    const auto fileSchema = ROW(
+        {{"id", INTEGER()},
+         {"label", VARCHAR()},
+         {"ts", TIMESTAMP_WITH_TIME_ZONE()},
+         {"ts_ntz", TIMESTAMP()}});
+    const auto projection =
+        ROW({{"id", INTEGER()}, {"ts", TIMESTAMP_WITH_TIME_ZONE()}});
+    // Milliseconds of the non-null rows, ids 1 to 5.
+    const std::vector<int64_t> millisById{
+        0, 1'623'758'400'123, -499, 1'615'705'200'000, 9'223'372'036'854};
+    const auto utc = tz::getTimeZoneID("UTC");
+    std::vector<int64_t> expectedValues;
+    for (const auto id : expectedIds) {
+      expectedValues.push_back(pack(millisById.at(id - 1), utc));
+    }
+    auto readerOptions = makeDefaultReaderOptions();
+    readerOptions.setFileSchema(fileSchema);
+    auto reader = createReader("timestamptz_micros.parquet", readerOptions);
+    FilterMap filters;
+    filters.insert({"ts", std::move(filter)});
+    auto expected = makeRowVector({
+        makeFlatVector<int32_t>(expectedIds),
+        makeFlatVector<int64_t>(expectedValues, TIMESTAMP_WITH_TIME_ZONE()),
+    });
+    assertReadWithReaderAndFilters(
+        *reader, projection, std::move(filters), expected);
+  }
 };
 
 TEST_F(ParquetReaderTest, createFormatOptions) {
@@ -3522,8 +3556,8 @@ TEST_F(ParquetReaderTest, icebergTimestamptzPreEpochPushdown) {
   }
 }
 
-// Kinds with no same-kind rewrite go through PackedFilterAdapter. An IN list is
-// the important case: each packed value corresponds to a whole tick window in
+// Kinds with no same-kind rewrite go through MillisFilterAdapter. An IN list is
+// the important case: each millisecond corresponds to a whole tick window in
 // the file, so a values set cannot simply have its members rewritten.
 TEST_F(ParquetReaderTest, icebergTimestamptzInListPushdown) {
   const auto fileSchema =
@@ -3553,6 +3587,69 @@ TEST_F(ParquetReaderTest, icebergTimestamptzInListPushdown) {
   });
   assertReadWithReaderAndFilters(
       *reader, projection, std::move(filters), expected);
+}
+
+// Presto packs a literal with the session's zone key, and TIMESTAMP WITH TIME
+// ZONE equality ignores the key. A literal keyed America/Los_Angeles must
+// therefore select the same rows as the UTC-keyed values the reader produces.
+TEST_F(ParquetReaderTest, icebergTimestamptzNonUtcEqualityPushdown) {
+  const auto la = tz::getTimeZoneID("America/Los_Angeles");
+  const auto target = pack(1'623'758'400'123, la);
+  assertTimestamptzMicrosPushdown(
+      std::make_unique<common::BigintRange>(target, target, false), {2});
+}
+
+TEST_F(ParquetReaderTest, icebergTimestamptzNonUtcInListPushdown) {
+  const auto la = tz::getTimeZoneID("America/Los_Angeles");
+  assertTimestamptzMicrosPushdown(
+      common::createBigintValues(
+          {pack(1'623'758'400'123, la), pack(-499, la)}, false),
+      {2, 3});
+}
+
+TEST_F(ParquetReaderTest, icebergTimestamptzNonUtcNotEqualPushdown) {
+  const auto la = tz::getTimeZoneID("America/Los_Angeles");
+  const auto target = pack(1'623'758'400'123, la);
+  assertTimestamptzMicrosPushdown(
+      std::make_unique<common::NegatedBigintRange>(target, target, false),
+      {1, 3, 4, 5});
+}
+
+TEST_F(ParquetReaderTest, icebergTimestamptzNonUtcNotInPushdown) {
+  const auto la = tz::getTimeZoneID("America/Los_Angeles");
+  assertTimestamptzMicrosPushdown(
+      common::createNegatedBigintValues(
+          {pack(1'623'758'400'123, la), pack(-499, la)}, false),
+      {1, 4, 5});
+}
+
+// ts = <non-UTC literal> OR ts >= 2021-03-14T07:00Z. The point must match by
+// instant like a standalone equality does.
+TEST_F(ParquetReaderTest, icebergTimestamptzMultiRangePushdown) {
+  const auto la = tz::getTimeZoneID("America/Los_Angeles");
+  std::vector<std::unique_ptr<common::BigintRange>> ranges;
+  ranges.push_back(
+      std::make_unique<common::BigintRange>(
+          pack(-499, la), pack(-499, la), false));
+  ranges.push_back(
+      std::make_unique<common::BigintRange>(
+          pack(1'615'705'200'000, 0),
+          std::numeric_limits<int64_t>::max(),
+          false));
+  assertTimestamptzMicrosPushdown(
+      std::make_unique<common::BigintMultiRange>(std::move(ranges), false),
+      {2, 3, 4, 5});
+}
+
+// A range over the whole int64 domain covers every packed value, so it must
+// keep every non-null row, including the far-future one.
+TEST_F(ParquetReaderTest, icebergTimestamptzUnboundedRangePushdown) {
+  assertTimestamptzMicrosPushdown(
+      std::make_unique<common::BigintRange>(
+          std::numeric_limits<int64_t>::min(),
+          std::numeric_limits<int64_t>::max(),
+          false),
+      {1, 2, 3, 4, 5});
 }
 
 // An IN list including a pre-epoch instant, where narrowing truncates toward

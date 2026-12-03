@@ -26,16 +26,15 @@
 namespace facebook::velox::parquet {
 namespace detail {
 
-/// Applies a filter that is expressed over PACKED TIMESTAMP WITH TIME ZONE
-/// values to the raw Parquet values this reader actually sees, by converting
-/// each value before delegating.
+/// Applies a filter that is expressed over UTC milliseconds to the raw Parquet
+/// values this reader actually sees, by narrowing each value before delegating.
 ///
-/// Range predicates do not need this: translatePackedRange() rewrites them into
-/// a real BigintRange over file values, which lets the decoder keep its
-/// specialised paths and costs no per-value work. This adapter exists for the
-/// kinds that have no same-kind rewrite -- IN lists map one packed value to a
-/// whole tick window each, so a values set would have to become a union of
-/// ranges -- and for OR-ed and negated combinations of them.
+/// A single range does not need this: the reader rewrites it into a real
+/// BigintRange over file ticks, which lets the decoder keep its specialised
+/// paths and costs no per-value work. This adapter exists for the kinds that
+/// have no same-kind rewrite -- IN lists map one millisecond to a whole tick
+/// window each, so a values set would have to become a union of ranges -- and
+/// for negated and multi-range combinations of them.
 ///
 /// The adapter never escapes readHelper(): it is a stack local handed to one
 /// ColumnVisitor, never stored in a ScanSpec and never used to test statistics.
@@ -44,19 +43,17 @@ namespace detail {
 /// on kind() and casts to the corresponding concrete filter. Nothing in the
 /// decode path does today: ColumnVisitor applies filters through the templated
 /// common::applyFilter, on the static type.
-class PackedFilterAdapter final : public velox::common::Filter {
+class MillisFilterAdapter final : public velox::common::Filter {
  public:
-  PackedFilterAdapter(
+  MillisFilterAdapter(
       const velox::common::Filter* delegate,
-      TimestampPrecision filePrecision,
-      int16_t utcZoneKey)
+      TimestampPrecision filePrecision)
       : Filter(
             delegate->isDeterministic(),
             delegate->nullAllowed(),
             delegate->kind()),
         delegate_{delegate},
-        filePrecision_{filePrecision},
-        utcZoneKey_{utcZoneKey} {}
+        filePrecision_{filePrecision} {}
 
   // Filter::testNull() is not virtual in this class hierarchy -- it is reached
   // through the visitor's static type -- so this hides rather than overrides.
@@ -69,14 +66,14 @@ class PackedFilterAdapter final : public velox::common::Filter {
   }
 
   bool testInt64(int64_t value) const final {
-    return delegate_->testInt64(toPacked(value));
+    return delegate_->testInt64(toMillis(value));
   }
 
   bool testInt64Range(int64_t min, int64_t max, bool hasNull) const final {
-    // Narrowing truncates toward zero and packing shifts left, so the mapping
-    // from a raw file value to a packed value is monotone non-decreasing.
-    // Mapping the endpoints therefore yields the enclosing packed range.
-    return delegate_->testInt64Range(toPacked(min), toPacked(max), hasNull);
+    // Narrowing truncates toward zero, so the mapping from a raw file value to
+    // milliseconds is monotone non-decreasing. Mapping the endpoints therefore
+    // yields the enclosing millisecond range.
+    return delegate_->testInt64Range(toMillis(min), toMillis(max), hasNull);
   }
 
   std::unique_ptr<velox::common::Filter> clone(
@@ -84,51 +81,45 @@ class PackedFilterAdapter final : public velox::common::Filter {
     // Clone the delegate too and own it, so the copy does not outlive a
     // borrowed pointer.
     auto cloned = delegate_->clone(nullAllowed);
-    return std::unique_ptr<velox::common::Filter>(new PackedFilterAdapter(
-        std::move(cloned), filePrecision_, utcZoneKey_));
+    return std::unique_ptr<velox::common::Filter>(
+        new MillisFilterAdapter(std::move(cloned), filePrecision_));
   }
 
   folly::dynamic serialize() const final {
     // Deliberately unsupported rather than delegating. Serializing the delegate
-    // would produce a filter that looks like a packed-domain filter but would
-    // be applied to raw Parquet values after a round trip, which is exactly the
-    // silent mismatch this class exists to prevent. The adapter is transient:
-    // it is constructed inside readHelper() and never placed in a ScanSpec or a
-    // serialized plan, so this is unreachable in practice.
+    // would produce a filter that looks like a millisecond-domain filter but
+    // would be applied to raw Parquet values after a round trip, which is
+    // exactly the silent mismatch this class exists to prevent. The adapter is
+    // transient: it is constructed inside readHelper() and never placed in a
+    // ScanSpec or a serialized plan, so this is unreachable in practice.
     VELOX_UNSUPPORTED(
-        "PackedFilterAdapter is a transient reader-local filter and cannot be "
+        "MillisFilterAdapter is a transient reader-local filter and cannot be "
         "serialized");
   }
 
   bool testingEquals(const velox::common::Filter& other) const final {
-    const auto* casted = dynamic_cast<const PackedFilterAdapter*>(&other);
+    const auto* casted = dynamic_cast<const MillisFilterAdapter*>(&other);
     return casted != nullptr && filePrecision_ == casted->filePrecision_ &&
-        utcZoneKey_ == casted->utcZoneKey_ &&
         delegate_->testingEquals(*casted->delegate_);
   }
 
  private:
-  PackedFilterAdapter(
+  MillisFilterAdapter(
       std::unique_ptr<velox::common::Filter> owned,
-      TimestampPrecision filePrecision,
-      int16_t utcZoneKey)
+      TimestampPrecision filePrecision)
       : Filter(owned->isDeterministic(), owned->nullAllowed(), owned->kind()),
         ownedDelegate_{std::move(owned)},
         delegate_{ownedDelegate_.get()},
-        filePrecision_{filePrecision},
-        utcZoneKey_{utcZoneKey} {}
+        filePrecision_{filePrecision} {}
 
-  int64_t toPacked(int64_t value) const {
-    return pack(
-        TimestampWithTimeZoneFilter::toMillisUtc(value, filePrecision_),
-        utcZoneKey_);
+  int64_t toMillis(int64_t value) const {
+    return TimestampWithTimeZoneFilter::toMillisUtc(value, filePrecision_);
   }
 
   // Set only for clones, which own their delegate.
   std::unique_ptr<velox::common::Filter> ownedDelegate_;
   const velox::common::Filter* delegate_;
   const TimestampPrecision filePrecision_;
-  const int16_t utcZoneKey_;
 };
 
 } // namespace detail
@@ -146,6 +137,11 @@ class PackedFilterAdapter final : public velox::common::Filter {
 /// not retain the writer's zone -- `2017-11-16 17:10:34 PST` is stored and read
 /// back as `2017-11-17 01:10:34 UTC`, and the two are the same value -- so UTC
 /// is the only honest label, not a default.
+///
+/// A pushed-down filter is a BIGINT filter over packed values whose literals
+/// carry the session's zone key. The reader matches it by instant, through
+/// TimestampWithTimeZoneFilter::toMillisFilter(), which documents the range
+/// bound rules.
 class TimestampWithTimeZoneColumnReader : public IntegerColumnReader {
  public:
   TimestampWithTimeZoneColumnReader(
@@ -184,56 +180,24 @@ class TimestampWithTimeZoneColumnReader : public IntegerColumnReader {
         "not supported yet: the hook would see raw Parquet timestamps rather "
         "than packed (millisUtc << 12 | zoneKey) values");
     prepareRead<int64_t>(offset, rows, nullptr);
+    // The filter arrives over packed values; readHelper() applies its
+    // millisecond form, and a single range additionally as file ticks.
+    const auto* packedFilter = scanSpec_->filter();
+    millisFilter_ = packedFilter
+        ? TimestampWithTimeZoneFilter::toMillisFilter(*packedFilter)
+        : nullptr;
+    tickRange_.reset();
+    if (millisFilter_ != nullptr &&
+        millisFilter_->kind() == velox::common::FilterKind::kBigintRange) {
+      tickRange_.emplace(
+          TimestampWithTimeZoneFilter::toTickRange(
+              *static_cast<const velox::common::BigintRange*>(
+                  millisFilter_.get()),
+              filePrecision_));
+    }
     // Reader = this class, so readHelper below translates pushed-down filters.
     readCommon<TimestampWithTimeZoneColumnReader, true>(rows);
     readOffset_ += rows.back() + 1;
-  }
-
-  /// Rewrites a range expressed over PACKED TIMESTAMP WITH TIME ZONE values
-  /// into the equivalent range over the raw file values this reader actually
-  /// sees.
-  ///
-  /// Presto sends the predicate as a BigintRange over packed values, because
-  /// TIMESTAMP WITH TIME ZONE is BIGINT-backed (see
-  /// PrestoToVeloxConnectorUtils.cpp, which routes it through
-  /// bigintRangeToFilter). Applied to raw Parquet timestamps such a filter
-  /// silently drops matching rows, so it has to be translated.
-  ///
-  /// Every value this reader emits is packed as (m << 12) | utcZoneKey_, so
-  ///     lower <= (m << 12 | k) <= upper
-  /// holds exactly for
-  ///     m in [ceil((lower - k) / 4096), floor((upper - k) / 4096)]
-  /// and a file value x belongs to millisecond m exactly when
-  ///     x in [m * ticks, m * ticks + ticks - 1]
-  /// because the narrowing floors. The rewritten filter therefore selects
-  /// exactly the rows the original would select if applied to this reader's
-  /// output: pushdown stays equivalent to filtering above the scan rather than
-  /// becoming an approximation of it.
-  velox::common::BigintRange translatePackedRange(
-      const velox::common::BigintRange& filter) const {
-    constexpr __int128_t kPackUnit = static_cast<__int128_t>(1) << kMillisShift;
-    const auto floorDiv = [](__int128_t a, __int128_t b) {
-      __int128_t q = a / b;
-      if ((a % b != 0) && ((a < 0) != (b < 0))) {
-        --q;
-      }
-      return q;
-    };
-    const auto ceilDiv = [&](__int128_t a, __int128_t b) {
-      return -floorDiv(-a, b);
-    };
-    const __int128_t key = utcZoneKey_;
-    const __int128_t millisLow =
-        ceilDiv(static_cast<__int128_t>(filter.lower()) - key, kPackUnit);
-    const __int128_t millisHigh =
-        floorDiv(static_cast<__int128_t>(filter.upper()) - key, kPackUnit);
-    // Both quotients fit int64 because the packed bounds do and kPackUnit > 1.
-    return TimestampWithTimeZoneFilter::toTickRange(
-        velox::common::BigintRange(
-            static_cast<int64_t>(millisLow),
-            static_cast<int64_t>(millisHigh),
-            filter.nullAllowed()),
-        filePrecision_);
   }
 
   template <
@@ -245,17 +209,7 @@ class TimestampWithTimeZoneColumnReader : public IntegerColumnReader {
       const velox::common::Filter* filter,
       const RowSet& rows,
       ExtractValues extractValues) {
-    if constexpr (std::is_same_v<TFilter, velox::common::BigintRange>) {
-      const auto translated = translatePackedRange(
-          *static_cast<const velox::common::BigintRange*>(filter));
-      this->readWithVisitor(
-          rows,
-          dwio::common::ColumnVisitor<
-              int64_t,
-              velox::common::BigintRange,
-              ExtractValues,
-              isDense>(translated, this, rows, extractValues));
-    } else if constexpr (
+    if constexpr (
         std::is_same_v<TFilter, velox::common::AlwaysTrue> ||
         std::is_same_v<TFilter, velox::common::IsNull> ||
         std::is_same_v<TFilter, velox::common::IsNotNull>) {
@@ -264,19 +218,26 @@ class TimestampWithTimeZoneColumnReader : public IntegerColumnReader {
           rows,
           dwio::common::ColumnVisitor<int64_t, TFilter, ExtractValues, isDense>(
               *static_cast<const TFilter*>(filter), this, rows, extractValues));
-    } else {
-      // Everything else -- IN lists, negated ranges and value sets, OR-ed
-      // combinations -- goes through the adapter, which converts each raw value
-      // to its packed form before delegating. Slower than the same-kind rewrite
-      // above, but it needs no per-kind translation and cannot silently compare
-      // packed bounds against raw Parquet timestamps.
-      const detail::PackedFilterAdapter adapter{
-          filter, filePrecision_, utcZoneKey_};
+    } else if (tickRange_.has_value()) {
       this->readWithVisitor(
           rows,
           dwio::common::ColumnVisitor<
               int64_t,
-              detail::PackedFilterAdapter,
+              velox::common::BigintRange,
+              ExtractValues,
+              isDense>(*tickRange_, this, rows, extractValues));
+    } else {
+      // Everything else -- IN lists, negated ranges and value sets, multi-range
+      // combinations -- goes through the adapter, which narrows each raw value
+      // to milliseconds before delegating. Slower than a tick range, but it
+      // needs no per-kind translation into file ticks.
+      const detail::MillisFilterAdapter adapter{
+          millisFilter_.get(), filePrecision_};
+      this->readWithVisitor(
+          rows,
+          dwio::common::ColumnVisitor<
+              int64_t,
+              detail::MillisFilterAdapter,
               ExtractValues,
               isDense>(adapter, this, rows, extractValues));
     }
@@ -307,6 +268,14 @@ class TimestampWithTimeZoneColumnReader : public IntegerColumnReader {
 
   // Unit of the INT64 timestamps in the file.
   TimestampPrecision filePrecision_;
+
+  // The ScanSpec filter converted to UTC milliseconds by the current read(),
+  // or null without a filter.
+  std::unique_ptr<velox::common::Filter> millisFilter_;
+
+  // 'millisFilter_' as a range over file ticks when it is a single range, so
+  // the decoder tests raw values without narrowing each one.
+  std::optional<velox::common::BigintRange> tickRange_;
 };
 
 } // namespace facebook::velox::parquet

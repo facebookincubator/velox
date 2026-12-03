@@ -24,6 +24,10 @@ namespace facebook::velox::parquet {
 
 /// Converts between packed TIMESTAMP WITH TIME ZONE values, UTC milliseconds
 /// and the raw INT64 ticks of a TIMESTAMP(isAdjustedToUTC=true) Parquet column.
+///
+/// Pushed-down filters arrive over packed values but are applied over UTC
+/// milliseconds, because TIMESTAMP WITH TIME ZONE compares instants and ignores
+/// the zone key.
 class TimestampWithTimeZoneFilter {
  public:
   /// Returns the precision of the ticks stored in a TIMESTAMP column. Throws a
@@ -51,6 +55,18 @@ class TimestampWithTimeZoneFilter {
   static common::BigintRange toTickRange(
       const common::BigintRange& millisRange,
       TimestampPrecision filePrecision);
+
+  /// Returns a filter over UTC milliseconds that selects the same instants as
+  /// 'packedFilter' selects over packed TIMESTAMP WITH TIME ZONE values. Throws
+  /// for filter kinds that have no exact millisecond form.
+  ///
+  /// A point maps to its millisecond whatever its zone key. A range rounds its
+  /// lower bound up and its upper bound down to whole milliseconds. That is
+  /// exact for UTC-keyed bounds, inclusive upper bounds and exclusive lower
+  /// bounds (sent as packed + 1); an inclusive lower or exclusive upper bound
+  /// keyed to another zone is off by one millisecond.
+  static std::unique_ptr<common::Filter> toMillisFilter(
+      const common::Filter& packedFilter);
 };
 
 } // namespace facebook::velox::parquet
