@@ -682,6 +682,46 @@ TEST_F(CeilFloorTest, ansiOverflow) {
       evaluateOnce<int64_t>("try(floor(c0))", std::optional<double>(-1e30)));
 }
 
+TEST_F(CeilFloorTest, legacySaturation) {
+  constexpr auto kInt64Max = std::numeric_limits<int64_t>::max();
+  constexpr auto kInt64Min = std::numeric_limits<int64_t>::min();
+  constexpr auto kInfinity = std::numeric_limits<double>::infinity();
+
+  // Spark 3.5 to 4.2 saturate in ANSI mode too.
+  for (const auto* ansiEnabled : {"true", "false"}) {
+    SCOPED_TRACE(fmt::format("ansiEnabled: {}", ansiEnabled));
+    queryCtx_->testingOverrideConfigUnsafe({
+        {SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled),
+         ansiEnabled},
+        {SparkQueryConfig::qualify(
+             SparkQueryConfig::kLegacyCeilFloorSaturation),
+         "true"},
+    });
+
+    EXPECT_EQ(kInt64Max, ceil<double>(1e30));
+    EXPECT_EQ(kInt64Max, floor<double>(1e30));
+    EXPECT_EQ(kInt64Min, ceil<double>(-1e30));
+    EXPECT_EQ(kInt64Min, floor<double>(-1e30));
+    EXPECT_EQ(kInt64Max, ceil<double>(kInfinity));
+    EXPECT_EQ(kInt64Min, floor<double>(-kInfinity));
+    EXPECT_EQ(kInt64Max, ceil<double>(9223372036854775808.0));
+    EXPECT_EQ(0, ceil<double>(std::numeric_limits<double>::quiet_NaN()));
+    EXPECT_EQ(3, ceil<double>(2.878));
+    EXPECT_EQ(2, floor<double>(2.878));
+  }
+
+  // Without the legacy flag, ANSI mode reports the overflow.
+  queryCtx_->testingOverrideConfigUnsafe({
+      {SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled), "true"},
+      {SparkQueryConfig::qualify(SparkQueryConfig::kLegacyCeilFloorSaturation),
+       "false"},
+  });
+  VELOX_ASSERT_USER_THROW(
+      ceil<double>(1e30), "Arithmetic overflow: ceil(1e+30)");
+  VELOX_ASSERT_USER_THROW(
+      floor<double>(-1e30), "Arithmetic overflow: floor(-1e+30)");
+}
+
 TEST_F(ArithmeticTest, sinh) {
   const auto sinh = [&](std::optional<double> a) {
     return evaluateOnce<double>("sinh(c0)", a);
