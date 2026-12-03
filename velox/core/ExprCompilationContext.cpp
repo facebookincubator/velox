@@ -14,18 +14,25 @@
  * limitations under the License.
  */
 
-#pragma once
+#include "velox/core/ExprCompilationContext.h"
 
-#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
-#include "velox/exec/tests/utils/Ports.h"
+namespace facebook::velox::core {
+namespace {
+thread_local ExprCompilationContext currentContext;
+} // namespace
 
-namespace facebook::velox::exec::test {
-
-/// Legacy API. Prefer Ports::findFreePort(). Removed once Prestissimo
-/// migrates.
-inline int getFreePort() {
-  return Ports::findFreePort();
+// static
+const ExprCompilationContext& ExprCompilationContext::current() {
+  return currentContext;
 }
 
-} // namespace facebook::velox::exec::test
-#endif // VELOX_ENABLE_BACKWARD_COMPATIBILITY
+ExprCompilationContext::Scope::Scope(ExprCompilationContext context)
+    : saved_(currentContext) {
+  currentContext = std::move(context);
+}
+
+ExprCompilationContext::Scope::~Scope() {
+  currentContext = saved_;
+}
+
+} // namespace facebook::velox::core

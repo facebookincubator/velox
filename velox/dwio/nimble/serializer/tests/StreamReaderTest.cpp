@@ -141,6 +141,8 @@ class StreamReaderTest : public ::testing::Test {
     Buffer buffer{*pool_};
     const auto encoded = SharedDictionaryEncoding<T>::encode(
         indices,
+        /*inDictionary=*/{},
+        /*exceptions=*/{},
         [](DataType dataType) {
           const ManualEncodingSelectionPolicyFactory factory{
               {{EncodingType::Trivial, 1.0}}, std::nullopt};

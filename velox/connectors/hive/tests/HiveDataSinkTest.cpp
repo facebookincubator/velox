@@ -213,7 +213,8 @@ class HiveDataSinkTest : public exec::test::HiveConnectorTestBase {
     return files;
   }
 
-  std::shared_ptr<HiveBucketProperty> uniqueKeyBucketProperty() {
+  std::shared_ptr<HiveBucketProperty> uniqueKeyBucketProperty(
+      uint32_t numUniqueKeyColumns) {
     const auto sortColumn = [](const char* name, bool ascending) {
       return std::make_shared<HiveSortingColumn>(
           name, core::SortOrder{ascending, ascending});
@@ -227,7 +228,8 @@ class HiveDataSinkTest : public exec::test::HiveConnectorTestBase {
             sortColumn("k1", true),
             sortColumn("k2", true),
             sortColumn("version", false),
-            sortColumn("payload", true)});
+            sortColumn("payload", true)},
+        numUniqueKeyColumns);
   }
 
   static RowTypePtr uniqueKeyRowType() {
@@ -281,8 +283,12 @@ class HiveDataSinkTest : public exec::test::HiveConnectorTestBase {
   };
 
   // Writes 'uniqueKeyInput()' into one bucket file and reads it back in file
-  // order.
-  UniqueKeyWrite writeUniqueKeyRows(uint32_t numUniqueKeyColumns, bool spill) {
+  // order. 'numUniqueKeyColumns' is set as the session property and
+  // 'tableNumUniqueKeyColumns' on the table's bucket property.
+  UniqueKeyWrite writeUniqueKeyRows(
+      uint32_t numUniqueKeyColumns,
+      uint32_t tableNumUniqueKeyColumns,
+      bool spill) {
     connectorSessionProperties_->set(
         HiveConfig::kSortWriterNumUniqueKeyColumnsSession,
         std::to_string(numUniqueKeyColumns));
@@ -306,7 +312,7 @@ class HiveDataSinkTest : public exec::test::HiveConnectorTestBase {
         outputDirectory->getPath(),
         dwio::common::FileFormat::DWRF,
         {},
-        uniqueKeyBucketProperty());
+        uniqueKeyBucketProperty(tableNumUniqueKeyColumns));
     for (const auto& vector : uniqueKeyInput()) {
       dataSink->appendData(vector);
       if (spill) {
@@ -1119,7 +1125,7 @@ TEST_F(HiveDataSinkTest, sortWriterMemoryReclaimDuringFinish) {
 }
 
 TEST_F(HiveDataSinkTest, uniqueKeyDropsDuplicateKeys) {
-  const auto write = writeUniqueKeyRows(2, /*spill=*/false);
+  const auto write = writeUniqueKeyRows(2, 0, /*spill=*/false);
   velox::test::assertEqualVectors(uniqueKeyRows(), write.rows);
   ASSERT_EQ(
       write.stats.writerRuntimeStats
@@ -1130,8 +1136,22 @@ TEST_F(HiveDataSinkTest, uniqueKeyDropsDuplicateKeys) {
   ASSERT_EQ(write.committedRowCount, 3);
 }
 
+TEST_F(HiveDataSinkTest, uniqueKeyFromTable) {
+  // The table declares the key and the session property stays at zero.
+  const auto write = writeUniqueKeyRows(0, 2, /*spill=*/false);
+  velox::test::assertEqualVectors(uniqueKeyRows(), write.rows);
+  ASSERT_EQ(write.numDuplicateRows, 3);
+  ASSERT_EQ(write.committedRowCount, 3);
+}
+
+TEST_F(HiveDataSinkTest, uniqueKeyFromTableWinsOverSession) {
+  // The table's key of 2 columns applies, not the session's 3.
+  velox::test::assertEqualVectors(
+      uniqueKeyRows(), writeUniqueKeyRows(3, 2, /*spill=*/false).rows);
+}
+
 TEST_F(HiveDataSinkTest, uniqueKeyAbsentKeepsEveryRow) {
-  const auto write = writeUniqueKeyRows(0, /*spill=*/false);
+  const auto write = writeUniqueKeyRows(0, 0, /*spill=*/false);
   velox::test::assertEqualVectors(allUniqueKeyInputRows(), write.rows);
   ASSERT_EQ(
       write.stats.writerRuntimeStats.count(
@@ -1150,7 +1170,7 @@ TEST_F(HiveDataSinkTest, uniqueKeyCoversMoreColumns) {
            makeFlatVector<std::string>({"a", "a", "c", "b"}),
            makeFlatVector<int64_t>({200, 100, 50, 10}),
            makeFlatVector<std::string>({"b", "x", "z", "q"})}),
-      writeUniqueKeyRows(3, /*spill=*/false).rows);
+      writeUniqueKeyRows(3, 0, /*spill=*/false).rows);
 }
 
 TEST_F(HiveDataSinkTest, uniqueKeyColumnMustBeWritten) {
@@ -1165,7 +1185,7 @@ TEST_F(HiveDataSinkTest, uniqueKeyColumnMustBeWritten) {
           outputDirectory->getPath(),
           dwio::common::FileFormat::DWRF,
           {"k2"},
-          uniqueKeyBucketProperty()),
+          uniqueKeyBucketProperty(0)),
       "Unique key column is not among the written columns: k2");
   connectorSessionProperties_->set(
       HiveConfig::kSortWriterNumUniqueKeyColumnsSession, "1");
@@ -1174,7 +1194,7 @@ TEST_F(HiveDataSinkTest, uniqueKeyColumnMustBeWritten) {
       outputDirectory->getPath(),
       dwio::common::FileFormat::DWRF,
       {"k2"},
-      uniqueKeyBucketProperty());
+      uniqueKeyBucketProperty(0));
 }
 
 TEST_F(HiveDataSinkTest, uniqueKeyRequiresBucketedTable) {
@@ -1196,7 +1216,7 @@ TEST_F(HiveDataSinkTest, uniqueKeyAboveSortColumns) {
           outputDirectory->getPath(),
           dwio::common::FileFormat::DWRF,
           {},
-          uniqueKeyBucketProperty()),
+          uniqueKeyBucketProperty(0)),
       "The number of unique key columns is above the number of sort columns");
 
   // A bucketed table without sort columns has none to build a key from.
@@ -1221,7 +1241,7 @@ TEST_F(HiveDataSinkTest, uniqueKeyAboveSortColumns) {
 TEST_F(HiveDataSinkTest, uniqueKeyDropsDuplicateKeysAcrossSpilledRuns) {
   connectorSessionProperties_->set(
       HiveConfig::kSortWriterMaxOutputRowsSession, "2");
-  const auto write = writeUniqueKeyRows(2, /*spill=*/true);
+  const auto write = writeUniqueKeyRows(2, 0, /*spill=*/true);
   velox::test::assertEqualVectors(uniqueKeyRows(), write.rows);
   ASSERT_GT(write.stats.spillStats.spilledBytes, 0);
   ASSERT_EQ(
@@ -1242,7 +1262,7 @@ TEST_F(HiveDataSinkTest, uniqueKeyTableWriterReportsRowsKept) {
                             outputDirectory->getPath(),
                             dwio::common::FileFormat::DWRF,
                             {},
-                            uniqueKeyBucketProperty()))
+                            uniqueKeyBucketProperty(0)))
                         .endTableWriter()
                         .planNode();
   const auto result = AssertQueryBuilder(plan)
