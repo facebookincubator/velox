@@ -1547,6 +1547,90 @@ TEST_F(AggregationTest, partitionedDistinctDeepSplits) {
   }
 }
 
+// cuDF hashes a nested key differently when its batch has nulls, so a split
+// state could hold a key in two partitions. A state with nested keys works
+// while it fits in one partition and fails when it has to split.
+TEST_F(AggregationTest, partitionedNestedKeysNotSupported) {
+  constexpr int32_t kNumKeys = 100;
+  constexpr int32_t kNumRepeatedKeys = 20;
+
+  // Makes 'numKeys' different keys, followed by a null key if 'withNull'.
+  using MakeKeys = std::function<VectorPtr(int32_t numKeys, bool withNull)>;
+  const std::vector<std::pair<std::string, MakeKeys>> keyKinds = {
+      {"array",
+       [&](auto numKeys, auto withNull) -> VectorPtr {
+         std::vector<std::string> arrays;
+         arrays.reserve(numKeys + 1);
+         for (int32_t key = 0; key < numKeys; ++key) {
+           arrays.push_back(fmt::format("[{}, {}]", key, key + 1));
+         }
+         if (withNull) {
+           arrays.push_back("null");
+         }
+         return makeArrayVectorFromJson<int64_t>(arrays);
+       }},
+      {"row",
+       [&](auto numKeys, auto withNull) -> VectorPtr {
+         return makeRowVector(
+             {makeFlatVector<int64_t>(
+                 numKeys + withNull, [](auto row) { return row; })},
+             [=](auto row) { return row == numKeys; });
+       }},
+  };
+
+  for (const auto& [name, makeKeys] : keyKinds) {
+    SCOPED_TRACE(name);
+    // The first batch has no null. The second repeats some of its keys and
+    // adds a null.
+    const std::vector<RowVectorPtr> vectors = {
+        makeRowVector({makeKeys(kNumKeys, false)}),
+        makeRowVector({makeKeys(kNumRepeatedKeys, true)}),
+    };
+    const auto distinctKeys = makeKeys(kNumKeys, true);
+    const auto counts = makeFlatVector<int64_t>(
+        kNumKeys + 1, [&](auto row) { return row < kNumRepeatedKeys ? 2 : 1; });
+
+    for (bool single : {true, false}) {
+      for (bool distinct : {true, false}) {
+        SCOPED_TRACE(fmt::format("single {} distinct {}", single, distinct));
+        const auto aggregates = distinct ? std::vector<std::string>{}
+                                         : std::vector<std::string>{"count(1)"};
+        auto builder = PlanBuilder().values(vectors);
+        if (single) {
+          builder.singleAggregation({"c0"}, aggregates);
+        } else {
+          builder.partialAggregation({"c0"}, aggregates).finalAggregation();
+        }
+        const auto plan = builder.planNode();
+        auto configure = [&](AssertQueryBuilder& query) -> AssertQueryBuilder& {
+          return query
+              .maxDrivers(1)
+              // Keeps each vector a GPU batch of its own.
+              .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, kNumKeys)
+              .config(QueryConfig::kMaxPartialAggregationMemory, 1);
+        };
+
+        {
+          setBatchSizeMaxThreshold(std::nullopt);
+          AssertQueryBuilder query(plan);
+          configure(query).assertResults(
+              distinct ? makeRowVector({distinctKeys})
+                       : makeRowVector({distinctKeys, counts}));
+        }
+
+        {
+          setBatchSizeMaxThreshold(16);
+          AssertQueryBuilder query(plan);
+          VELOX_ASSERT_THROW(
+              configure(query).copyResults(pool()),
+              "Aggregation state with ARRAY or ROW keys cannot be split into "
+              "hash partitions");
+        }
+      }
+    }
+  }
+}
+
 // The keys of a distinct are split by their size in bytes while they are far
 // below any row limit.
 TEST_F(AggregationTest, partitionedDistinctByteLimit) {

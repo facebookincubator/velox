@@ -19,6 +19,7 @@
 #include "velox/experimental/cudf/exec/PartitionedBufferedState.h"
 
 #include <cudf/copying.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <algorithm>
 #include <iterator>
@@ -35,6 +36,21 @@ partitionByHashRouting(
   VELOX_CHECK_GE(routing.numTargets(), 1);
   VELOX_CHECK_GE(routing.bucketBounds.front(), 0);
   VELOX_CHECK_LE(routing.bucketBounds.back(), routing.numBuckets);
+
+  // cuDF hashes a LIST or STRUCT row in one of two ways and picks the way by
+  // whether any hashed column of the batch has a null
+  // (https://github.com/NVIDIA/cudf/issues/11283). A nested key would be in
+  // different buckets from one batch to the next.
+  for (auto keyIndex : routing.keyIndices) {
+    VELOX_NYI_CHECK(
+        !cudf::is_nested(input.column(keyIndex).type()),
+        "Aggregation state with ARRAY or ROW keys cannot be split into hash "
+        "partitions, because cuDF hashes a nested key differently when its "
+        "batch has nulls (https://github.com/NVIDIA/cudf/issues/11283). Raise "
+        "the partition limits so that the state fits in one partition. Key "
+        "column: {}",
+        keyIndex);
+  }
 
   // One pass groups the rows by bucket. A target is a range of buckets, so
   // its rows are contiguous in the result.

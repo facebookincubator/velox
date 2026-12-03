@@ -676,6 +676,34 @@ TEST_F(PartitionedBufferedStateTest, deviceRoutingIsConsistent) {
   }
 }
 
+// cuDF hashes a nested key differently when its batch has nulls, so routing
+// could put a key in two buckets. Nested keys are rejected instead.
+TEST_F(PartitionedBufferedStateTest, deviceRoutingRejectsNestedKeys) {
+  HashRouting routing;
+  routing.keyIndices = {0};
+  routing.seed = PartitionedBufferedState::kDefaultHashSeed;
+  routing.numBuckets = 16;
+  routing.bucketBounds = {0, 8, 16};
+
+  const std::vector<VectorPtr> keys = {
+      makeArrayVectorFromJson<int64_t>({"[1, 2]", "[3]"}),
+      makeRowVector({makeFlatVector<int64_t>({1, 2})}),
+  };
+  for (const auto& key : keys) {
+    SCOPED_TRACE(key->type()->toString());
+    auto row = makeRowVector({"c0"}, {key});
+    auto stream = cudfGlobalStreamPool().get_stream();
+    auto table =
+        with_arrow::toCudfTable(row, pool_.get(), stream, get_output_mr());
+    stream.sync();
+
+    VELOX_ASSERT_THROW(
+        partitionByHashRouting(table->view(), routing, stream, get_output_mr()),
+        "Aggregation state with ARRAY or ROW keys cannot be split into hash "
+        "partitions");
+  }
+}
+
 TEST_F(PartitionedBufferedStateTest, routedChunksShareTheSizeOfTheirTable) {
   std::vector<int64_t> keys(1'000);
   std::iota(keys.begin(), keys.end(), 0);
