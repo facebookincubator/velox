@@ -122,5 +122,80 @@ TEST_F(FlinkCastHooksTest, realToInteger) {
       REAL(), BIGINT(), {2'147'483'648.0f}, {2'147'483'648});
 }
 
+TEST_F(FlinkCastHooksTest, stringToInteger) {
+  // The string is read as a decimal number and its fraction is cut toward
+  // zero. Flink trims only the space character.
+  testCast<StringView, int32_t>(
+      VARCHAR(),
+      INTEGER(),
+      {"0.5"_sv,
+       "-0.5"_sv,
+       "2.5"_sv,
+       "-2.5"_sv,
+       ".5"_sv,
+       "5."_sv,
+       "."_sv,
+       "-."_sv,
+       "+5"_sv,
+       "007"_sv,
+       " 12 "_sv,
+       "12 "_sv,
+       " 12"_sv},
+      {0, 0, 2, -2, 0, 5, 0, 0, 5, 7, 12, 12, 12});
+
+  // The integer part must fit: -128 does, 300.5 does not.
+  testCast<StringView, int8_t>(
+      VARCHAR(), TINYINT(), {"-128"_sv, "127.9"_sv}, {-128, 127});
+  testCast<StringView, int64_t>(
+      VARCHAR(),
+      BIGINT(),
+      {"12345678901.5"_sv, "5.0000000000000000000"_sv},
+      {12'345'678'901, 5});
+
+  // An invalid string or an out-of-range value is an error, which TRY_CAST
+  // turns into null.
+  const auto invalid = makeFlatVector<StringView>(
+      {"1e3"_sv,
+       "0x10"_sv,
+       "1_000"_sv,
+       "1,5"_sv,
+       "abc"_sv,
+       "NaN"_sv,
+       "Infinity"_sv,
+       "1.2.3"_sv,
+       "5.e"_sv,
+       "+-5"_sv,
+       "- 5"_sv,
+       "+"_sv,
+       "-"_sv,
+       ""_sv,
+       "\t12"_sv,
+       "12\n"_sv,
+       "\xC2\xA0"
+       "12"_sv,
+       "2147483648"_sv,
+       "-2147483649"_sv});
+  evaluateAndVerify(
+      VARCHAR(),
+      INTEGER(),
+      makeRowVector({invalid}),
+      makeNullConstant(TypeKind::INTEGER, invalid->size()),
+      true);
+  evaluateAndVerify(
+      VARCHAR(),
+      TINYINT(),
+      makeRowVector(
+          {makeFlatVector<StringView>({"300"_sv, "-129"_sv, "300.5"_sv})}),
+      makeNullConstant(TypeKind::TINYINT, 3),
+      true);
+  VELOX_ASSERT_THROW(
+      evaluateCast(
+          VARCHAR(),
+          INTEGER(),
+          makeRowVector({makeFlatVector<StringView>({"1e3"_sv})}),
+          false),
+      "");
+}
+
 } // namespace
 } // namespace facebook::velox::functions::flinksql::test

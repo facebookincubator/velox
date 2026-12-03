@@ -22,7 +22,9 @@ namespace facebook::velox::functions::flinksql {
 
 /// Provides cast hooks following Flink semantics. Identical to Presto's hooks
 /// except that a fraction is cut toward zero, not rounded, when casting a
-/// DECIMAL, REAL or DOUBLE to an integer type (CAST(2.5 AS INT) is 2).
+/// DECIMAL, REAL or DOUBLE to an integer type (CAST(2.5 AS INT) is 2), and
+/// that a string is read as a decimal number whose fraction is cut
+/// (CAST('2.5' AS INT) is 2).
 class FlinkCastHooks : public exec::PrestoCastHooks {
  public:
   using exec::PrestoCastHooks::PrestoCastHooks;
@@ -37,6 +39,21 @@ class FlinkCastHooks : public exec::PrestoCastHooks {
   /// integer type.
   exec::PolicyType getPolicy() const override {
     return exec::PolicyType::FlinkCastPolicy;
+  }
+
+  /// Trims only the space character (U+0020) from both ends of a string
+  /// before it is cast to a number: CAST(' 12 ' AS INT) is 12, while a tab,
+  /// a newline or U+00A0 is an error.
+  StringView removeWhiteSpaces(const StringView& view) const override {
+    const char* begin = view.data();
+    const char* end = begin + view.size();
+    while (begin < end && *begin == ' ') {
+      ++begin;
+    }
+    while (end > begin && *(end - 1) == ' ') {
+      --end;
+    }
+    return StringView(begin, static_cast<int32_t>(end - begin));
   }
 };
 
