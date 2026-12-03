@@ -3760,6 +3760,149 @@ TEST_F(ParquetReaderTest, icebergTimestamptzNested) {
 
 namespace {
 
+namespace parquet_arrow = facebook::velox::parquet::arrow;
+
+// Writes a file with one INT64 column 'ts' annotated
+// TIMESTAMP(isAdjustedToUtc, unit) and one row group. 'definitionLevels' and
+// 'repetitionLevels' may be empty when the column's maximum level is 0.
+// 'values' holds the non-null values in the file's unit.
+void writeInt64TimestampColumn(
+    const std::string& filePath,
+    parquet_arrow::Repetition::type repetition,
+    bool isAdjustedToUtc,
+    parquet_arrow::LogicalType::TimeUnit::Unit unit,
+    const std::vector<int64_t>& values,
+    const std::vector<int16_t>& definitionLevels,
+    const std::vector<int16_t>& repetitionLevels) {
+  using parquet_arrow::schema::GroupNode;
+  using parquet_arrow::schema::PrimitiveNode;
+
+  auto schema = std::static_pointer_cast<GroupNode>(GroupNode::make(
+      "schema",
+      parquet_arrow::Repetition::kRequired,
+      {PrimitiveNode::make(
+          "ts",
+          repetition,
+          parquet_arrow::LogicalType::timestamp(isAdjustedToUtc, unit),
+          parquet_arrow::Type::kInt64)}));
+
+  auto sink = ::arrow::io::FileOutputStream::Open(filePath).ValueOrDie();
+  auto fileWriter = parquet_arrow::ParquetFileWriter::open(sink, schema);
+  auto* rowGroupWriter = fileWriter->appendRowGroup();
+  const auto numLevels =
+      definitionLevels.empty() ? values.size() : definitionLevels.size();
+  static_cast<parquet_arrow::Int64Writer*>(rowGroupWriter->nextColumn())
+      ->writeBatch(
+          numLevels,
+          definitionLevels.empty() ? nullptr : definitionLevels.data(),
+          repetitionLevels.empty() ? nullptr : repetitionLevels.data(),
+          values.data());
+  fileWriter->close();
+  VELOX_CHECK(sink->Close().ok());
+}
+
+} // namespace
+
+// A legacy repeated primitive, 'repeated int64 ts (TIMESTAMP(true, unit))', is
+// an array of timestamps with no LIST wrapper. Asking for ARRAY(TIMESTAMP WITH
+// TIME ZONE) must reach the element leaf as TIMESTAMP WITH TIME ZONE, whichever
+// of the converted-type or logical-type paths of convertType resolves it:
+// MICROS carries the TIMESTAMP_MICROS converted type, NANOS does not.
+TEST_F(ParquetReaderTest, legacyRepeatedTimestamptzAsArray) {
+  using TimeUnit = parquet_arrow::LogicalType::TimeUnit;
+
+  const auto schema = ROW("ts", ARRAY(TIMESTAMP_WITH_TIME_ZONE()));
+  const auto utc = tz::getTimeZoneID("UTC");
+
+  // Rows: [0, 1623758400123456us], [], [-499999us].
+  const std::vector<int16_t> repetitionLevels{0, 1, 0, 0};
+  const std::vector<int16_t> definitionLevels{1, 1, 0, 1};
+
+  auto buildReader = [&](const std::string& filePath) {
+    auto readerOptions = makeDefaultReaderOptions();
+    readerOptions.setFileSchema(schema);
+    return ParquetReaderBuilder(
+               leafPool_.get(),
+               dataIoStats_,
+               metadataIoStats_,
+               filePath,
+               schema)
+        .options(readerOptions)
+        .build();
+  };
+
+  auto expected = makeRowVector({
+      makeArrayVector<int64_t>(
+          {{pack(0, utc), pack(1'623'758'400'123, utc)}, {}, {pack(-499, utc)}},
+          TIMESTAMP_WITH_TIME_ZONE()),
+  });
+
+  {
+    SCOPED_TRACE("MICROS, read through the converted type");
+    const auto filePath = tempPath_->getPath() + "/repeated_ts_micros.parquet";
+    writeInt64TimestampColumn(
+        filePath,
+        parquet_arrow::Repetition::kRepeated,
+        /*isAdjustedToUtc=*/true,
+        TimeUnit::kMicros,
+        {0, 1'623'758'400'123'456, -499'999},
+        definitionLevels,
+        repetitionLevels);
+
+    auto readerBundle = buildReader(filePath);
+    EXPECT_EQ(
+        readerBundle.reader->typeWithId()
+            ->childByName("ts")
+            ->type()
+            ->toString(),
+        ARRAY(TIMESTAMP_WITH_TIME_ZONE())->toString());
+    assertReadWithReaderAndExpected(
+        schema, *readerBundle.rowReader, expected, *leafPool_);
+  }
+
+  {
+    SCOPED_TRACE("NANOS, read through the logical type");
+    const auto filePath = tempPath_->getPath() + "/repeated_ts_nanos.parquet";
+    writeInt64TimestampColumn(
+        filePath,
+        parquet_arrow::Repetition::kRepeated,
+        /*isAdjustedToUtc=*/true,
+        TimeUnit::kNanos,
+        {0, 1'623'758'400'123'456'000, -499'999'000},
+        definitionLevels,
+        repetitionLevels);
+
+    auto readerBundle = buildReader(filePath);
+    EXPECT_EQ(
+        readerBundle.reader->typeWithId()
+            ->childByName("ts")
+            ->type()
+            ->toString(),
+        ARRAY(TIMESTAMP_WITH_TIME_ZONE())->toString());
+    assertReadWithReaderAndExpected(
+        schema, *readerBundle.rowReader, expected, *leafPool_);
+  }
+
+  {
+    SCOPED_TRACE("Not UTC-adjusted");
+    const auto filePath = tempPath_->getPath() + "/repeated_ts_local.parquet";
+    writeInt64TimestampColumn(
+        filePath,
+        parquet_arrow::Repetition::kRepeated,
+        /*isAdjustedToUtc=*/false,
+        TimeUnit::kMicros,
+        {0, 1'623'758'400'123'456, -499'999},
+        definitionLevels,
+        repetitionLevels);
+
+    VELOX_ASSERT_THROW(
+        buildReader(filePath),
+        "Cannot read Parquet column 'ts' as TIMESTAMP WITH TIME ZONE");
+  }
+}
+
+namespace {
+
 // Five row groups of 1,000 rows. c0 is the row number; the other columns are
 // nullable strings, structs and arrays, so skipping into a row group has to
 // skip nulls and repeated values.

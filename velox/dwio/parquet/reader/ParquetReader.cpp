@@ -196,9 +196,19 @@ bool isUtcAdjustedTimestamp(const thrift::SchemaElement& schemaElement) {
 // if it is a UTC instant, as TIMESTAMP WITH TIME ZONE. Which one you get is
 // decided by the REQUESTED type, never by the file alone: flipping the file
 // type whenever isAdjustedToUTC is set would silently change the type of every
-// existing Hive table over UTC-normalised parquet timestamps.
-bool requestsTimestampWithTimeZone(const TypePtr& requestedType) {
-  return requestedType != nullptr && isTimestampWithTimeZoneType(requestedType);
+// existing Hive table over UTC-normalised parquet timestamps. A legacy repeated
+// primitive is read as an ARRAY of its element, so the request is for the
+// array's element type.
+bool requestsTimestampWithTimeZone(
+    const TypePtr& requestedType,
+    bool isRepeated) {
+  if (requestedType == nullptr) {
+    return false;
+  }
+  if (requestedType->isArray() && isRepeated) {
+    return isTimestampWithTimeZoneType(requestedType->asArray().elementType());
+  }
+  return isTimestampWithTimeZoneType(requestedType);
 }
 
 bool isCompatible(
@@ -1327,7 +1337,7 @@ TypePtr ReaderBase::convertType(
             "TIMESTAMP",
             requestedType->toString(),
             *schemaElement.name());
-        if (requestsTimestampWithTimeZone(requestedType)) {
+        if (requestsTimestampWithTimeZone(requestedType, isRepeated)) {
           VELOX_USER_CHECK(
               isUtcAdjustedTimestamp(schemaElement),
               "Cannot read Parquet column '{}' as TIMESTAMP WITH TIME ZONE: the "
@@ -1514,7 +1524,7 @@ TypePtr ReaderBase::convertType(
               "TIMESTAMP",
               requestedType->toString(),
               *schemaElement.name());
-          if (requestsTimestampWithTimeZone(requestedType)) {
+          if (requestsTimestampWithTimeZone(requestedType, isRepeated)) {
             VELOX_USER_CHECK(
                 isUtcAdjustedTimestamp(schemaElement),
                 "Cannot read Parquet column '{}' as TIMESTAMP WITH TIME ZONE: "
