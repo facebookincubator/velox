@@ -652,9 +652,9 @@ CudfHiveDataSource::CudfHiveDataSource(
         optimizeQueryCtx_->queryConfig());
   }
 
-  // Keep a logical-width AST for filters that must run after the Parquet read.
-  // A second AST with split-specific physical widths is built after reading
-  // each Parquet footer.
+  // Keep an AST with logical decimal widths for filters that must run after the
+  // Parquet read. addSplit() rebuilds it at each file's timestamp units and,
+  // for decimal filters, builds a second AST with physical widths for pushdown.
   if (!subfieldFilters_.empty()) {
     auto const readerFilterType = getTableRowType();
     hasDecimalSubfieldFilter_ =
