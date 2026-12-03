@@ -2414,7 +2414,8 @@ TEST_F(CudfWindowTest, customComparisonWindowKeysFallback) {
 
     VELOX_ASSERT_THROW(
         AssertQueryBuilder(plan).copyResults(pool()),
-        "Replacement with cuDF operator failed");
+        "Replacement with cuDF operator failed: keys need custom comparison: "
+        "ROW[\"ts\"] of type TIMESTAMP WITH TIME ZONE");
   }
 
   {
@@ -2427,7 +2428,8 @@ TEST_F(CudfWindowTest, customComparisonWindowKeysFallback) {
 
     VELOX_ASSERT_THROW(
         AssertQueryBuilder(plan).copyResults(pool()),
-        "Replacement with cuDF operator failed");
+        "Replacement with cuDF operator failed: keys need custom comparison: "
+        "ROW[\"ts\"] of type TIMESTAMP WITH TIME ZONE");
   }
 }
 
