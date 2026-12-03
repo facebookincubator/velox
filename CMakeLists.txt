@@ -195,7 +195,7 @@ option(VELOX_SIMDJSON_SKIPUTF8VALIDATION "Skip simdjson utf8 validation in JSON 
 option(VELOX_ENABLE_FAISS "Build faiss vector search support" OFF)
 option(
   VELOX_ENABLE_FAISS_GPU
-  "Build faiss GPU indexes backed by cuVS. Requires VELOX_ENABLE_CUDF."
+  "Build faiss GPU indexes backed by cuVS. Works with or without VELOX_ENABLE_CUDF."
   OFF
 )
 option(VELOX_ENABLE_PYTHON_CALL "Build the operator that runs Python functions" OFF)
@@ -306,9 +306,6 @@ if(${VELOX_ENABLE_DUCKDB})
   velox_resolve_dependency(DuckDB)
 endif()
 
-if(VELOX_ENABLE_FAISS_GPU AND NOT VELOX_ENABLE_CUDF)
-  message(FATAL_ERROR "VELOX_ENABLE_FAISS_GPU requires VELOX_ENABLE_CUDF.")
-endif()
 if(VELOX_ENABLE_FAISS_GPU AND NOT (VELOX_ENABLE_FAISS OR VELOX_ENABLE_NIMBLE))
   message(FATAL_ERROR "VELOX_ENABLE_FAISS_GPU requires VELOX_ENABLE_FAISS or VELOX_ENABLE_NIMBLE.")
 endif()
@@ -329,7 +326,7 @@ if(VELOX_ENABLE_FAISS OR VELOX_ENABLE_NIMBLE)
       endif()
     endforeach()
   endif()
-  # GPU faiss must share cuDF's rmm, so it is resolved after cuDF below.
+  # GPU faiss is resolved after cuVS below.
   if(NOT VELOX_ENABLE_FAISS_GPU)
     # The installed FAISS package links OpenMP::OpenMP_CXX without defining it,
     # so the target must exist in this scope before FAISS is resolved.
@@ -582,7 +579,7 @@ if(ENABLE_ALL_WARNINGS)
   endif()
 endif()
 
-if(VELOX_ENABLE_WAVE OR VELOX_ENABLE_CUDF)
+if(VELOX_ENABLE_WAVE OR VELOX_ENABLE_CUDF OR VELOX_ENABLE_FAISS_GPU)
   enable_language(CUDA)
   # Use same C++ standard throughout
   set(CMAKE_CUDA_STANDARD ${CMAKE_CXX_STANDARD})
@@ -616,22 +613,6 @@ if(VELOX_ENABLE_WAVE OR VELOX_ENABLE_CUDF)
     set(VELOX_ENABLE_ARROW ON)
     velox_set_source(cudf)
     velox_resolve_dependency(cudf)
-    if(VELOX_ENABLE_FAISS_GPU)
-      # System installs rarely match cuDF's rmm or provide GPU faiss.
-      if(NOT DEFINED cuvs_SOURCE)
-        set(cuvs_SOURCE BUNDLED)
-      endif()
-      if(NOT DEFINED faiss_SOURCE)
-        set(faiss_SOURCE BUNDLED)
-      endif()
-      velox_set_source(cuvs)
-      velox_resolve_dependency(cuvs)
-      velox_set_source(faiss)
-      velox_resolve_dependency(faiss)
-      if(NOT TARGET FAISS::faiss)
-        add_library(FAISS::faiss ALIAS faiss)
-      endif()
-    endif()
     if(TARGET aws-cpp-sdk-core)
       # Fix for AWS SDK CPP using hardcoded system curl instead of soft link to curl
       get_target_property(override_curl_lib aws-cpp-sdk-core INTERFACE_LINK_LIBRARIES)
@@ -642,6 +623,24 @@ if(VELOX_ENABLE_WAVE OR VELOX_ENABLE_CUDF)
         PROPERTIES INTERFACE_LINK_LIBRARIES "${override_curl_lib}"
       )
     endif()
+  endif()
+endif()
+
+if(VELOX_ENABLE_FAISS_GPU)
+  # System installs rarely match the bundled rmm or provide GPU faiss. With
+  # cuDF, cuVS and faiss share its rmm; without it, cuVS brings its own.
+  if(NOT DEFINED cuvs_SOURCE)
+    set(cuvs_SOURCE BUNDLED)
+  endif()
+  if(NOT DEFINED faiss_SOURCE)
+    set(faiss_SOURCE BUNDLED)
+  endif()
+  velox_set_source(cuvs)
+  velox_resolve_dependency(cuvs)
+  velox_set_source(faiss)
+  velox_resolve_dependency(faiss)
+  if(NOT TARGET FAISS::faiss)
+    add_library(FAISS::faiss ALIAS faiss)
   endif()
 endif()
 
