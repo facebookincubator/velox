@@ -17,7 +17,6 @@
 #include "velox/functions/sparksql/types/CalendarInterval.h"
 
 #include <fmt/format.h>
-#include <folly/json.h>
 #include <cmath>
 #include <sstream>
 
@@ -94,19 +93,6 @@ std::string CalendarInterval::toString() const {
   }
 
   return ss.str();
-}
-
-std::string CalendarIntervalType::hugeintValueToString(int128_t value) const {
-  return CalendarInterval::unpack(value).toString();
-}
-
-std::string CalendarIntervalType::valueToJson(int128_t value) const {
-  return folly::toJson(folly::dynamic(valueToString(value)));
-}
-
-std::optional<std::string> CalendarIntervalType::valueToSql(
-    int128_t value) const {
-  return fmt::format("INTERVAL '{}'", valueToString(value));
 }
 
 } // namespace facebook::velox
