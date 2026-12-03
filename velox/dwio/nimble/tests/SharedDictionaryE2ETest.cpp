@@ -122,7 +122,6 @@ enum class InvalidDictionaryTarget {
 
 enum class ExternalDictionaryFailure {
   MissingResolver,
-  MissingValue,
 };
 
 enum class FileDictionaryAlphabetOrder {
@@ -207,8 +206,6 @@ std::string_view externalDictionaryFailureName(
   switch (failure) {
     case ExternalDictionaryFailure::MissingResolver:
       return "MissingResolver";
-    case ExternalDictionaryFailure::MissingValue:
-      return "MissingValue";
   }
   NIMBLE_UNREACHABLE("Unsupported external dictionary failure.");
 }
@@ -2075,33 +2072,32 @@ TEST_P(SharedDictionaryE2EExternalDictionaryFailureTest, fails) {
           "ExternalDictionaryResolver.");
       break;
     }
-    case ExternalDictionaryFailure::MissingValue: {
-      auto resolver = makeExternalResolver(kDictionaryStripeAlphabetValues);
-      NIMBLE_ASSERT_USER_THROW(
-          write(
-              InputType::FlatMapScalar,
-              SharedDictionaryScope::External,
-              {StripeValueType::Dictionary, StripeValueType::Direct},
-              resolver),
-          "External shared dictionary 17 does not contain value 10000.");
-      break;
-    }
   }
 }
 
 INSTANTIATE_TEST_SUITE_P(
     Failures,
     SharedDictionaryE2EExternalDictionaryFailureTest,
-    testing::Values(
-        ExternalDictionaryFailure::MissingResolver,
-        ExternalDictionaryFailure::MissingValue),
+    testing::Values(ExternalDictionaryFailure::MissingResolver),
     [](const testing::TestParamInfo<ExternalDictionaryFailure>& testInfo) {
       return std::string{externalDictionaryFailureName(testInfo.param)};
     });
 
-TEST_F(
-    SharedDictionaryE2ETest,
-    externalMissingValueAfterFirstChunkFailsStripe) {
+// A pruned External dictionary holds only some of the values. The writer
+// stores the values it misses as exceptions.
+TEST_F(SharedDictionaryE2ETest, externalPrunedDictionaryRoundTrip) {
+  const std::vector<StripeValueType> stripeValueTypes{
+      StripeValueType::Dictionary, StripeValueType::Direct};
+  auto resolver = makeExternalResolver(kDictionaryStripeAlphabetValues);
+  const auto file = write(
+      InputType::FlatMapScalar,
+      SharedDictionaryScope::External,
+      stripeValueTypes,
+      resolver);
+  verifyRoundTrip(file, InputType::FlatMapScalar, stripeValueTypes, resolver);
+}
+
+TEST_F(SharedDictionaryE2ETest, externalMissAfterFirstChunkRoundTrips) {
   auto resolver = makeExternalResolver(kDictionaryStripeAlphabetValues);
   velox::test::VectorMaker maker{leafPool_.get()};
   auto input = maker.rowVector(
@@ -2133,9 +2129,21 @@ TEST_F(
   Writer writer{
       input->type(), std::move(writeFile), *rootPool_, std::move(options)};
   writer.write(input);
-  NIMBLE_ASSERT_USER_THROW(
-      writer.close(),
-      "External shared dictionary 17 does not contain value 42.");
+  writer.close();
+
+  auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+  BatchReadParams params;
+  params.externalDictionaryResolver = resolver;
+  BatchReader reader{readFile, *leafPool_, nullptr, params};
+  velox::VectorPtr output;
+  velox::vector_size_t row{0};
+  while (reader.next(input->size(), output)) {
+    for (velox::vector_size_t i = 0; i < output->size(); ++i) {
+      ASSERT_TRUE(output->equalValueAt(input.get(), i, row + i));
+    }
+    row += output->size();
+  }
+  EXPECT_EQ(row, input->size());
 }
 
 } // namespace

@@ -13,17 +13,16 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
 #pragma once
 
-#include "velox/experimental/wave/common/StringView.h"
+#include <string_view>
 
-namespace facebook::velox::wave {
+/// Error codes for Spark error conditions, as defined in Spark's
+/// common/utils/src/main/resources/error/error-conditions.json. Each code is
+/// "SPARK:<condition>". The "SPARK:" prefix tells them apart from the error
+/// codes of other engines. See SparkErrors.h for how to use and add them.
+namespace facebook::velox::functions::sparksql::spark_error_code {
 
-__device__ StringView StringView::cas(StringView compare, StringView val) {
-  StringView old;
-  old.data_ = atomicCAS(&data_, compare.data_, val.data_);
-  return old;
-}
+inline constexpr std::string_view kDivideByZero = "SPARK:DIVIDE_BY_ZERO";
 
-} // namespace facebook::velox::wave
+} // namespace facebook::velox::functions::sparksql::spark_error_code

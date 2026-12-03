@@ -571,8 +571,6 @@ def _leaf_check(arrow_type: pa.DataType) -> Callable[[Any], bool] | None:
         return _is_integer
     if _is_floating(arrow_type):
         return lambda value: isinstance(value, float) or _is_integer(value)
-    if _is_string(arrow_type):
-        return lambda value: isinstance(value, str)
     if _is_binary(arrow_type):
         return lambda value: isinstance(value, (bytes, bytearray))
     if pa.types.is_date32(arrow_type):
@@ -590,6 +588,8 @@ def _result_converter(
     declared = _type_name(arrow_type)
     if arrow_type == pa.float32():
         return _real_result(declared)
+    if _is_string(arrow_type):
+        return _string_result(declared)
     check = _leaf_check(arrow_type)
     if check is not None:
 
@@ -612,6 +612,17 @@ def _result_converter(
 
 def _wrong_type(value: Any, declared: str) -> ResultError:
     return ResultError(f"must be {declared}: {type(value).__name__} {value!r}")
+
+
+def _string_result(declared: str) -> ResultConverter:
+    def convert(value: Any) -> str:
+        if isinstance(value, str):
+            return value
+        if _is_integer(value):
+            return str(value)
+        raise _wrong_type(value, declared)
+
+    return convert
 
 
 def _real_result(declared: str) -> ResultConverter:

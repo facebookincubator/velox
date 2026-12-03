@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <memory>
@@ -31,12 +32,14 @@
 #include <lz4.h>
 #include <zstd.h>
 
+#include "velox/common/Casts.h"
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/ChunkHeader.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/SchemaBuilder.h"
 #include "velox/dwio/nimble/common/Varint.h"
+#include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/ConstantEncoding.h"
 #include "velox/dwio/nimble/encodings/NullableEncoding.h"
@@ -175,7 +178,15 @@ TEST_F(StreamDataTest, sharedDictionaryDecodesAgainstSetAlphabet) {
   // set, as payloads of two files with their own dictionaries do, also when
   // the encoding would otherwise be rebound.
   facebook::nimble::Buffer buffer{*pool_};
-  const auto segment = test::encodeSharedDictionary(buffer, {2, 0, 1});
+  const std::vector<uint32_t> indices{2, 0, 1};
+  // Every row is in the dictionary, so the encoding stores none of the values.
+  const std::vector<int32_t> values(indices.size());
+  const auto segment = SharedDictionaryEncoding<int32_t>::encode(
+      facebook::velox::checkedPointerCast<EncodingSelectionPolicy<int32_t>>(
+          defaultEncodingSelectionPolicyCreator()(DataType::Int32)),
+      SharedDictionaryEncodingInput{.indices = indices},
+      values,
+      buffer);
   const std::vector<int32_t> firstEntries{10, 20, 30};
   const std::vector<int32_t> secondEntries{7, 8, 9};
   const auto first = test::createSharedDictionaryAlphabet<int32_t>(
@@ -221,9 +232,14 @@ template <typename T>
 std::string_view encodeSharedDictionarySegment(
     facebook::nimble::Buffer& buffer,
     const std::vector<uint32_t>& indices) {
+  // Every row is in the dictionary, so the encoding stores none of the values.
+  const std::vector<T> values(indices.size());
   return SharedDictionaryEncoding<T>::encode(
-      indices,
-      defaultEncodingSelectionPolicyCreator(),
+      facebook::velox::checkedPointerCast<EncodingSelectionPolicy<T>>(
+          defaultEncodingSelectionPolicyCreator()(
+              facebook::nimble::TypeTraits<T>::dataType)),
+      SharedDictionaryEncodingInput{.indices = indices},
+      values,
       buffer,
       Encoding::Options{.useVarintRowCount = false});
 }
@@ -1531,7 +1547,8 @@ std::vector<std::string_view> parseStreams(
 
 class StreamDataWriterSharedDictionaryTest : public ::testing::Test {
  protected:
-  using IndicesMap = std::unordered_map<uint32_t, std::span<const uint32_t>>;
+  using IndicesMap =
+      std::unordered_map<uint32_t, SharedDictionaryEncodingInput>;
 
   static void SetUpTestSuite() {
     memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
@@ -1633,9 +1650,48 @@ class StreamDataWriterSharedDictionaryTest : public ::testing::Test {
       values.push_back(entries[index]);
     }
     const auto stream = contentStream<T>(/*offset=*/0, kind, values);
-    const auto payload = write({stream.get()}, {{0, indices}});
+    const auto payload = write({stream.get()}, {{0, {.indices = indices}}});
 
     EXPECT_EQ(streamEncoding(payload, 0), EncodingType::SharedDictionary);
+    const auto alphabet = test::createSharedDictionaryAlphabet<T>(
+        entries, /*candidateEncodings=*/{}, pool_.get());
+    EXPECT_EQ(decodeStream<T>(payload, 0, values.size(), alphabet), values);
+  }
+
+  // Writes `values` of `kind` against the dictionary `entries`, which may
+  // lack some of them, and reads them back with the dictionary's alphabet.
+  template <typename T>
+  void expectExceptionsRoundTrip(
+      ScalarKind kind,
+      const std::vector<T>& entries,
+      const std::vector<T>& values,
+      uint32_t rowCount = 1) {
+    SCOPED_TRACE(fmt::format("{}", kind));
+    Vector<bool> inDictionary{pool_.get()};
+    std::vector<uint32_t> indices;
+    for (const auto& value : values) {
+      const auto it = std::find(entries.begin(), entries.end(), value);
+      inDictionary.push_back(it != entries.end());
+      if (it != entries.end()) {
+        indices.push_back(static_cast<uint32_t>(it - entries.begin()));
+      }
+    }
+    const auto stream = contentStream<T>(/*offset=*/0, kind, values);
+    const auto payload = write(
+        {stream.get()},
+        {{0,
+          {.indices = indices,
+           .inDictionary = {inDictionary.data(), inDictionary.size()}}}},
+        rowCount);
+
+    const auto bytes = streamBytes(payload, 0);
+    EXPECT_EQ(
+        EncodingPrefix::encodingType(bytes), EncodingType::SharedDictionary);
+    // The in-dictionary flags follow the indices.
+    auto children =
+        bytes.substr(EncodingPrefix::prefixSize(bytes, /*useVarint=*/true));
+    encoding::readLengthPrefixedBytes(children);
+    EXPECT_FALSE(encoding::readLengthPrefixedBytes(children).empty());
     const auto alphabet = test::createSharedDictionaryAlphabet<T>(
         entries, /*candidateEncodings=*/{}, pool_.get());
     EXPECT_EQ(decodeStream<T>(payload, 0, values.size(), alphabet), values);
@@ -1659,7 +1715,8 @@ TEST_F(StreamDataWriterSharedDictionaryTest, indicesStreamsOnly) {
   const auto plain =
       contentStream<int32_t>(/*offset=*/1, ScalarKind::Int32, {1, 2});
   const std::vector<uint32_t> indices{1, 0, 1};
-  const auto payload = write({shared.get(), plain.get()}, {{0, indices}});
+  const auto payload =
+      write({shared.get(), plain.get()}, {{0, {.indices = indices}}});
 
   EXPECT_EQ(streamEncoding(payload, 0), EncodingType::SharedDictionary);
   EXPECT_NE(streamEncoding(payload, 1), EncodingType::SharedDictionary);
@@ -1680,7 +1737,8 @@ TEST_F(StreamDataWriterSharedDictionaryTest, multipleRows) {
   const auto stream =
       contentStream<std::string_view>(/*offset=*/0, ScalarKind::String, values);
   const std::vector<uint32_t> indices{1, 0, 1, 2, 0};
-  const auto payload = write({stream.get()}, {{0, indices}}, /*rowCount=*/3);
+  const auto payload =
+      write({stream.get()}, {{0, {.indices = indices}}}, /*rowCount=*/3);
 
   serde::StreamDataParser parser{pool_.get()};
   EXPECT_EQ(parser.initialize(payload), 3);
@@ -1708,27 +1766,71 @@ TEST_F(StreamDataWriterSharedDictionaryTest, eachScalarKind) {
       ScalarKind::Binary, {std::string_view{"\0\1", 2}, "b"}, {0, 1});
 }
 
+TEST_F(StreamDataWriterSharedDictionaryTest, exceptionsForMissingValues) {
+  // The dictionary [7, 40] lacks 5 and 9, which the stream stores inline.
+  expectExceptionsRoundTrip<int32_t>(
+      ScalarKind::Int32, {7, 40}, {40, 5, 7, 40, 9});
+}
+
+TEST_F(StreamDataWriterSharedDictionaryTest, exceptionsMultipleRows) {
+  // A payload of 3 rows whose values the dictionary partly holds, as one run.
+  expectExceptionsRoundTrip<std::string_view>(
+      ScalarKind::String,
+      {"us", "ca"},
+      {"ca", "mx", "us", "ca", "br", "br"},
+      /*rowCount=*/3);
+}
+
+TEST_F(StreamDataWriterSharedDictionaryTest, exceptionsOnly) {
+  expectExceptionsRoundTrip<int64_t>(ScalarKind::Int64, {7}, {1, 2, 3});
+}
+
+TEST_F(StreamDataWriterSharedDictionaryTest, exceptionsEachScalarKind) {
+  expectExceptionsRoundTrip<int8_t>(ScalarKind::Int8, {-1}, {-1, 5, -1});
+  expectExceptionsRoundTrip<uint8_t>(ScalarKind::UInt8, {200}, {7, 200});
+  expectExceptionsRoundTrip<int16_t>(ScalarKind::Int16, {7}, {-300, 7});
+  expectExceptionsRoundTrip<uint16_t>(ScalarKind::UInt16, {1}, {60'000, 1});
+  expectExceptionsRoundTrip<int32_t>(ScalarKind::Int32, {3}, {3, -70'000});
+  expectExceptionsRoundTrip<uint32_t>(
+      ScalarKind::UInt32, {2}, {4'000'000'000, 2});
+  expectExceptionsRoundTrip<int64_t>(
+      ScalarKind::Int64, {9}, {-(int64_t{1} << 40), 9});
+  expectExceptionsRoundTrip<uint64_t>(
+      ScalarKind::UInt64, {4}, {4, uint64_t{1} << 63});
+  expectExceptionsRoundTrip<std::string_view>(
+      ScalarKind::Binary, {"b"}, {std::string_view{"\0\1", 2}, "b"});
+}
+
+TEST_F(StreamDataWriterSharedDictionaryTest, flagCountMismatchThrows) {
+  const auto stream =
+      contentStream<int32_t>(/*offset=*/0, ScalarKind::Int32, {1, 2});
+  const std::array<bool, 1> inDictionary{false};
+  NIMBLE_ASSERT_THROW(
+      write({stream.get()}, {{0, {.inDictionary = inDictionary}}}),
+      "Shared dictionary in-dictionary flags must cover every row.");
+}
+
 TEST_F(StreamDataWriterSharedDictionaryTest, unsupportedKindThrows) {
   const std::vector<uint32_t> indices{0};
   {
     const auto stream =
         contentStream<float>(/*offset=*/0, ScalarKind::Float, {1.5});
     NIMBLE_ASSERT_USER_THROW(
-        write({stream.get()}, {{0, indices}}),
+        write({stream.get()}, {{0, {.indices = indices}}}),
         "A shared dictionary holds integers or strings, not");
   }
   {
     const auto stream =
         contentStream<double>(/*offset=*/0, ScalarKind::Double, {1.5});
     NIMBLE_ASSERT_USER_THROW(
-        write({stream.get()}, {{0, indices}}),
+        write({stream.get()}, {{0, {.indices = indices}}}),
         "A shared dictionary holds integers or strings, not");
   }
   {
     const auto stream =
         contentStream<bool>(/*offset=*/0, ScalarKind::Bool, {true});
     NIMBLE_ASSERT_USER_THROW(
-        write({stream.get()}, {{0, indices}}),
+        write({stream.get()}, {{0, {.indices = indices}}}),
         "A shared dictionary holds integers or strings, not");
   }
 }
@@ -1738,8 +1840,8 @@ TEST_F(StreamDataWriterSharedDictionaryTest, indexCountMismatchThrows) {
       contentStream<int32_t>(/*offset=*/0, ScalarKind::Int32, {1, 2});
   const std::vector<uint32_t> indices{0};
   NIMBLE_ASSERT_THROW(
-      write({stream.get()}, {{0, indices}}),
-      "Shared dictionary index count differs from value count");
+      write({stream.get()}, {{0, {.indices = indices}}}),
+      "SharedDictionary index count differs from value count.");
 }
 
 TEST_F(StreamDataWriterSharedDictionaryTest, nullableStreamThrows) {
@@ -1751,7 +1853,7 @@ TEST_F(StreamDataWriterSharedDictionaryTest, nullableStreamThrows) {
   stream.mutableNonNulls().push_back(false);
   const std::vector<uint32_t> indices{0};
   NIMBLE_ASSERT_USER_THROW(
-      write({&stream}, {{0, indices}}),
+      write({&stream}, {{0, {.indices = indices}}}),
       "A shared dictionary stream may hold no nulls");
 }
 
