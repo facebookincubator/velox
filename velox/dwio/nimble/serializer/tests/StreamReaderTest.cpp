@@ -34,6 +34,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "velox/common/Casts.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/dwio/nimble/common/Buffer.h"
@@ -139,13 +140,16 @@ class StreamReaderTest : public ::testing::Test {
   std::string encodeSharedDictionaryChunk(
       const std::vector<uint32_t>& indices) {
     Buffer buffer{*pool_};
+    const ManualEncodingSelectionPolicyFactory factory{
+        {{EncodingType::Trivial, 1.0}}, std::nullopt};
+    // Every row is in the dictionary, so the encoding stores none of the
+    // values.
+    const std::vector<T> values(indices.size());
     const auto encoded = SharedDictionaryEncoding<T>::encode(
-        indices,
-        [](DataType dataType) {
-          const ManualEncodingSelectionPolicyFactory factory{
-              {{EncodingType::Trivial, 1.0}}, std::nullopt};
-          return factory.createPolicy(dataType);
-        },
+        velox::checkedPointerCast<EncodingSelectionPolicy<T>>(
+            factory.createPolicy(TypeTraits<T>::dataType)),
+        SharedDictionaryEncodingInput{.indices = indices},
+        values,
         buffer);
     ChunkedStreamWriter writer{buffer};
     std::string stream;

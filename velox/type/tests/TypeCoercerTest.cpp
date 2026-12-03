@@ -417,6 +417,12 @@ TEST(TypeCoercerTest, leastCommonSuperType) {
           ROW({"a", "bb", ""}, INTEGER()), ROW({"a", "b", "c"}, SMALLINT())),
       ROW({"a", "", ""}, INTEGER()));
 
+  // Neither widens to the other; both widen to DOUBLE.
+  VELOX_ASSERT_EQ_TYPES(
+      TypeCoercer::defaults().leastCommonSuperType(BIGINT(), REAL()), DOUBLE());
+  VELOX_ASSERT_EQ_TYPES(
+      TypeCoercer::defaults().leastCommonSuperType(REAL(), BIGINT()), DOUBLE());
+
   ASSERT_TRUE(
       TypeCoercer::defaults().leastCommonSuperType(VARCHAR(), TINYINT()) ==
       nullptr);
@@ -436,6 +442,45 @@ TEST(TypeCoercerTest, leastCommonSuperType) {
   ASSERT_TRUE(
       TypeCoercer::defaults().leastCommonSuperType(
           MAP(INTEGER(), REAL()), ROW({INTEGER(), REAL()})) == nullptr);
+}
+
+TEST(TypeCoercerTest, nonWidening) {
+  const TypeCoercer coercer({
+      {INTEGER(), BIGINT(), 1},
+      {INTEGER(), DOUBLE(), 2},
+      {INTEGER(), VARCHAR(), 3, /*widening=*/false},
+      {BIGINT(), DOUBLE(), 1},
+      {BIGINT(), INTEGER(), 2, /*widening=*/false},
+      {VARCHAR(), BIGINT(), 1},
+      {VARCHAR(), DOUBLE(), 2},
+  });
+
+  // A non-widening rule casts to a known type.
+  ASSERT_EQ(coercer.coerce(INTEGER(), VARCHAR())->cost, 3);
+  ASSERT_EQ(coercer.coerce(BIGINT(), INTEGER())->cost, 2);
+
+  // Unifying ignores it, in either order.
+  VELOX_ASSERT_EQ_TYPES(
+      coercer.leastCommonSuperType(INTEGER(), BIGINT()), BIGINT());
+  VELOX_ASSERT_EQ_TYPES(
+      coercer.leastCommonSuperType(BIGINT(), INTEGER()), BIGINT());
+
+  // Neither widens to the other, so they unify to the cheapest type both
+  // widen to.
+  VELOX_ASSERT_EQ_TYPES(
+      coercer.leastCommonSuperType(INTEGER(), VARCHAR()), BIGINT());
+  VELOX_ASSERT_EQ_TYPES(
+      coercer.leastCommonSuperType(VARCHAR(), INTEGER()), BIGINT());
+}
+
+TEST(TypeCoercerTest, leastCommonSuperTypeTie) {
+  const TypeCoercer coercer({
+      {BOOLEAN(), BIGINT(), 1},
+      {BOOLEAN(), DOUBLE(), 2},
+      {VARCHAR(), DOUBLE(), 1},
+      {VARCHAR(), BIGINT(), 2},
+  });
+  ASSERT_EQ(coercer.leastCommonSuperType(BOOLEAN(), VARCHAR()), nullptr);
 }
 
 TEST(TypeCoercerTest, customType) {

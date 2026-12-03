@@ -38,6 +38,7 @@
 #include "velox/dwio/nimble/common/DataTypeDispatch.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/Types.h"
+#include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/encodings/DictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/NullableEncoding.h"
@@ -503,8 +504,21 @@ class ExternalDictionaryResolver {
 };
 
 /// The layout for a shared dictionary encoding is an encoding prefix followed
-/// by encoded indices. The value stream's catalog binding supplies the
-/// alphabet.
+/// by its children, the nested encodings. A row whose value the dictionary
+/// holds stores an index into it. A row whose value the dictionary lacks, a
+/// miss, stores the value itself, an exception. A dictionary misses values
+/// when it is pruned to keep only some of a column's values. The children:
+///   varint size + indices: a Uint32 encoding of one index per row in the
+///                 dictionary. Size 0 when every row is a miss.
+///   varint size + inDictionary: a Bool encoding of one flag per row, true
+///                 for a row in the dictionary. Size 0 when no row is a miss.
+///   exceptions:   the rest, an encoding of the stream's physical type (e.g.
+///                 Uint32 for Int32) holding one value per miss. Empty when
+///                 no row is a miss.
+/// E.g. the Int32 rows [40, 5, 7, 40] against the dictionary [7, 40] store
+/// indices [1, 0, 1], inDictionary [true, false, true, true] and exceptions
+/// [5]. Without misses, the rows [40, 7] store only indices [1, 0]. The
+/// value stream's catalog binding supplies the alphabet.
 template <typename T>
 class SharedDictionaryEncoding
     : public TypedEncoding<T, typename TypeTraits<T>::physicalType> {
@@ -526,13 +540,9 @@ class SharedDictionaryEncoding
   SharedDictionaryEncoding(SharedDictionaryEncoding&&) = delete;
   SharedDictionaryEncoding& operator=(SharedDictionaryEncoding&&) = delete;
 
-  void reset() final {
-    indicesEncoding_->reset();
-  }
+  void reset() final;
 
-  void skip(uint32_t rowCount) final {
-    indicesEncoding_->skip(rowCount);
-  }
+  void skip(uint32_t rowCount) final;
 
   void materialize(uint32_t rowCount, void* buffer) final;
 
@@ -540,6 +550,11 @@ class SharedDictionaryEncoding
   void readWithVisitor(V& visitor, ReadWithVisitorParams& params);
 
   void materializeIndices(uint32_t rowCount, uint32_t* buffer) override {
+    if (inDictionaryEncoding_ != nullptr) {
+      NIMBLE_NOT_IMPLEMENTED(
+          "Materializing the indices of a shared dictionary encoding with "
+          "exceptions is not supported: an exception has no index.");
+    }
     indicesEncoding_->materialize(rowCount, buffer);
   }
 
@@ -553,9 +568,32 @@ class SharedDictionaryEncoding
     return alphabet_->entryCount();
   }
 
+  /// Encodes `values` in the layout the class comment describes, with the
+  /// dictionary input of `selection.sharedDictionaryInput()`: the index of
+  /// each value in the dictionary, and with misses, the in-dictionary flag of
+  /// each value. The values the dictionary misses become the exceptions. E.g.
+  /// the values [40, 5, 7, 40] against the dictionary [7, 40] pass indices
+  /// [1, 0, 1] and inDictionary [true, false, true, true], and the exceptions
+  /// are [5]. The children are encoded through `selection.encodeNested()`:
+  /// Indices (Uint32), InDictionary (Bool) and Exceptions (the physical type).
   static std::string_view encode(
-      std::span<const uint32_t> indices,
-      const EncodingSelectionPolicyCreator& nestedPolicyCreator,
+      EncodingSelection<physicalType>& selection,
+      std::span<const physicalType> values,
+      Buffer& buffer,
+      const Encoding::Options& options = {});
+
+  /// Encodes `values` as SharedDictionary with the writer's dictionary input,
+  /// without selecting an encoding for this stream. `policy` selects the
+  /// children's encodings: Indices (Uint32), InDictionary (Bool) and
+  /// Exceptions (the physical type).
+  ///
+  /// Why this exists: some writers decide the encoding by configuration, not
+  /// by encoding selection. E.g. the serde encodes every stream it was given a
+  /// shared dictionary for as SharedDictionary, so it has nothing to select.
+  static std::string_view encode(
+      std::unique_ptr<EncodingSelectionPolicy<T>>&& policy,
+      SharedDictionaryEncodingInput input,
+      std::span<const T> values,
       Buffer& buffer,
       const Encoding::Options& options = {});
 
@@ -576,12 +614,6 @@ class SharedDictionaryEncoding
   std::string debugString(int offset) const final;
 
  private:
-  static std::string_view encodeIndices(
-      std::span<const uint32_t> indices,
-      const EncodingSelectionPolicyCreator& nestedPolicyCreator,
-      Buffer& buffer,
-      const Encoding::Options& options = {});
-
   static std::string_view encodeMaterializedDictionarySlice(
       const SharedDictionaryAlphabet& alphabet,
       std::string_view encodedIndices,
@@ -606,9 +638,40 @@ class SharedDictionaryEncoding
     return indicesBuffer_->asMutable<uint32_t>();
   }
 
+  // Rows indicesEncoding_ holds: one per in-dictionary row.
+  uint32_t indicesRowCount() const {
+    return indicesEncoding_ == nullptr ? 0 : indicesEncoding_->rowCount();
+  }
+
+  // Reads the next 'numIndices' indices and writes the alphabet entries they
+  // select to 'output'.
+  void materializeDictionaryValues(uint32_t numIndices, physicalType* output);
+
+  // Checks the indices of one read against the alphabet size, so corrupt
+  // indices fail instead of reading past the alphabet.
+  void checkIndices(std::span<const uint32_t> indices) const;
+
+  // Reads the in-dictionary flags of the next 'rowCount' rows into
+  // inDictionaryBuffer_ and reserves the index and exception rows they
+  // consume. Returns how many of the rows are in the dictionary.
+  uint32_t loadInDictionaryStream(uint32_t rowCount);
+
   std::shared_ptr<const SharedDictionaryAlphabet> alphabet_;
+  // Null when every row is a miss.
   std::unique_ptr<Encoding> indicesEncoding_;
+  // Flags the rows in the dictionary. Null when no row is a miss.
+  std::unique_ptr<Encoding> inDictionaryEncoding_;
+  // Holds the values of the misses. Null when no row is a miss.
+  std::unique_ptr<Encoding> exceptionsEncoding_;
   velox::BufferPtr indicesBuffer_;
+  Vector<bool> inDictionaryBuffer_;
+  // The exceptions of one read, in row order.
+  Vector<physicalType> exceptionsBuffer_;
+  // Rows read from indicesEncoding_ and exceptionsEncoding_. Reads check
+  // them against those encodings' row counts, so corrupt in-dictionary flags
+  // fail instead of reading past either encoding.
+  uint32_t indicesRowsRead_{0};
+  uint32_t exceptionsRowsRead_{0};
 };
 
 template <typename T>
@@ -617,47 +680,196 @@ SharedDictionaryEncoding<T>::SharedDictionaryEncoding(
     std::string_view data,
     std::function<void*(uint32_t)> stringBufferFactory,
     const Encoding::Options& options)
-    : TypedEncoding<T, physicalType>{pool, data, options} {
+    : TypedEncoding<T, physicalType>{pool, data, options},
+      alphabet_{options.sharedDictionaryAlphabet},
+      inDictionaryBuffer_{&pool},
+      exceptionsBuffer_{&pool} {
   static_assert(isSharedDictionaryType<T>());
   NIMBLE_CHECK_NOT_NULL(
-      options.sharedDictionaryAlphabet,
-      "Shared dictionary encoding requires an alphabet.");
-
-  const char* pos = data.data() + this->dataOffset();
-  const auto indicesOffset = static_cast<size_t>(pos - data.data());
-  NIMBLE_CHECK_LT(
-      indicesOffset,
-      data.size(),
-      "Shared dictionary encoding is missing its indices.");
-  alphabet_ = options.sharedDictionaryAlphabet;
-  NIMBLE_CHECK_NOT_NULL(alphabet_);
+      alphabet_, "Shared dictionary encoding requires an alphabet.");
   NIMBLE_CHECK_EQ(
       alphabet_->dataType(),
       TypeTraits<T>::dataType,
       "Shared dictionary alphabet has unexpected type.");
 
-  indicesEncoding_ = EncodingFactory().create(
-      *this->pool_,
-      {pos, data.size() - indicesOffset},
-      std::move(stringBufferFactory),
-      options);
-  NIMBLE_CHECK_EQ(
-      indicesEncoding_->dataType(),
+  // The children follow the prefix:
+  //   varint indicesSize | indices
+  //   varint inDictionarySize | inDictionary
+  //   exceptions
+  std::string_view body = data.substr(this->dataOffset());
+  const auto indicesData = encoding::readLengthPrefixedBytes(body);
+  const auto inDictionaryData = encoding::readLengthPrefixedBytes(body);
+  // The exceptions run to the end of 'data'.
+  const auto exceptionsData = body;
+  NIMBLE_CHECK_FILE_EQ(
+      inDictionaryData.empty(),
+      exceptionsData.empty(),
+      "Shared dictionary stores in-dictionary flags exactly when it stores "
+      "exceptions.");
+
+  // Creates the child stored in 'childData' and checks its data type. Returns
+  // null when the stream omits the child.
+  const auto createChild =
+      [&](std::string_view childData,
+          DataType dataType,
+          std::string_view typeMismatchMessage) -> std::unique_ptr<Encoding> {
+    if (childData.empty()) {
+      return nullptr;
+    }
+    auto child = EncodingFactory().create(
+        *this->pool_, childData, stringBufferFactory, options);
+    NIMBLE_CHECK_FILE_EQ(
+        child->dataType(), dataType, "{}", typeMismatchMessage);
+    return child;
+  };
+  indicesEncoding_ = createChild(
+      indicesData,
       DataType::Uint32,
       "Shared dictionary indices have unexpected type.");
-  NIMBLE_CHECK_EQ(
-      indicesEncoding_->rowCount(),
+  inDictionaryEncoding_ = createChild(
+      inDictionaryData,
+      DataType::Bool,
+      "Shared dictionary in-dictionary flags have unexpected type.");
+  exceptionsEncoding_ = createChild(
+      exceptionsData,
+      TypeTraits<physicalType>::dataType,
+      "Shared dictionary exceptions have unexpected type.");
+
+  // Without exceptions, every row is in the dictionary, so the indices must be
+  // stored.
+  NIMBLE_CHECK_FILE(
+      indicesEncoding_ != nullptr || exceptionsEncoding_ != nullptr,
+      "Shared dictionary encoding is missing its indices.");
+  if (inDictionaryEncoding_ != nullptr) {
+    NIMBLE_CHECK_FILE_EQ(
+        inDictionaryEncoding_->rowCount(),
+        this->rowCount(),
+        "Shared dictionary in-dictionary flag count differs from row count.");
+  }
+  const uint32_t numExceptions =
+      exceptionsEncoding_ == nullptr ? 0 : exceptionsEncoding_->rowCount();
+  NIMBLE_CHECK_FILE_EQ(
+      uint64_t{indicesRowCount()} + numExceptions,
       this->rowCount(),
-      "Shared dictionary index count differs from row count.");
+      "Shared dictionary index and exception counts differ from row count.");
+}
+
+template <typename T>
+void SharedDictionaryEncoding<T>::reset() {
+  if (indicesEncoding_ != nullptr) {
+    indicesEncoding_->reset();
+  }
+  if (inDictionaryEncoding_ != nullptr) {
+    inDictionaryEncoding_->reset();
+    exceptionsEncoding_->reset();
+  }
+  indicesRowsRead_ = 0;
+  exceptionsRowsRead_ = 0;
+}
+
+template <typename T>
+uint32_t SharedDictionaryEncoding<T>::loadInDictionaryStream(
+    uint32_t rowCount) {
+  inDictionaryBuffer_.resize(rowCount);
+  inDictionaryEncoding_->materialize(rowCount, inDictionaryBuffer_.data());
+  const auto numInDictionary = static_cast<uint32_t>(
+      std::count(inDictionaryBuffer_.begin(), inDictionaryBuffer_.end(), true));
+  const auto numExceptions = rowCount - numInDictionary;
+
+  // Checked before the nested reads: those trust their row counts.
+  NIMBLE_CHECK_FILE_LE(
+      uint64_t{indicesRowsRead_} + numInDictionary,
+      indicesRowCount(),
+      "Shared dictionary in-dictionary flags exceed the index count.");
+  NIMBLE_CHECK_FILE_LE(
+      uint64_t{exceptionsRowsRead_} + numExceptions,
+      exceptionsEncoding_->rowCount(),
+      "Shared dictionary in-dictionary flags exceed the exception count.");
+  indicesRowsRead_ += numInDictionary;
+  exceptionsRowsRead_ += numExceptions;
+  return numInDictionary;
+}
+
+template <typename T>
+void SharedDictionaryEncoding<T>::skip(uint32_t rowCount) {
+  if (inDictionaryEncoding_ == nullptr) {
+    indicesEncoding_->skip(rowCount);
+    return;
+  }
+  const auto numInDictionary = loadInDictionaryStream(rowCount);
+  const auto numExceptions = rowCount - numInDictionary;
+  if (numInDictionary > 0) {
+    indicesEncoding_->skip(numInDictionary);
+  }
+  if (numExceptions > 0) {
+    exceptionsEncoding_->skip(numExceptions);
+  }
+}
+
+template <typename T>
+void SharedDictionaryEncoding<T>::checkIndices(
+    std::span<const uint32_t> indices) const {
+  if (indices.empty()) {
+    return;
+  }
+  const auto maxIndex = *std::max_element(indices.begin(), indices.end());
+  NIMBLE_CHECK_FILE_LT(
+      maxIndex,
+      alphabet_->entryCount(),
+      "Shared dictionary index exceeds alphabet size.");
+}
+
+template <typename T>
+void SharedDictionaryEncoding<T>::materializeDictionaryValues(
+    uint32_t numIndices,
+    physicalType* output) {
+  auto* indices = ensureIndexBuffer(numIndices);
+  indicesEncoding_->materialize(numIndices, indices);
+  const std::span<const uint32_t> indicesSpan{indices, numIndices};
+  checkIndices(indicesSpan);
+  alphabet_->template materialize<T>(indicesSpan, output);
 }
 
 template <typename T>
 void SharedDictionaryEncoding<T>::materialize(uint32_t rowCount, void* buffer) {
-  auto* indices = ensureIndexBuffer(rowCount);
-  indicesEncoding_->materialize(rowCount, indices);
-  alphabet_->template materialize<T>(
-      std::span<const uint32_t>{indices, rowCount},
-      static_cast<physicalType*>(buffer));
+  auto* output = static_cast<physicalType*>(buffer);
+  if (inDictionaryEncoding_ == nullptr) {
+    materializeDictionaryValues(rowCount, output);
+    return;
+  }
+
+  const auto numInDictionary = loadInDictionaryStream(rowCount);
+  const auto numExceptions = rowCount - numInDictionary;
+  const auto* inDictionary = inDictionaryBuffer_.data();
+
+  // The first pass writes the dictionary values to their rows. It reads them
+  // packed into the front of 'output', then moves each to its row, starting
+  // from the last. A value's row is never before its packed position, so no
+  // value is overwritten before it moves.
+  if (numInDictionary > 0) {
+    materializeDictionaryValues(numInDictionary, output);
+    uint32_t numValuesLeft{numInDictionary};
+    for (uint32_t row = rowCount; numValuesLeft > 0;) {
+      --row;
+      if (inDictionary[row]) {
+        output[row] = output[--numValuesLeft];
+      }
+    }
+  }
+
+  // The second pass writes the exceptions to the other rows.
+  if (numExceptions > 0) {
+    exceptionsBuffer_.resize(numExceptions);
+    // String exceptions point into buffers from the stringBufferFactory, which
+    // outlive this read.
+    exceptionsEncoding_->materialize(numExceptions, exceptionsBuffer_.data());
+    uint32_t nextException{0};
+    for (uint32_t row = 0; row < rowCount; ++row) {
+      if (!inDictionary[row]) {
+        output[row] = exceptionsBuffer_[nextException++];
+      }
+    }
+  }
 }
 
 template <typename T>
@@ -665,6 +877,20 @@ template <typename V>
 void SharedDictionaryEncoding<T>::readWithVisitor(
     V& visitor,
     ReadWithVisitorParams& params) {
+  if (inDictionaryEncoding_ != nullptr) {
+    // Rows interleave dictionary values and exceptions, so each row is
+    // decoded on its own, as MainlyConstant does on its slow path.
+    detail::readWithVisitorSlow(
+        visitor,
+        params,
+        [&](auto numRows) { skip(numRows); },
+        [&] {
+          physicalType value;
+          materialize(1, &value);
+          return value;
+        });
+    return;
+  }
   if constexpr (sizeof(T) < sizeof(uint32_t)) {
     // Nested index decoders may use the reader values buffer before the hook
     // copies indices out, so it must fit uint32_t indices rather than T values.
@@ -689,44 +915,140 @@ void SharedDictionaryEncoding<T>::readWithVisitor(
   indicesVisitor.setRowIndex(startRowIndex);
   callReadWithVisitor(*indicesEncoding_, indicesVisitor, params);
   detail::readWithVisitorSlow(visitor, params, nullptr, [&] {
-    return alphabet_->template physicalValueAt<T>(
-        indices[visitor.rowIndex() - startRowIndex]);
+    const auto index = indices[visitor.rowIndex() - startRowIndex];
+    NIMBLE_CHECK_FILE_LT(
+        index,
+        alphabet_->entryCount(),
+        "Shared dictionary index exceeds alphabet size.");
+    return alphabet_->template physicalValueAt<T>(index);
   });
 }
 
 template <typename T>
 std::string_view SharedDictionaryEncoding<T>::encode(
-    std::span<const uint32_t> indices,
-    const EncodingSelectionPolicyCreator& nestedPolicyCreator,
+    EncodingSelection<physicalType>& selection,
+    std::span<const physicalType> values,
     Buffer& buffer,
     const Encoding::Options& options) {
   static_assert(isSharedDictionaryType<T>());
+  const auto& sharedDictionaryInput = selection.sharedDictionaryInput();
+  NIMBLE_CHECK(
+      sharedDictionaryInput.has_value(),
+      "SharedDictionary encoding requires writer-provided dictionary "
+      "indices.");
+  const auto indices = sharedDictionaryInput->indices;
+  const auto inDictionary = sharedDictionaryInput->inDictionary;
+  NIMBLE_CHECK_LE(
+      values.size(),
+      kMaxSharedDictionarySize,
+      "Shared dictionary row count exceeds maximum.");
+  // The values the dictionary misses, in row order.
+  Vector<physicalType> exceptions{&buffer.getMemoryPool()};
+  if (inDictionary.empty()) {
+    NIMBLE_CHECK_EQ(
+        indices.size(),
+        values.size(),
+        "SharedDictionary index count differs from value count.");
+  } else {
+    NIMBLE_CHECK_EQ(
+        inDictionary.size(),
+        values.size(),
+        "Shared dictionary in-dictionary flags must cover every row.");
+    NIMBLE_CHECK_EQ(
+        static_cast<size_t>(
+            std::count(inDictionary.begin(), inDictionary.end(), true)),
+        indices.size(),
+        "Shared dictionary in-dictionary flags must match the index count.");
+    for (size_t i = 0; i < values.size(); ++i) {
+      if (!inDictionary[i]) {
+        exceptions.push_back(values[i]);
+      }
+    }
+    // The decoder expects flags exactly when there are exceptions.
+    NIMBLE_CHECK_GT(
+        exceptions.size(),
+        0,
+        "Shared dictionary in-dictionary flags must flag a miss.");
+  }
 
   ScopedEncodingBuffer scopedBuffer{
       &buffer.getMemoryPool(), options.encodingBufferPool};
-  const auto encodedIndices =
-      encodeIndices(indices, nestedPolicyCreator, scopedBuffer.get(), options);
+  // Indices are written unless every row is a miss, so a stream without
+  // misses has them even when it has no rows.
+  const auto encodedIndices = indices.empty() && !exceptions.empty()
+      ? std::string_view{}
+      : selection.template encodeNested<uint32_t>(
+            EncodingIdentifiers::SharedDictionary::Indices,
+            indices,
+            scopedBuffer.get(),
+            options);
+  const auto encodedInDictionary = inDictionary.empty()
+      ? std::string_view{}
+      : selection.template encodeNested<bool>(
+            EncodingIdentifiers::SharedDictionary::InDictionary,
+            inDictionary,
+            scopedBuffer.get(),
+            options);
+  const auto encodedExceptions = exceptions.empty()
+      ? std::string_view{}
+      : selection.template encodeNested<physicalType>(
+            EncodingIdentifiers::SharedDictionary::Exceptions,
+            std::span<const physicalType>{exceptions.data(), exceptions.size()},
+            scopedBuffer.get(),
+            options);
+  NIMBLE_CHECK_LE(
+      encodedIndices.size(),
+      std::numeric_limits<uint32_t>::max(),
+      "Shared dictionary index encoding exceeds maximum size.");
+  NIMBLE_CHECK_LE(
+      encodedInDictionary.size(),
+      std::numeric_limits<uint32_t>::max(),
+      "Shared dictionary in-dictionary encoding exceeds maximum size.");
 
-  const auto rowCount = static_cast<uint32_t>(indices.size());
+  const auto encodedRowCount = static_cast<uint32_t>(values.size());
   const uint64_t encodingSize =
-      static_cast<uint64_t>(
-          Encoding::serializePrefixSize(rowCount, options.useVarintRowCount)) +
-      encodedIndices.size();
+      uint64_t{Encoding::serializePrefixSize(
+          encodedRowCount, options.useVarintRowCount)} +
+      varint::varintSize(static_cast<uint32_t>(encodedIndices.size())) +
+      encodedIndices.size() +
+      varint::varintSize(static_cast<uint32_t>(encodedInDictionary.size())) +
+      encodedInDictionary.size() + encodedExceptions.size();
   char* reserved = buffer.reserve(encodingSize);
   char* pos = reserved;
   Encoding::serializePrefix(
       EncodingType::SharedDictionary,
       TypeTraits<T>::dataType,
-      rowCount,
+      encodedRowCount,
       options.useVarintRowCount,
       pos);
-  encoding::writeBytes(encodedIndices, pos);
+  encoding::writeVarintString(encodedIndices, pos);
+  encoding::writeVarintString(encodedInDictionary, pos);
+  encoding::writeBytes(encodedExceptions, pos);
   NIMBLE_CHECK_EQ(
       static_cast<uint64_t>(pos - reserved),
       encodingSize,
       "Encoding size mismatch.");
-
   return {reserved, encodingSize};
+}
+
+template <typename T>
+std::string_view SharedDictionaryEncoding<T>::encode(
+    std::unique_ptr<EncodingSelectionPolicy<T>>&& policy,
+    SharedDictionaryEncodingInput input,
+    std::span<const T> values,
+    Buffer& buffer,
+    const Encoding::Options& options) {
+  // Shared dictionary types store their values unchanged in the physical type.
+  const std::span<const physicalType> physicalValues{
+      reinterpret_cast<const physicalType*>(values.data()), values.size()};
+  // Statistics::create() only keeps the values; nothing is computed here.
+  EncodingSelection<physicalType> selection{
+      EncodingSelectionResult{
+          .encodingType = EncodingType::SharedDictionary,
+          .sharedDictionaryInput = input},
+      Statistics<physicalType>::create(physicalValues),
+      std::move(policy)};
+  return encode(selection, physicalValues, buffer, options);
 }
 
 template <typename T>
@@ -758,30 +1080,6 @@ std::string_view SharedDictionaryEncoding<T>::encodeNullable(
 }
 
 template <typename T>
-std::string_view SharedDictionaryEncoding<T>::encodeIndices(
-    std::span<const uint32_t> indices,
-    const EncodingSelectionPolicyCreator& nestedPolicyCreator,
-    Buffer& buffer,
-    const Encoding::Options& options) {
-  static_assert(isSharedDictionaryType<T>());
-  NIMBLE_CHECK_LE(
-      indices.size(),
-      kMaxSharedDictionarySize,
-      "Shared dictionary index count exceeds maximum.");
-  NIMBLE_CHECK_NOT_NULL(
-      nestedPolicyCreator,
-      "Shared dictionary encoding requires nested policy creator.");
-  auto policy = nestedPolicyCreator(DataType::Uint32);
-  NIMBLE_CHECK_NOT_NULL(policy);
-  return EncodingFactory::encode<uint32_t>(
-      std::unique_ptr<EncodingSelectionPolicy<uint32_t>>(
-          static_cast<EncodingSelectionPolicy<uint32_t>*>(policy.release())),
-      indices,
-      buffer,
-      options);
-}
-
-template <typename T>
 std::string_view SharedDictionaryEncoding<T>::slice(
     std::string_view encoded,
     uint32_t offset,
@@ -797,14 +1095,15 @@ std::string_view SharedDictionaryEncoding<T>::slice(
   NIMBLE_CHECK_NOT_NULL(
       options.sharedDictionaryAlphabet,
       "Shared dictionary slicing requires an alphabet.");
-  const char* pos = encoded.data() +
-      EncodingPrefix::prefixSize(encoded, options.useVarintRowCount);
-  const auto indicesOffset = static_cast<size_t>(pos - encoded.data());
-  NIMBLE_CHECK_LT(
-      indicesOffset,
-      encoded.size(),
-      "Shared dictionary encoding is missing its indices.");
-  const std::string_view encodedIndices{pos, encoded.size() - indicesOffset};
+  std::string_view body = encoded.substr(
+      EncodingPrefix::prefixSize(encoded, options.useVarintRowCount));
+  const auto encodedIndices = encoding::readLengthPrefixedBytes(body);
+  const auto encodedInDictionary = encoding::readLengthPrefixedBytes(body);
+  if (!encodedInDictionary.empty()) {
+    NIMBLE_NOT_IMPLEMENTED(
+        "Slicing a shared dictionary encoding with exceptions is not "
+        "supported yet.");
+  }
 
   const auto alphabet = options.sharedDictionaryAlphabet;
   NIMBLE_CHECK_NOT_NULL(alphabet);
@@ -957,13 +1256,28 @@ std::string_view SharedDictionaryEncoding<T>::encodeMaterializedDictionarySlice(
 
 template <typename T>
 std::string SharedDictionaryEncoding<T>::debugString(int offset) const {
+  if (inDictionaryEncoding_ == nullptr) {
+    return fmt::format(
+        "{}\n{}entries={}\n{}indices child:\n{}",
+        Encoding::debugString(offset),
+        std::string(offset + 2, ' '),
+        dictionarySize(),
+        std::string(offset, ' '),
+        indicesEncoding_->debugString(offset + 2));
+  }
   return fmt::format(
-      "{}\n{}entries={}\n{}indices child:\n{}",
+      "{}\n{}entries={}\n{}inDictionary child:\n{}\n{}indices child:\n{}\n{}"
+      "exceptions child:\n{}",
       Encoding::debugString(offset),
       std::string(offset + 2, ' '),
       dictionarySize(),
       std::string(offset, ' '),
-      indicesEncoding_->debugString(offset + 2));
+      inDictionaryEncoding_->debugString(offset + 2),
+      std::string(offset, ' '),
+      indicesEncoding_ == nullptr ? std::string(offset + 2, ' ') + "none"
+                                  : indicesEncoding_->debugString(offset + 2),
+      std::string(offset, ' '),
+      exceptionsEncoding_->debugString(offset + 2));
 }
 
 } // namespace facebook::nimble

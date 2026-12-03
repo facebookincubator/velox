@@ -13,6 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/exec/tests/utils/AssertQueryBuilder.h"
+#include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 namespace facebook::velox::functions::sparksql::test {
@@ -102,6 +104,24 @@ TEST_F(RandTest, withSeed) {
   // Same seed but different partition index cannot produce absolutely same
   // result.
   assertNotEqualVectors(batchResult1, batchResult2);
+}
+
+// In a task with a unique id, each driver seeds from its own partition id.
+TEST_F(RandTest, drivers) {
+  std::vector<double> expected;
+  for (int32_t partitionId = 4; partitionId < 8; ++partitionId) {
+    expected.push_back(rand(42, partitionId).value());
+  }
+  const auto plan = exec::test::PlanBuilder(pool())
+                        .values(
+                            {makeRowVector({makeFlatVector<int32_t>({0})})},
+                            /*parallelizable=*/true)
+                        .project({"rand(42::INTEGER)"})
+                        .planNode();
+  exec::test::AssertQueryBuilder(plan)
+      .maxDrivers(4)
+      .taskUniqueId(1)
+      .assertResults(makeRowVector({makeFlatVector<double>(expected)}));
 }
 
 TEST_F(RandTest, withoutSeed) {

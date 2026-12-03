@@ -393,31 +393,8 @@ std::string_view EncodingFactory::encode(
     }
     case EncodingType::SharedDictionary: {
       if constexpr (isSharedDictionaryType<T>()) {
-        const auto& sharedDictionaryInput = selection.sharedDictionaryInput();
-        NIMBLE_CHECK(
-            sharedDictionaryInput.has_value(),
-            "SharedDictionary encoding requires writer-provided dictionary "
-            "indices.");
-        NIMBLE_CHECK_EQ(
-            sharedDictionaryInput->indices.size(),
-            castedValues.size(),
-            "SharedDictionary index count differs from value count.");
-        EncodingSelectionPolicyCreator nestedPolicyCreator =
-            [&selection](DataType nestedDataType)
-            -> std::unique_ptr<EncodingSelectionPolicyBase> {
-          NIMBLE_CHECK_EQ(
-              nestedDataType,
-              DataType::Uint32,
-              "SharedDictionary index stream must use Uint32.");
-          return selection.template createNestedPolicy<uint32_t>(
-              EncodingType::SharedDictionary,
-              EncodingIdentifiers::SharedDictionary::Indices);
-        };
         return SharedDictionaryEncoding<T>::encode(
-            sharedDictionaryInput->indices,
-            nestedPolicyCreator,
-            buffer,
-            options);
+            selection, castedValues, buffer, options);
       }
       NIMBLE_INCOMPATIBLE_ENCODING(
           "SharedDictionary encoding only supports integer or string data "
