@@ -148,6 +148,28 @@ TEST_F(PlanConsistencyCheckerTest, project) {
   }
 }
 
+TEST_F(PlanConsistencyCheckerTest, parallelProject) {
+  auto valuesNode =
+      std::make_shared<ValuesNode>(nextId(), std::vector<RowVectorPtr>{});
+  const auto makeParallelProject = [&](std::vector<std::string> names) {
+    return std::make_shared<ParallelProjectNode>(
+        nextId(),
+        std::move(names),
+        std::vector<std::vector<TypedExprPtr>>{{Lit(true)}, {Lit(1)}},
+        std::vector<std::string>{},
+        valuesNode);
+  };
+
+  ASSERT_NO_THROW(
+      PlanConsistencyChecker::check(makeParallelProject({"a", "b"})));
+  VELOX_ASSERT_THROW(
+      PlanConsistencyChecker::check(makeParallelProject({"", "b"})),
+      "Output column name cannot be empty");
+  VELOX_ASSERT_THROW(
+      PlanConsistencyChecker::check(makeParallelProject({"a", "a"})),
+      "Duplicate output column: a");
+}
+
 TEST_F(PlanConsistencyCheckerTest, aggregation) {
   auto valuesNode =
       std::make_shared<ValuesNode>(nextId(), std::vector<RowVectorPtr>{});

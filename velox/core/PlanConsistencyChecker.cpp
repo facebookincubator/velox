@@ -245,6 +245,9 @@ class Checker : public PlanNodeVisitor {
         checkInputs(expr, rowType);
       }
     }
+
+    verifyOutputNames(node);
+
     visitSources(&node, ctx);
   }
 
