@@ -55,6 +55,7 @@
 #include <nvtx3/nvtx3.hpp>
 
 #include <algorithm>
+#include <exception>
 #include <iterator>
 #include <optional>
 
@@ -86,11 +87,21 @@ vector_size_t filteredOutputNumRows(
 } // namespace
 
 void CudfHashJoinProbe::doClose() {
-  Operator::close();
+  // Wait for this probe's reads before releasing the state they read, even if
+  // Operator::close() throws.
+  std::exception_ptr closeError;
+  try {
+    Operator::close();
+  } catch (...) {
+    closeError = std::current_exception();
+  }
   readTracker_.waitForCompletion();
   filterEvaluator_.reset();
   scalars_.clear();
   tree_ = {};
+  if (closeError) {
+    std::rethrow_exception(closeError);
+  }
 }
 
 CudfHashJoinBuild::CudfHashJoinBuild(

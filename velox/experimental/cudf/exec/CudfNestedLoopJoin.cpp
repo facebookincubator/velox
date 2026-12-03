@@ -43,6 +43,8 @@
 #include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/stream_compaction.hpp>
 
+#include <exception>
+
 namespace facebook::velox::cudf_velox {
 
 namespace {
@@ -215,9 +217,15 @@ void CudfNestedLoopJoinProbe::initialize() {
 }
 
 void CudfNestedLoopJoinProbe::doClose() {
-  // Wait for this probe's reads before releasing the state they read.
+  // Wait for this probe's reads before releasing the state they read, even if
+  // Operator::close() throws.
+  std::exception_ptr closeError;
+  try {
+    Operator::close();
+  } catch (...) {
+    closeError = std::current_exception();
+  }
   readTracker_.waitForCompletion();
-  Operator::close();
   buildData_.reset();
   probeMatchedFlags_.reset();
   buildMatchedFlags_.reset();
@@ -225,6 +233,9 @@ void CudfNestedLoopJoinProbe::doClose() {
   scalars_.clear();
   tree_ = {};
   filterEvaluator_.reset();
+  if (closeError) {
+    std::rethrow_exception(closeError);
+  }
 }
 
 bool CudfNestedLoopJoinProbe::needsInput() const {
