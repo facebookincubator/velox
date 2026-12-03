@@ -1792,11 +1792,25 @@ RowVectorPtr MergeJoin::applyFilter(const RowVectorPtr& output) {
       if (!isRightJoin(joinType_)) {
         for (auto& projection : rightProjections_) {
           auto& target = output->childAt(projection.outputChannel);
+          if (target->isConstantEncoding()) {
+            target = BaseVector::wrapInDictionary(
+                allocateNulls(numRows, pool()),
+                allocateIndices(numRows, pool()),
+                numRows,
+                target);
+          }
           target->setNull(row, true);
         }
       } else {
         for (auto& projection : leftProjections_) {
           auto& target = output->childAt(projection.outputChannel);
+          if (target->isConstantEncoding()) {
+            target = BaseVector::wrapInDictionary(
+                allocateNulls(numRows, pool()),
+                allocateIndices(numRows, pool()),
+                numRows,
+                target);
+          }
           target->setNull(row, true);
         }
       }
