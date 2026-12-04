@@ -45,6 +45,7 @@ inline constexpr std::string_view kLocalReadBytes{"localReadBytes"};
 inline constexpr std::string_view kNumRamRead{"numRamRead"};
 inline constexpr std::string_view kRamReadBytes{"ramReadBytes"};
 inline constexpr std::string_view kReadGapBytes{"readGapBytes"};
+inline constexpr std::string_view kZeroCopySegmentBytes{"zeroCopySegmentBytes"};
 
 /// Adds IoStatistics counters and latency histograms to runtime stats.
 /// The optional prefix distinguishes data and metadata I/O.

@@ -287,6 +287,16 @@ class FileConfig {
       "read needs, instead of all of them when the file is opened.")
   static constexpr const char* kNimbleLazyFileStats = "nimble-lazy-file-stats";
 
+  VELOX_FILE_CONFIG(
+      kZeroCopyIOBufReadsSession,
+      zeroCopyIOBufReads,
+      "zero_copy_iobuf_reads",
+      bool,
+      false,
+      "Let DirectBufferedInput keep the IOBufs a file returns instead of "
+      "copying them into pool memory. Applies only to files whose IOBuf reads "
+      "are zero-copy, such as Warm Storage.")
+
   // --- VELOX_FILE_CONFIG_PROPERTY properties ---
 
   VELOX_FILE_CONFIG_PROPERTY(

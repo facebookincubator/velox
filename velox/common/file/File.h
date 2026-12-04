@@ -146,6 +146,12 @@ class ReadFile {
     return false;
   }
 
+  // Returns true if the IOBuf overload of preadv() hands out the storage
+  // layer's own buffers instead of copying the bytes into new ones.
+  virtual bool hasZeroCopyIOBufReads() const {
+    return false;
+  }
+
   /// Like preadv but may execute asynchronously and returns the read size or
   /// exception via SemiFuture. Use hasPreadvAsync() to check if the
   /// implementation is in fact asynchronous.

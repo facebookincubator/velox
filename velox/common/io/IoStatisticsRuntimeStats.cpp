@@ -145,6 +145,11 @@ void addIoStatsToRuntimeStats(
       key(kReadGapBytes),
       RuntimeCounter::Unit::kBytes,
       runtimeStats);
+  addIoStatsMetric(
+      ioStats.zeroCopySegmentBytes(),
+      key(kZeroCopySegmentBytes),
+      RuntimeCounter::Unit::kBytes,
+      runtimeStats);
 }
 
 } // namespace facebook::velox::io
