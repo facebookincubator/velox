@@ -7472,6 +7472,14 @@ TEST_F(DateTimeFunctionsTest, atTimezoneTimeWithTimezoneTest) {
   EXPECT_THROW(
       at_timezone(makeTimeWithTz("12:00:00+00:00"), "America/Los_Angeles"),
       VeloxUserError);
+
+  // Test 13: A second sign in the offset should throw.
+  VELOX_ASSERT_THROW(
+      at_timezone(makeTimeWithTz("12:00:00+00:00"), "+-5:00"),
+      "Invalid timezone offset: failed to parse hours");
+  VELOX_ASSERT_THROW(
+      at_timezone(makeTimeWithTz("12:00:00+00:00"), "+05:-5"),
+      "Invalid timezone offset: failed to parse minutes after ':'");
 }
 
 TEST_F(DateTimeFunctionsTest, toMilliseconds) {

@@ -175,7 +175,10 @@ Expected<int64_t> SparkCastHooks::castStringToTime(
     const tz::TimeZone* /*timeZone*/,
     int64_t /*sessionStartTimeMs*/) const {
   try {
-    return TIME_MICRO_UTC()->valueToTime(timeString, /*requireSeconds=*/false);
+    return TIME_MICRO_UTC()->valueToTime(
+        timeString,
+        /*requireSeconds=*/false,
+        /*truncateExtraFractionalDigits=*/true);
   } catch (const VeloxException& e) {
     return folly::makeUnexpected(Status::UserError(e.message()));
   } catch (const std::exception& e) {

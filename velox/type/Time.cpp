@@ -24,7 +24,8 @@ namespace {
 
 // Helper: Parse a number from the given position using std::from_chars
 bool parseNumber(const char* data, size_t size, size_t& pos, int32_t& result) {
-  if (pos >= size) {
+  // std::from_chars accepts a leading '-', but every parsed field is unsigned.
+  if (pos >= size || data[pos] < '0' || data[pos] > '9') {
     return false;
   }
 
@@ -46,7 +47,8 @@ Expected<int32_t> parseFractionalSeconds(
     const char* data,
     size_t size,
     size_t& pos,
-    TimePrecision fractionalPrecision) {
+    TimePrecision fractionalPrecision,
+    bool truncateExtraFractionalDigits) {
   if (pos >= size || data[pos] != '.') {
     return 0; // No fractional part
   }
@@ -59,24 +61,25 @@ Expected<int32_t> parseFractionalSeconds(
             "Invalid time format: fractional seconds incomplete"));
   }
 
-  // Parse fractional seconds.
+  // Parse fractional seconds. Only the first 'precision' digits are kept, so
+  // any number of digits fits in 'fractionalPart'.
+  const auto precision = static_cast<size_t>(fractionalPrecision);
   int32_t fractionalPart = 0;
+  size_t numDigits{0};
+  for (; pos < size && data[pos] >= '0' && data[pos] <= '9'; ++pos) {
+    if (numDigits < precision) {
+      fractionalPart = fractionalPart * 10 + (data[pos] - '0');
+    }
+    ++numDigits;
+  }
 
-  const char* start = data + pos;
-  const char* end = data + size;
-
-  auto parseResult = std::from_chars(start, end, fractionalPart);
-  if (parseResult.ec != std::errc{}) {
+  if (numDigits == 0) {
     return folly::makeUnexpected(
         Status::UserError(
             "Invalid time format: failed to parse fractional seconds"));
   }
 
-  size_t digitCount = parseResult.ptr - start;
-  pos += digitCount;
-
-  const auto precision = static_cast<size_t>(fractionalPrecision);
-  if (digitCount > precision) {
+  if (numDigits > precision && !truncateExtraFractionalDigits) {
     return folly::makeUnexpected(
         Status::UserError(
             "Invalid time format: fractional precision exceeds {} digits",
@@ -84,7 +87,7 @@ Expected<int32_t> parseFractionalSeconds(
   }
 
   // Convert to target precision by padding with zeros if needed.
-  for (size_t i = digitCount; i < precision; i++) {
+  for (size_t i = numDigits; i < precision; i++) {
     fractionalPart *= 10;
   }
 
@@ -147,7 +150,8 @@ Expected<TimeComponents> parseTimeComponents(
     const char* buf,
     size_t len,
     bool requireSeconds,
-    TimePrecision fractionalPrecision) {
+    TimePrecision fractionalPrecision,
+    bool truncateExtraFractionalDigits) {
   TimeComponents components;
   components.fractionalPrecision = fractionalPrecision;
   size_t pos = 0;
@@ -183,8 +187,8 @@ Expected<TimeComponents> parseTimeComponents(
     }
 
     // Parse optional fractional seconds
-    auto fractionResult =
-        parseFractionalSeconds(buf, len, pos, fractionalPrecision);
+    auto fractionResult = parseFractionalSeconds(
+        buf, len, pos, fractionalPrecision, truncateExtraFractionalDigits);
     if (fractionResult.hasError()) {
       return folly::makeUnexpected(fractionResult.error());
     }
@@ -212,7 +216,8 @@ Expected<int64_t> fromTimeString(const char* buf, size_t len) {
       buf,
       len,
       /*requireSeconds=*/false,
-      TimePrecision::kMilliseconds);
+      TimePrecision::kMilliseconds,
+      /*truncateExtraFractionalDigits=*/false);
   if (componentsResult.hasError()) {
     return folly::makeUnexpected(componentsResult.error());
   }

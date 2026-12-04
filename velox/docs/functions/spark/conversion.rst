@@ -462,7 +462,8 @@ Supported format is ``H:m[:s[.SSSSSS]]`` where:
   * ``H`` is hour (0-23)
   * ``m`` is minute (0-59)
   * ``s`` is an optional second (0-59); omitted seconds default to zero
-  * ``SSSSSS`` is optional fractional seconds (0-999999, up to microseconds)
+  * ``SSSSSS`` is optional fractional seconds (0-999999, up to microseconds);
+    digits beyond microseconds are truncated
 
 All leading and trailing UTF8 white-spaces are trimmed before casting.
 Velox represents Spark ``TIME`` using ``TIME MICRO UTC``, whose values are
@@ -483,6 +484,7 @@ Valid examples
   SELECT cast('23:59:59' as time); -- 86399000000
   SELECT cast('12:03:17.123' as time); -- 43397123000 (with milliseconds)
   SELECT cast('12:03:17.123456' as time); -- 43397123456 (with microseconds)
+  SELECT cast('12:03:17.1234567' as time); -- 43397123456 (extra digits truncated)
   SELECT cast(' 12:30:45 ' as time); -- 45045000000 (whitespace trimmed)
 
 Invalid examples
@@ -492,6 +494,7 @@ Invalid examples
   SELECT cast('24:00:00' as time); -- NULL / throws error (hour out of range)
   SELECT cast('12:60:00' as time); -- NULL / throws error (minute out of range)
   SELECT cast('12:30:60' as time); -- NULL / throws error (second out of range)
+  SELECT cast('12:30:-0' as time); -- NULL / throws error (sign in a field)
 
 Cast to Decimal
 ---------------
