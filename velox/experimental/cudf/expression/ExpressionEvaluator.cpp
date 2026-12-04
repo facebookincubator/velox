@@ -13,6 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/TimestampUtils.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Validation.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
@@ -4213,6 +4215,14 @@ const core::QueryConfig& sessionConfigOrDefault(core::QueryCtx* queryCtx) {
 bool canOptimizedExprRunOnGpu(
     const core::TypedExprPtr& checked,
     core::QueryCtx* queryCtx) {
+  if (const auto bad = findUnrepresentableTimestampConstant(
+          checked, CudfConfig::getInstance().timestampUnit)) {
+    LOG_FALLBACK(
+        "TIMESTAMP constant ({}) is not representable in cudf.timestamp_unit={}",
+        *bad,
+        timestampUnitName(CudfConfig::getInstance().timestampUnit));
+    return false;
+  }
   return !requiresCpuForTimezone(checked, queryCtx) &&
       !requiresCpuForCastConfig(checked, queryCtx) &&
       canBeEvaluatedByCudf(checked, sessionConfigOrDefault(queryCtx));

@@ -75,7 +75,22 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   static std::optional<std::string> cannotReadReason(
       const RowTypePtr& outputType,
       const ConnectorTableHandlePtr& tableHandle,
-      const ConnectorQueryCtx& connectorQueryCtx);
+      const ConnectorQueryCtx& connectorQueryCtx,
+      const std::shared_ptr<const config::ConfigBase>& connectorConfig =
+          nullptr,
+      bool mayHaveHiddenDeleteKeys = false);
+
+  /// Returns a reason if the scan must fall back to CPU specifically because
+  /// of TIMESTAMP reader precision or unrepresentable TIMESTAMP filter bounds
+  /// or constants, independent of any other unsupported-filter reason (such as
+  /// sampling).
+  static std::optional<std::string> timestampFallbackReason(
+      const RowTypePtr& outputType,
+      const ConnectorTableHandlePtr& tableHandle,
+      const ConnectorQueryCtx& connectorQueryCtx,
+      const std::shared_ptr<const config::ConfigBase>& connectorConfig =
+          nullptr,
+      bool mayHaveHiddenDeleteKeys = false);
 
   CudfHiveDataSource(
       const RowTypePtr& outputType,

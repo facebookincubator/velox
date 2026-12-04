@@ -17,6 +17,7 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
+#include "velox/experimental/cudf/TimestampUtils.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 
 #include "velox/core/Expressions.h"
@@ -129,6 +130,12 @@ std::unique_ptr<cudf::scalar> makeScalarFromValue(
         toType.has_value() && cudf::is_timestamp(cudf::data_type{*toType})
         ? *toType
         : CudfConfig::getInstance().timestampUnit;
+    if (!isNull && !isTimestampRepresentable(value, unit)) {
+      VELOX_USER_FAIL(
+          "TIMESTAMP value {} is not representable in cudf.timestamp_unit={}",
+          value.toString(),
+          timestampUnitName(unit));
+    }
     if (unit == cudf::type_id::TIMESTAMP_MICROSECONDS) {
       using CudfTimestampType = cudf::timestamp_us;
       auto micros = isNull ? 0 : value.toMicros();

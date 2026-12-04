@@ -19,16 +19,29 @@
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/testutil/TempDirectoryPath.h"
 #include "velox/common/testutil/TestValue.h"
+#include "velox/connectors/ConnectorRegistry.h"
+#include "velox/connectors/hive/HiveConfig.h"
+#include "velox/connectors/hive/HiveConnector.h"
+#include "velox/connectors/hive/HiveConnectorSplit.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
+#include "velox/dwio/dwrf/RegisterDwrfReader.h"
+#include "velox/dwio/dwrf/RegisterDwrfWriter.h"
+#include "velox/dwio/dwrf/writer/Writer.h"
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
+#include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/type/Time.h"
+#include "velox/vector/FlatMapVector.h"
+#include "velox/vector/SequenceVector.h"
+#include "velox/vector/arrow/Bridge.h"
 
+#include <folly/ScopeGuard.h>
 #include <gmock/gmock.h>
 
 namespace facebook::velox::exec::test {
@@ -61,7 +74,11 @@ class ToCudfSelectionTest : public OperatorTestBase {
   std::vector<RowVectorPtr>
   makeVectors(const RowTypePtr& rowType, size_t size, int numVectors) {
     std::vector<RowVectorPtr> vectors;
-    VectorFuzzer fuzzer({.vectorSize = size}, pool());
+    VectorFuzzer fuzzer(
+        {.vectorSize = size,
+         .timestampPrecision =
+             VectorFuzzer::Options::TimestampPrecision::kMicroSeconds},
+        pool());
     for (int32_t i = 0; i < numVectors; ++i) {
       vectors.push_back(fuzzer.fuzzInputRow(rowType));
     }
@@ -1415,6 +1432,301 @@ TEST_F(ToCudfSelectionTest, cudfDisabledUsesRegularAggregation) {
 
   ASSERT_FALSE(wasCudfAggregationUsed(task));
   ASSERT_TRUE(wasDefaultHashAggregationUsed(task));
+}
+
+TEST_F(ToCudfSelectionTest, timestampValuesNotRepresentableFallsBack) {
+  auto input = makeRowVector(
+      {"k", "ts"},
+      {makeFlatVector<int64_t>({1, 1, 2}),
+       makeFlatVector<Timestamp>(
+           {Timestamp(1'700'000'000, 1),
+            Timestamp(1'700'000'000, 2),
+            Timestamp(1'700'000'001, 3)})});
+
+  auto plan = PlanBuilder()
+                  .values({input})
+                  .singleAggregation({"k"}, {"max(ts)"})
+                  .planNode();
+
+  std::shared_ptr<Task> gpuTask;
+  auto gpuResult = AssertQueryBuilder(plan).copyResults(pool(), gpuTask);
+  EXPECT_FALSE(wasCudfAggregationUsed(gpuTask));
+  EXPECT_TRUE(wasDefaultHashAggregationUsed(gpuTask));
+
+  cudf_velox::unregisterCudf();
+  SCOPE_EXIT {
+    cudf_velox::registerCudf();
+  };
+  auto cpuResult = AssertQueryBuilder(plan).copyResults(pool());
+  assertEqualResults({cpuResult}, {gpuResult});
+}
+
+TEST_F(ToCudfSelectionTest, timestampConstantNotRepresentableFallsBack) {
+  auto input = makeRowVector({"k"}, {makeFlatVector<int64_t>({1, 1, 2})});
+
+  auto keyField = std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "k");
+  auto nsConst = std::make_shared<core::ConstantTypedExpr>(
+      TIMESTAMP(), variant(Timestamp(1'700'000'000, 123)));
+  auto valuesNode = std::make_shared<core::ValuesNode>(
+      "values", std::vector<RowVectorPtr>{input});
+  auto projectNode = std::make_shared<core::ProjectNode>(
+      "project",
+      std::vector<std::string>{"k", "ts"},
+      std::vector<core::TypedExprPtr>{keyField, nsConst},
+      valuesNode);
+  auto plan = PlanBuilder(std::make_shared<core::PlanNodeIdGenerator>())
+                  .addNode([&](const core::PlanNodeId&, core::PlanNodePtr) {
+                    return projectNode;
+                  })
+                  .singleAggregation({"k"}, {"max(ts)"})
+                  .planNode();
+
+  std::shared_ptr<Task> gpuTask;
+  auto gpuResult = AssertQueryBuilder(plan).copyResults(pool(), gpuTask);
+  EXPECT_FALSE(wasCudfFilterProjectUsed(gpuTask));
+  EXPECT_FALSE(wasCudfAggregationUsed(gpuTask));
+  EXPECT_TRUE(wasDefaultHashAggregationUsed(gpuTask));
+
+  cudf_velox::unregisterCudf();
+  SCOPE_EXIT {
+    cudf_velox::registerCudf();
+  };
+  auto cpuResult = AssertQueryBuilder(plan).copyResults(pool());
+  assertEqualResults({cpuResult}, {gpuResult});
+}
+
+TEST_F(ToCudfSelectionTest, timestampReaderPrecisionFallsBack) {
+  dwrf::registerDwrfReaderFactory();
+  dwrf::registerDwrfWriterFactory();
+
+  constexpr const char* kCpuHiveId = "test-cpu-hive-ts-p9";
+  auto cpuConnector =
+      connector::hive::HiveConnectorFactory().newConnector(
+          kCpuHiveId,
+          std::make_shared<config::ConfigBase>(
+              std::unordered_map<std::string, std::string>{}),
+          nullptr);
+  connector::ConnectorRegistry::global().insert(kCpuHiveId, cpuConnector);
+  SCOPE_EXIT {
+    connector::ConnectorRegistry::global().erase(kCpuHiveId);
+  };
+
+  auto rowType = ROW({"k", "ts"}, {BIGINT(), TIMESTAMP()});
+  auto data = makeRowVector(
+      {"k", "ts"},
+      {makeFlatVector<int64_t>({1, 1, 2}),
+       makeFlatVector<Timestamp>(
+           {Timestamp(1'700'000'000, 123'456'789),
+            Timestamp(1'700'000'000, 987'654'321),
+            Timestamp(1'700'000'001, 1)})});
+  auto tempDir = TempDirectoryPath::create();
+  const auto filePath = fmt::format("{}/data.dwrf", tempDir->getPath());
+  {
+    auto sink = std::make_unique<dwio::common::LocalFileSink>(
+        filePath, dwio::common::FileSink::Options{.pool = pool()});
+    dwio::common::WriterOptions options;
+    options.schema = rowType;
+    options.memoryPool = rootPool_.get();
+    auto writer = std::make_unique<dwrf::Writer>(std::move(sink), options);
+    writer->write(data);
+    writer->close();
+  }
+
+  auto plan = PlanBuilder()
+                  .startTableScan()
+                  .connectorId(kCpuHiveId)
+                  .outputType(rowType)
+                  .dataColumns(rowType)
+                  .assignments(HiveConnectorTestBase::allRegularColumns(rowType))
+                  .endTableScan()
+                  .singleAggregation({"k"}, {"max(ts)"})
+                  .planNode();
+
+  auto makeSplit = [&]() {
+    return connector::hive::HiveConnectorSplitBuilder(filePath)
+        .connectorId(kCpuHiveId)
+        .fileFormat(dwio::common::FileFormat::DWRF)
+        .build();
+  };
+
+  std::shared_ptr<Task> gpuTask;
+  auto gpuResult =
+      AssertQueryBuilder(plan)
+          .connectorSessionProperty(
+              kCpuHiveId,
+              connector::hive::HiveConfig::kReadTimestampUnitSession,
+              "9")
+          .split(makeSplit())
+          .copyResults(pool(), gpuTask);
+  EXPECT_FALSE(wasCudfAggregationUsed(gpuTask));
+  EXPECT_TRUE(wasDefaultHashAggregationUsed(gpuTask));
+
+  cudf_velox::unregisterCudf();
+  SCOPE_EXIT {
+    cudf_velox::registerCudf();
+  };
+  auto cpuResult =
+      AssertQueryBuilder(plan)
+          .connectorSessionProperty(
+              kCpuHiveId,
+              connector::hive::HiveConfig::kReadTimestampUnitSession,
+              "9")
+          .split(makeSplit())
+          .copyResults(pool());
+  assertEqualResults({cpuResult}, {gpuResult});
+}
+
+TEST_F(ToCudfSelectionTest, timestampArrowStreamFallsBack) {
+  auto rowType = ROW({"k", "ts"}, {BIGINT(), TIMESTAMP()});
+  auto data = makeRowVector(
+      {"k", "ts"},
+      {makeFlatVector<int64_t>({1, 1, 2}),
+       makeFlatVector<Timestamp>(
+           {Timestamp(1'700'000'000, 123),
+            Timestamp(1'700'000'000, 456),
+            Timestamp(1'700'000'001, 789)})});
+
+  auto makeArrowStream = [&]() {
+    struct StreamState {
+      memory::MemoryPool* pool;
+      RowVectorPtr batch;
+      bool emitted{false};
+    };
+    auto* state = new StreamState{pool(), data, false};
+    auto stream = std::make_shared<ArrowArrayStream>();
+    stream->private_data = state;
+    stream->get_schema = [](ArrowArrayStream* s, ArrowSchema* out) -> int {
+      auto* st = static_cast<StreamState*>(s->private_data);
+      ArrowOptions opts{.timestampUnit = TimestampUnit::kNano};
+      exportToArrow(
+          BaseVector::create(st->batch->type(), 0, st->pool), *out, opts);
+      return 0;
+    };
+    stream->get_next = [](ArrowArrayStream* s, ArrowArray* out) -> int {
+      auto* st = static_cast<StreamState*>(s->private_data);
+      if (!st->emitted) {
+        st->emitted = true;
+        ArrowOptions opts{.timestampUnit = TimestampUnit::kNano};
+        exportToArrow(st->batch, *out, st->pool, opts);
+      } else {
+        out->release = nullptr;
+      }
+      return 0;
+    };
+    stream->get_last_error = [](ArrowArrayStream*) -> const char* {
+      return nullptr;
+    };
+    stream->release = [](ArrowArrayStream* s) {
+      delete static_cast<StreamState*>(s->private_data);
+      s->private_data = nullptr;
+      s->release = nullptr;
+    };
+    return stream;
+  };
+
+  auto buildPlan = [&]() {
+    auto arrowNode = std::make_shared<core::ArrowStreamNode>(
+        "arrow", rowType, makeArrowStream());
+    return PlanBuilder(std::make_shared<core::PlanNodeIdGenerator>())
+        .addNode([&](const core::PlanNodeId&, core::PlanNodePtr) {
+          return arrowNode;
+        })
+        .singleAggregation({"k"}, {"max(ts)"})
+        .planNode();
+  };
+
+  std::shared_ptr<Task> gpuTask;
+  auto gpuResult = AssertQueryBuilder(buildPlan()).copyResults(pool(), gpuTask);
+  EXPECT_FALSE(wasCudfAggregationUsed(gpuTask));
+  EXPECT_TRUE(wasDefaultHashAggregationUsed(gpuTask));
+
+  cudf_velox::unregisterCudf();
+  SCOPE_EXIT {
+    cudf_velox::registerCudf();
+  };
+  auto cpuResult = AssertQueryBuilder(buildPlan()).copyResults(pool());
+  assertEqualResults({cpuResult}, {gpuResult});
+}
+
+TEST_F(ToCudfSelectionTest, timestampFallbackDisabledFails) {
+  auto input = makeRowVector(
+      {"k", "ts"},
+      {makeFlatVector<int64_t>({1, 2}),
+       makeFlatVector<Timestamp>(
+           {Timestamp(1'700'000'000, 1), Timestamp(1'700'000'001, 2)})});
+  auto plan = PlanBuilder()
+                  .values({input})
+                  .singleAggregation({"k"}, {"max(ts)"})
+                  .planNode();
+
+  VELOX_ASSERT_THROW(
+      AssertQueryBuilder(plan)
+          .config(cudf_velox::CudfConfig::kCudfAllowCpuFallback, false)
+          .copyResults(pool()),
+      "Replacement with cuDF operator failed");
+}
+
+TEST_F(ToCudfSelectionTest, timestampFlatMapValuesFallsBack) {
+  auto keys = makeFlatVector<StringView>({"a"});
+  auto subMicroVals = makeFlatVector<Timestamp>(
+      {Timestamp(1'700'000'000, 1), Timestamp(1'700'000'001, 2)});
+  auto flatMap = std::make_shared<FlatMapVector>(
+      pool(),
+      MAP(VARCHAR(), TIMESTAMP()),
+      nullptr,
+      2,
+      keys,
+      std::vector<VectorPtr>{subMicroVals},
+      std::vector<BufferPtr>{nullptr});
+  auto input = makeRowVector(
+      {"k", "m"}, {makeFlatVector<int64_t>({1, 2}), flatMap});
+
+  auto plan = PlanBuilder()
+                  .values({input})
+                  .project({"k"})
+                  .singleAggregation({"k"}, {"count(1)"})
+                  .planNode();
+
+  std::shared_ptr<Task> gpuTask;
+  auto gpuResult = AssertQueryBuilder(plan).copyResults(pool(), gpuTask);
+  EXPECT_FALSE(wasCudfAggregationUsed(gpuTask));
+  EXPECT_TRUE(wasDefaultHashAggregationUsed(gpuTask));
+
+  cudf_velox::unregisterCudf();
+  SCOPE_EXIT {
+    cudf_velox::registerCudf();
+  };
+  auto cpuResult = AssertQueryBuilder(plan).copyResults(pool());
+  assertEqualResults({cpuResult}, {gpuResult});
+}
+
+TEST_F(ToCudfSelectionTest, timestampSequenceValuesFallsBack) {
+  auto seqValues = makeFlatVector<Timestamp>({Timestamp(1'700'000'000, 0)});
+  auto seqLengths = AlignedBuffer::allocate<vector_size_t>(1, pool());
+  seqLengths->asMutable<vector_size_t>()[0] = 2;
+  auto seqTs = std::make_shared<SequenceVector<Timestamp>>(
+      pool(), 2, seqValues, seqLengths);
+  auto input = makeRowVector(
+      {"k", "ts"}, {makeFlatVector<int64_t>({1, 2}), seqTs});
+
+  // Project only the integer column; plan inspection walks Values and must
+  // safely fall back to CPU rather than throwing in DecodedVector.
+  auto plan = PlanBuilder()
+                  .values({input})
+                  .project({"k + 1 AS k1"})
+                  .planNode();
+
+  std::shared_ptr<Task> gpuTask;
+  auto gpuResult = AssertQueryBuilder(plan).copyResults(pool(), gpuTask);
+  EXPECT_FALSE(wasCudfFilterProjectUsed(gpuTask));
+  EXPECT_TRUE(wasDefaultFilterProjectUsed(gpuTask));
+
+  cudf_velox::unregisterCudf();
+  SCOPE_EXIT {
+    cudf_velox::registerCudf();
+  };
+  auto cpuResult = AssertQueryBuilder(plan).copyResults(pool());
+  assertEqualResults({cpuResult}, {gpuResult});
 }
 
 } // namespace facebook::velox::exec::test

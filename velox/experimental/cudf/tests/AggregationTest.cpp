@@ -71,7 +71,11 @@ class AggregationTest : public OperatorTestBase {
   std::vector<RowVectorPtr>
   makeVectors(const RowTypePtr& rowType, size_t size, int numVectors) {
     std::vector<RowVectorPtr> vectors;
-    VectorFuzzer fuzzer({.vectorSize = size}, pool());
+    VectorFuzzer fuzzer(
+        {.vectorSize = size,
+         .timestampPrecision =
+             VectorFuzzer::Options::TimestampPrecision::kMicroSeconds},
+        pool());
     for (int32_t i = 0; i < numVectors; ++i) {
       vectors.push_back(fuzzer.fuzzInputRow(rowType));
     }
@@ -2449,7 +2453,7 @@ TEST_F(AggregationTest, arrayAggElementTypes) {
           makeNullableFlatVector<int128_t>(
               {1, hugeValue * 1000, std::nullopt}, DECIMAL(30, 5)),
           makeNullableFlatVector<Timestamp>(
-              {Timestamp(0, 0), Timestamp(86400, 1), std::nullopt},
+              {Timestamp(0, 0), Timestamp(86400, 1'000), std::nullopt},
               TIMESTAMP()),
           makeNullableFlatVector<int32_t>(
               {DATE()->toDays("2000-02-29"),

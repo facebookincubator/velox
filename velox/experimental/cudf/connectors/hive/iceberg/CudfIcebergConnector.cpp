@@ -62,7 +62,11 @@ std::unique_ptr<DataSource> CudfIcebergConnector::createDataSource(
     const ColumnHandleMap& columnHandles,
     ConnectorQueryCtx* connectorQueryCtx) {
   if (CudfHiveDataSource::cannotReadReason(
-          outputType, tableHandle, *connectorQueryCtx)
+          outputType,
+          tableHandle,
+          *connectorQueryCtx,
+          connectorConfig(),
+          /*mayHaveHiddenDeleteKeys=*/true)
           .has_value()) {
     // Fall back to the CPU-based Iceberg data source.
     return std::make_unique<velox::connector::hive::iceberg::IcebergDataSource>(

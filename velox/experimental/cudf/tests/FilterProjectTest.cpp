@@ -3318,15 +3318,15 @@ TEST_F(CudfPrestoCastTest, castTemporalToVarchar) {
     }
   };
 
-  // Under the default nanosecond unit: 1970-01-01 00:00:00.000, 1969-12-31
+  // Under the default microsecond unit: 1970-01-01 00:00:00.000, 1969-12-31
   // 23:59:59.999 and 2026-01-02 00:45:00.123, the fraction cut to
   // milliseconds.
   check(
       makeNullableFlatVector<Timestamp>(
           {
               Timestamp(0, 0),
-              Timestamp(-1, 999'999'999),
-              Timestamp(1'767'314'700, 123'456'789),
+              Timestamp(-1, 999'999'000),
+              Timestamp(1'767'314'700, 123'456'000),
               std::nullopt,
           },
           TIMESTAMP()));

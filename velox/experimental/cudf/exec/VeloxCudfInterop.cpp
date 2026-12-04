@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
+#include "velox/experimental/cudf/TimestampUtils.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
 #include "velox/common/memory/Memory.h"
@@ -142,8 +143,18 @@ std::unique_ptr<cudf::table> toCudfTable(
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr,
     std::optional<std::string> timestampTimeZone) {
+  const auto cudfUnit = CudfConfig::getInstance().timestampUnit;
+  if (veloxTable) {
+    if (const auto bad = findFirstUnrepresentableTimestamp(
+            *veloxTable, cudfUnit, /*checkRange=*/true)) {
+      VELOX_USER_FAIL(
+          "TIMESTAMP ({}) is not representable in cudf.timestamp_unit={}",
+          *bad,
+          timestampUnitName(cudfUnit));
+    }
+  }
   TimestampUnit unit;
-  switch (CudfConfig::getInstance().timestampUnit) {
+  switch (cudfUnit) {
     case cudf::type_id::TIMESTAMP_NANOSECONDS:
       unit = TimestampUnit::kNano;
       break;

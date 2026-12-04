@@ -765,7 +765,8 @@ void CudfIcebergSplitReader::applyEqualityDeletes(cudf::table_view input) {
         readColumnNames_,
         deleteMaskView_,
         stream_,
-        sessionTimestampType_);
+        sessionTimestampType_,
+        readTimestampPrecision_);
   }
 }
 
@@ -868,8 +869,7 @@ void CudfIcebergSplitReader::adaptColumns() {
         [](const auto& a, const auto& b) {
           return a.outputIndex < b.outputIndex;
         });
-    injectedTimestampType_ = constantTimestampType(
-        cudfHiveConfig(), connectorQueryCtx_->sessionProperties());
+    injectedTimestampType_ = constantTimestampType();
   }
 }
 

@@ -1279,9 +1279,8 @@ TEST_F(TableScanTest, partitionedTable) {
   }
 }
 
-// A TIMESTAMP partition key takes the type the reader gives file timestamps,
-// whatever unit cuDF expressions default to, so an expression can combine the
-// two.
+// A TIMESTAMP partition key uses CudfConfig::timestampUnit, matching file
+// timestamps across all units so an expression can combine the two on the GPU.
 TEST_F(TableScanTest, partitionTimestampMixedWithFileTimestamp) {
   auto& config = CudfConfig::getInstance();
   const auto originalUnit = config.timestampUnit;
@@ -1299,25 +1298,9 @@ TEST_F(TableScanTest, partitionTimestampMixedWithFileTimestamp) {
   const auto outputType =
       ROW({"flag", "file_ts", "partition_ts"},
           {BOOLEAN(), TIMESTAMP(), TIMESTAMP()});
-  const auto fileValues = makeRowVector({input->childAt(1)});
-  const auto caseValues = makeRowVector({makeFlatVector<Timestamp>(
-      {Timestamp(1'577'836'800, 0), Timestamp(1'700'000'001, 0)})});
 
-  // The reader's timestamp type is pinned to a unit distinct from both default
-  // units below, so each scan proves the key follows the reader rather than a
-  // fixed unit. The connector and session settings take the enumerator's
-  // integer value.
-  const auto readerTimestampType = std::to_string(
-      static_cast<int32_t>(cudf::type_id::TIMESTAMP_MICROSECONDS));
-
-  // Projects 'projection' over the file and partition timestamps of a split
-  // in the partition 'partitionValue', expecting 'expected'. The session pins
-  // the reader's timestamp type to 'sessionTimestampType' when that is set.
   const auto check = [&](const std::string& projection,
-                         const std::optional<std::string>& partitionValue,
-                         const RowVectorPtr& expected,
-                         const std::optional<std::string>&
-                             sessionTimestampType) {
+                         const std::optional<std::string>& partitionValue) {
     SCOPED_TRACE(projection);
     auto plan =
         PlanBuilder(pool_.get())
@@ -1335,56 +1318,41 @@ TEST_F(TableScanTest, partitionTimestampMixedWithFileTimestamp) {
             .endTableScan()
             .project({projection})
             .planNode();
-    AssertQueryBuilder builder(plan, duckDbQueryRunner_);
-    builder.connectorSessionProperty(
-        kCudfHiveConnectorId,
-        hive::HiveConfig::kReadTimestampPartitionValueAsLocalTimeSession,
-        "false");
-    if (sessionTimestampType.has_value()) {
-      builder.connectorSessionProperty(
-          kCudfHiveConnectorId,
-          cudf_velox::connector::hive::CudfHiveConfig::kTimestampTypeSession,
-          *sessionTimestampType);
-    }
-    builder
-        .splits({makePartitionedSplit(
-            filePath->getPath(), {{"partition_ts", partitionValue}})})
-        .assertResults(expected);
+    auto run = [&](std::shared_ptr<Task>& task) {
+      return AssertQueryBuilder(plan)
+          .connectorSessionProperty(
+              kCudfHiveConnectorId,
+              hive::HiveConfig::kReadTimestampPartitionValueAsLocalTimeSession,
+              "false")
+          .splits({makePartitionedSplit(
+              filePath->getPath(), {{"partition_ts", partitionValue}})})
+          .copyResults(pool_.get(), task);
+    };
+    std::shared_ptr<Task> gpuTask;
+    auto gpuResult = run(gpuTask);
+    EXPECT_TRUE(toPlanStats(gpuTask->taskStats())
+                    .at(plan->id())
+                    .operatorStats.contains("CudfToVelox"));
+    unregisterCudf();
+    SCOPE_EXIT {
+      registerCudf();
+    };
+    std::shared_ptr<Task> cpuTask;
+    auto cpuResult = run(cpuTask);
+    assertEqualResults({cpuResult}, {gpuResult});
   };
 
   for (const auto& [unit, label] :
-       {std::pair{cudf::type_id::TIMESTAMP_MILLISECONDS, "ms default unit"},
-        std::pair{cudf::type_id::TIMESTAMP_NANOSECONDS, "ns default unit"}}) {
+       {std::pair{cudf::type_id::TIMESTAMP_MILLISECONDS, "ms"},
+        std::pair{cudf::type_id::TIMESTAMP_MICROSECONDS, "us"},
+        std::pair{cudf::type_id::TIMESTAMP_NANOSECONDS, "ns"}}) {
     SCOPED_TRACE(label);
     config.timestampUnit = unit;
-    check("file_ts", std::nullopt, fileValues, readerTimestampType);
-    check(
-        "coalesce(partition_ts, file_ts)",
-        std::nullopt,
-        fileValues,
-        readerTimestampType);
+    check("file_ts", std::nullopt);
+    check("coalesce(partition_ts, file_ts)", std::nullopt);
     check(
         "CASE WHEN flag THEN partition_ts ELSE file_ts END",
-        "2020-01-01 00:00:00",
-        caseValues,
-        readerTimestampType);
-  }
-
-  // Without a session timestamp type, the key follows the connector's
-  // parquet.reader.timestamp-type.
-  {
-    SCOPED_TRACE("connector timestamp type");
-    config.timestampUnit = cudf::type_id::TIMESTAMP_MILLISECONDS;
-    resetCudfHiveConnector(
-        std::make_shared<config::ConfigBase>(
-            std::unordered_map<std::string, std::string>{
-                {cudf_velox::connector::hive::CudfHiveConfig::kTimestampType,
-                 readerTimestampType}}));
-    check(
-        "coalesce(partition_ts, file_ts)",
-        /*partitionValue=*/std::nullopt,
-        fileValues,
-        /*sessionTimestampType=*/std::nullopt);
+        "2020-01-01 00:00:00");
   }
 }
 
@@ -2254,6 +2222,8 @@ TEST_F(TableScanTest, timestampRangeFilter) {
   SCOPE_EXIT {
     config.timestampUnit = originalUnit;
   };
+  // Pin nanoseconds so reader.timestamp_unit=9 and sub-microsecond filter
+  // bounds run on the GPU rather than falling back to CPU.
   config.timestampUnit = cudf::type_id::TIMESTAMP_NANOSECONDS;
   const auto rowType = ROW({"c0", "c1"}, {TIMESTAMP(), BIGINT()});
   const Timestamp bound(1'700'000'000, 0);
@@ -2267,11 +2237,11 @@ TEST_F(TableScanTest, timestampRangeFilter) {
       "c0 > " + boundSql + " OR c0 IS NULL",
   };
 
-  for (const auto& [readerUnit, cpuReaderUnit, nanosPerTick] :
-       {std::tuple{cudf::type_id::TIMESTAMP_MILLISECONDS, "3", 1'000'000},
-        std::tuple{cudf::type_id::TIMESTAMP_MICROSECONDS, "6", 1'000},
-        std::tuple{cudf::type_id::TIMESTAMP_NANOSECONDS, "9", 1}}) {
-    SCOPED_TRACE(static_cast<int32_t>(readerUnit));
+  for (const auto& [cpuReaderUnit, nanosPerTick] :
+       {std::pair{"3", 1'000'000},
+        std::pair{"6", 1'000},
+        std::pair{"9", 1}}) {
+    SCOPED_TRACE(cpuReaderUnit);
     const auto ticksFromBound = [&](int64_t ticks) {
       return Timestamp::fromNanos(bound.toNanos() + ticks * nanosPerTick);
     };
@@ -2312,11 +2282,6 @@ TEST_F(TableScanTest, timestampRangeFilter) {
         const auto plan = scan.endTableScan().planNode();
         const auto run = [&](std::shared_ptr<Task>& task) {
           return AssertQueryBuilder(plan)
-              .connectorSessionProperty(
-                  kCudfHiveConnectorId,
-                  cudf_velox::connector::hive::CudfHiveConfig::
-                      kTimestampTypeSession,
-                  std::to_string(static_cast<int32_t>(readerUnit)))
               .connectorSessionProperty(
                   kCudfHiveConnectorId,
                   hive::HiveConfig::kReadTimestampUnitSession,
@@ -2384,11 +2349,6 @@ TEST_F(TableScanTest, nestedTimestampConversionPreservesDate) {
                 {Timestamp(-1, 999'000'000), Timestamp(0, 0)}),
             dates})});
   AssertQueryBuilder(plan)
-      .connectorSessionProperty(
-          kCudfHiveConnectorId,
-          cudf_velox::connector::hive::CudfHiveConfig::kTimestampTypeSession,
-          std::to_string(
-              static_cast<int>(cudf::type_id::TIMESTAMP_MILLISECONDS)))
       .split(makeCudfHiveSplit(file->getPath()))
       .assertResults(expected);
 }
@@ -2435,11 +2395,6 @@ TEST_F(TableScanTest, mixedFileTimestampUnits) {
                   .endTableScan()
                   .planNode();
   AssertQueryBuilder(plan)
-      .connectorSessionProperty(
-          kCudfHiveConnectorId,
-          cudf_velox::connector::hive::CudfHiveConfig::kTimestampTypeSession,
-          std::to_string(
-              static_cast<int>(cudf::type_id::TIMESTAMP_MILLISECONDS)))
       .split(makeCudfHiveSplit(file->getPath()))
       .assertResults(makeRowVector(
           {"ms", "us"},
@@ -2503,11 +2458,6 @@ TEST_F(TableScanTest, int96TimestampFilter) {
                     .endTableScan()
                     .planNode();
     AssertQueryBuilder(plan)
-        .connectorSessionProperty(
-            kCudfHiveConnectorId,
-            cudf_velox::connector::hive::CudfHiveConfig::kTimestampTypeSession,
-            std::to_string(
-                static_cast<int>(cudf::type_id::TIMESTAMP_MILLISECONDS)))
         .split(makeCudfHiveSplit(file->getPath()))
         .assertResults(expected);
   }
@@ -2549,12 +2499,6 @@ TEST_F(TableScanTest, mixedDecimalTimestampFilter) {
       AssertQueryBuilder(plan)
           .maxDrivers(1)
           .config(core::QueryConfig::kMaxSplitPreloadPerDriver, "2")
-          .connectorSessionProperty(
-              kCudfHiveConnectorId,
-              cudf_velox::connector::hive::CudfHiveConfig::
-                  kTimestampTypeSession,
-              std::to_string(
-                  static_cast<int>(cudf::type_id::TIMESTAMP_MILLISECONDS)))
           .splits(makeCudfHiveConnectorSplits(files))
           .assertResults(expected);
   const auto planStats = toPlanStats(task->taskStats());
@@ -3897,4 +3841,1025 @@ TEST_F(TableScanTest, multiLevelNestedDecimalScan) {
                {makeNullableFlatVector<int32_t>({10, std::nullopt, 30}),
                 makeArrayVector({0, 2, 4}, listElements)})}));
   assertDecimalScanRoundTrip(vector, rowType);
+}
+
+TEST_F(TableScanTest, timestampScanFollowsReaderPrecision) {
+  const auto stream = cudf::get_default_stream();
+  auto writeParquetWithUnit = [&](const std::string& path,
+                                  const RowVectorPtr& vec,
+                                  cudf::type_id fileUnit,
+                                  bool int96) {
+    auto& config = CudfConfig::getInstance();
+    const auto saved = config.timestampUnit;
+    SCOPE_EXIT {
+      config.timestampUnit = saved;
+    };
+    config.timestampUnit = fileUnit;
+    auto table = with_arrow::toCudfTable(
+        vec, pool(), stream, cudf::get_current_device_resource_ref());
+    cudf::io::table_input_metadata metadata(table->view());
+    metadata.column_metadata[0].set_name("ts");
+    if (int96) {
+      metadata.column_metadata[0].set_int96_timestamps(true);
+    }
+    metadata.column_metadata[1].set_name("id");
+    cudf::io::write_parquet(
+        cudf::io::parquet_writer_options::builder(
+            cudf::io::sink_info{path}, table->view())
+            .metadata(metadata)
+            .build(),
+        stream);
+  };
+
+  const auto rowType = ROW({"ts", "id"}, {TIMESTAMP(), BIGINT()});
+  const auto usData = makeRowVector(
+      {"ts", "id"},
+      {makeFlatVector<Timestamp>(
+           {Timestamp(1'700'000'000, 123'456'000),
+            Timestamp(1'700'000'001, 500'000),
+            Timestamp(-1, 999'500'000)}),
+       makeFlatVector<int64_t>({1, 2, 3})});
+  const auto nsData = makeRowVector(
+      {"ts", "id"},
+      {makeFlatVector<Timestamp>(
+           {Timestamp(1'700'000'000, 123'456'789),
+            Timestamp(1'700'000'001, 500'123),
+            Timestamp(-1, 999'500'500)}),
+       makeFlatVector<int64_t>({1, 2, 3})});
+
+  auto usFile = TempFilePath::create();
+  auto nsFile = TempFilePath::create();
+  auto int96File = TempFilePath::create();
+  writeParquetWithUnit(
+      usFile->getPath(), usData, cudf::type_id::TIMESTAMP_MICROSECONDS, false);
+  writeParquetWithUnit(
+      nsFile->getPath(), nsData, cudf::type_id::TIMESTAMP_NANOSECONDS, false);
+  writeParquetWithUnit(
+      int96File->getPath(),
+      usData,
+      cudf::type_id::TIMESTAMP_MICROSECONDS,
+      true);
+
+  for (const auto& [label, path] :
+       {std::pair{"us", usFile->getPath()},
+        std::pair{"ns", nsFile->getPath()},
+        std::pair{"int96", int96File->getPath()}}) {
+    for (const std::optional<std::string>& precision :
+         {std::optional<std::string>{std::nullopt},
+          std::optional<std::string>{"6"}}) {
+      for (const bool withFilter : {false, true}) {
+        SCOPED_TRACE(fmt::format(
+            "file={} precision={} filter={}",
+            label,
+            precision.value_or("default"),
+            withFilter));
+        PlanBuilder pb(pool_.get());
+        auto& scan =
+            pb.startTableScan()
+                .connectorId(kCudfHiveConnectorId)
+                .outputType(rowType)
+                .dataColumns(rowType)
+                .assignments(
+                    facebook::velox::exec::test::HiveConnectorTestBase::
+                        allRegularColumns(rowType));
+        if (withFilter) {
+          scan.subfieldFilter("ts >= timestamp '2023-11-14 22:13:20'");
+        }
+        const auto plan = scan.endTableScan().planNode();
+
+        auto run = [&](std::shared_ptr<Task>& task) {
+          AssertQueryBuilder builder(plan);
+          if (precision.has_value()) {
+            builder.connectorSessionProperty(
+                kCudfHiveConnectorId,
+                hive::HiveConfig::kReadTimestampUnitSession,
+                *precision);
+          }
+          return builder.split(makeCudfHiveSplit(path))
+              .copyResults(pool_.get(), task);
+        };
+
+        std::shared_ptr<Task> gpuTask;
+        const auto gpuResult = run(gpuTask);
+        EXPECT_TRUE(toPlanStats(gpuTask->taskStats())
+                        .at(plan->id())
+                        .operatorStats.contains("CudfToVelox"));
+
+        unregisterCudf();
+        SCOPE_EXIT {
+          registerCudf();
+        };
+        std::shared_ptr<Task> cpuTask;
+        const auto cpuResult = run(cpuTask);
+        assertEqualResults({cpuResult}, {gpuResult});
+      }
+    }
+  }
+}
+
+TEST_F(TableScanTest, timestampNanosecondReaderPrecisionFallsBack) {
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+  const auto rowType = ROW({"ts", "id"}, {TIMESTAMP(), BIGINT()});
+  auto data = makeRowVector(
+      {"ts", "id"},
+      {makeFlatVector<Timestamp>(
+           {Timestamp(1'700'000'000, 123'456'789),
+            Timestamp(1'700'000'001, 987'654'321)}),
+       makeFlatVector<int64_t>({1, 2})});
+
+  auto file = TempFilePath::create();
+  {
+    config.timestampUnit = cudf::type_id::TIMESTAMP_NANOSECONDS;
+    const auto stream = cudf::get_default_stream();
+    auto table = with_arrow::toCudfTable(
+        data, pool(), stream, cudf::get_current_device_resource_ref());
+    cudf::io::table_input_metadata metadata(table->view());
+    metadata.column_metadata[0].set_name("ts");
+    metadata.column_metadata[1].set_name("id");
+    cudf::io::write_parquet(
+        cudf::io::parquet_writer_options::builder(
+            cudf::io::sink_info{file->getPath()}, table->view())
+            .metadata(metadata)
+            .build(),
+        stream);
+  }
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+
+  auto plan =
+      PlanBuilder(pool_.get())
+          .startTableScan()
+          .connectorId(kCudfHiveConnectorId)
+          .outputType(rowType)
+          .dataColumns(rowType)
+          .assignments(
+              facebook::velox::exec::test::HiveConnectorTestBase::
+                  allRegularColumns(rowType))
+          .endTableScan()
+          .project({"ts", "id + 1 AS id1"})
+          .planNode();
+
+  auto run = [&](std::shared_ptr<Task>& task) {
+    return AssertQueryBuilder(plan)
+        .config(CudfConfig::kCudfAllowCpuFallback, "true")
+        .connectorSessionProperty(
+            kCudfHiveConnectorId,
+            hive::HiveConfig::kReadTimestampUnitSession,
+            "9")
+        .split(makeCudfHiveSplit(file->getPath()))
+        .copyResults(pool_.get(), task);
+  };
+
+  std::shared_ptr<Task> gpuTask;
+  const auto gpuResult = run(gpuTask);
+  for (const auto& pipelineStats : gpuTask->taskStats().pipelineStats) {
+    for (const auto& opStats : pipelineStats.operatorStats) {
+      EXPECT_FALSE(opStats.operatorType.starts_with("Cudf"))
+          << "Unexpected cuDF operator: " << opStats.operatorType;
+    }
+  }
+
+  unregisterCudf();
+  SCOPE_EXIT {
+    registerCudf();
+  };
+  std::shared_ptr<Task> cpuTask;
+  const auto cpuResult = run(cpuTask);
+  assertEqualResults({cpuResult}, {gpuResult});
+}
+
+TEST_F(TableScanTest, timestampFilterSubMicrosecondBoundReadsOnCpu) {
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+  const auto rowType = ROW({"ts", "id"}, {TIMESTAMP(), BIGINT()});
+  auto data = makeRowVector(
+      {"ts", "id"},
+      {makeFlatVector<Timestamp>(
+           {Timestamp(1'700'000'000, 0),
+            Timestamp(1'700'000'000, 500),
+            Timestamp(1'700'000'000, 1'000)}),
+       makeFlatVector<int64_t>({1, 2, 3})});
+
+  auto file = TempFilePath::create();
+  {
+    config.timestampUnit = cudf::type_id::TIMESTAMP_NANOSECONDS;
+    const auto stream = cudf::get_default_stream();
+    auto table = with_arrow::toCudfTable(
+        data, pool(), stream, cudf::get_current_device_resource_ref());
+    cudf::io::table_input_metadata metadata(table->view());
+    metadata.column_metadata[0].set_name("ts").set_int96_timestamps(true);
+    metadata.column_metadata[1].set_name("id");
+    cudf::io::write_parquet(
+        cudf::io::parquet_writer_options::builder(
+            cudf::io::sink_info{file->getPath()}, table->view())
+            .metadata(metadata)
+            .build(),
+        stream);
+  }
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+
+  auto filters =
+      common::test::SubfieldFiltersBuilder()
+          .add(
+              "ts",
+              common::Filter::greaterThanOrEqual(Timestamp(1'700'000'000, 500)))
+          .build();
+  auto subfieldPlan =
+      PlanBuilder(pool_.get())
+          .startTableScan()
+          .outputType(rowType)
+          .tableHandle(
+              makeTableHandle("parquet_table", rowType, std::move(filters)))
+          .assignments(
+              facebook::velox::exec::test::HiveConnectorTestBase::
+                  allRegularColumns(rowType))
+          .endTableScan()
+          .planNode();
+
+  // Equivalent remaining-filter-only scan (empty subfieldFilters; the 500ns
+  // TimestampRange is extracted from the remaining filter at scan time).
+  auto remainingFilterExpr = std::make_shared<core::CallTypedExpr>(
+      BOOLEAN(),
+      std::vector<core::TypedExprPtr>{
+          std::make_shared<core::FieldAccessTypedExpr>(TIMESTAMP(), "ts"),
+          std::make_shared<core::ConstantTypedExpr>(
+              TIMESTAMP(), variant(Timestamp(1'700'000'000, 500)))},
+      "gte");
+  auto remainingFilterPlan =
+      PlanBuilder(pool_.get())
+          .startTableScan()
+          .outputType(rowType)
+          .tableHandle(makeTableHandle(
+              "parquet_table", rowType, {}, remainingFilterExpr))
+          .assignments(
+              facebook::velox::exec::test::HiveConnectorTestBase::
+                  allRegularColumns(rowType))
+          .endTableScan()
+          .planNode();
+
+  // Non-extractable comparison with an unrepresentable 500ns constant.
+  auto coalesceExpr = std::make_shared<core::CallTypedExpr>(
+      TIMESTAMP(),
+      std::vector<core::TypedExprPtr>{
+          std::make_shared<core::FieldAccessTypedExpr>(TIMESTAMP(), "ts"),
+          std::make_shared<core::FieldAccessTypedExpr>(TIMESTAMP(), "ts")},
+      "coalesce");
+  auto nonExtractableRemainingExpr = std::make_shared<core::CallTypedExpr>(
+      BOOLEAN(),
+      std::vector<core::TypedExprPtr>{
+          coalesceExpr,
+          std::make_shared<core::ConstantTypedExpr>(
+              TIMESTAMP(), variant(Timestamp(1'700'000'000, 500)))},
+      "gte");
+  auto nonExtractablePlan =
+      PlanBuilder(pool_.get())
+          .startTableScan()
+          .outputType(rowType)
+          .tableHandle(makeTableHandle(
+              "parquet_table", rowType, {}, nonExtractableRemainingExpr))
+          .assignments(
+              facebook::velox::exec::test::HiveConnectorTestBase::
+                  allRegularColumns(rowType))
+          .endTableScan()
+          .planNode();
+
+  for (const auto& [label, plan] :
+       {std::pair{"subfield", subfieldPlan},
+        std::pair{"remainingFilter", remainingFilterPlan},
+        std::pair{"nonExtractable", nonExtractablePlan}}) {
+    SCOPED_TRACE(label);
+    auto run = [&](std::shared_ptr<Task>& task) {
+      return AssertQueryBuilder(plan)
+          .config(CudfConfig::kCudfAllowCpuFallback, "true")
+          .split(makeCudfHiveSplit(file->getPath()))
+          .copyResults(pool_.get(), task);
+    };
+
+    std::shared_ptr<Task> gpuTask;
+    const auto gpuResult = run(gpuTask);
+    EXPECT_FALSE(toPlanStats(gpuTask->taskStats())
+                     .at(plan->id())
+                     .operatorStats.contains("CudfToVelox"));
+
+    // Disabling CPU fallback must reject the scan-only plan.
+    VELOX_ASSERT_THROW(
+        AssertQueryBuilder(plan)
+            .config(CudfConfig::kCudfAllowCpuFallback, "false")
+            .split(makeCudfHiveSplit(file->getPath()))
+            .copyResults(pool_.get()),
+        "Replacement with cuDF operator failed");
+
+    unregisterCudf();
+    SCOPE_EXIT {
+      registerCudf();
+    };
+    std::shared_ptr<Task> cpuTask;
+    const auto cpuResult = run(cpuTask);
+    assertEqualResults({cpuResult}, {gpuResult});
+  }
+
+  // Combined sampling (rand() < 0.5) + extracted 500ns bound must still be
+  // rejected when cudf.allow_cpu_fallback=false, even though sampling would
+  // otherwise be the first rejection diagnostic.
+  auto randLessThanHalf = std::make_shared<core::CallTypedExpr>(
+      BOOLEAN(),
+      std::vector<core::TypedExprPtr>{
+          std::make_shared<core::CallTypedExpr>(
+              DOUBLE(), std::vector<core::TypedExprPtr>{}, "rand"),
+          std::make_shared<core::ConstantTypedExpr>(DOUBLE(), variant(0.5))},
+      "lt");
+  auto samplingAndBoundExpr = std::make_shared<core::CallTypedExpr>(
+      BOOLEAN(),
+      std::vector<core::TypedExprPtr>{randLessThanHalf, remainingFilterExpr},
+      "and");
+  auto samplingAndBoundPlan =
+      PlanBuilder(pool_.get())
+          .startTableScan()
+          .outputType(rowType)
+          .tableHandle(makeTableHandle(
+              "parquet_table", rowType, {}, samplingAndBoundExpr))
+          .assignments(
+              facebook::velox::exec::test::HiveConnectorTestBase::
+                  allRegularColumns(rowType))
+          .endTableScan()
+          .planNode();
+  VELOX_ASSERT_THROW(
+      AssertQueryBuilder(samplingAndBoundPlan)
+          .config(CudfConfig::kCudfAllowCpuFallback, "false")
+          .split(makeCudfHiveSplit(file->getPath()))
+          .copyResults(pool_.get()),
+      "Replacement with cuDF operator failed");
+
+  // Unrelated CPU-scan control (sampling alone, no unrepresentable TIMESTAMP):
+  // the scan-only no-fallback policy for timestamps must not broaden to
+  // unrelated CPU scans.
+  auto samplingOnlyPlan =
+      PlanBuilder(pool_.get())
+          .startTableScan()
+          .outputType(rowType)
+          .tableHandle(
+              makeTableHandle("parquet_table", rowType, {}, randLessThanHalf))
+          .assignments(
+              facebook::velox::exec::test::HiveConnectorTestBase::
+                  allRegularColumns(rowType))
+          .endTableScan()
+          .planNode();
+  std::shared_ptr<Task> samplingTask;
+  ASSERT_NO_THROW(
+      AssertQueryBuilder(samplingOnlyPlan)
+          .config(CudfConfig::kCudfAllowCpuFallback, "false")
+          .split(makeCudfHiveSplit(file->getPath()))
+          .copyResults(pool_.get(), samplingTask));
+  EXPECT_FALSE(toPlanStats(samplingTask->taskStats())
+                   .at(samplingOnlyPlan->id())
+                   .operatorStats.contains("CudfToVelox"));
+}
+
+TEST_F(TableScanTest, timestampUnusedSchemaColumnPrecisionRunsOnGpu) {
+  const auto fullType = ROW({"id", "ts"}, {BIGINT(), TIMESTAMP()});
+  const auto outputType = ROW({"id"}, {BIGINT()});
+  auto data = makeRowVector(
+      {"id", "ts"},
+      {makeFlatVector<int64_t>({1, 2, 3}),
+       makeFlatVector<Timestamp>(
+           {Timestamp(1'700'000'000, 0),
+            Timestamp(1'700'000'001, 0),
+            Timestamp(1'700'000'002, 0)})});
+  auto file = TempFilePath::create();
+  writeToFile(file->getPath(), data);
+
+  // Unfiltered ID-only plain Hive scan does not read or evaluate 'ts', so
+  // reader.timestamp_unit=9 must NOT force fallback even with fallback off.
+  auto plan = PlanBuilder(pool_.get())
+                  .startTableScan()
+                  .connectorId(kCudfHiveConnectorId)
+                  .outputType(outputType)
+                  .dataColumns(fullType)
+                  .assignments(
+                      facebook::velox::exec::test::HiveConnectorTestBase::
+                          allRegularColumns(fullType))
+                  .endTableScan()
+                  .planNode();
+
+  auto run = [&](std::shared_ptr<Task>& task) {
+    return AssertQueryBuilder(plan)
+        .config(CudfConfig::kCudfAllowCpuFallback, "false")
+        .connectorSessionProperty(
+            kCudfHiveConnectorId,
+            hive::HiveConfig::kReadTimestampUnitSession,
+            "9")
+        .split(makeCudfHiveSplit(file->getPath()))
+        .copyResults(pool_.get(), task);
+  };
+
+  std::shared_ptr<Task> gpuTask;
+  const auto gpuResult = run(gpuTask);
+  EXPECT_TRUE(wasCudfDataSourceUsed(gpuTask, plan->id()));
+
+  unregisterCudf();
+  SCOPE_EXIT {
+    registerCudf();
+  };
+  std::shared_ptr<Task> cpuTask;
+  const auto cpuResult = run(cpuTask);
+  assertEqualResults({cpuResult}, {gpuResult});
+}
+
+TEST_F(TableScanTest, timestampUnprojectedRemainingFilterPrecisionFallsBack) {
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+  const auto fullType =
+      ROW({"id", "ts1", "ts2"}, {BIGINT(), TIMESTAMP(), TIMESTAMP()});
+  const auto outputType = ROW({"id"}, {BIGINT()});
+  auto data = makeRowVector(
+      {"id", "ts1", "ts2"},
+      {makeFlatVector<int64_t>({1, 2}),
+       makeFlatVector<Timestamp>(
+           {Timestamp(1'700'000'000, 0), Timestamp(1'700'000'001, 500)}),
+       makeFlatVector<Timestamp>(
+           {Timestamp(1'700'000'000, 1), Timestamp(1'700'000'001, 500)})});
+
+  auto file = TempFilePath::create();
+  {
+    config.timestampUnit = cudf::type_id::TIMESTAMP_NANOSECONDS;
+    const auto stream = cudf::get_default_stream();
+    auto table = with_arrow::toCudfTable(
+        data, pool(), stream, cudf::get_current_device_resource_ref());
+    cudf::io::table_input_metadata metadata(table->view());
+    metadata.column_metadata[0].set_name("id");
+    metadata.column_metadata[1].set_name("ts1");
+    metadata.column_metadata[2].set_name("ts2");
+    cudf::io::write_parquet(
+        cudf::io::parquet_writer_options::builder(
+            cudf::io::sink_info{file->getPath()}, table->view())
+            .metadata(metadata)
+            .build(),
+        stream);
+  }
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+
+  auto plan =
+      PlanBuilder(pool_.get())
+          .startTableScan()
+          .connectorId(kCudfHiveConnectorId)
+          .outputType(outputType)
+          .dataColumns(fullType)
+          .assignments(
+              facebook::velox::exec::test::HiveConnectorTestBase::
+                  allRegularColumns(fullType))
+          .remainingFilter("ts1 = ts2")
+          .endTableScan()
+          .planNode();
+
+  auto run = [&](std::shared_ptr<Task>& task) {
+    return AssertQueryBuilder(plan)
+        .config(CudfConfig::kCudfAllowCpuFallback, "true")
+        .connectorSessionProperty(
+            kCudfHiveConnectorId,
+            hive::HiveConfig::kReadTimestampUnitSession,
+            "9")
+        .split(makeCudfHiveSplit(file->getPath()))
+        .copyResults(pool_.get(), task);
+  };
+
+  std::shared_ptr<Task> gpuTask;
+  const auto gpuResult = run(gpuTask);
+  EXPECT_FALSE(wasCudfDataSourceUsed(gpuTask, plan->id()));
+
+  unregisterCudf();
+  SCOPE_EXIT {
+    registerCudf();
+  };
+  std::shared_ptr<Task> cpuTask;
+  const auto cpuResult = run(cpuTask);
+  assertEqualResults({cpuResult}, {gpuResult});
+  // Only id=2 matches (id=1 differs by 1ns).
+  EXPECT_EQ(gpuResult->size(), 1);
+}
+
+TEST_F(TableScanTest, timestampMillisStatsOutsideUnitRangeFails) {
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+  // Year 300000 fits in INT64 ms (~9.4e15 ms) but overflows INT64 us.
+  const Timestamp year300000(9'404'000'000'000LL, 0);
+  auto input = makeRowVector({"ts"}, {makeFlatVector<Timestamp>({year300000})});
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MILLISECONDS;
+  const auto stream = cudf::get_default_stream();
+  auto table = with_arrow::toCudfTable(
+      input, pool(), stream, cudf::get_current_device_resource_ref());
+  cudf::io::table_input_metadata metadata(table->view());
+  metadata.column_metadata[0].set_name("ts");
+  auto file = TempFilePath::create();
+  cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(
+          cudf::io::sink_info{file->getPath()}, table->view())
+          .metadata(metadata)
+          .build(),
+      stream);
+
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+  auto plan = PlanBuilder(pool_.get())
+                  .startTableScan()
+                  .connectorId(kCudfHiveConnectorId)
+                  .outputType(input->rowType())
+                  .dataColumns(input->rowType())
+                  .endTableScan()
+                  .planNode();
+  VELOX_ASSERT_USER_THROW(
+      AssertQueryBuilder(plan)
+          .split(makeCudfHiveSplit(file->getPath()))
+          .copyResults(pool_.get()),
+      "cudf.timestamp_unit=us");
+}
+
+TEST_F(TableScanTest, timestampMillisStatsInRangeReads) {
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+  // 0001-01-01 00:00:00 through 9999-12-31 23:59:59.999.
+  auto input = makeRowVector(
+      {"ts"},
+      {makeFlatVector<Timestamp>(
+          {Timestamp(-62'135'596'800LL, 0),
+           Timestamp(0, 0),
+           Timestamp(253'402'300'799LL, 999'000'000)})});
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MILLISECONDS;
+  const auto stream = cudf::get_default_stream();
+  auto table = with_arrow::toCudfTable(
+      input, pool(), stream, cudf::get_current_device_resource_ref());
+  cudf::io::table_input_metadata metadata(table->view());
+  metadata.column_metadata[0].set_name("ts");
+  auto file = TempFilePath::create();
+  cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(
+          cudf::io::sink_info{file->getPath()}, table->view())
+          .metadata(metadata)
+          .build(),
+      stream);
+
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+  auto plan = PlanBuilder(pool_.get())
+                  .startTableScan()
+                  .connectorId(kCudfHiveConnectorId)
+                  .outputType(input->rowType())
+                  .dataColumns(input->rowType())
+                  .endTableScan()
+                  .planNode();
+  auto run = [&]() {
+    return AssertQueryBuilder(plan)
+        .split(makeCudfHiveSplit(file->getPath()))
+        .copyResults(pool_.get());
+  };
+  auto gpuResult = run();
+  unregisterCudf();
+  SCOPE_EXIT {
+    registerCudf();
+  };
+  auto cpuResult = run();
+  assertEqualResults({cpuResult}, {gpuResult});
+}
+
+TEST_F(TableScanTest, timestampMillisMissingStatsProceeds) {
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+  const Timestamp year300000(9'404'000'000'000LL, 0);
+  auto input = makeRowVector({"ts"}, {makeFlatVector<Timestamp>({year300000})});
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MILLISECONDS;
+  const auto stream = cudf::get_default_stream();
+  auto table = with_arrow::toCudfTable(
+      input, pool(), stream, cudf::get_current_device_resource_ref());
+  cudf::io::table_input_metadata metadata(table->view());
+  metadata.column_metadata[0].set_name("ts");
+  auto file = TempFilePath::create();
+  cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(
+          cudf::io::sink_info{file->getPath()}, table->view())
+          .metadata(metadata)
+          .stats_level(cudf::io::statistics_freq::STATISTICS_NONE)
+          .build(),
+      stream);
+
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+  auto plan = PlanBuilder(pool_.get())
+                  .startTableScan()
+                  .connectorId(kCudfHiveConnectorId)
+                  .outputType(input->rowType())
+                  .dataColumns(input->rowType())
+                  .endTableScan()
+                  .planNode();
+  // Without statistics, the interim guard does not reject the split.
+  auto result = AssertQueryBuilder(plan)
+                    .split(makeCudfHiveSplit(file->getPath()))
+                    .copyResults(pool_.get());
+  EXPECT_EQ(result->size(), 1);
+}
+
+TEST_F(TableScanTest, timestampMicrosNanosFilesNotStatsChecked) {
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+  const auto stream = cudf::get_default_stream();
+  for (const auto fileUnit :
+       {cudf::type_id::TIMESTAMP_MICROSECONDS,
+        cudf::type_id::TIMESTAMP_NANOSECONDS}) {
+    auto input = makeRowVector(
+        {"ts"},
+        {makeFlatVector<Timestamp>(
+            {Timestamp(1'700'000'000, 123'000'000),
+             Timestamp(1'700'000'001, 456'000'000)})});
+    config.timestampUnit = fileUnit;
+    auto table = with_arrow::toCudfTable(
+        input, pool(), stream, cudf::get_current_device_resource_ref());
+    cudf::io::table_input_metadata metadata(table->view());
+    metadata.column_metadata[0].set_name("ts");
+    auto file = TempFilePath::create();
+    cudf::io::write_parquet(
+        cudf::io::parquet_writer_options::builder(
+            cudf::io::sink_info{file->getPath()}, table->view())
+            .metadata(metadata)
+            .build(),
+        stream);
+
+    config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+    auto plan = PlanBuilder(pool_.get())
+                    .startTableScan()
+                    .connectorId(kCudfHiveConnectorId)
+                    .outputType(input->rowType())
+                    .dataColumns(input->rowType())
+                    .endTableScan()
+                    .planNode();
+    auto run = [&]() {
+      return AssertQueryBuilder(plan)
+          .split(makeCudfHiveSplit(file->getPath()))
+          .copyResults(pool_.get());
+    };
+    auto gpuResult = run();
+    unregisterCudf();
+    SCOPE_EXIT {
+      registerCudf();
+    };
+    auto cpuResult = run();
+    assertEqualResults({cpuResult}, {gpuResult});
+  }
+}
+
+TEST_F(TableScanTest, timestampMicrosStatsOutsideNanosecondRangeFails) {
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+  const Timestamp year2500(16'725'225'600LL, 0);
+  auto input = makeRowVector({"ts"}, {makeFlatVector<Timestamp>({year2500})});
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+  const auto stream = cudf::get_default_stream();
+  auto table = with_arrow::toCudfTable(
+      input, pool(), stream, cudf::get_current_device_resource_ref());
+  cudf::io::table_input_metadata metadata(table->view());
+  metadata.column_metadata[0].set_name("ts");
+  auto file = TempFilePath::create();
+  cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(
+          cudf::io::sink_info{file->getPath()}, table->view())
+          .metadata(metadata)
+          .build(),
+      stream);
+
+  config.timestampUnit = cudf::type_id::TIMESTAMP_NANOSECONDS;
+  auto plan = PlanBuilder(pool_.get())
+                  .startTableScan()
+                  .connectorId(kCudfHiveConnectorId)
+                  .outputType(input->rowType())
+                  .dataColumns(input->rowType())
+                  .endTableScan()
+                  .planNode();
+  VELOX_ASSERT_USER_THROW(
+      AssertQueryBuilder(plan)
+          .split(makeCudfHiveSplit(file->getPath()))
+          .copyResults(pool_.get()),
+      "cudf.timestamp_unit=ns");
+}
+
+TEST_F(TableScanTest, timestampScanJoinsConvertedCpuData) {
+  const auto scanType = ROW({"ts", "id"}, {TIMESTAMP(), BIGINT()});
+  auto scanData = makeRowVector(
+      {"ts", "id"},
+      {makeFlatVector<Timestamp>(
+           {Timestamp(1'700'000'000, 0),
+            Timestamp(1'700'000'010, 0),
+            Timestamp(1'700'000'020, 0)}),
+       makeFlatVector<int64_t>({1, 2, 3})});
+  auto file = TempFilePath::create();
+  writeToFile(file->getPath(), scanData);
+
+  auto rightData = makeRowVector(
+      {"r_ts", "r_val"},
+      {makeFlatVector<Timestamp>(
+           {Timestamp(1'700'000'010, 0), Timestamp(1'700'000'020, 0)}),
+       makeFlatVector<int64_t>({100, 200})});
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  core::PlanNodeId scanId;
+  core::PlanNodeId joinId;
+  auto plan =
+      PlanBuilder(planNodeIdGenerator, pool_.get())
+          .startTableScan()
+          .connectorId(kCudfHiveConnectorId)
+          .outputType(scanType)
+          .dataColumns(scanType)
+          .assignments(
+              facebook::velox::exec::test::HiveConnectorTestBase::
+                  allRegularColumns(scanType))
+          .subfieldFilter("ts >= timestamp '2023-11-14 22:13:30'")
+          .endTableScan()
+          .capturePlanNodeId(scanId)
+          .hashJoin(
+              {"ts"},
+              {"r_ts"},
+              PlanBuilder(planNodeIdGenerator, pool_.get())
+                  .values({rightData})
+                  .planNode(),
+              "",
+              {"id", "ts", "r_val"})
+          .capturePlanNodeId(joinId)
+          .planNode();
+
+  auto run = [&](std::shared_ptr<Task>& task) {
+    return AssertQueryBuilder(plan)
+        .split(scanId, makeCudfHiveSplit(file->getPath()))
+        .copyResults(pool_.get(), task);
+  };
+
+  std::shared_ptr<Task> gpuTask;
+  auto gpuResult = run(gpuTask);
+  EXPECT_TRUE(wasCudfDataSourceUsed(gpuTask, scanId));
+  const auto gpuStats = toPlanStats(gpuTask->taskStats());
+  EXPECT_TRUE(gpuStats.at(joinId).operatorStats.contains("CudfHashJoinProbe"));
+
+  unregisterCudf();
+  SCOPE_EXIT {
+    registerCudf();
+  };
+  std::shared_ptr<Task> cpuTask;
+  auto cpuResult = run(cpuTask);
+  assertEqualResults({cpuResult}, {gpuResult});
+}
+
+TEST_F(TableScanTest, timestampFunctionAndAggregateOutputs) {
+  const auto scanType = ROW({"grp", "ts"}, {BIGINT(), TIMESTAMP()});
+  auto scanData = makeRowVector(
+      {"grp", "ts"},
+      {makeFlatVector<int64_t>({1, 1, 2}),
+       makeFlatVector<Timestamp>(
+           {Timestamp(1'700'000'000, 0),
+            Timestamp(1'700'002'800, 0),
+            Timestamp(1'700'003'600, 0)})});
+  // Use two distinct unread files so cache hits do not suppress
+  // kDwioStorageReadBytes on either scan branch.
+  auto leftFile = TempFilePath::create();
+  auto rightFile = TempFilePath::create();
+  writeToFile(leftFile->getPath(), scanData);
+  writeToFile(rightFile->getPath(), scanData);
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  core::PlanNodeId scanLeftId;
+  core::PlanNodeId scanRightId;
+  core::PlanNodeId projectId;
+  core::PlanNodeId aggId;
+  core::PlanNodeId compareId;
+  auto aggBranch =
+      PlanBuilder(planNodeIdGenerator, pool_.get())
+          .startTableScan()
+          .connectorId(kCudfHiveConnectorId)
+          .outputType(scanType)
+          .dataColumns(scanType)
+          .assignments(
+              facebook::velox::exec::test::HiveConnectorTestBase::
+                  allRegularColumns(scanType))
+          .endTableScan()
+          .capturePlanNodeId(scanRightId)
+          .singleAggregation({"grp"}, {"max(ts) AS max_ts"})
+          .capturePlanNodeId(aggId)
+          .project({"grp AS r_grp", "max_ts"})
+          .planNode();
+
+  auto plan =
+      PlanBuilder(planNodeIdGenerator, pool_.get())
+          .startTableScan()
+          .connectorId(kCudfHiveConnectorId)
+          .outputType(scanType)
+          .dataColumns(scanType)
+          .assignments(
+              facebook::velox::exec::test::HiveConnectorTestBase::
+                  allRegularColumns(scanType))
+          .endTableScan()
+          .capturePlanNodeId(scanLeftId)
+          .project({"grp", "ts", "ts = date_trunc('hour', ts) AS on_hour"})
+          .capturePlanNodeId(projectId)
+          .hashJoin(
+              {"grp"},
+              {"r_grp"},
+              aggBranch,
+              "",
+              {"grp", "ts", "on_hour", "max_ts"})
+          .project({"grp", "on_hour", "ts = max_ts AS is_max"})
+          .capturePlanNodeId(compareId)
+          .planNode();
+
+  auto run = [&](std::shared_ptr<Task>& task) {
+    return AssertQueryBuilder(plan)
+        .split(scanLeftId, makeCudfHiveSplit(leftFile->getPath()))
+        .split(scanRightId, makeCudfHiveSplit(rightFile->getPath()))
+        .copyResults(pool_.get(), task);
+  };
+
+  std::shared_ptr<Task> gpuTask;
+  auto gpuResult = run(gpuTask);
+  EXPECT_TRUE(wasCudfDataSourceUsed(gpuTask, scanLeftId));
+  const auto gpuStats = toPlanStats(gpuTask->taskStats());
+  EXPECT_TRUE(
+      gpuStats.at(projectId).operatorStats.contains("CudfFilterProject"));
+  EXPECT_TRUE(
+      gpuStats.at(compareId).operatorStats.contains("CudfFilterProject"));
+  bool hasCudfAgg = false;
+  for (const auto& [opType, _] : gpuStats.at(aggId).operatorStats) {
+    if (opType.starts_with("CudfAggregation") ||
+        opType.starts_with("CudfGroupby") ||
+        opType.starts_with("CudfReduce")) {
+      hasCudfAgg = true;
+    }
+  }
+  EXPECT_TRUE(hasCudfAgg);
+
+  unregisterCudf();
+  SCOPE_EXIT {
+    registerCudf();
+  };
+  std::shared_ptr<Task> cpuTask;
+  auto cpuResult = run(cpuTask);
+  assertEqualResults({cpuResult}, {gpuResult});
+}
+
+TEST_F(TableScanTest, timestampSentinelsAndFarDates) {
+  // 0001-01-01 00:00:00, 1500-06-01 00:00:00, 2500-06-01 00:00:00,
+  // 9999-12-31 23:59:59.999999.
+  const std::vector<Timestamp> sentinels{
+      Timestamp(-62'135'596'800LL, 0),
+      Timestamp(-14'818'752'000LL, 0),
+      Timestamp(16'738'358'400LL, 0),
+      Timestamp(253'402'300'799LL, 999'999'000)};
+
+  const auto scanType = ROW({"id", "ts"}, {BIGINT(), TIMESTAMP()});
+  auto scanData = makeRowVector(
+      {"id", "ts"},
+      {makeFlatVector<int64_t>({1, 2, 3, 4}),
+       makeFlatVector<Timestamp>(sentinels)});
+  auto file = TempFilePath::create();
+  writeToFile(file->getPath(), scanData);
+
+  auto rightData = makeRowVector(
+      {"r_id", "r_ts"},
+      {makeFlatVector<int64_t>({1, 2, 3, 4}),
+       makeFlatVector<Timestamp>(sentinels)});
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  core::PlanNodeId scanId;
+  core::PlanNodeId projectId;
+  auto plan =
+      PlanBuilder(planNodeIdGenerator, pool_.get())
+          .startTableScan()
+          .connectorId(kCudfHiveConnectorId)
+          .outputType(scanType)
+          .dataColumns(scanType)
+          .assignments(
+              facebook::velox::exec::test::HiveConnectorTestBase::
+                  allRegularColumns(scanType))
+          .endTableScan()
+          .capturePlanNodeId(scanId)
+          .hashJoin(
+              {"id"},
+              {"r_id"},
+              PlanBuilder(planNodeIdGenerator, pool_.get())
+                  .values({rightData})
+                  .planNode(),
+              "",
+              {"id", "ts", "r_ts"})
+          .project({"id", "ts", "r_ts", "ts = r_ts AS eq"})
+          .capturePlanNodeId(projectId)
+          .planNode();
+
+  auto run = [&](std::shared_ptr<Task>& task) {
+    return AssertQueryBuilder(plan)
+        .connectorSessionProperty(
+            kCudfHiveConnectorId,
+            hive::HiveConfig::kReadTimestampUnitSession,
+            "6")
+        .split(scanId, makeCudfHiveSplit(file->getPath()))
+        .copyResults(pool_.get(), task);
+  };
+
+  std::shared_ptr<Task> gpuTask;
+  auto gpuResult = run(gpuTask);
+  const auto gpuStats = toPlanStats(gpuTask->taskStats());
+  EXPECT_TRUE(
+      gpuStats.at(projectId).operatorStats.contains("CudfFilterProject"));
+
+  unregisterCudf();
+  SCOPE_EXIT {
+    registerCudf();
+  };
+  std::shared_ptr<Task> cpuTask;
+  auto cpuResult = run(cpuTask);
+  assertEqualResults({cpuResult}, {gpuResult});
+}
+
+TEST_F(TableScanTest, timestampScanJoinsCpuCastVarchar) {
+  const auto scanType = ROW({"id", "ts"}, {BIGINT(), TIMESTAMP()});
+  // 2024-01-01 12:00:00.123456 stored at microseconds in Parquet.
+  auto scanData = makeRowVector(
+      {"id", "ts"},
+      {makeFlatVector<int64_t>({1}),
+       makeFlatVector<Timestamp>({Timestamp(1'704'110'400LL, 123'456'000)})});
+  auto file = TempFilePath::create();
+  writeToFile(file->getPath(), scanData);
+
+  // Values node holds only VARCHAR (no TIMESTAMP, so P2 does not trigger).
+  // CAST(s AS timestamp) runs on CPU and converts to cuDF at us.
+  auto rightData = makeRowVector(
+      {"s"},
+      {makeFlatVector<std::string>(
+          {"2024-01-01 12:00:00.123456", "2024-01-01 12:00:00.123"})});
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  core::PlanNodeId scanId;
+  core::PlanNodeId joinId;
+  core::PlanNodeId projectId;
+  auto plan =
+      PlanBuilder(planNodeIdGenerator, pool_.get())
+          .startTableScan()
+          .connectorId(kCudfHiveConnectorId)
+          .outputType(scanType)
+          .dataColumns(scanType)
+          .assignments(
+              facebook::velox::exec::test::HiveConnectorTestBase::
+                  allRegularColumns(scanType))
+          .endTableScan()
+          .capturePlanNodeId(scanId)
+          .hashJoin(
+              {"ts"},
+              {"cast_ts"},
+              PlanBuilder(planNodeIdGenerator, pool_.get())
+                  .values({rightData})
+                  .project({"s", "CAST(s AS timestamp) AS cast_ts"})
+                  .planNode(),
+              "",
+              {"id", "ts", "s", "cast_ts"})
+          .capturePlanNodeId(joinId)
+          .project({"id", "ts", "s", "ts = cast_ts AS eq"})
+          .capturePlanNodeId(projectId)
+          .planNode();
+
+  auto run = [&](std::shared_ptr<Task>& task) {
+    return AssertQueryBuilder(plan)
+        .config(CudfConfig::kCudfAllowCpuFallback, "true")
+        .split(scanId, makeCudfHiveSplit(file->getPath()))
+        .copyResults(pool_.get(), task);
+  };
+
+  std::shared_ptr<Task> gpuTask;
+  auto gpuResult = run(gpuTask);
+  EXPECT_TRUE(wasCudfDataSourceUsed(gpuTask, scanId));
+  const auto gpuStats = toPlanStats(gpuTask->taskStats());
+  EXPECT_TRUE(gpuStats.at(joinId).operatorStats.contains("CudfHashJoinProbe"));
+  EXPECT_TRUE(
+      gpuStats.at(projectId).operatorStats.contains("CudfFilterProject"));
+
+  unregisterCudf();
+  SCOPE_EXIT {
+    registerCudf();
+  };
+  std::shared_ptr<Task> cpuTask;
+  auto cpuResult = run(cpuTask);
+  assertEqualResults({cpuResult}, {gpuResult});
+  // Only the millisecond string matches the scan value floored to ms.
+  EXPECT_EQ(gpuResult->size(), 1);
 }

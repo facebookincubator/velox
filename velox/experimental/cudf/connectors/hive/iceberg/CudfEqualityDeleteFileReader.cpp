@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/connectors/hive/BufferedInputDataSource.h"
 #include "velox/experimental/cudf/connectors/hive/CudfSplitReader.h"
@@ -174,11 +175,16 @@ void CudfEqualityDeleteFileReader::directReadEqualityDeleteFile(
     return cudf::io::source_info{deleteFile.filePath};
   }();
 
-  // Read the equality delete file
+  // Read the equality delete file at the configured cuDF timestamp unit and
+  // floor timestamp keys to milliseconds, matching Velox CPU's
+  // EqualityDeleteFileReader (which uses RowReaderOptions's default precision).
+  const auto targetTimestampType =
+      cudf::data_type{CudfConfig::getInstance().timestampUnit};
   auto options =
       cudf::io::parquet_reader_options::builder(std::move(sourceInfo))
           .case_sensitive_names(not caseInsensitiveColumnNames)
           .column_names(equalityColumnNames_)
+          .timestamp_type(targetTimestampType)
           .build();
   auto stream = cudfGlobalStreamPool().get_stream();
   auto mr = get_output_mr();
@@ -188,6 +194,18 @@ void CudfEqualityDeleteFileReader::directReadEqualityDeleteFile(
       /*numPrependedColumns=*/0,
       stream,
       mr);
+  {
+    auto columns = deleteKeyTable_->release();
+    for (auto& column : columns) {
+      column = normalizeTimestampColumn(
+          std::move(column),
+          targetTimestampType,
+          /*precision=*/3,
+          stream,
+          mr);
+    }
+    deleteKeyTable_ = std::make_unique<cudf::table>(std::move(columns));
+  }
   stream.sync();
 
   VELOX_CHECK_NOT_NULL(deleteKeyTable_);
@@ -251,7 +269,8 @@ void CudfEqualityDeleteFileReader::applyDeletes(
     const std::vector<std::string>& inputColumnNames,
     cudf::mutable_column_view const& deleteMask,
     cuda::stream_ref stream,
-    cudf::data_type timestampType) {
+    cudf::data_type timestampType,
+    uint8_t readTimestampPrecision) {
   const auto numRows = table.num_rows();
   if (empty() or numRows == 0) {
     return;
@@ -265,15 +284,13 @@ void CudfEqualityDeleteFileReader::applyDeletes(
   // inner_join returns (probeIndices, buildindices); we only need the probe
   // side to know which data rows to delete.
   auto probeTable = table.select(equalityColumnIndices_);
-  // Match the keys at the session unit, as when the data is read at that
-  // unit, but keep the columns deferred timestamp filters use unrounded.
+  // Normalize probe timestamp keys to the configured unit and CPU reader
+  // precision, keeping the columns deferred timestamp filters use unrounded.
   std::vector<std::unique_ptr<cudf::column>> timestampKeys;
   for (auto& key : probeTable) {
-    if (cudf::is_timestamp(key.type()) &&
-        key.type().id() != cudf::type_id::TIMESTAMP_DAYS &&
-        key.type() != timestampType) {
-      timestampKeys.push_back(
-          cudf::cast(key, timestampType, stream, tempMrs()));
+    if (auto normalized = normalizeTimestampColumnView(
+            key, timestampType, readTimestampPrecision, stream, get_temp_mr())) {
+      timestampKeys.push_back(std::move(normalized));
       key = timestampKeys.back()->view();
     }
   }

@@ -15,6 +15,8 @@
  */
 
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/TimestampUtils.h"
+#include "velox/experimental/cudf/connectors/hive/iceberg/CudfIcebergConnector.h"
 #include "velox/experimental/cudf/exec/CudfConversion.h"
 #include "velox/experimental/cudf/exec/CudfHashJoin.h"
 #include "velox/experimental/cudf/exec/CudfNestedLoopJoin.h"
@@ -24,6 +26,7 @@
 #include "velox/experimental/cudf/exec/OperatorAdapters.h"
 #include "velox/experimental/cudf/exec/PrestoAggregateFunctions.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
+#include "velox/experimental/cudf/exec/Validation.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/AstExpression.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
@@ -34,6 +37,11 @@
 
 #include "folly/Conv.h"
 #include "velox/common/base/Exceptions.h"
+#include "velox/connectors/ConnectorRegistry.h"
+#include "velox/connectors/common/FileConnector.h"
+#include "velox/connectors/hive/HiveConfig.h"
+#include "velox/connectors/hive/TableHandle.h"
+#include "velox/core/PlanNode.h"
 #include "velox/exec/TableScan.h"
 #include "velox/exec/Task.h"
 
@@ -51,6 +59,179 @@ namespace {
 template <class... Deriveds, class Base>
 bool isAnyOf(const Base* p) {
   return ((dynamic_cast<const Deriveds*>(p) != nullptr) || ...);
+}
+
+// Plan-time task-level check (P2): returns a reason to keep all non-TableScan
+// operators in this task on the CPU if the plan fragment contains any
+// statically detectable source of TIMESTAMP values not representable in
+// cudf.timestamp_unit (S1-S4).
+std::optional<std::string> findTaskTimestampFallbackReason(
+    const core::PlanNodePtr& root,
+    core::QueryCtx* queryCtx,
+    cudf::type_id unit) {
+  if (!root) {
+    return std::nullopt;
+  }
+  static const auto kEmptyConfig = std::make_shared<const config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{});
+
+  auto checkNode = [&](auto&& self,
+                       const core::PlanNodePtr& node) -> std::optional<std::string> {
+    if (!node) {
+      return std::nullopt;
+    }
+
+    // S1: TableScanNode reading/filtering TIMESTAMP when reader precision is
+    // finer than cudf.timestamp_unit. For Iceberg, conservatively check
+    // dataColumns() because split-time equality-delete files can key on
+    // unprojected columns.
+    if (const auto* scan = dynamic_cast<const core::TableScanNode*>(node.get())) {
+      if (queryCtx != nullptr) {
+        const auto& connectorId = scan->tableHandle()->connectorId();
+        const auto connector =
+            velox::connector::ConnectorRegistry::tryGet(*queryCtx, connectorId);
+        if (dynamic_cast<const velox::connector::FileConnector*>(
+                connector.get()) != nullptr) {
+          const auto hiveHandle = std::dynamic_pointer_cast<
+              const velox::connector::hive::HiveTableHandle>(
+              scan->tableHandle());
+          const bool isIceberg =
+              dynamic_cast<
+                  const connector::hive::iceberg::CudfIcebergConnector*>(
+                  connector.get()) != nullptr;
+          const bool scanUsesTimestamp =
+              typeContainsTimestamp(scan->outputType()) ||
+              (hiveHandle &&
+               (exprContainsTimestamp(hiveHandle->remainingFilter()) ||
+                subfieldFiltersReferenceTimestamp(
+                    hiveHandle->subfieldFilters(), hiveHandle->dataColumns()) ||
+                (isIceberg &&
+                 typeContainsTimestamp(hiveHandle->dataColumns()))));
+          if (scanUsesTimestamp) {
+            const auto connectorCfg = connector->connectorConfig();
+            const velox::connector::hive::HiveConfig hiveConfig(
+                connectorCfg ? connectorCfg : kEmptyConfig);
+            const auto* sessionProps =
+                queryCtx->connectorSessionProperties(connectorId);
+            const auto readerPrecision = hiveConfig.readTimestampUnit(
+                sessionProps ? sessionProps : kEmptyConfig.get());
+            if (isReaderTimestampPrecisionFinerThanUnit(
+                    readerPrecision, unit)) {
+              return fmt::format(
+                  "TableScan {} reads TIMESTAMP with reader.timestamp_unit={} "
+                  "finer than cudf.timestamp_unit={}",
+                  scan->id(),
+                  readerPrecision,
+                  timestampUnitName(unit));
+            }
+          }
+        }
+      }
+    }
+
+    // S2: ValuesNode holding an unrepresentable TIMESTAMP value.
+    if (const auto* values = dynamic_cast<const core::ValuesNode*>(node.get())) {
+      for (const auto& vec : values->values()) {
+        if (vec) {
+          if (const auto bad = findFirstUnrepresentableTimestamp(*vec, unit)) {
+            return fmt::format(
+                "ValuesNode {} contains TIMESTAMP ({}) not representable in "
+                "cudf.timestamp_unit={}",
+                values->id(),
+                *bad,
+                timestampUnitName(unit));
+          }
+        }
+      }
+    }
+
+    // S3: Unrepresentable TIMESTAMP constants in value-emitting expressions:
+    // Project/ParallelProject, Expand, Aggregation inputs, Window inputs.
+    if (const auto* project =
+            dynamic_cast<const core::AbstractProjectNode*>(node.get())) {
+      for (const auto& expr : project->projections()) {
+        if (const auto bad = findUnrepresentableTimestampConstant(expr, unit)) {
+          return fmt::format(
+              "Project {} has TIMESTAMP constant ({}) not representable in "
+              "cudf.timestamp_unit={}",
+              project->id(),
+              *bad,
+              timestampUnitName(unit));
+        }
+      }
+    } else if (
+        const auto* expand = dynamic_cast<const core::ExpandNode*>(node.get())) {
+      for (const auto& row : expand->projections()) {
+        for (const auto& expr : row) {
+          if (const auto bad =
+                  findUnrepresentableTimestampConstant(expr, unit)) {
+            return fmt::format(
+                "Expand {} has TIMESTAMP constant ({}) not representable in "
+                "cudf.timestamp_unit={}",
+                expand->id(),
+                *bad,
+                timestampUnitName(unit));
+          }
+        }
+      }
+    } else if (
+        const auto* agg =
+            dynamic_cast<const core::AggregationNode*>(node.get())) {
+      for (const auto& aggregate : agg->aggregates()) {
+        if (aggregate.call) {
+          for (const auto& arg : aggregate.call->inputs()) {
+            if (const auto bad =
+                    findUnrepresentableTimestampConstant(arg, unit)) {
+              return fmt::format(
+                  "Aggregation {} has TIMESTAMP constant ({}) not representable "
+                  "in cudf.timestamp_unit={}",
+                  agg->id(),
+                  *bad,
+                  timestampUnitName(unit));
+            }
+          }
+        }
+      }
+    } else if (
+        const auto* window = dynamic_cast<const core::WindowNode*>(node.get())) {
+      for (const auto& wf : window->windowFunctions()) {
+        if (wf.functionCall) {
+          for (const auto& arg : wf.functionCall->inputs()) {
+            if (const auto bad =
+                    findUnrepresentableTimestampConstant(arg, unit)) {
+              return fmt::format(
+                  "Window {} has TIMESTAMP constant ({}) not representable in "
+                  "cudf.timestamp_unit={}",
+                  window->id(),
+                  *bad,
+                  timestampUnitName(unit));
+            }
+          }
+        }
+      }
+    }
+
+    // S4: ArrowStreamNode with TIMESTAMP output.
+    if (const auto* arrowStream =
+            dynamic_cast<const core::ArrowStreamNode*>(node.get())) {
+      if (typeContainsTimestamp(arrowStream->outputType())) {
+        return fmt::format(
+            "ArrowStreamNode {} produces TIMESTAMP output which may contain "
+            "values not representable in cudf.timestamp_unit={}",
+            arrowStream->id(),
+            timestampUnitName(unit));
+      }
+    }
+
+    for (const auto& source : node->sources()) {
+      if (auto reason = self(self, source)) {
+        return reason;
+      }
+    }
+    return std::nullopt;
+  };
+
+  return checkNode(checkNode, root);
 }
 
 } // namespace
@@ -92,6 +273,25 @@ bool CompileState::compile(bool allowCpuFallback) {
 
   bool replacementsMade = false;
   auto ctx = driver_.driverCtx();
+
+  // Plan-time task-level check (P2): if the task contains a statically known
+  // source of unrepresentable TIMESTAMPs, keep every non-TableScan operator on
+  // CPU (GPU TableScans still get CudfToVelox).
+  std::optional<std::string> taskTimestampFallbackReason;
+  if (ctx && ctx->task) {
+    taskTimestampFallbackReason = findTaskTimestampFallbackReason(
+        ctx->task->planFragment().planNode,
+        ctx->task->queryCtx().get(),
+        CudfConfig::getInstance().timestampUnit);
+    if (taskTimestampFallbackReason.has_value()) {
+      LOG_FALLBACK(
+          "Task-level CPU fallback: {}", *taskTimestampFallbackReason);
+      VELOX_CHECK(
+          allowCpuFallback,
+          "Replacement with cuDF operator failed: {}",
+          *taskTimestampFallbackReason);
+    }
+  }
 
   // Use adapter registry for GPU Operator Replacement
   auto& registry = OperatorAdapterRegistry::getInstance();
@@ -152,6 +352,15 @@ bool CompileState::compile(bool allowCpuFallback) {
       operators.end(),
       opProps.begin(),
       getOperatorProperties);
+  if (taskTimestampFallbackReason.has_value()) {
+    for (size_t i = 0; i < operators.size(); ++i) {
+      if (!operators[i]->is<exec::TableScan>()) {
+        opProps[i].canRunOnGPU = false;
+        opProps[i].acceptsGpuInput = false;
+        opProps[i].producesGpuOutput = false;
+      }
+    }
+  }
   for (size_t i = 1; i < opProps.size(); ++i) {
     opProps[i].inputTypesConvertible =
         opProps[i - 1].planNode && opProps[i - 1].outputTypesConvertible;
@@ -306,7 +515,9 @@ bool CompileState::compile(bool allowCpuFallback) {
     }
     std::string reason;
     if (isPureCpuOperator) {
-      if (!adapter) {
+      if (taskTimestampFallbackReason.has_value()) {
+        reason = *taskTimestampFallbackReason;
+      } else if (!adapter) {
         reason = "no cuDF adapter";
       } else if (!planNode) {
         reason = "the operator has no plan node";
@@ -336,6 +547,17 @@ bool CompileState::compile(bool allowCpuFallback) {
       LOG(WARNING) << "Replacement Failed Reason: " << reason;
     }
     if (!allowCpuFallback) {
+      if (oper->is<exec::TableScan>() && !thisOpProps.canRunOnGPU && planNode) {
+        if (const auto tableScanNode =
+                std::dynamic_pointer_cast<const core::TableScanNode>(
+                    planNode)) {
+          if (const auto tsReason =
+                  tableScanTimestampFallbackReason(oper, *tableScanNode)) {
+            VELOX_CHECK(
+                false, "Replacement with cuDF operator failed: {}", *tsReason);
+          }
+        }
+      }
       // condition is if GPU replacement success or if CPU operators itself is
       // GPU compatible. or if specific CPU operator is allowed even when
       // fallback is disabled.

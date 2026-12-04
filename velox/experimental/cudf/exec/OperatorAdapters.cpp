@@ -230,10 +230,13 @@ std::optional<std::string> tableScanCannotReadReason(
   // override the catalog's connector.
   const auto scanConnector = velox::connector::ConnectorRegistry::tryGet(
       *op->operatorCtx()->task()->queryCtx(), connectorId);
+  const bool isIcebergConnector =
+      std::dynamic_pointer_cast<
+          connector::hive::iceberg::CudfIcebergConnector>(scanConnector) !=
+      nullptr;
   if (!std::dynamic_pointer_cast<connector::hive::CudfHiveConnector>(
           scanConnector) &&
-      !std::dynamic_pointer_cast<
-          connector::hive::iceberg::CudfIcebergConnector>(scanConnector)) {
+      !isIcebergConnector) {
     return fmt::format(
         "Connector is not CudfHiveConnector or CudfIcebergConnector: {}",
         connectorId);
@@ -245,7 +248,34 @@ std::optional<std::string> tableScanCannotReadReason(
   return connector::hive::CudfHiveDataSource::cannotReadReason(
       tableScanNode.outputType(),
       tableScanNode.tableHandle(),
-      *connectorQueryCtx);
+      *connectorQueryCtx,
+      scanConnector->connectorConfig(),
+      /*mayHaveHiddenDeleteKeys=*/isIcebergConnector);
+}
+
+std::optional<std::string> tableScanTimestampFallbackReason(
+    const exec::Operator* op,
+    const core::TableScanNode& tableScanNode) {
+  const auto& connectorId = tableScanNode.tableHandle()->connectorId();
+  const auto scanConnector = velox::connector::ConnectorRegistry::tryGet(
+      *op->operatorCtx()->task()->queryCtx(), connectorId);
+  const bool isIcebergConnector =
+      std::dynamic_pointer_cast<
+          connector::hive::iceberg::CudfIcebergConnector>(scanConnector) !=
+      nullptr;
+  if (!std::dynamic_pointer_cast<connector::hive::CudfHiveConnector>(
+          scanConnector) &&
+      !isIcebergConnector) {
+    return std::nullopt;
+  }
+  const auto connectorQueryCtx = op->operatorCtx()->createConnectorQueryCtx(
+      connectorId, tableScanNode.id(), /*connectorPool=*/nullptr);
+  return connector::hive::CudfHiveDataSource::timestampFallbackReason(
+      tableScanNode.outputType(),
+      tableScanNode.tableHandle(),
+      *connectorQueryCtx,
+      scanConnector->connectorConfig(),
+      /*mayHaveHiddenDeleteKeys=*/isIcebergConnector);
 }
 
 /// TableScanAdapter - Keeps original operator (produces GPU output)

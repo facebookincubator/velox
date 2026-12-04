@@ -161,6 +161,13 @@ std::optional<std::string> tableScanCannotReadReason(
     const exec::Operator* op,
     const core::TableScanNode& tableScanNode);
 
+/// Returns a reason if the cuDF connector declines 'tableScanNode'
+/// specifically because of TIMESTAMP reader precision or unrepresentable
+/// TIMESTAMP filter bounds/constants, independent of other rejection reasons.
+std::optional<std::string> tableScanTimestampFallbackReason(
+    const exec::Operator* op,
+    const core::TableScanNode& tableScanNode);
+
 /// Register all operator adapters.
 ///
 /// This function should be called from registerCudf() to register all

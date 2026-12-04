@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
+#include "velox/experimental/cudf/TimestampUtils.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnectorSplit.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveDataSource.h"
@@ -240,19 +241,19 @@ SubfieldFilterTimestampTypes parquetTimestampTypes(
 
 // cuDF overrides the timestamp unit for all of a file's columns at once and
 // decodes INT96 as int64 nanoseconds, which overflow outside 1677-2262. Read
-// files with any INT96 column as microseconds unless the session asks for
+// files with any INT96 column as microseconds unless cudf.timestamp_unit is
 // nanoseconds; otherwise keep each column's native unit (EMPTY).
 cudf::data_type parquetTimestampReadType(
     std::span<const cudf::io::parquet::SchemaElement> schema,
-    cudf::type_id sessionType) {
+    cudf::type_id cudfUnit) {
   if (std::ranges::none_of(schema, [](const auto& element) {
         return element.type == cudf::io::parquet::Type::INT96;
       })) {
     return cudf::data_type{cudf::type_id::EMPTY};
   }
   return cudf::data_type{
-      sessionType == cudf::type_id::TIMESTAMP_NANOSECONDS
-          ? sessionType
+      cudfUnit == cudf::type_id::TIMESTAMP_NANOSECONDS
+          ? cudfUnit
           : cudf::type_id::TIMESTAMP_MICROSECONDS};
 }
 
@@ -398,10 +399,20 @@ std::optional<std::string> unsupportedFiltersReason(
   if (filters.sampleRate < 1) {
     return fmt::format("Sampling is not supported: {}", filters.sampleRate);
   }
+  const auto cudfUnit = CudfConfig::getInstance().timestampUnit;
   for (const auto& [subfield, filter] : filters.subfieldFilters) {
     if (!canCreateAstFromSubfieldFilter(subfield, *filter)) {
       return fmt::format(
           "Subfield filter is not supported by the cuDF AST: {} {}",
+          subfield.toString(),
+          filter->toString());
+    }
+    if (cudfUnit != cudf::type_id::TIMESTAMP_NANOSECONDS &&
+        hasSubMicrosecondTimestampRangeBound(*filter)) {
+      return fmt::format(
+          "Subfield filter has sub-microsecond TIMESTAMP bound under "
+          "cudf.timestamp_unit={}: {} {}",
+          timestampUnitName(cudfUnit),
           subfield.toString(),
           filter->toString());
     }
@@ -449,12 +460,110 @@ bool cudfIsEnabledForCatalog(const ConnectorQueryCtx& connectorQueryCtx) {
       CudfConfig::kCudfEnabled, CudfConfig::getInstance().enabled);
 }
 
+// Returns a reason if 'filters' and the scan's TIMESTAMP inputs require CPU
+// fallback specifically due to cudf.timestamp_unit (P1(a), P1(b), or P1(c)),
+// independent of other unsupported-filter reasons such as sampling.
+std::optional<std::string> timestampScanFallbackReason(
+    const RowTypePtr& outputType,
+    const HiveTableHandle& hiveTableHandle,
+    const ScanFilters& filters,
+    const ConnectorQueryCtx& connectorQueryCtx,
+    const std::shared_ptr<const config::ConfigBase>& connectorConfig,
+    bool mayHaveHiddenDeleteKeys) {
+  const auto cudfUnit = CudfConfig::getInstance().timestampUnit;
+
+  // P1(a): Check TIMESTAMP presence in columns this scan actually
+  // reads/evaluates: projected output, subfield filters, and remaining filter.
+  // For Iceberg, conservatively also check dataColumns() because split-time
+  // equality-delete files can key on unprojected columns.
+  const bool scanUsesTimestamp = typeContainsTimestamp(outputType) ||
+      exprContainsTimestamp(filters.remainingFilter) ||
+      subfieldFiltersReferenceTimestamp(
+          filters.subfieldFilters, hiveTableHandle.dataColumns()) ||
+      (mayHaveHiddenDeleteKeys &&
+       typeContainsTimestamp(hiveTableHandle.dataColumns()));
+  if (scanUsesTimestamp) {
+    static const auto kEmptyConfig = std::make_shared<const config::ConfigBase>(
+        std::unordered_map<std::string, std::string>{});
+    const HiveConfig hiveConfig(
+        connectorConfig ? connectorConfig : kEmptyConfig);
+    const auto readerPrecision =
+        hiveConfig.readTimestampUnit(connectorQueryCtx.sessionProperties());
+    if (isReaderTimestampPrecisionFinerThanUnit(readerPrecision, cudfUnit)) {
+      return fmt::format(
+          "Reader timestamp precision ({}) is finer than cudf.timestamp_unit={}",
+          readerPrecision,
+          timestampUnitName(cudfUnit));
+    }
+  }
+
+  // P1(b): Sub-microsecond TimestampRange subfield filter bound when unit !=
+  // ns.
+  if (cudfUnit != cudf::type_id::TIMESTAMP_NANOSECONDS) {
+    for (const auto& [subfield, filter] : filters.subfieldFilters) {
+      if (filter && hasSubMicrosecondTimestampRangeBound(*filter)) {
+        return fmt::format(
+            "Subfield filter has sub-microsecond TIMESTAMP bound under "
+            "cudf.timestamp_unit={}: {} {}",
+            timestampUnitName(cudfUnit),
+            subfield.toString(),
+            filter->toString());
+      }
+    }
+  }
+
+  // P1(c): Unrepresentable TIMESTAMP constant in the remaining filter.
+  if (filters.remainingFilter) {
+    if (const auto bad = findUnrepresentableTimestampConstant(
+            filters.remainingFilter, cudfUnit)) {
+      return fmt::format(
+          "Remaining filter has TIMESTAMP constant ({}) not representable in "
+          "cudf.timestamp_unit={}",
+          *bad,
+          timestampUnitName(cudfUnit));
+    }
+  }
+
+  return std::nullopt;
+}
+
 } // namespace
+
+std::optional<std::string> CudfHiveDataSource::timestampFallbackReason(
+    const RowTypePtr& outputType,
+    const ConnectorTableHandlePtr& tableHandle,
+    const ConnectorQueryCtx& connectorQueryCtx,
+    const std::shared_ptr<const config::ConfigBase>& connectorConfig,
+    bool mayHaveHiddenDeleteKeys) {
+  if (!cudfIsEnabledForCatalog(connectorQueryCtx)) {
+    return std::nullopt;
+  }
+  auto hiveTableHandle =
+      std::dynamic_pointer_cast<const HiveTableHandle>(tableHandle);
+  if (!hiveTableHandle) {
+    return std::nullopt;
+  }
+  const auto queryCtx = makeRemainingFilterQueryCtx(connectorQueryCtx);
+  const auto filters = splitAndFoldFilters(
+      *hiveTableHandle,
+      connectorQueryCtx.expressionEvaluator(),
+      queryCtx.get(),
+      connectorQueryCtx.memoryPool());
+  return timestampScanFallbackReason(
+      outputType,
+      *hiveTableHandle,
+      filters,
+      connectorQueryCtx,
+      connectorConfig,
+      mayHaveHiddenDeleteKeys);
+}
 
 std::optional<std::string> CudfHiveDataSource::cannotReadReason(
     const RowTypePtr& outputType,
     const ConnectorTableHandlePtr& tableHandle,
-    const ConnectorQueryCtx& connectorQueryCtx) {
+    const ConnectorQueryCtx& connectorQueryCtx,
+    const std::shared_ptr<const config::ConfigBase>& connectorConfig,
+    bool mayHaveHiddenDeleteKeys) {
   if (!cudfIsEnabledForCatalog(connectorQueryCtx)) {
     return fmt::format(
         "cuDF is disabled by the session properties of the catalog being read, or by the process-wide default: {}",
@@ -478,6 +587,17 @@ std::optional<std::string> CudfHiveDataSource::cannotReadReason(
       connectorQueryCtx.expressionEvaluator(),
       queryCtx.get(),
       connectorQueryCtx.memoryPool());
+
+  if (auto reason = timestampScanFallbackReason(
+          outputType,
+          *hiveTableHandle,
+          filters,
+          connectorQueryCtx,
+          connectorConfig,
+          mayHaveHiddenDeleteKeys)) {
+    return reason;
+  }
+
   return unsupportedFiltersReason(filters, queryCtx.get());
 }
 
@@ -687,8 +807,7 @@ CudfHiveDataSource::CudfHiveDataSource(
         subfieldTree_,
         subfieldScalars_,
         readerFilterType,
-        {.timestampType = constantTimestampType(
-             *cudfHiveConfig_, connectorQueryCtx_->sessionProperties())});
+        {.timestampType = constantTimestampType()});
   }
 
   {
@@ -802,8 +921,7 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
     const auto fileColumnNamesReadAsLowerCase =
         hiveConfig.isFileColumnNamesReadAsLowerCase(
             connectorQueryCtx_->sessionProperties());
-    const auto timestampType = constantTimestampType(
-        *cudfHiveConfig_, connectorQueryCtx_->sessionProperties());
+    const auto timestampType = constantTimestampType();
     SubfieldFilterTimestampTypes timestampTypes;
     if (hasTimestampSubfieldFilter_) {
       const auto& schema = fileMetadatas.front().schema;
@@ -1167,11 +1285,9 @@ std::vector<std::unique_ptr<cudf::scalar>>
 CudfHiveDataSource::makePartitionKeyScalars(cuda::stream_ref stream) const {
   const bool timestampValueAsLocalTime =
       readTimestampPartitionValueAsLocalTime();
-  // A TIMESTAMP key takes the type the split reader gives file timestamps
-  // rather than the unit cuDF expressions default to, so that an expression
-  // can combine the two.
-  const auto timestampType = constantTimestampType(
-      *cudfHiveConfig_, connectorQueryCtx_->sessionProperties());
+  // A TIMESTAMP key uses CudfConfig::timestampUnit so it matches file
+  // timestamps and all other cuDF TIMESTAMP producers.
+  const auto timestampType = constantTimestampType();
   std::vector<std::unique_ptr<cudf::scalar>> scalars;
   scalars.reserve(partitionKeyNames_.size());
   for (const auto& name : partitionKeyNames_) {
