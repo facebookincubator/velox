@@ -1575,15 +1575,20 @@ void CastExpr::evalSpecialForm(
 }
 
 std::string CastExpr::toString(bool recursive) const {
-  std::stringstream out;
-  out << name() << "(";
   if (recursive) {
-    appendInputs(out);
-  } else {
-    out << inputs_[0]->toString(false);
+    return toStringWithSharing();
   }
-  out << " as " << type_->toString() << ")";
-  return out.str();
+  return fmt::format(
+      "{}({} as {})", name(), inputs_[0]->toString(false), type_->toString());
+}
+
+void CastExpr::appendToString(std::string& out, ToStringContext& ctx) const {
+  out += name();
+  out += "(";
+  appendInputs(out, ctx);
+  out += " as ";
+  out += type_->toString();
+  out += ")";
 }
 
 std::string CastExpr::toSql(std::vector<VectorPtr>* complexConstants) const {

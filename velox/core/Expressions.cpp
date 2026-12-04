@@ -741,9 +741,7 @@ bool NullIfTypedExpr::operator==(const ITypedExpr& other) const {
     return false;
   }
   return *type() == *otherNullIf->type() &&
-      *commonType_ == *otherNullIf->commonType_ &&
-      *inputs()[0] == *otherNullIf->inputs()[0] &&
-      *inputs()[1] == *otherNullIf->inputs()[1];
+      *commonType_ == *otherNullIf->commonType_ && equalInputs(*otherNullIf);
 }
 
 std::string NullIfTypedExpr::toString() const {

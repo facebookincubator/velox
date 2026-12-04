@@ -32,6 +32,7 @@ velox_add_library(
   HEADERS
   CoreTypeSystem.h
   ExprCompilationContext.h
+  ExprDag.h
   Expressions.h
   FixedPointPlanNodes.h
   ITypedExpr.h
