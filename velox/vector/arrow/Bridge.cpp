@@ -16,6 +16,7 @@
 
 #include "velox/vector/arrow/Bridge.h"
 
+#include <folly/Synchronized.h>
 #include <charconv>
 #include <cstring>
 #include <limits>
@@ -50,6 +51,42 @@ VELOX_DEFINE_EMBEDDED_ENUM_NAME(ArrowOptions, VarTypeLayout, varTypeLayoutNames)
 namespace facebook::velox {
 
 namespace {
+
+using ArrowHugeintSerdes =
+    std::unordered_map<std::string, std::shared_ptr<const ArrowHugeintSerde>>;
+
+folly::Synchronized<ArrowHugeintSerdes>& arrowHugeintSerdes() {
+  static folly::Synchronized<ArrowHugeintSerdes> serdes;
+  return serdes;
+}
+
+std::shared_ptr<const ArrowHugeintSerde> getArrowHugeintSerde(
+    const TypePtr& type) {
+  if (!type->isHugeint() || type->isLongDecimal() ||
+      type->equivalent(*HUGEINT())) {
+    return nullptr;
+  }
+  auto serdes = arrowHugeintSerdes().rlock();
+  for (const auto& entry : *serdes) {
+    if (type->equivalent(*entry.second->type())) {
+      return entry.second;
+    }
+  }
+  VELOX_USER_FAIL("No Arrow mapping registered for {}", type->toString());
+}
+
+bool containsCustomHugeint(const Type& type) {
+  if (type.isHugeint() && !type.isLongDecimal() &&
+      !type.equivalent(*HUGEINT())) {
+    return true;
+  }
+  for (size_t i = 0; i < type.size(); ++i) {
+    if (containsCustomHugeint(*type.childAt(i))) {
+      return true;
+    }
+  }
+  return false;
+}
 
 // The supported conversions use one buffer for nulls (0), one for values (1),
 // and one for offsets (2).
@@ -394,6 +431,11 @@ const char* exportArrowFormatStr(
     return formatBuffer.c_str();
   }
 
+  if (auto serde = getArrowHugeintSerde(type)) {
+    formatBuffer = serde->format();
+    return formatBuffer.c_str();
+  }
+
   switch (type->kind()) {
     // Scalar types.
     case TypeKind::BOOLEAN:
@@ -443,6 +485,9 @@ const char* exportArrowFormatStr(
     }
     case TypeKind::UNKNOWN:
       return "n"; // NullType
+    case TypeKind::HUGEINT:
+      VELOX_NYI(
+          "Unable to map HUGEINT type '{}' to ArrowSchema.", type->kind());
     case TypeKind::TIMESTAMP:
       return exportArrowFormatTimestampStr(type, options, formatBuffer);
     // Complex/nested types.
@@ -496,6 +541,18 @@ struct Selection {
         f(i);
       }
     }
+  }
+
+  bool hasNonNull(const uint64_t* nulls) const {
+    if (!changed()) {
+      return bits::findFirstBit(nulls, 0, total_) != -1;
+    }
+    for (auto [offset, size] : *ranges_) {
+      if (size > 0 && bits::findFirstBit(nulls, offset, offset + size) != -1) {
+        return true;
+      }
+    }
+    return false;
   }
 
   vector_size_t count() const {
@@ -1012,9 +1069,11 @@ void exportValues(
     VeloxToArrowBridgeHolder& holder,
     const uint64_t* nulls) {
   const auto& type = vec.type();
+  const auto serde = getArrowHugeintSerde(type);
   out.n_buffers = 2;
 
-  if (vec.values() && !rows.changed() && isFlatScalarZeroCopy(type, options)) {
+  if (vec.values() && !rows.changed() && !serde &&
+      isFlatScalarZeroCopy(type, options)) {
     holder.setBuffer(1, vec.values());
     return;
   }
@@ -1037,6 +1096,17 @@ void exportValues(
       type->kind() == TypeKind::BIGINT && type->isTime() &&
       type->equivalent(*TIME())) {
     gatherFromTimeBuffer(vec, rows, nulls, *values);
+  } else if (serde) {
+    auto* rawOutput = values->asMutable<int128_t>();
+    const auto* rawInput = vec.values()->as<int128_t>();
+    vector_size_t j = 0;
+    rows.apply([&](vector_size_t i) {
+      if (!isNull(nulls, i)) {
+        rawOutput[j++] = serde->toArrow(rawInput[i]);
+      } else {
+        rawOutput[j++] = 0;
+      }
+    });
   } else {
     gatherFromBuffer(*type, *vec.values(), rows, options, *values);
   }
@@ -1566,19 +1636,20 @@ void exportDictionary(
   }
   auto& values = *vec.valueVector()->loadedVector();
 
-  // The whole base is exported. The indices of rows under a null struct are
-  // undefined, so a base row is known to hold a defined value only if a row
-  // outside a null struct points to it. The other base rows are exported as
-  // null. Rows the dictionary marks null point nowhere.
+  // Keep the indices stable, but do not convert unreachable custom values or
+  // inspect indices under null parents. A null dictionary row points nowhere.
   BufferPtr baseParentNulls;
-  if (parentNulls != nullptr) {
+  if (parentNulls != nullptr || containsCustomHugeint(*values.type())) {
     baseParentNulls = allocateNulls(values.size(), pool, bits::kNull);
     auto* rawBaseParentNulls = baseParentNulls->asMutable<uint64_t>();
-    const auto* rawParentNulls = parentNulls->as<uint64_t>();
+    const auto* rawParentNulls =
+        parentNulls ? parentNulls->as<uint64_t>() : nullptr;
     const auto* indices = vec.wrapInfo()->as<vector_size_t>();
     const auto* nulls = vec.rawNulls();
     rows.apply([&](vector_size_t i) {
-      if (!bits::isBitNull(rawParentNulls, i) && !isNull(nulls, i)) {
+      if (!isNull(rawParentNulls, i) && !isNull(nulls, i)) {
+        VELOX_USER_CHECK_GE(indices[i], 0);
+        VELOX_USER_CHECK_LT(indices[i], values.size());
         bits::clearNull(rawBaseParentNulls, indices[i]);
       }
     });
@@ -1679,7 +1750,8 @@ void exportConstant(
     const ArrowOptions& options,
     ArrowArray& out,
     memory::MemoryPool* pool,
-    VeloxToArrowBridgeHolder& holder) {
+    VeloxToArrowBridgeHolder& holder,
+    const uint64_t* nulls) {
   // As per Arrow spec, REE has zero buffers and two children, `run_ends` and
   // `values`.
   out.n_buffers = 0;
@@ -1688,14 +1760,42 @@ void exportConstant(
   out.n_children = 2;
   holder.resizeChildren(2);
   out.children = holder.getChildrenArrays();
-  exportConstantValue(vec, options, *holder.allocateChild(1), pool);
+  bool hasValue = rows.count() > 0 && !vec.isNullAt(0);
+  if (hasValue && nulls) {
+    hasValue = rows.hasNonNull(nulls);
+  }
+  const auto runCount = rows.count() == 0 ? 0 : 1;
+  auto* values = holder.allocateChild(1);
+  if (hasValue) {
+    exportConstantValue(vec, options, *values, pool);
+  } else if (vec.type()->size() > 0 && vec.valueVector() != nullptr) {
+    const auto& inner = vec.valueVector();
+    Selection innerRows(inner->size());
+    innerRows.clearAll();
+    if (runCount != 0) {
+      innerRows.addRange(vec.as<ConstantVector<ComplexType>>()->index(), 1);
+    }
+    exportToArrowImpl(
+        *inner,
+        innerRows,
+        options,
+        *values,
+        pool,
+        allocateNulls(inner->size(), pool, bits::kNull));
+  } else {
+    auto nullValue = BaseVector::create(vec.type(), runCount, pool);
+    if (runCount != 0) {
+      nullValue->setNull(0, true);
+    }
+    exportToArrowImpl(*nullValue, Selection(runCount), options, *values, pool);
+  }
 
   // Create the run ends child.
   auto* runEnds = holder.allocateChild(0);
   auto runEndsHolder = std::make_unique<VeloxToArrowBridgeHolder>();
 
   runEnds->buffers = runEndsHolder->getArrowBuffers();
-  runEnds->length = 1;
+  runEnds->length = runCount;
   runEnds->offset = 0;
   runEnds->null_count = 0;
   runEnds->n_buffers = 2;
@@ -1704,8 +1804,10 @@ void exportConstant(
   runEnds->dictionary = nullptr;
 
   // Allocate single runs buffer with the run set as size.
-  auto runsBuffer = AlignedBuffer::allocate<int32_t>(1, pool);
-  runsBuffer->asMutable<int32_t>()[0] = vec.size();
+  auto runsBuffer = AlignedBuffer::allocate<int32_t>(runCount, pool);
+  if (runCount != 0) {
+    runsBuffer->asMutable<int32_t>()[0] = rows.count();
+  }
   runEndsHolder->setBuffer(1, runsBuffer);
 
   runEnds->private_data = runEndsHolder.release();
@@ -1773,7 +1875,7 @@ void exportToArrowImpl(
       options.flattenConstant
           ? exportFlattenedVector(
                 vec, rows, options, out, pool, *holder, rawNulls)
-          : exportConstant(vec, rows, options, out, pool, *holder);
+          : exportConstant(vec, rows, options, out, pool, *holder, rawNulls);
       break;
     default:
       VELOX_NYI("{} cannot be exported to Arrow yet.", vec.encoding());
@@ -1985,11 +2087,35 @@ TypePtr importFromArrowImpl(
     default:
       break;
   }
+  {
+    auto serdes = arrowHugeintSerdes().rlock();
+    auto it = serdes->find(format);
+    if (it != serdes->end()) {
+      return it->second->type();
+    }
+  }
   VELOX_USER_FAIL(
       "Unable to convert '{}' ArrowSchema format type to Velox.", format);
 }
 
 } // namespace
+
+void registerArrowHugeintSerde(std::shared_ptr<const ArrowHugeintSerde> serde) {
+  VELOX_CHECK_NOT_NULL(serde);
+  const auto type = serde->type();
+  VELOX_CHECK_NOT_NULL(type, "Custom Arrow HUGEINT type must not be null");
+  VELOX_CHECK(type->isHugeint());
+  VELOX_CHECK(!type->isLongDecimal());
+  VELOX_CHECK(!type->equivalent(*HUGEINT()));
+  VELOX_CHECK_EQ(
+      serde->format(),
+      "tin",
+      "Only the 16-byte Arrow MonthDayNano format is supported");
+  const auto format = std::string(serde->format());
+  auto serdes = arrowHugeintSerdes().wlock();
+  auto [it, inserted] = serdes->emplace(format, std::move(serde));
+  VELOX_CHECK(inserted || type->equivalent(*it->second->type()));
+}
 
 void exportToArrow(
     const VectorPtr& vector,
@@ -2215,7 +2341,38 @@ VectorPtr importFromArrowImpl(
     ArrowSchema& arrowSchema,
     ArrowArray& arrowArray,
     memory::MemoryPool* pool,
-    bool isViewer);
+    bool isViewer,
+    const SelectivityVector* rows = nullptr);
+
+vector_size_t arrowVectorSize(int64_t length) {
+  VELOX_USER_CHECK_GE(length, 0, "Array length needs to be non-negative.");
+  VELOX_USER_CHECK_LE(
+      length,
+      std::numeric_limits<vector_size_t>::max(),
+      "Arrow array length exceeds the Velox vector size limit.");
+  return static_cast<vector_size_t>(length);
+}
+
+// Only custom conversions need to inspect logical reachability. Native
+// zero-copy imports keep their existing buffers and null metadata unchanged.
+SelectivityVector selectArrowRows(
+    const ArrowArray& array,
+    const BufferPtr& nulls,
+    const SelectivityVector* rows) {
+  SelectivityVector selected(arrowVectorSize(array.length));
+  if (rows) {
+    selected.setValidRange(
+        std::min<vector_size_t>(selected.size(), rows->size()),
+        selected.size(),
+        false);
+    selected.updateBounds();
+    selected.intersect(*rows);
+  }
+  if (nulls) {
+    selected.deselectNulls(nulls->as<uint64_t>(), 0, selected.size());
+  }
+  return selected;
+}
 
 RowVectorPtr createRowVector(
     memory::MemoryPool* pool,
@@ -2223,16 +2380,30 @@ RowVectorPtr createRowVector(
     BufferPtr nulls,
     const ArrowSchema& arrowSchema,
     const ArrowArray& arrowArray,
-    bool isViewer) {
+    bool isViewer,
+    const SelectivityVector* rows) {
   VELOX_CHECK_EQ(arrowArray.n_children, rowType->size());
 
   // Recursively create the children vectors.
   std::vector<VectorPtr> childrenVector;
   childrenVector.reserve(arrowArray.n_children);
 
+  std::optional<SelectivityVector> childRows;
   for (size_t i = 0; i < arrowArray.n_children; ++i) {
+    const SelectivityVector* selected = nullptr;
+    if (containsCustomHugeint(*rowType->childAt(i)) &&
+        (rows || nulls || arrowArray.children[i]->length > arrowArray.length)) {
+      if (!childRows) {
+        childRows = selectArrowRows(arrowArray, nulls, rows);
+      }
+      selected = &*childRows;
+    }
     childrenVector.push_back(importFromArrowImpl(
-        *arrowSchema.children[i], *arrowArray.children[i], pool, isViewer));
+        *arrowSchema.children[i],
+        *arrowArray.children[i],
+        pool,
+        isViewer,
+        selected));
   }
   return std::make_shared<RowVector>(
       pool,
@@ -2256,6 +2427,22 @@ BufferPtr computeSizes(
   return sizesBuf;
 }
 
+SelectivityVector selectArrowElements(
+    const ArrowArray& array,
+    const vector_size_t* offsets,
+    const BufferPtr& nulls,
+    const SelectivityVector* rows) {
+  SelectivityVector elements(arrowVectorSize(array.children[0]->length), false);
+  selectArrowRows(array, nulls, rows).applyToSelected([&](auto i) {
+    VELOX_USER_CHECK_GE(offsets[i], 0);
+    VELOX_USER_CHECK_GE(offsets[i + 1], offsets[i]);
+    VELOX_USER_CHECK_LE(offsets[i + 1], elements.size());
+    elements.setValidRange(offsets[i], offsets[i + 1], true);
+  });
+  elements.updateBounds();
+  return elements;
+}
+
 ArrayVectorPtr createArrayVector(
     memory::MemoryPool* pool,
     const TypePtr& type,
@@ -2263,7 +2450,8 @@ ArrayVectorPtr createArrayVector(
     const ArrowSchema& arrowSchema,
     const ArrowArray& arrowArray,
     bool isViewer,
-    WrapInBufferViewFunc wrapInBufferView) {
+    const WrapInBufferViewFunc& wrapInBufferView,
+    const SelectivityVector* rows) {
   static_assert(sizeof(vector_size_t) == sizeof(int32_t));
   VELOX_CHECK_EQ(arrowArray.n_buffers, 2);
   VELOX_CHECK_EQ(arrowArray.n_children, 1);
@@ -2271,8 +2459,17 @@ ArrayVectorPtr createArrayVector(
       arrowArray.buffers[1], (arrowArray.length + 1) * sizeof(vector_size_t));
   auto sizes =
       computeSizes(offsets->as<vector_size_t>(), arrowArray.length, pool);
+  std::optional<SelectivityVector> elementRows;
+  if (containsCustomHugeint(*type)) {
+    elementRows = selectArrowElements(
+        arrowArray, offsets->as<vector_size_t>(), nulls, rows);
+  }
   auto elements = importFromArrowImpl(
-      *arrowSchema.children[0], *arrowArray.children[0], pool, isViewer);
+      *arrowSchema.children[0],
+      *arrowArray.children[0],
+      pool,
+      isViewer,
+      elementRows ? &*elementRows : nullptr);
   return std::make_shared<ArrayVector>(
       pool,
       type,
@@ -2291,7 +2488,8 @@ MapVectorPtr createMapVector(
     const ArrowSchema& arrowSchema,
     const ArrowArray& arrowArray,
     bool isViewer,
-    WrapInBufferViewFunc wrapInBufferView) {
+    const WrapInBufferViewFunc& wrapInBufferView,
+    const SelectivityVector* rows) {
   VELOX_CHECK_EQ(arrowArray.n_buffers, 2);
   VELOX_CHECK_EQ(arrowArray.n_children, 1);
   auto offsets = wrapInBufferView(
@@ -2299,11 +2497,20 @@ MapVectorPtr createMapVector(
   auto sizes =
       computeSizes(offsets->as<vector_size_t>(), arrowArray.length, pool);
   // Arrow wraps keys and values into a struct.
+  std::optional<SelectivityVector> entryRows;
+  if (containsCustomHugeint(*type)) {
+    entryRows = selectArrowElements(
+        arrowArray, offsets->as<vector_size_t>(), nulls, rows);
+  }
   auto entries = importFromArrowImpl(
-      *arrowSchema.children[0], *arrowArray.children[0], pool, isViewer);
+      *arrowSchema.children[0],
+      *arrowArray.children[0],
+      pool,
+      isViewer,
+      entryRows ? &*entryRows : nullptr);
   VELOX_CHECK(entries->type()->isRow());
-  const auto& rows = *entries->asUnchecked<RowVector>();
-  VELOX_CHECK_EQ(rows.childrenSize(), 2);
+  const auto& entryVector = *entries->asUnchecked<RowVector>();
+  VELOX_CHECK_EQ(entryVector.childrenSize(), 2);
   return std::make_shared<MapVector>(
       pool,
       type,
@@ -2311,8 +2518,8 @@ MapVectorPtr createMapVector(
       arrowArray.length,
       std::move(offsets),
       std::move(sizes),
-      rows.childAt(0),
-      rows.childAt(1),
+      entryVector.childAt(0),
+      entryVector.childAt(1),
       optionalNullCount(arrowArray.null_count));
 }
 
@@ -2323,7 +2530,8 @@ VectorPtr createDictionaryVector(
     const ArrowSchema& arrowSchema,
     const ArrowArray& arrowArray,
     bool isViewer,
-    WrapInBufferViewFunc wrapInBufferView) {
+    const WrapInBufferViewFunc& wrapInBufferView,
+    const SelectivityVector* rows) {
   VELOX_CHECK_EQ(arrowArray.n_buffers, 2);
   VELOX_CHECK_NOT_NULL(arrowArray.dictionary);
   static_assert(sizeof(vector_size_t) == sizeof(int32_t));
@@ -2333,8 +2541,24 @@ VectorPtr createDictionaryVector(
       "Only int32 indices are supported for arrow conversion");
   auto indices = wrapInBufferView(
       arrowArray.buffers[1], arrowArray.length * sizeof(vector_size_t));
+  auto type = importFromArrow(*arrowSchema.dictionary);
+  std::optional<SelectivityVector> valueRows;
+  if (containsCustomHugeint(*type)) {
+    valueRows.emplace(arrowVectorSize(arrowArray.dictionary->length), false);
+    const auto* rawIndices = indices->as<vector_size_t>();
+    selectArrowRows(arrowArray, nulls, rows).applyToSelected([&](auto i) {
+      VELOX_USER_CHECK_GE(rawIndices[i], 0);
+      VELOX_USER_CHECK_LT(rawIndices[i], valueRows->size());
+      valueRows->setValid(rawIndices[i], true);
+    });
+    valueRows->updateBounds();
+  }
   auto wrapped = importFromArrowImpl(
-      *arrowSchema.dictionary, *arrowArray.dictionary, pool, isViewer);
+      *arrowSchema.dictionary,
+      *arrowArray.dictionary,
+      pool,
+      isViewer,
+      valueRows ? &*valueRows : nullptr);
   return BaseVector::wrapInDictionary(
       std::move(nulls),
       std::move(indices),
@@ -2346,15 +2570,13 @@ VectorPtr createVectorFromReeArray(
     memory::MemoryPool* pool,
     const ArrowSchema& arrowSchema,
     const ArrowArray& arrowArray,
-    bool isViewer) {
+    bool isViewer,
+    const SelectivityVector* rows) {
   VELOX_CHECK_EQ(arrowArray.n_children, 2);
   VELOX_CHECK_EQ(arrowSchema.n_children, 2);
 
   // REE cannot have top level nulls.
   VELOX_CHECK_EQ(arrowArray.null_count, 0);
-
-  auto values = importFromArrowImpl(
-      *arrowSchema.children[1], *arrowArray.children[1], pool, isViewer);
 
   const auto& runEndSchema = *arrowSchema.children[0];
   auto runEndType = importFromArrowImpl(runEndSchema.format, runEndSchema);
@@ -2362,6 +2584,40 @@ VectorPtr createVectorFromReeArray(
       runEndType->kind(),
       TypeKind::INTEGER,
       "Only int32 run lengths are supported for REE arrow conversion.");
+  VELOX_USER_CHECK_EQ(
+      arrowArray.children[0]->offset,
+      0,
+      "Offsets are not supported during arrow conversion yet.");
+
+  std::optional<SelectivityVector> valueRows;
+  if (containsCustomHugeint(*importFromArrow(*arrowSchema.children[1]))) {
+    const auto& runs = *arrowArray.children[0];
+    VELOX_USER_CHECK_EQ(runs.n_buffers, 2);
+    VELOX_USER_CHECK_EQ(runs.null_count, 0);
+    VELOX_USER_CHECK_EQ(runs.length, arrowArray.children[1]->length);
+    const auto* ends = static_cast<const int32_t*>(runs.buffers[1]);
+    VELOX_USER_CHECK(runs.length == 0 || ends != nullptr);
+    valueRows.emplace(arrowVectorSize(runs.length), false);
+    const auto length = arrowVectorSize(arrowArray.length);
+    vector_size_t begin = 0;
+    for (vector_size_t i = 0; i < runs.length; ++i) {
+      VELOX_USER_CHECK_GT(ends[i], begin);
+      const auto end =
+          std::min(ends[i], rows ? std::min(rows->size(), length) : length);
+      if (begin < end &&
+          (!rows || bits::countBits(rows->allBits(), begin, end) != 0)) {
+        valueRows->setValid(i, true);
+      }
+      begin = ends[i];
+    }
+    valueRows->updateBounds();
+  }
+  auto values = importFromArrowImpl(
+      *arrowSchema.children[1],
+      *arrowArray.children[1],
+      pool,
+      isViewer,
+      valueRows ? &*valueRows : nullptr);
 
   // If there is more than one run, we turn it into a dictionary.
   if (values->size() > 1) {
@@ -2379,7 +2635,7 @@ VectorPtr createVectorFromReeArray(
 
     size_t cursor = 0;
     for (size_t i = 0; i < runsArray.length; ++i) {
-      while (cursor < runsBuffer[i]) {
+      while (cursor < std::min<int64_t>(runsBuffer[i], arrowArray.length)) {
         rawIndices[cursor++] = i;
       }
     }
@@ -2725,15 +2981,15 @@ VectorPtr importFromArrowImpl(
     ArrowArray& arrowArray,
     memory::MemoryPool* pool,
     bool isViewer,
-    WrapInBufferViewFunc wrapInBufferView) {
+    const WrapInBufferViewFunc& wrapInBufferView,
+    const SelectivityVector* rows) {
   VELOX_USER_CHECK_NOT_NULL(arrowSchema.release, "arrowSchema was released.");
   VELOX_USER_CHECK_NOT_NULL(arrowArray.release, "arrowArray was released.");
   VELOX_USER_CHECK_EQ(
       arrowArray.offset,
       0,
       "Offsets are not supported during arrow conversion yet.");
-  VELOX_CHECK_GE(
-      arrowArray.length, 0, "Array length needs to be non-negative.");
+  const auto length = arrowVectorSize(arrowArray.length);
 
   // First parse and generate a Velox type.
   auto type = importFromArrow(arrowSchema);
@@ -2770,11 +3026,13 @@ VectorPtr importFromArrowImpl(
         arrowSchema,
         arrowArray,
         isViewer,
-        wrapInBufferView);
+        wrapInBufferView,
+        rows);
   }
 
   if (isREE(arrowSchema)) {
-    return createVectorFromReeArray(pool, arrowSchema, arrowArray, isViewer);
+    return createVectorFromReeArray(
+        pool, arrowSchema, arrowArray, isViewer, rows);
   }
 
   // String data types (VARCHAR and VARBINARY).
@@ -2896,6 +3154,27 @@ VectorPtr importFromArrowImpl(
         arrowArray.length,
         arrowArray.null_count,
         wrapInBufferView);
+  } else if (auto serde = getArrowHugeintSerde(type)) {
+    VELOX_USER_CHECK_EQ(
+        arrowArray.n_buffers,
+        2,
+        "Custom HUGEINT types expect two buffers as input.");
+    auto output = AlignedBuffer::allocate<int128_t>(length, pool);
+    auto* rawOutput = output->asMutable<int128_t>();
+    const auto* rawInput = static_cast<const char*>(arrowArray.buffers[1]);
+    for (vector_size_t i = 0; i < length; ++i) {
+      if ((rows && (i >= rows->size() || !rows->isValid(i))) ||
+          (nulls && bits::isBitNull(nulls->as<uint64_t>(), i))) {
+        rawOutput[i] = 0;
+        continue;
+      }
+      VELOX_USER_CHECK_NOT_NULL(rawInput);
+      int128_t value;
+      memcpy(&value, rawInput + i * sizeof(int128_t), sizeof(value));
+      rawOutput[i] = serde->fromArrow(value);
+    }
+    return std::make_shared<FlatVector<int128_t>>(
+        pool, type, nulls, length, std::move(output), std::vector<BufferPtr>{});
   } else if (type->isRow()) {
     // Row/structs.
     return createRowVector(
@@ -2904,13 +3183,28 @@ VectorPtr importFromArrowImpl(
         nulls,
         arrowSchema,
         arrowArray,
-        isViewer);
+        isViewer,
+        rows);
   } else if (type->isArray()) {
     return createArrayVector(
-        pool, type, nulls, arrowSchema, arrowArray, isViewer, wrapInBufferView);
+        pool,
+        type,
+        nulls,
+        arrowSchema,
+        arrowArray,
+        isViewer,
+        wrapInBufferView,
+        rows);
   } else if (type->isMap()) {
     return createMapVector(
-        pool, type, nulls, arrowSchema, arrowArray, isViewer, wrapInBufferView);
+        pool,
+        type,
+        nulls,
+        arrowSchema,
+        arrowArray,
+        isViewer,
+        wrapInBufferView,
+        rows);
   } else if (type->isPrimitiveType()) {
     // Other primitive types.
 
@@ -2944,10 +3238,16 @@ VectorPtr importFromArrowImpl(
     ArrowSchema& arrowSchema,
     ArrowArray& arrowArray,
     memory::MemoryPool* pool,
-    bool isViewer) {
+    bool isViewer,
+    const SelectivityVector* rows) {
   if (isViewer) {
     return importFromArrowImpl(
-        arrowSchema, arrowArray, pool, isViewer, wrapInBufferViewAsViewer);
+        arrowSchema,
+        arrowArray,
+        pool,
+        isViewer,
+        wrapInBufferViewAsViewer,
+        rows);
   }
 
   // This Vector will take over the ownership of `arrowSchema` and `arrowArray`
@@ -2986,7 +3286,8 @@ VectorPtr importFromArrowImpl(
       [&schemaReleaser, &arrayReleaser](const void* buffer, size_t length) {
         return wrapInBufferViewAsOwner(
             buffer, length, schemaReleaser, arrayReleaser);
-      });
+      },
+      rows);
 }
 
 } // namespace
