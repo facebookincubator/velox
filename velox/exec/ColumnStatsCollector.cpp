@@ -85,26 +85,19 @@ std::vector<AggregateInfo> ColumnStatsCollector::createAggregates(
   aggregateInfos.reserve(numAggregates);
   for (auto i = 0; i < numAggregates; ++i) {
     const auto& aggregate = statsSpec_.aggregates[i];
-    AggregateInfo info;
-    auto& channels = info.inputs;
-    auto& constants = info.constantInputs;
     for (const auto& arg : aggregate.call->inputs()) {
-      if (auto field =
-              dynamic_cast<const core::FieldAccessTypedExpr*>(arg.get())) {
-        channels.push_back(inputType_->getChildIdx(field->name()));
-        constants.push_back(nullptr);
-      } else {
-        VELOX_FAIL(
-            "Aggregation expression must be field access for column stats collection: {}",
-            arg->toString());
-      }
+      VELOX_CHECK(
+          !arg->isLambdaKind(),
+          "Lambda inputs are not supported in column stats collection: {}",
+          aggregate.call->toString());
     }
+    auto info = AggregateInfo::withInputs(aggregate, inputType_, pool_);
     VELOX_CHECK(!aggregate.distinct);
     info.intermediateType = resolveIntermediateType(
         aggregate.call->name(), aggregate.rawInputTypes);
-    // Column stats collection doesn't support aggregation mask.
-    VELOX_CHECK_NULL(aggregate.mask);
-    info.mask = std::nullopt;
+    if (aggregate.mask != nullptr) {
+      info.mask = inputType_->getChildIdx(aggregate.mask->name());
+    }
     const auto outputChannel = numGroupingKeys + i;
     const auto& aggResultType = outputType_->childAt(outputChannel);
     info.function = Aggregate::create(
@@ -114,7 +107,8 @@ std::vector<AggregateInfo> ColumnStatsCollector::createAggregates(
         aggregate.rawInputTypes,
         aggResultType,
         *queryConfig_,
-        /*constantInputs=*/{});
+        // Steps that merge intermediate results have no raw arguments.
+        isRawInput(step) ? info.constantInputs : std::vector<VectorPtr>{});
     VELOX_CHECK(aggregate.sortingKeys.empty());
     VELOX_CHECK(aggregate.sortingOrders.empty());
     info.output = outputChannel;
