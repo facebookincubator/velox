@@ -195,6 +195,24 @@ size_t FsstEncodingView::getDecodedLengths(uint32_t firstRow, uint32_t endRow)
   return numDecodedBytes;
 }
 
+FsstEncodingView::DecodeGroup FsstEncodingView::nextDecodeGroup(
+    uint32_t firstRow,
+    uint32_t endRow) const {
+  size_t numDecodedBytes{0};
+  auto row = firstRow;
+  for (; row < endRow; ++row) {
+    const auto decodedLength = decodedLengths_[row];
+    if (row > firstRow &&
+        numDecodedBytes + decodedLength > kMaxBytesPerDecode) {
+      break;
+    }
+    FsstEncoding::validateDecodedLength(
+        compressedOffsets_[row + 1] - compressedOffsets_[row], decodedLength);
+    numDecodedBytes += decodedLength;
+  }
+  return {row, numDecodedBytes};
+}
+
 std::string_view FsstEncodingView::readTypedAt(uint32_t index) const {
   NIMBLE_CHECK_LT(index, this->rowCount_);
   if (!cachesDecodedChunks()) {
@@ -1013,15 +1031,20 @@ void FsstEncodingView::decodeRanges(
           output[outputOffset++] = valueAt(*chunk, i % kRowsPerChunk);
         }
       } else if (useDecodedLengths) {
-        const auto numDecodedBytes = getDecodedLengths(row, endRow);
-        stringDecoder.reserve(numDecodedBytes);
-        const auto* strings = stringDecoder.position();
-        stringDecoder.decode(compressedValues(row, endRow), numDecodedBytes);
-        for (auto i = row; i < endRow; ++i) {
-          const auto size = decodedLengths_[i];
-          output[outputOffset++] =
-              size == 0 ? std::string_view{} : std::string_view{strings, size};
-          strings += size;
+        for (auto groupRow = row; groupRow < endRow;) {
+          const auto group = nextDecodeGroup(groupRow, endRow);
+          stringDecoder.reserve(group.numDecodedBytes);
+          const auto* strings = stringDecoder.position();
+          stringDecoder.decode(
+              compressedValues(groupRow, group.endRow), group.numDecodedBytes);
+          for (auto i = groupRow; i < group.endRow; ++i) {
+            const auto size = decodedLengths_[i];
+            output[outputOffset++] = size == 0
+                ? std::string_view{}
+                : std::string_view{strings, size};
+            strings += size;
+          }
+          groupRow = group.endRow;
         }
       } else {
         for (auto i = row; i < endRow; ++i) {

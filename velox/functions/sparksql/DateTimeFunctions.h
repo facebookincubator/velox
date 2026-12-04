@@ -851,9 +851,10 @@ struct NextDayFunction {
 
   FOLLY_ALWAYS_INLINE void initialize(
       const std::vector<TypePtr>& /*inputTypes*/,
-      const core::QueryConfig& /*config*/,
+      const core::QueryConfig& config,
       const arg_type<Date>* /*startDate*/,
       const arg_type<Varchar>* dayOfWeek) {
+    ansiEnabled_ = SparkQueryConfig{config}.ansiEnabled();
     if (dayOfWeek != nullptr) {
       weekDay_ = getDayOfWeekFromString(*dayOfWeek);
       if (!weekDay_.has_value()) {
@@ -866,12 +867,18 @@ struct NextDayFunction {
       out_type<Date>& result,
       const arg_type<Date>& startDate,
       const arg_type<Varchar>& dayOfWeek) {
+    // An invalid day of week returns NULL, or throws when ANSI mode is
+    // enabled.
     if (invalidFormat_) {
+      ansiUserFail(
+          ansiEnabled_, "Illegal input for day of week: {}", dayOfWeek);
       return false;
     }
     auto weekDay = weekDay_.has_value() ? weekDay_.value()
                                         : getDayOfWeekFromString(dayOfWeek);
     if (!weekDay.has_value()) {
+      ansiUserFail(
+          ansiEnabled_, "Illegal input for day of week: {}", dayOfWeek);
       return false;
     }
     auto nextDay = getNextDate(startDate, weekDay.value());
@@ -901,6 +908,7 @@ struct NextDayFunction {
 
   std::optional<int8_t> weekDay_;
   bool invalidFormat_{false};
+  bool ansiEnabled_{false};
 };
 
 template <typename T, typename TTimestamp>
@@ -1197,9 +1205,7 @@ struct MonthsBetweenFunction {
       const arg_type<Timestamp>& timestamp1,
       const arg_type<Timestamp>& timestamp2,
       const arg_type<bool>& roundOff) {
-    const auto dateTime1 = getDateTime(timestamp1, sessionTimeZone_);
-    const auto dateTime2 = getDateTime(timestamp2, sessionTimeZone_);
-    result = monthsBetween(dateTime1, dateTime2, roundOff);
+    result = monthsBetween(timestamp1, timestamp2, roundOff);
   }
 
  private:
@@ -1207,20 +1213,41 @@ struct MonthsBetweenFunction {
     return tm.tm_mday == util::getMaxDayOfMonth(getYear(tm), getMonth(tm));
   }
 
-  FOLLY_ALWAYS_INLINE double
-  monthsBetween(const std::tm& tm1, const std::tm& tm2, bool roundOff) {
+  // Returns the seconds from the first instant of the day of 'timestamp' in the
+  // session time zone to 'timestamp'. 'localSeconds' and 'tm' are 'timestamp'
+  // in the session time zone. The result differs from the time of day in 'tm'
+  // if the clocks changed earlier that day.
+  FOLLY_ALWAYS_INLINE int64_t secondsInDay(
+      const Timestamp& timestamp,
+      int64_t localSeconds,
+      const std::tm& tm) const {
+    const int64_t timeOfDay =
+        tm.tm_hour * kSecondsInHour + tm.tm_min * kSecondsInMinute + tm.tm_sec;
+    if (sessionTimeZone_ == nullptr) {
+      return timeOfDay;
+    }
+    Timestamp startOfDay(localSeconds - timeOfDay, 0);
+    toGMTWithGapCorrection(startOfDay, *sessionTimeZone_);
+    return timestamp.getSeconds() - startOfDay.getSeconds();
+  }
+
+  FOLLY_ALWAYS_INLINE double monthsBetween(
+      const Timestamp& timestamp1,
+      const Timestamp& timestamp2,
+      bool roundOff) {
+    const auto localSeconds1 = getSeconds(timestamp1, sessionTimeZone_);
+    const auto localSeconds2 = getSeconds(timestamp2, sessionTimeZone_);
+    const auto tm1 = getDateTimeUtc(localSeconds1);
+    const auto tm2 = getDateTimeUtc(localSeconds2);
     const double monthDiff =
         (tm1.tm_year - tm2.tm_year) * kMonthInYear + tm1.tm_mon - tm2.tm_mon;
     if (tm1.tm_mday == tm2.tm_mday ||
         (isEndDayOfMonth(tm1) && isEndDayOfMonth(tm2))) {
       return monthDiff;
     }
-    const auto secondsInDay1 = tm1.tm_hour * kSecondsInHour +
-        tm1.tm_min * kSecondsInMinute + tm1.tm_sec;
-    const auto secondsInDay2 = tm2.tm_hour * kSecondsInHour +
-        tm2.tm_min * kSecondsInMinute + tm2.tm_sec;
     const auto secondsDiff = (tm1.tm_mday - tm2.tm_mday) * kSecondsInDay +
-        secondsInDay1 - secondsInDay2;
+        secondsInDay(timestamp1, localSeconds1, tm1) -
+        secondsInDay(timestamp2, localSeconds2, tm2);
     const auto diff =
         monthDiff + static_cast<double>(secondsDiff) / kSecondsInMonth;
     if (roundOff) {

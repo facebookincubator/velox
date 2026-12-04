@@ -37,6 +37,7 @@
 #include "velox/buffer/BufferPool.h"
 #include "velox/common/Casts.h"
 #include "velox/common/base/Exceptions.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/SchemaUtils.h"
 #include "velox/dwio/nimble/index/IndexScanCursor.h"
@@ -124,7 +125,10 @@ void clearStringBuffers(velox::BaseVector& vector) {
 // so that the next lookups of a batch, such as a MultiGet, read their rows of
 // the stripe without loading and decompressing it again. The reads of a point
 // lookup leave the reader where it is, so later lookups read any rows of the
-// stripe in any order.
+// stripe in any order. With cached encoding views, a point lookup binds a
+// stripe without them and binds it again with them only when a later lookup
+// reads the held stripe: a cached view scans its whole chunk to build its
+// structures, which one lookup of a row or a few does not recoup.
 class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
  public:
   StripeMaterializer(
@@ -230,6 +234,7 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
       }
       streamReader.reset();
       stripe.reset();
+      cachesEncodingViews = false;
     }
 
     // Declared before the reader, whose views return their buffers to it.
@@ -239,6 +244,8 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
     // first.
     std::optional<ProjectedStripe> stripe;
     StreamReader streamReader;
+    // Whether the reader binds the stripe with cached encoding views.
+    bool cachesEncodingViews{false};
   };
 
   // Returns whether the decoder holds the stripe 'stripeIndex'.
@@ -256,12 +263,40 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
   }
 
   // Binds the stream reader to 'stripe' in place of the stripe that it holds,
-  // with the decoding options of the file and the scratch-buffer pool of the
-  // decoder. A stripe that fails to bind is not held. Returns the reader.
-  StreamReader& setStripe(ProjectedStripe stripe) {
+  // with the decoding options of the file, cached encoding views only with
+  // 'cacheEncodingView', and the scratch-buffer pool of the decoder. A stripe
+  // that fails to bind is not held. Returns the reader.
+  StreamReader& setStripe(ProjectedStripe stripe, bool cacheEncodingView) {
     releaseStripe();
     auto& decoder = ensureStripeDecoder();
+    bindStreams(decoder, stripe, cacheEncodingView);
+    // The data handle owns the bytes that the reader views, so they stay put.
+    decoder.stripe = std::move(stripe);
+    return decoder.streamReader;
+  }
+
+  // Binds the held stripe again with cached encoding views, for the gets that
+  // read it after the first. A stripe that fails to bind is released.
+  void cacheStripeViews() {
+    auto& decoder = *stripeDecoder_;
+    SCOPE_FAIL {
+      releaseStripe();
+    };
+    bindStreams(decoder, *decoder.stripe, /*cacheEncodingView=*/true);
+  }
+
+  // Binds the stream reader of 'decoder' to the streams of 'stripe' with the
+  // decoding options of the file, cached encoding views only with
+  // 'cacheEncodingView', and the scratch-buffer pool of the decoder.
+  void bindStreams(
+      StripeDecoder& decoder,
+      const ProjectedStripe& stripe,
+      bool cacheEncodingView) {
+    velox::common::testutil::TestValue::adjust(
+        "facebook::nimble::StripeMaterializer::bindStreams",
+        &cacheEncodingView);
     auto options = encodingOptions_;
+    options.cacheEncodingView = cacheEncodingView;
     options.bufferPool = &decoder.bufferPool;
     const auto streamBufferHolders = zeroCopyStrings_
         ? makeStreamBufferHolders(
@@ -271,9 +306,7 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
         : std::vector<velox::BufferPtr>{};
     decoder.streamReader.setStreams(
         stripe.streams, streamBufferHolders, /*alphabets=*/{}, options);
-    // The data handle owns the bytes that the reader views, so they stay put.
-    decoder.stripe = std::move(stripe);
-    return decoder.streamReader;
+    decoder.cachesEncodingViews = cacheEncodingView;
   }
 
   // Decodes the rows that the selection of 'stripe' holds.
@@ -289,13 +322,18 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
   // the next gets. A stripe without streams selects rows of the held stripe.
   folly::coro::Task<velox::RowVectorPtr> co_decodeGet(ProjectedStripe stripe) {
     const auto selection = stripe.selection;
-    if (!stripe.streams.empty()) {
-      setStripe(std::move(stripe));
+    const bool readsCacheStripe = stripe.streams.empty();
+    if (!readsCacheStripe) {
+      setStripe(std::move(stripe), /*cacheEncodingView=*/false);
     }
     NIMBLE_CHECK(
         hasLoadedStripe(selection.stripeIndex),
         "A get must read a stripe that the materializer holds: {}",
         selection);
+    if (readsCacheStripe && encodingOptions_.cacheEncodingView &&
+        !stripeDecoder_->cachesEncodingViews) {
+      cacheStripeViews();
+    }
 
     // Times the decoding of the stripe.
     velox::OptionalCpuWallTimer timer{
@@ -327,7 +365,8 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
   // once, and releases the stripe.
   folly::coro::Task<velox::RowVectorPtr> co_decodeScan(ProjectedStripe stripe) {
     const auto selection = stripe.selection;
-    auto& streamReader = setStripe(std::move(stripe));
+    auto& streamReader =
+        setStripe(std::move(stripe), encodingOptions_.cacheEncodingView);
     SCOPE_EXIT {
       releaseStripe();
     };
@@ -476,6 +515,7 @@ class NimbleRowIterator final : public NimbleIterator {
   }
 
   void nextRow() override {
+    checkOnEntry();
     prepareStripe();
     if (++entryIndex_ < entries_->keys.size()) {
       return;
@@ -487,17 +527,20 @@ class NimbleRowIterator final : public NimbleIterator {
   }
 
   bool hasNext() const override {
+    checkOnEntry();
     prepareStripe();
     return entryIndex_ + 1 < entries_->keys.size() ||
         isBeforeEndRow(stripeEndRow_);
   }
 
   std::string_view value() override {
+    checkOnEntry();
     prepareStripe();
     return entries_->values.at(entryIndex_);
   }
 
   std::string_view key() const override {
+    checkOnEntry();
     prepareStripe();
     return entries_->keys.at(entryIndex_);
   }
@@ -583,13 +626,11 @@ std::unique_ptr<NimbleIterator> NimbleIterator::createRowIterator(
     velox::memory::MemoryPool* pool,
     EntryDecoder entryDecoder,
     const Options& options) {
-  NIMBLE_CHECK_NOT_NULL(pool);
-  NIMBLE_CHECK_NOT_NULL(entryDecoder, "Entry decoder is not configured");
+  NIMBLE_USER_CHECK_NOT_NULL(projector, "Projector must not be null");
+  NIMBLE_USER_CHECK_NOT_NULL(pool, "Memory pool must not be null");
+  NIMBLE_USER_CHECK_NOT_NULL(entryDecoder, "Entry decoder is not configured");
   return std::make_unique<NimbleRowIterator>(
-      velox::checkedNotNull(std::move(projector)),
-      pool,
-      std::move(entryDecoder),
-      options);
+      std::move(projector), pool, std::move(entryDecoder), options);
 }
 
 } // namespace facebook::nimble

@@ -55,6 +55,20 @@ struct EncodingIdentifiers {
 
   struct SharedDictionary {
     static constexpr NestedEncodingIdentifier Indices = 0;
+    /// Flags the rows whose value the dictionary holds, in a stream with
+    /// exceptions.
+    static constexpr NestedEncodingIdentifier InDictionary = 1;
+    /// The values the dictionary lacks, in a stream with exceptions.
+    static constexpr NestedEncodingIdentifier Exceptions = 2;
+  };
+
+  struct MainlyInteger {
+    /// True for the rows stored as integers.
+    static constexpr NestedEncodingIdentifier IsInteger = 0;
+    /// The int64 forms of the integer rows.
+    static constexpr NestedEncodingIdentifier Integers = 1;
+    /// The other rows, the exceptions, as strings.
+    static constexpr NestedEncodingIdentifier Exceptions = 2;
   };
 
   struct Trivial {

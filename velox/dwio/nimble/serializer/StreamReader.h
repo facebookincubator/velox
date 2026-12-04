@@ -214,14 +214,18 @@ class StreamReader {
   /// `options` configure the encodings of the chunks of this binding only, so
   /// each stripe can decode with options of its own. The decoders and the
   /// views of their encodings take scratch buffers from `options.bufferPool`
-  /// when it is not null. The pool must outlive this binding, which ends with
-  /// reset(), the next binding or the destruction of the reader, and must not
-  /// serve another thread until then. The views of the chunks of each stream
-  /// of strings, cached or not, decode strings into buffers that they share,
-  /// which the reader keeps for each stream and starts over at each binding,
-  /// unless Options::keepDecodedStringBuffersAcrossStripes is set, so that a
-  /// read of a stream holds a few buffers instead of at least one for each
-  /// chunk. A dense read of FSST strings, such as a scan, decodes its rows
+  /// when it is not null. A view outlives its binding, so that the next
+  /// binding of its stream rebinds it to the chunk at its position when the
+  /// chunk has the same encoding and data type (EncodingView::rebind())
+  /// instead of creating a view. The views keep the scratch buffers that they
+  /// reuse and return them to the pool of their last binding when they are
+  /// destroyed, so the pool must outlive the reader, and must not serve
+  /// another thread while a stripe is bound. The views of the chunks of each
+  /// stream of strings, cached or not, decode strings into buffers that they
+  /// share, which the reader keeps for each stream and starts over at each
+  /// binding, unless Options::keepDecodedStringBuffersAcrossStripes is set, so
+  /// that a read of a stream holds a few buffers instead of at least one for
+  /// each chunk. A dense read of FSST strings, such as a scan, decodes its rows
   /// straight into them, and holds just the buffers of its rows.
   /// `options.decodedStringBuffers` must be null.
   void setStreams(
@@ -249,8 +253,10 @@ class StreamReader {
   folly::coro::Task<void> co_skip(uint32_t numRows);
 
   /// Releases the currently bound stripe. The cached reader stays for the next
-  /// stripe, and so do the buffers that strings decode into with
-  /// Options::keepDecodedStringBuffersAcrossStripes.
+  /// stripe, and so do the views of the chunks, which read the bytes of the
+  /// stripe no more, for the next binding to rebind, and, with
+  /// Options::keepDecodedStringBuffersAcrossStripes, the buffers that strings
+  /// decode into.
   void reset();
 
   /// Returns the counters of the field readers of this reader, across the
@@ -313,13 +319,16 @@ class StreamReader {
       const SharedDictionaryAlphabets& alphabets,
       const std::function<void()>& bindDecoder);
 
-  // Creates the view of the encoding of one chunk for the decoders, with
+  // Returns the view of the encoding of one chunk for the decoders, with
   // options_ and 'inputStringBuffer', the buffer that holds the chunk or null,
-  // as what its Encoding::Options::inputStringBuffer points to. The reader
-  // keeps the buffer until the binding ends.
-  std::shared_ptr<const EncodingView> makeEncodingView(
+  // as what its Encoding::Options::inputStringBuffer points to: 'view', the
+  // view of a chunk of an earlier binding of the stream, rebound to the
+  // encoding when it rebinds, or else a new view. The reader keeps the buffer
+  // until the binding ends.
+  std::unique_ptr<EncodingView> makeEncodingView(
       std::string_view encoding,
-      velox::Buffer* inputStringBuffer);
+      velox::Buffer* inputStringBuffer,
+      std::unique_ptr<EncodingView> view);
 
   // Returns the buffers that the views of the chunks in loadedChunks_, those
   // of the stream of strings at 'streamIndex', share to decode strings into,

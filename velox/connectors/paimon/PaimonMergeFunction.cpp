@@ -166,8 +166,7 @@ PaimonMergeFunction::createFieldAggregator(
         PaimonTableOptions::kAggregationRemoveRecordOnDelete,
         PaimonTableOptions::fieldIgnoreRetract(column));
   }
-  return PaimonFieldAggregator::create(
-      aggregation.function, column, type, aggregation.ignoreRetract);
+  return PaimonFieldAggregator::create(aggregation, column, type);
 }
 
 } // namespace facebook::velox::connector::paimon

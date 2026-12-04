@@ -1650,10 +1650,6 @@ bool canGroupbyBeEvaluatedByCudf(
     const core::AggregationNode& aggregationNode,
     core::QueryCtx* queryCtx,
     memory::MemoryPool* pool) {
-  const core::PlanNode* sourceNode = aggregationNode.sources().empty()
-      ? nullptr
-      : aggregationNode.sources()[0].get();
-
   // Get the aggregation step from the node
   auto step = aggregationNode.step();
 
@@ -1684,19 +1680,14 @@ bool canGroupbyBeEvaluatedByCudf(
       continue;
     }
 
-    // Check input expressions can be evaluated by cuDF, expand the input first.
+    // An input is a column of the source or a constant. The aggregation does
+    // not evaluate the expression that a Project below it computes the column
+    // with.
     for (const auto& input : aggregate.call->inputs()) {
-      auto expandedInput = expandFieldReference(input, sourceNode);
-      if (!canExprRunOnGpu(expandedInput, queryCtx, pool)) {
+      if (!canExprRunOnGpu(input, queryCtx, pool)) {
         return false;
       }
     }
-  }
-
-  // Check grouping key expressions
-  if (!canGroupingKeysBeEvaluatedByCudf(
-          aggregationNode.groupingKeys(), sourceNode, queryCtx, pool)) {
-    return false;
   }
 
   return true;

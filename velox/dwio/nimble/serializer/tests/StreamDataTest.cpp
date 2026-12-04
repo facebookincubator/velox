@@ -14,24 +14,32 @@
  * limitations under the License.
  */
 
+#include <algorithm>
+#include <array>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 #include <span>
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
 
+#include <fmt/format.h>
+#include <folly/Random.h>
+#include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <lz4.h>
 #include <zstd.h>
 
+#include "velox/common/Casts.h"
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/ChunkHeader.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/SchemaBuilder.h"
 #include "velox/dwio/nimble/common/Varint.h"
+#include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/ConstantEncoding.h"
 #include "velox/dwio/nimble/encodings/NullableEncoding.h"
@@ -41,6 +49,7 @@
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
+#include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/encodings/selection/tests/RandomEncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/encodings/tests/SharedDictionaryEncodingTestUtils.h"
 #include "velox/dwio/nimble/encodings/tests/TestUtils.h"
@@ -169,7 +178,15 @@ TEST_F(StreamDataTest, sharedDictionaryDecodesAgainstSetAlphabet) {
   // set, as payloads of two files with their own dictionaries do, also when
   // the encoding would otherwise be rebound.
   facebook::nimble::Buffer buffer{*pool_};
-  const auto segment = test::encodeSharedDictionary(buffer, {2, 0, 1});
+  const std::vector<uint32_t> indices{2, 0, 1};
+  // Every row is in the dictionary, so the encoding stores none of the values.
+  const std::vector<int32_t> values(indices.size());
+  const auto segment = SharedDictionaryEncoding<int32_t>::encode(
+      facebook::velox::checkedPointerCast<EncodingSelectionPolicy<int32_t>>(
+          defaultEncodingSelectionPolicyCreator()(DataType::Int32)),
+      SharedDictionaryEncodingInput{.indices = indices},
+      values,
+      buffer);
   const std::vector<int32_t> firstEntries{10, 20, 30};
   const std::vector<int32_t> secondEntries{7, 8, 9};
   const auto first = test::createSharedDictionaryAlphabet<int32_t>(
@@ -215,9 +232,14 @@ template <typename T>
 std::string_view encodeSharedDictionarySegment(
     facebook::nimble::Buffer& buffer,
     const std::vector<uint32_t>& indices) {
+  // Every row is in the dictionary, so the encoding stores none of the values.
+  const std::vector<T> values(indices.size());
   return SharedDictionaryEncoding<T>::encode(
-      indices,
-      defaultEncodingSelectionPolicyCreator(),
+      facebook::velox::checkedPointerCast<EncodingSelectionPolicy<T>>(
+          defaultEncodingSelectionPolicyCreator()(
+              facebook::nimble::TypeTraits<T>::dataType)),
+      SharedDictionaryEncodingInput{.indices = indices},
+      values,
       buffer,
       Encoding::Options{.useVarintRowCount = false});
 }
@@ -446,6 +468,243 @@ TEST_F(StreamDataTest, releaseSharedDictionaryAlphabet) {
   stream.releaseSharedDictionaryAlphabet();
   ASSERT_TRUE(stream.hasEncoding());
   EXPECT_EQ(decodeInt32s(stream, 2), (std::vector<int32_t>{4, 5}));
+}
+
+namespace {
+
+// One payload of a stream: its encoded data and the row-count format it was
+// encoded with.
+struct StreamPayload {
+  std::string_view data;
+  bool useVarintRowCount;
+};
+
+// Random values of one of a few shapes, from `rng` alone so that a seed
+// reproduces them.
+template <typename T>
+Vector<T> makeRandomStreamValues(
+    memory::MemoryPool& pool,
+    std::mt19937& rng,
+    facebook::nimble::Buffer& buffer) {
+  const auto numRows = 1 + folly::Random::rand32(600, rng);
+  const auto randomValue = [&]() -> T {
+    if constexpr (std::is_same_v<T, std::string_view>) {
+      std::string value(folly::Random::rand32(24, rng), '\0');
+      for (auto& character : value) {
+        character = static_cast<char>('a' + folly::Random::rand32(4, rng));
+      }
+      return buffer.writeString(value);
+    } else if constexpr (std::is_same_v<T, bool>) {
+      return folly::Random::oneIn(8, rng);
+    } else if constexpr (std::is_floating_point_v<T>) {
+      return static_cast<T>(folly::Random::rand32(1'000, rng)) / T{8};
+    } else {
+      return static_cast<T>(folly::Random::rand64(rng));
+    }
+  };
+  // Number of distinct values to draw rows from: one (constant), a few, or
+  // every row its own.
+  const std::array<uint32_t, 3> numDistinctChoices{1, 4, numRows};
+  const auto numDistinct = numDistinctChoices[folly::Random::rand32(3, rng)];
+  Vector<T> distinct{&pool};
+  for (uint32_t i = 0; i < numDistinct; ++i) {
+    distinct.push_back(randomValue());
+  }
+  Vector<T> values{&pool};
+  values.reserve(numRows);
+  for (uint32_t row = 0; row < numRows; ++row) {
+    values.push_back(distinct[folly::Random::rand32(numDistinct, rng)]);
+  }
+  return values;
+}
+
+// Encodes `values` with random encodings. Half of the time the payload, when
+// not nullable, takes the layout of `previous`, so that it rebinds.
+template <typename T>
+StreamPayload encodeRandomStreamPayload(
+    const Vector<T>& values,
+    const std::optional<StreamPayload>& previous,
+    bool useVarintRowCount,
+    memory::MemoryPool& pool,
+    std::mt19937& rng,
+    facebook::nimble::Buffer& buffer) {
+  Encoding::Options options;
+  options.useVarintRowCount = useVarintRowCount;
+  const std::span<const T> span{values.data(), values.size()};
+  if (previous.has_value() &&
+      previous->useVarintRowCount == useVarintRowCount &&
+      folly::Random::oneIn(2, rng)) {
+    try {
+      // Nested streams the layout lacks get random encodings.
+      auto sameLayoutPolicy = std::make_unique<
+          ReplayedEncodingSelectionPolicy<T>>(
+          EncodingLayoutCapture::capture(previous->data, options),
+          CompressionOptions{},
+          [factory =
+               facebook::nimble::testing::RandomEncodingSelectionPolicyFactory{
+                   rng()}](DataType dataType) {
+            return factory.createPolicy(dataType);
+          });
+      return {
+          EncodingFactory::encode<T>(
+              std::move(sameLayoutPolicy), span, buffer, options),
+          useVarintRowCount};
+    } catch (const NimbleUserError& e) {
+      if (e.errorCode() != facebook::nimble::error_code::IncompatibleEncoding) {
+        throw;
+      }
+    }
+  }
+  auto policy = std::make_unique<
+      facebook::nimble::testing::RandomEncodingSelectionPolicy<T>>(
+      rng(),
+      facebook::nimble::testing::RandomEncodingSelectionPolicyFactory::
+          defaultEncodingChoices());
+  if (!folly::Random::oneIn(4, rng)) {
+    return {
+        EncodingFactory::encode<T>(std::move(policy), span, buffer, options),
+        useVarintRowCount};
+  }
+  Vector<bool> nonNulls{&pool};
+  for (size_t row = 0; row < values.size(); ++row) {
+    nonNulls.push_back(!folly::Random::oneIn(3, rng));
+  }
+  return {
+      EncodingFactory::encodeNullable<T>(
+          std::move(policy),
+          span,
+          std::span<const bool>{nonNulls.data(), nonNulls.size()},
+          buffer,
+          options),
+      useVarintRowCount};
+}
+
+// Decodes the next `numRows` of both streams and expects the same values and
+// nulls.
+template <typename T>
+void expectSameStreamRows(
+    uint32_t numRows,
+    memory::MemoryPool& pool,
+    serde::StreamData& rebound,
+    serde::StreamData& rebuilt) {
+  constexpr uint32_t kWidth =
+      std::is_same_v<T, std::string_view> ? 0 : sizeof(T);
+  Vector<T> reboundValues{&pool, numRows};
+  Vector<T> rebuiltValues{&pool, numRows};
+  std::vector<uint64_t> reboundNulls(bits::nwords(numRows), ~0ULL);
+  std::vector<uint64_t> rebuiltNulls(bits::nwords(numRows), ~0ULL);
+  const auto reboundResult = rebound.decode(
+      reboundValues.data(), /*offset=*/0, numRows, kWidth, [&]() -> void* {
+        return reboundNulls.data();
+      });
+  const auto rebuiltResult = rebuilt.decode(
+      rebuiltValues.data(), /*offset=*/0, numRows, kWidth, [&]() -> void* {
+        return rebuiltNulls.data();
+      });
+  ASSERT_EQ(reboundResult.numOutputRows, rebuiltResult.numOutputRows);
+  ASSERT_EQ(reboundResult.nonNullOutputRows, rebuiltResult.nonNullOutputRows);
+  ASSERT_EQ(reboundNulls, rebuiltNulls);
+  for (uint32_t row = 0; row < numRows; ++row) {
+    if (bits::isBitSet(rebuiltNulls.data(), row)) {
+      ASSERT_EQ(
+          EncodingPhysicalType<T>::asEncodingPhysicalType(reboundValues[row]),
+          EncodingPhysicalType<T>::asEncodingPhysicalType(rebuiltValues[row]))
+          << "row " << row << " of " << numRows;
+    }
+  }
+}
+
+// Feeds one random sequence of payloads of a `T` stream through two
+// StreamData, one rebinding its encoding on reset() and one rebuilding it,
+// reads both through the same random skips and decodes, and expects the same
+// rows.
+template <typename T>
+void expectRebindDecodesLikeRebuild(
+    memory::MemoryPool& pool,
+    std::mt19937& rng) {
+  SCOPED_TRACE(toString(facebook::nimble::TypeTraits<T>::dataType));
+  facebook::nimble::Buffer buffer{pool};
+  const bool streamUsesVarintRowCount = folly::Random::oneIn(2, rng);
+  std::vector<StreamPayload> payloads;
+  const auto numPayloads = 2 + folly::Random::rand32(15, rng);
+  for (uint32_t i = 0; i < numPayloads; ++i) {
+    // Now and then a payload switches the row-count format.
+    const bool useVarintRowCount = folly::Random::oneIn(8, rng)
+        ? !streamUsesVarintRowCount
+        : streamUsesVarintRowCount;
+    const auto values = makeRandomStreamValues<T>(pool, rng, buffer);
+    payloads.push_back(
+        encodeRandomStreamPayload<T>(
+            values,
+            payloads.empty() ? std::nullopt
+                             : std::optional<StreamPayload>{payloads.back()},
+            useVarintRowCount,
+            pool,
+            rng,
+            buffer));
+  }
+
+  std::vector<BufferPtr> reboundStringBuffers;
+  std::vector<BufferPtr> rebuiltStringBuffers;
+  BufferPtr reboundDecompressionBuffer;
+  BufferPtr rebuiltDecompressionBuffer;
+  const auto makeStream = [&](std::vector<BufferPtr>& stringBuffers,
+                              BufferPtr& decompressionBuffer) {
+    return serde::StreamData(
+        payloads[0].data,
+        ScalarKind::Undefined,
+        stringBuffers,
+        &pool,
+        serde::StreamData::Options{
+            .streamEncodingUsesVarintRowCount = payloads[0].useVarintRowCount,
+            .decompressionBuffer = &decompressionBuffer});
+  };
+  auto rebound = makeStream(reboundStringBuffers, reboundDecompressionBuffer);
+  auto rebuilt = makeStream(rebuiltStringBuffers, rebuiltDecompressionBuffer);
+  for (size_t i = 0; i < payloads.size(); ++i) {
+    SCOPED_TRACE(fmt::format("payload {} of {}", i, payloads.size()));
+    if (i > 0) {
+      rebound.reset(
+          payloads[i].data,
+          {.useVarintRowCount = payloads[i].useVarintRowCount},
+          /*rebindEncoding=*/true);
+      rebuilt.reset(
+          payloads[i].data,
+          {.useVarintRowCount = payloads[i].useVarintRowCount},
+          /*rebindEncoding=*/false);
+    }
+    ASSERT_EQ(rebound.remainingRows(), rebuilt.remainingRows());
+    while (rebuilt.remainingRows() > 0) {
+      const auto runRows =
+          1 + folly::Random::rand32(rebuilt.remainingRows(), rng);
+      if (folly::Random::oneIn(3, rng)) {
+        rebound.skip(runRows);
+        rebuilt.skip(runRows);
+      } else {
+        expectSameStreamRows<T>(runRows, pool, rebound, rebuilt);
+      }
+    }
+  }
+}
+
+} // namespace
+
+// Draws one seed per process; repeat with --stress-runs.
+TEST_F(StreamDataTest, resetRebindDecodesLikeRebuild) {
+  const auto seed = folly::Random::rand32();
+  LOG(INFO) << "resetRebindDecodesLikeRebuild seed: " << seed;
+  SCOPED_TRACE(fmt::format("seed {}", seed));
+  std::mt19937 rng(seed);
+  expectRebindDecodesLikeRebuild<bool>(*pool_, rng);
+  expectRebindDecodesLikeRebuild<int8_t>(*pool_, rng);
+  expectRebindDecodesLikeRebuild<uint16_t>(*pool_, rng);
+  expectRebindDecodesLikeRebuild<int32_t>(*pool_, rng);
+  expectRebindDecodesLikeRebuild<uint32_t>(*pool_, rng);
+  expectRebindDecodesLikeRebuild<int64_t>(*pool_, rng);
+  expectRebindDecodesLikeRebuild<uint64_t>(*pool_, rng);
+  expectRebindDecodesLikeRebuild<float>(*pool_, rng);
+  expectRebindDecodesLikeRebuild<double>(*pool_, rng);
+  expectRebindDecodesLikeRebuild<std::string_view>(*pool_, rng);
 }
 
 // ---------------------------------------------------------------------------
@@ -1288,7 +1547,8 @@ std::vector<std::string_view> parseStreams(
 
 class StreamDataWriterSharedDictionaryTest : public ::testing::Test {
  protected:
-  using IndicesMap = std::unordered_map<uint32_t, std::span<const uint32_t>>;
+  using IndicesMap =
+      std::unordered_map<uint32_t, SharedDictionaryEncodingInput>;
 
   static void SetUpTestSuite() {
     memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
@@ -1390,9 +1650,48 @@ class StreamDataWriterSharedDictionaryTest : public ::testing::Test {
       values.push_back(entries[index]);
     }
     const auto stream = contentStream<T>(/*offset=*/0, kind, values);
-    const auto payload = write({stream.get()}, {{0, indices}});
+    const auto payload = write({stream.get()}, {{0, {.indices = indices}}});
 
     EXPECT_EQ(streamEncoding(payload, 0), EncodingType::SharedDictionary);
+    const auto alphabet = test::createSharedDictionaryAlphabet<T>(
+        entries, /*candidateEncodings=*/{}, pool_.get());
+    EXPECT_EQ(decodeStream<T>(payload, 0, values.size(), alphabet), values);
+  }
+
+  // Writes `values` of `kind` against the dictionary `entries`, which may
+  // lack some of them, and reads them back with the dictionary's alphabet.
+  template <typename T>
+  void expectExceptionsRoundTrip(
+      ScalarKind kind,
+      const std::vector<T>& entries,
+      const std::vector<T>& values,
+      uint32_t rowCount = 1) {
+    SCOPED_TRACE(fmt::format("{}", kind));
+    Vector<bool> inDictionary{pool_.get()};
+    std::vector<uint32_t> indices;
+    for (const auto& value : values) {
+      const auto it = std::find(entries.begin(), entries.end(), value);
+      inDictionary.push_back(it != entries.end());
+      if (it != entries.end()) {
+        indices.push_back(static_cast<uint32_t>(it - entries.begin()));
+      }
+    }
+    const auto stream = contentStream<T>(/*offset=*/0, kind, values);
+    const auto payload = write(
+        {stream.get()},
+        {{0,
+          {.indices = indices,
+           .inDictionary = {inDictionary.data(), inDictionary.size()}}}},
+        rowCount);
+
+    const auto bytes = streamBytes(payload, 0);
+    EXPECT_EQ(
+        EncodingPrefix::encodingType(bytes), EncodingType::SharedDictionary);
+    // The in-dictionary flags follow the indices.
+    auto children =
+        bytes.substr(EncodingPrefix::prefixSize(bytes, /*useVarint=*/true));
+    encoding::readLengthPrefixedBytes(children);
+    EXPECT_FALSE(encoding::readLengthPrefixedBytes(children).empty());
     const auto alphabet = test::createSharedDictionaryAlphabet<T>(
         entries, /*candidateEncodings=*/{}, pool_.get());
     EXPECT_EQ(decodeStream<T>(payload, 0, values.size(), alphabet), values);
@@ -1416,7 +1715,8 @@ TEST_F(StreamDataWriterSharedDictionaryTest, indicesStreamsOnly) {
   const auto plain =
       contentStream<int32_t>(/*offset=*/1, ScalarKind::Int32, {1, 2});
   const std::vector<uint32_t> indices{1, 0, 1};
-  const auto payload = write({shared.get(), plain.get()}, {{0, indices}});
+  const auto payload =
+      write({shared.get(), plain.get()}, {{0, {.indices = indices}}});
 
   EXPECT_EQ(streamEncoding(payload, 0), EncodingType::SharedDictionary);
   EXPECT_NE(streamEncoding(payload, 1), EncodingType::SharedDictionary);
@@ -1437,7 +1737,8 @@ TEST_F(StreamDataWriterSharedDictionaryTest, multipleRows) {
   const auto stream =
       contentStream<std::string_view>(/*offset=*/0, ScalarKind::String, values);
   const std::vector<uint32_t> indices{1, 0, 1, 2, 0};
-  const auto payload = write({stream.get()}, {{0, indices}}, /*rowCount=*/3);
+  const auto payload =
+      write({stream.get()}, {{0, {.indices = indices}}}, /*rowCount=*/3);
 
   serde::StreamDataParser parser{pool_.get()};
   EXPECT_EQ(parser.initialize(payload), 3);
@@ -1465,27 +1766,71 @@ TEST_F(StreamDataWriterSharedDictionaryTest, eachScalarKind) {
       ScalarKind::Binary, {std::string_view{"\0\1", 2}, "b"}, {0, 1});
 }
 
+TEST_F(StreamDataWriterSharedDictionaryTest, exceptionsForMissingValues) {
+  // The dictionary [7, 40] lacks 5 and 9, which the stream stores inline.
+  expectExceptionsRoundTrip<int32_t>(
+      ScalarKind::Int32, {7, 40}, {40, 5, 7, 40, 9});
+}
+
+TEST_F(StreamDataWriterSharedDictionaryTest, exceptionsMultipleRows) {
+  // A payload of 3 rows whose values the dictionary partly holds, as one run.
+  expectExceptionsRoundTrip<std::string_view>(
+      ScalarKind::String,
+      {"us", "ca"},
+      {"ca", "mx", "us", "ca", "br", "br"},
+      /*rowCount=*/3);
+}
+
+TEST_F(StreamDataWriterSharedDictionaryTest, exceptionsOnly) {
+  expectExceptionsRoundTrip<int64_t>(ScalarKind::Int64, {7}, {1, 2, 3});
+}
+
+TEST_F(StreamDataWriterSharedDictionaryTest, exceptionsEachScalarKind) {
+  expectExceptionsRoundTrip<int8_t>(ScalarKind::Int8, {-1}, {-1, 5, -1});
+  expectExceptionsRoundTrip<uint8_t>(ScalarKind::UInt8, {200}, {7, 200});
+  expectExceptionsRoundTrip<int16_t>(ScalarKind::Int16, {7}, {-300, 7});
+  expectExceptionsRoundTrip<uint16_t>(ScalarKind::UInt16, {1}, {60'000, 1});
+  expectExceptionsRoundTrip<int32_t>(ScalarKind::Int32, {3}, {3, -70'000});
+  expectExceptionsRoundTrip<uint32_t>(
+      ScalarKind::UInt32, {2}, {4'000'000'000, 2});
+  expectExceptionsRoundTrip<int64_t>(
+      ScalarKind::Int64, {9}, {-(int64_t{1} << 40), 9});
+  expectExceptionsRoundTrip<uint64_t>(
+      ScalarKind::UInt64, {4}, {4, uint64_t{1} << 63});
+  expectExceptionsRoundTrip<std::string_view>(
+      ScalarKind::Binary, {"b"}, {std::string_view{"\0\1", 2}, "b"});
+}
+
+TEST_F(StreamDataWriterSharedDictionaryTest, flagCountMismatchThrows) {
+  const auto stream =
+      contentStream<int32_t>(/*offset=*/0, ScalarKind::Int32, {1, 2});
+  const std::array<bool, 1> inDictionary{false};
+  NIMBLE_ASSERT_THROW(
+      write({stream.get()}, {{0, {.inDictionary = inDictionary}}}),
+      "Shared dictionary in-dictionary flags must cover every row.");
+}
+
 TEST_F(StreamDataWriterSharedDictionaryTest, unsupportedKindThrows) {
   const std::vector<uint32_t> indices{0};
   {
     const auto stream =
         contentStream<float>(/*offset=*/0, ScalarKind::Float, {1.5});
     NIMBLE_ASSERT_USER_THROW(
-        write({stream.get()}, {{0, indices}}),
+        write({stream.get()}, {{0, {.indices = indices}}}),
         "A shared dictionary holds integers or strings, not");
   }
   {
     const auto stream =
         contentStream<double>(/*offset=*/0, ScalarKind::Double, {1.5});
     NIMBLE_ASSERT_USER_THROW(
-        write({stream.get()}, {{0, indices}}),
+        write({stream.get()}, {{0, {.indices = indices}}}),
         "A shared dictionary holds integers or strings, not");
   }
   {
     const auto stream =
         contentStream<bool>(/*offset=*/0, ScalarKind::Bool, {true});
     NIMBLE_ASSERT_USER_THROW(
-        write({stream.get()}, {{0, indices}}),
+        write({stream.get()}, {{0, {.indices = indices}}}),
         "A shared dictionary holds integers or strings, not");
   }
 }
@@ -1495,8 +1840,8 @@ TEST_F(StreamDataWriterSharedDictionaryTest, indexCountMismatchThrows) {
       contentStream<int32_t>(/*offset=*/0, ScalarKind::Int32, {1, 2});
   const std::vector<uint32_t> indices{0};
   NIMBLE_ASSERT_THROW(
-      write({stream.get()}, {{0, indices}}),
-      "Shared dictionary index count differs from value count");
+      write({stream.get()}, {{0, {.indices = indices}}}),
+      "SharedDictionary index count differs from value count.");
 }
 
 TEST_F(StreamDataWriterSharedDictionaryTest, nullableStreamThrows) {
@@ -1508,7 +1853,7 @@ TEST_F(StreamDataWriterSharedDictionaryTest, nullableStreamThrows) {
   stream.mutableNonNulls().push_back(false);
   const std::vector<uint32_t> indices{0};
   NIMBLE_ASSERT_USER_THROW(
-      write({&stream}, {{0, indices}}),
+      write({&stream}, {{0, {.indices = indices}}}),
       "A shared dictionary stream may hold no nulls");
 }
 

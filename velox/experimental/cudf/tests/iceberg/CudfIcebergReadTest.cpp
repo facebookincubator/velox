@@ -19,6 +19,7 @@
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveDataSource.h"
+#include "velox/experimental/cudf/connectors/hive/iceberg/CudfIcebergDataSource.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
 #include "velox/experimental/cudf/tests/iceberg/CudfDeletionVectorTestUtils.h"
 #include "velox/experimental/cudf/tests/iceberg/CudfIcebergTestBase.h"
@@ -26,10 +27,12 @@
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/encode/Base64.h"
 #include "velox/common/file/FileSystems.h"
+#include "velox/connectors/ConnectorRegistry.h"
 #include "velox/connectors/common/BufferedInputBuilder.h"
 #include "velox/connectors/hive/HiveConfig.h"
 #include "velox/connectors/hive/TableHandle.h"
 #include "velox/connectors/hive/iceberg/IcebergColumnHandle.h"
+#include "velox/connectors/hive/iceberg/IcebergDataSource.h"
 #include "velox/connectors/hive/iceberg/IcebergDeleteFile.h"
 #include "velox/connectors/hive/iceberg/IcebergMetadataColumns.h"
 #include "velox/connectors/hive/iceberg/IcebergSplit.h"
@@ -555,6 +558,53 @@ TEST_F(CudfIcebergReadTest, basicRead) {
 
   auto expected = makeRowVector({makeFlatVector<int64_t>({0, 1, 2, 3, 4})});
   AssertQueryBuilder(plan).splits(splits).assertResults({expected});
+}
+
+// Like the Hive connector, the Iceberg one has to follow the query's
+// 'cudf.enabled' and not just this process': a query the driver adapter left
+// on the CPU cannot consume the CudfVectors of a CudfIcebergDataSource.
+TEST_F(CudfIcebergReadTest, dataSourceFollowsQueryCudfEnabled) {
+  const auto icebergConnector =
+      facebook::velox::connector::ConnectorRegistry::tryGet(
+          kCudfIcebergConnectorId);
+  ASSERT_NE(icebergConnector, nullptr);
+
+  auto rowType = ROW("c0", BIGINT());
+  auto tableHandle =
+      std::make_shared<facebook::velox::connector::hive::HiveTableHandle>(
+          kCudfIcebergConnectorId,
+          "iceberg_table",
+          /*subfieldFilters=*/facebook::velox::common::SubfieldFilters{},
+          /*remainingFilter=*/nullptr,
+          /*dataColumns=*/rowType);
+  const auto assignments = makeAssignments(rowType, {});
+
+  // Nothing set: the worker-level default, which this fixture leaves enabled.
+  const facebook::velox::config::ConfigBase defaultProperties{{}};
+  const auto defaultQueryCtx = makeConnectorQueryCtx(&defaultProperties);
+  const auto gpuDataSource = icebergConnector->createDataSource(
+      rowType, tableHandle, assignments, defaultQueryCtx.get());
+  EXPECT_NE(
+      dynamic_cast<facebook::velox::cudf_velox::connector::hive::iceberg::
+                       CudfIcebergDataSource*>(gpuDataSource.get()),
+      nullptr);
+
+  // The query opted out, so the CPU data source reads the same table.
+  const facebook::velox::config::ConfigBase disabledProperties{
+      {{std::string(facebook::velox::cudf_velox::CudfConfig::kCudfEnabled),
+        "false"}}};
+  const auto disabledQueryCtx = makeConnectorQueryCtx(&disabledProperties);
+  const auto cpuDataSource = icebergConnector->createDataSource(
+      rowType, tableHandle, assignments, disabledQueryCtx.get());
+  EXPECT_EQ(
+      dynamic_cast<facebook::velox::cudf_velox::connector::hive::iceberg::
+                       CudfIcebergDataSource*>(cpuDataSource.get()),
+      nullptr);
+  EXPECT_NE(
+      dynamic_cast<
+          facebook::velox::connector::hive::iceberg::IcebergDataSource*>(
+          cpuDataSource.get()),
+      nullptr);
 }
 
 TEST_F(CudfIcebergReadTest, reusesFooterMetadataDuringReaderSetup) {
@@ -2244,6 +2294,114 @@ TEST_F(CudfIcebergReadTest, partitionTimestampMixedWithFileTimestamp) {
         "CASE WHEN flag THEN partition_ts ELSE file_ts END",
         "2020-01-01 00:00:00",
         caseValues);
+  }
+}
+
+TEST_F(CudfIcebergReadTest, timestampPartitionAndFileFilters) {
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+  auto data = makeRowVector(
+      {"file_ts", "id"},
+      {makeFlatVector<Timestamp>(
+           {Timestamp(0, 0), Timestamp(0, 500'000), Timestamp(0, 1'500'000)}),
+       makeFlatVector<int64_t>({0, 1, 2})});
+  auto dataFile = TempFilePath::create();
+  writeToFile(dataFile->getPath(), data);
+  const auto type = ROW(
+      {"partition_ts", "file_ts", "id"}, {TIMESTAMP(), TIMESTAMP(), BIGINT()});
+  auto plan = PlanBuilder(pool())
+                  .startTableScan()
+                  .connectorId(kCudfIcebergConnectorId)
+                  .outputType(type)
+                  .dataColumns(type)
+                  .assignments(makeAssignments(type, {"partition_ts"}))
+                  .subfieldFilters(
+                      {"partition_ts = timestamp '2020-01-01 00:00:00'",
+                       "file_ts > timestamp '1970-01-01 00:00:00'"})
+                  .endTableScan()
+                  .planNode();
+  auto splits = makeIcebergSplits(
+      dataFile->getPath(), {}, {{"partition_ts", "2019-01-01 00:00:00"}});
+  auto matching = makeIcebergSplits(
+      dataFile->getPath(), {}, {{"partition_ts", "2020-01-01 00:00:00"}});
+  splits.insert(splits.end(), matching.begin(), matching.end());
+  auto expected = makeRowVector(
+      {"partition_ts", "file_ts", "id"},
+      {makeFlatVector<Timestamp>(
+           {Timestamp(1'577'836'800, 0), Timestamp(1'577'836'800, 0)}),
+       makeFlatVector<Timestamp>({Timestamp(0, 0), Timestamp(0, 1'000'000)}),
+       makeFlatVector<int64_t>({1, 2})});
+  auto task =
+      AssertQueryBuilder(plan)
+          .maxDrivers(1)
+          .connectorSessionProperty(
+              kCudfIcebergConnectorId,
+              facebook::velox::connector::hive::HiveConfig::
+                  kReadTimestampPartitionValueAsLocalTimeSession,
+              "false")
+          .connectorSessionProperty(
+              kCudfIcebergConnectorId,
+              cudf_velox::connector::hive::CudfHiveConfig::
+                  kTimestampTypeSession,
+              std::to_string(
+                  static_cast<int>(cudf::type_id::TIMESTAMP_MILLISECONDS)))
+          .splits(splits)
+          .assertResults(expected);
+  EXPECT_TRUE(toPlanStats(task->taskStats())
+                  .at(plan->id())
+                  .operatorStats.contains("CudfToVelox"));
+}
+
+TEST_F(CudfIcebergReadTest, timestampFilterWithEqualityDelete) {
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+  auto data = makeRowVector(
+      {"ts", "id"},
+      {makeFlatVector<Timestamp>(
+           {Timestamp(0, 500'000), Timestamp(0, 1'500'000), Timestamp(0, 0)}),
+       makeFlatVector<int64_t>({0, 1, 2})});
+  auto dataFile = TempFilePath::create();
+  writeToFile(dataFile->getPath(), data);
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MILLISECONDS;
+  auto deletePath = TempFilePath::create();
+  writeToFile(
+      deletePath->getPath(),
+      makeRowVector({"ts"}, {makeFlatVector<Timestamp>({Timestamp(0, 0)})}));
+  IcebergDeleteFile deleteFile(
+      FileContent::kEqualityDeletes,
+      deletePath->getPath(),
+      dwio::common::FileFormat::PARQUET,
+      1,
+      getFileSize(deletePath->getPath()),
+      /*equalityFieldIds=*/{1});
+  for (const auto* bound : {"1970-01-01 00:00:00", "1970-01-01 00:00:00.001"}) {
+    auto plan = PlanBuilder(pool())
+                    .startTableScan()
+                    .connectorId(kCudfIcebergConnectorId)
+                    .outputType(data->rowType())
+                    .dataColumns(data->rowType())
+                    .subfieldFilter(fmt::format("ts > timestamp '{}'", bound))
+                    .endTableScan()
+                    .planNode();
+    AssertQueryBuilder(plan)
+        .connectorSessionProperty(
+            kCudfIcebergConnectorId,
+            cudf_velox::connector::hive::CudfHiveConfig::kTimestampTypeSession,
+            std::to_string(
+                static_cast<int>(cudf::type_id::TIMESTAMP_MILLISECONDS)))
+        .splits(makeIcebergSplits(dataFile->getPath(), {deleteFile}))
+        .assertResults(makeRowVector(
+            {"ts", "id"},
+            {makeFlatVector<Timestamp>({Timestamp(0, 1'000'000)}),
+             makeFlatVector<int64_t>({1})}));
   }
 }
 

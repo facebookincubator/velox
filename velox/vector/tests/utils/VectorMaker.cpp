@@ -19,28 +19,82 @@
 namespace facebook::velox::test {
 
 // static
-std::shared_ptr<const RowType> VectorMaker::rowType(
-    std::vector<std::shared_ptr<const Type>>&& types) {
+namespace {
+
+// Returns the names of 'numColumns' columns: c0, c1, ...
+std::vector<std::string> columnNames(size_t numColumns) {
   std::vector<std::string> names;
-  for (int32_t i = 0; i < types.size(); ++i) {
+  names.reserve(numColumns);
+  for (size_t i = 0; i < numColumns; ++i) {
     names.push_back(fmt::format("c{}", i));
   }
+  return names;
+}
+
+} // namespace
+
+RowTypePtr VectorMaker::rowType(std::vector<TypePtr>&& types) {
+  auto names = columnNames(types.size());
   return ROW(std::move(names), std::move(types));
 }
 
-RowVectorPtr VectorMaker::rowVector(const std::vector<VectorPtr>& children) {
-  std::vector<std::string> names;
-  for (int32_t i = 0; i < children.size(); ++i) {
-    names.push_back(fmt::format("c{}", i));
+VectorMaker::JsonRows VectorMaker::parseJsonRows(
+    const std::vector<std::string>& jsonRows,
+    size_t numTypes,
+    const RowTypePtr& rowType) {
+  std::vector<folly::dynamic> rows;
+  rows.reserve(jsonRows.size());
+  std::optional<size_t> numFields;
+  if (rowType != nullptr) {
+    numFields = rowType->size();
   }
+  for (const auto& jsonRow : jsonRows) {
+    VELOX_CHECK(!jsonRow.empty(), "A JSON row must not be empty");
+    rows.push_back(folly::parseJson(jsonRow));
+    const auto& row = rows.back();
+    if (row.isNull()) {
+      continue;
+    }
+    VELOX_CHECK(
+        row.isArray(), "A row must be a JSON array or null: {}", jsonRow);
+    if (!numFields.has_value()) {
+      numFields = row.size();
+    }
+    VELOX_CHECK_EQ(
+        row.size(), *numFields, "Rows must have the same number of fields");
+  }
+  VELOX_CHECK(
+      numFields.has_value(),
+      "Without a row type, at least one row must be non-null");
+  if (numTypes > 1) {
+    VELOX_CHECK_EQ(
+        *numFields, numTypes, "A row must have one value per field type");
+  }
+  return {std::move(rows), *numFields};
+}
 
-  return rowVector(std::move(names), children);
+RowVectorPtr VectorMaker::rowVectorFromJsonFields(
+    const std::vector<folly::dynamic>& rows,
+    const RowTypePtr& rowType,
+    const std::vector<VectorPtr>& children) {
+  auto result = rowType != nullptr ? rowVector(rowType->names(), children)
+                                   : rowVector(children);
+  for (size_t i = 0; i < rows.size(); ++i) {
+    if (rows[i].isNull()) {
+      result->setNull(static_cast<vector_size_t>(i), true);
+    }
+  }
+  return result;
+}
+
+RowVectorPtr VectorMaker::rowVector(const std::vector<VectorPtr>& children) {
+  return rowVector(columnNames(children.size()), children);
 }
 
 RowVectorPtr VectorMaker::rowVector(
     std::vector<std::string> childNames,
     const std::vector<VectorPtr>& children) {
-  std::vector<std::shared_ptr<const Type>> childTypes;
+  std::vector<TypePtr> childTypes;
   childTypes.resize(children.size());
   for (int i = 0; i < children.size(); i++) {
     childTypes[i] = children[i]->type();
@@ -53,7 +107,7 @@ RowVectorPtr VectorMaker::rowVector(
 }
 
 RowVectorPtr VectorMaker::rowVector(
-    const std::shared_ptr<const RowType>& rowType,
+    const RowTypePtr& rowType,
     vector_size_t size) {
   return std::make_shared<RowVector>(
       pool_, rowType, BufferPtr(nullptr), size, std::vector<VectorPtr>{});
@@ -66,17 +120,16 @@ vector_size_t VectorMaker::createOffsetsAndSizes(
     BufferPtr* nulls,
     BufferPtr* offsets,
     BufferPtr* sizes) {
-  *offsets = AlignedBuffer::allocate<vector_size_t>(size, pool_);
-  *sizes = AlignedBuffer::allocate<vector_size_t>(size, pool_);
+  *offsets = allocateOffsets(size, pool_);
+  *sizes = allocateSizes(size, pool_);
 
   auto rawOffsets = (*offsets)->asMutable<vector_size_t>();
   auto rawSizes = (*sizes)->asMutable<vector_size_t>();
 
   uint64_t* rawNulls;
   if (isNullAt) {
-    *nulls = AlignedBuffer::allocate<bool>(size, pool_);
+    *nulls = allocateNulls(size, pool_);
     rawNulls = (*nulls)->asMutable<uint64_t>();
-    memset(rawNulls, bits::kNotNullByte, (*nulls)->capacity());
   }
 
   vector_size_t offset = 0;
@@ -97,7 +150,7 @@ vector_size_t VectorMaker::createOffsetsAndSizes(
 
 ArrayVectorPtr VectorMaker::allNullArrayVector(
     vector_size_t size,
-    const std::shared_ptr<const Type>& elementType) {
+    const TypePtr& elementType) {
   BufferPtr nulls = allocateNulls(size, pool_, bits::kNull);
   BufferPtr offsets = allocateOffsets(size, pool_);
   BufferPtr sizes = allocateSizes(size, pool_);
@@ -108,8 +161,8 @@ ArrayVectorPtr VectorMaker::allNullArrayVector(
 
 MapVectorPtr VectorMaker::allNullMapVector(
     vector_size_t size,
-    const std::shared_ptr<const Type>& keyType,
-    const std::shared_ptr<const Type>& valueType) {
+    const TypePtr& keyType,
+    const TypePtr& valueType) {
   BufferPtr nulls = allocateNulls(size, pool_, bits::kNull);
   BufferPtr offsets = allocateOffsets(size, pool_);
   BufferPtr sizes = allocateSizes(size, pool_);
@@ -146,8 +199,8 @@ ArrayVectorPtr VectorMaker::arrayOfRowVector(
     const RowTypePtr& rowType,
     const std::vector<std::vector<variant>>& data) {
   vector_size_t size = data.size();
-  BufferPtr offsets = AlignedBuffer::allocate<vector_size_t>(size, pool_);
-  BufferPtr sizes = AlignedBuffer::allocate<vector_size_t>(size, pool_);
+  BufferPtr offsets = allocateOffsets(size, pool_);
+  BufferPtr sizes = allocateSizes(size, pool_);
 
   auto rawOffsets = offsets->asMutable<vector_size_t>();
   auto rawSizes = sizes->asMutable<vector_size_t>();
@@ -159,8 +212,7 @@ ArrayVectorPtr VectorMaker::arrayOfRowVector(
   }
 
   // Create the underlying vector.
-  auto rowVector = std::dynamic_pointer_cast<RowVector>(
-      BaseVector::create(rowType, numElements, pool_));
+  auto rowVector = BaseVector::create<RowVector>(rowType, numElements, pool_);
   for (auto& field : rowVector->children()) {
     field->resize(numElements);
   }
@@ -170,7 +222,7 @@ ArrayVectorPtr VectorMaker::arrayOfRowVector(
     *rawSizes++ = arrayValue.size();
     *rawOffsets++ = currentIdx;
 
-    for (auto arrayElement : arrayValue) {
+    for (auto& arrayElement : arrayValue) {
       if (arrayElement.isNull()) {
         rowVector->setNull(currentIdx, true);
       } else {
@@ -222,7 +274,7 @@ ArrayVectorPtr VectorMaker::arrayVector(
   memcpy(rawOffsets, offsets.data(), size * sizeof(vector_size_t));
 
   if (!nulls.empty()) {
-    nullsBuffer = AlignedBuffer::allocate<bool>(size, pool_, bits::kNotNull);
+    nullsBuffer = allocateNulls(size, pool_);
     auto rawNulls = nullsBuffer->asMutable<uint64_t>();
 
     for (int i = 0; i < nulls.size(); i++) {

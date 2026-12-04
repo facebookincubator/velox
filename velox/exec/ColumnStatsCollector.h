@@ -21,10 +21,11 @@
 
 namespace facebook::velox::exec {
 
-/// ColumnStatsCollector collects column statistics during table write
-/// operations by leveraging the GroupingSet aggregation framework. It supports
-/// both partitioned and unpartitioned tables, computing aggregated statistics
-/// such as min, max, count, etc. for specified columns.
+/// ColumnStatsCollector computes aggregates over the rows an operator passes
+/// on, such as the column statistics of a table write or the observed values
+/// of an Observe operator, by leveraging the GroupingSet aggregation framework.
+/// With grouping keys, such as a partitioned table's partition keys, it
+/// computes one row per group; without, one row.
 ///
 /// Usage pattern:
 /// 1. Create instance with ColumnStatsSpec defining desired statistics

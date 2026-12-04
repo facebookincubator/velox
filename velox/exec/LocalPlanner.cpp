@@ -41,6 +41,7 @@
 #include "velox/exec/MixedUnion.h"
 #include "velox/exec/NestedLoopJoinBuild.h"
 #include "velox/exec/NestedLoopJoinProbe.h"
+#include "velox/exec/Observe.h"
 #include "velox/exec/OperatorTraceScan.h"
 #include "velox/exec/OrderBy.h"
 #include "velox/exec/ParallelProject.h"
@@ -771,6 +772,11 @@ std::shared_ptr<Driver> DriverFactory::createDriver(
             std::dynamic_pointer_cast<const core::MarkSortedNode>(planNode)) {
       operators.push_back(
           std::make_unique<MarkSorted>(id, ctx.get(), markSortedNode));
+    } else if (
+        auto observeNode =
+            std::dynamic_pointer_cast<const core::ObserveNode>(planNode)) {
+      operators.push_back(
+          std::make_unique<Observe>(id, ctx.get(), observeNode));
     } else if (
         auto localMerge =
             std::dynamic_pointer_cast<const core::LocalMergeNode>(planNode)) {

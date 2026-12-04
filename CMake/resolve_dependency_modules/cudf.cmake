@@ -17,18 +17,7 @@ include_guard(GLOBAL)
 # 4.0 is the minimum version required by cudf
 cmake_minimum_required(VERSION 4.0)
 
-# rapids_cmake commit 8cf47a7 from 2026-11-14 (release/26.12 branch)
-set(VELOX_rapids_cmake_VERSION 26.12)
-set(VELOX_rapids_cmake_COMMIT 8cf47a7b600985f876f428ac3c335ffd2fdeeb1d)
-set(
-  VELOX_rapids_cmake_BUILD_SHA256_CHECKSUM
-  db0a0ff32e9bbca7d28edae4bd921a082d1b24a2c2465a36d252b3c0ff62473b
-)
-set(
-  VELOX_rapids_cmake_SOURCE_URL
-  "https://github.com/rapidsai/rapids-cmake/archive/${VELOX_rapids_cmake_COMMIT}.tar.gz"
-)
-velox_resolve_dependency_url(rapids_cmake)
+include("${CMAKE_CURRENT_LIST_DIR}/rapids-cmake-source.cmake")
 
 # rmm commit 8c688be from 2026-11-17 (release/26.12 branch)
 set(VELOX_rmm_VERSION 26.12)
@@ -131,13 +120,6 @@ block(SCOPE_FOR VARIABLES)
   set(CUDF_BUILD_STATIC_DEPS OFF)
   set(BUILD_SHARED_LIBS ON)
   set(KvikIO_BUILD_NSYS_PLUGIN OFF)
-
-  FetchContent_Declare(
-    rapids-cmake
-    URL ${VELOX_rapids_cmake_SOURCE_URL}
-    URL_HASH ${VELOX_rapids_cmake_BUILD_SHA256_CHECKSUM}
-    UPDATE_DISCONNECTED 1
-  )
 
   FetchContent_Declare(
     rmm

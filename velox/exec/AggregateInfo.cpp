@@ -37,6 +37,40 @@ std::vector<core::LambdaTypedExprPtr> extractLambdaInputs(
 }
 } // namespace
 
+// static
+AggregateInfo AggregateInfo::withInputs(
+    const core::AggregationNode::Aggregate& aggregate,
+    const RowTypePtr& inputType,
+    memory::MemoryPool* pool) {
+  AggregateInfo info;
+  auto& channels = info.inputs;
+  auto& constants = info.constantInputs;
+  for (const auto& arg : aggregate.call->inputs()) {
+    if (arg->isFieldAccessKind()) {
+      channels.push_back(inputType->getChildIdx(
+          arg->asUnchecked<core::FieldAccessTypedExpr>()->name()));
+      constants.push_back(nullptr);
+    } else if (arg->isConstantKind()) {
+      channels.push_back(kConstantChannel);
+      constants.push_back(
+          arg->asUnchecked<core::ConstantTypedExpr>()->toConstantVector(pool));
+    } else if (arg->isLambdaKind()) {
+      const auto* lambda = arg->asUnchecked<core::LambdaTypedExpr>();
+      for (const auto& name : lambda->signature()->names()) {
+        if (auto captureIndex = inputType->getChildIdxIfExists(name)) {
+          channels.push_back(captureIndex.value());
+          constants.push_back(nullptr);
+        }
+      }
+    } else {
+      VELOX_FAIL(
+          "Expression must be field access, constant, or lambda: {}",
+          arg->toString());
+    }
+  }
+  return info;
+}
+
 std::vector<AggregateInfo> toAggregateInfo(
     const core::AggregationNode& aggregationNode,
     const OperatorCtx& operatorCtx,
@@ -53,34 +87,8 @@ std::vector<AggregateInfo> toAggregateInfo(
 
   for (auto i = 0; i < numAggregates; i++) {
     const auto& aggregate = aggregationNode.aggregates()[i];
-    AggregateInfo info;
-    // Populate input.
-    auto& channels = info.inputs;
-    auto& constants = info.constantInputs;
-    for (const auto& arg : aggregate.call->inputs()) {
-      if (auto field =
-              dynamic_cast<const core::FieldAccessTypedExpr*>(arg.get())) {
-        channels.push_back(inputType->getChildIdx(field->name()));
-        constants.push_back(nullptr);
-      } else if (
-          auto constant =
-              dynamic_cast<const core::ConstantTypedExpr*>(arg.get())) {
-        channels.push_back(kConstantChannel);
-        constants.push_back(constant->toConstantVector(operatorCtx.pool()));
-      } else if (
-          auto lambda = dynamic_cast<const core::LambdaTypedExpr*>(arg.get())) {
-        for (const auto& name : lambda->signature()->names()) {
-          if (auto captureIndex = inputType->getChildIdxIfExists(name)) {
-            channels.push_back(captureIndex.value());
-            constants.push_back(nullptr);
-          }
-        }
-      } else {
-        VELOX_FAIL(
-            "Expression must be field access, constant, or lambda: {}",
-            arg->toString());
-      }
-    }
+    auto info =
+        AggregateInfo::withInputs(aggregate, inputType, operatorCtx.pool());
     const auto& name = aggregate.call->name();
 
     info.intermediateType =
@@ -104,13 +112,15 @@ std::vector<AggregateInfo> toAggregateInfo(
         aggResultType,
         operatorCtx.driverCtx()->queryConfig(),
         // Steps that merge intermediate results have no raw arguments.
-        isRawInput(step) ? constants : std::vector<VectorPtr>{});
+        isRawInput(step) ? info.constantInputs : std::vector<VectorPtr>{});
 
     auto lambdas = extractLambdaInputs(aggregate);
     if (!lambdas.empty()) {
       if (expressionEvaluator == nullptr) {
         expressionEvaluator = std::make_shared<SimpleExpressionEvaluator>(
-            operatorCtx.execCtx()->queryCtx(), operatorCtx.execCtx()->pool());
+            operatorCtx.execCtx()->queryCtx(),
+            operatorCtx.execCtx()->pool(),
+            operatorCtx.execCtx()->driverUniqueId());
       }
       info.function->setLambdaExpressions(lambdas, expressionEvaluator);
     }

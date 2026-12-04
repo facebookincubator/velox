@@ -21,6 +21,7 @@
 /// registered for NVRTC (see jit/make_headers.sh).
 
 #include "velox/experimental/wave/common/Bits.cuh"
+#include "velox/experimental/wave/common/IntSet.h"
 #include "velox/experimental/wave/common/Scan.cuh"
 #include "velox/experimental/wave/dwio/decode/DecodeOp.h"
 
@@ -515,18 +516,76 @@ inline __device__ T randomAccessDecode(const GpuDecode* op, int32_t idx) {
   }
 }
 
-template <typename T, WaveFilterKind kFilterKind, bool kFixedFilter = true>
+// Returns true if 'value' is in the float or double range of 'filter'. NaN
+// is greater than all other values, as in velox::common::FloatingPointRange.
+template <typename F>
+__device__ bool testFloatingPointRange(
+    const WaveFilterBase& filter,
+    F lower,
+    F upper,
+    F value) {
+  if (value != value) {
+    return filter.upperUnbounded;
+  }
+  if (!filter.lowerUnbounded &&
+      (value < lower || (filter.lowerExclusive && value == lower))) {
+    return false;
+  }
+  if (!filter.upperUnbounded &&
+      (value > upper || (filter.upperExclusive && value == upper))) {
+    return false;
+  }
+  return true;
+}
+
+/// Tests the filter of 'op' on the non-null value 'data'. Integers of any
+/// width are tested as int64_t. A float or double is in 'data' as its bits,
+/// in an int32_t or int64_t. Nulls are tested by the caller with
+/// 'op->nullsAllowed'. Only the code of 'kFilterKind' is instantiated.
+template <typename T, WaveFilterKind kFilterKind>
 __device__ bool testFilter(const GpuDecode* op, T data) {
-  switch (kFixedFilter ? kFilterKind : op->filterKind) {
-    case WaveFilterKind::kDictFilter: {
-      return (op->filterBitmap[data >> 5] & (1 << (data & 31))) != 0;
-    }
-    case WaveFilterKind::kBigintRange: {
-      long2 bounds = *reinterpret_cast<const long2*>(&op->filter);
-      return data >= bounds.x && data <= bounds.y;
-    }
-    default:
-      return true;
+  [[maybe_unused]] const auto& filter = op->filter._;
+  if constexpr (kFilterKind == WaveFilterKind::kDictFilter) {
+    return (op->filterBitmap[data >> 5] & (1 << (data & 31))) != 0;
+  } else if constexpr (kFilterKind == WaveFilterKind::kBigintRange) {
+    const long2 bounds = *reinterpret_cast<const long2*>(&op->filter);
+    return data >= bounds.x && data <= bounds.y;
+  } else if constexpr (kFilterKind == WaveFilterKind::kNegatedBigintRange) {
+    const long2 bounds = *reinterpret_cast<const long2*>(&op->filter);
+    return data < bounds.x || data > bounds.y;
+  } else if constexpr (kFilterKind == WaveFilterKind::kNull) {
+    return false;
+  } else if constexpr (kFilterKind == WaveFilterKind::kFloatRange) {
+    return testFloatingPointRange<float>(
+        op->filter,
+        filter.floatRange[0],
+        filter.floatRange[1],
+        __int_as_float(static_cast<int32_t>(data)));
+  } else if constexpr (kFilterKind == WaveFilterKind::kDoubleRange) {
+    return testFloatingPointRange<double>(
+        op->filter,
+        filter.doubleRange[0],
+        filter.doubleRange[1],
+        __longlong_as_double(static_cast<long long>(data)));
+  } else if constexpr (
+      kFilterKind == WaveFilterKind::kBigintBitmap ||
+      kFilterKind == WaveFilterKind::kNegatedBigintBitmap) {
+    return intBitmapSetContains(
+               filter.bitmap.bits,
+               filter.bitmap.min,
+               filter.bitmap.range,
+               static_cast<int64_t>(data)) ==
+        (kFilterKind == WaveFilterKind::kBigintBitmap);
+  } else if constexpr (
+      kFilterKind == WaveFilterKind::kBigintHash ||
+      kFilterKind == WaveFilterKind::kNegatedBigintHash) {
+    return intHashSetContains<int64_t>(
+               filter.hashSet.table,
+               filter.hashSet.size,
+               static_cast<int64_t>(data)) ==
+        (kFilterKind == WaveFilterKind::kBigintHash);
+  } else {
+    return true;
   }
 }
 
@@ -564,6 +623,9 @@ __device__ void makeResult(
     }
     if (filterPass) {
       reinterpret_cast<T*>(op->result)[base + threadIdx.x] = data;
+      if (op->resultNulls) {
+        op->resultNulls[base + threadIdx.x] = kNotNull;
+      }
     }
     return;
   }
@@ -588,8 +650,8 @@ __device__ void makeResult(
       if (kHasResult) {
         reinterpret_cast<T*>(op->result)[resultIdx] =
             (kAlwaysDict || alphabet) ? alphabet[data] : data;
-        if (kHasNulls && op->resultNulls) {
-          op->resultNulls[resultIdx] = nullFlag;
+        if (op->resultNulls) {
+          op->resultNulls[resultIdx] = kHasNulls ? nullFlag : kNotNull;
         }
       }
     }
@@ -604,8 +666,8 @@ __device__ void makeResult(
     auto resultIdx = base + threadIdx.x;
     reinterpret_cast<T*>(op->result)[resultIdx] =
         (kAlwaysDict || alphabet) ? alphabet[data] : data;
-    if (kHasNulls && op->resultNulls) {
-      op->resultNulls[resultIdx] = nullFlag;
+    if (op->resultNulls) {
+      op->resultNulls[resultIdx] = kHasNulls ? nullFlag : kNotNull;
     }
   }
 }
@@ -650,6 +712,9 @@ __device__ void decodeSelective(GpuDecode* op) {
             index &= mask;
             result[i] =
                 alphabet ? alphabet[index + baseline] : index + baseline;
+            if (op->resultNulls) {
+              op->resultNulls[i] = kNotNull;
+            }
           }
         } else {
           int32_t alignOffset = (address & 7) * 8;
@@ -669,6 +734,9 @@ __device__ void decodeSelective(GpuDecode* op) {
             }
             index &= mask;
             result[i] = index + baseline;
+            if (op->resultNulls) {
+              op->resultNulls[i] = kNotNull;
+            }
           }
         }
       } else {
@@ -678,7 +746,7 @@ __device__ void decodeSelective(GpuDecode* op) {
           IndexT data{};
           if (row < op->maxRow) {
             data = randomAccessDecode<IndexT, kEncoding>(op, row);
-            filterPass = testFilter<IndexT, kFilterKind, true>(op, data);
+            filterPass = testFilter<IndexT, kFilterKind>(op, data);
           }
           makeResult<
               T,
@@ -702,7 +770,7 @@ __device__ void decodeSelective(GpuDecode* op) {
         if (threadIdx.x < numRows) {
           row = op->rows[threadIdx.x + nthLoop * kBlockSize];
           data = randomAccessDecode<IndexT, kEncoding>(op, row);
-          filterPass = testFilter<IndexT, kFilterKind, true>(op, data);
+          filterPass = testFilter<IndexT, kFilterKind>(op, data);
         }
         makeResult<
             T,
@@ -751,7 +819,7 @@ __device__ void decodeSelective(GpuDecode* op) {
               }
             } else {
               data = randomAccessDecode<IndexT, kEncoding>(op, dataIdx);
-              filterPass = testFilter<IndexT, kFilterKind, true>(op, data);
+              filterPass = testFilter<IndexT, kFilterKind>(op, data);
             }
           }
         }
@@ -815,7 +883,7 @@ __device__ void decodeSelective(GpuDecode* op) {
               }
             } else {
               data = randomAccessDecode<IndexT, kEncoding>(op, dataIdx);
-              filterPass = testFilter<IndexT, kFilterKind, true>(op, data);
+              filterPass = testFilter<IndexT, kFilterKind>(op, data);
             }
           }
           // state->temp is shared between nonNullIndex256Sparse() and the
@@ -1058,6 +1126,9 @@ __device__ void selectiveFilterChunked(GpuDecode* op) {
       if (resultIdx != -1) {
         auto data = loadBits<T>(op->data.selectiveChunked.input, row);
         reinterpret_cast<T*>(op->result)[resultIdx] = data;
+        if (op->resultNulls) {
+          op->resultNulls[resultIdx] = kNotNull;
+        }
       }
     } while (++nthLoop < op->numRowsPerThread);
   }

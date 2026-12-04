@@ -148,6 +148,7 @@ std::vector<std::shared_ptr<exec::FunctionSignature>> leastSignatures() {
       "timestamp utc",
       "date"};
   std::vector<std::shared_ptr<exec::FunctionSignature>> signatures;
+  signatures.reserve(types.size() + 1);
 
   for (const auto& type : types) {
     signatures.emplace_back(

@@ -1682,6 +1682,23 @@ Note: These configurations are experimental and subject to change.
      - bool
      - true
      - If true, enable cuDF. By default, it is enabled if compiled with cuDF.
+       A query may override it, and then has to set it in two places:
+
+       * the query config, which the cuDF driver adapter reads, and
+       * the connector session properties of each catalog the query reads,
+         which is where the cuDF connectors read it. A catalog without an
+         entry falls back to this process-wide value. This copy is needed
+         only until connectors can read the query config; a catalog without
+         an entry will then follow the query.
+
+       If the two resolve to different values for a catalog:
+
+       * Query config false, catalog true: the query fails with a user error
+         naming the catalog, since the cuDF connectors would hand GPU vectors
+         to CPU operators. A scan the connector reads on the CPU anyway, for
+         an unsupported type or filter, still runs.
+       * Query config true, catalog false: the query runs on the GPU but reads
+         that catalog's tables on the CPU.
    * - cudf.memory_resource
      - string
      - async
@@ -1708,6 +1725,7 @@ Note: These configurations are experimental and subject to change.
      - bool
      - true
      - If true, allow falling back to Velox CPU execution when an operation is not supported in cuDF execution. If false, an error will be thrown if an operation is not supported in cuDF execution.
+       Applies only while cuDF is enabled: a query with ``cudf.enabled`` set to false runs on the CPU whatever this value is.
    * - cudf.debug_enabled
      - bool
      - false
@@ -1719,11 +1737,11 @@ Note: These configurations are experimental and subject to change.
    * - cudf.function_engine
      - string
      - presto
+     - Register the function for a specific engine. The optional values are presto or spark.
    * - cudf.timestamp_unit
      - string
      - ns
      - Timestamp precision unit for cuDF timestamp types. Valid values are: "s" (seconds), "ms" (milliseconds), "us" (microseconds), "ns" (nanoseconds). This controls the precision of timestamp data when converting between Velox and cuDF formats.
-     - Register the function for a specific engine. The optional values are presto or spark.
 
 Cudf Hive Connector Configuration (Experimental)
 ------------------------------------------------
@@ -1741,6 +1759,11 @@ Reader options map to `libcudf parquet_reader_options <https://docs.rapids.ai/ap
      - Type
      - Default Value
      - Description
+   * - cudf.enabled (see Cudf-specific Configuration)
+     - cudf.enabled
+     - bool
+     - the process-wide cudf.enabled
+     - Whether the cuDF connectors read this catalog on the GPU. A query that overrides ``cudf.enabled`` has to set this session property to the same value as its query config; see ``cudf.enabled`` above.
    * - cudf.hive.use-buffered-input
      - cudf.hive.use_buffered_input
      - bool
@@ -1775,7 +1798,7 @@ Reader options map to `libcudf parquet_reader_options <https://docs.rapids.ai/ap
      - parquet.reader.timestamp_type
      - string
      - TIMESTAMP_MILLISECONDS
-     - Timestamp type used to cast all timestamp columns (e.g. TIMESTAMP_DAYS, TIMESTAMP_SECONDS, TIMESTAMP_MILLISECONDS, TIMESTAMP_MICROSECONDS, TIMESTAMP_NANOSECONDS). Maps to ``set_timestamp_type`` in `libcudf parquet_reader_options <https://docs.rapids.ai/api/libcudf/stable/classcudf_1_1io_1_1parquet__reader__options>`_.
+     - Output type for TIMESTAMP columns, as a ``cudf::type_id`` integer: 13 (TIMESTAMP_SECONDS), 14 (TIMESTAMP_MILLISECONDS), 15 (TIMESTAMP_MICROSECONDS) or 16 (TIMESTAMP_NANOSECONDS). 12 (TIMESTAMP_DAYS) is not supported as a TIMESTAMP reader unit; SQL DATE columns are unaffected. TIMESTAMP range filters pushed into the scan compare values at each column's file unit. If the file has any INT96 column, read or not, they compare at microseconds and drop sub-microsecond digits, unless this option is 16 (TIMESTAMP_NANOSECONDS). Maps to ``set_timestamp_type`` in `libcudf parquet_reader_options <https://docs.rapids.ai/api/libcudf/stable/classcudf_1_1io_1_1parquet__reader__options>`_.
    * - parquet.reader.chunk-read-limit
      - parquet.reader.chunk_read_limit
      - integer

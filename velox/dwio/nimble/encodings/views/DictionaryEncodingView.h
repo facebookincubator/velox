@@ -21,6 +21,7 @@
 #include <span>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
@@ -41,13 +42,7 @@ class DictionaryEncodingView final : public TypedEncodingView<T> {
       const Encoding::Options& options)
       : TypedEncodingView<T>{data, pool, options} {
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::Dictionary);
-    const char* pos = data.data() + this->dataOffset_;
-    alphabet_ = detail::createTypedEncodingView<T>(
-        this->readSizedBytes(pos, "Dictionary alphabet"), this->pool_, options);
-    NIMBLE_CHECK_NOT_NULL(alphabet_);
-    indices_ = detail::createTypedEncodingView<uint32_t>(
-        {pos, this->remainingBytes(pos)}, this->pool_, options);
-    NIMBLE_CHECK_NOT_NULL(indices_);
+    bind(data);
   }
 
   /// Reads the alphabet indices of the rows, then their values with one read
@@ -96,9 +91,33 @@ class DictionaryEncodingView final : public TypedEncodingView<T> {
   }
 
  private:
+  bool rebindImpl(std::string_view data) final {
+    bind(data);
+    return true;
+  }
+
+  // Binds the alphabet and the indices of 'data', the encoding that the view
+  // is created over or rebound to, to views.
+  void bind(std::string_view data) {
+    const char* pos = data.data() + this->dataOffset_;
+    alphabet_ = detail::rebindTypedEncodingView<alphabetType>(
+        std::move(alphabet_),
+        this->readSizedBytes(pos, "Dictionary alphabet"),
+        this->pool_,
+        this->options_);
+    NIMBLE_CHECK_NOT_NULL(alphabet_);
+    indices_ = detail::rebindTypedEncodingView<uint32_t>(
+        std::move(indices_),
+        {pos, this->remainingBytes(pos)},
+        this->pool_,
+        this->options_);
+    NIMBLE_CHECK_NOT_NULL(indices_);
+  }
+
   T readTypedAt(uint32_t index) const final {
     NIMBLE_CHECK_LT(index, this->rowCount_);
-    return alphabet_->readAt(indices_->readAt(index));
+    return detail::castFromPhysicalType<T>(
+        alphabet_->readAt(indices_->readAt(index)));
   }
 
   // Reads the alphabet indices of the rows, then gathers their values with one
@@ -125,7 +144,12 @@ class DictionaryEncodingView final : public TypedEncodingView<T> {
         output);
   }
 
-  std::unique_ptr<TypedEncodingView<T>> alphabet_;
+  // Dictionary serializes floating alphabets with their logical type and all
+  // other alphabets with their physical type.
+  using alphabetType =
+      std::conditional_t<isFloatingPointType<T>(), T, physicalType>;
+
+  std::unique_ptr<TypedEncodingView<alphabetType>> alphabet_;
   std::unique_ptr<TypedEncodingView<uint32_t>> indices_;
 };
 
@@ -146,7 +170,7 @@ class SharedDictionaryEncodingView final : public TypedEncodingView<T> {
       : TypedEncodingView<T>{data, pool, options},
         alphabet_{options.sharedDictionaryAlphabet},
         indices_{detail::createTypedEncodingView<uint32_t>(
-            data.substr(this->dataOffset_),
+            getIndicesSection(data.substr(this->dataOffset_)),
             this->pool_,
             options)} {
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::SharedDictionary);
@@ -220,6 +244,19 @@ class SharedDictionaryEncodingView final : public TypedEncodingView<T> {
   }
 
  private:
+  // Returns the index encoding of 'data', the bytes after the prefix. A row of
+  // a stream with exceptions would need the count of in-dictionary rows before
+  // it to find its index or exception, which the view does not keep yet.
+  static std::string_view getIndicesSection(std::string_view data) {
+    const auto indices = encoding::readLengthPrefixedBytes(data);
+    const auto inDictionary = encoding::readLengthPrefixedBytes(data);
+    if (!inDictionary.empty()) {
+      NIMBLE_NOT_IMPLEMENTED(
+          "Shared dictionary encoding views do not support exceptions yet.");
+    }
+    return indices;
+  }
+
   T readTypedAt(uint32_t index) const final {
     NIMBLE_CHECK_LT(index, this->rowCount_);
     return detail::castFromPhysicalType<T>(

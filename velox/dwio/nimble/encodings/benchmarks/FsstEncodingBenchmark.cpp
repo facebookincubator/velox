@@ -64,7 +64,12 @@ EncodingSelectionPolicyCreator fallbackPolicyCreator() {
 }
 
 std::unique_ptr<EncodingSelectionPolicy<std::string_view>> fsstPolicy() {
+  // Pins both nested slots of FSST: the compressed lengths and the decoded
+  // lengths.
   std::vector<std::optional<const EncodingLayout>> children;
+  children.emplace_back(
+      EncodingLayout{
+          EncodingType::FixedBitWidth, {}, CompressionType::Uncompressed});
   children.emplace_back(
       EncodingLayout{
           EncodingType::FixedBitWidth, {}, CompressionType::Uncompressed});

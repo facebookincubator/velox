@@ -608,7 +608,7 @@ TEST_F(EncodingRebindTest, truncatedPrefixIsRejected) {
       *buffer_, makeVector<int32_t>({1, 2, 3}));
   auto encoding = EncodingFactory().create(
       *pool_, trivial, stringBufferFactory(), Encoding::Options{});
-  NIMBLE_ASSERT_THROW(
+  NIMBLE_ASSERT_FILE_THROW(
       encoding->rebind(trivial.substr(0, 3), stringBufferFactory()),
       "Truncated encoding prefix.");
 }

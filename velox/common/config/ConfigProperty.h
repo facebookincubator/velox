@@ -33,8 +33,8 @@ enum class ConfigPropertyType {
 
 VELOX_DECLARE_ENUM_NAME(ConfigPropertyType);
 
-/// Describes a single configuration property: name, type, default, and
-/// human-readable description.
+/// Describes a single configuration property: name, type, default,
+/// human-readable description, and whether the value is fixed for the process.
 struct ConfigProperty {
   /// Property name, e.g. "session_timezone".
   std::string name;
@@ -46,6 +46,10 @@ struct ConfigProperty {
 
   /// Human-readable description of the property.
   std::string description;
+
+  /// Whether the value is fixed for the process. A session layer hides a fixed
+  /// property, rejects overrides of it, and passes its value to execution.
+  bool fixed{false};
 };
 
 namespace detail {

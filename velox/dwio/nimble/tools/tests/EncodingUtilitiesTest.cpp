@@ -17,15 +17,21 @@
 #include <gtest/gtest.h>
 
 #include <sstream>
+#include <string_view>
+#include <tuple>
 #include <vector>
 
+#include "velox/common/Casts.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/encodings/FsstEncoding.h"
+#include "velox/dwio/nimble/encodings/MainlyIntegerEncoding.h"
 #include "velox/dwio/nimble/encodings/PartitionedEliasFanoEncoding.h"
 #include "velox/dwio/nimble/encodings/ReversedEncoding.h"
+#include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
+#include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
 #include "velox/dwio/nimble/encodings/tests/SharedDictionaryEncodingTestUtils.h"
@@ -620,8 +626,16 @@ TEST_F(EncodingUtilitiesTest, traverseEncodingsReversedChild) {
 TEST_F(EncodingUtilitiesTest, traverseEncodingsSharedDictionary) {
   nimble::Buffer buffer(*pool_);
   const std::vector<uint32_t> indices{0, 1, 0, 2, 1, 2};
-  const auto encoded =
-      facebook::nimble::test::encodeSharedDictionary(buffer, indices);
+  // Every row is in the dictionary, so the encoding stores none of the values.
+  const std::vector<int32_t> values(indices.size());
+  const ManualEncodingSelectionPolicyFactory factory{
+      {{EncodingType::FixedBitWidth, 1.0}}, std::nullopt};
+  const auto encoded = SharedDictionaryEncoding<int32_t>::encode(
+      velox::checkedPointerCast<EncodingSelectionPolicy<int32_t>>(
+          factory.createPolicy(DataType::Int32)),
+      SharedDictionaryEncodingInput{.indices = indices},
+      values,
+      buffer);
 
   struct TraversedEncoding {
     EncodingType encodingType;
@@ -660,6 +674,175 @@ TEST_F(EncodingUtilitiesTest, traverseEncodingsSharedDictionary) {
   EXPECT_EQ(traversed[1].level, 1);
   EXPECT_EQ(traversed[1].index, 0);
   EXPECT_EQ(traversed[1].nestedEncodingName, "Indices");
+}
+
+// --- MainlyInteger nested children ---
+
+TEST_F(EncodingUtilitiesTest, traverseEncodingsMainlyIntegerChildren) {
+  // A visited child: (name, level, index, data type, encoded size).
+  using Child = std::tuple<std::string, uint32_t, uint32_t, DataType, size_t>;
+  const auto traverseChildren = [&](const std::vector<std::string_view>& rows,
+                                    nimble::Buffer& buffer) {
+    const std::string_view stream =
+        nimble::test::Encoder<nimble::MainlyIntegerEncoding>::encode(
+            buffer,
+            nimble::Vector<std::string_view>{
+                pool_.get(), rows.begin(), rows.end()});
+    EXPECT_EQ(
+        EncodingPrefix::encodingType(stream), EncodingType::MainlyInteger);
+    std::vector<Child> children;
+    traverseEncodings(
+        stream,
+        [&](EncodingType /* encodingType */,
+            DataType dataType,
+            uint32_t level,
+            uint32_t index,
+            const std::string& nestedEncodingName,
+            const std::unordered_map<EncodingPropertyType, EncodingProperty>&
+                properties) -> bool {
+          if (level == 1) {
+            children.emplace_back(
+                nestedEncodingName,
+                level,
+                index,
+                dataType,
+                std::stoull(
+                    properties.at(EncodingPropertyType::EncodedSize).value));
+          }
+          return true;
+        });
+    return std::make_pair(stream, children);
+  };
+  // The child sizes as the decoder reads them: a varint size before the
+  // is-integer stream and before the integers. The exceptions run to the end.
+  const auto childSizes = [](std::string_view stream) {
+    std::string_view body =
+        stream.substr(EncodingPrefix::prefixSize(stream, /*useVarint=*/false));
+    const size_t isIntegerSize = encoding::readLengthPrefixedBytes(body).size();
+    const size_t integersSize = encoding::readLengthPrefixedBytes(body).size();
+    return std::make_tuple(isIntegerSize, integersSize, body.size());
+  };
+
+  {
+    SCOPED_TRACE("mixed");
+    nimble::Buffer buffer(*pool_);
+    const auto [stream, children] =
+        traverseChildren({"12", "x", "-3", "40000", "y"}, buffer);
+    const auto [isIntegerSize, integersSize, exceptionsSize] =
+        childSizes(stream);
+    const std::vector<Child> expected{
+        {"IsInteger", 1, 0, DataType::Bool, isIntegerSize},
+        {"Integers", 1, 1, DataType::Uint64, integersSize},
+        {"Exceptions", 1, 2, DataType::String, exceptionsSize}};
+    EXPECT_EQ(children, expected);
+  }
+  {
+    SCOPED_TRACE("all integers");
+    nimble::Buffer buffer(*pool_);
+    const auto [stream, children] =
+        traverseChildren({"12", "-3", "40000"}, buffer);
+    const auto [isIntegerSize, integersSize, exceptionsSize] =
+        childSizes(stream);
+    EXPECT_EQ(isIntegerSize, 0);
+    EXPECT_EQ(exceptionsSize, 0);
+    const std::vector<Child> expected{
+        {"Integers", 1, 1, DataType::Uint64, integersSize}};
+    EXPECT_EQ(children, expected);
+  }
+  {
+    SCOPED_TRACE("all exceptions");
+    nimble::Buffer buffer(*pool_);
+    const auto [stream, children] = traverseChildren({"x", "y", "007"}, buffer);
+    const auto [isIntegerSize, integersSize, exceptionsSize] =
+        childSizes(stream);
+    EXPECT_EQ(isIntegerSize, 0);
+    EXPECT_EQ(integersSize, 0);
+    const std::vector<Child> expected{
+        {"Exceptions", 1, 2, DataType::String, exceptionsSize}};
+    EXPECT_EQ(children, expected);
+  }
+}
+
+TEST_F(EncodingUtilitiesTest, traverseEncodingsSharedDictionaryExceptions) {
+  nimble::Buffer buffer(*pool_);
+  // The values [40, 5, 7] against the dictionary [7, 40].
+  const std::vector<int32_t> values{40, 5, 7};
+  const std::vector<uint32_t> indices{1, 0};
+  const std::array<bool, 3> inDictionary{true, false, true};
+  const ManualEncodingSelectionPolicyFactory factory{
+      {{EncodingType::FixedBitWidth, 1.0}}, std::nullopt};
+  const auto encoded = SharedDictionaryEncoding<int32_t>::encode(
+      velox::checkedPointerCast<EncodingSelectionPolicy<int32_t>>(
+          factory.createPolicy(DataType::Int32)),
+      SharedDictionaryEncodingInput{
+          .indices = indices, .inDictionary = inDictionary},
+      values,
+      buffer);
+
+  std::vector<std::tuple<EncodingType, uint32_t, uint32_t, std::string>>
+      traversed;
+  traverseEncodings(
+      encoded,
+      [&](EncodingType encodingType,
+          DataType /* dataType */,
+          uint32_t level,
+          uint32_t index,
+          std::string nestedEncodingName,
+          const std::unordered_map<EncodingPropertyType, EncodingProperty>&
+          /* properties */) {
+        if (level <= 1) {
+          traversed.emplace_back(
+              encodingType, level, index, std::move(nestedEncodingName));
+        }
+        return true;
+      });
+
+  const std::vector<std::tuple<EncodingType, uint32_t, uint32_t, std::string>>
+      expected{
+          {EncodingType::SharedDictionary, 0, 0, ""},
+          {EncodingType::FixedBitWidth, 1, 0, "Indices"},
+          {EncodingType::Trivial, 1, 1, "InDictionary"},
+          {EncodingType::FixedBitWidth, 1, 2, "Exceptions"},
+      };
+  EXPECT_EQ(traversed, expected);
+}
+
+TEST_F(EncodingUtilitiesTest, traverseEncodingsSharedDictionaryAllExceptions) {
+  nimble::Buffer buffer(*pool_);
+  // The values [5, 6] against the dictionary [7, 40]: every row is a miss.
+  const std::vector<int32_t> values{5, 6};
+  const std::array<bool, 2> inDictionary{false, false};
+  const ManualEncodingSelectionPolicyFactory factory{
+      {{EncodingType::FixedBitWidth, 1.0}}, std::nullopt};
+  const auto encoded = SharedDictionaryEncoding<int32_t>::encode(
+      velox::checkedPointerCast<EncodingSelectionPolicy<int32_t>>(
+          factory.createPolicy(DataType::Int32)),
+      SharedDictionaryEncodingInput{.inDictionary = inDictionary},
+      values,
+      buffer);
+
+  std::vector<std::tuple<uint32_t, uint32_t, std::string>> traversed;
+  traverseEncodings(
+      encoded,
+      [&](EncodingType /* encodingType */,
+          DataType /* dataType */,
+          uint32_t level,
+          uint32_t index,
+          std::string nestedEncodingName,
+          const std::unordered_map<EncodingPropertyType, EncodingProperty>&
+          /* properties */) {
+        if (level <= 1) {
+          traversed.emplace_back(level, index, std::move(nestedEncodingName));
+        }
+        return true;
+      });
+
+  const std::vector<std::tuple<uint32_t, uint32_t, std::string>> expected{
+      {0, 0, ""},
+      {1, 1, "InDictionary"},
+      {1, 2, "Exceptions"},
+  };
+  EXPECT_EQ(traversed, expected);
 }
 
 } // namespace facebook::nimble::tools::test

@@ -1652,6 +1652,10 @@ void exportConstantValue(
         }
       }
 
+      // The value lives inside the constant vector, which the exported array
+      // does not hold, so the array gets its own copy.
+      auto values = AlignedBuffer::allocate<char>(bufferSize, pool);
+      std::memcpy(values->asMutable<char>(), vec.valuesAsVoid(), bufferSize);
       valuesVector = VELOX_DYNAMIC_SCALAR_TYPE_DISPATCH(
           createFlatVector,
           vec.typeKind(),
@@ -1659,7 +1663,7 @@ void exportConstantValue(
           vec.type(),
           vec.nulls(),
           1,
-          wrapInBufferViewAsViewer(vec.valuesAsVoid(), bufferSize),
+          std::move(values),
           vec.mayHaveNulls() ? 1 : 0,
           std::move(stringBuffers));
     }
@@ -2329,7 +2333,6 @@ VectorPtr createDictionaryVector(
       "Only int32 indices are supported for arrow conversion");
   auto indices = wrapInBufferView(
       arrowArray.buffers[1], arrowArray.length * sizeof(vector_size_t));
-  auto type = importFromArrow(*arrowSchema.dictionary);
   auto wrapped = importFromArrowImpl(
       *arrowSchema.dictionary, *arrowArray.dictionary, pool, isViewer);
   return BaseVector::wrapInDictionary(

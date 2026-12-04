@@ -133,10 +133,26 @@ class FsstEncodingView final : public TypedEncodingView<std::string_view> {
   //
   // TODO: Retune with a benchmark.
   static constexpr uint32_t kMinRowsFractionForDecodedLengths = 8;
+
+  // Limits the bytes that one decode call of decodeRanges() takes to this many,
+  // unless one row has more, as FsstEncoding does. A call takes one room of the
+  // shared buffers, so this keeps a room far below
+  // DecodedStringBuffers::kMaxBufferBytes, and a string over the limit alone in
+  // its room.
+  static constexpr size_t kMaxBytesPerDecode = 64 * 1'024;
   static constexpr size_t kMaxSymbolLength = 8;
 
   struct DecodedChunk;
   class DecodedStrings;
+
+  // The rows that one decode call of decodeRanges() takes.
+  struct DecodeGroup {
+    // The row after the last row of the group.
+    uint32_t endRow;
+
+    // The bytes that the strings of the group decode to.
+    size_t numDecodedBytes;
+  };
 
   std::string_view readTypedAt(uint32_t index) const final;
 
@@ -167,6 +183,14 @@ class FsstEncodingView final : public TypedEncodingView<std::string_view> {
   // FsstEncoding::validateDecodedLength(), and returns the number of decoded
   // bytes of the rows. The view must have read its decoded lengths.
   size_t getDecodedLengths(uint32_t firstRow, uint32_t endRow) const;
+
+  // Returns the group of rows from 'firstRow' to before 'endRow' of a cached
+  // view that one decode call takes: at most kMaxBytesPerDecode bytes. The
+  // first row always joins, so a row over the byte limit stands alone.
+  // Validates the decoded length of each row of the group like
+  // getDecodedLengths(). 'firstRow' must be less than 'endRow', and the view
+  // must have read its decoded lengths.
+  DecodeGroup nextDecodeGroup(uint32_t firstRow, uint32_t endRow) const;
 
   // Keeps the lengths stream as a view and decodes only the strings that reads
   // ask for, which skips the validation of every length that a cached view
@@ -297,14 +321,14 @@ class FsstEncodingView final : public TypedEncodingView<std::string_view> {
   // addStringBuffer. Takes the rows of each chunk that 'chunks' holds from
   // it, and decodes every other row straight into 'output', in a region of
   // buffers from makeBulkStringDecoder(), and caches nothing. The rows of a
-  // range in one chunk are decoded together, with one call, when the encoding
-  // has decoded lengths and the ranges hold enough rows of the view to read
-  // them, and one string at a time otherwise. 'chunks' is empty, or holds the
-  // decoded chunk or null for each chunk from the first that the ranges span.
-  // Passes the buffers of the chunks it read from and of the region that hold
-  // its strings to 'addStringBuffer', each once. Without shared buffers,
-  // reserves exactly the bytes that its strings decode to first. 'ranges' must
-  // be checked and not empty.
+  // range in one chunk are decoded in groups, one call for each group of
+  // nextDecodeGroup(), when the encoding has decoded lengths and the ranges
+  // hold enough rows of the view to read them, and one string at a time
+  // otherwise. 'chunks' is empty, or holds the decoded chunk or null for each
+  // chunk from the first that the ranges span. Passes the buffers of the chunks
+  // it read from and of the region that hold its strings to 'addStringBuffer',
+  // each once. Without shared buffers, reserves exactly the bytes that its
+  // strings decode to first. 'ranges' must be checked and not empty.
   void decodeRanges(
       std::span<const RowRange> ranges,
       std::span<const std::shared_ptr<const DecodedChunk>> chunks,

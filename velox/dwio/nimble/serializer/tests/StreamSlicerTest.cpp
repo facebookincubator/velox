@@ -1353,6 +1353,55 @@ TEST_P(StreamSlicerPayloadApiTest, slicesArraysWithRunLengthOffsets) {
   }
 }
 
+TEST_P(StreamSlicerPayloadApiTest, slicesSlicedPayload) {
+  // A partial stripe that a row limit slices again. The first slice cuts RLE
+  // runs and BlockBitPacking blocks, so it leaves the id and the array lengths
+  // streams as SliceEncodings, which the second slice reads.
+  auto type = ROW({{"id", INTEGER()}, {"items", ARRAY(INTEGER())}});
+  const std::vector<int32_t> ids{10, 10, 10, 20, 20, 20, 30, 30, 30, 40};
+  const std::vector<vector_size_t> sizes{2, 2, 2, 0, 0, 3, 3, 3, 1, 1};
+  const auto numElements = std::accumulate(sizes.begin(), sizes.end(), 0);
+  std::vector<int32_t> elements(numElements);
+  std::iota(elements.begin(), elements.end(), 100);
+  auto input = makeRowVector(
+      {"id", "items"},
+      {makeFlatVector<int32_t>(ids),
+       makeArrayVector(sizes, makeFlatVector<int32_t>(elements))});
+  constexpr uint32_t kOffset{1};
+  constexpr uint32_t kLength{8};
+
+  for (const auto encodingType :
+       {EncodingType::RLE,
+        EncodingType::BlockBitPacking,
+        EncodingType::BlockBitPackingV2}) {
+    SCOPED_TRACE(toString(encodingType));
+    auto [serialized, schema] = serialize(
+        input, type, encodingType, /*compressionOptions=*/std::nullopt);
+    auto payload = makePayload(serialized, schema, {"id", "items"}, GetParam());
+    StreamSlicer slicer{payload.schema, pool_.get(), StreamSlicer::Options{}};
+    const auto sliced =
+        iobufToString(slicer.slice(payload.data, kOffset, kLength));
+
+    for (uint32_t offset = 0; offset < kLength; ++offset) {
+      for (uint32_t length = 1; offset + length <= kLength; ++length) {
+        SCOPED_TRACE(fmt::format("offset {} length {}", offset, length));
+        auto output = deserialize(
+            iobufToString(slicer.slice(sliced, offset, length)),
+            payload.schema);
+        ASSERT_EQ(output->size(), length);
+        for (uint32_t i = 0; i < length; ++i) {
+          EXPECT_TRUE(
+              input->equalValueAt(output.get(), kOffset + offset + i, i))
+              << "Expected "
+              << input->toString(
+                     static_cast<vector_size_t>(kOffset + offset + i))
+              << ", got " << output->toString(static_cast<vector_size_t>(i));
+        }
+      }
+    }
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
     AcceptedPayload,
     StreamSlicerPayloadApiTest,

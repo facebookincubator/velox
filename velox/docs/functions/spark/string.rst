@@ -217,12 +217,17 @@ String Functions
 
    Unlike ``CAST(number AS VARCHAR)``, this adds thousands separators and
    fixed decimal places. Supports tinyint, smallint, integer, bigint, float,
-   and double. ::
+   and double. Like Java's ``DecimalFormat``, a floating-point ``number`` is
+   formatted from the decimal digits Java derives for it rather than from its
+   exact binary value, so any further decimal places are zeros. Spark on Java
+   before 25.0.3 rounds ``format_number(5E-5D, 4)`` and similar values down to
+   '0.0000' (JDK-8369050). Velox returns '0.0001'. ::
 
         SELECT format_number(12345.678, 2); -- '12,345.68'
         SELECT format_number(12345, 0); -- '12,345'
         SELECT format_number(-1234567.89, 1); -- '-1,234,567.9'
         SELECT format_number(2.5, 0); -- '2' (HALF_EVEN rounds to even)
+        SELECT format_number(1D / 3, 20); -- '0.33333333333333330000'
         SELECT format_number(123, -1); -- NULL
 
 .. spark:function:: format_string(format, arguments...) -> varchar
@@ -323,11 +328,15 @@ String Functions
     Returns ``string``, left-padded with pad to a length of ``len``. If ``string`` is
     longer than ``len``, the return value is shortened to ``len`` characters or bytes.
     If ``pad`` is not specified, ``string`` will be padded to the left with space characters
-    if it is a character string, and with zeros if it is a byte sequence. ::
+    if it is a character string, and with zeros if it is a byte sequence.
+    If ``pad`` is empty, no padding is added and ``string`` is only shortened to ``len``
+    characters. If ``len`` is negative, the result is an empty string. A byte that
+    does not start a valid UTF-8 character counts as one character. ::
 
         SELECT lpad('hi', 5, '??'); -- ???hi
         SELECT lpad('hi', 1, '??'); -- h
-        SELECT lpad('hi', 4); --   hi
+        SELECT lpad('hi', 4); -- '  hi'
+        SELECT lpad('hi', 5, ''); -- hi
 
 .. spark:function:: ltrim(string) -> varchar
 
@@ -491,11 +500,15 @@ String Functions
     Returns ``string``, right-padded with ``pad`` to a length of ``len``.
     If ``string`` is longer than ``len``, the return value is shortened to ``len`` characters.
     If ``pad`` is not specified, ``string`` will be padded to the right with space characters
-    if it is a character string, and with zeros if it is a binary string. ::
+    if it is a character string, and with zeros if it is a binary string.
+    If ``pad`` is empty, no padding is added and ``string`` is only shortened to ``len``
+    characters. If ``len`` is negative, the result is an empty string. A byte that
+    does not start a valid UTF-8 character counts as one character. ::
 
-        SELECT lpad('hi', 5, '??'); -- ???hi
-        SELECT lpad('hi', 1, '??'); -- h
-        SELECT lpad('hi', 4); -- hi
+        SELECT rpad('hi', 5, '??'); -- hi???
+        SELECT rpad('hi', 1, '??'); -- h
+        SELECT rpad('hi', 4); -- 'hi  '
+        SELECT rpad('hi', 5, ''); -- hi
 
 .. spark:function:: rtrim(string) -> varchar
 
@@ -599,13 +612,13 @@ String Functions
         SELECT substring('Spark SQL', -10, 3); -- "Sp"
         SELECT substring('Spark SQL', -20, 3); -- ""
 
-.. spark:function:: substring_index(string, delim, count) -> [same as string]
+.. spark:function:: substring_index(string, delim, count) -> varchar
 
     Returns the substring from ``string`` before ``count`` occurrences of the delimiter ``delim``.
-    Here the ``string`` can be VARCHAR or VARBINARY and return type matches type of ``string``.
     If ``count`` is positive, returns everything to the left of the final delimiter
     (counting from the left). If ``count`` is negative, returns everything to the right
-    of the final delimiter (counting from the right). If ``count`` is 0, returns empty string.
+    of the final delimiter (counting from the right). If ``count`` is 0 or ``delim`` is empty,
+    returns empty string.
     If ``delim`` is not found or found fewer times than ``count``, returns the original input string.
     ``delim`` is case-sensitive. It also takes into account overlapping strings. ::
 
@@ -614,6 +627,7 @@ String Functions
         SELECT substring_index('Spark.SQL', '.', -1); -- "SQL"
         SELECT substring_index('TEST.Spark.SQL', '.',2); -- "TEST.Spark"
         SELECT substring_index('TEST.Spark.SQL', '', 0); -- ""
+        SELECT substring_index('TEST.Spark.SQL', '', -1); -- ""
         SELECT substring_index('TEST.Spark.SQL', '.', -2); -- "Spark.SQL"
         SELECT substring_index('TEST.Spark.SQL', '.', 10); -- "TEST.Spark.SQL"
         SELECT substring_index('TEST.Spark.SQL', '.', -12); -- "TEST.Spark.SQL"

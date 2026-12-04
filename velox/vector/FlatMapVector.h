@@ -298,6 +298,10 @@ class FlatMapVector : public BaseVector {
   // vectors will remain nullptr), in-map, and top level null buffers.
   void resize(vector_size_t newSize, bool setNotNull = true) override;
 
+  /// Clears every row while keeping the distinct keys and their buffers for
+  /// the next batch when nothing else holds them; drops all keys otherwise.
+  void prepareForReuse() override;
+
   VectorPtr slice(vector_size_t offset, vector_size_t length) const override;
 
   VectorPtr testingCopyPreserveEncodings(
@@ -332,6 +336,8 @@ class FlatMapVector : public BaseVector {
   bool isWritable() const override {
     return true;
   }
+
+  uint64_t estimateFlatSize() const override;
 
   /// Returns the hash of the value at the given index in this vector.
   uint64_t hashValueAt(vector_size_t index) const override;
@@ -469,14 +475,7 @@ class FlatMapVector : public BaseVector {
       vector_size_t wrappedOtherIndex,
       CompareFlags flags) const;
 
-  uint64_t retainedSizeImpl(
-      uint64_t& /*totalStringBufferSize*/) const override {
-    // TODO: since FlatMapVector didn't override BaseVector::retainedSize(),
-    // this override of retainedSizeImpl keeps the original behavior of
-    // FlatMapVector::retainedSize(). We should update this method to reflect
-    // the actual memory usage of FlatMapVector.
-    return BaseVector::retainedSizeImpl();
-  }
+  uint64_t retainedSizeImpl(uint64_t& totalStringBufferSize) const override;
 
   // Vector containing the distinct map keys.
   VectorPtr distinctKeys_;
