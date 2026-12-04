@@ -335,6 +335,47 @@ const CudfExpressionEvaluatorEntry* findBestEvaluator(
   return best;
 }
 
+bool containsVectorDistanceCall(const core::TypedExprPtr& expr) {
+  if (expr->isCallKind()) {
+    // Presto function names may have a registration prefix.
+    const auto& name = expr->asUnchecked<core::CallTypedExpr>()->name();
+    if (name.ends_with("cosine_similarity") || name.ends_with("l2_squared") ||
+        name.ends_with("dot_product")) {
+      return true;
+    }
+  }
+  return std::ranges::any_of(expr->inputs(), containsVectorDistanceCall);
+}
+
+// Returns true if the GPU would evaluate a distance call in 'expr' on rows the
+// CPU skips. A size mismatch on such a row is not an error on the CPU, but the
+// GPU evaluates every input on every row and fails the batch.
+// - AND and OR: ConjunctExpr masks errors on rows another input decides.
+// - A default-null function skips rows where another argument is NULL, so
+//   c0 + dot_product(a, b) never evaluates the distance where c0 is NULL.
+// if, switch and coalesce decline in their registrations, which still allow a
+// distance call in the argument that runs on every row.
+bool vectorDistanceNeedsCpu(const core::TypedExprPtr& expr) {
+  if (!expr->isCallKind()) {
+    return false;
+  }
+  const auto& name = expr->asUnchecked<core::CallTypedExpr>()->name();
+  const auto& inputs = expr->inputs();
+  if (name == "and" || name == "or") {
+    return std::ranges::any_of(inputs, containsVectorDistanceCall);
+  }
+  if (name == "if" || name == "switch" || name == "coalesce") {
+    return false;
+  }
+  size_t nonConstantOrNullInputs{0};
+  for (const auto& input : inputs) {
+    nonConstantOrNullInputs += !input->isConstantKind() ||
+        input->asUnchecked<core::ConstantTypedExpr>()->isNull();
+  }
+  return nonConstantOrNullInputs >= 2 &&
+      std::ranges::any_of(inputs, containsVectorDistanceCall);
+}
+
 // Returns true if the tree holds a CAST from VARCHAR, which fails on a string
 // that spells no value of the target type; a TRY_CAST gives NULL instead.
 bool containsFailingCastFromVarchar(const core::TypedExprPtr& expr) {
@@ -407,6 +448,14 @@ bool canBeEvaluatedByCudf(
     LOG_FALLBACK(
         fmt::format(
             "CAST from VARCHAR beside another argument stays on the CPU: {}",
+            expr->toString()));
+    return false;
+  }
+
+  if (vectorDistanceNeedsCpu(expr)) {
+    LOG_FALLBACK(
+        fmt::format(
+            "Distance call beside another argument stays on the CPU: {}",
             expr->toString()));
     return false;
   }
@@ -2985,7 +3034,18 @@ bool registerBuiltinFunctions(const std::string& prefix) {
            .returnType("T")
            .argumentType("T")
            .variableArity("T")
-           .build()});
+           .build()},
+      /*overwrite=*/true,
+      [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
+        // Later arguments run only on unresolved rows on the CPU. Eager GPU
+        // evaluation could raise a vector size error on a row already resolved.
+        const auto& inputs = expr->inputs();
+        return inputs.size() < 2 ||
+            std::none_of(
+                   inputs.begin() + 1,
+                   inputs.end(),
+                   containsVectorDistanceCall);
+      });
 
   // row_constructor is a special form and doesn't have a prefix in its name.
   registerCudfFunction(
@@ -3375,8 +3435,13 @@ bool registerBuiltinFunctions(const std::string& prefix) {
            .build()},
       /*overwrite=*/true,
       [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
-        return !expr->inputs()[0]->isConstantKind() &&
-            supportsImplicitNullElse(expr->type());
+        // Branches run only on rows their condition selects on the CPU. The
+        // GPU evaluates both branches on every row, so decline a distance call.
+        const auto& inputs = expr->inputs();
+        return !inputs[0]->isConstantKind() &&
+            supportsImplicitNullElse(expr->type()) &&
+            std::none_of(
+                inputs.begin() + 1, inputs.end(), containsVectorDistanceCall);
       });
   registerCudfFunctions(
       {"switch", "if"},
@@ -3390,7 +3455,10 @@ bool registerBuiltinFunctions(const std::string& prefix) {
            .build()},
       /*overwrite=*/true,
       [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
-        return !expr->inputs()[0]->isConstantKind();
+        const auto& inputs = expr->inputs();
+        return !inputs[0]->isConstantKind() &&
+            std::none_of(
+                inputs.begin() + 1, inputs.end(), containsVectorDistanceCall);
       });
 
   registerCudfFunctions(
