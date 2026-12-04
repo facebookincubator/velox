@@ -44,10 +44,16 @@ class SortBuffer {
 
   ~SortBuffer();
 
+  /// The runtime stat with the number of rows that noMoreInput() found
+  /// already in sort order, and so output without sorting.
+  static constexpr std::string_view kNumPresortedRows{"numPresortedRows"};
+
   void addInput(const VectorPtr& input);
 
   /// Indicates no more input and triggers either of:
   ///  - In-memory sorting on rows stored in 'data_' if spilling is not enabled.
+  ///    Skips the sort if the rows are already in sort order, and then outputs
+  ///    rows that tie on the sort columns in input order.
   ///  - Finish spilling and setup the sort merge reader for the un-spilling
   ///  processing for the output.
   void noMoreInput();

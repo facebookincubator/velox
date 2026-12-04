@@ -381,7 +381,7 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
             NIMBLE_CHECK_EQ(nestedDataType, DataType::Bool);
             break;
           case EncodingIdentifiers::SharedDictionary::Exceptions:
-            NIMBLE_CHECK_EQ(nestedDataType, TypeTraits<T>::dataType);
+            NIMBLE_CHECK_EQ(nestedDataType, TypeTraits<physicalType>::dataType);
             break;
           default:
             NIMBLE_UNREACHABLE(

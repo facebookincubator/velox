@@ -17,8 +17,10 @@
 #include <glog/logging.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <numeric>
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/Memory.h"
+#include "velox/dwio/common/BufferUtil.h"
 #include "velox/dwio/common/DataBuffer.h"
 
 namespace facebook::velox::dwio::common {
@@ -172,6 +174,53 @@ TEST_F(DataBufferTest, move) {
     ASSERT_EQ(usedBytes, pool_->usedBytes());
   }
   ASSERT_EQ(0, pool_->usedBytes());
+}
+
+TEST_F(DataBufferTest, ensureCapacity) {
+  // Without preserveOldData, clearBits zeroes the whole requested range,
+  // whether the buffer is reused in place or reallocated.
+  {
+    BufferPtr buffer;
+    ensureCapacity<uint8_t>(buffer, 128, pool_.get());
+    std::memset(buffer->asMutable<uint8_t>(), 0x7F, buffer->size());
+
+    // Mutable and large enough, so the buffer is reused in place.
+    ensureCapacity<uint8_t>(
+        buffer, 64, pool_.get(), /*preserveOldData=*/false, /*clearBits=*/true);
+    EXPECT_THAT(
+        std::vector<uint8_t>(buffer->as<uint8_t>(), buffer->as<uint8_t>() + 64),
+        testing::Each(0));
+
+    // Larger than the capacity, so the buffer is reallocated.
+    const auto numElements = buffer->capacity() * 2;
+    ensureCapacity<uint8_t>(
+        buffer,
+        numElements,
+        pool_.get(),
+        /*preserveOldData=*/false,
+        /*clearBits=*/true);
+    EXPECT_THAT(
+        std::vector<uint8_t>(
+            buffer->as<uint8_t>(), buffer->as<uint8_t>() + numElements),
+        testing::Each(0));
+  }
+  // A shared buffer is reallocated even when shrinking, and only the bytes
+  // that fit in the new buffer are copied.
+  {
+    BufferPtr buffer;
+    ensureCapacity<uint8_t>(buffer, 1'024, pool_.get());
+    std::iota(
+        buffer->asMutable<uint8_t>(),
+        buffer->asMutable<uint8_t>() + buffer->size(),
+        0);
+    const auto sharedBuffer = buffer;
+
+    ensureCapacity<uint8_t>(buffer, 16, pool_.get(), /*preserveOldData=*/true);
+    ASSERT_NE(buffer, sharedBuffer);
+    EXPECT_THAT(
+        std::vector<uint8_t>(buffer->as<uint8_t>(), buffer->as<uint8_t>() + 16),
+        testing::ElementsAreArray(sharedBuffer->as<uint8_t>(), 16));
+  }
 }
 
 } // namespace facebook::velox::dwio::common

@@ -32,6 +32,7 @@
 #include <lz4.h>
 #include <zstd.h>
 
+#include "velox/common/Casts.h"
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/ChunkHeader.h"
@@ -177,7 +178,15 @@ TEST_F(StreamDataTest, sharedDictionaryDecodesAgainstSetAlphabet) {
   // set, as payloads of two files with their own dictionaries do, also when
   // the encoding would otherwise be rebound.
   facebook::nimble::Buffer buffer{*pool_};
-  const auto segment = test::encodeSharedDictionary(buffer, {2, 0, 1});
+  const std::vector<uint32_t> indices{2, 0, 1};
+  // Every row is in the dictionary, so the encoding stores none of the values.
+  const std::vector<int32_t> values(indices.size());
+  const auto segment = SharedDictionaryEncoding<int32_t>::encode(
+      facebook::velox::checkedPointerCast<EncodingSelectionPolicy<int32_t>>(
+          defaultEncodingSelectionPolicyCreator()(DataType::Int32)),
+      SharedDictionaryEncodingInput{.indices = indices},
+      values,
+      buffer);
   const std::vector<int32_t> firstEntries{10, 20, 30};
   const std::vector<int32_t> secondEntries{7, 8, 9};
   const auto first = test::createSharedDictionaryAlphabet<int32_t>(
@@ -223,11 +232,14 @@ template <typename T>
 std::string_view encodeSharedDictionarySegment(
     facebook::nimble::Buffer& buffer,
     const std::vector<uint32_t>& indices) {
+  // Every row is in the dictionary, so the encoding stores none of the values.
+  const std::vector<T> values(indices.size());
   return SharedDictionaryEncoding<T>::encode(
-      indices,
-      /*inDictionary=*/{},
-      /*exceptions=*/{},
-      defaultEncodingSelectionPolicyCreator(),
+      facebook::velox::checkedPointerCast<EncodingSelectionPolicy<T>>(
+          defaultEncodingSelectionPolicyCreator()(
+              facebook::nimble::TypeTraits<T>::dataType)),
+      SharedDictionaryEncodingInput{.indices = indices},
+      values,
       buffer,
       Encoding::Options{.useVarintRowCount = false});
 }
@@ -1795,7 +1807,7 @@ TEST_F(StreamDataWriterSharedDictionaryTest, flagCountMismatchThrows) {
   const std::array<bool, 1> inDictionary{false};
   NIMBLE_ASSERT_THROW(
       write({stream.get()}, {{0, {.inDictionary = inDictionary}}}),
-      "Shared dictionary in-dictionary flag count differs from value count");
+      "Shared dictionary in-dictionary flags must cover every row.");
 }
 
 TEST_F(StreamDataWriterSharedDictionaryTest, unsupportedKindThrows) {
@@ -1829,7 +1841,7 @@ TEST_F(StreamDataWriterSharedDictionaryTest, indexCountMismatchThrows) {
   const std::vector<uint32_t> indices{0};
   NIMBLE_ASSERT_THROW(
       write({stream.get()}, {{0, {.indices = indices}}}),
-      "Shared dictionary index count differs from value count");
+      "SharedDictionary index count differs from value count.");
 }
 
 TEST_F(StreamDataWriterSharedDictionaryTest, nullableStreamThrows) {

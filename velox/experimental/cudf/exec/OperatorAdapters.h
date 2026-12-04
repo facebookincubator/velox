@@ -21,6 +21,7 @@
 #include "velox/exec/Operator.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -58,6 +59,22 @@ class OperatorAdapter {
   /// Check if this operator produces GPU output. Returns true if the operator
   /// produces GPU vectors as output.
   virtual bool producesGpuOutput() const = 0;
+
+  /// Returns the expressions whose values the operator hashes, compares, sorts
+  /// or partitions by. The caller decides whether they can run on the GPU.
+  virtual std::vector<core::TypedExprPtr> comparisonKeys(
+      const core::PlanNodePtr& /*planNode*/) const {
+    return {};
+  }
+
+  /// Returns the first of comparisonKeys(), or expression within them, whose
+  /// type or nested type provides custom comparison, or nullptr if there is
+  /// none. Keys are constant folded first, as the operators do before
+  /// evaluating them.
+  core::TypedExprPtr findCustomComparisonKey(
+      const core::PlanNodePtr& planNode,
+      core::QueryCtx* queryCtx,
+      memory::MemoryPool* pool) const;
 
   /// Bundled GPU capability properties for an operator.
   struct Properties {
@@ -134,6 +151,15 @@ class OperatorAdapterRegistry {
   OperatorAdapterRegistry() = default;
   std::vector<std::unique_ptr<OperatorAdapter>> adapters_;
 };
+
+/// Returns why the data source the connector creates for 'op' does not read
+/// on the GPU, or std::nullopt if it is a cuDF data source. 'op' is the
+/// TableScan of 'tableScanNode'. Asks the same question the connector asks,
+/// with the ConnectorQueryCtx 'op' creates for it, so that the answer is the
+/// connector's.
+std::optional<std::string> tableScanCannotReadReason(
+    const exec::Operator* op,
+    const core::TableScanNode& tableScanNode);
 
 /// Register all operator adapters.
 ///

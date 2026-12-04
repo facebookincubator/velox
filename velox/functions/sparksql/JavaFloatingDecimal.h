@@ -16,9 +16,31 @@
 
 #pragma once
 
+#include <array>
 #include <string>
 
 namespace facebook::velox::functions::sparksql {
+
+/// Decimal digits of a positive double.
+struct JavaDecimalDigits {
+  /// Characters '0' to '9'. FloatingDecimal sizes its own buffer at 20 for
+  /// doubles; the longest sequence this port produces is 19, from the integer
+  /// path.
+  std::array<char, 24> digits{};
+
+  /// Number of leading entries of 'digits' in use.
+  int size{0};
+
+  /// Power of ten such that the value is 0.<digits> * 10^decimalExponent.
+  int decimalExponent{0};
+};
+
+/// Returns the digits Java's FloatingDecimal derives for 'value'. These are
+/// the digits appendJavaDouble prints, and the digits DecimalFormat formats
+/// through Java 25.
+///
+/// 'value' must be finite and positive.
+JavaDecimalDigits toJavaDecimalDigits(double value);
 
 /// Appends 'value' to 'output' the way Java's Double.toString renders it,
 /// which is what Spark's JSON writer emits when a JSON number reaches a

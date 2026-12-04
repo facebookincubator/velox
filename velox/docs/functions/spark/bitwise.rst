@@ -28,9 +28,11 @@ Bitwise Functions
 
 .. spark:function:: bit_count(x) -> integer
 
-    Returns the number of bits that are set in the argument ``x`` as an unsigned 64-bit integer,
+    Returns the number of bits that are set in the argument ``x`` sign-extended to 64 bits,
     or NULL if the argument is NULL.
-    Supported types are: BOOLEAN, TINYINT, SMALLINT, INTEGER and BIGINT.
+    Supported types are: BOOLEAN, TINYINT, SMALLINT, INTEGER and BIGINT. ::
+
+        SELECT bit_count(CAST(-1 AS TINYINT)); -- 64
 
 .. spark:function:: bit_get(x, pos) -> tinyint
 

@@ -403,6 +403,7 @@ std::shared_ptr<Task> Task::create(
     int32_t memoryArbitrationPriority,
     std::optional<common::SpillDiskOptions> spillDiskOpts,
     std::function<void(std::exception_ptr)> onError,
+    ObservedCallback onObserved,
     const FixedPointOptions* fixedPointOptions,
     const NestedFixedPoint* nested) {
   return Task::create(
@@ -416,6 +417,7 @@ std::shared_ptr<Task> Task::create(
       memoryArbitrationPriority,
       std::move(spillDiskOpts),
       std::move(onError),
+      std::move(onObserved),
       fixedPointOptions,
       nested);
 }
@@ -431,6 +433,7 @@ std::shared_ptr<Task> Task::create(
     int32_t memoryArbitrationPriority,
     std::optional<common::SpillDiskOptions> spillDiskOpts,
     std::function<void(std::exception_ptr)> onError,
+    ObservedCallback onObserved,
     const FixedPointOptions* fixedPointOptions,
     const NestedFixedPoint* nested) {
   VELOX_CHECK_NOT_NULL(planFragment.planNode);
@@ -454,6 +457,12 @@ std::shared_ptr<Task> Task::create(
         }
         return false;
       });
+  if (onObserved == nullptr) {
+    VELOX_USER_CHECK_NULL(
+        core::PlanNode::findFirstNode<core::ObserveNode>(
+            planFragment.planNode.get()),
+        "A plan with an ObserveNode must be given an onObserved callback");
+  }
 
   auto task = std::shared_ptr<Task>(new Task(
       taskId,
@@ -464,6 +473,7 @@ std::shared_ptr<Task> Task::create(
       std::move(consumerSupplier),
       memoryArbitrationPriority,
       std::move(onError),
+      std::move(onObserved),
       nested != nullptr ? nested->state : std::weak_ptr<PersistentState>{},
       nested != nullptr ? nested->statePool : nullptr,
       nested != nullptr ? nested->ownerDeletionLatch : nullptr,
@@ -490,6 +500,7 @@ Task::Task(
     ConsumerSupplier consumerSupplier,
     int32_t memoryArbitrationPriority,
     std::function<void(std::exception_ptr)> onError,
+    ObservedCallback onObserved,
     std::weak_ptr<PersistentState> fixedPointState,
     std::shared_ptr<memory::MemoryPool> fixedPointStatePool,
     std::shared_ptr<TaskDeletionLatch> ownerDeletionLatch,
@@ -514,6 +525,7 @@ Task::Task(
       deletionLatch_(
           std::make_shared<TaskDeletionLatch>(std::move(ownerDeletionLatch))),
       onError_(std::move(onError)),
+      onObserved_(std::move(onObserved)),
       splitsStates_(buildSplitStates(planFragment_.planNode)) {
   ++numCreatedTasks_;
   // NOTE: the executor must not be folly::InlineLikeExecutor for parallel
@@ -3940,6 +3952,16 @@ void Task::setError(const std::exception_ptr& exception) {
   if (onError_) {
     onError_(exception_);
   }
+}
+
+void Task::publishObserved(
+    const core::PlanNodeId& planNodeId,
+    const RowVector& partial) const {
+  VELOX_CHECK_NOT_NULL(
+      onObserved_,
+      "Task has no onObserved callback for ObserveNode: {}",
+      planNodeId);
+  onObserved_(planNodeId, partial);
 }
 
 void Task::setError(const std::string& message) {

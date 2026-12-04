@@ -44,6 +44,34 @@ TEST_P(BlockBitPackingV2EncodingViewTest, readsBlockBitPackingV2Encoding) {
       values, {17, 0, 8, 9, 19, 3, 16}, options);
 }
 
+TEST_P(BlockBitPackingV2EncodingViewTest, readsSliceOfFirstBlocks) {
+  using Encoding = nimble::BlockBitPackingV2Encoding<int32_t>;
+  // 20 rows with blockSize 8 give blocks of 8, 8 and 4 rows.
+  nimble::Vector<int32_t> values{pool_.get()};
+  for (auto i = 0; i < 20; ++i) {
+    values.push_back(i < 10 ? 500 + i : 9000 + (i % 3));
+  }
+  nimble::Encoding::Options options;
+  options.blockBitPackingBlockSize = 8;
+  options.cacheEncodingView = cacheEncodingView();
+  const auto encoded = nimble::test::Encoder<Encoding>::encode(
+      *buffer_, values, nimble::CompressionType::Uncompressed, options);
+
+  // The first two blocks keep their block offsets, so the slice stores them
+  // without a SliceEncoding, which has no view.
+  const auto sliced = nimble::EncodingFactory::slice(
+      encoded, /*offset=*/0, /*length=*/16, *buffer_, options);
+
+  ASSERT_EQ(
+      nimble::EncodingPrefix::encodingType(sliced),
+      nimble::EncodingType::BlockBitPackingV2);
+  expectEncodedReads(
+      sliced,
+      nimble::Vector<int32_t>{pool_.get(), values.begin(), values.begin() + 16},
+      {15, 0, 8, 7, 3},
+      options);
+}
+
 TEST_P(BlockBitPackingV2EncodingViewTest, readsInternallyCompressedPayload) {
   const auto values = randomNarrowUnsigned<uint32_t>(/*seed=*/40);
   const auto positions = randomizedPositions(/*seed=*/41);
