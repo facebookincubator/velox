@@ -494,7 +494,8 @@ class NimbleWriterFuzzer {
       const velox::RowTypePtr& schema);
 
   // Reads 'file' through 'readerPath' and compares every row against
-  // 'batches'. Throws on the first difference.
+  // 'batches'. Throws on the first difference. Selective reads run with the
+  // scan fast path on.
   void readAndVerify(
       const std::string& file,
       const velox::RowTypePtr& schema,
@@ -512,8 +513,9 @@ class NimbleWriterFuzzer {
   // range or lookup returns the wrong rows. Also runs the connector's check
   // for skipping the whole file by its column statistics, and fails when it
   // would skip a file holding a row that passes every filter. Half of the
-  // lookups read those statistics lazily. Unanchored lookups can filter above
-  // a column's largest value, which only NaN rows pass.
+  // lookups read those statistics lazily. Every lookup runs with the scan fast
+  // path on. Unanchored lookups can filter above a column's largest value,
+  // which only NaN rows pass.
   void verifyPointLookup(
       const std::string& file,
       const velox::RowTypePtr& schema,
