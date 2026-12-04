@@ -83,6 +83,13 @@ velox_add_cudf_test(
   SOURCES Main.cpp AggregationTest.cpp
   LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_vector_fuzzer
 )
+# The expected sketches of sketch_theta come from datasketches-cpp, the library
+# of the CPU function.
+target_include_directories(
+  velox_cudf_aggregation_test
+  SYSTEM
+  PRIVATE ${datasketches_cpp_SOURCE_DIR}/common/include ${datasketches_cpp_SOURCE_DIR}/theta/include
+)
 
 velox_add_cudf_test(
   NAME velox_cudf_aggregation_selection_test

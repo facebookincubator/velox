@@ -21,6 +21,7 @@
 #include "velox/experimental/cudf/exec/DecimalAggregationHostOps.h"
 #include "velox/experimental/cudf/exec/DecimalAggregationState.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
+#include "velox/experimental/cudf/exec/ThetaSketchDevice.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
@@ -38,6 +39,8 @@
 #include <cudf/reduction.hpp>
 #include <cudf/reduction/approx_distinct_count.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
+#include <cudf/stream_compaction.hpp>
+#include <cudf/strings/attributes.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
@@ -595,6 +598,51 @@ std::unique_ptr<cudf::column> makeEstimateColumn(
       withTempMr(mr));
 }
 
+// Returns a one-row column that holds 'sketch_bytes', which are in host or
+// device memory.
+std::unique_ptr<cudf::column> makeSketchColumn(
+    cuda::std::span<cuda::std::byte const> sketch_bytes,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) {
+  auto sketch_size = static_cast<cudf::size_type>(sketch_bytes.size());
+
+  cudf::size_type offsets[2] = {0, sketch_size};
+  rmm::device_buffer offsets_device{2 * sizeof(cudf::size_type), stream, mr};
+  CUDF_CUDA_TRY(cudaMemcpyAsync(
+      offsets_device.data(),
+      offsets,
+      2 * sizeof(cudf::size_type),
+      cudaMemcpyHostToDevice,
+      stream.get()));
+
+  rmm::device_buffer chars_buffer{sketch_bytes.size(), stream, mr};
+  CUDF_CUDA_TRY(cudaMemcpyAsync(
+      chars_buffer.data(),
+      sketch_bytes.data(),
+      sketch_bytes.size(),
+      cudaMemcpyDefault,
+      stream.get()));
+
+  // Sync stream before the host memory goes out of scope
+  stream.sync();
+
+  auto offsets_column = std::make_unique<cudf::column>(
+      cudf::data_type{cudf::type_id::INT32},
+      2,
+      std::move(offsets_device),
+      cudf::create_null_mask(
+          0, cudf::mask_state::UNALLOCATED, stream, withTempMr(mr)),
+      0);
+
+  return cudf::make_strings_column(
+      1,
+      std::move(offsets_column),
+      std::move(chars_buffer),
+      0,
+      cudf::create_null_mask(
+          0, cudf::mask_state::UNALLOCATED, stream, withTempMr(mr)));
+}
+
 struct ApproxDistinctAggregator : ReduceAggregator {
   static constexpr cudf::null_policy kNullPolicy = cudf::null_policy::EXCLUDE;
   static constexpr cudf::nan_policy kNanPolicy = cudf::nan_policy::NAN_IS_VALID;
@@ -630,49 +678,6 @@ struct ApproxDistinctAggregator : ReduceAggregator {
   }
 
  private:
-  std::unique_ptr<cudf::column> makeSketchColumn(
-      cuda::std::span<cuda::std::byte const> sketch_bytes,
-      cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) {
-    auto sketch_size = static_cast<cudf::size_type>(sketch_bytes.size());
-
-    cudf::size_type offsets[2] = {0, sketch_size};
-    rmm::device_buffer offsets_device{2 * sizeof(cudf::size_type), stream, mr};
-    CUDF_CUDA_TRY(cudaMemcpyAsync(
-        offsets_device.data(),
-        offsets,
-        2 * sizeof(cudf::size_type),
-        cudaMemcpyHostToDevice,
-        stream.get()));
-
-    rmm::device_buffer chars_buffer{sketch_bytes.size(), stream, mr};
-    CUDF_CUDA_TRY(cudaMemcpyAsync(
-        chars_buffer.data(),
-        sketch_bytes.data(),
-        sketch_bytes.size(),
-        cudaMemcpyDeviceToDevice,
-        stream.get()));
-
-    // Sync stream before stack-allocated offsets goes out of scope
-    stream.sync();
-
-    auto offsets_column = std::make_unique<cudf::column>(
-        cudf::data_type{cudf::type_id::INT32},
-        2,
-        std::move(offsets_device),
-        cudf::create_null_mask(
-            0, cudf::mask_state::UNALLOCATED, stream, withTempMr(mr)),
-        0);
-
-    return cudf::make_strings_column(
-        1,
-        std::move(offsets_column),
-        std::move(chars_buffer),
-        0,
-        cudf::create_null_mask(
-            0, cudf::mask_state::UNALLOCATED, stream, withTempMr(mr)));
-  }
-
   template <typename Func>
   auto mergeSketchesAndApply(
       cudf::column_view const& sketch_column,
@@ -802,11 +807,120 @@ struct ApproxDistinctAggregator : ReduceAggregator {
   std::int32_t precision_;
 };
 
+// Returns the serialized Theta sketch the CPU sketch_theta returns as both its
+// intermediate and its final result. A raw-input step sketches the non-null
+// input rows; a merge step unions the sketches in the non-null input rows.
+struct ThetaSketchAggregator : ReduceAggregator {
+  ThetaSketchAggregator(
+      core::AggregationNode::Step step,
+      uint32_t inputIndex,
+      VectorPtr constant,
+      const TypePtr& resultType,
+      std::optional<uint32_t> maskIndex)
+      : ReduceAggregator{step, inputIndex, constant, resultType, maskIndex} {
+    VELOX_CHECK(
+        constant == nullptr,
+        "ThetaSketchAggregator does not support constant input");
+  }
+
+  std::unique_ptr<cudf::column> doReduce(
+      cudf::table_view const& input,
+      TypePtr const& /* outputType */,
+      vector_size_t /* inputRowCount */,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr) override {
+    // The mask is set at raw input only. Masked rows become null.
+    auto const injected = cudf_velox::materializeMaskedColumn(
+        input, inputIndex, maskIndex, stream, get_temp_mr());
+    auto column = injected ? injected->view() : input.column(inputIndex);
+    std::unique_ptr<cudf::table> nonNull;
+    if (column.has_nulls()) {
+      nonNull = cudf::drop_nulls(
+          cudf::table_view({column}), /*keys=*/{0}, stream, tempMrs());
+      column = nonNull->view().column(0);
+    }
+
+    auto const sketch = exec::isRawInput(step)
+        ? cudf_velox::detail::serializedThetaSketch(
+              column, stream, get_temp_mr())
+        : cudf_velox::detail::mergeSerializedThetaSketches(
+              column, stream, get_temp_mr());
+    return makeSketchColumn(
+        {reinterpret_cast<cuda::std::byte const*>(sketch.data()),
+         sketch.size()},
+        stream,
+        mr);
+  }
+};
+
+// Returns the sum of the Presto serialized sizes of the non-null raw input
+// rows: for a string, its byte length plus a 4-byte length field. NULL if
+// there is no such row. The merge steps sum these sizes. The CPU
+// sum_data_size_for_stats gives the same, except that it leaves the length
+// field out for a constant-encoded input, an encoding a cuDF column does not
+// keep.
+struct SumDataSizeForStatsAggregator : ReduceSumAggregator {
+  SumDataSizeForStatsAggregator(
+      core::AggregationNode::Step step,
+      uint32_t inputIndex,
+      VectorPtr constant,
+      const TypePtr& resultType,
+      std::optional<uint32_t> maskIndex)
+      : ReduceSumAggregator{step, inputIndex, constant, resultType, maskIndex} {
+    VELOX_CHECK(
+        constant == nullptr,
+        "SumDataSizeForStatsAggregator does not support constant input");
+  }
+
+  std::unique_ptr<cudf::column> doReduce(
+      cudf::table_view const& input,
+      TypePtr const& outputType,
+      vector_size_t inputRowCount,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr) override {
+    if (!exec::isRawInput(step)) {
+      return ReduceSumAggregator::doReduce(
+          input, outputType, inputRowCount, stream, mr);
+    }
+
+    // Masked rows become null.
+    auto const injected = cudf_velox::materializeMaskedColumn(
+        input, inputIndex, maskIndex, stream, get_temp_mr());
+    auto const column = injected ? injected->view() : input.column(inputIndex);
+
+    int64_t const numValidRows = column.size() - column.null_count();
+    int64_t size = 0;
+    if (numValidRows > 0) {
+      auto const lengths = cudf::strings::count_bytes(
+          cudf::strings_column_view(column), stream, tempMrs());
+      auto const bytes = cudf::reduce(
+          lengths->view(),
+          *cudf::make_sum_aggregation<cudf::reduce_aggregation>(),
+          cudf::data_type{cudf::type_id::INT64},
+          stream,
+          tempMrs());
+      size = static_cast<cudf::numeric_scalar<int64_t> const&>(*bytes).value(
+                 stream) +
+          sizeof(int32_t) * numValidRows;
+    }
+    return cudf::make_column_from_scalar(
+        cudf::numeric_scalar<int64_t>(
+            size, numValidRows > 0, stream, tempMrs()),
+        1,
+        stream,
+        withTempMr(mr));
+  }
+};
+
 std::unique_ptr<ReduceAggregator> createReduceAggregator(
     const ResolvedAggregateInfo& p) {
   auto const& kind = p.kind;
   auto prefix = cudf_velox::CudfConfig::getInstance().functionNamePrefix;
-  if (kind.rfind(prefix + "sum", 0) == 0) {
+  // Checked before sum, whose name is a prefix of this one.
+  if (kind.rfind(prefix + "sum_data_size_for_stats", 0) == 0) {
+    return std::make_unique<SumDataSizeForStatsAggregator>(
+        p.companionStep, p.inputIndex, p.constant, p.resultType, p.maskIndex);
+  } else if (kind.rfind(prefix + "sum", 0) == 0) {
     if (p.isDecimalAggregate) {
       return std::make_unique<ReduceDecimalSumAggregator>(
           p.companionStep, p.inputIndex, p.constant, p.resultType, p.maskIndex);
@@ -836,6 +950,9 @@ std::unique_ptr<ReduceAggregator> createReduceAggregator(
         p.companionStep, p.inputIndex, p.constant, p.resultType, p.maskIndex);
   } else if (kind.rfind(prefix + "approx_distinct", 0) == 0) {
     return std::make_unique<ApproxDistinctAggregator>(
+        p.companionStep, p.inputIndex, p.constant, p.resultType, p.maskIndex);
+  } else if (kind.rfind(prefix + "sketch_theta", 0) == 0) {
+    return std::make_unique<ThetaSketchAggregator>(
         p.companionStep, p.inputIndex, p.constant, p.resultType, p.maskIndex);
   } else {
     VELOX_NYI("Reduce aggregation not yet supported, kind: {}", kind);

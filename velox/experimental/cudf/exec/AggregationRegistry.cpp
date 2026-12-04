@@ -40,17 +40,33 @@ StepAwareAggregationRegistry& getReduceAggregationRegistry() {
   return registry;
 }
 
-std::unordered_set<std::string>& maskSupportedAggregations(
-    const StepAwareAggregationRegistry& registry) {
-  static std::unordered_set<std::string> groupbyNames;
-  static std::unordered_set<std::string> reduceNames;
+namespace {
+
+// Returns what is declared of type T for 'registry', one T per registry.
+template <typename T>
+T& declaredFor(const StepAwareAggregationRegistry& registry) {
+  static T groupby;
+  static T reduce;
   if (&registry == &getGroupbyAggregationRegistry()) {
-    return groupbyNames;
+    return groupby;
   }
   VELOX_CHECK(
       &registry == &getReduceAggregationRegistry(),
-      "FILTER mask support is declared for the groupby and reduce registries");
-  return reduceNames;
+      "FILTER mask support and raw input type checks are declared for the groupby and reduce registries");
+  return reduce;
+}
+
+} // namespace
+
+std::unordered_set<std::string>& maskSupportedAggregations(
+    const StepAwareAggregationRegistry& registry) {
+  return declaredFor<std::unordered_set<std::string>>(registry);
+}
+
+std::unordered_map<std::string, RawInputTypeCheck>& rawInputTypeChecks(
+    const StepAwareAggregationRegistry& registry) {
+  return declaredFor<std::unordered_map<std::string, RawInputTypeCheck>>(
+      registry);
 }
 
 bool registerAggregationFunctionForStep(
@@ -722,6 +738,8 @@ void appendReduceAggregationFunctionForStep(
 void unregisterAggregateFunctions() {
   maskSupportedAggregations(getGroupbyAggregationRegistry()).clear();
   maskSupportedAggregations(getReduceAggregationRegistry()).clear();
+  rawInputTypeChecks(getGroupbyAggregationRegistry()).clear();
+  rawInputTypeChecks(getReduceAggregationRegistry()).clear();
   getGroupbyAggregationRegistry().clear();
   getReduceAggregationRegistry().clear();
 }

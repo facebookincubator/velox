@@ -271,4 +271,9 @@ std::optional<std::vector<std::string>> extractFieldPath(
 std::unordered_set<std::string> referencedInputFields(
     const core::TypedExprPtr& expr);
 
+/// Returns true if 'type' is the plain type of its kind. A logical type under
+/// another name, such as JSON or INTERVAL DAY TO SECOND, has its own rules on
+/// the CPU and stays there.
+bool isPlainType(const TypePtr& type);
+
 } // namespace facebook::velox::cudf_velox

@@ -23,6 +23,7 @@
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 #include "velox/experimental/cudf/tests/utils/ExpressionTestUtil.h"
+#include "velox/experimental/cudf/tests/utils/ScopedEnvVar.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/file/FileSystems.h"
@@ -54,6 +55,8 @@
 
 namespace facebook::velox::cudf_velox {
 namespace {
+
+using test_utils::ScopedEnvVar;
 
 int64_t computeAvgRaw(const std::vector<int64_t>& values) {
   int128_t sum = 0;
@@ -110,33 +113,6 @@ makeNullMask(const std::vector<bool>& valid, cuda::stream_ref stream) {
   }
   return {std::move(mask), nullCount};
 }
-
-class ScopedEnvVar {
- public:
-  ScopedEnvVar(const char* key, const char* value) : key_(key) {
-    const char* existing = std::getenv(key);
-    if (existing) {
-      oldValue_ = std::string(existing);
-    }
-    if (value) {
-      setenv(key, value, 1);
-    } else {
-      unsetenv(key);
-    }
-  }
-
-  ~ScopedEnvVar() {
-    if (oldValue_) {
-      setenv(key_.c_str(), oldValue_->c_str(), 1);
-    } else {
-      unsetenv(key_.c_str());
-    }
-  }
-
- private:
-  std::string key_;
-  std::optional<std::string> oldValue_;
-};
 
 template <typename T>
 std::unique_ptr<cudf::column> makeFixedWidthColumn(

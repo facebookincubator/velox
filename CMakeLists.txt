@@ -616,6 +616,10 @@ if(VELOX_ENABLE_WAVE OR VELOX_ENABLE_CUDF)
     set(VELOX_ENABLE_ARROW ON)
     velox_set_source(cudf)
     velox_resolve_dependency(cudf)
+    # Headers for the Theta sketch of the cuDF backend. There is no system
+    # package for them.
+    set(datasketches_cuda_SOURCE BUNDLED)
+    velox_resolve_dependency(datasketches_cuda)
     if(VELOX_ENABLE_FAISS_GPU)
       # System installs rarely match cuDF's rmm or provide GPU faiss.
       if(NOT DEFINED cuvs_SOURCE)
