@@ -367,7 +367,12 @@ inline void toJson<TypeKind::MAP>(
 // ToJsonFunction converts a Json object(ROW, ARRAY, or MAP) to a Json string.
 // When 'allowScalarRoot' is true, a scalar root is accepted as well. All other
 // type checks still apply, including that a MAP key cannot be or contain a MAP.
-template <typename T, bool allowScalarRoot = false>
+// When 'preserveNullFields' is true, includes null ROW fields regardless of the
+// query's JSON null-field setting.
+template <
+    typename T,
+    bool allowScalarRoot = false,
+    bool preserveNullFields = false>
 struct ToJsonFunction {
   VELOX_DEFINE_FUNCTION_TYPES(T);
 
@@ -388,7 +393,8 @@ struct ToJsonFunction {
         "to_json function does not support type {}.",
         inputTypes[0]->toString());
     sessionTimezone_ = getTimeZoneFromConfig(config);
-    ignoreNullFields_ = SparkQueryConfig{config}.jsonIgnoreNullFields();
+    ignoreNullFields_ =
+        !preserveNullFields && SparkQueryConfig{config}.jsonIgnoreNullFields();
   }
 
   FOLLY_ALWAYS_INLINE bool call(
