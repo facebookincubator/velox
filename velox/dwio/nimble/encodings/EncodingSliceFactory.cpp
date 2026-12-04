@@ -40,6 +40,7 @@
 #include "velox/dwio/nimble/encodings/SequenceEncoding.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/SimdForBitpackEncoding.h"
+#include "velox/dwio/nimble/encodings/SliceEncoding.h"
 #include "velox/dwio/nimble/encodings/SparseBoolEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/VarintEncoding.h"
@@ -166,6 +167,19 @@ std::string_view sliceMainlyConstant(
       T,
       MainlyConstantEncoding<T>::slice(
           encoded, offset, length, buffer, options));
+}
+
+std::string_view sliceSlice(
+    std::string_view encoded,
+    DataType dataType,
+    uint32_t offset,
+    uint32_t length,
+    Buffer& buffer,
+    const Encoding::Options& options) {
+  NIMBLE_RETURN_BY_DATA_TYPE(
+      dataType,
+      T,
+      SliceEncoding<T>::slice(encoded, offset, length, buffer, options));
 }
 
 std::string_view sliceTrivial(
@@ -546,6 +560,8 @@ std::string_view EncodingSliceFactory::slice(
     case EncodingType::MainlyConstant:
       return sliceMainlyConstant(
           encoded, dataType, offset, length, buffer, options);
+    case EncodingType::Slice:
+      return sliceSlice(encoded, dataType, offset, length, buffer, options);
     default:
       return sliceByMaterializing(
           encoded, encodingType, dataType, offset, length, buffer, options);
