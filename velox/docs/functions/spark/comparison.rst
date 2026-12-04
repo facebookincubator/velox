@@ -7,6 +7,12 @@ Comparison Functions
     Returns true if x is within the specified [min, max] range
     inclusive. The types of all arguments must be the same.
     Supported types are: TINYINT, SMALLINT, INTEGER, BIGINT, DOUBLE, REAL, DECIMAL.
+    Equivalent to ``x >= min AND x <= max``, so it returns false if x < min or
+    x > max, even if the other bound is NULL. ::
+
+        SELECT between(0, 1, NULL); -- false
+        SELECT between(1, 1, NULL); -- NULL
+        SELECT between(NULL, 1, 2); -- NULL
 
 .. spark:function:: equalnullsafe(x, y) -> boolean
 
@@ -44,12 +50,15 @@ Comparison Functions
 
 .. spark:function:: greatest(value1, value2, ..., valueN) -> [same as input]
 
-    Returns the largest of the provided values ignoring nulls. Supports all scalar types.
-    The types of all arguments must be the same. ::
+    Returns the largest of the provided values ignoring nulls. Supports all scalar types,
+    and arrays and structs of orderable types, which compare element by element or
+    field by field, with a null element or field smaller than any non-null one. The
+    types of all arguments must be the same. ::
 
         SELECT greatest(10, 9, 2, 4, 3); -- 10
         SELECT greatest(10, 9, 2, 4, 3, null); -- 10
-        SELECT greatest(null, null) - null
+        SELECT greatest(null, null) -- null
+        SELECT greatest(array(1, 2), array(1, 3)); -- [1, 3]
 
 .. spark:function:: isnotnull(x) -> boolean
 
@@ -65,12 +74,15 @@ Comparison Functions
 
 .. spark:function:: least(value1, value2, ..., valueN) -> [same as input]
 
-    Returns the smallest of the provided values ignoring nulls. Supports all scalar types.
-    The types of all arguments must be the same. ::
+    Returns the smallest of the provided values ignoring nulls. Supports all scalar types,
+    and arrays and structs of orderable types, which compare element by element or
+    field by field, with a null element or field smaller than any non-null one. The
+    types of all arguments must be the same. ::
 
         SELECT least(10, 9, 2, 4, 3); -- 2
         SELECT least(10, 9, 2, 4, 3, null); -- 2
-        SELECT least(null, null) - null
+        SELECT least(null, null) -- null
+        SELECT least(array(1, 2), array(1, 3)); -- [1, 2]
 
 .. spark:function:: lessthan(x, y) -> boolean
 

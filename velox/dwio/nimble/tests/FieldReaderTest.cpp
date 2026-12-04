@@ -478,8 +478,8 @@ class FieldReaderTest : public ::testing::Test {
         pool_.get()};
     const std::string serialized{
         serializer.serialize(input, OrderedRanges::of(0, kRows))};
-    const auto schema =
-        SchemaReader::getSchema(serializer.schemaBuilder().schemaNodes());
+    const auto schema = SchemaReader::getSchema(
+        serializer.schemaBuilder().schemaNodes(), pool_.get());
     EXPECT_EQ(
         schema->asRow()
             .childAt(0)
@@ -668,6 +668,39 @@ TEST_F(FieldReaderTest, mapGrowthAllocatesOnlyOwnedBuffers) {
       testing::Each(17));
 }
 
+TEST_F(FieldReaderTest, arrayRebuildsEmptyReusedOutput) {
+  SchemaBuilder builder;
+  const auto array = builder.createArrayTypeBuilder();
+  const auto elements = builder.createScalarTypeBuilder(ScalarKind::Int64);
+  array->setChildren(elements);
+  decoders_[array->lengthsDescriptor().offset()] =
+      std::make_unique<RepeatingDecoder<uint32_t>>(2);
+  decoders_[elements->scalarDescriptor().offset()] =
+      std::make_unique<RepeatingDecoder<int64_t>>(17);
+  createReader(builder);
+  output_ = velox::BaseVector::create(
+      velox::ARRAY(velox::BIGINT()), /*size=*/0, pool_.get());
+  const auto* emptyElements =
+      output_->as<velox::ArrayVector>()->elements().get();
+
+  next(16);
+
+  const auto* arrayOutput = output_->as<velox::ArrayVector>();
+  ASSERT_NE(arrayOutput, nullptr);
+  EXPECT_EQ(arrayOutput->elements().get(), emptyElements);
+  ASSERT_EQ(arrayOutput->size(), 16);
+  for (velox::vector_size_t i = 0; i < 16; ++i) {
+    EXPECT_EQ(arrayOutput->offsetAt(i), 2 * i);
+    EXPECT_EQ(arrayOutput->sizeAt(i), 2);
+  }
+  const auto* elementOutput = arrayOutput->elements()->asFlatVector<int64_t>();
+  ASSERT_EQ(elementOutput->size(), 32);
+  EXPECT_THAT(
+      std::vector<int64_t>(
+          elementOutput->rawValues(), elementOutput->rawValues() + 32),
+      testing::Each(17));
+}
+
 TEST_F(FieldReaderTest, rebuildsArrayWhenMetadataBuffersAreShared) {
   SchemaBuilder builder;
   const auto array = builder.createArrayTypeBuilder();
@@ -820,6 +853,121 @@ TEST_F(FieldReaderTest, sparseFlatMapReusesKeyStorageAcrossBatches) {
   }
 }
 
+// A factory that reuses key nodes gives a key the node of an earlier reader
+// when the key's streams map to the same decoders, and builds a new node when
+// they changed. FieldReader::Stats counts the reused nodes.
+TEST_F(FieldReaderTest, reusesFlatMapKeyNodesOverTheSameDecoders) {
+  constexpr uint32_t kRows{3};
+  SchemaBuilder builder;
+  const auto root = builder.createRowTypeBuilder(1);
+  const auto flatMap = builder.createFlatMapTypeBuilder(ScalarKind::Int32);
+  const auto firstValue = builder.createScalarTypeBuilder(ScalarKind::Int64);
+  const auto secondValue = builder.createScalarTypeBuilder(ScalarKind::Int64);
+  const auto& firstInMap = flatMap->addChild("1", firstValue);
+  const auto& secondInMap = flatMap->addChild("2", secondValue);
+  root->addChild("features", flatMap);
+  const auto schema = SchemaReader::getSchema(builder.schemaNodes());
+  const std::shared_ptr<const velox::dwio::common::TypeWithId> typeWithId =
+      velox::dwio::common::TypeWithId::create(convertToVeloxType(*schema));
+  const auto createFactory = [&](const FieldReaderParams& params) {
+    std::vector<uint32_t> streamOffsets;
+    return FieldReaderFactory::create(
+        params,
+        schema,
+        typeWithId,
+        streamOffsets,
+        [](uint32_t) { return true; },
+        pool_.get());
+  };
+
+  folly::F14FastMap<offset_size, std::unique_ptr<Decoder>> decoders;
+  decoders[firstInMap.offset()] =
+      std::make_unique<BoolDecoder>(std::vector<uint8_t>{true, true, true});
+  decoders[firstValue->scalarDescriptor().offset()] =
+      std::make_unique<TestDecoder<int64_t>>(std::vector<int64_t>{10, 11, 12});
+  decoders[secondInMap.offset()] =
+      std::make_unique<BoolDecoder>(std::vector<uint8_t>{true, false, true});
+  decoders[secondValue->scalarDescriptor().offset()] =
+      std::make_unique<TestDecoder<int64_t>>(std::vector<int64_t>{20, 22});
+
+  // Rewinds the decoders, as a rebind to the next stripe would, and reads
+  // every row with a new reader of 'factory'. The reader returns its key nodes
+  // to the factory when it goes out of scope.
+  using Rows = std::vector<std::map<int32_t, int64_t>>;
+  const auto readRows = [&](FieldReaderFactory& factory) {
+    for (auto& [_, decoder] : decoders) {
+      decoder->reset();
+    }
+    const auto reader = factory.createReader(decoders);
+    velox::VectorPtr output;
+    folly::coro::blockingWait(reader->co_next(kRows, output));
+    const auto* maps =
+        output->as<velox::RowVector>()->childAt(0)->as<velox::MapVector>();
+    const auto* keys = maps->mapKeys()->asFlatVector<int32_t>();
+    const auto* values = maps->mapValues()->asFlatVector<int64_t>();
+    Rows rows(kRows);
+    for (velox::vector_size_t row = 0; row < kRows; ++row) {
+      const auto end = maps->offsetAt(row) + maps->sizeAt(row);
+      for (auto entry = maps->offsetAt(row); entry < end; ++entry) {
+        rows[row].emplace(keys->valueAt(entry), values->valueAt(entry));
+      }
+    }
+    return rows;
+  };
+
+  FieldReader::Stats stats;
+  const auto factory =
+      createFactory({.reuseFlatMapKeyNodes = true, .stats = &stats});
+  EXPECT_EQ(
+      readRows(*factory),
+      (Rows{{{1, 10}, {2, 20}}, {{1, 11}}, {{1, 12}, {2, 22}}}));
+  EXPECT_EQ(stats.numReusedFlatMapKeyNodes(), 0);
+
+  // Over the same decoders, both keys reuse their nodes.
+  EXPECT_EQ(
+      readRows(*factory),
+      (Rows{{{1, 10}, {2, 20}}, {{1, 11}}, {{1, 12}, {2, 22}}}));
+  EXPECT_EQ(stats.numReusedFlatMapKeyNodes(), 2);
+
+  // A new decoder of the values of key 2 gives it a new node, which reads the
+  // new values.
+  decoders[secondValue->scalarDescriptor().offset()] =
+      std::make_unique<TestDecoder<int64_t>>(std::vector<int64_t>{30, 32});
+  EXPECT_EQ(
+      readRows(*factory),
+      (Rows{{{1, 10}, {2, 30}}, {{1, 11}}, {{1, 12}, {2, 32}}}));
+  EXPECT_EQ(stats.numReusedFlatMapKeyNodes(), 3);
+
+  // Key 2 leaves. Its decoders stay alive aside, as StreamReader keeps them.
+  std::vector<std::pair<offset_size, std::unique_ptr<Decoder>>> absentDecoders;
+  for (const auto offset :
+       {secondInMap.offset(), secondValue->scalarDescriptor().offset()}) {
+    absentDecoders.emplace_back(offset, std::move(decoders.at(offset)));
+    decoders.erase(offset);
+  }
+  EXPECT_EQ(readRows(*factory), (Rows{{{1, 10}}, {{1, 11}}, {{1, 12}}}));
+  EXPECT_EQ(stats.numReusedFlatMapKeyNodes(), 4);
+
+  // Key 2 returns over the same decoders and reuses the node that it had
+  // before it left.
+  for (auto& [offset, decoder] : absentDecoders) {
+    decoders.emplace(offset, std::move(decoder));
+  }
+  EXPECT_EQ(
+      readRows(*factory),
+      (Rows{{{1, 10}, {2, 30}}, {{1, 11}}, {{1, 12}, {2, 32}}}));
+  EXPECT_EQ(stats.numReusedFlatMapKeyNodes(), 6);
+
+  // A factory that does not reuse key nodes builds every node.
+  FieldReader::Stats noReuseStats;
+  const auto noReuseFactory = createFactory({.stats = &noReuseStats});
+  readRows(*noReuseFactory);
+  EXPECT_EQ(
+      readRows(*noReuseFactory),
+      (Rows{{{1, 10}, {2, 30}}, {{1, 11}}, {{1, 12}, {2, 32}}}));
+  EXPECT_EQ(noReuseStats.numReusedFlatMapKeyNodes(), 0);
+}
+
 TEST_F(FieldReaderTest, handlesHybridGroupsWithNoObservedKeys) {
   using Entry = std::pair<int32_t, std::optional<int64_t>>;
   const auto input = vectorMaker_->rowVector(
@@ -839,8 +987,8 @@ TEST_F(FieldReaderTest, handlesHybridGroupsWithNoObservedKeys) {
       pool_.get()};
   const std::string serialized{
       serializer.serialize(input, OrderedRanges::of(0, input->size()))};
-  const auto schema =
-      SchemaReader::getSchema(serializer.schemaBuilder().schemaNodes());
+  const auto schema = SchemaReader::getSchema(
+      serializer.schemaBuilder().schemaNodes(), pool_.get());
   const auto& defaultGroup =
       schema->asRow().childAt(0)->asHybridFlatMap().defaultGroup();
   ASSERT_TRUE(defaultGroup.groupKeys.empty());
@@ -876,7 +1024,7 @@ TEST_F(FieldReaderTest, handlesHybridGroupsWithNoObservedKeys) {
 const std::vector<std::string> kNoGroupKeys;
 
 TEST_F(FieldReaderTest, treatsAllFalseHybridGroupAsEmpty) {
-  SchemaBuilder builder;
+  SchemaBuilder builder{pool_.get()};
   auto root = builder.createRowTypeBuilder(1);
   auto hybridMap = builder.createHybridFlatMapTypeBuilder(
       ScalarKind::Int32, HybridFlatMap::KeyPresenceMode::kBitmap);
@@ -888,7 +1036,8 @@ TEST_F(FieldReaderTest, treatsAllFalseHybridGroupAsEmpty) {
       kNoGroupKeys,
       builder.createScalarTypeBuilder(ScalarKind::Int64));
   root->addChild("features", hybridMap);
-  const auto schema = SchemaReader::getSchema(builder.schemaNodes());
+  const auto schema =
+      SchemaReader::getSchema(builder.schemaNodes(), pool_.get());
   const std::shared_ptr<const velox::dwio::common::TypeWithId> typeWithId =
       velox::dwio::common::TypeWithId::create(convertToVeloxType(*schema));
   std::vector<uint32_t> streamOffsets;
@@ -920,7 +1069,7 @@ TEST_F(FieldReaderTest, treatsAllFalseHybridGroupAsEmpty) {
 }
 
 TEST_F(FieldReaderTest, infersOmittedHybridGroupStreams) {
-  SchemaBuilder builder;
+  SchemaBuilder builder{pool_.get()};
   auto root = builder.createRowTypeBuilder(1);
   auto hybridMap = builder.createHybridFlatMapTypeBuilder(
       ScalarKind::Int32, HybridFlatMap::KeyPresenceMode::kBitmap);
@@ -933,7 +1082,8 @@ TEST_F(FieldReaderTest, infersOmittedHybridGroupStreams) {
       kNoGroupKeys,
       builder.createScalarTypeBuilder(ScalarKind::Int64));
   root->addChild("features", hybridMap);
-  const auto schema = SchemaReader::getSchema(builder.schemaNodes());
+  const auto schema =
+      SchemaReader::getSchema(builder.schemaNodes(), pool_.get());
   const std::shared_ptr<const velox::dwio::common::TypeWithId> typeWithId =
       velox::dwio::common::TypeWithId::create(convertToVeloxType(*schema));
   std::vector<uint32_t> streamOffsets;
@@ -1007,7 +1157,7 @@ TEST_F(FieldReaderTest, infersOmittedHybridGroupStreams) {
 }
 
 TEST_F(FieldReaderTest, rejectsMalformedHybridGroupStreams) {
-  SchemaBuilder builder;
+  SchemaBuilder builder{pool_.get()};
   auto root = builder.createRowTypeBuilder(1);
   auto hybridMap = builder.createHybridFlatMapTypeBuilder(
       ScalarKind::Int32, HybridFlatMap::KeyPresenceMode::kBitmap);
@@ -1020,7 +1170,8 @@ TEST_F(FieldReaderTest, rejectsMalformedHybridGroupStreams) {
       kNoGroupKeys,
       builder.createScalarTypeBuilder(ScalarKind::Int64));
   root->addChild("features", hybridMap);
-  const auto schema = SchemaReader::getSchema(builder.schemaNodes());
+  const auto schema =
+      SchemaReader::getSchema(builder.schemaNodes(), pool_.get());
   const std::shared_ptr<const velox::dwio::common::TypeWithId> typeWithId =
       velox::dwio::common::TypeWithId::create(convertToVeloxType(*schema));
   FieldReaderParams params;
@@ -1152,7 +1303,7 @@ TEST_F(FieldReaderTest, rejectsMalformedHybridGroupStreams) {
 }
 
 TEST_F(FieldReaderTest, rejectsKeyListWithoutInMapRows) {
-  SchemaBuilder builder;
+  SchemaBuilder builder{pool_.get()};
   auto root = builder.createRowTypeBuilder(1);
   auto hybridMap = builder.createHybridFlatMapTypeBuilder(
       ScalarKind::Int32, HybridFlatMap::KeyPresenceMode::kKeyList);
@@ -1164,7 +1315,8 @@ TEST_F(FieldReaderTest, rejectsKeyListWithoutInMapRows) {
       kNoGroupKeys,
       builder.createScalarTypeBuilder(ScalarKind::Int64));
   root->addChild("features", hybridMap);
-  const auto schema = SchemaReader::getSchema(builder.schemaNodes());
+  const auto schema =
+      SchemaReader::getSchema(builder.schemaNodes(), pool_.get());
   const std::shared_ptr<const velox::dwio::common::TypeWithId> typeWithId =
       velox::dwio::common::TypeWithId::create(convertToVeloxType(*schema));
   std::vector<uint32_t> streamOffsets;
@@ -1187,13 +1339,13 @@ TEST_F(FieldReaderTest, rejectsKeyListWithoutInMapRows) {
 }
 
 TEST_F(FieldReaderTest, readsCanonicalHybridSchemaKeys) {
-  SchemaBuilder builder;
+  SchemaBuilder builder{pool_.get()};
   auto root = builder.createRowTypeBuilder(1);
   auto hybridMap = builder.createHybridFlatMapTypeBuilder(
       ScalarKind::Int32, HybridFlatMap::KeyPresenceMode::kBitmap);
   auto groupValue = builder.createScalarTypeBuilder(ScalarKind::Int64);
   const auto groupValueOffset = groupValue->scalarDescriptor().offset();
-  // Schema keys ascend as strings, so "-5" comes first.
+  // Schema keys ascend by value, so "-5" comes first.
   const std::vector<std::string> groupKeys{"-5", "0", "2147483647"};
   const auto group = hybridMap->addGroup(7, groupKeys, std::move(groupValue));
   hybridMap->addGroup(
@@ -1201,7 +1353,8 @@ TEST_F(FieldReaderTest, readsCanonicalHybridSchemaKeys) {
       kNoGroupKeys,
       builder.createScalarTypeBuilder(ScalarKind::Int64));
   root->addChild("features", hybridMap);
-  const auto schema = SchemaReader::getSchema(builder.schemaNodes());
+  const auto schema =
+      SchemaReader::getSchema(builder.schemaNodes(), pool_.get());
   const std::shared_ptr<const velox::dwio::common::TypeWithId> typeWithId =
       velox::dwio::common::TypeWithId::create(convertToVeloxType(*schema));
   std::vector<uint32_t> streamOffsets;
@@ -1245,7 +1398,7 @@ TEST_F(FieldReaderTest, readsCanonicalHybridSchemaKeys) {
 TEST_F(FieldReaderTest, rejectsNonCanonicalHybridSchemaKeys) {
   const auto expectFailure = [&](std::string key, std::string_view message) {
     SCOPED_TRACE(key);
-    SchemaBuilder builder;
+    SchemaBuilder builder{pool_.get()};
     auto root = builder.createRowTypeBuilder(1);
     auto hybridMap = builder.createHybridFlatMapTypeBuilder(
         ScalarKind::Int32, HybridFlatMap::KeyPresenceMode::kBitmap);
@@ -1257,7 +1410,8 @@ TEST_F(FieldReaderTest, rejectsNonCanonicalHybridSchemaKeys) {
         kNoGroupKeys,
         builder.createScalarTypeBuilder(ScalarKind::Int64));
     root->addChild("features", hybridMap);
-    const auto schema = SchemaReader::getSchema(builder.schemaNodes());
+    const auto schema =
+        SchemaReader::getSchema(builder.schemaNodes(), pool_.get());
     const std::shared_ptr<const velox::dwio::common::TypeWithId> typeWithId =
         velox::dwio::common::TypeWithId::create(convertToVeloxType(*schema));
     std::vector<uint32_t> streamOffsets;
@@ -1304,8 +1458,8 @@ TEST_F(FieldReaderTest, filtersDecodedHybridGroupsToRequestedFeatures) {
       pool_.get()};
   const std::string serialized{
       serializer.serialize(input, OrderedRanges::of(0, input->size()))};
-  const auto schema =
-      SchemaReader::getSchema(serializer.schemaBuilder().schemaNodes());
+  const auto schema = SchemaReader::getSchema(
+      serializer.schemaBuilder().schemaNodes(), pool_.get());
 
   Deserializer wholeGroupDeserializer{schema, pool_.get()};
   velox::VectorPtr wholeGroupOutput;
@@ -1398,8 +1552,8 @@ TEST_F(FieldReaderTest, filtersKeyListDefaultToRequestedFeatures) {
       pool_.get()};
   const std::string serialized{
       serializer.serialize(input, OrderedRanges::of(0, input->size()))};
-  const auto schema =
-      SchemaReader::getSchema(serializer.schemaBuilder().schemaNodes());
+  const auto schema = SchemaReader::getSchema(
+      serializer.schemaBuilder().schemaNodes(), pool_.get());
 
   // Default may list ungrouped key 9 in any batch, so Default is read and
   // filtered to the requested keys.
@@ -1457,7 +1611,7 @@ TEST_F(FieldReaderTest, filtersKeyListDefaultToRequestedFeatures) {
 }
 
 TEST_F(FieldReaderTest, excludesRequestedKeysAfterWholeGroupDecode) {
-  SchemaBuilder builder;
+  SchemaBuilder builder{pool_.get()};
   auto root = builder.createRowTypeBuilder(1);
   auto hybridMap = builder.createHybridFlatMapTypeBuilder(
       ScalarKind::Int32, HybridFlatMap::KeyPresenceMode::kBitmap);
@@ -1473,7 +1627,8 @@ TEST_F(FieldReaderTest, excludesRequestedKeysAfterWholeGroupDecode) {
   defaultKeys.push_back("9");
   defaultKeys.push_back("10");
   root->addChild("features", hybridMap);
-  const auto schema = SchemaReader::getSchema(builder.schemaNodes());
+  const auto schema =
+      SchemaReader::getSchema(builder.schemaNodes(), pool_.get());
   const std::shared_ptr<const velox::dwio::common::TypeWithId> typeWithId =
       velox::dwio::common::TypeWithId::create(convertToVeloxType(*schema));
   FieldReaderParams params;
@@ -1535,8 +1690,8 @@ TEST_F(FieldReaderTest, skipsNullRowsWithoutAdvancingHybridGroups) {
       pool_.get()};
   const std::string serialized{
       serializer.serialize(input, OrderedRanges::of(0, input->size()))};
-  const auto schema =
-      SchemaReader::getSchema(serializer.schemaBuilder().schemaNodes());
+  const auto schema = SchemaReader::getSchema(
+      serializer.schemaBuilder().schemaNodes(), pool_.get());
   Deserializer deserializer{schema, pool_.get()};
 
   velox::VectorPtr output;
@@ -1626,8 +1781,8 @@ TEST_F(FieldReaderTest, hybridFlatMapRoundTripsNestedValues) {
       pool_.get()};
   const std::string serialized{
       serializer.serialize(input, OrderedRanges::of(0, kRows))};
-  const auto schema =
-      SchemaReader::getSchema(serializer.schemaBuilder().schemaNodes());
+  const auto schema = SchemaReader::getSchema(
+      serializer.schemaBuilder().schemaNodes(), pool_.get());
   const auto& hybridMap = schema->asRow().childAt(0)->asHybridFlatMap();
   ASSERT_EQ(hybridMap.groupCount(), 3);
   EXPECT_TRUE(hybridMap.groupAt(0).valueType->isArray());
@@ -1669,8 +1824,8 @@ TEST_F(FieldReaderTest, hybridFlatMapCopiesGroupsInKeyOrder) {
       pool_.get()};
   const std::string serialized{
       serializer.serialize(input, OrderedRanges::of(0, input->size()))};
-  const auto schema =
-      SchemaReader::getSchema(serializer.schemaBuilder().schemaNodes());
+  const auto schema = SchemaReader::getSchema(
+      serializer.schemaBuilder().schemaNodes(), pool_.get());
   Deserializer deserializer{schema, pool_.get()};
 
   // Checks that output row `outputRow` holds `expectedKeys` in that order, each

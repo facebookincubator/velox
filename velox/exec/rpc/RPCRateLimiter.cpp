@@ -226,6 +226,11 @@ int64_t RPCRateLimiter::defaultCapacity() {
   return defaultCapacityRef().load();
 }
 
+double RPCRateLimiter::effectiveDecreaseFactor(double decreaseFactor) {
+  return std::isnan(decreaseFactor) ? Config{}.decreaseFactor
+                                    : std::clamp(decreaseFactor, 0.01, 0.99);
+}
+
 int64_t RPCRateLimiter::ceilingLocked() const {
   return config_.ceiling > 0 ? config_.ceiling : defaultCapacityRef().load();
 }
@@ -349,9 +354,8 @@ RPCRateLimiter::Config clamped(RPCRateLimiter::Config config) {
   const RPCRateLimiter::Config defaults;
   config.floor =
       std::isnan(config.floor) ? defaults.floor : std::max(0.001, config.floor);
-  config.decreaseFactor = std::isnan(config.decreaseFactor)
-      ? defaults.decreaseFactor
-      : std::clamp(config.decreaseFactor, 0.01, 0.99);
+  config.decreaseFactor =
+      RPCRateLimiter::effectiveDecreaseFactor(config.decreaseFactor);
   config.maxProbeInterval =
       std::max(config.maxProbeInterval, std::chrono::milliseconds{0});
   if (!config.adaptive) {
@@ -439,8 +443,9 @@ RPCRateLimiter::collectWakeableLocked(std::vector<ContinuePromise>& toNotify) {
     if (pending_.load() != 0 || waiters_.empty()) {
       return std::nullopt;
     }
-    if (now_() < nextPacedAdmission_) {
-      return preparePacingTimerLocked();
+    const auto now = now_();
+    if (now < nextPacedAdmission_) {
+      return preparePacingTimerLocked(now);
     }
     while (!waiters_.empty()) {
       toNotify.push_back(std::move(waiters_.front()));
@@ -460,13 +465,10 @@ RPCRateLimiter::collectWakeableLocked(std::vector<ContinuePromise>& toNotify) {
 }
 
 std::optional<RPCRateLimiter::PacingTimerRequest>
-RPCRateLimiter::preparePacingTimerLocked() {
+RPCRateLimiter::preparePacingTimerLocked(
+    std::chrono::steady_clock::time_point now) {
   if (pacingTimerArmed_ || !isPacingLocked() || pending_.load() != 0 ||
       waiters_.empty()) {
-    return std::nullopt;
-  }
-  const auto now = now_();
-  if (now >= nextPacedAdmission_) {
     return std::nullopt;
   }
   const auto delay = std::max(
@@ -737,13 +739,14 @@ RPCRateLimiter::Admission RPCRateLimiter::admitOrWait() {
     const int64_t pending = pending_.load();
     const int64_t capacity = capacityLocked();
     if (isPacingLocked()) {
-      if (pending == 0 && now_() >= nextPacedAdmission_) {
+      const auto now = now_();
+      if (pending == 0 && now >= nextPacedAdmission_) {
         result.admitted = true;
         return result;
       }
       waiters_.emplace_back("RPCRateLimiter::admitOrWait");
       result.wait = waiters_.back().getSemiFuture();
-      timerRequest = preparePacingTimerLocked();
+      timerRequest = preparePacingTimerLocked(now);
     } else if (pending < capacity) {
       RPC_RATE_LIMITER_VLOG(2) << "admitOrWait[" << admissionKey_
                                << "]: admitted (pending=" << pending
@@ -1101,10 +1104,16 @@ RPCRateLimiter::Stats RPCRateLimiter::stats() const {
       lowWaterLimit_ > 0.0 ? lowWaterLimit_ : currentLimit;
   const auto pacingTime =
       isPacingLocked() ? pacingTime_ + sinceAccrual : pacingTime_;
+  const auto ceiling = ceilingLocked();
+  const double floor = floorLocked(static_cast<double>(ceiling));
   return Stats{
       .capacity = capacityLocked(),
-      .hardLimit = ceilingLocked(),
+      .hardLimit = ceiling,
+      .floorMilli = config_.adaptive && floor < static_cast<double>(ceiling)
+          ? static_cast<int64_t>(std::llround(floor * 1'000))
+          : 0,
       .pending = pending_.load(),
+      .waiting = static_cast<int64_t>(waiters_.size()),
       .peakPending = peakPending_.load(),
       .lowWaterCapacity =
           std::max<int64_t>(1, static_cast<int64_t>(std::floor(lowWaterLimit))),

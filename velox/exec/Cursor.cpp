@@ -398,6 +398,7 @@ class MultiThreadedTaskCursor : public TaskCursorBase {
           }
           queue->close();
         },
+        params.onObserved,
         params.fixedPointOptions);
 
     if (beforeTaskStart_) {
@@ -572,6 +573,7 @@ class SingleThreadedTaskCursor : public TaskCursorBase {
         0,
         std::move(spillDiskOpts),
         /*onError=*/nullptr,
+        params.onObserved,
         params.fixedPointOptions);
 
     VELOX_CHECK(
@@ -920,6 +922,7 @@ class TaskDebuggerSerialCursor : public TaskDebuggerCursorBase {
         /*memoryArbitrationPriority=*/0,
         /*spillDiskOpts=*/std::nullopt,
         /*onError=*/nullptr,
+        params.onObserved,
         params.fixedPointOptions);
   }
 
@@ -1038,6 +1041,7 @@ class TaskDebuggerParallelCursor : public TaskDebuggerCursorBase {
         /*memoryArbitrationPriority=*/0,
         /*spillDiskOpts=*/std::nullopt,
         /*onError=*/nullptr,
+        params.onObserved,
         params.fixedPointOptions);
   }
 
@@ -1141,6 +1145,14 @@ bool RowCursor::next() {
     decoded_[i]->decode(*vector->childAt(i), allRows_);
   }
   return true;
+}
+
+uint64_t TaskCursor::countRows() {
+  uint64_t numRows{0};
+  while (moveNext()) {
+    numRows += current()->size();
+  }
+  return numRows;
 }
 
 std::unique_ptr<TaskCursor> TaskCursor::create(const CursorParameters& params) {

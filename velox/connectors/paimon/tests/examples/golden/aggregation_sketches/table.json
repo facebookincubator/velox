@@ -1,0 +1,27 @@
+{
+  "schemaId" : 0,
+  "columns" : [ {
+    "name" : "id",
+    "type" : "bigint",
+    "id" : 0
+  }, {
+    "name" : "theta",
+    "type" : "binary",
+    "id" : 1
+  }, {
+    "name" : "hll",
+    "type" : "binary",
+    "id" : 2
+  } ],
+  "primaryKeys" : [ "id" ],
+  "partitionKeys" : [ ],
+  "options" : {
+    "bucket" : "1",
+    "fields.theta.aggregate-function" : "theta_sketch",
+    "fields.hll.aggregate-function" : "hll_sketch",
+    "merge-engine" : "aggregation",
+    "write-only" : "true",
+    "manifest.format" : "parquet",
+    "file.format" : "nimble"
+  }
+}

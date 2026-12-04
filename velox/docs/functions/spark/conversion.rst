@@ -230,6 +230,22 @@ Invalid examples
   SELECT cast('1.2.3' as real); -- NULL (ANSI OFF) / ERROR (ANSI ON)
   SELECT cast('' as double); -- NULL (ANSI OFF) / ERROR (ANSI ON)
 
+From floating-point types
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Casting DOUBLE to REAL rounds to the nearest REAL value and never fails, in
+every cast mode including ``try_cast``. Values beyond the REAL range become
+``Infinity`` or ``-Infinity``, except values less than half an ulp beyond the
+REAL maximum, which round to it. NaN and +/-Infinity are preserved.
+
+::
+
+  SELECT cast(1.5D as real); -- 1.5
+  SELECT cast(3.4028235E38D as real); -- 3.4028235E38
+  SELECT cast(3.4028236E38D as real); -- Infinity
+  SELECT try_cast(-1.7E308D as real); -- -Infinity
+  SELECT cast(cast('nan' as double) as real); -- NaN
+
 Cast to Boolean
 ---------------
 
@@ -272,6 +288,28 @@ Invalid examples
 
 Cast to String
 --------------
+From floating-point types
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Casting a finite non-zero REAL or DOUBLE to STRING returns plain notation if the absolute value is at least
+:math:`10^{-3}` and less than :math:`10^7`, and computerized scientific notation otherwise. The result is the closest
+decimal to the input value among those with the fewest digits that round-trip to it. If one digit is enough, the result
+is the closest two-digit decimal instead, e.g. '4.9E-324' rather than '5.0E-324' for the smallest positive DOUBLE. On
+Java 18 and earlier, Spark returns different digits for some values, mostly large ones, e.g. '3.0000001E10' for REAL
+3.0E10 and '9.999999999999999E22' for DOUBLE 1.0E23. Positive and negative zero return '0.0' and '-0.0'. Positive and
+negative infinity return 'Infinity' and '-Infinity', and NaN returns 'NaN'.
+
+Valid examples
+
+::
+
+  SELECT cast(12345.0D as string); -- '12345.0'
+  SELECT cast(1.0E-5 as string); -- '1.0E-5'
+  SELECT cast(1.0E23 as string); -- '1.0E23'
+  SELECT cast(cast(1032205760 as float) as string); -- '1.03220576E9'
+  SELECT cast(-0.0D as string); -- '-0.0'
+  SELECT cast(cast('NaN' as double) as string); -- 'NaN'
+
 From DECIMAL
 ^^^^^^^^^^^^
 

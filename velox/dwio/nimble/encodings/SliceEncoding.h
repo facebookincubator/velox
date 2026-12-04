@@ -129,39 +129,8 @@ class SliceEncoding final
       std::function<void*(uint32_t)> stringBufferFactory = nullptr,
       const Encoding::Options& options = {})
       : TypedEncoding<T, physicalType>(pool, data, options),
-        stringBufferFactory_{std::move(stringBufferFactory)},
-        sliceOffset_{readSliceOffset(data, this->dataOffset())},
-        valueDelta_{
-            readValueDelta(data, this->dataOffset() + sizeof(uint32_t))},
-        inner_{readInner(data, this->dataOffset())} {
-    // A non-zero delta on a physical type where the shift cannot be applied
-    // must never appear on the wire. wrap() blocks it at write time; a mismatch
-    // here means the payload was corrupted or produced by a mismatched writer.
-    if constexpr (!kSupportsValueDelta) {
-      NIMBLE_CHECK_EQ(
-          valueDelta_,
-          0,
-          "SliceEncoding value delta requires a non-bool integer physical type.");
-    } else {
-      // Accept any delta whose static_cast<physicalType> preserves the intent:
-      // the domain spans from the signed min of the physical type (so negative
-      // deltas that wrap to the top of the unsigned physical range still round-
-      // trip) up to the unsigned max. A wire delta outside this range aliases
-      // silently at materialize() -- reject it so a mismatched writer surfaces
-      // as a hard error instead of a mangled shift. Skipped when the physical
-      // type is already 64 bits wide because valueDelta_ (int64_t) cannot
-      // overflow its own type.
-      if constexpr (sizeof(physicalType) < sizeof(int64_t)) {
-        using signedPhysicalType = std::make_signed_t<physicalType>;
-        NIMBLE_CHECK(
-            valueDelta_ >=
-                    static_cast<int64_t>(
-                        std::numeric_limits<signedPhysicalType>::min()) &&
-                valueDelta_ <= static_cast<int64_t>(
-                                   std::numeric_limits<physicalType>::max()),
-            "SliceEncoding valueDelta does not fit in the physical type.");
-      }
-    }
+        stringBufferFactory_{std::move(stringBufferFactory)} {
+    bind(data);
     reset();
   }
 
@@ -347,6 +316,62 @@ class SliceEncoding final
     return {reserved, encodingSize};
   }
 
+  /// Writes rows [offset, offset + length) of 'encoded', a SliceEncoding, to
+  /// 'buffer'. Slices the inner encoding at the matching inner rows and keeps
+  /// the value delta. For example, rows [1, 3) of a SliceEncoding that starts
+  /// at inner row 10 are rows [11, 13) of its inner encoding. The slice keeps
+  /// only the inner rows it reads, so slicing a range row by row does not copy
+  /// the whole inner encoding for every row.
+  static std::string_view slice(
+      std::string_view encoded,
+      uint32_t offset,
+      uint32_t length,
+      Buffer& buffer,
+      const Encoding::Options& options = {}) {
+    auto body = encoded;
+    const auto prefix =
+        EncodingPrefix::consume(body, options.useVarintRowCount);
+    const uint32_t rowCount =
+        EncodingPrefix::readRowCount(prefix, options.useVarintRowCount);
+    EncodingPrefix::checkSliceRange(rowCount, offset, length);
+
+    const auto header =
+        parseHeader(encoded, static_cast<uint32_t>(prefix.size()));
+
+    auto innerBody = header.inner;
+    const auto innerPrefix =
+        EncodingPrefix::consume(innerBody, options.useVarintRowCount);
+    NIMBLE_CHECK_FILE_EQ(
+        EncodingPrefix::dataType(innerPrefix),
+        TypeTraits<T>::dataType,
+        "Slice and its inner encoding must have the same data type.");
+    NIMBLE_CHECK_FILE_LE(
+        uint64_t{header.sliceOffset} + rowCount,
+        EncodingPrefix::readRowCount(innerPrefix, options.useVarintRowCount),
+        "Slice ends past the last row of its inner encoding.");
+    return EncodingFactory::slice(
+        header.inner,
+        header.sliceOffset + offset,
+        length,
+        header.valueDelta,
+        buffer,
+        options);
+  }
+
+ protected:
+  bool rebindImpl(
+      std::string_view data,
+      const std::function<void*(uint32_t)>& stringBufferFactory) final {
+    stringBufferFactory_ = stringBufferFactory;
+    bind(data);
+    encoding_ =
+        this->rebindChild(inner_, stringBufferFactory_, std::move(encoding_));
+    if (sliceOffset_ > 0) {
+      encoding_->skip(sliceOffset_);
+    }
+    return true;
+  }
+
  private:
   // Only non-bool integer logical types can carry a shift: floats keep their
   // physical bits in an integer, but their arithmetic is not integer addition
@@ -358,41 +383,89 @@ class SliceEncoding final
   static constexpr bool kSupportsValueDelta =
       std::is_integral_v<T> && !std::is_same_v<T, bool>;
 
-  // Reads the 4-byte row offset that follows the encoding prefix.
-  static uint32_t readSliceOffset(std::string_view data, uint32_t dataOffset) {
+  // The fields that follow the encoding prefix.
+  struct Header {
+    // Row of the inner encoding at which the slice starts.
+    uint32_t sliceOffset{0};
+    // Added to every materialized value at decode time.
+    int64_t valueDelta{0};
+    // The inner encoding, stored verbatim after the row offset and the value
+    // delta.
+    std::string_view inner;
+  };
+
+  // Parses the header of 'data', whose encoding prefix takes 'dataOffset'
+  // bytes. Rejects a truncated row offset or value delta as a corrupt file.
+  static Header parseHeader(std::string_view data, uint32_t dataOffset) {
+    NIMBLE_CHECK_FILE_LE(
+        uint64_t{dataOffset} + sizeof(uint32_t),
+        data.size(),
+        "Truncated Slice row offset.");
     const char* pos = data.data() + dataOffset;
-    return encoding::readUint32(pos);
+    const char* const end = data.data() + data.size();
+    Header header;
+    header.sliceOffset = encoding::readUint32(pos);
+    const char* const innerBegin = varint::bulkVarintSkip(/*n=*/1, pos, end);
+    header.valueDelta = zigzag::zigzagDecode64(varint::readVarint64(&pos));
+    header.inner = {innerBegin, static_cast<size_t>(end - innerBegin)};
+    return header;
   }
 
-  // Reads the zigzag-varint value delta that follows the row offset.
-  static int64_t readValueDelta(std::string_view data, uint32_t dataOffset) {
-    const char* pos = data.data() + dataOffset;
-    return zigzag::zigzagDecode64(varint::readVarint64(&pos));
+  // Binds to the header of 'data', shared by the constructor and rebind.
+  void bind(std::string_view data) {
+    const auto header = parseHeader(data, this->dataOffset());
+    sliceOffset_ = header.sliceOffset;
+    valueDelta_ = header.valueDelta;
+    inner_ = header.inner;
+    checkValueDelta();
   }
 
-  // Returns the inner encoding, stored verbatim after the row offset and the
-  // value delta varint.
-  static std::string_view readInner(
-      std::string_view data,
-      uint32_t dataOffset) {
-    const char* pos = data.data() + dataOffset + sizeof(uint32_t);
-    // Skip past the value delta varint without decoding it again.
-    varint::skipVarint(&pos);
-    return {pos, static_cast<size_t>(data.data() + data.size() - pos)};
+  void checkValueDelta() const {
+    // A non-zero delta on a physical type where the shift cannot be applied
+    // must never appear on the wire. wrap() blocks it at write time; a mismatch
+    // here means the payload was corrupted or produced by a mismatched writer.
+    if constexpr (!kSupportsValueDelta) {
+      NIMBLE_CHECK_EQ(
+          valueDelta_,
+          0,
+          "SliceEncoding value delta requires a non-bool integer physical type.");
+    } else {
+      // Accept any delta whose static_cast<physicalType> preserves the intent:
+      // the domain spans from the signed min of the physical type (so negative
+      // deltas that wrap to the top of the unsigned physical range still round-
+      // trip) up to the unsigned max. A wire delta outside this range aliases
+      // silently at materialize() -- reject it so a mismatched writer surfaces
+      // as a hard error instead of a mangled shift. Skipped when the physical
+      // type is already 64 bits wide because valueDelta_ (int64_t) cannot
+      // overflow its own type.
+      if constexpr (sizeof(physicalType) < sizeof(int64_t)) {
+        using signedPhysicalType = std::make_signed_t<physicalType>;
+        NIMBLE_CHECK_GE(
+            valueDelta_,
+            static_cast<int64_t>(
+                std::numeric_limits<signedPhysicalType>::min()),
+            "SliceEncoding valueDelta does not fit in the physical type.");
+        NIMBLE_CHECK_LE(
+            valueDelta_,
+            static_cast<int64_t>(std::numeric_limits<physicalType>::max()),
+            "SliceEncoding valueDelta does not fit in the physical type.");
+      }
+    }
   }
 
-  const std::function<void*(uint32_t)> stringBufferFactory_;
-  const uint32_t sliceOffset_;
+  std::function<void*(uint32_t)> stringBufferFactory_;
+  uint32_t sliceOffset_{0};
   // Signed shift applied to every materialized value at decode time. Read
   // from the payload's zigzag varint after `sliceOffset_`. Held as int64_t so
   // negative deltas over any physical type width round-trip through wrap()
-  // without pre-truncation; the constructor validates that the stored delta
-  // fits the physical type before it is used. Always zero for physical types
-  // that cannot carry a shift (bool, non-integer).
-  const int64_t valueDelta_;
-  const std::string_view inner_;
-  // The only mutable member: reset() rebuilds the child rather than rewinding
-  // it, so this is reassigned on every reset().
+  // without pre-truncation; checkValueDelta() validates, at construction and
+  // on rebind, that the stored delta fits the physical type before it is used.
+  // Always zero for physical types that cannot carry a shift (bool,
+  // non-integer).
+  int64_t valueDelta_{0};
+  std::string_view inner_;
+  // reset() rebuilds the child rather than rewinding it, so this is
+  // reassigned on every reset().
   std::unique_ptr<Encoding> encoding_;
 };
 

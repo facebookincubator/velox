@@ -182,6 +182,7 @@ BaseVector::BaseVector(
       "Length must be smaller or equal to max(vector_size_t).");
 
   if (nulls_) {
+    VELOX_DCHECK_BUFFER_ALIGNED(nulls_, bool);
     int32_t bytes = byteSize<bool>(length_);
     VELOX_CHECK_GE(nulls_->capacity(), bytes);
     if (nulls_->size() < bytes) {
@@ -342,9 +343,7 @@ addConstant(vector_size_t size, vector_size_t index, VectorPtr vector) {
       auto constVector = vector->as<ConstantVector<T>>();
       if constexpr (!std::is_same_v<T, ComplexType>) {
         if (!vector->valueVector()) {
-          T value = constVector->valueAt(0);
-          return std::make_shared<ConstantVector<T>>(
-              pool, size, false, vector->type(), std::move(value));
+          return constVector->copy(pool, size);
         }
       }
 
@@ -651,6 +650,7 @@ void BaseVector::clearNulls(vector_size_t begin, vector_size_t end) {
 void BaseVector::setNulls(const BufferPtr& nulls) {
   if (nulls) {
     VELOX_DCHECK_GE(nulls->size(), bits::nbytes(length_));
+    VELOX_DCHECK_BUFFER_ALIGNED(nulls, bool);
     nulls_ = nulls;
     rawNulls_ = nulls->as<uint64_t>();
     nullCount_ = std::nullopt;
@@ -1369,7 +1369,9 @@ void BaseVector::flattenVector(VectorPtr& vector) {
 }
 
 void BaseVector::prepareForReuse(VectorPtr& vector, vector_size_t size) {
-  if (vector.use_count() != 1 || !reusableEncoding(vector->encoding())) {
+  if (vector.use_count() != 1 ||
+      !(reusableEncoding(vector->encoding()) ||
+        vector->encoding() == VectorEncoding::Simple::FLAT_MAP)) {
     vector = BaseVector::create(vector->type(), size, vector->pool());
     return;
   }
@@ -1487,26 +1489,10 @@ void BaseVector::transposeIndices(
     vector_size_t wrapSize,
     const vector_size_t* wrapIndices,
     vector_size_t* resultIndices) {
-#if XSIMD_WITH_AVX2
-
-  constexpr int32_t kBatch = xsimd::batch<int32_t>::size;
-  static_assert(kBatch == 8);
-  static_assert(sizeof(vector_size_t) == sizeof(int32_t));
-  int32_t i = 0;
-  for (; i + kBatch <= wrapSize; i += kBatch) {
-    auto indexBatch = xsimd::load_unaligned(wrapIndices + i);
-    simd::gather(baseIndices, indexBatch).store_unaligned(resultIndices + i);
-  }
-  if (i < wrapSize) {
-    auto indexBatch = xsimd::load_unaligned(wrapIndices + i);
-    auto mask = simd::leadingMask<int32_t>(wrapSize - i);
-    simd::maskGather(
-        xsimd::batch<int32_t>::broadcast(0), mask, baseIndices, indexBatch)
-        .store_unaligned(resultIndices + i);
-  }
-#else
-  VELOX_NYI();
-#endif
+  simd::transpose(
+      baseIndices,
+      folly::Range<const vector_size_t*>(wrapIndices, wrapSize),
+      resultIndices);
 }
 
 // static
@@ -1524,7 +1510,9 @@ void BaseVector::transposeIndicesWithNulls(
   static_assert(kBatch == 8);
   static_assert(sizeof(vector_size_t) == sizeof(int32_t));
   for (auto i = 0; i < wrapSize; i += kBatch) {
-    auto indexBatch = xsimd::load_unaligned(wrapIndices + i);
+    // Reads only the indices of a last, partial batch.
+    auto indexBatch = simd::loadGatherIndices<int32_t, vector_size_t>(
+        wrapIndices + i, std::min<int32_t>(kBatch, wrapSize - i));
     uint8_t wrapNullsByte =
         i + kBatch > wrapSize ? bits::lowMask(wrapSize - i) : 0xff;
     if (wrapNulls) {
@@ -1541,49 +1529,22 @@ void BaseVector::transposeIndicesWithNulls(
       wrapNullsByte &= baseNullBits;
     }
     reinterpret_cast<uint8_t*>(resultNulls)[i / 8] = wrapNullsByte;
-    simd::gather<int32_t>(baseIndices, indexBatch)
-        .store_unaligned(resultIndices + i);
+    const auto values = simd::gather<int32_t>(baseIndices, indexBatch);
+    if (i + kBatch > wrapSize) {
+      // Stores only the valid lanes: 'resultIndices' may have no capacity past
+      // them.
+      simd::storeLeading(
+          values,
+          simd::leadingMask<int32_t>(wrapSize - i),
+          wrapSize - i,
+          resultIndices + i);
+    } else {
+      values.store_unaligned(resultIndices + i);
+    }
   }
 #else
   VELOX_NYI();
 #endif
-}
-
-// static
-void BaseVector::transposeDictionaryValues(
-    vector_size_t wrapSize,
-    BufferPtr& wrapNulls,
-    BufferPtr& wrapIndices,
-    std::shared_ptr<BaseVector>& dictionaryValues) {
-  if (!wrapIndices->unique()) {
-    wrapIndices = AlignedBuffer::copy(dictionaryValues->pool(), wrapIndices);
-  }
-  auto* rawBaseNulls = dictionaryValues->rawNulls();
-  auto baseIndices = dictionaryValues->wrapInfo();
-  if (!rawBaseNulls && !wrapNulls) {
-    transposeIndices(
-        baseIndices->as<vector_size_t>(),
-        wrapSize,
-        wrapIndices->as<vector_size_t>(),
-        wrapIndices->asMutable<vector_size_t>());
-  } else {
-    BufferPtr newNulls;
-    if (!wrapNulls || !wrapNulls->unique()) {
-      newNulls = AlignedBuffer::allocate<bool>(
-          wrapSize, dictionaryValues->pool(), bits::kNull);
-    } else {
-      newNulls = wrapNulls;
-    }
-    transposeIndicesWithNulls(
-        baseIndices->as<vector_size_t>(),
-        rawBaseNulls,
-        wrapSize,
-        wrapIndices->as<vector_size_t>(),
-        wrapNulls ? wrapNulls->as<uint64_t>() : nullptr,
-        wrapIndices->asMutable<vector_size_t>(),
-        newNulls->asMutable<uint64_t>());
-  }
-  dictionaryValues = dictionaryValues->valueVector();
 }
 
 template <TypeKind Kind>

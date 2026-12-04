@@ -220,6 +220,16 @@ class Writer {
 
 using SplitVector = std::vector<std::shared_ptr<connector::ConnectorSplit>>;
 
+/// Returns a new split of the same file range as 'split', a
+/// HiveConnectorSplit. A query may preload its splits, which sets their data
+/// source, and a split with a data source cannot be added to another query.
+/// Tests that run several queries on the same splits give each query copies.
+std::shared_ptr<connector::ConnectorSplit> copySplit(
+    const std::shared_ptr<connector::ConnectorSplit>& split);
+
+/// Returns copySplit() of each of 'splits'.
+SplitVector copySplits(const SplitVector& splits);
+
 class Table {
  public:
   Table(const std::string name) : name_(name) {}

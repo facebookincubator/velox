@@ -45,17 +45,6 @@ class TestScopedAbortInjection {
   ~TestScopedAbortInjection();
 };
 
-std::pair<std::unique_ptr<TaskCursor>, std::vector<RowVectorPtr>> readCursor(
-    const CursorParameters& params,
-    std::function<void(TaskCursor*)> addSplits =
-        [](TaskCursor* taskCursor) {
-          if (taskCursor->noMoreSplits()) {
-            return;
-          }
-          taskCursor->setNoMoreSplits();
-        },
-    uint64_t maxWaitMicros = 5'000'000);
-
 /// Runs the query of 'cursor', passing each output batch to 'onBatch' as it
 /// arrives. The batches borrow memory from 'cursor', so any batch 'onBatch'
 /// keeps must be released before 'cursor' is destroyed, including when this
@@ -66,8 +55,45 @@ void readCursorAsync(
     uint64_t maxWaitMicros,
     const std::function<void(const RowVectorPtr&)>& onBatch);
 
+/// Runs 'mapPlan' and 'flatMapPlan', the same plan over map and flat map
+/// inputs, with the other settings of 'params'. Checks that their results are
+/// equal row for row, and that columns 'flatMapChannels' of every batch of
+/// 'flatMapPlan' are flat maps, as the plan produced them rather than copies.
+/// Returns the task of 'flatMapPlan'.
+std::shared_ptr<Task> assertFlatMapResults(
+    CursorParameters params,
+    const core::PlanNodePtr& mapPlan,
+    const core::PlanNodePtr& flatMapPlan,
+    const std::vector<column_index_t>& flatMapChannels);
+
 #ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
 // TODO: Remove once Prestissimo migrates.
+/// Legacy query runner. Use AssertQueryBuilder instead.
+inline std::pair<std::unique_ptr<TaskCursor>, std::vector<RowVectorPtr>>
+readCursor(
+    const CursorParameters& params,
+    std::function<void(TaskCursor*)> addSplits =
+        [](TaskCursor* taskCursor) {
+          if (taskCursor->noMoreSplits()) {
+            return;
+          }
+          taskCursor->setNoMoreSplits();
+        },
+    uint64_t maxWaitMicros = 5'000'000) {
+  auto cursor = TaskCursor::create(params);
+  // Declared after 'cursor' so that it is destroyed first, also on exception.
+  std::vector<RowVectorPtr> result;
+  readCursorAsync(
+      *cursor,
+      [addSplitsVoid = std::move(addSplits)](TaskCursor* cursor) {
+        addSplitsVoid(cursor);
+        return ContinueFuture::makeEmpty();
+      },
+      maxWaitMicros,
+      [&](const RowVectorPtr& vector) { result.push_back(vector); });
+  return {std::move(cursor), std::move(result)};
+}
+
 /// Legacy forms of TaskMonitor methods.
 inline bool waitForTaskCompletion(
     exec::Task* task,

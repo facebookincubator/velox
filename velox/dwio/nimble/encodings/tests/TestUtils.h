@@ -32,6 +32,7 @@
 #include "velox/dwio/nimble/encodings/FsstEncoding.h"
 #include "velox/dwio/nimble/encodings/HuffmanEncoding.h"
 #include "velox/dwio/nimble/encodings/MainlyConstantEncoding.h"
+#include "velox/dwio/nimble/encodings/MainlyIntegerEncoding.h"
 #include "velox/dwio/nimble/encodings/NullableEncoding.h"
 #include "velox/dwio/nimble/encodings/PFOREncoding.h"
 #include "velox/dwio/nimble/encodings/PartitionedEliasFanoEncoding.h"
@@ -146,6 +147,12 @@ struct EncodingTypeTraits<nimble::FsstEncoding> {
       nimble::EncodingType::Fsst;
 };
 
+template <>
+struct EncodingTypeTraits<nimble::MainlyIntegerEncoding> {
+  static constexpr inline nimble::EncodingType encodingType =
+      nimble::EncodingType::MainlyInteger;
+};
+
 template <typename T>
 struct EncodingTypeTraits<nimble::HuffmanEncoding<T>> {
   static constexpr inline nimble::EncodingType encodingType =
@@ -240,6 +247,12 @@ class Encoder {
             .compressionType = nimble::CompressionType::Zstd};
         information.parameters.zstd.compressionLevel = 3;
         return information;
+      }
+
+      if (compressionType_ == CompressionType::OpenZL) {
+        // OpenZL reads the payload's data type, so FixedBitWidth chunks can
+        // take typed lanes (Encoding::Options::fixedBitWidthTypedLanes).
+        return {.compressionType = CompressionType::OpenZL};
       }
 
 #ifdef DISABLE_META_INTERNAL_COMPRESSOR

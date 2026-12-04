@@ -43,6 +43,12 @@ void registerCompareFunctions(const std::string& prefix) {
       leastSignatures(),
       makeLeast,
       exec::VectorFunctionMetadataBuilder().defaultNullBehavior(false).build());
+  registerFunction<
+      ComplexTypeLeastFunction,
+      Orderable<T1>,
+      Orderable<T1>,
+      Orderable<T1>,
+      Variadic<Orderable<T1>>>({prefix + "least"});
   exec::registerStatefulVectorFunction(
       prefix + "greaterthanorequal",
       comparisonSignatures(),
@@ -60,6 +66,12 @@ void registerCompareFunctions(const std::string& prefix) {
       greatestSignatures(),
       makeGreatest,
       exec::VectorFunctionMetadataBuilder().defaultNullBehavior(false).build());
+  registerFunction<
+      ComplexTypeGreatestFunction,
+      Orderable<T1>,
+      Orderable<T1>,
+      Orderable<T1>,
+      Variadic<Orderable<T1>>>({prefix + "greatest"});
   registerFunction<BetweenFunction, bool, int8_t, int8_t, int8_t>(
       {prefix + "between"});
   registerFunction<BetweenFunction, bool, int16_t, int16_t, int16_t>(

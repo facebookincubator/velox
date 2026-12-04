@@ -18,8 +18,10 @@
 
 #include <gtest/gtest.h>
 
+#include <string>
 #include <vector>
 
+#include "velox/common/Casts.h"
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Buffer.h"
@@ -27,6 +29,7 @@
 #include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/common/Zigzag.h"
+#include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/ConstantEncoding.h"
 #include "velox/dwio/nimble/encodings/DictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/EliasFanoEncoding.h"
@@ -930,14 +933,16 @@ TEST_F(SliceEncodingTest, deltaAppliesOverSharedDictionaryInner) {
       nimble::test::createSharedDictionaryAlphabet<int32_t>(
           alphabetValues, std::span<const nimble::EncodingType>{}, pool_.get());
 
+  const nimble::ManualEncodingSelectionPolicyFactory factory{
+      {{nimble::EncodingType::FixedBitWidth, 1.0}}, std::nullopt};
+  // Every row is in the dictionary, so the encoding stores none of the values.
+  const std::vector<int32_t> values(indices.size());
   const auto encodedSharedDict =
       nimble::SharedDictionaryEncoding<int32_t>::encode(
-          indices,
-          [](nimble::DataType dataType) {
-            nimble::ManualEncodingSelectionPolicyFactory factory{
-                {{nimble::EncodingType::FixedBitWidth, 1.0}}, std::nullopt};
-            return factory.createPolicy(dataType);
-          },
+          velox::checkedPointerCast<nimble::EncodingSelectionPolicy<int32_t>>(
+              factory.createPolicy(nimble::DataType::Int32)),
+          nimble::SharedDictionaryEncodingInput{.indices = indices},
+          values,
           *buffer_,
           options);
 
@@ -1023,6 +1028,33 @@ TEST_F(SliceEncodingTest, rejectDeltaOutOfPhysicalTypeRangeOnRead) {
       encoded, /*offset=*/0, /*length=*/4, *buffer_, /*valueDelta=*/500, {});
 
   EXPECT_THROW(createEncoding(wrapped), nimble::NimbleInternalError);
+}
+
+TEST_F(SliceEncodingTest, rejectsTruncatedHeader) {
+  const auto values = makeVector<int32_t>({10, 11, 12, 13});
+  const auto inner =
+      nimble::test::Encoder<nimble::TrivialEncoding<int32_t>>::encode(
+          *buffer_, values);
+  const std::string wrapped{nimble::SliceEncoding<int32_t>::wrap(
+      inner, /*offset=*/1, /*length=*/2, *buffer_)};
+  constexpr uint32_t kRowOffsetIndex{nimble::EncodingPrefix::kFixedPrefixSize};
+  constexpr uint32_t kValueDeltaIndex{kRowOffsetIndex + sizeof(uint32_t)};
+
+  // Cuts the row offset.
+  {
+    const auto truncated = wrapped.substr(0, kRowOffsetIndex + 2);
+    NIMBLE_ASSERT_FILE_THROW(
+        createEncoding(truncated), "Truncated Slice row offset.");
+  }
+
+  // Ends the value delta with a continuation byte.
+  {
+    auto truncated = wrapped.substr(0, kValueDeltaIndex + 1);
+    truncated[kValueDeltaIndex] = static_cast<char>(0x80);
+    NIMBLE_ASSERT_FILE_THROW(
+        createEncoding(truncated),
+        "Varint skip runs past the end of the encoding.");
+  }
 }
 
 // --- Value delta push-down ------------------------------------------------

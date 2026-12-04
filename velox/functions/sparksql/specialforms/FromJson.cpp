@@ -40,7 +40,7 @@
 #include "velox/functions/prestosql/json/JsonStringUtil.h"
 #include "velox/functions/prestosql/json/SIMDJsonUtil.h"
 #include "velox/functions/sparksql/GetJsonObject.h"
-#include "velox/functions/sparksql/specialforms/JavaFloatingDecimal.h"
+#include "velox/functions/sparksql/JavaFloatingDecimal.h"
 #include "velox/type/DecimalUtil.h"
 #include "velox/type/TimestampConversion.h"
 
@@ -2026,11 +2026,6 @@ exec::ExprPtr FromJsonCallToSpecialForm::constructSpecialForm(
   }
 
   return std::make_shared<exec::Expr>(
-      type,
-      std::move(args),
-      func,
-      exec::VectorFunctionMetadata{},
-      kFromJson,
-      trackCpuUsage);
+      type, std::move(args), func, metadata(), kFromJson, trackCpuUsage);
 }
 } // namespace facebook::velox::functions::sparksql

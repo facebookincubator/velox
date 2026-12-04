@@ -37,9 +37,13 @@ Array Functions
 
 .. spark:function:: array_contains(array(E), value) -> boolean
 
-    Returns true if the array contains the value. ::
+    Returns true if the array contains the value. Returns NULL if the array or the value is NULL,
+    or if no element matches and the array has a NULL element. Returns false otherwise.
+    NULL values nested in elements of complex types are compared as values, i.e. NULL equals NULL. ::
 
         SELECT array_contains(array(1, 2, 3), 2); -- true
+        SELECT array_contains(array(1, NULL, 3), 2); -- NULL
+        SELECT array_contains(array(array(1, NULL)), array(1, NULL)); -- true
 
 .. spark:function:: array_distinct(array(E)) -> array(E)
 
@@ -148,13 +152,15 @@ Array Functions
 
     Remove all elements that equal ``element`` from array ``x``. Returns NULL as result if ``element`` is NULL.
     If array ``x`` is empty array, returns empty array. If all elements in array ``x`` are NULL but ``element`` is not NULL,
-    returns array ``x``. ::
+    returns array ``x``.
+    NULL values nested in elements of complex types are compared as values, i.e. NULL equals NULL. ::
 
         SELECT array_remove(array(1, 2, 3), 3); -- [1, 2]
         SELECT array_remove(array(2, 1, NULL), 1); -- [2, NULL]
         SELECT array_remove(array(1, 2, NULL), NULL); -- NULL
         SELECT array_remove(array(), 1); -- []
         SELECT array_remove(array(NULL, NULL), -1); -- [NULL, NULL]
+        SELECT array_remove(array(array(1, NULL), array(1, 2)), array(1, NULL)); -- [[1, 2]]
 
 .. spark:function:: array_repeat(element, count) -> array(E)
 
@@ -277,10 +283,26 @@ Array Functions
         SELECT get(array(1, 2, 3), NULL); -- NULL
         SELECT get(array(1, 2, NULL), 2); -- NULL
 
+.. spark:function:: get_array_item(array(E), index) -> E
+
+    Returns an element of the array at the specified 0-based ``index``.
+    ``index`` must be of an integral type. Corresponds to Spark's
+    ``array[index]``: when ``index`` is negative or points outside of the array
+    boundaries, returns NULL, or throws an error if Spark ANSI mode is enabled
+    (``spark.ansi_enabled``). Spark's ``get(array, index)`` never throws and
+    corresponds to :spark:func:`get`. ::
+
+        SELECT get_array_item(array(1, 2, 3), 0); -- 1
+        SELECT get_array_item(array(1, 2, 3), 3); -- NULL, or error in ANSI mode
+        SELECT get_array_item(array(1, 2, 3), -1); -- NULL, or error in ANSI mode
+        SELECT get_array_item(array(1, 2, 3), NULL); -- NULL
+        SELECT get_array_item(array(1, 2, NULL), 2); -- NULL
+
 .. spark:function:: in(value, array(E)) -> boolean
 
     Returns true if value matches at least one of the elements of the array.
-    Supports BOOLEAN, REAL, DOUBLE, BIGINT, VARCHAR, TIMESTAMP, DATE, DECIMAL input types.
+    Supports BOOLEAN, REAL, DOUBLE, BIGINT, VARCHAR, TIMESTAMP, TIMESTAMP_UTC, DATE,
+    DECIMAL input types.
 
 .. spark:function:: sequence(start, stop) -> array(T)
                     sequence(start, stop, step) -> array(T)

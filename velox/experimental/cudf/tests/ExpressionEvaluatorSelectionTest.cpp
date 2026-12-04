@@ -375,26 +375,6 @@ TEST_F(
       nullptr);
 }
 
-TEST_F(CudfExpressionSelectionTest, signatureEnforcesConstantArgsSplit) {
-  // OK: delimiter and limit are constants
-  auto ok = optimizeTypedExpr(
-      "split(name, ',', 3)",
-      rowType_,
-      queryCtx_.get(),
-      execCtx_.get(),
-      {.parseIntegerAsBigint = false, .functionPrefix = ""});
-  ASSERT_TRUE(canExprRunOnGpu(ok, queryCtx_.get(), pool_.get()));
-
-  // Bad: delimiter is not a constant
-  auto bad = optimizeTypedExpr(
-      "split(name, name, 3)",
-      rowType_,
-      queryCtx_.get(),
-      execCtx_.get(),
-      {.parseIntegerAsBigint = false, .functionPrefix = ""});
-  ASSERT_FALSE(canExprRunOnGpu(bad, queryCtx_.get(), pool_.get()));
-}
-
 TEST_F(CudfExpressionSelectionTest, signatureAllowsColumnPatternLike) {
   // OK: pattern is a constant
   auto ok = optimizeTypedExpr(

@@ -241,7 +241,7 @@ void UcxPartitionedOutput::flushPending() {
       }
 
       cudf::detail::join_streams(inputStreams, stream);
-      mergedTable = cudf::concatenate(views, stream, get_temp_mr());
+      mergedTable = cudf::concatenate(views, stream, tempMrs());
 
       orderCudfVectorDeallocationsAfterStream(pendingInputs_, stream);
 
@@ -502,7 +502,7 @@ void UcxPartitionedOutput::replicateNullsAndAnyThenPartition(
   auto replicateMask = cudf::is_null(
       tableView.column(static_cast<cudf::size_type>(*firstNullableKey)),
       stream,
-      mr);
+      withTempMr(mr));
   for (auto key = std::next(firstNullableKey);
        key != partitionKeyIndices_.end();
        ++key) {
@@ -512,14 +512,14 @@ void UcxPartitionedOutput::replicateNullsAndAnyThenPartition(
     if (keyColumn.null_count() == 0) {
       continue;
     }
-    auto keyIsNull = cudf::is_null(keyColumn, stream, mr);
+    auto keyIsNull = cudf::is_null(keyColumn, stream, withTempMr(mr));
     replicateMask = cudf::binary_operation(
         replicateMask->view(),
         keyIsNull->view(),
         cudf::binary_operator::LOGICAL_OR,
         cudf::data_type{cudf::type_id::BOOL8},
         stream,
-        mr);
+        withTempMr(mr));
   }
 
   // The arbitrary row rides along in the same mask, so it is replicated exactly
@@ -527,7 +527,7 @@ void UcxPartitionedOutput::replicateNullsAndAnyThenPartition(
   if (needsArbitraryRow) {
     auto maskView = replicateMask->mutable_view();
     const auto trueScalar =
-        cudf::numeric_scalar<bool>(true, true, stream, get_temp_mr());
+        cudf::numeric_scalar<bool>(true, true, stream, tempMrs());
     cudf::fill_in_place(
         maskView, 0, 1, trueScalar, stream, cudf::memory_resources{mr, mr});
   }
@@ -535,10 +535,10 @@ void UcxPartitionedOutput::replicateNullsAndAnyThenPartition(
   // apply_retention_mask keeps the true rows and apply_deletion_mask keeps the
   // false ones, so the two results are an exact partition of the input: no row
   // is both replicated and routed, and none is dropped.
-  const auto replicatedRows =
-      cudf::apply_retention_mask(tableView, replicateMask->view(), stream, mr);
-  const auto routedRows =
-      cudf::apply_deletion_mask(tableView, replicateMask->view(), stream, mr);
+  const auto replicatedRows = cudf::apply_retention_mask(
+      tableView, replicateMask->view(), stream, withTempMr(mr));
+  const auto routedRows = cudf::apply_deletion_mask(
+      tableView, replicateMask->view(), stream, withTempMr(mr));
 
   packAndEnqueueToAllDestinations(replicatedRows->view(), stream);
   replicatedAnyRow_ = true;
@@ -598,7 +598,7 @@ void UcxPartitionedOutput::hashPartition(
       cudf::hash_id::HASH_MURMUR3,
       cudf::DEFAULT_HASH_SEED,
       stream,
-      get_temp_mr());
+      tempMrs());
 
   VELOX_CHECK_EQ(partitionOffsets.size(), numPartitions_ + 1);
   VELOX_CHECK_EQ(partitionOffsets[0], 0);

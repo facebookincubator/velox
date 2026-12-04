@@ -107,6 +107,38 @@ class ManualPacingClock {
   folly::ManualTimekeeper timekeeper_;
 };
 
+// A pacing clock that can also jump forward right after one read, as the steady
+// clock moves on between two reads within one limiter call.
+class JumpingPacingClock {
+ public:
+  std::chrono::steady_clock::time_point now() {
+    const auto current = now_;
+    now_ += jumpAfterNextRead_;
+    jumpAfterNextRead_ = {};
+    return current;
+  }
+
+  folly::Timekeeper* timekeeper() {
+    return &timekeeper_;
+  }
+
+  void advance(std::chrono::milliseconds duration) {
+    now_ += duration;
+    timekeeper_.advance(duration);
+  }
+
+  // Moves time forward by 'jump' just after the next read, without firing
+  // timers.
+  void jumpAfterNextRead(std::chrono::milliseconds jump) {
+    jumpAfterNextRead_ = jump;
+  }
+
+ private:
+  std::chrono::steady_clock::time_point now_{};
+  std::chrono::steady_clock::duration jumpAfterNextRead_{};
+  folly::ManualTimekeeper timekeeper_;
+};
+
 class ThrowingTimekeeper final : public folly::Timekeeper {
  public:
   [[noreturn]] folly::SemiFuture<folly::Unit> after(
@@ -148,9 +180,10 @@ class FailOncePacingClock final : public folly::Timekeeper {
   bool firstTimerScheduled_{false};
 };
 
+template <typename PacingClock>
 std::shared_ptr<RPCRateLimiter> makePacingLimiter(
     std::string admissionKey,
-    ManualPacingClock& clock) {
+    PacingClock& clock) {
   return std::make_shared<RPCRateLimiter>(
       std::move(admissionKey),
       [&clock] { return clock.now(); },
@@ -825,7 +858,7 @@ TEST_F(RPCRateLimiterTest, flowControlPolicyNamesParseCaseInsensitively) {
   for (const auto& [name, policy] : policies) {
     SCOPED_TRACE(name);
     EXPECT_EQ(parseRPCFlowControlPolicy(name), policy);
-    EXPECT_EQ(rpcFlowControlPolicyName(policy), name);
+    EXPECT_EQ(RPCFlowControlPolicyName::toName(policy), name);
   }
   EXPECT_EQ(static_cast<int>(RPCFlowControlPolicy::kWindowAimd), 0);
   EXPECT_EQ(static_cast<int>(RPCFlowControlPolicy::kCapacityProbing), 1);
@@ -1031,6 +1064,23 @@ TEST_F(RPCRateLimiterTest, backpressureReliefOnRelease) {
   token1 = RPCRateLimiter::Token();
   EXPECT_TRUE(admission.wait.isReady());
   EXPECT_EQ(limiterFor(backend).stats().pending, 0);
+}
+
+TEST_F(RPCRateLimiterTest, statsCountParkedCallers) {
+  const std::string backend = "test.backend";
+  setCeiling(backend, 1);
+  EXPECT_EQ(limiterFor(backend).stats().waiting, 0);
+
+  auto token = limiterFor(backend).acquire();
+  auto first = limiterFor(backend).admitOrWait();
+  auto second = limiterFor(backend).admitOrWait();
+  ASSERT_FALSE(first.admitted);
+  ASSERT_FALSE(second.admitted);
+  EXPECT_EQ(limiterFor(backend).stats().waiting, 2);
+
+  // A release wakes the parked callers, which then retry admission.
+  token = RPCRateLimiter::Token();
+  EXPECT_EQ(limiterFor(backend).stats().waiting, 0);
 }
 
 TEST_F(RPCRateLimiterTest, integerWaitersRetryAdmissionOnRelease) {
@@ -1381,13 +1431,49 @@ TEST_F(RPCRateLimiterTest, adaptiveFlooredAtMinLimit) {
   EXPECT_EQ(limiterFor(backend).stats().capacity, 4);
 }
 
+TEST_F(RPCRateLimiterTest, statsReportTheFloorTheLimiterEnforces) {
+  const auto floorMilli = [](const RPCRateLimiter::Config& config) {
+    auto limiter = std::make_shared<RPCRateLimiter>("test.floor-stat");
+    limiter->configure(config);
+    return limiter->stats().floorMilli;
+  };
+  EXPECT_EQ(
+      floorMilli(
+          {.adaptive = true,
+           .ceiling = 200,
+           .floor = 4,
+           .maxProbeInterval = std::chrono::milliseconds{0}}),
+      4'000);
+  // The probe floor raises a lower configured floor: a 1 s service horizon
+  // over a 1 s probe interval, capped at half a unit.
+  EXPECT_EQ(
+      floorMilli(
+          {.adaptive = true,
+           .ceiling = 200,
+           .floor = 0.01,
+           .maxProbeInterval = std::chrono::milliseconds{1'000}}),
+      500);
+  // CAPACITY_PROBING ignores the configured floor.
+  EXPECT_EQ(
+      floorMilli(
+          {.adaptive = true,
+           .ceiling = 200,
+           .floor = 50,
+           .maxProbeInterval = std::chrono::milliseconds{0},
+           .flowControlPolicy = RPCFlowControlPolicy::kCapacityProbing}),
+      1);
+  // No floor applies when it reaches the ceiling or the limiter is fixed.
+  EXPECT_EQ(floorMilli({.adaptive = true, .ceiling = 4, .floor = 50}), 0);
+  EXPECT_EQ(floorMilli({.adaptive = false, .ceiling = 200, .floor = 4}), 0);
+}
+
 TEST_F(RPCRateLimiterTest, capacityProbingDoublesUntilFirstOverload) {
   for (const auto& [policy, expected] :
        std::vector<std::pair<RPCFlowControlPolicy, int64_t>>{
            {RPCFlowControlPolicy::kWindowAimd, 200},
            {RPCFlowControlPolicy::kCapacityProbing, 400},
        }) {
-    SCOPED_TRACE(rpcFlowControlPolicyName(policy));
+    SCOPED_TRACE(RPCFlowControlPolicyName::toName(policy));
     auto limiter = makeAdaptiveLimiter("test.doubling", policy);
     const auto inFlight = acquire(*limiter, 200);
     limiter->onOutcome(RPCRateLimiter::Outcome::kSuccess, 200);
@@ -1401,7 +1487,7 @@ TEST_F(RPCRateLimiterTest, capacityProbingGrowsOnlyWhileTheWindowIsInUse) {
            {RPCFlowControlPolicy::kWindowAimd, 201},
            {RPCFlowControlPolicy::kCapacityProbing, 300},
        }) {
-    SCOPED_TRACE(rpcFlowControlPolicyName(policy));
+    SCOPED_TRACE(RPCFlowControlPolicyName::toName(policy));
     // Doubling stops at twice the 150 calls in flight.
     auto limiter = makeAdaptiveLimiter("test.in-use", policy);
     const auto inFlight = acquire(*limiter, 150);
@@ -1413,7 +1499,7 @@ TEST_F(RPCRateLimiterTest, capacityProbingGrowsOnlyWhileTheWindowIsInUse) {
            {RPCFlowControlPolicy::kWindowAimd, 458},
            {RPCFlowControlPolicy::kCapacityProbing, 300},
        }) {
-    SCOPED_TRACE(rpcFlowControlPolicyName(policy));
+    SCOPED_TRACE(RPCFlowControlPolicyName::toName(policy));
     // So does growth after a quota rejection: twice the 150 calls of the
     // round before.
     auto limiter = makeAdaptiveLimiter("test.in-use-after-quota", policy);
@@ -1481,7 +1567,7 @@ TEST_F(
            {RPCFlowControlPolicy::kWindowAimd, 100},
            {RPCFlowControlPolicy::kCapacityProbing, 79},
        }) {
-    SCOPED_TRACE(rpcFlowControlPolicyName(policy));
+    SCOPED_TRACE(RPCFlowControlPolicyName::toName(policy));
     // The backend held 99 of the 100 calls in flight.
     auto limiter = makeAdaptiveLimiter("test.capacity-cut", policy);
     rejectOneOf(*limiter, 100, /*capacityRejection=*/true);
@@ -1527,7 +1613,7 @@ TEST_F(RPCRateLimiterTest, capacityProbingQuotaRejectionCutsAsWindowAimd) {
   for (const auto policy :
        {RPCFlowControlPolicy::kWindowAimd,
         RPCFlowControlPolicy::kCapacityProbing}) {
-    SCOPED_TRACE(rpcFlowControlPolicyName(policy));
+    SCOPED_TRACE(RPCFlowControlPolicyName::toName(policy));
     auto limiter = makeAdaptiveLimiter("test.quota-cut", policy);
     std::vector<int64_t> capacities;
     for (int32_t i = 0; i < 3; ++i) {
@@ -1548,7 +1634,7 @@ TEST_F(RPCRateLimiterTest, laterCapacityRejectionsOfARoundRefineItsCut) {
            {RPCFlowControlPolicy::kWindowAimd, 100},
            {RPCFlowControlPolicy::kCapacityProbing, 80},
        }) {
-    SCOPED_TRACE(rpcFlowControlPolicyName(policy));
+    SCOPED_TRACE(RPCFlowControlPolicyName::toName(policy));
     auto limiter = makeAdaptiveLimiter("test.capacity-refine", policy);
     auto tokens = acquire(*limiter, 200);
     ASSERT_EQ(tokens.size(), 200);
@@ -1837,6 +1923,50 @@ TEST_F(RPCRateLimiterTest, simultaneousPacingWakeupsGrantOneUnit) {
   EXPECT_EQ(firstGrant.size(), 1);
   EXPECT_TRUE(secondGrant.empty());
   EXPECT_EQ(limiter->stats().peakPending, 1);
+}
+
+// A paced caller that arrives early enrols to wait. If its admission time
+// passes before its wake-up timer is armed, it must still be woken.
+TEST_F(RPCRateLimiterTest, pacedWaiterWakesWhenItsTimePassesWhileEnrolling) {
+  JumpingPacingClock clock;
+  auto limiter = makePacingLimiter("test.paced.enrol-race", clock);
+  enableFractionalLimit(*limiter, 0.25);
+  limiter->onOutcome(RPCRateLimiter::Outcome::kOverload, 0);
+  limiter->onOutcome(RPCRateLimiter::Outcome::kOverload, 0);
+
+  // The next admission is at 2 s. The caller is 1 ms early when it checks.
+  clock.advance(1'999ms);
+  clock.jumpAfterNextRead(1ms);
+  auto wait = limiter->admitOrWait();
+  ASSERT_FALSE(wait.admitted);
+
+  clock.advance(1ms);
+  EXPECT_TRUE(wait.wait.isReady());
+}
+
+// The last paced call returns early and wakes no one. If the next admission
+// time passes before the waiters' wake-up timer is armed, they must still be
+// woken.
+TEST_F(RPCRateLimiterTest, pacedWaiterWakesWhenItsTimePassesDuringRelease) {
+  JumpingPacingClock clock;
+  auto limiter = makePacingLimiter("test.paced.release-race", clock);
+  enableFractionalLimit(*limiter, 0.25);
+  limiter->onOutcome(RPCRateLimiter::Outcome::kOverload, 0);
+  limiter->onOutcome(RPCRateLimiter::Outcome::kOverload, 0);
+  clock.advance(2s);
+  auto grant = limiter->tryAcquireUpTo(1);
+  ASSERT_EQ(grant.size(), 1);
+  auto wait = limiter->admitOrWait();
+  ASSERT_FALSE(wait.admitted);
+
+  // The next admission is at 4 s. The call returns 1 ms before it.
+  clock.advance(1'999ms);
+  clock.jumpAfterNextRead(1ms);
+  grant.clear();
+  EXPECT_FALSE(wait.wait.isReady());
+
+  clock.advance(1ms);
+  EXPECT_TRUE(wait.wait.isReady());
 }
 
 TEST_F(RPCRateLimiterTest, losingPacedWaiterRearmsOnWinnerRelease) {

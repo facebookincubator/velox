@@ -14,116 +14,127 @@
  * limitations under the License.
  */
 
+#include <algorithm>
+#include <string_view>
+#include <vector>
+
+#include <fmt/ranges.h>
+
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 namespace facebook::velox::functions::sparksql::test {
 namespace {
 
-class LeastTest : public SparkFunctionBaseTest {
+using facebook::velox::test::assertEqualVectors;
+
+class LeastGreatestTest : public SparkFunctionBaseTest {
  protected:
-  template <typename T>
-  std::optional<T> least(
-      std::optional<T> arg0,
-      std::optional<T> arg1,
-      std::optional<T> arg2,
-      const TypePtr& type = CppToType<T>::create()) {
+  // Returns 'function' (least or greatest) of 'args', which have 'type'.
+  template <typename T, typename... TArgs>
+  std::optional<T>
+  call(std::string_view function, const TypePtr& type, TArgs... args) {
+    auto input = makeRowVector({makeNullableFlatVector<T>(
+        std::vector<std::optional<T>>{std::optional<T>(args)}, type)...});
     return evaluateOnce<T>(
-        "least(c0, c1, c2)", {type, type, type}, arg0, arg1, arg2);
+        fmt::format(
+            "{}({})", function, fmt::join(input->rowType()->names(), ", ")),
+        input);
   }
 
-  template <typename T>
-  std::optional<T> least(
-      std::optional<T> arg0,
-      std::optional<T> arg1,
-      std::optional<T> arg2,
-      std::optional<T> arg3,
-      const TypePtr& type = CppToType<T>::create()) {
-    return evaluateOnce<T>(
-        "least(c0, c1, c2, c3)",
-        {type, type, type, type},
-        arg0,
-        arg1,
-        arg2,
-        arg3);
+  template <typename T, typename... TArgs>
+  std::optional<T> least(TArgs... args) {
+    return call<T>("least", CppToType<T>::create(), args...);
   }
 
+  template <typename T, typename... TArgs>
+  std::optional<T> greatest(TArgs... args) {
+    return call<T>("greatest", CppToType<T>::create(), args...);
+  }
+
+  // A value of column 'column' at 'row'. The columns' order differs from row
+  // to row, so both functions pick values from every column.
+  template <typename T>
+  static T columnValue(int32_t column, vector_size_t row) {
+    return T(((row + 7 * column) * 13) % 17);
+  }
+
+  // Checks both functions over three columns of 'type', in several argument
+  // orders. Column 0 is null in two rows out of three, column 1 in one.
   template <typename T>
   void flat(const TypePtr& type = CppToType<T>::create()) {
-    vector_size_t size = 20;
+    constexpr vector_size_t kSize = 20;
+    auto data = makeRowVector({
+        makeFlatVector<T>(
+            kSize,
+            [](vector_size_t row) { return columnValue<T>(0, row); },
+            [](vector_size_t row) { return row % 3 != 0; },
+            type),
+        makeFlatVector<T>(
+            kSize,
+            [](vector_size_t row) { return columnValue<T>(1, row); },
+            nullEvery(3, 2),
+            type),
+        makeFlatVector<T>(
+            kSize,
+            [](vector_size_t row) { return columnValue<T>(2, row); },
+            nullptr,
+            type),
+    });
 
-    // {0, null, null, 3, null, null, 6, null, null, ...}.
-    auto first = makeFlatVector<T>(
-        size,
-        [](vector_size_t row) { return row; },
-        [](vector_size_t row) { return row % 3 != 0; },
-        type);
-
-    // {0, 10, null, 30, 40, null, 60, 70, null, ...}.
-    auto second = makeFlatVector<T>(
-        size,
-        [](vector_size_t row) { return row * 10; },
-        nullEvery(3, 2),
-        type);
-
-    // {0, 100, 200, 300, 400, 500, 600, 700, 800, ...}.
-    auto third = makeFlatVector<T>(
-        size, [](vector_size_t row) { return row * 100; }, nullptr, type);
-
-    auto data = makeRowVector({first, second, third});
-
-    // Expect {0, 10, 200, 3, 40, 500, 6, 70, 800, ...}.
-    auto expected = [](vector_size_t row) {
-      return std::min<T>(
-          {row % 3 == 0 ? T(row) : std::numeric_limits<T>::max(),
-           row % 3 == 2 ? std::numeric_limits<T>::max() : T(10 * row),
-           T(100 * row)});
-    };
-
-    auto result = evaluate<FlatVector<T>>("least(c0, c1, c2)", data);
-    for (vector_size_t i = 0; i < size; i++) {
-      EXPECT_EQ(result->valueAt(i), expected(i)) << "at " << i;
-    }
-
-    result = evaluate<FlatVector<T>>("least(c2, c1, c0)", data);
-    for (vector_size_t i = 0; i < size; i++) {
-      EXPECT_EQ(result->valueAt(i), expected(i)) << "at " << i;
-    }
-
-    result = evaluate<FlatVector<T>>("least(c1, c0, c2)", data);
-    for (vector_size_t i = 0; i < size; i++) {
-      EXPECT_EQ(result->valueAt(i), expected(i)) << "at " << i;
+    for (const std::string_view function : {"least", "greatest"}) {
+      for (const std::string_view arguments :
+           {"c0, c1, c2", "c2, c1, c0", "c1, c0, c2"}) {
+        SCOPED_TRACE(fmt::format("{}({})", function, arguments));
+        auto result = evaluate<FlatVector<T>>(
+            fmt::format("{}({})", function, arguments), data);
+        for (vector_size_t row = 0; row < kSize; ++row) {
+          std::vector<T> values{columnValue<T>(2, row)};
+          if (row % 3 == 0) {
+            values.push_back(columnValue<T>(0, row));
+          }
+          if (row % 3 != 2) {
+            values.push_back(columnValue<T>(1, row));
+          }
+          EXPECT_EQ(
+              result->valueAt(row),
+              function == "least" ? std::ranges::min(values)
+                                  : std::ranges::max(values))
+              << "at " << row;
+        }
+      }
     }
   }
 
+  // Checks both functions over a column of 'type', null in two rows out of
+  // three, and the constant 9.
   template <typename T>
   void constant(const TypePtr& type = CppToType<T>::create()) {
-    vector_size_t size = 20;
+    constexpr vector_size_t kSize = 20;
+    auto data = makeRowVector({
+        makeFlatVector<T>(
+            kSize,
+            [](vector_size_t row) { return columnValue<T>(0, row); },
+            [](vector_size_t row) { return row % 3 != 0; },
+            type),
+        makeConstant<T>(T(9), kSize, type),
+    });
 
-    // {0, null, null, 3, null, null, 6, null, null, ...}.
-    auto first = makeFlatVector<T>(
-        size,
-        [](vector_size_t row) { return row; },
-        [](vector_size_t row) { return row % 3 != 0; },
-        type);
-
-    // {9, 9, 9, ...}.
-    auto second = makeConstant<T>(9, size, type);
-
-    auto data = makeRowVector({first, second});
-
-    // Expect {0, 9, 9, 3, 9, 9, 6, 9, 9, ...}.
-    auto expected = [](vector_size_t row) {
-      return std::min<T>(9, row % 3 == 0 ? row : std::numeric_limits<T>::max());
-    };
-
-    auto result = evaluate<FlatVector<T>>("least(c0, c1)", data);
-    for (vector_size_t i = 0; i < size; i++) {
-      EXPECT_EQ(result->valueAt(i), expected(i)) << "at " << i;
+    for (const std::string_view function : {"least", "greatest"}) {
+      SCOPED_TRACE(function);
+      auto result =
+          evaluate<FlatVector<T>>(fmt::format("{}(c0, c1)", function), data);
+      for (vector_size_t row = 0; row < kSize; ++row) {
+        const T nine{9};
+        const T expected = row % 3 != 0 ? nine
+            : function == "least"       ? std::min(nine, columnValue<T>(0, row))
+                                  : std::max(nine, columnValue<T>(0, row));
+        EXPECT_EQ(result->valueAt(row), expected) << "at " << row;
+      }
     }
   }
 };
 
-TEST_F(LeastTest, integral) {
+TEST_F(LeastGreatestTest, integral) {
   flat<int16_t>();
   constant<int16_t>();
 
@@ -137,7 +148,7 @@ TEST_F(LeastTest, integral) {
   constant<int32_t>(DATE());
 }
 
-TEST_F(LeastTest, floating) {
+TEST_F(LeastGreatestTest, floating) {
   flat<float>();
   constant<float>();
 
@@ -145,215 +156,135 @@ TEST_F(LeastTest, floating) {
   constant<double>();
 }
 
-TEST_F(LeastTest, edgecases) {
+TEST_F(LeastGreatestTest, edgeCases) {
   // All inputs are null.
   std::optional<int32_t> null;
   EXPECT_EQ(least<int32_t>(null, null, null), null);
+  EXPECT_EQ(greatest<int32_t>(null, null, null), null);
 
-  // IEEE-floating point exceptions.
+  // Spark orders NaN above every other value, infinity included.
   constexpr float inf = std::numeric_limits<float>::infinity();
   constexpr float nan = std::numeric_limits<float>::quiet_NaN();
 
   EXPECT_EQ(least<float>(inf, nan, -inf, 0.f), -inf);
-  EXPECT_EQ(least<float>(nan, inf, 0.f), 0.f);
-  EXPECT_EQ(least<float>(nan, nan, inf), inf);
-  EXPECT_TRUE(std::isnan(least<float>(nan, nan, nan).value()));
-}
-
-TEST_F(LeastTest, boolean) {
-  EXPECT_EQ(least<bool>(true, false, false), false);
-}
-
-TEST_F(LeastTest, string) {
-  EXPECT_EQ(least<std::string>("b", "abcde", "abcdefg"), "abcde");
-}
-
-TEST_F(LeastTest, timestamp) {
-  EXPECT_EQ(
-      least<Timestamp>(
-          Timestamp(1569, 25), Timestamp(4859, 482), Timestamp(581, 1651)),
-      Timestamp(581, 1651));
-}
-
-TEST_F(LeastTest, date) {
-  EXPECT_EQ(least<int32_t>(100, 1000, 10000, DATE()), 100);
-}
-
-TEST_F(LeastTest, decimal) {
-  flat<int64_t>(DECIMAL(6, 2));
-  constant<int64_t>(DECIMAL(6, 2));
-
-  flat<int128_t>(DECIMAL(28, 12));
-  constant<int128_t>(DECIMAL(28, 12));
-}
-
-class GreatestTest : public SparkFunctionBaseTest {
- protected:
-  template <typename T>
-  std::optional<T> greatest(
-      std::optional<T> arg0,
-      std::optional<T> arg1,
-      std::optional<T> arg2,
-      const TypePtr& type = CppToType<T>::create()) {
-    return evaluateOnce<T>(
-        "greatest(c0, c1, c2)", {type, type, type}, arg0, arg1, arg2);
-  }
-
-  template <typename T>
-  std::optional<T> greatest(
-      std::optional<T> arg0,
-      std::optional<T> arg1,
-      std::optional<T> arg2,
-      std::optional<T> arg3,
-      const TypePtr& type = CppToType<T>::create()) {
-    return evaluateOnce<T>(
-        "greatest(c0, c1, c2, c3)",
-        {type, type, type, type},
-        arg0,
-        arg1,
-        arg2,
-        arg3);
-  }
-
-  template <typename T>
-  void flat(const TypePtr& type = CppToType<T>::create()) {
-    vector_size_t size = 20;
-
-    // {0, null, null, 300, null, null, 600, null, null, ...}.
-    auto first = makeFlatVector<T>(
-        size,
-        [](vector_size_t row) { return row * 100; },
-        [](vector_size_t row) { return row % 3 != 0; },
-        type);
-
-    // {0, 10, null, 30, 40, null, 60, 70, null, ...}.
-    auto second = makeFlatVector<T>(
-        size,
-        [](vector_size_t row) { return row * 10; },
-        nullEvery(3, 2),
-        type);
-
-    // {0, 1, 2, 3, 4, 5, 6, 7, 8, ...}.
-    auto third = makeFlatVector<T>(
-        size, [](vector_size_t row) { return row; }, nullptr, type);
-
-    auto data = makeRowVector({first, second, third});
-
-    // Expect {0, 10, 2, 300, 40, 5, 600, 70, 8, ...}.
-    auto expected = [](vector_size_t row) {
-      return std::max<T>(
-          {row % 3 == 0 ? T(100 * row) : std::numeric_limits<T>::min(),
-           row % 3 == 2 ? std::numeric_limits<T>::min() : T(10 * row),
-           T(row)});
-    };
-
-    auto result = evaluate<FlatVector<T>>("greatest(c0, c1, c2)", data);
-    for (vector_size_t i = 0; i < size; i++) {
-      EXPECT_EQ(result->valueAt(i), expected(i)) << "at " << i;
-    }
-
-    result = evaluate<FlatVector<T>>("greatest(c2, c1, c0)", data);
-    for (vector_size_t i = 0; i < size; i++) {
-      EXPECT_EQ(result->valueAt(i), expected(i)) << "at " << i;
-    }
-
-    result = evaluate<FlatVector<T>>("greatest(c1, c0, c2)", data);
-    for (vector_size_t i = 0; i < size; i++) {
-      EXPECT_EQ(result->valueAt(i), expected(i)) << "at " << i;
-    }
-  }
-
-  template <typename T>
-  void constant(const TypePtr& type = CppToType<T>::create()) {
-    vector_size_t size = 20;
-
-    // {0, null, null, 3, null, null, 6, null, null, ...}.
-    auto first = makeFlatVector<T>(
-        size,
-        [](vector_size_t row) { return row; },
-        [](vector_size_t row) { return row % 3 != 0; },
-        type);
-
-    // {9, 9, 9, ...}.
-    auto second = makeConstant<T>(9, size, type);
-
-    auto data = makeRowVector({first, second});
-
-    // Expect {9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 12, 9, 9, 15...}.
-    auto expected = [](vector_size_t row) {
-      return std::max(
-          T(9), row % 3 == 0 ? T(row) : std::numeric_limits<T>::min());
-    };
-
-    auto result = evaluate<FlatVector<T>>("greatest(c0, c1)", data);
-    for (vector_size_t i = 0; i < size; i++) {
-      EXPECT_EQ(result->valueAt(i), expected(i)) << "at " << i;
-    }
-  }
-};
-
-TEST_F(GreatestTest, integral) {
-  flat<int16_t>();
-  constant<int16_t>();
-
-  flat<int32_t>();
-  constant<int32_t>();
-
-  flat<int64_t>();
-  constant<int64_t>();
-
-  flat<int32_t>(DATE());
-  constant<int32_t>(DATE());
-}
-
-TEST_F(GreatestTest, floating) {
-  flat<float>();
-  constant<float>();
-
-  flat<double>();
-  constant<double>();
-}
-
-TEST_F(GreatestTest, edgecases) {
-  // All inputs are null.
-  std::optional<int32_t> null;
-  EXPECT_EQ(greatest<int32_t>(null, null, null), null);
-
-  // IEEE-floating point exceptions.
-  constexpr float inf = std::numeric_limits<float>::infinity();
-  constexpr float nan = std::numeric_limits<float>::quiet_NaN();
-
   EXPECT_TRUE(std::isnan(greatest<float>(inf, nan, -inf, 0.f).value()));
+
+  EXPECT_EQ(least<float>(nan, inf, 0.f), 0.f);
+  EXPECT_TRUE(std::isnan(greatest<float>(nan, inf, 0.f).value()));
+
+  EXPECT_EQ(least<float>(nan, nan, inf), inf);
+  EXPECT_TRUE(std::isnan(greatest<float>(nan, nan, inf).value()));
+
+  EXPECT_TRUE(std::isnan(least<float>(nan, nan, nan).value()));
+  EXPECT_TRUE(std::isnan(greatest<float>(nan, nan, nan).value()));
+
+  EXPECT_EQ(least<float>(0.f, -inf, inf), -inf);
   EXPECT_EQ(greatest<float>(0.f, -inf, inf), inf);
+
+  EXPECT_EQ(least<float>(-inf, -inf, 0.f), -inf);
   EXPECT_EQ(greatest<float>(-inf, -inf, 0.f), 0.f);
+
+  EXPECT_EQ(least<float>(-inf, -inf, -inf), -inf);
   EXPECT_EQ(greatest<float>(-inf, -inf, -inf), -inf);
 }
 
-TEST_F(GreatestTest, boolean) {
+TEST_F(LeastGreatestTest, boolean) {
+  EXPECT_EQ(least<bool>(true, false, false), false);
   EXPECT_EQ(greatest<bool>(true, false, false), true);
 }
 
-TEST_F(GreatestTest, string) {
+TEST_F(LeastGreatestTest, string) {
+  EXPECT_EQ(least<std::string>("b", "abcde", "abcdefg"), "abcde");
   EXPECT_EQ(greatest<std::string>("b", "abcde", "abcdefg"), "b");
 }
 
-TEST_F(GreatestTest, timestamp) {
-  EXPECT_EQ(
-      greatest<Timestamp>(
-          Timestamp(1569, 25), Timestamp(4859, 482), Timestamp(581, 1651)),
-      Timestamp(4859, 482));
+TEST_F(LeastGreatestTest, timestamp) {
+  const Timestamp first(1569, 25);
+  const Timestamp second(4859, 482);
+  const Timestamp third(581, 1651);
+  EXPECT_EQ(least<Timestamp>(first, second, third), third);
+  EXPECT_EQ(greatest<Timestamp>(first, second, third), second);
 }
 
-TEST_F(GreatestTest, date) {
-  EXPECT_EQ(greatest<int32_t>(100, 1000, 10000, DATE()), 10000);
+TEST_F(LeastGreatestTest, timestampUtc) {
+  auto data = makeRowVector({
+      makeFlatVector<Timestamp>(
+          {Timestamp(1569, 25), Timestamp(581, 1651)}, TIMESTAMP_UTC()),
+      makeFlatVector<Timestamp>(
+          {Timestamp(4859, 482), Timestamp(4859, 482)}, TIMESTAMP_UTC()),
+      makeFlatVector<Timestamp>(
+          {Timestamp(581, 1651), Timestamp(1569, 25)}, TIMESTAMP_UTC()),
+  });
+  assertEqualVectors(
+      makeFlatVector<Timestamp>(
+          {Timestamp(581, 1651), Timestamp(581, 1651)}, TIMESTAMP_UTC()),
+      evaluate("least(c0, c1, c2)", data));
+  assertEqualVectors(
+      makeFlatVector<Timestamp>(
+          {Timestamp(4859, 482), Timestamp(4859, 482)}, TIMESTAMP_UTC()),
+      evaluate("greatest(c0, c1, c2)", data));
 }
 
-TEST_F(GreatestTest, decimal) {
+TEST_F(LeastGreatestTest, date) {
+  EXPECT_EQ(call<int32_t>("least", DATE(), 100, 1'000, 10'000), 100);
+  EXPECT_EQ(call<int32_t>("greatest", DATE(), 100, 1'000, 10'000), 10'000);
+}
+
+TEST_F(LeastGreatestTest, decimal) {
   flat<int64_t>(DECIMAL(6, 2));
   constant<int64_t>(DECIMAL(6, 2));
 
   flat<int128_t>(DECIMAL(28, 12));
   constant<int128_t>(DECIMAL(28, 12));
+}
+
+// Arrays compare element by element and structs field by field, with a null
+// element or field smaller than any non-null one, and an array smaller than a
+// longer one it is a prefix of. Null arguments are skipped.
+TEST_F(LeastGreatestTest, complexTypes) {
+  auto arrays = makeRowVector({
+      makeArrayVectorFromJson<int64_t>(
+          {"[1, 2]", "[1, null]", "null", "[3]", "null"}),
+      makeArrayVectorFromJson<int64_t>(
+          {"[1, 3]", "[1, 0]", "[5]", "[3, 1]", "null"}),
+      makeArrayVectorFromJson<int64_t>(
+          {"[0, 9]", "null", "[6]", "[3, 0]", "null"}),
+  });
+  assertEqualVectors(
+      makeArrayVectorFromJson<int64_t>(
+          {"[0, 9]", "[1, null]", "[5]", "[3]", "null"}),
+      evaluate("least(c0, c1, c2)", arrays));
+  assertEqualVectors(
+      makeArrayVectorFromJson<int64_t>(
+          {"[1, 3]", "[1, 0]", "[6]", "[3, 1]", "null"}),
+      evaluate("greatest(c0, c1, c2)", arrays));
+
+  auto structs = makeRowVector({
+      makeRowVectorFromJson<int64_t>({"[1, 5]", "[2, null]", "null"}),
+      makeRowVectorFromJson<int64_t>({"[1, 4]", "[2, 1]", "null"}),
+      makeRowVectorFromJson<int64_t>({"null", "[3, 0]", "null"}),
+  });
+  assertEqualVectors(
+      makeRowVectorFromJson<int64_t>({"[1, 4]", "[2, null]", "null"}),
+      evaluate("least(c0, c1, c2)", structs));
+  assertEqualVectors(
+      makeRowVectorFromJson<int64_t>({"[1, 5]", "[3, 0]", "null"}),
+      evaluate("greatest(c0, c1, c2)", structs));
+}
+
+// Orderable types the vector functions don't take, such as intervals, are
+// supported too.
+TEST_F(LeastGreatestTest, intervals) {
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>({1, 5}, INTERVAL_DAY_TIME()),
+      makeFlatVector<int64_t>({3, 2}, INTERVAL_DAY_TIME()),
+  });
+  assertEqualVectors(
+      makeFlatVector<int64_t>({1, 2}, INTERVAL_DAY_TIME()),
+      evaluate("least(c0, c1)", data));
+  assertEqualVectors(
+      makeFlatVector<int64_t>({3, 5}, INTERVAL_DAY_TIME()),
+      evaluate("greatest(c0, c1)", data));
 }
 
 } // namespace
