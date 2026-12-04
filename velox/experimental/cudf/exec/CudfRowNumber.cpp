@@ -35,6 +35,10 @@
 #include <cudf/unary.hpp>
 #include <cudf/utilities/type_checks.hpp>
 
+#include <cuda_runtime_api.h>
+
+#include <folly/ScopeGuard.h>
+
 #include <algorithm>
 #include <utility>
 
@@ -137,6 +141,18 @@ std::unique_ptr<cudf::column> CudfRowNumber::computePartitionedRowNumbers(
   const std::vector<cuda::stream_ref> stateStreams = stateJoin_
       ? std::vector<cuda::stream_ref>{*keysStream_, *countsStream_}
       : std::vector<cuda::stream_ref>{};
+  // Finish pending reads of the old state on 'stream' before unwinding, so
+  // doClose() does not free state buffers on their own streams while in use.
+  SCOPE_FAIL {
+    if (!stateStreams.empty()) {
+      const auto err = cudaStreamSynchronize(stream.get());
+      if (err != cudaSuccess) {
+        LOG(ERROR) << "Failed to synchronize stream while unwinding "
+                      "CudfRowNumber: "
+                   << cudaGetErrorString(err);
+      }
+    }
+  };
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> groupStateIndices;
   std::unique_ptr<cudf::column> sortedRowNumbers;
   std::vector<std::unique_ptr<cudf::column>> groupColumns;

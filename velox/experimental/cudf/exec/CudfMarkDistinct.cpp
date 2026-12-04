@@ -28,6 +28,10 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/type_checks.hpp>
 
+#include <cuda_runtime_api.h>
+
+#include <folly/ScopeGuard.h>
+
 #include <functional>
 
 namespace facebook::velox::cudf_velox {
@@ -135,6 +139,16 @@ RowVectorPtr CudfMarkDistinct::doGetOutput() {
     const auto stateStream = seenStateStream_.value();
     const std::vector<cuda::stream_ref> stateStreams{stateStream};
     cudf::detail::join_streams(stateStreams, stream);
+    // Finish pending reads of the old state on 'stream' before unwinding, so
+    // doClose() does not free state buffers on their own stream while in use.
+    SCOPE_FAIL {
+      const auto err = cudaStreamSynchronize(stream.get());
+      if (err != cudaSuccess) {
+        LOG(ERROR) << "Failed to synchronize stream while unwinding "
+                      "CudfMarkDistinct: "
+                   << cudaGetErrorString(err);
+      }
+    };
 
     // Subsequent batch: probe the persistent filter — no hash table rebuild.
 
