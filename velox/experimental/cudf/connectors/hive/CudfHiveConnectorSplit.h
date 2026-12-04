@@ -36,9 +36,9 @@ namespace facebook::velox::cudf_velox::connector::hive {
 struct CudfHiveConnectorSplit
     : public facebook::velox::connector::ConnectorSplit {
   const std::string filePath;
+  const facebook::velox::dwio::common::FileFormat fileFormat;
   const uint64_t start;
   const uint64_t length;
-  const facebook::velox::dwio::common::FileFormat fileFormat;
   const std::unique_ptr<cudf::io::source_info> cudfSourceInfo;
 
   /// These represent columns like $file_size, $file_modified_time that are
