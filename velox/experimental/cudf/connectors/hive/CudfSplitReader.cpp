@@ -175,8 +175,10 @@ std::unique_ptr<cudf::column> normalizeTimestampLeaf(
     uint8_t precision,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) {
-  const auto sourceDigits = timestampUnitPrecisionDigits(view.type().id());
-  const auto targetDigits = timestampUnitPrecisionDigits(targetType.id());
+  const auto sourceDigits =
+      TimestampValidator(view.type().id()).precisionDigits();
+  const auto targetDigits =
+      TimestampValidator(targetType.id()).precisionDigits();
   const bool needCast = view.type() != targetType;
   const bool needFloor = precision < targetDigits && precision < sourceDigits;
   if (!needCast && !needFloor) {
@@ -220,7 +222,8 @@ void checkParquetTimestampStats(
     const std::vector<std::string>& readColumnNames,
     bool caseInsensitiveColumnNames,
     cudf::type_id targetUnit) {
-  const auto targetDigits = timestampUnitPrecisionDigits(targetUnit);
+  const TimestampValidator targetValidator(targetUnit);
+  const auto targetDigits = targetValidator.precisionDigits();
   // Only MILLIS (3) or MICROS (6) can be scaled up to a finer unit.
   if (targetDigits <= 3) {
     return;
@@ -272,7 +275,7 @@ void checkParquetTimestampStats(
           fileUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
         }
         if (fileUnit.has_value()) {
-          const auto fileDigits = timestampUnitPrecisionDigits(*fileUnit);
+          const auto fileDigits = TimestampValidator(*fileUnit).precisionDigits();
           if (fileDigits < targetDigits) {
             int64_t scale = 1;
             for (uint8_t d = fileDigits; d < targetDigits; d += 3) {
@@ -347,7 +350,7 @@ void checkParquetTimestampStats(
               filePath,
               checked.path,
               val,
-              timestampUnitName(targetUnit));
+              targetValidator.name());
         }
       }
     }

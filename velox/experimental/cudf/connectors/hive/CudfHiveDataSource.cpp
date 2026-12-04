@@ -392,6 +392,28 @@ ScanFilters splitAndFoldFilters(
 // std::nullopt if it can. cannotReadReason() and the constructor share it, so
 // that the connectors pick this data source only for a scan the constructor
 // accepts.
+bool hasSubMicrosecondTimestampRangeBound(const common::Filter& filter) {
+  if (filter.kind() == common::FilterKind::kTimestampRange) {
+    const auto& range = static_cast<const common::TimestampRange&>(filter);
+    const bool lowerSubMicro = range.lower() != Timestamp::min() &&
+        range.lower().getNanos() % 1'000 != 0 &&
+        range.lower().getNanos() % 1'000 != 1;
+    const bool upperSubMicro = range.upper() != Timestamp::max() &&
+        range.upper().getNanos() % 1'000 != 0 &&
+        range.upper().getNanos() % 1'000 != 999;
+    return lowerSubMicro || upperSubMicro;
+  }
+  if (filter.kind() == common::FilterKind::kMultiRange) {
+    const auto& multi = static_cast<const common::MultiRange&>(filter);
+    for (const auto& sub : multi.filters()) {
+      if (sub && hasSubMicrosecondTimestampRangeBound(*sub)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 std::optional<std::string> unsupportedFiltersReason(
     const ScanFilters& filters,
     core::QueryCtx* remainingFilterQueryCtx) {
@@ -399,7 +421,7 @@ std::optional<std::string> unsupportedFiltersReason(
   if (filters.sampleRate < 1) {
     return fmt::format("Sampling is not supported: {}", filters.sampleRate);
   }
-  const auto cudfUnit = CudfConfig::getInstance().timestampUnit;
+  const TimestampValidator validator(CudfConfig::getInstance().timestampUnit);
   for (const auto& [subfield, filter] : filters.subfieldFilters) {
     if (!canCreateAstFromSubfieldFilter(subfield, *filter)) {
       return fmt::format(
@@ -407,12 +429,12 @@ std::optional<std::string> unsupportedFiltersReason(
           subfield.toString(),
           filter->toString());
     }
-    if (cudfUnit != cudf::type_id::TIMESTAMP_NANOSECONDS &&
+    if (validator.unit() != cudf::type_id::TIMESTAMP_NANOSECONDS &&
         hasSubMicrosecondTimestampRangeBound(*filter)) {
       return fmt::format(
           "Subfield filter has sub-microsecond TIMESTAMP bound under "
           "cudf.timestamp_unit={}: {} {}",
-          timestampUnitName(cudfUnit),
+          validator.name(),
           subfield.toString(),
           filter->toString());
     }
@@ -470,7 +492,7 @@ std::optional<std::string> timestampScanFallbackReason(
     const ConnectorQueryCtx& connectorQueryCtx,
     const std::shared_ptr<const config::ConfigBase>& connectorConfig,
     bool mayHaveHiddenDeleteKeys) {
-  const auto cudfUnit = CudfConfig::getInstance().timestampUnit;
+  const TimestampValidator validator(CudfConfig::getInstance().timestampUnit);
 
   // P1(a): Check TIMESTAMP presence in columns this scan actually
   // reads/evaluates: projected output, subfield filters, and remaining filter.
@@ -489,23 +511,23 @@ std::optional<std::string> timestampScanFallbackReason(
         connectorConfig ? connectorConfig : kEmptyConfig);
     const auto readerPrecision =
         hiveConfig.readTimestampUnit(connectorQueryCtx.sessionProperties());
-    if (isReaderTimestampPrecisionFinerThanUnit(readerPrecision, cudfUnit)) {
+    if (validator.isReaderPrecisionFiner(readerPrecision)) {
       return fmt::format(
           "Reader timestamp precision ({}) is finer than cudf.timestamp_unit={}",
           readerPrecision,
-          timestampUnitName(cudfUnit));
+          validator.name());
     }
   }
 
   // P1(b): Sub-microsecond TimestampRange subfield filter bound when unit !=
   // ns.
-  if (cudfUnit != cudf::type_id::TIMESTAMP_NANOSECONDS) {
+  if (validator.unit() != cudf::type_id::TIMESTAMP_NANOSECONDS) {
     for (const auto& [subfield, filter] : filters.subfieldFilters) {
       if (filter && hasSubMicrosecondTimestampRangeBound(*filter)) {
         return fmt::format(
             "Subfield filter has sub-microsecond TIMESTAMP bound under "
             "cudf.timestamp_unit={}: {} {}",
-            timestampUnitName(cudfUnit),
+            validator.name(),
             subfield.toString(),
             filter->toString());
       }
@@ -514,13 +536,13 @@ std::optional<std::string> timestampScanFallbackReason(
 
   // P1(c): Unrepresentable TIMESTAMP constant in the remaining filter.
   if (filters.remainingFilter) {
-    if (const auto bad = findUnrepresentableTimestampConstant(
-            filters.remainingFilter, cudfUnit)) {
+    if (const auto bad =
+            validator.findUnrepresentableConstant(filters.remainingFilter)) {
       return fmt::format(
           "Remaining filter has TIMESTAMP constant ({}) not representable in "
           "cudf.timestamp_unit={}",
           *bad,
-          timestampUnitName(cudfUnit));
+          validator.name());
     }
   }
 

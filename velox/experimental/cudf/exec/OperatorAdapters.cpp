@@ -230,7 +230,7 @@ namespace {
 std::optional<std::string> checkTableScanTimestampFallback(
     const core::TableScanNode& scan,
     core::QueryCtx* queryCtx,
-    cudf::type_id unit) {
+    const TimestampValidator& validator) {
   if (queryCtx == nullptr) {
     return std::nullopt;
   }
@@ -264,7 +264,7 @@ std::optional<std::string> checkTableScanTimestampFallback(
   const auto* sessionProps = queryCtx->connectorSessionProperties(connectorId);
   const auto readerPrecision = hiveConfig.readTimestampUnit(
       sessionProps ? sessionProps : kEmptyConfig.get());
-  if (!isReaderTimestampPrecisionFinerThanUnit(readerPrecision, unit)) {
+  if (!validator.isReaderPrecisionFiner(readerPrecision)) {
     return std::nullopt;
   }
   return fmt::format(
@@ -272,23 +272,23 @@ std::optional<std::string> checkTableScanTimestampFallback(
       "finer than cudf.timestamp_unit={}",
       scan.id(),
       readerPrecision,
-      timestampUnitName(unit));
+      validator.name());
 }
 
 std::optional<std::string> checkValuesTimestampFallback(
     const core::ValuesNode& values,
-    cudf::type_id unit) {
+    const TimestampValidator& validator) {
   for (const auto& vec : values.values()) {
     if (!vec) {
       continue;
     }
-    if (const auto bad = findFirstUnrepresentableTimestamp(*vec, unit)) {
+    if (const auto bad = validator.findUnrepresentable(*vec)) {
       return fmt::format(
           "ValuesNode {} contains TIMESTAMP ({}) not representable in "
           "cudf.timestamp_unit={}",
           values.id(),
           *bad,
-          timestampUnitName(unit));
+          validator.name());
     }
   }
   return std::nullopt;
@@ -298,16 +298,16 @@ std::optional<std::string> checkExprsTimestampFallback(
     std::string_view nodeKind,
     const core::PlanNodeId& nodeId,
     const std::vector<core::TypedExprPtr>& exprs,
-    cudf::type_id unit) {
+    const TimestampValidator& validator) {
   for (const auto& expr : exprs) {
-    if (const auto bad = findUnrepresentableTimestampConstant(expr, unit)) {
+    if (const auto bad = validator.findUnrepresentableConstant(expr)) {
       return fmt::format(
           "{} {} has TIMESTAMP constant ({}) not representable in "
           "cudf.timestamp_unit={}",
           nodeKind,
           nodeId,
           *bad,
-          timestampUnitName(unit));
+          validator.name());
     }
   }
   return std::nullopt;
@@ -316,22 +316,22 @@ std::optional<std::string> checkExprsTimestampFallback(
 std::optional<std::string> checkNodeTimestampFallback(
     const core::PlanNode& node,
     core::QueryCtx* queryCtx,
-    cudf::type_id unit) {
+    const TimestampValidator& validator) {
   if (const auto* scan = dynamic_cast<const core::TableScanNode*>(&node)) {
-    return checkTableScanTimestampFallback(*scan, queryCtx, unit);
+    return checkTableScanTimestampFallback(*scan, queryCtx, validator);
   }
   if (const auto* values = dynamic_cast<const core::ValuesNode*>(&node)) {
-    return checkValuesTimestampFallback(*values, unit);
+    return checkValuesTimestampFallback(*values, validator);
   }
   if (const auto* project =
           dynamic_cast<const core::AbstractProjectNode*>(&node)) {
     return checkExprsTimestampFallback(
-        "Project", project->id(), project->projections(), unit);
+        "Project", project->id(), project->projections(), validator);
   }
   if (const auto* expand = dynamic_cast<const core::ExpandNode*>(&node)) {
     for (const auto& row : expand->projections()) {
       if (auto reason = checkExprsTimestampFallback(
-              "Expand", expand->id(), row, unit)) {
+              "Expand", expand->id(), row, validator)) {
         return reason;
       }
     }
@@ -341,7 +341,7 @@ std::optional<std::string> checkNodeTimestampFallback(
     for (const auto& aggregate : agg->aggregates()) {
       if (aggregate.call) {
         if (auto reason = checkExprsTimestampFallback(
-                "Aggregation", agg->id(), aggregate.call->inputs(), unit)) {
+                "Aggregation", agg->id(), aggregate.call->inputs(), validator)) {
           return reason;
         }
       }
@@ -352,7 +352,7 @@ std::optional<std::string> checkNodeTimestampFallback(
     for (const auto& wf : window->windowFunctions()) {
       if (wf.functionCall) {
         if (auto reason = checkExprsTimestampFallback(
-                "Window", window->id(), wf.functionCall->inputs(), unit)) {
+                "Window", window->id(), wf.functionCall->inputs(), validator)) {
           return reason;
         }
       }
@@ -366,7 +366,7 @@ std::optional<std::string> checkNodeTimestampFallback(
           "ArrowStreamNode {} produces TIMESTAMP output which may contain "
           "values not representable in cudf.timestamp_unit={}",
           arrowStream->id(),
-          timestampUnitName(unit));
+          validator.name());
     }
   }
   return std::nullopt;
@@ -380,8 +380,8 @@ std::optional<std::string> findTaskTimestampFallbackReason(
   if (!root) {
     return std::nullopt;
   }
-  const auto unit = CudfConfig::getInstance().timestampUnit;
-  if (auto reason = checkNodeTimestampFallback(*root, queryCtx, unit)) {
+  const TimestampValidator validator(CudfConfig::getInstance().timestampUnit);
+  if (auto reason = checkNodeTimestampFallback(*root, queryCtx, validator)) {
     return reason;
   }
   for (const auto& source : root->sources()) {

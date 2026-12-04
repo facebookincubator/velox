@@ -4215,12 +4215,12 @@ const core::QueryConfig& sessionConfigOrDefault(core::QueryCtx* queryCtx) {
 bool canOptimizedExprRunOnGpu(
     const core::TypedExprPtr& checked,
     core::QueryCtx* queryCtx) {
-  if (const auto bad = findUnrepresentableTimestampConstant(
-          checked, CudfConfig::getInstance().timestampUnit)) {
+  const TimestampValidator validator(CudfConfig::getInstance().timestampUnit);
+  if (const auto bad = validator.findUnrepresentableConstant(checked)) {
     LOG_FALLBACK(
         "TIMESTAMP constant ({}) is not representable in cudf.timestamp_unit={}",
         *bad,
-        timestampUnitName(CudfConfig::getInstance().timestampUnit));
+        validator.name());
     return false;
   }
   return !requiresCpuForTimezone(checked, queryCtx) &&

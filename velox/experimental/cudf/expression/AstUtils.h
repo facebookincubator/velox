@@ -130,11 +130,12 @@ std::unique_ptr<cudf::scalar> makeScalarFromValue(
         toType.has_value() && cudf::is_timestamp(cudf::data_type{*toType})
         ? *toType
         : CudfConfig::getInstance().timestampUnit;
-    if (!isNull && !isTimestampRepresentable(value, unit)) {
+    const TimestampValidator validator(unit);
+    if (!isNull && !validator.isRepresentable(value)) {
       VELOX_USER_FAIL(
           "TIMESTAMP value {} is not representable in cudf.timestamp_unit={}",
           value.toString(),
-          timestampUnitName(unit));
+          validator.name());
     }
     if (unit == cudf::type_id::TIMESTAMP_MICROSECONDS) {
       using CudfTimestampType = cudf::timestamp_us;

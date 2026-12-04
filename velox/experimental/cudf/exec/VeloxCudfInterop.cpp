@@ -144,13 +144,14 @@ std::unique_ptr<cudf::table> toCudfTable(
     rmm::device_async_resource_ref mr,
     std::optional<std::string> timestampTimeZone) {
   const auto cudfUnit = CudfConfig::getInstance().timestampUnit;
+  const TimestampValidator validator(cudfUnit);
   if (veloxTable) {
-    if (const auto bad = findFirstUnrepresentableTimestamp(
-            *veloxTable, cudfUnit, /*checkRange=*/true)) {
+    if (const auto bad =
+            validator.findUnrepresentable(*veloxTable, /*checkRange=*/true)) {
       VELOX_USER_FAIL(
           "TIMESTAMP ({}) is not representable in cudf.timestamp_unit={}",
           *bad,
-          timestampUnitName(cudfUnit));
+          validator.name());
     }
   }
   TimestampUnit unit;
