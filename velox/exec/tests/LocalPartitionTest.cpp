@@ -1184,6 +1184,39 @@ TEST_F(LocalPartitionTest, vectorPool) {
   ASSERT_FALSE(vectorPool.pop());
 }
 
+// Producers reuse partition vectors once consumers on other threads release
+// them. Under TSAN, fails if a reuse is not ordered after the consumer's last
+// read.
+TEST_F(LocalPartitionTest, reuseVectorsReleasedByConsumers) {
+  std::vector<RowVectorPtr> input;
+  for (int32_t batch = 0; batch < 10; ++batch) {
+    const int64_t firstId = batch * 1'000;
+    input.push_back(makeRowVector(
+        {"c0", "p0"},
+        {
+            makeFlatVector<int64_t>(
+                1'000, [&](auto row) { return firstId + row; }),
+            makeFlatVector<std::string>(
+                1'000,
+                [&](auto row) {
+                  return fmt::format("k{}", (firstId + row) % 32);
+                }),
+        }));
+  }
+
+  const auto plan = PlanBuilder()
+                        .values(input)
+                        .localPartition({"p0"})
+                        .assignUniqueId("row_id")
+                        .orderBy({"p0", "row_id"}, true)
+                        .planNode();
+  for (int32_t i = 0; i < 5; ++i) {
+    const auto result =
+        AssertQueryBuilder(plan).maxDrivers(4).copyResults(pool());
+    ASSERT_EQ(result->size(), 10'000);
+  }
+}
+
 TEST_F(LocalPartitionTest, barrier) {
   const auto rowType = ROW({"c0"}, {BIGINT()});
   std::vector<RowVectorPtr> vectors;

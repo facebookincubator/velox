@@ -246,6 +246,16 @@ HiveDataSink::HiveDataSink(
         "The number of unique key columns is above the number of sort columns");
   }
 
+  clusteredPartitionWrite_ = hiveConfig_->clusteredPartitionWrite(
+      connectorQueryCtx->sessionProperties());
+  if (clusteredPartitionWrite_) {
+    // Bucketed tables need one file per bucket, and a sorted write requires a
+    // bucketed table.
+    VELOX_USER_CHECK(
+        !isBucketed(),
+        "Clustered partition write is not supported for bucketed tables");
+  }
+
   if (insertTableHandle_->writeEmptyFile()) {
     VELOX_CHECK(
         !isPartitioned() && !isBucketed(),
