@@ -18,6 +18,7 @@
 #include <folly/hash/Hash.h>
 
 #include "velox/common/Casts.h"
+#include "velox/common/base/ClassName.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/core/ITypedExpr.h"
 #include "velox/vector/BaseVector.h"
@@ -26,6 +27,8 @@ namespace facebook::velox::core {
 
 class InputTypedExpr : public ITypedExpr {
  public:
+  VELOX_DEFINE_CLASS_NAME(InputTypedExpr)
+
   explicit InputTypedExpr(TypePtr type)
       : ITypedExpr{ExprKind::kInput, std::move(type)} {}
 
@@ -39,7 +42,7 @@ class InputTypedExpr : public ITypedExpr {
 
   size_t localHash() const override {
     static const size_t kBaseHash =
-        folly::hasher<std::string_view>()("InputTypedExpr");
+        folly::hasher<std::string_view>()(getClassName());
     return kBaseHash;
   }
 
@@ -66,6 +69,8 @@ class InputTypedExpr : public ITypedExpr {
 
 class ConstantTypedExpr : public ITypedExpr {
  public:
+  VELOX_DEFINE_CLASS_NAME(ConstantTypedExpr)
+
   // Creates constant expression. For complex types, only
   // Variant::null() value is supported.
   ConstantTypedExpr(TypePtr type, Variant value)
@@ -206,6 +211,8 @@ using ConstantTypedExprPtr = std::shared_ptr<const ConstantTypedExpr>;
 /// received while evaluating the input.
 class CallTypedExpr : public ITypedExpr {
  public:
+  VELOX_DEFINE_CLASS_NAME(CallTypedExpr)
+
   /// @param type Return type.
   /// @param inputs List of input expressions. May be empty.
   /// @param name Name of the function or special form.
@@ -244,7 +251,7 @@ class CallTypedExpr : public ITypedExpr {
 
   size_t localHash() const override {
     static const size_t kBaseHash =
-        folly::hasher<std::string_view>()("CallTypedExpr");
+        folly::hasher<std::string_view>()(getClassName());
     return bits::hashMix(kBaseHash, folly::hasher<std::string_view>()(name_));
   }
 
@@ -287,6 +294,8 @@ using CallTypedExprPtr = std::shared_ptr<const CallTypedExpr>;
 /// Represents a leaf in an expression tree specifying input column by name.
 class FieldAccessTypedExpr : public ITypedExpr {
  public:
+  VELOX_DEFINE_CLASS_NAME(FieldAccessTypedExpr)
+
   /// Used as a leaf in an expression tree specifying input column by name.
   FieldAccessTypedExpr(TypePtr type, std::string name)
       : ITypedExpr{ExprKind::kFieldAccess, std::move(type)},
@@ -315,7 +324,7 @@ class FieldAccessTypedExpr : public ITypedExpr {
 
   size_t localHash() const override {
     static const size_t kBaseHash =
-        folly::hasher<std::string_view>()("FieldAccessTypedExpr");
+        folly::hasher<std::string_view>()(getClassName());
     return bits::hashMix(kBaseHash, folly::hasher<std::string_view>()(name_));
   }
 
@@ -363,6 +372,8 @@ using FieldAccessTypedExprPtr = std::shared_ptr<const FieldAccessTypedExpr>;
 /// by name.
 class DereferenceTypedExpr : public ITypedExpr {
  public:
+  VELOX_DEFINE_CLASS_NAME(DereferenceTypedExpr)
+
   DereferenceTypedExpr(TypePtr type, TypedExprPtr input, uint32_t index)
       : ITypedExpr{ExprKind::kDereference, std::move(type), {std::move(input)}},
         index_(index) {
@@ -406,7 +417,7 @@ class DereferenceTypedExpr : public ITypedExpr {
 
   size_t localHash() const override {
     static const size_t kBaseHash =
-        folly::hasher<std::string_view>()("DereferenceTypedExpr");
+        folly::hasher<std::string_view>()(getClassName());
     return bits::hashMix(kBaseHash, index_);
   }
 
@@ -447,6 +458,8 @@ using DereferenceTypedExprPtr = std::shared_ptr<const DereferenceTypedExpr>;
 /// Evaluates a list of expressions to produce a row.
 class ConcatTypedExpr : public ITypedExpr {
  public:
+  VELOX_DEFINE_CLASS_NAME(ConcatTypedExpr)
+
   ConcatTypedExpr(
       const std::vector<std::string>& names,
       const std::vector<TypedExprPtr>& inputs);
@@ -465,7 +478,7 @@ class ConcatTypedExpr : public ITypedExpr {
 
   size_t localHash() const override {
     static const size_t kBaseHash =
-        folly::hasher<std::string_view>()("ConcatTypedExpr");
+        folly::hasher<std::string_view>()(getClassName());
     return kBaseHash;
   }
 
@@ -503,6 +516,8 @@ using ConcatTypedExprPtr = std::shared_ptr<const ConcatTypedExpr>;
 
 class LambdaTypedExpr : public ITypedExpr {
  public:
+  VELOX_DEFINE_CLASS_NAME(LambdaTypedExpr)
+
   LambdaTypedExpr(RowTypePtr signature, TypedExprPtr body)
       : ITypedExpr(
             ExprKind::kLambda,
@@ -536,7 +551,7 @@ class LambdaTypedExpr : public ITypedExpr {
 
   size_t localHash() const override {
     static const size_t kBaseHash =
-        folly::hasher<std::string_view>()("LambdaTypedExpr");
+        folly::hasher<std::string_view>()(getClassName());
     return bits::hashMix(kBaseHash, body_->hash());
   }
 
@@ -579,6 +594,8 @@ using LambdaTypedExprPtr = std::shared_ptr<const LambdaTypedExpr>;
 /// Converts input values to specified type.
 class CastTypedExpr : public ITypedExpr {
  public:
+  VELOX_DEFINE_CLASS_NAME(CastTypedExpr)
+
   /// @param type Type to convert to. This is the return type of the CAST
   /// expression.
   /// @param input Single input. The type of input is referred to as from-type
@@ -610,7 +627,7 @@ class CastTypedExpr : public ITypedExpr {
 
   size_t localHash() const override {
     static const size_t kBaseHash =
-        folly::hasher<std::string_view>()("CastTypedExpr");
+        folly::hasher<std::string_view>()(getClassName());
     return bits::hashMix(kBaseHash, std::hash<bool>()(isTryCast_));
   }
 
@@ -659,6 +676,8 @@ using CastTypedExprPtr = std::shared_ptr<const CastTypedExpr>;
 /// to cast both inputs for comparison only.
 class NullIfTypedExpr : public ITypedExpr {
  public:
+  VELOX_DEFINE_CLASS_NAME(NullIfTypedExpr)
+
   /// @param value The first argument. Its type determines the return type.
   /// @param comparand The second argument to compare against.
   /// @param commonType The common supertype used to cast both inputs for

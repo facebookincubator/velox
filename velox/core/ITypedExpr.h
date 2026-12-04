@@ -186,8 +186,11 @@ class ITypedExpr : public ISerializable {
       return cached;
     }
 
-    // Combine this node's hash with its inputs' stored hashes.
-    size_t hash = bits::hashMix(type_->hashKind(), localHash());
+    // Combine this node's hash with its inputs' stored hashes. An input row
+    // equals any other input row, whatever its type, so its type stays out of
+    // its hash.
+    size_t hash = isInputKind() ? localHash()
+                                : bits::hashMix(type_->hashKind(), localHash());
     for (const auto& input : inputs_) {
       hash = bits::hashMix(hash, input->hash());
     }
