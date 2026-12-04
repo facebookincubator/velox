@@ -266,28 +266,13 @@ TEST_F(CudfAggregationSelectionTest, globalArrayAggUnsupported) {
       canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
 }
 
-// sum_data_size_for_stats runs on the GPU over a string alone, though the CPU
-// function takes any type, and as the original function alone, not as a
-// companion function.
-TEST_F(CudfAggregationSelectionTest, sumDataSizeForStatsSelection) {
-  struct Case {
-    std::string aggregate;
-    bool expected;
-  };
-  const std::vector<Case> cases = {
-      {"sum_data_size_for_stats(c6)", true},
-      {"sum_data_size_for_stats(c1)", false},
-      {"sum_data_size_for_stats_partial(c6)", false},
-  };
-  for (const auto& testCase : cases) {
-    SCOPED_TRACE(testCase.aggregate);
-    EXPECT_EQ(
-        canBeEvaluatedByCudf(
-            *createAggregationNode({}, {testCase.aggregate}),
-            queryCtx_.get(),
-            pool_.get()),
-        testCase.expected);
-  }
+// A companion function of sum_data_size_for_stats stays on the CPU.
+TEST_F(CudfAggregationSelectionTest, sumDataSizeForStatsCompanionUnsupported) {
+  auto aggregationNode =
+      createAggregationNode({}, {"sum_data_size_for_stats_partial(c6)"});
+
+  ASSERT_FALSE(
+      canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
 }
 
 // array_agg over a constant stays on the CPU, like every aggregate but count

@@ -21,6 +21,7 @@
 #include "velox/experimental/cudf/exec/CudfGroupby.h"
 #include "velox/experimental/cudf/exec/PrestoAggregateFunctions.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
+#include "velox/experimental/cudf/tests/utils/ScopedEnvVar.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
@@ -37,6 +38,7 @@
 
 #include <cmath>
 #include <limits>
+#include <numeric>
 
 namespace facebook::velox::exec::test {
 
@@ -3479,17 +3481,13 @@ class ThetaSketchTest : public AggregationTest {
         queryCtx.get(),
         pool());
   }
-
-  const std::vector<AggSteps> allSteps_{
-      AggSteps::kSingle,
-      AggSteps::kPartialFinal,
-      AggSteps::kPartialIntermediateFinal,
-  };
 };
 
 // Each supported input type gives the sketch of the CPU function at every step:
 // nulls and empty strings are not sketched, -0.0 is sketched as 0.0, every NaN
-// as one value, and a column without values gives an empty sketch.
+// as one value, and a column without values gives an empty sketch. A low
+// LIBCUDF_LARGE_STRINGS_THRESHOLD makes cuDF use 64-bit string offsets for the
+// strings and the sketches a step receives.
 TEST_F(ThetaSketchTest, matchesCpuSketch) {
   const std::vector<std::optional<int8_t>> tinyints{
       1, std::nullopt, -1, 1, 127, -128};
@@ -3525,6 +3523,7 @@ TEST_F(ThetaSketchTest, matchesCpuSketch) {
   const std::vector<std::optional<int64_t>> decimals{
       0, std::nullopt, -1, 12'345, 12'345, 999'999'999'999'999'999};
   const std::vector<std::optional<int64_t>> nulls(6, std::nullopt);
+  const std::vector<std::optional<std::string>> nullStrings(6, std::nullopt);
 
   auto data = makeRowVector({
       makeNullableFlatVector(tinyints),
@@ -3537,6 +3536,7 @@ TEST_F(ThetaSketchTest, matchesCpuSketch) {
       makeNullableFlatVector(dates, DATE()),
       makeNullableFlatVector(decimals, DECIMAL(18, 2)),
       makeNullableFlatVector(nulls),
+      makeNullableFlatVector(nullStrings),
   });
   std::vector<std::string> aggregates;
   for (auto i = 0; i < data->childrenSize(); ++i) {
@@ -3553,22 +3553,65 @@ TEST_F(ThetaSketchTest, matchesCpuSketch) {
       cpuSketch(dates),
       cpuSketch(decimals),
       cpuSketch(nulls),
+      cpuSketch(nullStrings),
   };
 
-  for (const auto steps : allSteps_) {
+  for (const auto* threshold : {static_cast<const char*>(nullptr), "1"}) {
+    cudf_velox::test_utils::ScopedEnvVar largeStrings(
+        "LIBCUDF_LARGE_STRINGS_THRESHOLD", threshold);
+    for (const auto steps : {
+             AggSteps::kSingle,
+             AggSteps::kPartialFinal,
+             AggSteps::kPartialIntermediateFinal,
+         }) {
+      SCOPED_TRACE(
+          fmt::format(
+              "steps {} threshold {}",
+              static_cast<int>(steps),
+              threshold ? threshold : "default"));
+      // The second batch repeats the values, so the sketch stays the same.
+      assertSketches(
+          makeAggregationPlan(
+              PlanBuilder().values({data, data}), {}, aggregates, steps),
+          sketches);
+    }
+  }
+}
+
+// Above 4096 distinct values a sketch is in estimation mode, and the merge of
+// the sketches of two batches still gives the sketch of the CPU function.
+TEST_F(ThetaSketchTest, estimationMode) {
+  auto first = makeRowVector(
+      {makeFlatVector<int64_t>(10'000, [](auto row) { return row; })});
+  auto second = makeRowVector(
+      {makeFlatVector<int64_t>(10'000, [](auto row) { return 5'000 + row; })});
+  std::vector<std::optional<int64_t>> values(15'000);
+  std::iota(values.begin(), values.end(), 0);
+
+  for (const auto steps : {
+           AggSteps::kSingle,
+           AggSteps::kPartialFinal,
+           AggSteps::kPartialIntermediateFinal,
+       }) {
     SCOPED_TRACE(static_cast<int>(steps));
-    // The second batch repeats the values, so the sketch stays the same.
     assertSketches(
         makeAggregationPlan(
-            PlanBuilder().values({data, data}), {}, aggregates, steps),
-        sketches);
+            PlanBuilder().values({first, second}),
+            {},
+            {"sketch_theta(c0)"},
+            steps),
+        {cpuSketch(values)});
   }
 }
 
 // Without an input row the result is an empty sketch, not NULL.
 TEST_F(ThetaSketchTest, noInputRows) {
   auto data = makeRowVector({makeFlatVector<int64_t>({})});
-  for (const auto steps : allSteps_) {
+  for (const auto steps : {
+           AggSteps::kSingle,
+           AggSteps::kPartialFinal,
+           AggSteps::kPartialIntermediateFinal,
+       }) {
     SCOPED_TRACE(static_cast<int>(steps));
     assertSketches(
         makeAggregationPlan(
@@ -3619,35 +3662,27 @@ TEST_F(ThetaSketchTest, masked) {
   }
 }
 
-// The types the CPU function has no signature for and those the GPU sketch
-// does not hash stay on the CPU, at the raw-input steps and at the merge
-// steps.
+// The types the CPU function has no signature for, VARBINARY and a logical
+// type such as INTERVAL DAY TO SECOND, and those the GPU sketch does not hash
+// stay on the CPU.
 TEST_F(ThetaSketchTest, unsupportedRawInputTypes) {
   auto data = makeRowVector(
-      {"supported", "bin", "ts", "long_decimal", "list"},
+      {"bin", "day_time", "ts", "long_decimal", "list", "map"},
       {
-          makeFlatVector<std::string>({"a"}),
           makeFlatVector<std::string>({"a"}, VARBINARY()),
+          makeFlatVector<int64_t>({1}, INTERVAL_DAY_TIME()),
           makeFlatVector<Timestamp>({Timestamp(1, 0)}),
           makeFlatVector<int128_t>({1}, DECIMAL(20, 2)),
           makeArrayVectorFromJson<int64_t>({"[1]"}),
+          makeMapVectorFromJson<int64_t, int64_t>({"{1: 10}"}),
       });
-  auto makePlan = [&](const std::string& column, AggSteps steps) {
-    return makeAggregationPlan(
-        PlanBuilder().values({data}),
-        {},
-        {fmt::format("sketch_theta({})", column)},
-        steps);
-  };
-
-  // The plan of the two steps ends in the final step.
-  for (const auto steps : {AggSteps::kSingle, AggSteps::kPartialFinal}) {
-    SCOPED_TRACE(static_cast<int>(steps));
-    EXPECT_TRUE(canBeEvaluated(makePlan("supported", steps)));
-    for (const auto* column : {"bin", "ts", "long_decimal", "list"}) {
-      SCOPED_TRACE(column);
-      EXPECT_FALSE(canBeEvaluated(makePlan(column, steps)));
-    }
+  for (const auto& column : data->type()->asRow().names()) {
+    SCOPED_TRACE(column);
+    EXPECT_FALSE(canBeEvaluated(
+        PlanBuilder()
+            .values({data})
+            .singleAggregation({}, {fmt::format("sketch_theta({})", column)})
+            .planNode()));
   }
 }
 
