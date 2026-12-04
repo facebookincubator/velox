@@ -64,6 +64,21 @@ struct ArrayRemoveFunction {
       out_type<Array<Generic<T1>>>& out,
       const arg_type<Array<Generic<T1>>>& array,
       const arg_type<Generic<T1>>& element) {
+    callGeneric(out, array, element);
+  }
+
+  // Generic implementation for registrations that require orderable elements.
+  void call(
+      out_type<Array<Orderable<T1>>>& out,
+      const arg_type<Array<Orderable<T1>>>& array,
+      const arg_type<Orderable<T1>>& element) {
+    callGeneric(out, array, element);
+  }
+
+ private:
+  template <typename Out, typename In>
+  static void
+  callGeneric(Out& out, const In& array, const exec::GenericView& element) {
     static constexpr CompareFlags kFlags = CompareFlags::equality(
         throwOnNestedNull ? CompareFlags::NullHandlingMode::kNullAsIndeterminate
                           : CompareFlags::NullHandlingMode::kNullAsValue);

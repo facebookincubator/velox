@@ -545,6 +545,25 @@ TEST(SignatureBinderTest, knownOnly) {
   }
 }
 
+TEST(SignatureBinderTest, knownOrderable) {
+  // map(K,V) -> array(K)
+  auto signature = exec::FunctionSignatureBuilder()
+                       .knownOrderableTypeVariable("K")
+                       .typeVariable("V")
+                       .argumentType("map(K,V)")
+                       .returnType("array(K)")
+                       .build();
+  testSignatureBinder(signature, {MAP(INTEGER(), UNKNOWN())}, ARRAY(INTEGER()));
+  testSignatureBinder(
+      signature,
+      {MAP(ROW({INTEGER(), ARRAY(VARCHAR())}), MAP(INTEGER(), INTEGER()))},
+      ARRAY(ROW({INTEGER(), ARRAY(VARCHAR())})));
+  assertCannotBind(signature, {MAP(UNKNOWN(), INTEGER())});
+  assertCannotBind(signature, {MAP(MAP(INTEGER(), INTEGER()), INTEGER())});
+  assertCannotBind(
+      signature, {MAP(ARRAY(MAP(INTEGER(), INTEGER())), INTEGER())});
+}
+
 TEST(SignatureBinderTest, orderableComparable) {
   auto signature = exec::FunctionSignatureBuilder()
                        .orderableTypeVariable("T")

@@ -130,7 +130,9 @@ MapFromArraysFunction::signatures() {
   // array(K), array(V) -> map(K,V)
   return {
       exec::FunctionSignatureBuilder()
-          .knownTypeVariable("K")
+          // Spark rejects keys that are or contain a map, which are the types
+          // that Velox can't order.
+          .knownOrderableTypeVariable("K")
           .typeVariable("V")
           .returnType("map(K,V)")
           .argumentType("array(K)")
