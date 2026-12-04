@@ -356,6 +356,7 @@ jobs:
               - 'velox/experimental/cudf/**'
               - 'velox/experimental/ucx-exchange/**'
               - 'CMake/resolve_dependency_modules/cudf.cmake'
+              - 'CMake/resolve_dependency_modules/datasketches_cuda.cmake'
 
       - name: Copy Shared Libraries for cuDF Test Binaries
         if: ${{ inputs.is-full-mode && ! inputs.use-clang && steps.changes.outputs.cudf && always() }}
