@@ -15,14 +15,32 @@
  */
 #include "velox/core/QueryConfigProvider.h"
 
+#include <algorithm>
+
 #include <glog/logging.h>
+#include "velox/common/base/Exceptions.h"
 #include "velox/core/QueryConfig.h"
 
 namespace facebook::velox::core {
 
+QueryConfigProvider::QueryConfigProvider(
+    std::unordered_map<std::string, std::string> configOverrides,
+    std::unordered_set<std::string> fixedProperties)
+    : configOverrides_(std::move(configOverrides)),
+      fixedProperties_(std::move(fixedProperties)) {
+  const auto& registered = QueryConfig::registeredProperties();
+  for (const auto& name : fixedProperties_) {
+    VELOX_CHECK(
+        std::ranges::find(registered, name, &config::ConfigProperty::name) !=
+            registered.end(),
+        "Unknown fixed query config property: {}",
+        name);
+  }
+}
+
 std::vector<config::ConfigProperty> QueryConfigProvider::properties() const {
   auto props = QueryConfig::registeredProperties();
-  if (configOverrides_.empty()) {
+  if (configOverrides_.empty() && fixedProperties_.empty()) {
     return props;
   }
 
@@ -41,6 +59,10 @@ std::vector<config::ConfigProperty> QueryConfigProvider::properties() const {
       LOG(WARNING) << "Unregistered session property in execution config: "
                    << key;
     }
+  }
+
+  for (const auto& name : fixedProperties_) {
+    props[propIndex.at(name)].fixed = true;
   }
 
   return props;

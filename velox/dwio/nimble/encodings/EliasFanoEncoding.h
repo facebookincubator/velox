@@ -44,6 +44,17 @@
 
 namespace facebook::nimble {
 
+namespace detail::elias_fano {
+
+// The bytes past the end of a Folly Elias-Fano payload that Folly's
+// word-at-a-time reads touch when the upper bits come last and when the lower
+// bits do. Newer Folly names these kUpperTrailingBytes and
+// kLowerTrailingBytes; older versions only document them.
+inline constexpr size_t kUpperTrailingBytes{7};
+inline constexpr size_t kLowerTrailingBytes{8};
+
+} // namespace detail::elias_fano
+
 /// Encodes non-decreasing integers for compact positional and lower-bound
 /// access. This encoding is most useful for sparse sorted identifiers and
 /// offsets where random lookup matters as much as sequential decoding.
@@ -147,6 +158,11 @@ class EliasFanoEncoding final
     return list_;
   }
 
+ protected:
+  bool rebindImpl(
+      std::string_view data,
+      const std::function<void*(uint32_t)>& stringBufferFactory) final;
+
  private:
   static_assert(
       std::is_integral_v<T> && !std::is_same_v<T, bool>,
@@ -186,8 +202,8 @@ class EliasFanoEncoding final
 
   // Makes Folly's word-at-a-time payload reads safe at the end of the stream.
   static constexpr size_t kPayloadPaddingBytes{
-      kUpperFirst ? folly::compression::kLowerTrailingBytes
-                  : folly::compression::kUpperTrailingBytes};
+      kUpperFirst ? detail::elias_fano::kLowerTrailingBytes
+                  : detail::elias_fano::kUpperTrailingBytes};
 
   // Aligns Folly's uint64 pointer tables while encoding into the arena.
   static constexpr size_t kPayloadAlignment{alignof(uint64_t)};
@@ -230,6 +246,10 @@ class EliasFanoEncoding final
     return counter.fetch_add(1, std::memory_order_relaxed);
   }
 
+  // Validates the header and list payload of 'data', the current payload's
+  // encoded data, and points 'list_' at them.
+  void readList(std::string_view data);
+
   // Reads and advances the stateful sequential cursor.
   physicalType readNextValue();
 
@@ -240,7 +260,9 @@ class EliasFanoEncoding final
   List list_;
 
   // Identifies this parsed stream in the per-thread random-read cache.
-  const uint64_t encodingId_{nextEncodingId()};
+  // rebind() assigns a new one, as the next payload's encoded data may land at
+  // the same address.
+  uint64_t encodingId_{nextEncodingId()};
 
   // Cursor created on demand for the stateful Encoding interface. Every
   // sequential operation checks 'row_' against the row count first.
@@ -353,6 +375,22 @@ EliasFanoEncoding<T>::EliasFanoEncoding(
     const std::function<void*(uint32_t)>& /*stringBufferFactory*/,
     const Encoding::Options& options)
     : TypedEncoding<T, physicalType>{pool, data, options} {
+  readList(data);
+}
+
+template <typename T>
+bool EliasFanoEncoding<T>::rebindImpl(
+    std::string_view data,
+    const std::function<void*(uint32_t)>& /*stringBufferFactory*/) {
+  readList(data);
+  encodingId_ = nextEncodingId();
+  reader_.reset();
+  row_ = 0;
+  return true;
+}
+
+template <typename T>
+void EliasFanoEncoding<T>::readList(std::string_view data) {
   NIMBLE_CHECK_FILE_GT(
       this->rowCount(), 0, "EliasFano encoding requires at least one row.");
   const auto dataOffset = this->dataOffset();

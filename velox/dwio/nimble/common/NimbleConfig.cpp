@@ -338,14 +338,6 @@ std::map<uint64_t, float> parseGrowthConfigMap(const std::string& str) {
         "nimble.chunking.writer.wide.schema.max.chunk.size",
         kChunkingWriterWideSchemaMaxChunkSize);
 
-/* static */ Config::Entry<const std::vector<std::string>> Config::FSST_COLUMNS(
-    "nimble.fsst.columns",
-    {},
-    [](const std::vector<std::string>& val) { return folly::join(",", val); },
-    [](const std::string& /* key */, const std::string& val) {
-      return parseVector<std::string>(val);
-    });
-
 /* static */ Config::Entry<const std::vector<std::string>>
     Config::SUBINTSPLIT_COLUMNS(
         "nimble.subintsplit.columns",
@@ -473,6 +465,30 @@ std::map<uint64_t, float> parseGrowthConfigMap(const std::string& str) {
 /* static */ Config::Entry<bool> Config::STRIPE_GROUP_SPARSE_LAYOUT(
     "nimble.stripe_group.sparse_layout",
     false);
+
+/* static */ Config::Entry<const std::vector<std::pair<EncodingType, float>>>
+    Config::STRIPE_GROUP_ENCODING_LAYOUT_READ_FACTORS(
+        "nimble.stripe_group.encoding_layout_read_factors",
+        {},
+        [](const std::vector<std::pair<EncodingType, float>>& readFactors) {
+          std::vector<std::string> parts;
+          std::transform(
+              readFactors.cbegin(),
+              readFactors.cend(),
+              std::back_inserter(parts),
+              [](const auto& readFactor) {
+                return fmt::format(
+                    "{}={}", toString(readFactor.first), readFactor.second);
+              });
+          return folly::join(";", parts);
+        },
+        [](const std::string& /* key */, const std::string& readFactorsConfig) {
+          if (readFactorsConfig.empty()) {
+            return std::vector<std::pair<EncodingType, float>>{};
+          }
+          return ManualEncodingSelectionPolicyFactory::parseEncodingReadFactors(
+              readFactorsConfig);
+        });
 
 /* static */ Config::Entry<double> Config::CHUNK_STATS_MIN_AVG_CHUNKS(
     "nimble.chunk.stats.min_avg_chunks",

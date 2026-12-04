@@ -160,6 +160,43 @@ TEST_F(AverageAggregationTest, avgAllNulls) {
   assertQuery(plan, expected);
 }
 
+TEST_F(AverageAggregationTest, avgTinyint) {
+  // Spark avg accepts every numeric type and sums TINYINT as DOUBLE like the
+  // other integers.
+  std::vector<RowVectorPtr> vectors = {
+      makeRowVector({
+          makeFlatVector<int64_t>({0, 1, 2, 0, 1, 2, 0, 1}),
+          makeNullableFlatVector<int8_t>(
+              {127, -128, std::nullopt, 127, -128, std::nullopt, 1, 5}),
+      }),
+      makeRowVector({
+          makeFlatVector<int64_t>({0, 1, 2, 0, 1, 2, 0, 1}),
+          makeNullableFlatVector<int8_t>(
+              {127, -128, std::nullopt, 127, 0, std::nullopt, -1, 3}),
+      }),
+  };
+  createDuckDbTable(vectors);
+
+  AggregationTester(*this)
+      .inputs(vectors)
+      .aggregates({"spark_avg(c1)"})
+      .withCompanion()
+      .assertResults("SELECT avg(c1) FROM tmp");
+
+  AggregationTester(*this)
+      .inputs(vectors)
+      .groupBy({"c0"})
+      .aggregates({"spark_avg(c1)"})
+      .withCompanion()
+      .assertResults("SELECT c0, avg(c1) FROM tmp GROUP BY c0");
+
+  auto plan = PlanBuilder()
+                  .values(vectors)
+                  .window({"spark_avg(c1) over (partition by c0)"})
+                  .planNode();
+  assertQuery(plan, "SELECT c0, c1, avg(c1) OVER (PARTITION BY c0) FROM tmp");
+}
+
 TEST_F(AverageAggregationTest, avgDecimal) {
   const int64_t kRescale = DecimalUtil::kPowersOfTen[4];
   // Short decimal aggregation.

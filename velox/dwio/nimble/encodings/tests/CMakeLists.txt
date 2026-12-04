@@ -13,7 +13,6 @@
 # limitations under the License.
 add_library(
   nimble_encodings_tests_utils
-  SharedDictionaryEncodingTestUtils.cpp
   TestUtils.cpp
   ../selection/tests/RandomEncodingSelectionPolicy.cpp
   TestUtils.h
@@ -49,6 +48,7 @@ add_executable(
   PartitionedEliasFanoEncodingViewTest.cpp
   ReversedEncodingTest.cpp
   EncodingLayoutTest.cpp
+  EncodingRebindTest.cpp
   EncodingSelectionTest.cpp
   EncodingSliceTest.cpp
   EncodingViewFactoryTest.cpp
@@ -69,6 +69,7 @@ add_executable(
   FrequencyPartitionEncodingTest.cpp
   MainlyConstantEncodingTest.cpp
   MainlyConstantEncodingViewTest.cpp
+  MainlyIntegerEncodingTest.cpp
   NullableEncodingTest.cpp
   NullableEncodingViewTest.cpp
   OpenZLCompressorTest.cpp
@@ -82,6 +83,7 @@ add_executable(
   SequenceEncodingTest.cpp
   SequenceEncodingViewTest.cpp
   SharedDictionaryBuilderTest.cpp
+  SharedDictionaryEncodingRandomizedTest.cpp
   SharedDictionaryEncodingTest.cpp
   SimdForBitpackEncodingViewTest.cpp
   SliceEncodingTest.cpp
@@ -107,6 +109,7 @@ target_link_libraries(
   nimble_common
   nimble_tools_common
   velox_common_base
+  velox_test_util
   gmock
   gtest
   gtest_main

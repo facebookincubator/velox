@@ -127,6 +127,7 @@ struct FormatParam {
   // Codec of the whole body of a kBlob input. Other input versions ignore it.
   CompressionOptions blobCompressionOptions{
       .compressionType = CompressionType::Lz4};
+  bool rebindEncodings{false};
 
   std::string name() const {
     auto base =
@@ -142,6 +143,9 @@ struct FormatParam {
       base += "_NoBufferPool";
     } else if (bufferPoolCapacity != velox::BufferPool::kDefaultCapacity) {
       base += "_BufferPool" + std::to_string(bufferPoolCapacity);
+    }
+    if (rebindEncodings) {
+      base += "_Rebind";
     }
     return base;
   }
@@ -191,6 +195,10 @@ std::vector<FormatParam> allFormatCombinations() {
        EncodingType::Trivial,
        velox::BufferPool::kDefaultCapacity,
        {.compressionType = CompressionType::Uncompressed}},
+      // Projected output decoded with encodings rebound across segments.
+      {.inputVersion = SerializationVersion::kSerialization,
+       .projectVersion = SerializationVersion::kProjection,
+       .rebindEncodings = true},
   };
 }
 
@@ -412,6 +420,7 @@ class ProjectorFormatTest : public ProjectorTestBase,
   DeserializerOptions outputDeserializerOptions() const {
     return {
         .bufferPoolCapacity = GetParam().bufferPoolCapacity,
+        .rebindEncodings = GetParam().rebindEncodings,
     };
   }
 };
@@ -3191,9 +3200,6 @@ TEST_F(ProjectorTest, projectTypeRenamesEveryNestedContainerKind) {
   auto array = builder.createArrayTypeBuilder();
   array->setChildren(makeNestedRow());
   array->setAttributes({{"container", "array"}});
-  auto offsetArray = builder.createArrayWithOffsetsTypeBuilder();
-  offsetArray->setChildren(makeNestedRow());
-  offsetArray->setAttributes({{"container", "offset_array"}});
   auto map = builder.createMapTypeBuilder();
   map->setChildren(
       builder.createScalarTypeBuilder(ScalarKind::Int32), makeNestedRow());
@@ -3205,9 +3211,8 @@ TEST_F(ProjectorTest, projectTypeRenamesEveryNestedContainerKind) {
   auto flatMap = builder.createFlatMapTypeBuilder(ScalarKind::Int32);
   flatMap->addChild("1", builder.createScalarTypeBuilder(ScalarKind::Int64));
 
-  auto root = builder.createRowTypeBuilder(6);
+  auto root = builder.createRowTypeBuilder(5);
   root->addChild("array", array);
-  root->addChild("offset_array", offsetArray);
   root->addChild("map", map);
   root->addChild("sliding_map", slidingMap);
   root->addChild("flat_map", flatMap);
@@ -3217,7 +3222,6 @@ TEST_F(ProjectorTest, projectTypeRenamesEveryNestedContainerKind) {
   const auto newRow = ROW({{"new_value", BIGINT()}});
   const auto projectType = ROW(
       {{"array", ARRAY(newRow)},
-       {"offset_array", ARRAY(newRow)},
        {"map", MAP(INTEGER(), newRow)},
        {"sliding_map", MAP(INTEGER(), newRow)},
        {"flat_map", MAP(INTEGER(), BIGINT())},
@@ -3225,12 +3229,7 @@ TEST_F(ProjectorTest, projectTypeRenamesEveryNestedContainerKind) {
   Projector projector(
       inputSchema,
       makeSubfields(
-          {"array",
-           "offset_array",
-           "map",
-           "sliding_map",
-           "flat_map[1]",
-           "timestamp"}),
+          {"array", "map", "sliding_map", "flat_map[1]", "timestamp"}),
       pool_.get(),
       {.projectVersion = SerializationVersion::kProjection,
        .projectType = projectType});
@@ -3240,12 +3239,9 @@ TEST_F(ProjectorTest, projectTypeRenamesEveryNestedContainerKind) {
       projected.childAt(0)->asArray().elements()->asRow().nameAt(0),
       "new_value");
   EXPECT_EQ(
-      projected.childAt(1)->asArrayWithOffsets().elements()->asRow().nameAt(0),
-      "new_value");
+      projected.childAt(1)->asMap().values()->asRow().nameAt(0), "new_value");
   EXPECT_EQ(
-      projected.childAt(2)->asMap().values()->asRow().nameAt(0), "new_value");
-  EXPECT_EQ(
-      projected.childAt(3)->asSlidingWindowMap().values()->asRow().nameAt(0),
+      projected.childAt(2)->asSlidingWindowMap().values()->asRow().nameAt(0),
       "new_value");
 }
 

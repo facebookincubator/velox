@@ -17,7 +17,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <numeric>
 #include <span>
 #include <utility>
 #include <vector>
@@ -154,6 +153,11 @@ class DictionaryEncoding
   const Encoding* indicesEncoding() const {
     return indicesEncoding_.get();
   }
+
+ protected:
+  bool rebindImpl(
+      std::string_view data,
+      const std::function<void*(uint32_t)>& stringBufferFactory) final;
 
  private:
   // Uses unique-value statistics so repeated input values do not skew sampling.
@@ -310,6 +314,26 @@ DictionaryEncoding<T>::DictionaryEncoding(
 template <typename T>
 void DictionaryEncoding<T>::reset() {
   indicesEncoding_->reset();
+}
+
+template <typename T>
+bool DictionaryEncoding<T>::rebindImpl(
+    std::string_view data,
+    const std::function<void*(uint32_t)>& stringBufferFactory) {
+  const auto* pos = data.data() + this->dataOffset();
+  const uint32_t alphabetSize = encoding::readUint32(pos);
+  alphabetEncoding_ = this->rebindChild(
+      {pos, alphabetSize}, stringBufferFactory, std::move(alphabetEncoding_));
+  const uint32_t alphabetCount = alphabetEncoding_->rowCount();
+  alphabet_.resize(alphabetCount);
+  alphabetEncoding_->materialize(alphabetCount, alphabet_.data());
+  pos += alphabetSize;
+  indicesEncoding_ = this->rebindChild(
+      {pos, static_cast<size_t>(data.data() + data.size() - pos)},
+      stringBufferFactory,
+      std::move(indicesEncoding_));
+  filterCacheInitialized_ = false;
+  return true;
 }
 
 template <typename T>
@@ -551,9 +575,11 @@ class FusedDictionaryIndicesHook : public velox::ValueHook {
 
   // Filter-only process() and processNull() add output rows without advancing
   // numValues(). Sync before anything that reads it, such as processBulk().
+  // numRows() is the recorded output rows, which is 0 without a row filter
+  // (e.g., AlwaysTrue).
   void syncFilterOnlyNumValues() {
     if constexpr (DictionaryVisitor::kFilterOnly) {
-      visitor_.reader().setNumValues(visitor_.reader().outputRows().size());
+      visitor_.reader().setNumValues(visitor_.reader().numRows());
     }
   }
 
@@ -871,20 +897,33 @@ std::string_view DictionaryEncoding<T>::encode(
   // in ascending physical order. Only integers are sorted: a floating-point
   // alphabet would sort by bit pattern rather than by value.
   if constexpr (isIntegralType<T>() && !std::is_same_v<T, bool>) {
-    if (options.sortDictionaryAlphabet && alphabetCount > 1) {
-      ScopedVector<uint32_t> order{alphabetCount, pool, options.bufferPool};
-      std::iota(order.begin(), order.end(), 0);
-      std::sort(order.begin(), order.end(), [&](uint32_t lhs, uint32_t rhs) {
-        return alphabet[lhs] < alphabet[rhs];
-      });
-      ScopedVector<uint32_t> rank{alphabetCount, pool, options.bufferPool};
-      ScopedVector<physicalType> sorted{
+    // An alphabet in first-occurrence order is often sorted already, such as
+    // one of timestamps, and then keeps its indices.
+    if (options.sortDictionaryAlphabet && alphabetCount > 1 &&
+        !std::is_sorted(alphabet.begin(), alphabet.end())) {
+      // Sorts each value together with its index from before the sort. rank
+      // then maps each index to the sorted position of its value. Values are
+      // distinct, so no two compare equal and the order is deterministic.
+      struct IndexedValue {
+        physicalType value;
+        uint32_t index;
+      };
+      ScopedVector<IndexedValue> indexedValues{
           alphabetCount, pool, options.bufferPool};
       for (uint32_t i = 0; i < alphabetCount; ++i) {
-        rank[order[i]] = i;
-        sorted[i] = alphabet[order[i]];
+        indexedValues[i] = {.value = alphabet[i], .index = i};
       }
-      std::copy(sorted.begin(), sorted.end(), alphabet.begin());
+      std::sort(
+          indexedValues.begin(),
+          indexedValues.end(),
+          [](const IndexedValue& lhs, const IndexedValue& rhs) {
+            return lhs.value < rhs.value;
+          });
+      ScopedVector<uint32_t> rank{alphabetCount, pool, options.bufferPool};
+      for (uint32_t i = 0; i < alphabetCount; ++i) {
+        alphabet[i] = indexedValues[i].value;
+        rank[indexedValues[i].index] = i;
+      }
       for (auto& index : indices) {
         index = rank[index];
       }

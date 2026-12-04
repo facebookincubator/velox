@@ -49,26 +49,31 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   static constexpr std::string_view kDwioStorageReadBytes{
       "dwio.storageReadBytes"};
 
-  /// Returns whether this data source can scan 'tableHandle' on the GPU:
+  /// Returns std::nullopt when a cuDF connector reads 'tableHandle' with
+  /// 'outputType' on the GPU for the query behind 'connectorQueryCtx', and
+  /// otherwise why it does not, so that a caller reporting the fallback names
+  /// the cause and not just the scan. It reads on the GPU when:
+  ///  - cuDF is registered and the catalog's 'cudf.enabled' session property
+  ///    does not turn it off (an absent one means the process-wide default),
+  ///  - 'outputType' is representable in cuDF,
   ///  - 'tableHandle' is a Hive table handle,
   ///  - no rows are sampled,
   ///  - every subfield filter is on a top-level column the cuDF AST converts,
   ///  - the remaining filter folds to a constant or references a column, and
   ///  - cuDF evaluates the remaining filter.
   /// The filters are split and folded with 'connectorQueryCtx', and the
-  /// constructor fails for a scan this rejects.
+  /// constructor fails for a scan whose filters this rejects.
+  ///
+  /// Callers that predict which data source a cuDF connector creates must ask
+  /// this rather than re-derive its conditions. A check that needs the query
+  /// config, such as for legacy_cast, cannot be part of it.
   /// NOTE: A remaining filter that casts from VARCHAR, or from TIMESTAMP to
   /// VARCHAR, is not supported, since such a cast depends on session settings
   /// a connector does not see.
   /// NOTE: Partition key filters are checked too, although the Hive data source
   /// tests them per split instead of compiling them.
-  static bool isSupported(
-      const ConnectorTableHandlePtr& tableHandle,
-      const ConnectorQueryCtx& connectorQueryCtx);
-
-  /// Returns why isSupported() rejects 'tableHandle', or std::nullopt if it
-  /// accepts it.
-  static std::optional<std::string> unsupportedReason(
+  static std::optional<std::string> cannotReadReason(
+      const RowTypePtr& outputType,
       const ConnectorTableHandlePtr& tableHandle,
       const ConnectorQueryCtx& connectorQueryCtx);
 
@@ -174,6 +179,10 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   // Whether any subfield filter targets a decimal column. If so, addSplit()
   // rebuilds the pushdown AST against each split's Parquet decimal types.
   bool hasDecimalSubfieldFilter_{false};
+  // Whether any subfield filter compares a timestamp column to a value. If so,
+  // addSplit() rebuilds the subfield AST for each split, since each file's
+  // timestamps can be read at a different unit.
+  bool hasTimestampSubfieldFilter_{false};
 
  private:
   // A partition key the data source resolves from the split.

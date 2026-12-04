@@ -23,7 +23,10 @@
 #include <span>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
+
+#include <folly/CPortability.h>
 
 #include "velox/common/base/BitUtil.h"
 #include "velox/dwio/nimble/common/Vector.h"
@@ -51,39 +54,7 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
         isCommonBits_{this->template getVectorBuffer<uint64_t>()},
         otherValueRanks_{this->template getVectorBuffer<uint32_t>()} {
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::MainlyConstant);
-    const char* pos = data.data() + this->dataOffset_;
-    const auto isCommon =
-        this->readSizedBytes(pos, "MainlyConstant common flags");
-    otherValues_ = detail::createTypedEncodingView<T>(
-        this->readSizedBytes(pos, "MainlyConstant other values"),
-        this->pool_,
-        options);
-    NIMBLE_CHECK_NOT_NULL(otherValues_);
-
-    if constexpr (std::is_same_v<physicalType, std::string_view>) {
-      NIMBLE_CHECK_FILE_GE(
-          this->remainingBytes(pos),
-          sizeof(uint32_t),
-          "Truncated MainlyConstant encoding.");
-      NIMBLE_CHECK_FILE_EQ(
-          this->remainingBytes(pos) - sizeof(uint32_t),
-          encoding::peek<uint32_t>(pos),
-          "Unexpected MainlyConstant view end.");
-    } else {
-      NIMBLE_CHECK_FILE_EQ(
-          this->remainingBytes(pos),
-          sizeof(physicalType),
-          "Unexpected MainlyConstant view end.");
-    }
-    commonValue_ = encoding::read<physicalType>(pos);
-
-    if (!options.cacheEncodingView) {
-      isCommonView_ =
-          detail::createTypedEncodingView<bool>(isCommon, this->pool_, options);
-      NIMBLE_CHECK_NOT_NULL(isCommonView_);
-      return;
-    }
-    buildLookupStructures(isCommon, options);
+    bind(data);
   }
 
   ~MainlyConstantEncodingView() override {
@@ -124,6 +95,55 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
   }
 
  private:
+  bool rebindImpl(std::string_view data) final {
+    bind(data);
+    return true;
+  }
+
+  // Binds the other values of 'data', the encoding that the view is created
+  // over or rebound to, to a view and reads its common value. Binds the common
+  // flags to a view without cacheEncodingView, and builds the lookup
+  // structures from them with it.
+  void bind(std::string_view data) {
+    const char* pos = data.data() + this->dataOffset_;
+    const auto isCommon =
+        this->readSizedBytes(pos, "MainlyConstant common flags");
+    otherValues_ = detail::rebindTypedEncodingView<T>(
+        std::move(otherValues_),
+        this->readSizedBytes(pos, "MainlyConstant other values"),
+        this->pool_,
+        this->options_);
+    NIMBLE_CHECK_NOT_NULL(otherValues_);
+
+    if constexpr (std::is_same_v<physicalType, std::string_view>) {
+      NIMBLE_CHECK_FILE_GE(
+          this->remainingBytes(pos),
+          sizeof(uint32_t),
+          "Truncated MainlyConstant encoding.");
+      NIMBLE_CHECK_FILE_EQ(
+          this->remainingBytes(pos) - sizeof(uint32_t),
+          encoding::peek<uint32_t>(pos),
+          "Unexpected MainlyConstant view end.");
+    } else {
+      NIMBLE_CHECK_FILE_EQ(
+          this->remainingBytes(pos),
+          sizeof(physicalType),
+          "Unexpected MainlyConstant view end.");
+    }
+    commonValue_ = encoding::read<physicalType>(pos);
+
+    if (!cachesLookupStructures()) {
+      isCommonBits_.clear();
+      otherValueRanks_.clear();
+      isCommonView_ = detail::rebindTypedEncodingView<bool>(
+          std::move(isCommonView_), isCommon, this->pool_, this->options_);
+      NIMBLE_CHECK_NOT_NULL(isCommonView_);
+      return;
+    }
+    isCommonView_.reset();
+    buildLookupStructures(isCommon, this->options_);
+  }
+
   void buildLookupStructures(
       std::string_view isCommon,
       const Encoding::Options& options) {
@@ -221,9 +241,10 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
   // other rows, whose first value is at 'otherValue' in 'otherValues_'. 'row'
   // counts from 'offset'. Without the lookup structures, reads the flags of
   // the rows alone and counts the non-common rows before them once, instead
-  // of consulting structures over every row.
+  // of consulting structures over every row. Always inlined, so that
+  // readPhysical() fills the runs in place, as a loop of its own would.
   template <typename OnCommon, typename OnOther>
-  void forEachRun(
+  FOLLY_ALWAYS_INLINE void forEachRun(
       uint32_t offset,
       uint32_t length,
       const OnCommon& onCommon,
@@ -400,14 +421,14 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
   Vector<uint64_t> isCommonBits_;
   // Holds the number of non-common rows before each 64-row word. Together with
   // the bits it maps a row to its position in 'otherValues_' in O(1). Both
-  // vectors are fixed after construction, so concurrent reads are safe. Empty
-  // without cacheEncodingView.
+  // vectors change only when the view is created or rebound, so concurrent
+  // reads are safe. Empty without cacheEncodingView.
   Vector<uint32_t> otherValueRanks_;
   // Answers the flag and the number of non-common rows of single reads. Set
   // only without cacheEncodingView.
   std::unique_ptr<TypedEncodingView<bool>> isCommonView_;
   std::unique_ptr<TypedEncodingView<T>> otherValues_;
-  physicalType commonValue_;
+  physicalType commonValue_{};
 };
 
 } // namespace facebook::nimble

@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 #include "velox/expression/ExprRewriteRegistry.h"
+#include "velox/functions/lib/ArrayContains.h"
+#include "velox/functions/lib/ArrayRemove.h"
 #include "velox/functions/lib/ArrayRemoveNullFunction.h"
 #include "velox/functions/lib/ArrayShuffle.h"
 #include "velox/functions/lib/RegistrationHelpers.h"
@@ -23,6 +25,7 @@
 #include "velox/functions/sparksql/ArrayAppend.h"
 #include "velox/functions/sparksql/ArrayConcat.h"
 #include "velox/functions/sparksql/ArrayFlattenFunction.h"
+#include "velox/functions/sparksql/ArrayGetFunction.h"
 #include "velox/functions/sparksql/ArrayInsert.h"
 #include "velox/functions/sparksql/ArrayMinMaxFunction.h"
 #include "velox/functions/sparksql/ArrayPrepend.h"
@@ -39,7 +42,11 @@ namespace facebook::velox::functions {
 void registerSparkArrayFunctions(const std::string& prefix) {
   VELOX_REGISTER_VECTOR_FUNCTION(udf_reduce, prefix + "aggregate");
   VELOX_REGISTER_VECTOR_FUNCTION(udf_array_constructor, prefix + "array");
-  VELOX_REGISTER_VECTOR_FUNCTION(udf_array_contains, prefix + "array_contains");
+  // Spark compares nulls nested in complex types as values.
+  exec::registerVectorFunction(
+      prefix + "array_contains",
+      arrayContainsSignatures(),
+      makeArrayContains(/*throwOnNestedNull=*/false));
   VELOX_REGISTER_VECTOR_FUNCTION(udf_array_distinct, prefix + "array_distinct");
   VELOX_REGISTER_VECTOR_FUNCTION(udf_array_except, prefix + "array_except");
   VELOX_REGISTER_VECTOR_FUNCTION(
@@ -115,9 +122,14 @@ inline void registerArrayMinMaxFunctions(const std::string& prefix) {
   registerArrayMinMaxFunctions<Orderable<T1>>(prefix);
 }
 
+// Spark compares nulls nested in complex types as values.
+template <typename T>
+using ArrayRemoveFunctionNestedNullAsValue =
+    ArrayRemoveFunction<T, /*throwOnNestedNull=*/false>;
+
 template <typename T>
 inline void registerArrayRemoveFunctions(const std::string& prefix) {
-  registerFunction<ArrayRemoveFunction, Array<T>, Array<T>, T>(
+  registerFunction<ArrayRemoveFunctionNestedNullAsValue, Array<T>, Array<T>, T>(
       {prefix + "array_remove"});
 }
 
@@ -286,6 +298,7 @@ void registerArrayFunctions(const std::string& prefix) {
       Generic<T1>,
       bool>({prefix + "array_insert"});
   VELOX_REGISTER_VECTOR_FUNCTION(udf_array_get, prefix + "get");
+  registerGetArrayItemFunction(prefix + "get_array_item");
   exec::registerStatefulVectorFunction(
       prefix + "shuffle",
       arrayShuffleWithCustomSeedSignatures(),
