@@ -27,38 +27,46 @@
 
 namespace facebook::velox::cudf_velox::detail {
 
-/// Returns true for the column types thetaSketchCompactImage takes: those whose
-/// values the CPU sketch_theta hashes as a 64-bit integer, a double or the
-/// bytes of a string.
+/**
+ * Returns true for the column types serializedThetaSketch takes: those whose
+ * values the CPU sketch_theta hashes as a 64-bit integer, a double or the
+ * bytes of a string.
+ *
+ * @param type Type of a column.
+ * @return Whether serializedThetaSketch takes a column of this type.
+ */
 bool isThetaSketchInputSupported(cudf::type_id type);
 
 /**
- * Builds a Theta sketch over the rows of a null-free column and returns its
- * ordered compact image. The image is byte-identical to the one
- * datasketches-cpp serializes for the same values with the default lg_k and
- * seed, which is what Presto's sketch_theta produces. An empty column gives
- * the image of the empty sketch.
+ * Builds a Theta sketch over the rows of a null-free column and serializes it
+ * as an ordered compact sketch. The bytes are those datasketches-cpp
+ * serializes for the same values with the default lg_k and seed, which is
+ * what Presto's sketch_theta returns. An empty column gives the empty sketch.
  *
  * @param input Column without nulls of a type isThetaSketchInputSupported
  *        accepts.
+ * @param stream CUDA stream of the device work.
  * @param mr Allocates the sketch's temporary device storage.
+ * @return The serialized sketch.
  */
-std::vector<uint8_t> thetaSketchCompactImage(
+std::vector<uint8_t> serializedThetaSketch(
     cudf::column_view const& input,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr);
 
 /**
- * Returns the ordered compact image of the union of the Theta sketches whose
- * compact images are the rows of a null-free STRING column. An empty column
- * gives the image of the empty sketch.
+ * Merges the serialized Theta sketches in the rows of a null-free STRING
+ * column and serializes their union as an ordered compact sketch. An empty
+ * column gives the empty sketch.
  *
- * @param images Column without nulls; each row is one ordered compact image
- *        built with the default lg_k and seed.
+ * @param sketches Column without nulls; each row is an ordered compact sketch
+ *        serialized with the default lg_k and seed.
+ * @param stream CUDA stream of the device work.
  * @param mr Allocates the sketches' temporary device storage.
+ * @return The serialized union.
  */
-std::vector<uint8_t> mergeThetaSketchCompactImages(
-    cudf::column_view const& images,
+std::vector<uint8_t> mergeSerializedThetaSketches(
+    cudf::column_view const& sketches,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr);
 

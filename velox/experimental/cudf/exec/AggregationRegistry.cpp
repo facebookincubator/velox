@@ -53,6 +53,19 @@ std::unordered_set<std::string>& maskSupportedAggregations(
   return reduceNames;
 }
 
+std::unordered_map<std::string, RawInputTypeCheck>& rawInputTypeChecks(
+    const StepAwareAggregationRegistry& registry) {
+  static std::unordered_map<std::string, RawInputTypeCheck> groupbyChecks;
+  static std::unordered_map<std::string, RawInputTypeCheck> reduceChecks;
+  if (&registry == &getGroupbyAggregationRegistry()) {
+    return groupbyChecks;
+  }
+  VELOX_CHECK(
+      &registry == &getReduceAggregationRegistry(),
+      "Raw input type checks are declared for the groupby and reduce registries");
+  return reduceChecks;
+}
+
 bool registerAggregationFunctionForStep(
     StepAwareAggregationRegistry& registry,
     const std::string& name,
@@ -722,6 +735,8 @@ void appendReduceAggregationFunctionForStep(
 void unregisterAggregateFunctions() {
   maskSupportedAggregations(getGroupbyAggregationRegistry()).clear();
   maskSupportedAggregations(getReduceAggregationRegistry()).clear();
+  rawInputTypeChecks(getGroupbyAggregationRegistry()).clear();
+  rawInputTypeChecks(getReduceAggregationRegistry()).clear();
   getGroupbyAggregationRegistry().clear();
   getReduceAggregationRegistry().clear();
 }

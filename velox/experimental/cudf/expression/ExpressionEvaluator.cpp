@@ -645,9 +645,6 @@ bool isCastFromVarcharSupported(cudf::data_type target) {
       cudf::is_floating_point(target);
 }
 
-// Returns true if 'type' is the plain type of its kind. A logical type under
-// another name, such as JSON or INTERVAL DAY TO SECOND, has its own cast rules
-// on the CPU and stays there.
 bool isPlainType(const TypePtr& type) {
   return std::string_view(type->name()) == type->kindName();
 }
