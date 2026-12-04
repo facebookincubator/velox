@@ -17,6 +17,7 @@
 #include "velox/functions/prestosql/DateTimeFunctions.h"
 #include "velox/functions/sparksql/ConvertTimezone.h"
 #include "velox/functions/sparksql/DateTimeFunctions.h"
+#include "velox/functions/sparksql/MakeInterval.h"
 #include "velox/functions/sparksql/MakeTimestamp.h"
 
 namespace facebook::velox::functions::sparksql {
@@ -42,6 +43,7 @@ using TryMakeTimestampWithTimestampUtc =
 } // namespace
 
 void registerDatetimeFunctions(const std::string& prefix) {
+  registerCalendarIntervalType();
   registerFunction<YearFunction, int32_t, Timestamp>({prefix + "year"});
   registerFunction<YearFunction, int32_t, Date>({prefix + "year"});
   registerFunction<WeekFunction, int32_t, Date>({prefix + "week_of_year"});
@@ -144,6 +146,62 @@ void registerDatetimeFunctions(const std::string& prefix) {
       {prefix + "make_ym_interval"});
   registerFunction<MakeYMIntervalFunction, IntervalYearMonth, int32_t, int32_t>(
       {prefix + "make_ym_interval"});
+  registerFunction<MakeIntervalFunction, CalendarIntervalValue>(
+      {prefix + "make_interval"});
+  registerFunction<MakeIntervalFunction, CalendarIntervalValue, int32_t>(
+      {prefix + "make_interval"});
+  registerFunction<
+      MakeIntervalFunction,
+      CalendarIntervalValue,
+      int32_t,
+      int32_t>({prefix + "make_interval"});
+  registerFunction<
+      MakeIntervalFunction,
+      CalendarIntervalValue,
+      int32_t,
+      int32_t,
+      int32_t>({prefix + "make_interval"});
+  registerFunction<
+      MakeIntervalFunction,
+      CalendarIntervalValue,
+      int32_t,
+      int32_t,
+      int32_t,
+      int32_t>({prefix + "make_interval"});
+  registerFunction<
+      MakeIntervalFunction,
+      CalendarIntervalValue,
+      int32_t,
+      int32_t,
+      int32_t,
+      int32_t,
+      int32_t>({prefix + "make_interval"});
+  registerFunction<
+      MakeIntervalFunction,
+      CalendarIntervalValue,
+      int32_t,
+      int32_t,
+      int32_t,
+      int32_t,
+      int32_t,
+      int32_t>({prefix + "make_interval"});
+  registerFunction<
+      MakeIntervalFunction,
+      CalendarIntervalValue,
+      int32_t,
+      int32_t,
+      int32_t,
+      int32_t,
+      int32_t,
+      int32_t,
+      ShortDecimal<P1, S1>>(
+      {prefix + "make_interval"},
+      {
+          exec::SignatureVariable(
+              P1::name(), "18", exec::ParameterType::kIntegerParameter),
+          exec::SignatureVariable(
+              S1::name(), "6", exec::ParameterType::kIntegerParameter),
+      });
   {
     // Seconds argument is decimal(precision, 6); precision is left free
     // (any short-decimal precision is accepted), scale is pinned to 6.
