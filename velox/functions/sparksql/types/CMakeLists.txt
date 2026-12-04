@@ -16,7 +16,12 @@ velox_add_library(velox_spark_types CalendarInterval.cpp HEADERS CalendarInterva
 
 velox_link_libraries(velox_spark_types velox_type fmt::fmt Folly::folly)
 
-velox_add_library(velox_spark_type_registration CalendarIntervalRegistration.cpp)
+velox_add_library(
+  velox_spark_type_registration
+  CalendarIntervalRegistration.cpp
+  HEADERS
+  CalendarIntervalRegistration.h
+)
 velox_link_libraries(velox_spark_type_registration velox_spark_types velox_expression)
 
 if(VELOX_BUILD_TESTING)

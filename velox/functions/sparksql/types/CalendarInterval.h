@@ -74,32 +74,22 @@ struct CalendarInterval {
     return !(*this == other);
   }
 
-  /// Lexicographic comparison by months, then days, then microseconds.
-  /// Used for grouping-like operations (equality partitioning).
-  /// Note: CalendarInterval is comparable but NOT orderable in Spark
-  /// because months and days are not fixed-duration units.
-  int compare(const CalendarInterval& other) const {
-    if (months != other.months) {
-      return months < other.months ? -1 : 1;
-    }
-    if (days != other.days) {
-      return days < other.days ? -1 : 1;
-    }
-    if (microseconds != other.microseconds) {
-      return microseconds < other.microseconds ? -1 : 1;
-    }
-    return 0;
-  }
-
   /// Format matching Spark's CalendarInterval.toString().
   /// Examples:
-  ///   {0, 0, 0}        -> "0 seconds"
-  ///   {14, 0, 0}       -> "1 years 2 months"
-  ///   {0, 5, 0}        -> "5 days"
-  ///   {0, 0, 3723000000} -> "1 hours 2 minutes 3 seconds"
-  ///   {14, 5, 3723000000} -> "1 years 2 months 5 days 1 hours 2 minutes 3
-  ///   seconds"
+  ///   {0, 0, 0} -> "0 seconds"
+  ///   {14, 0, 0} -> "1 years 2 months"
+  ///   {0, 5, 0} -> "5 days"
+  ///   {0, 0, 3'723'000'000} -> "1 hours 2 minutes 3 seconds"
+  ///   {14, 5, 3'723'000'000} ->
+  ///     "1 years 2 months 5 days 1 hours 2 minutes 3 seconds"
   std::string toString() const;
+
+  /// Bounds the formatted size, including signs, units and fractional seconds.
+  static constexpr int32_t kMaxStringSize = 96;
+
+  /// Writes to a buffer of at least kMaxStringSize bytes and returns the number
+  /// of bytes written, without a terminating null.
+  int32_t toString(char* buffer) const;
 };
 
 /// Represents Spark's calendar interval using HUGEINT storage.
@@ -137,15 +127,13 @@ class CalendarIntervalType final : public HugeintType {
   }
 };
 
+/// Identifies the INTERVAL custom type to simple functions.
 struct CalendarIntervalT {
   using type = int128_t;
   static constexpr const char* typeName = "interval";
 };
 
 using CalendarIntervalValue = CustomType<CalendarIntervalT>;
-
-/// Registers the Spark type and casts.
-void registerCalendarIntervalType();
 
 FOLLY_ALWAYS_INLINE std::shared_ptr<const CalendarIntervalType>
 CALENDAR_INTERVAL() {

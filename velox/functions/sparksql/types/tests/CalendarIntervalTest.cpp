@@ -15,142 +15,107 @@
  */
 
 #include <gtest/gtest.h>
+#include <array>
+#include <limits>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/functions/sparksql/types/CalendarInterval.h"
-#include "velox/type/Type.h"
+#include "velox/functions/sparksql/types/CalendarIntervalRegistration.h"
 
 namespace facebook::velox {
+namespace {
 
-class CalendarIntervalTest : public ::testing::Test {
+class CalendarIntervalTest : public testing::Test {
  protected:
   static void SetUpTestSuite() {
     registerCalendarIntervalType();
   }
 };
 
-// --- Pack/Unpack round-trip tests ---
-
-TEST_F(CalendarIntervalTest, packUnpackZero) {
-  CalendarInterval interval(0, 0, 0);
-  auto packed = interval.pack();
-  auto unpacked = CalendarInterval::unpack(packed);
-  EXPECT_EQ(interval, unpacked);
-  EXPECT_EQ(packed, static_cast<int128_t>(0));
+TEST_F(CalendarIntervalTest, packUnpack) {
+  for (const auto& interval : {
+           CalendarInterval(0, 0, 0),
+           CalendarInterval(14, 30, 3'600'000'000),
+           CalendarInterval(-14, -30, -3'600'000'000),
+           CalendarInterval(-1, 5, -1'000'000),
+           CalendarInterval(
+               std::numeric_limits<int32_t>::max(),
+               std::numeric_limits<int32_t>::max(),
+               std::numeric_limits<int64_t>::max()),
+           CalendarInterval(
+               std::numeric_limits<int32_t>::min(),
+               std::numeric_limits<int32_t>::min(),
+               std::numeric_limits<int64_t>::min()),
+       }) {
+    SCOPED_TRACE(interval.toString());
+    EXPECT_EQ(CalendarInterval::unpack(interval.pack()), interval);
+  }
+  EXPECT_EQ(CalendarInterval(0, 0, 0).pack(), 0);
 }
 
-TEST_F(CalendarIntervalTest, packUnpackPositive) {
-  CalendarInterval interval(14, 30, 3600000000L); // 1y2m, 30d, 1h
-  auto packed = interval.pack();
-  auto unpacked = CalendarInterval::unpack(packed);
-  EXPECT_EQ(interval, unpacked);
+TEST_F(CalendarIntervalTest, toString) {
+  // Includes Spark 3.5 CalendarIntervalSuite.toStringTest cases.
+  const std::vector<std::pair<CalendarInterval, std::string>> cases = {
+      {{0, 0, 0}, "0 seconds"},
+      {{34, 0, 0}, "2 years 10 months"},
+      {{-34, 0, 0}, "-2 years -10 months"},
+      {{0, 31, 0}, "31 days"},
+      {{0, -31, 0}, "-31 days"},
+      {{0, 0, 11'580'000'123}, "3 hours 13 minutes 0.000123 seconds"},
+      {{0, 0, -11'580'000'123}, "-3 hours -13 minutes -0.000123 seconds"},
+      {{34, 31, 11'580'000'123},
+       "2 years 10 months 31 days 3 hours 13 minutes 0.000123 seconds"},
+      {{14, 5, 3'723'000'000},
+       "1 years 2 months 5 days 1 hours 2 minutes 3 seconds"},
+      {{0, 0, 1'500'000}, "1.5 seconds"},
+      {{0, 0, -1'500'000}, "-1.5 seconds"},
+      {{0, 0, 1}, "0.000001 seconds"},
+      {{0, 0, -1}, "-0.000001 seconds"},
+      {{0, 0, 1'000'010}, "1.00001 seconds"},
+      {{0, 0, 86'400'000'000}, "24 hours"},
+      {{14, -5, -3'723'000'001},
+       "1 years 2 months -5 days -1 hours -2 minutes -3.000001 seconds"},
+      {{std::numeric_limits<int32_t>::max(),
+        std::numeric_limits<int32_t>::max(),
+        std::numeric_limits<int64_t>::max()},
+       "178956970 years 7 months 2147483647 days "
+       "2562047788 hours 54.775807 seconds"},
+      {{std::numeric_limits<int32_t>::min(),
+        std::numeric_limits<int32_t>::min(),
+        std::numeric_limits<int64_t>::min()},
+       "-178956970 years -8 months -2147483648 days "
+       "-2562047788 hours -54.775808 seconds"},
+  };
+  for (const auto& [interval, expected] : cases) {
+    SCOPED_TRACE(expected);
+    EXPECT_EQ(interval.toString(), expected);
+    std::array<char, CalendarInterval::kMaxStringSize> buffer;
+    const auto size = interval.toString(buffer.data());
+    EXPECT_EQ(std::string_view(buffer.data(), size), expected);
+  }
 }
-
-TEST_F(CalendarIntervalTest, packUnpackNegative) {
-  CalendarInterval interval(-14, -30, -3600000000L);
-  auto packed = interval.pack();
-  auto unpacked = CalendarInterval::unpack(packed);
-  EXPECT_EQ(interval, unpacked);
-}
-
-TEST_F(CalendarIntervalTest, packUnpackMaxValues) {
-  CalendarInterval interval(
-      std::numeric_limits<int32_t>::max(),
-      std::numeric_limits<int32_t>::max(),
-      std::numeric_limits<int64_t>::max());
-  auto packed = interval.pack();
-  auto unpacked = CalendarInterval::unpack(packed);
-  EXPECT_EQ(interval, unpacked);
-}
-
-TEST_F(CalendarIntervalTest, packUnpackMinValues) {
-  CalendarInterval interval(
-      std::numeric_limits<int32_t>::min(),
-      std::numeric_limits<int32_t>::min(),
-      std::numeric_limits<int64_t>::min());
-  auto packed = interval.pack();
-  auto unpacked = CalendarInterval::unpack(packed);
-  EXPECT_EQ(interval, unpacked);
-}
-
-TEST_F(CalendarIntervalTest, packUnpackMixed) {
-  CalendarInterval interval(-1, 5, -1000000L); // -1 month, 5 days, -1 second
-  auto packed = interval.pack();
-  auto unpacked = CalendarInterval::unpack(packed);
-  EXPECT_EQ(interval, unpacked);
-}
-
-// --- toString tests (matching Spark CalendarIntervalSuite) ---
-
-TEST_F(CalendarIntervalTest, toStringZero) {
-  CalendarInterval interval(0, 0, 0);
-  EXPECT_EQ(interval.toString(), "0 seconds");
-}
-
-TEST_F(CalendarIntervalTest, toStringYearsMonths) {
-  CalendarInterval interval(14, 0, 0); // 1 year 2 months
-  EXPECT_EQ(interval.toString(), "1 years 2 months");
-}
-
-TEST_F(CalendarIntervalTest, toStringDays) {
-  CalendarInterval interval(0, 5, 0);
-  EXPECT_EQ(interval.toString(), "5 days");
-}
-
-TEST_F(CalendarIntervalTest, toStringMicroseconds) {
-  // 1 hour, 2 minutes, 3 seconds
-  int64_t micros = 1L * 3600000000L + 2L * 60000000L + 3L * 1000000L;
-  CalendarInterval interval(0, 0, micros);
-  EXPECT_EQ(interval.toString(), "1 hours 2 minutes 3 seconds");
-}
-
-TEST_F(CalendarIntervalTest, toStringFull) {
-  int64_t micros = 1L * 3600000000L + 2L * 60000000L + 3L * 1000000L;
-  CalendarInterval interval(14, 5, micros); // 1y2m 5d 1h2m3s
-  EXPECT_EQ(
-      interval.toString(),
-      "1 years 2 months 5 days 1 hours 2 minutes 3 seconds");
-}
-
-TEST_F(CalendarIntervalTest, toStringNegativeMonths) {
-  CalendarInterval interval(-14, 0, 0); // -1 year -2 months
-  EXPECT_EQ(interval.toString(), "-1 years -2 months");
-}
-
-TEST_F(CalendarIntervalTest, toStringFractionalSeconds) {
-  CalendarInterval interval(0, 0, 1500000L); // 1.5 seconds
-  EXPECT_EQ(interval.toString(), "1.5 seconds");
-}
-
-// --- Equality and comparison ---
 
 TEST_F(CalendarIntervalTest, equality) {
-  CalendarInterval a(1, 2, 3);
-  CalendarInterval b(1, 2, 3);
-  CalendarInterval c(1, 2, 4);
-  EXPECT_EQ(a, b);
-  EXPECT_NE(a, c);
+  const CalendarInterval interval(1, 2, 3);
+  const CalendarInterval sameInterval(1, 2, 3);
+  EXPECT_EQ(interval, sameInterval);
+  EXPECT_NE(interval, CalendarInterval(2, 2, 3));
+  EXPECT_NE(interval, CalendarInterval(1, 3, 3));
+  EXPECT_NE(interval, CalendarInterval(1, 2, 4));
 }
-
-TEST_F(CalendarIntervalTest, compare) {
-  CalendarInterval a(1, 2, 3);
-  CalendarInterval b(1, 2, 4);
-  CalendarInterval c(1, 3, 0);
-  CalendarInterval d(2, 0, 0);
-  EXPECT_LT(a.compare(b), 0);
-  EXPECT_GT(b.compare(a), 0);
-  EXPECT_EQ(a.compare(a), 0);
-  EXPECT_LT(a.compare(c), 0);
-  EXPECT_LT(a.compare(d), 0);
-}
-
-// --- Type system tests ---
 
 TEST_F(CalendarIntervalTest, typeIdentity) {
-  auto type = CALENDAR_INTERVAL();
+  const auto type = CALENDAR_INTERVAL();
   EXPECT_EQ(type->name(), std::string("INTERVAL"));
-  EXPECT_EQ(type->toString(), std::string("INTERVAL"));
+  EXPECT_EQ(type->toString(), "INTERVAL");
   EXPECT_EQ(type->kind(), TypeKind::HUGEINT);
+  EXPECT_EQ(type, CALENDAR_INTERVAL());
+  EXPECT_TRUE(type->equivalent(*CALENDAR_INTERVAL()));
+  EXPECT_FALSE(type->equivalent(*HUGEINT()));
+  EXPECT_TRUE(type->kindEquals(HUGEINT()));
   EXPECT_TRUE(isCalendarIntervalType(type));
   EXPECT_FALSE(isCalendarIntervalType(HUGEINT()));
   EXPECT_FALSE(isCalendarIntervalType(DECIMAL(38, 6)));
@@ -158,50 +123,26 @@ TEST_F(CalendarIntervalTest, typeIdentity) {
   EXPECT_FALSE(isCalendarIntervalType(nullptr));
   EXPECT_FALSE(type->isLongDecimal());
   EXPECT_FALSE(type->isIntervalDayTime());
-  // CalendarInterval is comparable (for grouping) but not orderable.
   EXPECT_TRUE(type->isComparable());
   EXPECT_FALSE(type->isOrderable());
 }
 
-TEST_F(CalendarIntervalTest, typeSingleton) {
-  auto a = CALENDAR_INTERVAL();
-  auto b = CALENDAR_INTERVAL();
-  EXPECT_EQ(a.get(), b.get());
-  EXPECT_TRUE(a->equivalent(*b));
-}
-
-TEST_F(CalendarIntervalTest, typeNotEquivalentToHugeint) {
-  auto calendarType = CALENDAR_INTERVAL();
-  auto hugeintType = HUGEINT();
-  EXPECT_FALSE(calendarType->equivalent(*hugeintType));
-}
-
-TEST_F(CalendarIntervalTest, typeKindEqualsHugeint) {
-  auto calendarType = CALENDAR_INTERVAL();
-  EXPECT_TRUE(calendarType->kindEquals(HUGEINT()));
-}
-
 TEST_F(CalendarIntervalTest, typeSerde) {
   Type::registerSerDe();
-  auto type = CALENDAR_INTERVAL();
-  auto serialized = type->serialize();
+  const auto type = CALENDAR_INTERVAL();
+  const auto serialized = type->serialize();
   EXPECT_EQ(serialized["name"], "Type");
-  auto deserialized = ISerializable::deserialize<Type>(serialized);
+  const auto deserialized = ISerializable::deserialize<Type>(serialized);
   EXPECT_TRUE(type->equivalent(*deserialized));
 }
 
-TEST_F(CalendarIntervalTest, valueToString) {
-  CalendarInterval interval(14, 5, 3723000000L);
-  auto str = interval.toString();
-  EXPECT_EQ(str, "1 years 2 months 5 days 1 hours 2 minutes 3 seconds");
-}
-
 TEST_F(CalendarIntervalTest, customTypeLookup) {
-  auto type = getType("INTERVAL", {});
-  ASSERT_NE(type, nullptr);
-  EXPECT_TRUE(isCalendarIntervalType(type));
+  EXPECT_EQ(getType("INTERVAL", {}), CALENDAR_INTERVAL());
   EXPECT_TRUE(customTypeExists("INTERVAL"));
-  VELOX_ASSERT_THROW(getType("INTERVAL", {TypeParameter(BIGINT())}), "");
+  VELOX_ASSERT_THROW(
+      getType("INTERVAL", {TypeParameter(BIGINT())}),
+      "INTERVAL type does not accept parameters");
 }
 
+} // namespace
 } // namespace facebook::velox

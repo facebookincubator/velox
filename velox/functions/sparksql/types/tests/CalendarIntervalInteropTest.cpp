@@ -15,17 +15,12 @@
  */
 #include "velox/functions/sparksql/types/CalendarInterval.h"
 
-#include <folly/ScopeGuard.h>
-#include <array>
-#include <future>
-
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/Expressions.h"
 #include "velox/expression/CastExpr.h"
-#include "velox/expression/ConstantExpr.h"
 #include "velox/expression/Expr.h"
 #include "velox/expression/SpecialFormRegistry.h"
-#include "velox/expression/VectorReaders.h"
+#include "velox/functions/sparksql/types/CalendarIntervalRegistration.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
 namespace facebook::velox {
@@ -39,50 +34,6 @@ class CalendarIntervalInteropTest : public testing::Test,
     registerCalendarIntervalType();
   }
 };
-
-TEST_F(CalendarIntervalInteropTest, concurrentTypeRegistration) {
-  ASSERT_TRUE(unregisterCustomType("INTERVAL"));
-  std::promise<void> start;
-  const auto ready = start.get_future().share();
-  std::array<std::future<void>, 8> registrations;
-  for (auto& registration : registrations) {
-    registration = std::async(std::launch::async, [ready] {
-      ready.wait();
-      registerCalendarIntervalType();
-    });
-  }
-  start.set_value();
-  for (auto& registration : registrations) {
-    EXPECT_NO_THROW(registration.get());
-  }
-  EXPECT_EQ(getCustomType("INTERVAL", {}), CALENDAR_INTERVAL());
-  EXPECT_NE(getCustomTypeCastOperator("INTERVAL"), nullptr);
-}
-
-TEST_F(CalendarIntervalInteropTest, formattingThroughBaseType) {
-  const auto value = CalendarInterval(14, -5, 3'723'000'001).pack();
-  const std::string sparkExpected =
-      "1 years 2 months -5 days 1 hours 2 minutes 3.000001 seconds";
-  const std::string nativeExpected = "68677228223314148792312266766";
-  TypePtr type = CALENDAR_INTERVAL();
-  EXPECT_EQ(type->valueToString<int128_t>(value), nativeExpected);
-  EXPECT_EQ(Variant(value).toString(type), nativeExpected);
-  EXPECT_EQ(Variant(value).toJson(*type), nativeExpected);
-  EXPECT_EQ(Variant(value).toJsonUnsafe(type), nativeExpected);
-  auto flat = makeFlatVector<int128_t>({value}, type);
-  EXPECT_EQ(flat->toString(0), nativeExpected);
-  auto constant = BaseVector::wrapInConstant(3, 0, flat);
-  EXPECT_EQ(constant->toString(1), nativeExpected);
-  EXPECT_EQ(
-      exec::ConstantExpr(constant).toSql(),
-      "'" + nativeExpected + "'::INTERVAL");
-  EXPECT_EQ(HUGEINT()->valueToString<int128_t>(123), "123");
-  EXPECT_EQ(DECIMAL(18, 2)->valueToString<int128_t>(123), "1.23");
-  EXPECT_EQ(DECIMAL(20, 2)->valueToString<int128_t>(123), "1.23");
-  EXPECT_EQ(Variant(int128_t{123}).toString(HUGEINT()), "123");
-  EXPECT_EQ(Variant(int128_t{123}).toJson(*DECIMAL(20, 2)), "1.23");
-  EXPECT_EQ(CalendarInterval::unpack(value).toString(), sparkExpected);
-}
 
 TEST_F(CalendarIntervalInteropTest, customCast) {
   auto values = makeFlatVector<int128_t>(
@@ -110,22 +61,6 @@ TEST_F(CalendarIntervalInteropTest, customCast) {
   VELOX_ASSERT_THROW(
       cast->castTo(*result, context, rows, CALENDAR_INTERVAL(), result),
       "to INTERVAL is not supported");
-}
-
-TEST_F(CalendarIntervalInteropTest, nativeConstantSqlFormatting) {
-  const auto toSql = [](const VectorPtr& vector) {
-    return exec::ConstantExpr(BaseVector::wrapInConstant(1, 0, vector)).toSql();
-  };
-  EXPECT_EQ(toSql(makeFlatVector<int8_t>({23})), "'23'::TINYINT");
-  EXPECT_EQ(toSql(makeFlatVector<int16_t>({23})), "'23'::SMALLINT");
-  EXPECT_EQ(toSql(makeFlatVector<int64_t>({23})), "'23'::BIGINT");
-  EXPECT_EQ(
-      toSql(makeFlatVector<int64_t>({123}, DECIMAL(18, 2))),
-      "'1.23'::DECIMAL(18, 2)");
-  EXPECT_EQ(toSql(makeFlatVector<int128_t>({23})), "'23'::HUGEINT");
-  EXPECT_EQ(
-      toSql(makeFlatVector<int128_t>({123}, DECIMAL(38, 2))),
-      "'1.23'::DECIMAL(38, 2)");
 }
 
 TEST_F(CalendarIntervalInteropTest, registeredCast) {

@@ -13,11 +13,10 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "velox/functions/sparksql/types/CalendarInterval.h"
-
-#include <mutex>
+#include "velox/functions/sparksql/types/CalendarIntervalRegistration.h"
 
 #include "velox/expression/CastExpr.h"
+#include "velox/functions/sparksql/types/CalendarInterval.h"
 #include "velox/type/CastRegistry.h"
 
 namespace facebook::velox {
@@ -49,9 +48,12 @@ class CalendarIntervalCastOperator final : public exec::CastOperator {
     auto* output = result->asFlatVector<StringView>();
     const auto* intervals = input.as<SimpleVector<int128_t>>();
     context.applyToSelectedNoThrow(rows, [&](auto row) {
-      const auto text =
-          CalendarInterval::unpack(intervals->valueAt(row)).toString();
-      output->set(row, StringView(text));
+      exec::StringWriter writer(output, row);
+      writer.resize(CalendarInterval::kMaxStringSize);
+      writer.resize(
+          CalendarInterval::unpack(intervals->valueAt(row))
+              .toString(writer.data()));
+      writer.finalize();
     });
   }
 };
@@ -59,7 +61,7 @@ class CalendarIntervalCastOperator final : public exec::CastOperator {
 class CalendarIntervalTypeFactory final : public CustomTypeFactory {
  public:
   TypePtr getType(const std::vector<TypeParameter>& parameters) const override {
-    VELOX_CHECK(parameters.empty());
+    VELOX_CHECK(parameters.empty(), "INTERVAL type does not accept parameters");
     return CALENDAR_INTERVAL();
   }
 
@@ -77,16 +79,8 @@ class CalendarIntervalTypeFactory final : public CustomTypeFactory {
 } // namespace
 
 void registerCalendarIntervalType() {
-  static std::mutex mutex;
-  const std::lock_guard<std::mutex> lock(mutex);
-  if (!registerCustomType(
-          "INTERVAL", std::make_unique<const CalendarIntervalTypeFactory>())) {
-    VELOX_USER_CHECK(
-        getCustomType("INTERVAL", {}) == CALENDAR_INTERVAL() &&
-            std::dynamic_pointer_cast<const CalendarIntervalCastOperator>(
-                getCustomTypeCastOperator("INTERVAL")) != nullptr,
-        "INTERVAL is already registered by a different custom type factory");
-  }
+  registerCustomType(
+      "INTERVAL", std::make_unique<const CalendarIntervalTypeFactory>());
   registerCastRules({
       {.fromType = "INTERVAL", .toType = "VARCHAR"},
   });

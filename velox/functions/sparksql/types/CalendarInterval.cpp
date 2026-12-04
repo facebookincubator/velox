@@ -17,8 +17,7 @@
 #include "velox/functions/sparksql/types/CalendarInterval.h"
 
 #include <fmt/format.h>
-#include <cmath>
-#include <sstream>
+#include <cstdlib>
 
 namespace facebook::velox {
 
@@ -29,70 +28,51 @@ constexpr int64_t kMicrosPerHour = 60 * kMicrosPerMinute;
 } // namespace
 
 std::string CalendarInterval::toString() const {
+  char buffer[kMaxStringSize];
+  return std::string(buffer, toString(buffer));
+}
+
+int32_t CalendarInterval::toString(char* buffer) const {
   if (months == 0 && days == 0 && microseconds == 0) {
-    return "0 seconds";
+    return fmt::format_to(buffer, "0 seconds") - buffer;
   }
 
-  std::stringstream ss;
-  bool first = true;
-
+  auto* end = buffer;
   auto append = [&](int64_t value, const char* unit) {
     if (value != 0) {
-      if (!first) {
-        ss << " ";
-      }
-      ss << value << " " << unit;
-      first = false;
+      end = fmt::format_to(end, "{} {} ", value, unit);
     }
   };
 
-  // Split months into years and remaining months (matching Spark).
-  int32_t years = months / 12;
-  int32_t remainingMonths = months % 12;
-  append(years, "years");
-  append(remainingMonths, "months");
-
+  append(months / 12, "years");
+  append(months % 12, "months");
   append(days, "days");
 
-  // Split microseconds into hours, minutes, seconds (matching Spark).
   int64_t remaining = microseconds;
-  int64_t hours = remaining / kMicrosPerHour;
+  append(remaining / kMicrosPerHour, "hours");
   remaining %= kMicrosPerHour;
-  int64_t minutes = remaining / kMicrosPerMinute;
+  append(remaining / kMicrosPerMinute, "minutes");
   remaining %= kMicrosPerMinute;
 
-  append(hours, "hours");
-  append(minutes, "minutes");
-
-  // For seconds, preserve sign and fractional part.
   if (remaining != 0) {
-    int64_t fracMicros = remaining % kMicrosPerSecond;
-    if (fracMicros == 0) {
-      int64_t wholeSecs = remaining / kMicrosPerSecond;
-      append(wholeSecs, "seconds");
+    const auto fraction = std::abs(remaining % kMicrosPerSecond);
+    if (fraction == 0) {
+      append(remaining / kMicrosPerSecond, "seconds");
     } else {
-      if (!first) {
-        ss << " ";
+      end = fmt::format_to(
+          end,
+          "{}{}.{:06}",
+          remaining < 0 ? "-" : "",
+          std::abs(remaining / kMicrosPerSecond),
+          fraction);
+      while (*(end - 1) == '0') {
+        --end;
       }
-      // Format fractional seconds with up to 6 digits, trimming trailing zeros.
-      double secs = static_cast<double>(std::abs(remaining)) / kMicrosPerSecond;
-      std::string secStr = fmt::format("{:.6f}", secs);
-      // Trim trailing zeros.
-      auto pos = secStr.find_last_not_of('0');
-      if (pos != std::string::npos && secStr[pos] == '.') {
-        secStr.erase(pos);
-      } else if (pos != std::string::npos) {
-        secStr.erase(pos + 1);
-      }
-      if (remaining < 0) {
-        ss << "-";
-      }
-      ss << secStr << " seconds";
-      first = false;
+      end = fmt::format_to(end, " seconds ");
     }
   }
 
-  return ss.str();
+  return end - buffer - 1;
 }
 
 } // namespace facebook::velox

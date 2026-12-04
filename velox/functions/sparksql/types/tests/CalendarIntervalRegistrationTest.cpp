@@ -13,51 +13,23 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <gtest/gtest.h>
+
 #include "velox/functions/sparksql/types/CalendarInterval.h"
-
-#include <folly/ScopeGuard.h>
-
-#include "velox/common/base/tests/GTestUtils.h"
-#include "velox/vector/tests/utils/VectorTestBase.h"
+#include "velox/functions/sparksql/types/CalendarIntervalRegistration.h"
 
 namespace facebook::velox {
 namespace {
 
-class CalendarIntervalRegistrationTest : public testing::Test,
-                                         public test::VectorTestBase {
- protected:
-  static void SetUpTestSuite() {
-    memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
-  }
-};
+TEST(CalendarIntervalRegistrationTest, explicitRegistration) {
+  EXPECT_FALSE(customTypeExists("INTERVAL"));
+  registerCalendarIntervalType();
+  EXPECT_EQ(getCustomType("INTERVAL", {}), CALENDAR_INTERVAL());
+  EXPECT_NE(getCustomTypeCastOperator("INTERVAL"), nullptr);
 
-TEST_F(CalendarIntervalRegistrationTest, rejectsConflictingTypeFactory) {
-  class ConflictingFactory final : public CustomTypeFactory {
-   public:
-    TypePtr getType(
-        const std::vector<TypeParameter>& /*parameters*/) const override {
-      return BIGINT();
-    }
-
-    exec::CastOperatorPtr getCastOperator() const override {
-      return nullptr;
-    }
-
-    AbstractInputGeneratorPtr getInputGenerator(
-        const InputGeneratorConfig& /*config*/) const override {
-      return nullptr;
-    }
-  };
-  ASSERT_TRUE(
-      registerCustomType("interval", std::make_unique<ConflictingFactory>()));
-  SCOPE_EXIT {
-    unregisterCustomType("INTERVAL");
-  };
-  VELOX_ASSERT_THROW(
-      registerCalendarIntervalType(),
-      "INTERVAL is already registered by a different custom type factory");
-  EXPECT_EQ(getCustomType("INTERVAL", {}), BIGINT());
-  EXPECT_EQ(getCustomTypeCastOperator("INTERVAL"), nullptr);
+  registerCalendarIntervalType();
+  EXPECT_EQ(getCustomType("INTERVAL", {}), CALENDAR_INTERVAL());
+  EXPECT_NE(getCustomTypeCastOperator("INTERVAL"), nullptr);
 }
 
 } // namespace
