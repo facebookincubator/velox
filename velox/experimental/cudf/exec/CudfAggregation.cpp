@@ -432,7 +432,8 @@ bool canAggregationBeEvaluatedByRegistry(
   // judge, so its companion functions stay on the CPU.
   const auto& checks = rawInputTypeChecks(registry);
   if (auto checkIt = checks.find(originalName); checkIt != checks.end()) {
-    if (originalName != call.name() || !checkIt->second(rawInputTypes)) {
+    if (isCompanionAggregateName(call.name()) ||
+        !checkIt->second(rawInputTypes)) {
       return false;
     }
   }
