@@ -318,6 +318,8 @@ class MinMaxAggregateBase : public exec::Aggregate {
       : exec::Aggregate(resultType), throwOnNestedNulls_(throwOnNestedNulls) {}
 
   bool isFixedSize() const override {
+    // This path always stores the value in a SingleValueAccumulator, including
+    // fixed-width types that provide custom comparison.
     return false;
   }
 
@@ -436,8 +438,7 @@ class MinMaxAggregateBase : public exec::Aggregate {
       auto accumulator = value<SingleValueAccumulator>(group);
       if (!accumulator->hasValue() ||
           compareTest(compare(accumulator, decoded, i, compareFlags))) {
-        auto tracker = trackRowSize(group);
-        accumulator->write(baseVector, indices[i], allocator_);
+        writeValue(group, baseVector, indices[i]);
       }
     });
   }
@@ -468,8 +469,7 @@ class MinMaxAggregateBase : public exec::Aggregate {
       auto accumulator = value<SingleValueAccumulator>(group);
       if (!accumulator->hasValue() ||
           compareTest(compare(accumulator, decoded, 0, compareFlags))) {
-        auto tracker = trackRowSize(group);
-        accumulator->write(baseVector, baseIndex, allocator_);
+        writeValue(group, baseVector, baseIndex);
       }
       return;
     }
@@ -483,8 +483,7 @@ class MinMaxAggregateBase : public exec::Aggregate {
         }
         if (!accumulator->hasValue() ||
             compareTest(compare(accumulator, decoded, i, compareFlags))) {
-          auto tracker = trackRowSize(group);
-          accumulator->write(baseVector, i, allocator_);
+          writeValue(group, baseVector, i);
         }
       });
       return;
@@ -498,8 +497,7 @@ class MinMaxAggregateBase : public exec::Aggregate {
       }
       if (!accumulator->hasValue() ||
           compareTest(compare(accumulator, decoded, i, compareFlags))) {
-        auto tracker = trackRowSize(group);
-        accumulator->write(baseVector, indices[i], allocator_);
+        writeValue(group, baseVector, indices[i]);
       }
     });
   }
@@ -522,6 +520,11 @@ class MinMaxAggregateBase : public exec::Aggregate {
   }
 
  private:
+  void writeValue(char* group, const BaseVector* vector, vector_size_t index) {
+    auto tracker = trackRowSize(group);
+    value<SingleValueAccumulator>(group)->write(vector, index, allocator_);
+  }
+
   const bool throwOnNestedNulls_;
 };
 
