@@ -7,7 +7,7 @@
   "dataFiles" : [ {
     "filePath" : "data/data-0dc5709a-41f1-4b12-8261-b7a488931f47-0.nimble",
     "fileFormat" : "nimble",
-    "fileSize" : 2428,
+    "fileSize" : 2359,
     "rowCount" : 5,
     "level" : 0,
     "minSequenceNumber" : 0,
@@ -19,7 +19,7 @@
   }, {
     "filePath" : "data/data-f072c2a8-e9c9-48ed-a7ba-d5b502aef2de-0.nimble",
     "fileFormat" : "nimble",
-    "fileSize" : 2331,
+    "fileSize" : 2291,
     "rowCount" : 2,
     "level" : 0,
     "minSequenceNumber" : 9,
@@ -31,7 +31,7 @@
   }, {
     "filePath" : "data/data-dfc04353-b4a0-4841-9c1a-dccb18a19a90-0.nimble",
     "fileFormat" : "nimble",
-    "fileSize" : 2381,
+    "fileSize" : 2312,
     "rowCount" : 4,
     "level" : 0,
     "minSequenceNumber" : 5,
