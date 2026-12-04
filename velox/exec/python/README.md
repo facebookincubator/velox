@@ -214,7 +214,7 @@ messages name types as Velox does.
 | BOOLEAN | bool | `bool` | |
 | TINYINT, SMALLINT, INTEGER, BIGINT | int8, int16, int32, int64 | `int` | (must be within the type's range) |
 | REAL, DOUBLE | float, double | `float` | `int` within ±2^53 (for REAL, ±2^24); for REAL, a `float` must be within its range |
-| VARCHAR | utf8_view; the worker also reads utf8 and large_utf8 | `str` | (must be valid UTF-8) |
+| VARCHAR | utf8_view; the worker also reads utf8 and large_utf8 | `str` | `int`, as its decimal digits; a `str` must be valid UTF-8 |
 | VARBINARY | binary_view; the worker also reads binary and large_binary | `bytearray` | `bytes` |
 | DATE | date32 | `datetime.date` | (not `datetime`) |
 | TIMESTAMP | timestamp of any unit, without a time zone | naive `datetime.datetime` in the session time zone, to the microsecond | a `datetime` with a time zone; must not be more precise than the unit |

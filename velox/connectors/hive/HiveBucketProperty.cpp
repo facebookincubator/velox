@@ -64,18 +64,25 @@ HiveBucketProperty::HiveBucketProperty(
     int32_t bucketCount,
     const std::vector<std::string>& bucketedBy,
     const std::vector<TypePtr>& bucketedTypes,
-    const std::vector<HiveSortingColumnPtr>& sortedBy)
+    const std::vector<HiveSortingColumnPtr>& sortedBy,
+    uint32_t numUniqueKeyColumns)
     : kind_(kind),
       bucketCount_(bucketCount),
       bucketedBy_(bucketedBy),
       bucketedTypes_(bucketedTypes),
-      sortedBy_(sortedBy) {
+      sortedBy_(sortedBy),
+      numUniqueKeyColumns_(numUniqueKeyColumns) {
   VELOX_USER_CHECK_GT(bucketCount_, 0, "Hive bucket count can't be zero");
   VELOX_USER_CHECK(!bucketedBy_.empty(), "Hive bucket columns must be set");
   VELOX_USER_CHECK_EQ(
       bucketedBy_.size(),
       bucketedTypes_.size(),
       "The number of hive bucket columns and types do not match {}",
+      toString());
+  VELOX_USER_CHECK_LE(
+      numUniqueKeyColumns_,
+      sortedBy_.size(),
+      "The number of unique key columns is above the number of sort columns {}",
       toString());
 }
 
@@ -100,6 +107,7 @@ folly::dynamic HiveBucketProperty::serialize() const {
   obj["bucketedBy"] = ISerializable::serialize(bucketedBy_);
   obj["bucketedTypes"] = ISerializable::serialize(bucketedTypes_);
   obj["sortedBy"] = ISerializable::serialize(sortedBy_);
+  obj["numUniqueKeyColumns"] = static_cast<int64_t>(numUniqueKeyColumns_);
   return obj;
 }
 
@@ -115,8 +123,16 @@ std::shared_ptr<HiveBucketProperty> HiveBucketProperty::deserialize(
   const auto sortedBy =
       ISerializable::deserialize<std::vector<HiveSortingColumn>>(
           obj["sortedBy"], context);
+  // Absent in plans serialized before numUniqueKeyColumns existed.
+  const auto numUniqueKeyColumns =
+      static_cast<uint32_t>(obj.getDefault("numUniqueKeyColumns", 0).asInt());
   return std::make_shared<HiveBucketProperty>(
-      kind, bucketCount, bucketedBy, bucketedTypes, sortedBy);
+      kind,
+      bucketCount,
+      bucketedBy,
+      bucketedTypes,
+      sortedBy,
+      numUniqueKeyColumns);
 }
 
 void HiveBucketProperty::registerSerDe() {
@@ -141,6 +157,9 @@ std::string HiveBucketProperty::toString() const {
     for (const auto& sortColumn : sortedBy_) {
       out << "\t\t" << sortColumn->toString() << "\n";
     }
+  }
+  if (numUniqueKeyColumns_ > 0) {
+    out << "\tUnique Key Columns: " << numUniqueKeyColumns_ << "\n";
   }
   out << "]\n";
   return out.str();

@@ -43,7 +43,8 @@ class CudfTopNRowNumber : public CudfOperatorBase {
       exec::DriverCtx* driverCtx,
       const std::shared_ptr<const core::TopNRowNumberNode>& node);
 
-  /// Checks whether the ranking function and key types are supported on GPU.
+  /// Checks whether the ranking function and sorting key types are supported
+  /// on GPU.
   static bool canRunOnGPU(const core::TopNRowNumberNode& node);
 
   bool needsInput() const override {

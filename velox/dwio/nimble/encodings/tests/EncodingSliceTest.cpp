@@ -52,8 +52,10 @@
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/VarintEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
+#include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/deprecated/BlockBitPackingEncoding.h"
+#include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/encodings/tests/TestUtils.h"
 
 using namespace facebook;
@@ -518,6 +520,48 @@ TYPED_TEST(EncodingSliceTypedTest, materializesRandomRanges) {
   }
 }
 
+TYPED_TEST(EncodingSliceTypedTest, slicesSliceOfRandomRanges) {
+  using EncodingType = typename TypeParam::EncodingType;
+  using T = typename EncodingType::cppDataType;
+  constexpr uint32_t kIterations{64};
+  std::mt19937 rng{
+      0x51ce0000u +
+      static_cast<uint32_t>(
+          nimble::test::Encoder<EncodingType>::encodingType())};
+
+  for (uint32_t iteration = 0; iteration < kIterations; ++iteration) {
+    SCOPED_TRACE(testing::Message() << "iteration=" << iteration);
+    const auto rowCount = std::uniform_int_distribution<uint32_t>{1, 128}(rng);
+    const auto values =
+        this->template makeRandomValuesForEncoding<EncodingType>(rng, rowCount);
+    const auto offset =
+        std::uniform_int_distribution<uint32_t>{0, rowCount - 1}(rng);
+    const auto length =
+        std::uniform_int_distribution<uint32_t>{1, rowCount - offset}(rng);
+    const auto innerOffset =
+        std::uniform_int_distribution<uint32_t>{0, length - 1}(rng);
+    const auto innerLength =
+        std::uniform_int_distribution<uint32_t>{1, length - innerOffset}(rng);
+    SCOPED_TRACE(
+        testing::Message() << "rowCount=" << rowCount << ", offset=" << offset
+                           << ", length=" << length << ", innerOffset="
+                           << innerOffset << ", innerLength=" << innerLength);
+    const auto encoded =
+        nimble::test::Encoder<EncodingType>::encode(*this->buffer_, values);
+
+    // A slice that cuts a run or a block comes back as a SliceEncoding, which
+    // the second slice reads.
+    const auto sliced = this->slice(encoded, offset, length);
+    const auto slicedTwice = this->slice(sliced, innerOffset, innerLength);
+
+    nimble::Vector<T> output{this->pool_.get(), innerLength};
+    this->createEncoding(slicedTwice)->materialize(innerLength, output.data());
+    EXPECT_EQ(
+        std::vector<T>(output.begin(), output.end()),
+        this->stdVector(values, offset + innerOffset, innerLength));
+  }
+}
+
 TEST_F(EncodingSliceTest, huffmanSingleSymbolRangeSlicesToConstant) {
   const auto values = makeVector<uint32_t>({10, 11, 10, 12, 12, 12, 10, 11});
   const auto encoded =
@@ -816,6 +860,177 @@ TEST_F(EncodingSliceTest, rejectsVarintSliceOfTruncatedData) {
   }
 }
 
+TEST_F(EncodingSliceTest, reselectsChildEncodingsOfRange) {
+  // A slice that starts inside a Delta stream re-encodes the range. The child
+  // streams of the range are computed from its values, so a child encoding
+  // chosen for the source may reject them.
+  const nimble::EncodingLayout trivial{
+      nimble::EncodingType::Trivial, {}, nimble::CompressionType::Uncompressed};
+  const auto dictionary = [](nimble::EncodingType alphabet,
+                             nimble::EncodingType indices) {
+    return nimble::EncodingLayout{
+        nimble::EncodingType::Dictionary,
+        {},
+        nimble::CompressionType::Uncompressed,
+        {
+            nimble::EncodingLayout{
+                alphabet, {}, nimble::CompressionType::Uncompressed},
+            nimble::EncodingLayout{
+                indices, {}, nimble::CompressionType::Uncompressed},
+        }};
+  };
+  const auto delta = [&](nimble::EncodingLayout deltas,
+                         nimble::EncodingLayout restatements) {
+    return nimble::EncodingLayout{
+        nimble::EncodingType::Delta,
+        {},
+        nimble::CompressionType::Uncompressed,
+        {std::move(deltas), std::move(restatements), trivial}};
+  };
+  const auto testSlice = [&](const nimble::EncodingLayout& layout,
+                             const nimble::Vector<int64_t>& values,
+                             bool sortDictionaryAlphabet,
+                             uint32_t offset,
+                             uint32_t length) {
+    nimble::Encoding::Options writeOptions;
+    writeOptions.sortDictionaryAlphabet = sortDictionaryAlphabet;
+    const auto encoded = nimble::EncodingFactory::encode<int64_t>(
+        std::make_unique<nimble::ReplayedEncodingSelectionPolicy<int64_t>>(
+            layout,
+            nimble::CompressionOptions{},
+            [](nimble::DataType dataType)
+                -> std::unique_ptr<nimble::EncodingSelectionPolicyBase> {
+              return nimble::ManualEncodingSelectionPolicyFactory{}
+                  .createPolicy(dataType);
+            }),
+        {values.data(), values.size()},
+        *buffer_,
+        writeOptions);
+
+    auto encoding = createEncoding(slice(encoded, offset, length));
+    ASSERT_EQ(encoding->rowCount(), length);
+    nimble::Vector<int64_t> output{pool_.get(), length};
+    encoding->materialize(length, output.data());
+    EXPECT_EQ(
+        std::vector<int64_t>(output.begin(), output.end()),
+        stdVector(values, offset, length));
+  };
+
+  // The writer sorted the alphabet of the deltas, {1, 3, 5}, and stored
+  // it as DeltaBlock, which needs non-decreasing values. In first-occurrence
+  // order, the alphabet of the deltas of rows [2, 11) is {3, 5, 1}.
+  {
+    SCOPED_TRACE("DeltaBlock alphabet");
+    testSlice(
+        delta(
+            dictionary(
+                nimble::EncodingType::DeltaBlock,
+                nimble::EncodingType::Trivial),
+            trivial),
+        makeVector<int64_t>(
+            {100, 105, 106, 109, 114, 115, 50, 55, 56, 59, 64, 65, 70}),
+        /*sortDictionaryAlphabet=*/true,
+        /*offset=*/2,
+        /*length=*/9);
+  }
+
+  // The sorted alphabet of the deltas, {1, 2, 3, 4, 5}, is an arithmetic
+  // progression, so the writer stored it as Sequence. The deltas of rows
+  // [6, 12) hold only {1, 3, 4}, which is not a progression in any order.
+  {
+    SCOPED_TRACE("Sequence alphabet");
+    testSlice(
+        delta(
+            dictionary(
+                nimble::EncodingType::Sequence, nimble::EncodingType::Trivial),
+            trivial),
+        makeVector<int64_t>(
+            {100, 101, 103, 106, 110, 115, 116, 119, 123, 127, 128, 131}),
+        /*sortDictionaryAlphabet=*/true,
+        /*offset=*/6,
+        /*length=*/6);
+  }
+
+  // The writer did not sort alphabets. The alphabet of the deltas, {1, 2},
+  // first occurs in increasing order, so DeltaBlock can store it. The
+  // restatements [50, 50, 30, 30] have alphabet {50, 30} and indices
+  // [0, 0, 1, 1], which DeltaBlock can store too. Rows [4, 12) have
+  // restatements [51, 30, 30], whose indices decrease once their alphabet is
+  // sorted.
+  {
+    SCOPED_TRACE("DeltaBlock indices of an unsorted alphabet");
+    testSlice(
+        delta(
+            dictionary(
+                nimble::EncodingType::DeltaBlock,
+                nimble::EncodingType::Trivial),
+            dictionary(
+                nimble::EncodingType::Trivial,
+                nimble::EncodingType::DeltaBlock)),
+        makeVector<int64_t>({50, 51, 53, 50, 51, 53, 30, 31, 33, 30, 31, 33}),
+        /*sortDictionaryAlphabet=*/false,
+        /*offset=*/4,
+        /*length=*/8);
+  }
+
+  // The restatements [10, 21] are non-decreasing, so DeltaBlock can store them.
+  // The first row of a range is a restatement too, so rows [2, 5) have
+  // restatements [25, 21].
+  {
+    SCOPED_TRACE("DeltaBlock restatements");
+    testSlice(
+        delta(
+            trivial,
+            nimble::EncodingLayout{
+                nimble::EncodingType::DeltaBlock,
+                {},
+                nimble::CompressionType::Uncompressed}),
+        makeVector<int64_t>({10, 20, 25, 21, 30}),
+        /*sortDictionaryAlphabet=*/false,
+        /*offset=*/2,
+        /*length=*/3);
+  }
+
+  // The deltas [1, 1, 2, 2, 3, 3] have run lengths [2, 2, 2], which Constant
+  // stores. The range cuts the first run, so the deltas of rows [3, 7) have run
+  // lengths [1, 2].
+  {
+    SCOPED_TRACE("Constant run lengths");
+    testSlice(
+        delta(
+            nimble::EncodingLayout{
+                nimble::EncodingType::RLE,
+                {},
+                nimble::CompressionType::Uncompressed,
+                {
+                    nimble::EncodingLayout{
+                        nimble::EncodingType::Constant,
+                        {},
+                        nimble::CompressionType::Uncompressed},
+                    trivial,
+                }},
+            trivial),
+        makeVector<int64_t>({100, 101, 102, 104, 106, 109, 112}),
+        /*sortDictionaryAlphabet=*/false,
+        /*offset=*/3,
+        /*length=*/4);
+  }
+
+  // A range of one row has no deltas, and Dictionary rejects an empty stream.
+  {
+    SCOPED_TRACE("Empty deltas");
+    testSlice(
+        delta(
+            dictionary(
+                nimble::EncodingType::Trivial, nimble::EncodingType::Trivial),
+            trivial),
+        makeVector<int64_t>({100, 105, 106, 109}),
+        /*sortDictionaryAlphabet=*/false,
+        /*offset=*/2,
+        /*length=*/1);
+  }
+}
+
 TEST_F(EncodingSliceTest, materializesCompressedTrivialRangeWithoutWrapper) {
   nimble::Vector<uint32_t> values{pool_.get()};
   values.resize(1024);
@@ -934,6 +1149,24 @@ TEST_F(EncodingSliceTest, slicesWithValueDelta) {
         uint32_t{3});
   }
 
+  // A zero delta returns the slice without a wrapper.
+  {
+    const auto values = makeVector<int32_t>({10, 11, 12, 13, 14, 15});
+    const auto encoded =
+        nimble::test::Encoder<nimble::TrivialEncoding<int32_t>>::encode(
+            *buffer_, values);
+    const auto sliced = nimble::EncodingFactory::slice(
+        encoded,
+        /*offset=*/2,
+        /*length=*/3,
+        /*valueDelta=*/0,
+        *buffer_,
+        nimble::Encoding::Options{});
+    EXPECT_EQ(
+        nimble::EncodingPrefix::encodingType(sliced),
+        nimble::EncodingType::Trivial);
+  }
+
   // RLE cannot absorb the delta, so the reader applies it.
   {
     const auto values = makeVector<int32_t>({10, 10, 11, 11, 12, 12});
@@ -959,6 +1192,217 @@ TEST_F(EncodingSliceTest, slicesWithValueDelta) {
             *buffer_,
             nimble::Encoding::Options{}),
         "A value delta requires an integer stream");
+  }
+}
+
+TEST_F(EncodingSliceTest, slicesSliceEncodingBySlicingInner) {
+  for (const bool useVarintRowCount : {false, true}) {
+    SCOPED_TRACE(
+        testing::Message() << "useVarintRowCount=" << useVarintRowCount);
+    nimble::Encoding::Options options;
+    options.useVarintRowCount = useVarintRowCount;
+    const auto read = [&](std::string_view encoded, uint32_t numRows) {
+      auto encoding = nimble::EncodingFactory{options}.create(
+          *pool_, encoded, /*stringBufferFactory=*/nullptr);
+      std::vector<int32_t> output(numRows);
+      encoding->materialize(numRows, output.data());
+      return output;
+    };
+
+    // Without a value delta, the slice is the slice of the inner encoding, so
+    // slicing again adds no wrapper.
+    {
+      const auto inner =
+          nimble::test::Encoder<nimble::TrivialEncoding<int32_t>>::encode(
+              *buffer_,
+              makeVector<int32_t>({10, 11, 12, 13, 14, 15, 16, 17}),
+              nimble::CompressionType::Uncompressed,
+              options);
+      const auto wrapped = nimble::SliceEncoding<int32_t>::wrap(
+          inner,
+          /*offset=*/1,
+          /*length=*/6,
+          *buffer_,
+          /*valueDelta=*/0,
+          options);
+
+      const auto sliced = nimble::EncodingFactory::slice(
+          wrapped, /*offset=*/2, /*length=*/3, *buffer_, options);
+
+      EXPECT_EQ(
+          nimble::EncodingPrefix::encodingType(sliced),
+          nimble::EncodingType::Trivial);
+      EXPECT_EQ(read(sliced, 3), (std::vector<int32_t>{13, 14, 15}));
+    }
+
+    // RLE cannot absorb a value delta, so the wrapper keeps it.
+    {
+      const auto inner =
+          nimble::test::Encoder<nimble::RLEEncoding<int32_t>>::encode(
+              *buffer_,
+              makeVector<int32_t>({10, 10, 11, 11, 12, 12, 13, 13}),
+              nimble::CompressionType::Uncompressed,
+              options);
+      const auto wrapped = nimble::SliceEncoding<int32_t>::wrap(
+          inner,
+          /*offset=*/1,
+          /*length=*/6,
+          *buffer_,
+          /*valueDelta=*/-10,
+          options);
+
+      const auto sliced = nimble::EncodingFactory::slice(
+          wrapped, /*offset=*/2, /*length=*/3, *buffer_, options);
+
+      const nimble::SliceEncoding<int32_t> sliceEncoding{
+          *pool_, sliced, /*stringBufferFactory=*/nullptr, options};
+      EXPECT_EQ(sliceEncoding.valueDelta(), -10);
+      EXPECT_EQ(read(sliced, 3), (std::vector<int32_t>{1, 2, 2}));
+    }
+
+    // A SliceEncoding that wraps another one keeps the value delta of each.
+    {
+      const auto inner =
+          nimble::test::Encoder<nimble::RLEEncoding<int32_t>>::encode(
+              *buffer_,
+              makeVector<int32_t>({10, 10, 11, 11, 12, 12, 13, 13}),
+              nimble::CompressionType::Uncompressed,
+              options);
+      // Rows 1 to 6 shifted by -10 are {0, 1, 1, 2, 2, 3}.
+      const auto wrapped = nimble::SliceEncoding<int32_t>::wrap(
+          inner,
+          /*offset=*/1,
+          /*length=*/6,
+          *buffer_,
+          /*valueDelta=*/-10,
+          options);
+      // Rows 1 to 4 of those shifted by 3 are {4, 4, 5, 5}.
+      const auto wrappedTwice = nimble::SliceEncoding<int32_t>::wrap(
+          wrapped,
+          /*offset=*/1,
+          /*length=*/4,
+          *buffer_,
+          /*valueDelta=*/3,
+          options);
+
+      const auto sliced = nimble::EncodingFactory::slice(
+          wrappedTwice, /*offset=*/1, /*length=*/2, *buffer_, options);
+
+      EXPECT_EQ(read(sliced, 2), (std::vector<int32_t>{4, 5}));
+    }
+  }
+}
+
+TEST_F(EncodingSliceTest, slicesSliceEncodingRowByRow) {
+  // Runs of 4 rows: 7, 8, 9, ...
+  nimble::Vector<int32_t> values{pool_.get()};
+  for (int32_t i = 0; i < 32; ++i) {
+    values.push_back(7 + i / 4);
+  }
+  const auto encoded =
+      nimble::test::Encoder<nimble::RLEEncoding<int32_t>>::encode(
+          *buffer_, values);
+  // Rows [2, 26) cut the first and the last run, so the slice keeps both runs
+  // whole and wraps them.
+  constexpr uint32_t kOffset{2};
+  constexpr uint32_t kLength{24};
+  const auto sliced = slice(encoded, kOffset, kLength);
+  ASSERT_EQ(
+      nimble::EncodingPrefix::encodingType(sliced),
+      nimble::EncodingType::Slice);
+
+  for (uint32_t row = 0; row < kLength; ++row) {
+    SCOPED_TRACE(fmt::format("row {}", row));
+
+    const auto rowSlice = slice(sliced, row, /*length=*/1);
+
+    // The slice of a row holds only the run of that row.
+    EXPECT_LT(rowSlice.size(), sliced.size());
+    int32_t value{0};
+    createEncoding(rowSlice)->materialize(1, &value);
+    EXPECT_EQ(value, values[kOffset + row]);
+  }
+}
+
+TEST_F(EncodingSliceTest, slicesSliceEncodingOfStringsAndBools) {
+  {
+    const auto inner = nimble::test::
+        Encoder<nimble::TrivialEncoding<std::string_view>>::encode(
+            *buffer_,
+            makeVector<std::string_view>(
+                {"alpha", "beta", "gamma", "delta", "epsilon"}));
+    const auto wrapped = nimble::SliceEncoding<std::string_view>::wrap(
+        inner, /*offset=*/1, /*length=*/3, *buffer_);
+
+    const auto sliced = slice(wrapped, /*offset=*/1, /*length=*/2);
+
+    nimble::Vector<std::string_view> output{pool_.get(), 2};
+    createEncoding(sliced)->materialize(2, output.data());
+    EXPECT_EQ(
+        std::vector<std::string_view>(output.begin(), output.end()),
+        (std::vector<std::string_view>{"gamma", "delta"}));
+  }
+
+  {
+    const auto inner =
+        nimble::test::Encoder<nimble::TrivialEncoding<bool>>::encode(
+            *buffer_, makeVector<bool>({true, false, false, true, true}));
+    const auto wrapped = nimble::SliceEncoding<bool>::wrap(
+        inner, /*offset=*/1, /*length=*/3, *buffer_);
+
+    const auto sliced = slice(wrapped, /*offset=*/1, /*length=*/2);
+
+    nimble::Vector<bool> output{pool_.get(), 2};
+    createEncoding(sliced)->materialize(2, output.data());
+    EXPECT_EQ(
+        std::vector<bool>(output.begin(), output.end()),
+        (std::vector<bool>{false, true}));
+  }
+}
+
+TEST_F(EncodingSliceTest, rejectsSliceEncodingSliceOfCorruptData) {
+  const auto values = makeVector<int32_t>({10, 11, 12, 13, 14, 15});
+  const auto inner =
+      nimble::test::Encoder<nimble::TrivialEncoding<int32_t>>::encode(
+          *buffer_, values);
+  const std::string wrapped{nimble::SliceEncoding<int32_t>::wrap(
+      inner, /*offset=*/1, /*length=*/4, *buffer_)};
+  constexpr uint32_t kRowOffsetIndex{nimble::EncodingPrefix::kFixedPrefixSize};
+  constexpr uint32_t kValueDeltaIndex{kRowOffsetIndex + sizeof(uint32_t)};
+  // The zero value delta takes one byte.
+  constexpr uint32_t kInnerIndex{kValueDeltaIndex + 1};
+  const auto sliceOf = [&](std::string_view encoded) {
+    return nimble::EncodingFactory::slice(
+        encoded,
+        /*offset=*/1,
+        /*length=*/2,
+        *buffer_,
+        nimble::Encoding::Options{});
+  };
+
+  // Cuts the prefix of the inner encoding.
+  {
+    const auto corrupt = wrapped.substr(0, kInnerIndex + 2);
+    NIMBLE_ASSERT_FILE_THROW(sliceOf(corrupt), "Truncated encoding prefix.");
+  }
+
+  // Changes the data type of the inner encoding.
+  {
+    auto corrupt = wrapped;
+    corrupt[kInnerIndex + nimble::EncodingPrefix::kDataTypeOffset] =
+        static_cast<char>(nimble::DataType::Int64);
+    NIMBLE_ASSERT_FILE_THROW(
+        sliceOf(corrupt),
+        "Slice and its inner encoding must have the same data type.");
+  }
+
+  // The 4 rows of the wrapper from inner row 3 run past the 6 inner rows.
+  {
+    auto corrupt = wrapped;
+    corrupt[kRowOffsetIndex] = 3;
+    NIMBLE_ASSERT_FILE_THROW(
+        sliceOf(corrupt),
+        "Slice ends past the last row of its inner encoding.");
   }
 }
 

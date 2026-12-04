@@ -227,9 +227,15 @@ HiveDataSink::HiveDataSink(
       "Unsupported commit strategy: {}",
       CommitStrategyName::toName(commitStrategy_));
 
-  const uint32_t numUniqueKeyColumns =
-      hiveConfig_->sortWriterNumUniqueKeyColumns(
-          connectorQueryCtx->sessionProperties());
+  // The table's unique key columns take precedence over the session property,
+  // so a table that declares them is deduped without every writer setting it.
+  uint32_t numUniqueKeyColumns = hiveConfig_->sortWriterNumUniqueKeyColumns(
+      connectorQueryCtx->sessionProperties());
+  if (isBucketed() &&
+      insertTableHandle_->bucketProperty()->numUniqueKeyColumns() > 0) {
+    numUniqueKeyColumns =
+        insertTableHandle_->bucketProperty()->numUniqueKeyColumns();
+  }
   if (numUniqueKeyColumns > 0) {
     VELOX_USER_CHECK(
         isBucketed(),

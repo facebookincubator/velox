@@ -76,6 +76,11 @@ class ResultStaging {
 
   void setReturnBuffer(GpuArena& arena, ResultBuffer& result);
 
+  /// Returns the device side buffers made so far and gives up their ownership.
+  std::vector<WaveBufferPtr> releaseBuffers() {
+    return std::move(buffers_);
+  }
+
  private:
   void registerPointerInternal(BufferId id, void** pointer, bool clear);
 

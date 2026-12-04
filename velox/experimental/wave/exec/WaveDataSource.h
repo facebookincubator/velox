@@ -24,6 +24,7 @@
 
 namespace facebook::velox::wave {
 
+class SharedScanState;
 class WaveSplitReader;
 
 /// A delegate produced by a regular Velox connector::DataSource for reading its
@@ -33,9 +34,13 @@ class WaveDataSource : public std::enable_shared_from_this<WaveDataSource> {
  public:
   virtual ~WaveDataSource() = default;
 
-  /// Sets the operand ids of the subfields that are projected out.
-  void setOutputOperands(const DefinesMap& defines) {
+  /// Sets the operand ids of the subfields that are projected out and the
+  /// state shared with the data sources of the other drivers of the scan.
+  void setOutputOperands(
+      const DefinesMap& defines,
+      std::shared_ptr<SharedScanState> sharedState) {
     defines_ = &defines;
+    sharedState_ = std::move(sharedState);
   }
 
   virtual void addDynamicFilter(
@@ -64,6 +69,7 @@ class WaveDataSource : public std::enable_shared_from_this<WaveDataSource> {
 
  protected:
   const DefinesMap* defines_{nullptr};
+  std::shared_ptr<SharedScanState> sharedState_;
 };
 
 } // namespace facebook::velox::wave

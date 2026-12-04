@@ -44,8 +44,4 @@ std::shared_ptr<const SharedDictionaryAlphabet> createSharedDictionaryAlphabet(
       encodedAlphabet, std::move(encodedAlphabetOwner), pool);
 }
 
-std::string_view encodeSharedDictionary(
-    Buffer& buffer,
-    const std::vector<uint32_t>& indices);
-
 } // namespace facebook::nimble::test
