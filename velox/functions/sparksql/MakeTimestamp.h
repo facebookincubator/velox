@@ -16,7 +16,7 @@
 #pragma once
 
 #include "velox/functions/Macros.h"
-#include "velox/functions/sparksql/AnsiMode.h"
+#include "velox/functions/sparksql/SparkErrors.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/TimestampUtils.h"
 #include "velox/type/TimestampConversion.h"
@@ -34,36 +34,68 @@ inline std::optional<Timestamp> buildTimestampFromFields(
     int32_t minute,
     int64_t micros,
     bool ansiEnabled) {
-  if (hour < 0 || hour >= 24) {
-    return nullOrUserFail(
-        ansiEnabled, "Invalid value for hour, must be in [0, 24): {}", hour);
-  }
-  if (minute < 0 || minute >= 60) {
-    return nullOrUserFail(
-        ansiEnabled,
-        "Invalid value for minute, must be in [0, 60): {}",
-        minute);
-  }
+  // Checks run in Spark's order so a row with more than one invalid argument
+  // gets the same error code: negative seconds, then 60 seconds with a
+  // fraction, then the date, hour, minute and second fields.
   if (micros < 0) {
-    return nullOrUserFail(
-        ansiEnabled,
-        "Invalid value for second microseconds, must be non-negative: {}",
-        micros);
+    if (ansiEnabled) {
+      SPARK_USER_FAIL(
+          kDatetimeFieldOutOfBoundsWithoutSuggestion,
+          "Invalid value for second microseconds, must be non-negative: {}",
+          micros);
+    }
+    return std::nullopt;
   }
-  auto seconds = micros / util::kMicrosPerSec;
-  if (micros > 60 * util::kMicrosPerSec) {
-    return nullOrUserFail(
-        ansiEnabled,
+  const auto seconds = micros / util::kMicrosPerSec;
+  const auto secondsError = [&]() {
+    return fmt::format(
         "Invalid value for second, must be in [0, 60] with 0 microseconds at 60: {}.{:06d}",
         seconds,
         micros % util::kMicrosPerSec);
+  };
+  if (seconds == 60 && micros > 60 * util::kMicrosPerSec) {
+    if (ansiEnabled) {
+      SPARK_USER_FAIL(kInvalidFractionOfSecond, "{}", secondsError());
+    }
+    return std::nullopt;
   }
 
   Expected<int64_t> daysSinceEpoch =
       util::daysSinceEpochFromDate(year, month, day);
   if (daysSinceEpoch.hasError()) {
     VELOX_DCHECK(daysSinceEpoch.error().isUserError());
-    return nullOrUserFail(ansiEnabled, "{}", daysSinceEpoch.error().message());
+    if (ansiEnabled) {
+      SPARK_USER_FAIL(
+          kDatetimeFieldOutOfBoundsWithoutSuggestion,
+          "{}",
+          daysSinceEpoch.error().message());
+    }
+    return std::nullopt;
+  }
+  if (hour < 0 || hour >= 24) {
+    if (ansiEnabled) {
+      SPARK_USER_FAIL(
+          kDatetimeFieldOutOfBoundsWithoutSuggestion,
+          "Invalid value for hour, must be in [0, 24): {}",
+          hour);
+    }
+    return std::nullopt;
+  }
+  if (minute < 0 || minute >= 60) {
+    if (ansiEnabled) {
+      SPARK_USER_FAIL(
+          kDatetimeFieldOutOfBoundsWithoutSuggestion,
+          "Invalid value for minute, must be in [0, 60): {}",
+          minute);
+    }
+    return std::nullopt;
+  }
+  if (micros > 60 * util::kMicrosPerSec) {
+    if (ansiEnabled) {
+      SPARK_USER_FAIL(
+          kDatetimeFieldOutOfBoundsWithoutSuggestion, "{}", secondsError());
+    }
+    return std::nullopt;
   }
 
   // micros <= 60,000,000, which fits in int32_t.
@@ -163,11 +195,7 @@ struct MakeTimestampFunction {
       int32_t minute,
       int64_t micros,
       const arg_type<Varchar>& timezone) {
-    auto timestamp = detail::buildTimestampFromFields(
-        year, month, day, hour, minute, micros, ansiEnabled_);
-    if (!timestamp.has_value()) {
-      return false;
-    }
+    // Spark resolves the time zone before it checks the other fields.
     const tz::TimeZone* zone;
     std::string_view zoneName;
     if (hasConstantTimeZone_) {
@@ -178,7 +206,14 @@ struct MakeTimestampFunction {
       zone = tz::locateZone(zoneName, /*failOnError=*/false);
     }
     if (zone == nullptr) {
-      nullOrUserFail(ansiEnabled_, "Unknown time zone: '{}'", zoneName);
+      if (ansiEnabled_) {
+        SPARK_USER_FAIL(kInvalidTimezone, "Unknown time zone: '{}'", zoneName);
+      }
+      return false;
+    }
+    auto timestamp = detail::buildTimestampFromFields(
+        year, month, day, hour, minute, micros, ansiEnabled_);
+    if (!timestamp.has_value()) {
       return false;
     }
     toGMTWithGapCorrection(*timestamp, *zone);

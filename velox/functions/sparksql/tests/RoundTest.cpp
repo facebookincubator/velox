@@ -15,6 +15,7 @@
  */
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 namespace facebook::velox::functions::sparksql::test {
@@ -120,8 +121,10 @@ class IntegralRoundTest : public SparkFunctionBaseTest,
     auto input = makeRowVector(
         {makeFlatVector<T>({value}), makeFlatVector<int32_t>({scale})});
     if (GetParam()) {
-      VELOX_ASSERT_USER_THROW(
-          evaluate("round(c0, c1)", input), "Arithmetic overflow");
+      VELOX_ASSERT_USER_THROW_CODE(
+          evaluate("round(c0, c1)", input),
+          spark_error_code::kArithmeticOverflow,
+          "Arithmetic overflow");
     } else {
       assertEqualVectors(
           makeFlatVector<T>({wrapped}), evaluate("round(c0, c1)", input));

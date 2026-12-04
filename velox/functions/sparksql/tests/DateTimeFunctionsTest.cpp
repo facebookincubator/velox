@@ -15,6 +15,7 @@
  */
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 #include "velox/type/Timestamp.h"
 #include "velox/type/tz/TimeZoneMap.h"
@@ -462,14 +463,21 @@ TEST_F(DateTimeFunctionsTest, unixTimestampAnsiErrors) {
   EXPECT_EQ(0, toUnixTimestampFmt("1970-01-01", "yyyy-MM-dd"));
 
   // Parse failure throws under ANSI, both function names.
-  VELOX_ASSERT_USER_THROW(
-      unixTimestamp("malformed input"), "Invalid date format");
-  VELOX_ASSERT_USER_THROW(
-      toUnixTimestamp("malformed input"), "Invalid date format");
-  VELOX_ASSERT_USER_THROW(
-      unixTimestampFmt("malformed input", "yyyy-MM-dd"), "Invalid date format");
-  VELOX_ASSERT_USER_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
+      unixTimestamp("malformed input"),
+      spark_error_code::kCannotParseTimestamp,
+      "Invalid date format");
+  VELOX_ASSERT_USER_THROW_CODE(
+      toUnixTimestamp("malformed input"),
+      spark_error_code::kCannotParseTimestamp,
+      "Invalid date format");
+  VELOX_ASSERT_USER_THROW_CODE(
+      unixTimestampFmt("malformed input", "yyyy-MM-dd"),
+      spark_error_code::kCannotParseTimestamp,
+      "Invalid date format");
+  VELOX_ASSERT_USER_THROW_CODE(
       toUnixTimestampFmt("malformed input", "yyyy-MM-dd"),
+      spark_error_code::kCannotParseTimestamp,
       "Invalid date format");
 
   // Invalid format pattern throws, both function names.
@@ -983,10 +991,15 @@ TEST_F(DateTimeFunctionsTest, nextDayAnsi) {
   EXPECT_EQ(nextDayNonConstant("Mon"), parseDate("2015-07-27"));
 
   // An invalid day of week throws, with a constant or non-constant argument.
-  VELOX_ASSERT_USER_THROW(nextDay("xx"), "Illegal input for day of week: xx");
-  VELOX_ASSERT_USER_THROW(
-      nextDayNonConstant("xx"), "Illegal input for day of week: xx");
-  VELOX_ASSERT_USER_THROW(nextDay(""), "Illegal input for day of week: ");
+  constexpr auto kIllegalDayOfWeek = spark_error_code::kIllegalDayOfWeek;
+  VELOX_ASSERT_USER_THROW_CODE(
+      nextDay("xx"), kIllegalDayOfWeek, "Illegal input for day of week: xx");
+  VELOX_ASSERT_USER_THROW_CODE(
+      nextDayNonConstant("xx"),
+      kIllegalDayOfWeek,
+      "Illegal input for day of week: xx");
+  VELOX_ASSERT_USER_THROW_CODE(
+      nextDay(""), kIllegalDayOfWeek, "Illegal input for day of week: ");
 
   // A NULL start date returns NULL without an error.
   EXPECT_EQ(
@@ -1313,19 +1326,28 @@ TEST_F(DateTimeFunctionsTest, makeYMInterval) {
     EXPECT_EQ(INTERVAL_YEAR_MONTH()->valueToString(result.value()), "0-0");
   }
 
-  VELOX_ASSERT_THROW(
+  constexpr auto kOverflow =
+      spark_error_code::kIntervalArithmeticOverflowWithoutSuggestion;
+  VELOX_ASSERT_USER_THROW_CODE(
       fromYearAndMonth(178956970, 8),
+      kOverflow,
       "Integer overflow in make_ym_interval(178956970, 8)");
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       fromYearAndMonth(-178956970, -9),
+      kOverflow,
       "Integer overflow in make_ym_interval(-178956970, -9)");
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       fromYearAndMonth(178956971, 0),
+      kOverflow,
       "Integer overflow in make_ym_interval(178956971, 0)");
-  VELOX_ASSERT_THROW(
-      fromYear(178956971), "Integer overflow in make_ym_interval(178956971)");
-  VELOX_ASSERT_THROW(
-      fromYear(-178956971), "Integer overflow in make_ym_interval(-178956971)");
+  VELOX_ASSERT_USER_THROW_CODE(
+      fromYear(178956971),
+      kOverflow,
+      "Integer overflow in make_ym_interval(178956971)");
+  VELOX_ASSERT_USER_THROW_CODE(
+      fromYear(-178956971),
+      kOverflow,
+      "Integer overflow in make_ym_interval(-178956971)");
 }
 
 TEST_F(DateTimeFunctionsTest, yearOfWeek) {

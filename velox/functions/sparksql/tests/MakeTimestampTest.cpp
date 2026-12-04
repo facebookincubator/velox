@@ -16,6 +16,7 @@
 
 #include <folly/ScopeGuard.h>
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 #include "velox/type/tz/TimeZoneMap.h"
@@ -268,55 +269,89 @@ TEST_F(MakeTimestampTest, ansiErrors) {
         microsType);
   };
 
+  constexpr auto kOutOfBounds =
+      spark_error_code::kDatetimeFieldOutOfBoundsWithoutSuggestion;
+
   // Hour out of range.
-  VELOX_ASSERT_USER_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       eval(2021, 7, 11, 24, 30, 0),
+      kOutOfBounds,
       "Invalid value for hour, must be in [0, 24): 24");
-  VELOX_ASSERT_USER_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       eval(2021, 7, 11, -1, 30, 0),
+      kOutOfBounds,
       "Invalid value for hour, must be in [0, 24): -1");
-  VELOX_ASSERT_USER_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       eval(2021, 7, 11, 25, 30, 0),
+      kOutOfBounds,
       "Invalid value for hour, must be in [0, 24): 25");
 
   // Minute out of range.
-  VELOX_ASSERT_USER_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       eval(2021, 7, 11, 6, 60, 0),
+      kOutOfBounds,
       "Invalid value for minute, must be in [0, 60): 60");
-  VELOX_ASSERT_USER_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       eval(2021, 7, 11, 6, -1, 0),
+      kOutOfBounds,
       "Invalid value for minute, must be in [0, 60): -1");
 
   // Negative microseconds.
-  VELOX_ASSERT_USER_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       eval(2021, 7, 11, 6, 30, -1),
+      kOutOfBounds,
       "Invalid value for second microseconds, must be non-negative: -1");
 
-  // Seconds out of range.
-  VELOX_ASSERT_USER_THROW(
+  // Seconds out of range. 60 seconds with a fraction is an invalid fraction.
+  VELOX_ASSERT_USER_THROW_CODE(
       eval(2021, 7, 11, 6, 30, 61'000'000),
+      kOutOfBounds,
       "Invalid value for second, must be in [0, 60] with 0 microseconds at 60: 61.000000");
-  VELOX_ASSERT_USER_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       eval(2021, 7, 11, 6, 30, 60'007'000),
+      spark_error_code::kInvalidFractionOfSecond,
       "Invalid value for second, must be in [0, 60] with 0 microseconds at 60: 60.007000");
 
   // Invalid date components.
-  VELOX_ASSERT_USER_THROW(eval(2021, 0, 11, 6, 30, 0), "Date out of range");
-  VELOX_ASSERT_USER_THROW(eval(2021, 13, 11, 6, 30, 0), "Date out of range");
-  VELOX_ASSERT_USER_THROW(eval(2021, 7, 0, 6, 30, 0), "Date out of range");
-  VELOX_ASSERT_USER_THROW(eval(2021, 7, 32, 6, 30, 0), "Date out of range");
-  VELOX_ASSERT_USER_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
+      eval(2021, 0, 11, 6, 30, 0), kOutOfBounds, "Date out of range");
+  VELOX_ASSERT_USER_THROW_CODE(
+      eval(2021, 13, 11, 6, 30, 0), kOutOfBounds, "Date out of range");
+  VELOX_ASSERT_USER_THROW_CODE(
+      eval(2021, 7, 0, 6, 30, 0), kOutOfBounds, "Date out of range");
+  VELOX_ASSERT_USER_THROW_CODE(
+      eval(2021, 7, 32, 6, 30, 0), kOutOfBounds, "Date out of range");
+  VELOX_ASSERT_USER_THROW_CODE(
       eval(facebook::velox::util::kMinYear - 1, 7, 11, 6, 30, 0),
+      kOutOfBounds,
       "Date out of range");
-  VELOX_ASSERT_USER_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       eval(facebook::velox::util::kMaxYear + 1, 7, 11, 6, 30, 0),
+      kOutOfBounds,
       "Date out of range");
+
+  // With more than one invalid argument, the error follows Spark's order:
+  // 60 seconds with a fraction, then the date, hour, minute and seconds.
+  VELOX_ASSERT_USER_THROW_CODE(
+      eval(2021, 13, 11, 24, 60, 60'500'000),
+      spark_error_code::kInvalidFractionOfSecond,
+      "Invalid value for second, must be in [0, 60] with 0 microseconds at 60: 60.500000");
+  VELOX_ASSERT_USER_THROW_CODE(
+      eval(2021, 13, 11, 24, 60, 0), kOutOfBounds, "Date out of range");
+  VELOX_ASSERT_USER_THROW_CODE(
+      eval(2021, 7, 11, 24, 60, 61'000'000),
+      kOutOfBounds,
+      "Invalid value for hour, must be in [0, 24): 24");
+  VELOX_ASSERT_USER_THROW_CODE(
+      eval(2021, 7, 11, 6, 60, 61'000'000),
+      kOutOfBounds,
+      "Invalid value for minute, must be in [0, 60): 60");
 }
 
 TEST_F(MakeTimestampTest, invalidTimezone) {
-  // Use valid datetime fields throughout so the timezone is the only invalid
-  // argument. Fields are validated before the timezone, so an invalid field
-  // would mask the timezone error under ANSI mode.
+  // Use valid datetime fields so the timezone is the only invalid argument,
+  // except in the last check, where the timezone is checked first as in
+  // Spark.
   const auto microsType = DECIMAL(16, 6);
   const auto year = makeFlatVector<int32_t>({2021, 2021, 2021});
   const auto month = makeFlatVector<int32_t>({7, 7, 7});
@@ -360,15 +395,31 @@ TEST_F(MakeTimestampTest, invalidTimezone) {
   });
   for (auto timeZone : {"Invalid", ""}) {
     SCOPED_TRACE(fmt::format("timezone: {}", timeZone));
-    VELOX_ASSERT_USER_THROW(
+    VELOX_ASSERT_USER_THROW_CODE(
         evaluate(
             fmt::format(
                 "make_timestamp(c0, c1, c2, c3, c4, c5, '{}')", timeZone),
             data),
+        spark_error_code::kInvalidTimezone,
         fmt::format("Unknown time zone: '{}'", timeZone));
   }
-  VELOX_ASSERT_USER_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       evaluate("make_timestamp(c0, c1, c2, c3, c4, c5, c6)", dataWithTimeZones),
+      spark_error_code::kInvalidTimezone,
+      "Unknown time zone: 'Invalid'");
+
+  // An invalid timezone is reported before invalid fields.
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluate(
+          "make_timestamp(c0, c1, c2, c3, c4, c5, 'Invalid')",
+          makeRowVector(
+              {makeFlatVector<int32_t>({2021}),
+               makeFlatVector<int32_t>({13}),
+               makeFlatVector<int32_t>({11}),
+               makeFlatVector<int32_t>({24}),
+               makeFlatVector<int32_t>({30}),
+               makeFlatVector<int64_t>({60'500'000}, microsType)})),
+      spark_error_code::kInvalidTimezone,
       "Unknown time zone: 'Invalid'");
 }
 

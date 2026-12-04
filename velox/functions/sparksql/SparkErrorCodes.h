@@ -23,6 +23,20 @@
 /// codes of other engines. See SparkErrors.h for how to use and add them.
 namespace facebook::velox::functions::sparksql::spark_error_code {
 
+inline constexpr std::string_view kArithmeticOverflow =
+    "SPARK:ARITHMETIC_OVERFLOW";
+inline constexpr std::string_view kCannotParseTimestamp =
+    "SPARK:CANNOT_PARSE_TIMESTAMP";
+inline constexpr std::string_view kDatetimeFieldOutOfBoundsWithoutSuggestion =
+    "SPARK:DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION";
 inline constexpr std::string_view kDivideByZero = "SPARK:DIVIDE_BY_ZERO";
+inline constexpr std::string_view kIllegalDayOfWeek =
+    "SPARK:ILLEGAL_DAY_OF_WEEK";
+inline constexpr std::string_view kIntervalArithmeticOverflowWithoutSuggestion =
+    "SPARK:INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION";
+inline constexpr std::string_view kInvalidFractionOfSecond =
+    "SPARK:INVALID_FRACTION_OF_SECOND";
+inline constexpr std::string_view kInvalidTimezone = "SPARK:INVALID_TIMEZONE";
+inline constexpr std::string_view kRemainderByZero = "SPARK:REMAINDER_BY_ZERO";
 
 } // namespace facebook::velox::functions::sparksql::spark_error_code
