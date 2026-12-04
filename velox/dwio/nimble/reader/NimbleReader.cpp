@@ -17,7 +17,6 @@
 
 #include <utility>
 
-#include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/reader/FeatureSelection.h"
 #include "velox/dwio/nimble/reader/FieldIdResolver.h"
 #include "velox/dwio/nimble/tablet/TabletReader.h"
@@ -338,14 +337,6 @@ class NimbleReader : public dwio::common::Reader {
     params.decodingExecutor = options.decodingExecutor();
     params.unitLoaderFactory = options.unitLoaderFactory();
     params.stripeCountCallback = options.stripeCountCallback();
-    params.encodingFactory =
-        [](velox::memory::MemoryPool& pool,
-           std::string_view data,
-           std::function<void*(uint32_t)> stringBufferFactory)
-        -> std::unique_ptr<facebook::nimble::Encoding> {
-      const facebook::nimble::EncodingFactory factory;
-      return factory.create(pool, data, std::move(stringBufferFactory));
-    };
 
     auto selector = options.selector();
     if (!selector) {

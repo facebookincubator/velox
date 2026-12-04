@@ -29,6 +29,7 @@
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
+#include "velox/dwio/nimble/reader/ChunkedStreamDecoder.h"
 #include "velox/dwio/nimble/reader/FieldReader.h"
 #include "velox/dwio/nimble/tablet/TabletReader.h"
 #include "velox/type/Type.h"
@@ -70,11 +71,14 @@ struct BatchReadParams : public FieldReaderParams {
   /// Resolves External shared integer dictionaries referenced by the file.
   std::shared_ptr<const ExternalDictionaryResolver> externalDictionaryResolver;
 
-  /// Creates an encoding for one serialized stream chunk.
+  /// Creates an encoding for one serialized stream chunk with the given
+  /// options: those of the file the chunk comes from, such as its compact row
+  /// counts, plus the stream's shared dictionary alphabet, if any.
   using StreamEncodingFactory = std::function<std::unique_ptr<Encoding>(
       velox::memory::MemoryPool&,
       std::string_view,
-      std::function<void*(uint32_t)>)>;
+      std::function<void*(uint32_t)>,
+      const Encoding::Options&)>;
 
   // Used strictly for backward compatible migrations where the Encoding
   // implementations might have different read implementations, but
@@ -82,10 +86,10 @@ struct BatchReadParams : public FieldReaderParams {
   StreamEncodingFactory encodingFactory =
       [](velox::memory::MemoryPool& pool,
          std::string_view data,
-         const std::function<void*(uint32_t)>& stringBufferFactory)
-      -> std::unique_ptr<Encoding> {
+         const std::function<void*(uint32_t)>& stringBufferFactory,
+         const Encoding::Options& options) -> std::unique_ptr<Encoding> {
     return EncodingFactory().create(
-        pool, data, stringBufferFactory, Encoding::Options{});
+        pool, data, std::move(stringBufferFactory), options);
   };
 };
 
@@ -165,8 +169,10 @@ class BatchReader {
   // Loads the next stripe's streams.
   void loadNextStripe();
 
-  // Returns the base encoding factory unless the stream has an alphabet.
-  BatchReadParams::StreamEncodingFactory createStreamEncodingFactory(
+  // Returns the factory that creates the stream's chunk encodings through
+  // BatchReadParams::encodingFactory with the file's encoding options, plus
+  // the stream's shared dictionary alphabet if it has one.
+  ChunkedStreamDecoder::EncodingFactoryCallback createStreamEncodingFactory(
       uint32_t valueStreamId,
       std::unique_ptr<StreamLoader> dictionaryStream) const;
 
