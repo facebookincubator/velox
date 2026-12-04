@@ -33,7 +33,9 @@
 #include "velox/dwio/nimble/common/OrderedInteger.h"
 #include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/common/Vector.h"
+#include "velox/dwio/nimble/encodings/SliceEncoding.h"
 #include "velox/dwio/nimble/encodings/common/Encoding.h"
+#include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelection.h"
 
@@ -93,6 +95,18 @@ class DeltaBlockEncoding final
       std::span<const physicalType> values,
       const Encoding::Options& options);
 
+  /// Slices rows [offset, offset + length) by copying the blocks that cover
+  /// them, without decoding. Each block has its own base, bit width and deltas,
+  /// so only the block offsets are rebased. A range that starts or ends
+  /// inside a block comes back wrapped in a SliceEncoding that skips the extra
+  /// rows at decode time.
+  static std::string_view slice(
+      std::string_view encoded,
+      uint32_t offset,
+      uint32_t length,
+      Buffer& buffer,
+      const Encoding::Options& options);
+
   std::string debugString(int offset) const final;
 
  protected:
@@ -119,6 +133,39 @@ class DeltaBlockEncoding final
     return value == 0 ? 0
                       : static_cast<uint8_t>(velox::bits::bitsRequired(value));
   }
+
+  // Parsed stream metadata shared by decode, the view and native slice. The
+  // block bases and the block offsets stay serialized, one varint per block.
+  struct Header {
+    // Number of rows per block, except possibly the last partial block.
+    uint16_t blockSize{0};
+    // Number of blocks, one per 'blockSize' rows.
+    uint32_t numBlocks{0};
+    // Ordered value of the first row of each block.
+    std::string_view serializedBlockBases;
+    // Bit width of the deltas of each block, one byte per block. Zero means a
+    // constant block.
+    std::string_view bitWidths;
+    // Byte offset of the deltas of each block into 'packedData'.
+    std::string_view serializedBlockOffsets;
+    // Packed deltas of all blocks, which run to the end of the encoding.
+    std::string_view packedData;
+  };
+
+  // Parses 'body', the bytes after the prefix of an encoding that holds
+  // 'rowCount' rows.
+  static Header parseHeader(std::string_view body, uint32_t rowCount);
+
+  // Decodes the base, bit width and offset of each block of 'header'.
+  static void readBlocks(
+      const Header& header,
+      Vector<physicalType>& blockBases,
+      Vector<uint8_t>& bitWidths,
+      Vector<uint32_t>& blockOffsets);
+
+  // Reads the metadata of 'data', the encoding that this object is created
+  // over or rebound to.
+  void bind(std::string_view data);
 
   struct ReadWithVisitorState {
     std::optional<uint32_t> cachedBlockIndex;
@@ -180,67 +227,86 @@ DeltaBlockEncoding<T>::DeltaBlockEncoding(
       bitWidths_{this->template getVectorBuffer<uint8_t>()},
       blockOffsets_{this->template getVectorBuffer<uint32_t>()},
       deltaChunk_{this->template getVectorBuffer<uint64_t>()} {
-  const char* pos = data.data() + this->dataOffset();
-  blockSize_ = static_cast<uint16_t>(varint::readVarint32(&pos));
-  numBlocks_ = varint::readVarint32(&pos);
-  NIMBLE_CHECK_GT(blockSize_, 0);
-  NIMBLE_CHECK_EQ(
-      numBlocks_,
-      velox::bits::divRoundUp(this->rowCount(), blockSize_),
-      "Invalid DeltaBlock block count.");
-
-  blockBases_.resize(numBlocks_);
-  for (uint32_t i = 0; i < numBlocks_; ++i) {
-    blockBases_[i] = fromOrdered<T>(varint::readVarint64(&pos));
-  }
-
-  bitWidths_.resize(numBlocks_);
-  std::memcpy(bitWidths_.data(), pos, numBlocks_ * sizeof(uint8_t));
-  pos += numBlocks_ * sizeof(uint8_t);
-
-  blockOffsets_.resize(numBlocks_);
-  for (uint32_t i = 0; i < numBlocks_; ++i) {
-    blockOffsets_[i] = varint::readVarint32(&pos);
-  }
-  packedData_ = pos;
+  bind(data);
 }
 
 template <typename T>
 bool DeltaBlockEncoding<T>::rebindImpl(
     std::string_view data,
     const std::function<void*(uint32_t)>& /*stringBufferFactory*/) {
-  std::string_view body = data.substr(this->dataOffset());
-  blockSize_ = static_cast<uint16_t>(encoding::readVarint32(body));
-  numBlocks_ = encoding::readVarint32(body);
-  NIMBLE_CHECK_GT(blockSize_, 0);
-  NIMBLE_CHECK_EQ(
-      numBlocks_,
-      velox::bits::divRoundUp(this->rowCount(), blockSize_),
-      "Invalid DeltaBlock block count.");
-
-  const char* const end = data.data() + data.size();
-  const char* pos = body.data();
-  blockBases_.resize(numBlocks_);
-  for (uint32_t i = 0; i < numBlocks_; ++i) {
-    NIMBLE_CHECK_FILE(pos < end, "Truncated DeltaBlock block bases.");
-    blockBases_[i] = fromOrdered<T>(varint::readVarint64(&pos));
-  }
-  NIMBLE_CHECK_FILE(
-      pos <= end && numBlocks_ <= static_cast<uint64_t>(end - pos),
-      "Truncated DeltaBlock bit widths.");
-
-  bitWidths_.resize(numBlocks_);
-  std::memcpy(bitWidths_.data(), pos, numBlocks_ * sizeof(uint8_t));
-  pos += numBlocks_ * sizeof(uint8_t);
-
-  body = {pos, static_cast<size_t>(end - pos)};
-  blockOffsets_.resize(numBlocks_);
-  for (uint32_t i = 0; i < numBlocks_; ++i) {
-    blockOffsets_[i] = encoding::readVarint32(body);
-  }
-  packedData_ = body.data();
+  bind(data);
   reset();
   return true;
+}
+
+template <typename T>
+typename DeltaBlockEncoding<T>::Header DeltaBlockEncoding<T>::parseHeader(
+    std::string_view body,
+    uint32_t rowCount) {
+  // The block size and the block count are varints. Then come a varint base
+  // per block, a bit width byte per block, a varint offset into the packed
+  // deltas per block, and the packed deltas.
+  Header header;
+  header.blockSize = static_cast<uint16_t>(encoding::readVarint32(body));
+  header.numBlocks = encoding::readVarint32(body);
+  NIMBLE_CHECK_FILE_GT(header.blockSize, 0, "Invalid DeltaBlock block size.");
+  NIMBLE_CHECK_FILE_EQ(
+      header.numBlocks,
+      velox::bits::divRoundUp(rowCount, header.blockSize),
+      "Invalid DeltaBlock block count.");
+
+  const char* const end = body.data() + body.size();
+  const char* pos = body.data();
+  const char* const blockBases = pos;
+  pos = varint::bulkVarintSkip(header.numBlocks, pos, end);
+  header.serializedBlockBases = {
+      blockBases, static_cast<size_t>(pos - blockBases)};
+
+  NIMBLE_CHECK_FILE_LE(
+      header.numBlocks,
+      static_cast<uint64_t>(end - pos),
+      "Truncated DeltaBlock bit widths.");
+  header.bitWidths = {pos, header.numBlocks};
+  pos += header.numBlocks;
+
+  const char* const blockOffsets = pos;
+  pos = varint::bulkVarintSkip(header.numBlocks, pos, end);
+  header.serializedBlockOffsets = {
+      blockOffsets, static_cast<size_t>(pos - blockOffsets)};
+  header.packedData = {pos, static_cast<size_t>(end - pos)};
+  return header;
+}
+
+template <typename T>
+void DeltaBlockEncoding<T>::readBlocks(
+    const Header& header,
+    Vector<physicalType>& blockBases,
+    Vector<uint8_t>& bitWidths,
+    Vector<uint32_t>& blockOffsets) {
+  blockBases.resize(header.numBlocks);
+  const char* pos = header.serializedBlockBases.data();
+  for (uint32_t i = 0; i < header.numBlocks; ++i) {
+    blockBases[i] = fromOrdered<T>(varint::readVarint64(&pos));
+  }
+
+  bitWidths.resize(header.numBlocks);
+  std::memcpy(bitWidths.data(), header.bitWidths.data(), header.numBlocks);
+
+  blockOffsets.resize(header.numBlocks);
+  pos = header.serializedBlockOffsets.data();
+  for (uint32_t i = 0; i < header.numBlocks; ++i) {
+    blockOffsets[i] = varint::readVarint32(&pos);
+  }
+}
+
+template <typename T>
+void DeltaBlockEncoding<T>::bind(std::string_view data) {
+  const auto header =
+      parseHeader(data.substr(this->dataOffset()), this->rowCount());
+  blockSize_ = header.blockSize;
+  numBlocks_ = header.numBlocks;
+  readBlocks(header, blockBases_, bitWidths_, blockOffsets_);
+  packedData_ = header.packedData.data();
 }
 
 template <typename T>
@@ -566,6 +632,131 @@ std::string_view DeltaBlockEncoding<T>::encode(
   }
   NIMBLE_CHECK_EQ(pos - reserved, encodingSize, "Encoding size mismatch.");
   return {reserved, static_cast<size_t>(encodingSize)};
+}
+
+template <typename T>
+std::string_view DeltaBlockEncoding<T>::slice(
+    std::string_view encoded,
+    uint32_t offset,
+    uint32_t length,
+    Buffer& buffer,
+    const Encoding::Options& options) {
+  auto body = encoded;
+  const auto prefix = EncodingPrefix::consume(body, options.useVarintRowCount);
+  const uint32_t rowCount =
+      EncodingPrefix::readRowCount(prefix, options.useVarintRowCount);
+  EncodingPrefix::checkSliceRange(rowCount, offset, length);
+  const auto header = parseHeader(body, rowCount);
+  const auto blockSize = header.blockSize;
+
+  // The slice keeps the blocks that hold the range. For example, rows
+  // [10, 30) with 8-row blocks keep blocks 1 to 3, which hold rows [8, 32).
+  const uint32_t firstBlock = offset / blockSize;
+  const uint32_t lastBlock = (offset + length - 1) / blockSize;
+  const uint32_t numSlicedBlocks = lastBlock - firstBlock + 1;
+
+  const char* const blockOffsetsEnd = header.serializedBlockOffsets.data() +
+      header.serializedBlockOffsets.size();
+  const char* pos = varint::bulkVarintSkip(
+      firstBlock, header.serializedBlockOffsets.data(), blockOffsetsEnd);
+  ScopedVector<uint32_t> slicedBlockOffsets{
+      numSlicedBlocks, &buffer.getMemoryPool(), options.bufferPool};
+  for (uint32_t i = 0; i < numSlicedBlocks; ++i) {
+    slicedBlockOffsets[i] = varint::readVarint32(&pos);
+  }
+
+  // The offset of the block after the range ends the packed deltas the slice
+  // keeps. When the range holds the last block, its deltas run to the end of
+  // the encoding.
+  const uint64_t packedSize = header.packedData.size();
+  const uint64_t slicedPackedEnd = lastBlock + 1 < header.numBlocks
+      ? varint::readVarint32(&pos)
+      : packedSize;
+  NIMBLE_CHECK_FILE_LE(
+      slicedPackedEnd, packedSize, "Truncated DeltaBlock packed data.");
+
+  // Rebases the offsets of the sliced blocks to the deltas of the first sliced
+  // block, where the packed deltas of the slice start. Non-decreasing offsets
+  // that end by 'slicedPackedEnd' keep every sliced block within those deltas.
+  const uint32_t slicedPackedBegin = slicedBlockOffsets[0];
+  uint64_t slicedBlockOffsetsSize{0};
+  for (uint32_t i = 0; i < numSlicedBlocks; ++i) {
+    NIMBLE_CHECK_FILE_LE(
+        i == 0 ? slicedPackedBegin : slicedBlockOffsets[i - 1],
+        slicedBlockOffsets[i],
+        "Invalid DeltaBlock block offsets.");
+    slicedBlockOffsetsSize +=
+        varint::varintSize(slicedBlockOffsets[i] - slicedPackedBegin);
+  }
+  NIMBLE_CHECK_FILE_LE(
+      slicedBlockOffsets[numSlicedBlocks - 1],
+      slicedPackedEnd,
+      "Invalid DeltaBlock block offsets.");
+  const uint64_t slicedPackedSize = slicedPackedEnd - slicedPackedBegin;
+
+  // Locates the varint bytes of the sliced block bases, which the slice copies
+  // as is.
+  const char* const blockBasesEnd =
+      header.serializedBlockBases.data() + header.serializedBlockBases.size();
+  const char* const slicedBlockBasesBegin = varint::bulkVarintSkip(
+      firstBlock, header.serializedBlockBases.data(), blockBasesEnd);
+  const char* const slicedBlockBasesEnd = varint::bulkVarintSkip(
+      numSlicedBlocks, slicedBlockBasesBegin, blockBasesEnd);
+  const auto slicedBlockBasesSize =
+      static_cast<uint64_t>(slicedBlockBasesEnd - slicedBlockBasesBegin);
+
+  const uint32_t startRow = firstBlock * blockSize;
+  const auto endRow = static_cast<uint32_t>(
+      std::min<uint64_t>(uint64_t{lastBlock + 1} * blockSize, rowCount));
+  const uint32_t numSlicedBlockRows = endRow - startRow;
+  const uint64_t encodingSize =
+      EncodingPrefix::serializedSize(
+          numSlicedBlockRows, options.useVarintRowCount) +
+      varint::varintSize(blockSize) + varint::varintSize(numSlicedBlocks) +
+      slicedBlockBasesSize + numSlicedBlocks * sizeof(uint8_t) +
+      slicedBlockOffsetsSize + slicedPackedSize;
+
+  char* const reserved = buffer.reserve(encodingSize);
+  char* out = reserved;
+  EncodingPrefix::serialize(
+      EncodingType::DeltaBlock,
+      TypeTraits<T>::dataType,
+      numSlicedBlockRows,
+      options.useVarintRowCount,
+      out);
+  varint::writeVarint(blockSize, &out);
+  varint::writeVarint(numSlicedBlocks, &out);
+  std::memcpy(out, slicedBlockBasesBegin, slicedBlockBasesSize);
+  out += slicedBlockBasesSize;
+  std::memcpy(
+      out,
+      header.bitWidths.data() + firstBlock,
+      numSlicedBlocks * sizeof(uint8_t));
+  out += numSlicedBlocks * sizeof(uint8_t);
+  for (uint32_t i = 0; i < numSlicedBlocks; ++i) {
+    varint::writeVarint(slicedBlockOffsets[i] - slicedPackedBegin, &out);
+  }
+  if (slicedPackedSize != 0) {
+    std::memcpy(
+        out, header.packedData.data() + slicedPackedBegin, slicedPackedSize);
+    out += slicedPackedSize;
+  }
+  NIMBLE_CHECK_EQ(out - reserved, encodingSize, "Encoding size mismatch.");
+
+  const std::string_view encodedBlocks{
+      reserved, static_cast<size_t>(encodingSize)};
+  if (numSlicedBlockRows == length) {
+    return encodedBlocks;
+  }
+
+  // Skips the rows of the kept blocks before and after the range.
+  return SliceEncoding<T>::wrap(
+      encodedBlocks,
+      offset - startRow,
+      length,
+      buffer,
+      /*valueDelta=*/0,
+      options);
 }
 
 template <typename T>
