@@ -737,7 +737,19 @@ void TabletReader::initStripes(
     return;
   }
 
+  const auto stripeBytes = stripes_->content();
+  flatbuffers::Verifier verifier{
+      reinterpret_cast<const uint8_t*>(stripeBytes.data()), stripeBytes.size()};
+  NIMBLE_CHECK_FILE(
+      verifier.VerifyBuffer<serialization::Stripes>(nullptr),
+      "Corrupt stripes section.");
   const auto* stripes = stripesRoot(*stripes_);
+  NIMBLE_CHECK_FILE_NOT_NULL(
+      stripes->row_counts(), "Stripe row counts is null.");
+  NIMBLE_CHECK_FILE_NOT_NULL(stripes->offsets(), "Stripe offsets is null.");
+  NIMBLE_CHECK_FILE_NOT_NULL(stripes->sizes(), "Stripe sizes is null.");
+  NIMBLE_CHECK_FILE_NOT_NULL(
+      stripes->group_indices(), "Stripe group indices is null.");
 
   stripeCount_ = stripes->row_counts()->size();
   NIMBLE_CHECK_GT(stripeCount_, 0, "Unexpected stripe count");
