@@ -16,6 +16,7 @@
 
 #include "velox/dwio/nimble/selective/ChunkedDecoder.h"
 
+#include "velox/common/Casts.h"
 #include "velox/common/base/Nulls.h"
 #include "velox/common/io/IoStatistics.h"
 #include "velox/dwio/common/DirectBufferedInput.h"
@@ -24,6 +25,7 @@
 #include "velox/dwio/nimble/common/ChunkHeader.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/NullableEncoding.h"
+#include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
@@ -387,7 +389,17 @@ class ChunkedDecoderDataTest : public index::test::ClusterIndexTestBase,
   std::string encodeSharedDictionaryChunkedStream(
       const std::vector<uint32_t>& indices) {
     Buffer buffer{*pool_};
-    const auto encodedChunk = test::encodeSharedDictionary(buffer, indices);
+    // Every row is in the dictionary, so the encoding stores none of the
+    // values.
+    const std::vector<int32_t> values(indices.size());
+    const ManualEncodingSelectionPolicyFactory factory{
+        {{EncodingType::FixedBitWidth, 1.0}}, std::nullopt};
+    const auto encodedChunk = SharedDictionaryEncoding<int32_t>::encode(
+        velox::checkedPointerCast<EncodingSelectionPolicy<int32_t>>(
+            factory.createPolicy(DataType::Int32)),
+        SharedDictionaryEncodingInput{.indices = indices},
+        values,
+        buffer);
     ChunkedStreamWriter writer{buffer, {.type = CompressionType::Uncompressed}};
     std::string streamData;
     for (const auto& segment : writer.encode(encodedChunk)) {

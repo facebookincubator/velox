@@ -364,29 +364,15 @@ std::string_view encodeSharedDictionaryTyped(
     const Encoding::Options& encodingOptions) {
   const std::span<const T> values{
       reinterpret_cast<const T*>(data.data()), data.size() / sizeof(T)};
-  const auto& inDictionary = dictionaryIndices.inDictionary;
-  Vector<T> exceptions{&encodingBuffer.getMemoryPool()};
-  if (inDictionary.empty()) {
-    NIMBLE_CHECK_EQ(
-        values.size(),
-        dictionaryIndices.indices.size(),
-        "Shared dictionary index count differs from value count");
-  } else {
-    NIMBLE_CHECK_EQ(
-        values.size(),
-        inDictionary.size(),
-        "Shared dictionary in-dictionary flag count differs from value count");
-    for (size_t i = 0; i < values.size(); ++i) {
-      if (!inDictionary[i]) {
-        exceptions.push_back(values[i]);
-      }
-    }
-  }
+  // SharedDictionary stores each value the dictionary lacks inline as an
+  // exception.
   return SharedDictionaryEncoding<T>::encode(
-      dictionaryIndices.indices,
-      inDictionary,
-      std::span<const T>{exceptions.data(), exceptions.size()},
-      options.encodingSelectionPolicyCreator,
+      makeEncodingPolicy<T>(
+          options.encodingSelectionPolicyCreator,
+          /*encodingLayout=*/nullptr,
+          options.compressionOptions),
+      dictionaryIndices,
+      values,
       encodingBuffer,
       encodingOptions);
 }

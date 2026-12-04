@@ -44,6 +44,17 @@
 
 namespace facebook::nimble {
 
+namespace detail::elias_fano {
+
+// The bytes past the end of a Folly Elias-Fano payload that Folly's
+// word-at-a-time reads touch when the upper bits come last and when the lower
+// bits do. Newer Folly names these kUpperTrailingBytes and
+// kLowerTrailingBytes; older versions only document them.
+inline constexpr size_t kUpperTrailingBytes{7};
+inline constexpr size_t kLowerTrailingBytes{8};
+
+} // namespace detail::elias_fano
+
 /// Encodes non-decreasing integers for compact positional and lower-bound
 /// access. This encoding is most useful for sparse sorted identifiers and
 /// offsets where random lookup matters as much as sequential decoding.
@@ -191,8 +202,8 @@ class EliasFanoEncoding final
 
   // Makes Folly's word-at-a-time payload reads safe at the end of the stream.
   static constexpr size_t kPayloadPaddingBytes{
-      kUpperFirst ? folly::compression::kLowerTrailingBytes
-                  : folly::compression::kUpperTrailingBytes};
+      kUpperFirst ? detail::elias_fano::kLowerTrailingBytes
+                  : detail::elias_fano::kUpperTrailingBytes};
 
   // Aligns Folly's uint64 pointer tables while encoding into the arena.
   static constexpr size_t kPayloadAlignment{alignof(uint64_t)};
