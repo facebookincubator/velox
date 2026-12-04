@@ -98,6 +98,11 @@ TEST_F(StepAwareAggregationRegistryTest, allFunctionsAreRegisteredInGroupby) {
       << "approx_distinct should NOT be registered in groupby registry";
   EXPECT_TRUE(registry.find("array_agg") != registry.end())
       << "array_agg function should be registered in groupby registry";
+  // sketch_theta and sum_data_size_for_stats have no groupby implementation.
+  EXPECT_TRUE(registry.find("sketch_theta") == registry.end())
+      << "sketch_theta should NOT be registered in groupby registry";
+  EXPECT_TRUE(registry.find("sum_data_size_for_stats") == registry.end())
+      << "sum_data_size_for_stats should NOT be registered in groupby registry";
 }
 
 TEST_F(StepAwareAggregationRegistryTest, allFunctionsAreRegisteredInReduce) {
@@ -193,6 +198,56 @@ TEST_F(StepAwareAggregationRegistryTest, arrayAggStepsBindElementAndArray) {
         *mergeCall, step, {VARCHAR()}, queryCtx_.get()));
     EXPECT_FALSE(canGroupbyAggregationBeEvaluatedByCudf(
         *rawCall, step, {VARCHAR()}, queryCtx_.get()));
+  }
+}
+
+// sketch_theta and sum_data_size_for_stats bind, at the raw-input steps, the
+// raw input types their raw input type checks take, and at the merge steps
+// their intermediate type for those raw input types alone.
+TEST_F(
+    StepAwareAggregationRegistryTest,
+    sketchThetaAndSumDataSizeForStatsSteps) {
+  struct Case {
+    std::string name;
+    TypePtr intermediateType;
+  };
+  const std::vector<Case> cases = {
+      {"sketch_theta", VARBINARY()},
+      {"sum_data_size_for_stats", BIGINT()},
+  };
+  for (const auto& [name, intermediateType] : cases) {
+    SCOPED_TRACE(name);
+    auto makeCall = [&](const TypePtr& inputType) {
+      return std::make_shared<core::CallTypedExpr>(
+          intermediateType,
+          std::vector<core::TypedExprPtr>{
+              std::make_shared<core::FieldAccessTypedExpr>(inputType, "input")},
+          name);
+    };
+    auto rawCall = makeCall(VARCHAR());
+    auto unsupportedRawCall = makeCall(BOOLEAN());
+    auto mergeCall = makeCall(intermediateType);
+
+    for (const auto step : {
+             core::AggregationNode::Step::kSingle,
+             core::AggregationNode::Step::kPartial,
+         }) {
+      SCOPED_TRACE(core::AggregationNode::toName(step));
+      EXPECT_TRUE(canReduceAggregationBeEvaluatedByCudf(
+          *rawCall, step, {VARCHAR()}, queryCtx_.get()));
+      EXPECT_FALSE(canReduceAggregationBeEvaluatedByCudf(
+          *unsupportedRawCall, step, {BOOLEAN()}, queryCtx_.get()));
+    }
+    for (const auto step : {
+             core::AggregationNode::Step::kIntermediate,
+             core::AggregationNode::Step::kFinal,
+         }) {
+      SCOPED_TRACE(core::AggregationNode::toName(step));
+      EXPECT_TRUE(canReduceAggregationBeEvaluatedByCudf(
+          *mergeCall, step, {VARCHAR()}, queryCtx_.get()));
+      EXPECT_FALSE(canReduceAggregationBeEvaluatedByCudf(
+          *mergeCall, step, {BOOLEAN()}, queryCtx_.get()));
+    }
   }
 }
 

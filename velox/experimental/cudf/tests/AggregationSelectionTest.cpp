@@ -126,9 +126,9 @@ class CudfAggregationSelectionTest : public ::testing::Test,
     return std::dynamic_pointer_cast<const core::AggregationNode>(plan);
   }
 
-  // One aggregate over c1, grouped by 'groupingKeys' (c0 for the groupby
-  // path, none for the reduce path), with the boolean column c2 as its FILTER
-  // mask.
+  // One aggregate over c1, or over the VARCHAR column c3, grouped by
+  // 'groupingKeys' (c0 for the groupby path, none for the reduce path), with
+  // the boolean column c2 as its FILTER mask.
   std::shared_ptr<const core::AggregationNode> createMaskedAggregationNode(
       const std::string& aggregate,
       const std::vector<std::string>& groupingKeys = {"c0"}) {
@@ -137,6 +137,7 @@ class CudfAggregationSelectionTest : public ::testing::Test,
                         makeFlatVector<int64_t>({1, 2, 3}),
                         makeFlatVector<int64_t>({10, 20, 30}),
                         makeFlatVector<bool>({true, false, true}),
+                        makeFlatVector<std::string>({"a", "b", "c"}),
                     })})
                     .aggregation(
                         groupingKeys,
@@ -263,6 +264,30 @@ TEST_F(CudfAggregationSelectionTest, globalArrayAggUnsupported) {
 
   ASSERT_FALSE(
       canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
+}
+
+// sum_data_size_for_stats runs on the GPU over a string alone, though the CPU
+// function takes any type, and as the original function alone, not as a
+// companion function.
+TEST_F(CudfAggregationSelectionTest, sumDataSizeForStatsSelection) {
+  struct Case {
+    std::string aggregate;
+    bool expected;
+  };
+  const std::vector<Case> cases = {
+      {"sum_data_size_for_stats(c6)", true},
+      {"sum_data_size_for_stats(c1)", false},
+      {"sum_data_size_for_stats_partial(c6)", false},
+  };
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(testCase.aggregate);
+    EXPECT_EQ(
+        canBeEvaluatedByCudf(
+            *createAggregationNode({}, {testCase.aggregate}),
+            queryCtx_.get(),
+            pool_.get()),
+        testCase.expected);
+  }
 }
 
 // array_agg over a constant stays on the CPU, like every aggregate but count
@@ -805,7 +830,8 @@ TEST_F(CudfAggregationSelectionTest, orderByAggregations) {
 // alone, and each is mask-capable there alone: an aggregator added later for
 // the other path accepts no mask until its registration declares one.
 // array_agg has an aggregator on the groupby path alone, so its global masked
-// form stays on the CPU.
+// form stays on the CPU. sum_data_size_for_stats has one on the reduce path
+// alone.
 TEST_F(CudfAggregationSelectionTest, maskedAggregatesByPath) {
   struct Case {
     std::string aggregate;
@@ -822,6 +848,7 @@ TEST_F(CudfAggregationSelectionTest, maskedAggregatesByPath) {
       {"stddev(c1)", true, false},
       {"approx_distinct(c1)", false, true},
       {"array_agg(c1)", true, false},
+      {"sum_data_size_for_stats(c3)", false, true},
   };
   for (const auto& testCase : cases) {
     SCOPED_TRACE(testCase.aggregate);
