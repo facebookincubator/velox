@@ -24,12 +24,10 @@ namespace facebook::velox::aggregate::prestosql {
 void registerBitwiseAndAggregate(
     const std::vector<std::string>& names,
     bool withCompanionFunctions,
-    bool onlyPrestoSignatures,
     bool overwrite);
 
 void registerBitwiseOrAggregate(
     const std::vector<std::string>& names,
     bool withCompanionFunctions,
-    bool onlyPrestoSignatures,
     bool overwrite);
 } // namespace facebook::velox::aggregate::prestosql

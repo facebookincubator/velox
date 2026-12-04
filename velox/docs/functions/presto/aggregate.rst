@@ -271,23 +271,17 @@ General Aggregate Functions
 Bitwise Aggregate Functions
 ---------------------------
 
-.. function:: bitwise_and_agg(x) -> [same as x]
+.. function:: bitwise_and_agg(bigint) -> bigint
 
     Returns the bitwise AND of all input values in 2's complement representation.
 
-    Supported types are TINYINT, SMALLINT, INTEGER and BIGINT.
-
-.. function:: bitwise_or_agg(x) -> [same as x]
+.. function:: bitwise_or_agg(bigint) -> bigint
 
     Returns the bitwise OR of all input values in 2's complement representation.
 
-    Supported types are TINYINT, SMALLINT, INTEGER and BIGINT.
-
-.. function:: bitwise_xor_agg(x) -> [same as x]
+.. function:: bitwise_xor_agg(bigint) -> bigint
 
     Returns the bitwise XOR of all input values in 2's complement representation.
-
-    Supported types are TINYINT, SMALLINT, INTEGER and BIGINT.
 
 Map Aggregate Functions
 -----------------------
