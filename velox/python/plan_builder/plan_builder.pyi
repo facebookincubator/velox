@@ -62,6 +62,7 @@ class PlanBuilder:
         self,
         projections: list[str],
     ) -> PlanBuilder: ...
+    def filter(self, filter: str = "") -> PlanBuilder: ...
     def hash_join(
         self,
         left_keys: list[str],
