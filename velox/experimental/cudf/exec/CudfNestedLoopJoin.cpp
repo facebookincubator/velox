@@ -355,7 +355,7 @@ exec::BlockingReason CudfNestedLoopJoinProbe::isBlocked(
   buildData_ = std::move(buildResult->payload);
   readTracker_.setBuildReadyEvent(std::move(buildResult->buildReadyEvent));
 
-  if (buildData_->rowCount == 0) {
+  if (buildData_->numRows == 0) {
     buildEmpty_ = true;
     // For inner/right join, set skipInput_ to consume probe batches without
     // processing (prevents upstream exchange hanging). Match CPU NLJ behavior
@@ -370,7 +370,7 @@ exec::BlockingReason CudfNestedLoopJoinProbe::isBlocked(
   // matches every build row, so flags aren't needed.
   if (isRightOrFullJoin() && hasFilter_ && !buildEmpty_) {
     auto initStream = cudfGlobalStreamPool().get_stream();
-    auto numRows = buildData_->rowCount;
+    auto numRows = buildData_->numRows;
     buildMatchedFlags_.emplace(numRows, initStream, get_temp_mr());
     initStream.sync();
   }
@@ -880,7 +880,7 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
       auto result = joinWithBuildBatch(
           cudfInput->getTableView(),
           buildData_->table->view(),
-          buildData_->rowCount,
+          buildData_->numRows,
           stream);
       auto size = static_cast<vector_size_t>(result->num_rows());
       if (auto output = CudfJoinOutputLayout::makeOutput(
@@ -921,8 +921,7 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
     if (joinType_ == core::JoinType::kInner && !hasFilter_ &&
         outputType_->size() == 0) {
       auto outputRows = checkedCrossJoinOutputRows(
-          static_cast<cudf::size_type>(cudfInput->size()),
-          buildData_->rowCount);
+          static_cast<cudf::size_type>(cudfInput->size()), buildData_->numRows);
       input_.reset();
       return CudfJoinOutputLayout::makeOutput(
           operatorCtx_->pool(),
@@ -935,7 +934,7 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
     auto result = joinWithBuildBatch(
         cudfInput->getTableView(),
         buildData_->table->view(),
-        buildData_->rowCount,
+        buildData_->numRows,
         stream);
     input_.reset();
     auto size = static_cast<vector_size_t>(result->num_rows());

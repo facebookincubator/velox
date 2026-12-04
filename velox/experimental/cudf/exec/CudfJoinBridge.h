@@ -54,7 +54,7 @@ struct CudfHashJoinBuildData {
 struct CudfNestedLoopJoinBuildData {
   std::shared_ptr<cudf::table> table;
   /// cudf::table cannot represent the row count of a zero-column table.
-  cudf::size_type rowCount;
+  cudf::size_type numRows;
 };
 
 /// Hands the hash tables and hash join objects to the hash probe drivers.
