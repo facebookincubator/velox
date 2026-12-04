@@ -67,6 +67,7 @@ endif()
 
 target_link_libraries(
   velox_fuzzer_util
+  velox_parse_utils
   velox_common_fuzzer_util
   velox_vector_fuzzer
   velox_core

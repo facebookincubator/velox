@@ -53,6 +53,7 @@ velox_add_test_headers(
 
 target_link_libraries(
   velox_expression_fuzzer
+  velox_parse_utils
   velox_expression_verifier
   velox_type
   velox_vector_fuzzer
