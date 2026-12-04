@@ -246,9 +246,23 @@ std::unique_ptr<cudf::column> CudfRowNumber::computePartitionedRowNumbers(
   sortedRowNumbers.reset();
   order.reset();
 
-  // Split the partitions into seen ones, whose counts are updated in place,
-  // and new ones, which are appended to the state.
-  auto groups = std::make_unique<cudf::table>(std::move(groupColumns));
+  updatePartitionState(
+      std::make_unique<cudf::table>(std::move(groupColumns)),
+      std::move(groupStateIndices),
+      stateStreams,
+      stream);
+  return rowNumbers;
+}
+
+void CudfRowNumber::updatePartitionState(
+    std::unique_ptr<cudf::table> groups,
+    std::unique_ptr<rmm::device_uvector<cudf::size_type>> groupStateIndices,
+    const std::vector<cuda::stream_ref>& stateStreams,
+    cuda::stream_ref stream) {
+  auto tempMr = get_temp_mr();
+  const auto numKeys = groups->num_columns() - 1;
+  // Split the partitions into seen ones, whose counts are scattered into a
+  // copy of the state counts, and new ones, which are appended to the state.
   std::unique_ptr<cudf::table> matchedGroups;
   if (groupStateIndices) {
     const cudf::column_view indices{
@@ -322,7 +336,6 @@ std::unique_ptr<cudf::column> CudfRowNumber::computePartitionedRowNumbers(
     stateKeys_ = std::move(newKeys);
     keysStream_ = stream;
   }
-  return rowNumbers;
 }
 
 RowVectorPtr CudfRowNumber::doGetOutput() {
@@ -364,7 +377,6 @@ RowVectorPtr CudfRowNumber::doGetOutput() {
     if (numOutput < numRows) {
       auto slice = cudf::slice(tableView, {0, numOutput}, stream)[0];
       columns = cudf::table(slice, stream, outputMr).release();
-      VELOX_CHECK(cudfInput->rebindStream(stream));
       cudfInput.reset();
     } else {
       columns = cudfInput->release()->release();

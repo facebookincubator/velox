@@ -81,6 +81,17 @@ class CudfRowNumber : public CudfOperatorBase {
       cudf::table_view keys,
       cuda::stream_ref stream);
 
+  // Adds a batch's partitions to the state. 'groups' holds their distinct
+  // keys followed by their row counts so far. 'groupStateIndices' holds their
+  // rows in the state, or JoinNoMatch for new partitions, and is null while
+  // the state is empty. 'stateStreams' are the streams the current state was
+  // built on; they wait for 'stream' before the old state is freed.
+  void updatePartitionState(
+      std::unique_ptr<cudf::table> groups,
+      std::unique_ptr<rmm::device_uvector<cudf::size_type>> groupStateIndices,
+      const std::vector<cuda::stream_ref>& stateStreams,
+      cuda::stream_ref stream);
+
   const std::optional<int32_t> limit_;
   const bool generateRowNumber_;
 
