@@ -317,6 +317,10 @@ class MinMaxAggregateBase : public exec::Aggregate {
       bool throwOnNestedNulls)
       : exec::Aggregate(resultType), throwOnNestedNulls_(throwOnNestedNulls) {}
 
+  bool isFixedSize() const override {
+    return false;
+  }
+
   int32_t accumulatorFixedWidthSize() const override {
     return sizeof(SingleValueAccumulator);
   }
@@ -428,9 +432,11 @@ class MinMaxAggregateBase : public exec::Aggregate {
         return;
       }
 
-      auto accumulator = value<SingleValueAccumulator>(groups[i]);
+      auto* group = groups[i];
+      auto accumulator = value<SingleValueAccumulator>(group);
       if (!accumulator->hasValue() ||
           compareTest(compare(accumulator, decoded, i, compareFlags))) {
+        auto tracker = trackRowSize(group);
         accumulator->write(baseVector, indices[i], allocator_);
       }
     });
@@ -462,6 +468,7 @@ class MinMaxAggregateBase : public exec::Aggregate {
       auto accumulator = value<SingleValueAccumulator>(group);
       if (!accumulator->hasValue() ||
           compareTest(compare(accumulator, decoded, 0, compareFlags))) {
+        auto tracker = trackRowSize(group);
         accumulator->write(baseVector, baseIndex, allocator_);
       }
       return;
@@ -476,6 +483,7 @@ class MinMaxAggregateBase : public exec::Aggregate {
         }
         if (!accumulator->hasValue() ||
             compareTest(compare(accumulator, decoded, i, compareFlags))) {
+          auto tracker = trackRowSize(group);
           accumulator->write(baseVector, i, allocator_);
         }
       });
@@ -490,6 +498,7 @@ class MinMaxAggregateBase : public exec::Aggregate {
       }
       if (!accumulator->hasValue() ||
           compareTest(compare(accumulator, decoded, i, compareFlags))) {
+        auto tracker = trackRowSize(group);
         accumulator->write(baseVector, indices[i], allocator_);
       }
     });

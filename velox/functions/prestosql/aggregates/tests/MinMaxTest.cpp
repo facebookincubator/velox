@@ -393,6 +393,39 @@ TEST_F(MinMaxTest, constVarchar) {
       .assertResults("SELECT 'apple', 'banana', null, null");
 }
 
+TEST_F(MinMaxTest, trackRowSize) {
+  const std::vector<std::string> strings{
+      std::string(64, 'a'), std::string(64, 'z'), std::string(64, 'm')};
+  const auto numbers = makeFlatVector<int64_t>({1, 3, 2});
+  const auto arrays = makeArrayVector<int64_t>({{1, 2}, {3, 4}, {2, 3}});
+  const auto rows = makeRowVector({numbers, numbers});
+  const auto timestamps = makeFlatVector<int64_t>(
+      {pack(1, 0), pack(3, 0), pack(2, 0)}, TIMESTAMP_WITH_TIME_ZONE());
+
+  for (const auto& name : {"min", "max"}) {
+    SCOPED_TRACE(name);
+    for (const auto& [input, payloadBytes] :
+         std::vector<std::pair<VectorPtr, uint32_t>>{
+             {makeFlatVector(strings, VARCHAR()), 64},
+             {makeFlatVector(strings, VARBINARY()), 64},
+             {arrays, 2 * sizeof(int64_t)},
+             {rows, 2 * sizeof(int64_t)},
+             {timestamps, sizeof(int64_t)}}) {
+      SCOPED_TRACE(input->type()->toString());
+      const auto rowSize = functions::aggregate::test::aggregateAndReadRowSize(
+          pool(), name, input->type(), {input});
+      EXPECT_GE(rowSize, payloadBytes);
+      // Allow room for allocator and serialization metadata.
+      EXPECT_LE(rowSize, payloadBytes + 1'024);
+    }
+
+    EXPECT_EQ(
+        functions::aggregate::test::aggregateAndReadRowSize(
+            pool(), name, BIGINT(), {numbers}),
+        0);
+  }
+}
+
 TEST_F(MinMaxTest, minMaxTimestamp) {
   auto rowType = ROW({"c0", "c1"}, {SMALLINT(), TIMESTAMP()});
   auto vectors = makeVectors(rowType, 1'000, 10);
