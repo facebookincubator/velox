@@ -705,6 +705,13 @@ void CastExpr::applyCastPrimitives(
       });
       break;
 
+    case FlinkCastPolicy:
+      applyToSelectedNoThrowLocal(context, rows, result, [&](int row) {
+        applyCastKernel<ToKind, FromKind, util::FlinkCastPolicy>(
+            row, context, inputSimpleVector, resultFlatVector);
+      });
+      break;
+
     default:
       VELOX_NYI("Policy {} not yet implemented.", hooks_->getPolicy());
   }

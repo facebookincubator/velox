@@ -36,7 +36,8 @@ enum PolicyType {
   LegacyCastPolicy = 1,
   PrestoCastPolicy,
   SparkCastPolicy,
-  SparkTryCastPolicy
+  SparkTryCastPolicy,
+  FlinkCastPolicy,
 };
 
 fmt::underlying_t<PolicyType> format_as(PolicyType f);
