@@ -40,6 +40,7 @@ AggregationNode             HashAggregation or StreamingAggregation
 GroupIdNode                 GroupId
 MarkDistinctNode            MarkDistinct
 MarkSortedNode              MarkSorted
+ObserveNode                 Observe
 HashJoinNode                HashProbe and HashBuild
 MergeJoinNode               MergeJoin
 NestedLoopJoinNode          NestedLoopJoinProbe and NestedLoopJoinBuild
@@ -1138,6 +1139,34 @@ batch.
     - Columns to check for sorted order. Must not be empty.
   * - sortingOrders
     - Sorting order for each sorting key above. The supported sort orders are asc nulls first, asc nulls last, desc nulls first and desc nulls last.
+
+ObserveNode
+~~~~~~~~~~~
+
+The Observe operator passes input columns through and computes global aggregates over its
+input on the side, for the caller of the task. Each operator instance computes the aggregates' partial (intermediate) state over the rows it sees
+and hands that one row to the task's ``onObserved`` callback, keyed by the node's id. The
+caller merges the partial rows of all drivers and tasks with a final aggregation. Creating a
+task for a plan with an ObserveNode fails without the callback.
+
+The operator hands over its row when its input ends. When the pipeline stops before that,
+such as under a LIMIT or after a failure, it hands over the row from what it saw so far; the
+caller knows whether the task failed and decides whether to keep the rows of a failed task. The row is allocated from the operator's memory pool:
+the callback copies it to keep it past the call.
+
+.. list-table::
+  :widths: 10 30
+  :align: left
+  :header-rows: 1
+
+  * - Property
+    - Description
+  * - aggregateNames
+    - Names of the columns of the partial row, one per aggregate.
+  * - aggregates
+    - Aggregates to compute. Each aggregate's call type is its intermediate type, as for a partial AggregationNode. Inputs are input columns or constants, and masks are input columns. DISTINCT and ordering are not supported.
+  * - outputType
+    - Input columns to pass through, a subset of the input in any order. Columns only the aggregates read can be left out.
 
 MixedUnionNode
 ~~~~~~~~~~~~~~

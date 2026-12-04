@@ -94,7 +94,10 @@ class EncodingFactory {
   /// Slices like slice() and adds `valueDelta` to every value of the range,
   /// such as to rebase offsets on the first kept one. Wraps the slice in a
   /// SliceEncoding, which folds the shift into the sliced bytes when their
-  /// encoding allows it and otherwise applies it at decode.
+  /// encoding allows it and otherwise applies it at decode. Returns the slice
+  /// as is when `valueDelta` is zero, which is common: a caller rebases on the
+  /// start of the range, such as the first block offset of a BlockBitPacking
+  /// slice, and that start is zero when the range starts the stream.
   static std::string_view slice(
       std::string_view encoded,
       uint32_t offset,

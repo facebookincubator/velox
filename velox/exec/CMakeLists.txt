@@ -74,6 +74,7 @@ velox_add_library(
   MixedUnion.cpp
   NestedLoopJoinBuild.cpp
   NestedLoopJoinProbe.cpp
+  Observe.cpp
   SpatialIndex.cpp
   SpatialJoinBuild.cpp
   SpatialJoinProbe.cpp
@@ -198,6 +199,7 @@ velox_add_library(
   MixedUnion.h
   NestedLoopJoinBuild.h
   NestedLoopJoinProbe.h
+  Observe.h
   OneWayStatusFlag.h
   Operator.h
   OperatorStats.h

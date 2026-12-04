@@ -233,6 +233,14 @@ TEST_F(PlanNodeSerdeTest, enforceDistinct) {
   testSerde(plan);
 }
 
+TEST_F(PlanNodeSerdeTest, observe) {
+  auto plan = PlanBuilder()
+                  .values(data_)
+                  .observe({"count(c0)", "approx_percentile(c1, 0.5)"}, {"c2"})
+                  .planNode();
+  testSerde(plan);
+}
+
 TEST_F(PlanNodeSerdeTest, nestedLoopJoin) {
   auto left = makeRowVector(
       {"t0", "t1", "t2"},

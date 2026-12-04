@@ -468,7 +468,13 @@ class NullableEncodingView final : public TypedEncodingView<T> {
     const std::string_view nulls{
         position, static_cast<size_t>(data.data() + data.size() - position)};
 
-    nonNullValues_ = rebindTypedEncodingView<T>(
+    const auto nonNullValuesType = EncodingPrefix::readDataType(nonNullValues);
+    NIMBLE_CHECK_FILE(
+        nonNullValuesType == TypeTraits<T>::dataType ||
+            nonNullValuesType == TypeTraits<physicalType>::dataType,
+        "Nullable values must have the logical or physical type of the column: {}",
+        nonNullValuesType);
+    nonNullValues_ = rebindEncodingView(
         std::move(nonNullValues_), nonNullValues, this->pool_, this->options_);
     NIMBLE_CHECK_LE(
         numNonNullRows(),
@@ -725,7 +731,10 @@ class NullableEncodingView final : public TypedEncodingView<T> {
     }
   }
 
-  std::unique_ptr<TypedEncodingView<T>> nonNullValues_;
+  // Reads the non-null values with the data type they are serialized with. The
+  // encoding selection serializes them with the physical type, but ALP, ALPRD
+  // and a SharedDictionary that the writer encodes keep the logical type.
+  std::unique_ptr<EncodingView> nonNullValues_;
   // Holds the flag and the preceding non-null rows of every row. Set only with
   // cacheEncodingView, so a view without it holds only the two child views.
   std::unique_ptr<const CachedNulls> cached_;
