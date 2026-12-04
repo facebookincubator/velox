@@ -2050,7 +2050,8 @@ uint32_t aggregateAndReadRowSize(
     memory::MemoryPool* pool,
     const std::string& name,
     const TypePtr& resultType,
-    const std::vector<VectorPtr>& args) {
+    const std::vector<VectorPtr>& args,
+    bool singleGroup) {
   VELOX_CHECK(!args.empty());
   std::vector<TypePtr> argTypes;
   argTypes.reserve(args.size());
@@ -2070,12 +2071,16 @@ uint32_t aggregateAndReadRowSize(
 
   const auto size = args[0]->size();
   char* group = groupRows->newRow();
-  std::vector<char*> groups(size, group);
   std::vector<vector_size_t> indices{0};
-  fn->initializeNewGroups(groups.data(), indices);
+  fn->initializeNewGroups(&group, indices);
 
   SelectivityVector rows{size};
-  fn->addRawInput(groups.data(), rows, args, false);
+  if (singleGroup) {
+    fn->addSingleGroupRawInput(group, rows, args, false);
+  } else {
+    std::vector<char*> groups(size, group);
+    fn->addRawInput(groups.data(), rows, args, false);
+  }
 
   return groupRows->rowSize(group) - groupRows->fixedRowSize();
 }

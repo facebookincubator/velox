@@ -394,35 +394,76 @@ TEST_F(MinMaxTest, constVarchar) {
 }
 
 TEST_F(MinMaxTest, trackRowSize) {
+  // Place the middle value first so both min and max overwrite the initial
+  // accumulator value.
   const std::vector<std::string> strings{
-      std::string(64, 'a'), std::string(64, 'z'), std::string(64, 'm')};
-  const auto numbers = makeFlatVector<int64_t>({1, 3, 2});
-  const auto arrays = makeArrayVector<int64_t>({{1, 2}, {3, 4}, {2, 3}});
+      std::string(64, 'm'), std::string(64, 'z'), std::string(64, 'a')};
+  const auto flatStrings = makeFlatVector(strings, VARCHAR());
+  const auto numbers = makeFlatVector<int64_t>({2, 3, 1});
+  const auto arrays = makeArrayVector<int64_t>({{2, 3}, {3, 4}, {1, 2}});
   const auto rows = makeRowVector({numbers, numbers});
   const auto timestamps = makeFlatVector<int64_t>(
-      {pack(1, 0), pack(3, 0), pack(2, 0)}, TIMESTAMP_WITH_TIME_ZONE());
+      {pack(2, 0), pack(3, 0), pack(1, 0)}, TIMESTAMP_WITH_TIME_ZONE());
+
+  const std::vector<std::pair<VectorPtr, uint32_t>> inputs{
+      {flatStrings, 64},
+      {makeConstant(std::string(64, 'a'), 3), 64},
+      {wrapInDictionary(makeIndices({0, 2, 1}), flatStrings), 64},
+      {makeFlatVector(strings, VARBINARY()), 64},
+      {arrays, 2 * sizeof(int64_t)},
+      {rows, 2 * sizeof(int64_t)},
+      {timestamps, sizeof(int64_t)},
+  };
+
+  constexpr uint32_t kSmallBytes = 64;
+  constexpr uint32_t kLargeBytes = 2'048;
+  constexpr uint32_t kAllocatorSlack = 1'024;
+  const auto growingStrings = makeFlatVector<std::string>({
+      std::string(kSmallBytes, 'm'),
+      std::string(kLargeBytes, 'z'),
+      std::string(kLargeBytes, 'a'),
+  });
+  const auto shrinkingStrings = makeFlatVector<std::string>({
+      std::string(kLargeBytes, 'm'),
+      std::string(kSmallBytes, 'z'),
+      std::string(kSmallBytes, 'a'),
+  });
 
   for (const auto& name : {"min", "max"}) {
     SCOPED_TRACE(name);
-    for (const auto& [input, payloadBytes] :
-         std::vector<std::pair<VectorPtr, uint32_t>>{
-             {makeFlatVector(strings, VARCHAR()), 64},
-             {makeFlatVector(strings, VARBINARY()), 64},
-             {arrays, 2 * sizeof(int64_t)},
-             {rows, 2 * sizeof(int64_t)},
-             {timestamps, sizeof(int64_t)}}) {
-      SCOPED_TRACE(input->type()->toString());
-      const auto rowSize = functions::aggregate::test::aggregateAndReadRowSize(
-          pool(), name, input->type(), {input});
-      EXPECT_GE(rowSize, payloadBytes);
-      // Allow room for allocator and serialization metadata.
-      EXPECT_LE(rowSize, payloadBytes + 1'024);
-    }
+    for (const bool singleGroup : {false, true}) {
+      SCOPED_TRACE(singleGroup ? "singleGroup" : "multiGroup");
+      for (const auto& [input, payloadBytes] : inputs) {
+        SCOPED_TRACE(
+            fmt::format(
+                "{} ({})",
+                input->type()->toString(),
+                VectorEncoding::mapSimpleToName(input->encoding())));
+        const auto rowSize =
+            functions::aggregate::test::aggregateAndReadRowSize(
+                pool(), name, input->type(), {input}, singleGroup);
+        EXPECT_GE(rowSize, payloadBytes);
+        // Allow room for allocator and serialization metadata.
+        EXPECT_LE(rowSize, payloadBytes + kAllocatorSlack);
+      }
 
-    EXPECT_EQ(
-        functions::aggregate::test::aggregateAndReadRowSize(
-            pool(), name, BIGINT(), {numbers}),
-        0);
+      const auto grownSize =
+          functions::aggregate::test::aggregateAndReadRowSize(
+              pool(), name, VARCHAR(), {growingStrings}, singleGroup);
+      EXPECT_GE(grownSize, kLargeBytes);
+      EXPECT_LE(grownSize, kLargeBytes + kAllocatorSlack);
+
+      const auto shrunkSize =
+          functions::aggregate::test::aggregateAndReadRowSize(
+              pool(), name, VARCHAR(), {shrinkingStrings}, singleGroup);
+      EXPECT_GE(shrunkSize, kSmallBytes);
+      EXPECT_LE(shrunkSize, kSmallBytes + kAllocatorSlack);
+
+      EXPECT_EQ(
+          functions::aggregate::test::aggregateAndReadRowSize(
+              pool(), name, BIGINT(), {numbers}, singleGroup),
+          0);
+    }
   }
 }
 

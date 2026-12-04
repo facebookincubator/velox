@@ -309,11 +309,13 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
 /// returns the variable-length size the aggregate tracked for that row. Zero
 /// means the aggregate never moved the row size counter, which for an
 /// accumulator holding out-of-line bytes is the bug this measures.
-/// 'resultType' is also used as the intermediate type.
+/// When 'singleGroup' is true, invokes addSingleGroupRawInput instead of
+/// addRawInput.
 uint32_t aggregateAndReadRowSize(
     memory::MemoryPool* pool,
     const std::string& name,
     const TypePtr& resultType,
-    const std::vector<VectorPtr>& args);
+    const std::vector<VectorPtr>& args,
+    bool singleGroup);
 
 } // namespace facebook::velox::functions::aggregate::test
