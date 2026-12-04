@@ -88,6 +88,10 @@ struct CursorParameters {
   /// task copies them, so they need to outlive only the cursor's construction.
   const FixedPointOptions* fixedPointOptions{nullptr};
 
+  /// Receives the partial aggregates of each ObserveNode in the plan, passed
+  /// to Task::create.
+  Task::ObservedCallback onObserved{nullptr};
+
   /// Callback invoked with the Task after it is created but before it is
   /// started, allowing tests to tweak runtime task state.
   std::function<void(Task&)> beforeTaskStart{};

@@ -146,6 +146,12 @@ class AssertQueryBuilder {
     return *this;
   }
 
+  /// Receives the partial aggregates of each ObserveNode in the plan.
+  AssertQueryBuilder& onObserved(Task::ObservedCallback callback) {
+    params_.onObserved = std::move(callback);
+    return *this;
+  }
+
   /// Sets the QueryCtx.
   AssertQueryBuilder& queryCtx(const std::shared_ptr<core::QueryCtx>& ctx) {
     params_.queryCtx = ctx;

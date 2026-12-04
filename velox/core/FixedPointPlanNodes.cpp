@@ -623,6 +623,29 @@ void validateStages(
 void FixedPointNode::validatePlans() const {
   validateStages(
       body_, "plan", "the rows written back to the output state entry");
+  // A loop runs its plans in sub-tasks that hand observations to no one.
+  const auto checkNoObserve = [](const PlanNode* plan, std::string_view what) {
+    const auto* observe =
+        plan == nullptr ? nullptr : PlanNode::findFirstNode<ObserveNode>(plan);
+    VELOX_USER_CHECK_NULL(
+        observe,
+        "FixedPointNode: an ObserveNode in {} is not supported: {}",
+        what,
+        observe == nullptr ? "" : observe->id());
+  };
+  for (const auto& stage : body_.stages()) {
+    checkNoObserve(stage.plan.get(), "the body");
+  }
+  if (convergenceConfig_.plan.has_value()) {
+    for (const auto& stage : convergenceConfig_.plan->stages()) {
+      checkNoObserve(stage.plan.get(), "the convergence plan");
+    }
+  }
+  for (const auto& declaration : stateDeclarations_) {
+    checkNoObserve(
+        declaration->initialPlan().get(),
+        fmt::format("the initial plan for state {}", declaration->name()));
+  }
 }
 
 void FixedPointNode::validateWorkerCounts() const {

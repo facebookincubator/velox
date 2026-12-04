@@ -527,11 +527,13 @@ class BaseVector {
       const SelectivityVector& rows,
       const vector_size_t* toSourceRow);
 
-  /// Utility for making a deep copy of a whole vector.
-  static VectorPtr copy(
+  /// Makes a deep copy of a whole vector, a flat vector of its type, as a
+  /// 'T', e.g. copy<RowVector>(row).
+  template <typename T = BaseVector>
+  static std::shared_ptr<T> copy(
       const BaseVector& vector,
       velox::memory::MemoryPool* pool = nullptr) {
-    auto result = BaseVector::create(
+    auto result = BaseVector::create<T>(
         vector.type(), vector.size(), pool ? pool : vector.pool());
     result->copy(&vector, 0, 0, vector.size());
     return result;
