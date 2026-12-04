@@ -273,6 +273,10 @@ TEST_F(TimeWithTimezoneCastTest, fromVarcharInvalid) {
   // Invalid: Second out of range (60 >= 60)
   testInvalidCast("12:34:60+00:00", "Invalid second value");
 
+  // Invalid: Sign in the second.
+  testInvalidCast(
+      "12:34:-0+00:00", "Invalid time format: failed to parse second");
+
   // Invalid: fractional precision exceeds 3 digits.
   testInvalidCast(
       "12:34:56.1234+00:00", "fractional precision exceeds 3 digits");
