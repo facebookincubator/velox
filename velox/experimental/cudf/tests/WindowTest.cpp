@@ -75,16 +75,11 @@ class CudfWindowTest : public testing::Test,
     cudf_velox::unregisterCudf();
   }
 
-  void assertCpuAndGpuResults(
-      const core::PlanNodePtr& plan,
-      const RowVectorPtr& expectedValues = nullptr) {
+  void assertCpuAndGpuResults(const core::PlanNodePtr& plan) {
     cudf_velox::unregisterCudf();
     auto expected = AssertQueryBuilder(plan).copyResults(pool());
     cudf_velox::registerCudf();
 
-    if (expectedValues) {
-      assertEqualResults({expectedValues}, {expected});
-    }
     auto task = AssertQueryBuilder(plan).assertResults(expected);
     bool hasCudfWindow = false;
     for (const auto& pipeline : task->taskStats().pipelineStats) {
@@ -94,6 +89,15 @@ class CudfWindowTest : public testing::Test,
       }
     }
     EXPECT_TRUE(hasCudfWindow);
+  }
+
+  void assertCpuAndGpuResults(
+      const core::PlanNodePtr& plan,
+      const RowVectorPtr& expected) {
+    cudf_velox::unregisterCudf();
+    AssertQueryBuilder(plan).assertResults(expected);
+    cudf_velox::registerCudf();
+    assertCpuAndGpuResults(plan);
   }
 
   void assertWindowRejected(
@@ -2831,18 +2835,24 @@ TEST_F(CudfWindowTest, decimalAverageHighPrecisionFallsBack) {
                   .window({"avg(d) over (partition by p) as a"})
                   .planNode();
 
-  auto windowNode = std::dynamic_pointer_cast<const core::WindowNode>(plan);
-  ASSERT_TRUE(windowNode);
-  std::string reason;
-  EXPECT_FALSE(cudf_velox::CudfWindow::canRunOnGPU(*windowNode, &reason));
-  EXPECT_THAT(
-      reason,
-      testing::HasSubstr(
-          "may overflow the cuDF DECIMAL128 sum: DECIMAL(29, 3)"));
+  assertWindowRejected(
+      plan, "may overflow the cuDF DECIMAL128 sum: DECIMAL(29, 3)");
+}
 
-  VELOX_ASSERT_THROW(
-      AssertQueryBuilder(plan).copyResults(pool()),
-      "Replacement with cuDF operator failed");
+TEST_F(CudfWindowTest, decimalAveragePartitionSumExceedsInt64) {
+  constexpr int32_t kNumRows = 12;
+  constexpr int64_t kValue = 900'000'000'000'000'000;
+  auto keys = makeFlatVector<int32_t>(std::vector<int32_t>(kNumRows, 1));
+  auto values = makeFlatVector<int64_t>(
+      std::vector<int64_t>(kNumRows, kValue), DECIMAL(18, 0));
+  auto data = makeRowVector({"p", "d"}, {keys, values});
+  auto plan = PlanBuilder()
+                  .values({data})
+                  .window({"avg(d) over (partition by p) as a"})
+                  .planNode();
+  // The partition sum exceeds INT64_MAX, but every row's average is kValue.
+  assertCpuAndGpuResults(
+      plan, makeRowVector({"p", "d", "a"}, {keys, values, values}));
 }
 
 TEST_F(CudfWindowTest, decimalSumWidensBeforeWindowAggregation) {
