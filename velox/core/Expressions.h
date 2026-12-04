@@ -267,12 +267,7 @@ class CallTypedExpr : public ITypedExpr {
     if (*other.type() != *this->type()) {
       return false;
     }
-    return std::equal(
-        this->inputs().cbegin(),
-        this->inputs().cend(),
-        other.inputs().cbegin(),
-        other.inputs().cend(),
-        [](const auto& p1, const auto& p2) { return *p1 == *p2; });
+    return equalInputs(other);
   }
 
   folly::dynamic serialize() const override;
@@ -343,12 +338,7 @@ class FieldAccessTypedExpr : public ITypedExpr {
     if (*other.type() != *this->type()) {
       return false;
     }
-    return std::equal(
-        this->inputs().cbegin(),
-        this->inputs().cend(),
-        other.inputs().cbegin(),
-        other.inputs().cend(),
-        [](const auto& p1, const auto& p2) { return *p1 == *p2; });
+    return equalInputs(other);
   }
 
   /// Is this FieldAccess accessing an input column or a field in a struct.
@@ -436,12 +426,7 @@ class DereferenceTypedExpr : public ITypedExpr {
     if (other.index_ != this->index_) {
       return false;
     }
-    return std::equal(
-        this->inputs().cbegin(),
-        this->inputs().cend(),
-        other.inputs().cbegin(),
-        other.inputs().cend(),
-        [](const auto& p1, const auto& p2) { return *p1 == *p2; });
+    return equalInputs(other);
   }
 
   folly::dynamic serialize() const override;
@@ -500,12 +485,7 @@ class ConcatTypedExpr : public ITypedExpr {
     if (*other.type() != *this->type()) {
       return false;
     }
-    return std::equal(
-        this->inputs().cbegin(),
-        this->inputs().cend(),
-        other.inputs().cbegin(),
-        other.inputs().cend(),
-        [](const auto& p1, const auto& p2) { return *p1 == *p2; });
+    return equalInputs(other);
   }
 
   folly::dynamic serialize() const override;
@@ -576,7 +556,7 @@ class LambdaTypedExpr : public ITypedExpr {
     if (*type() != *other.type()) {
       return false;
     }
-    return *signature_ == *other.signature_ && *body_ == *other.body_;
+    return *signature_ == *other.signature_ && equal(body_, other.body_);
   }
 
   folly::dynamic serialize() const override;
@@ -647,8 +627,7 @@ class CastTypedExpr : public ITypedExpr {
       return type() == otherCast->type() && otherCast->inputs().empty() &&
           isTryCast_ == otherCast->isTryCast();
     }
-    return *type() == *otherCast->type() &&
-        *inputs()[0] == *otherCast->inputs()[0] &&
+    return *type() == *otherCast->type() && equalInputs(*otherCast) &&
         isTryCast_ == otherCast->isTryCast();
   }
 
