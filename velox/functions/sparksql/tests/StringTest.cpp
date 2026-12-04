@@ -214,6 +214,22 @@ TEST_F(StringTest, conv) {
   EXPECT_EQ(conv("-FFFFFFFFFFFFFFFF", 16, 10), "18446744073709551615");
   EXPECT_EQ(conv("-15", 10, 16), "FFFFFFFFFFFFFFF1");
   EXPECT_EQ(conv("9223372036854775807", 36, 16), "FFFFFFFFFFFFFFFF");
+  EXPECT_EQ(conv("-9223372036854775807", 10, 10), "9223372036854775809");
+
+  // A negative input whose magnitude is 2^63 or more gives the maximum
+  // unsigned value for a positive toBase.
+  EXPECT_EQ(conv("-9223372036854775808", 10, 10), "18446744073709551615");
+  EXPECT_EQ(conv("-9223372036854775809", 10, 10), "18446744073709551615");
+  EXPECT_EQ(conv("-9223372036854775809", 10, 16), "FFFFFFFFFFFFFFFF");
+  EXPECT_EQ(conv("-8000000000000000", 16, 16), "FFFFFFFFFFFFFFFF");
+  EXPECT_EQ(conv("-FFFFFFFFFFFFFFFE", 16, 10), "18446744073709551615");
+
+  // A negative input with value 0 keeps its sign for a negative toBase.
+  EXPECT_EQ(conv("-0", 10, -10), "-0");
+  EXPECT_EQ(conv("-", 10, -10), "-0");
+  EXPECT_EQ(conv("-abc", 10, -16), "-0");
+  EXPECT_EQ(conv("-0", 10, 10), "0");
+  EXPECT_EQ(conv("-abc", 10, 16), "0");
 
   // Powers of the target base and values just above them.
   EXPECT_EQ(conv("3E8", 16, 10), "1000");

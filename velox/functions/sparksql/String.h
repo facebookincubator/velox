@@ -1267,14 +1267,19 @@ struct ConvFunction {
   }
 
   // Returns the value printed for a positive toBase. A negative input wraps
-  // around to an unsigned value.
+  // around to an unsigned value. Like Spark, a negative input whose magnitude
+  // is 2^63 or more gives the maximum unsigned value.
   static uint64_t getUnsignedValue(
       uint64_t unsignedInput,
       bool isNegativeInput) {
-    if (isNegativeInput) {
-      return (uint64_t)(-std::abs((int64_t)unsignedInput));
+    if (!isNegativeInput) {
+      return unsignedInput;
     }
-    return unsignedInput;
+    if (unsignedInput >
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      return kMaxUnsignedInt64_;
+    }
+    return (uint64_t)(-(int64_t)unsignedInput);
   }
 
   // Writes 'value' in 'base' to 'result'.
@@ -1312,7 +1317,8 @@ struct ConvFunction {
 
     uint64_t unsignedInput = toUnsigned(input, i, fromBase);
     if (unsignedInput == 0) {
-      result.append("0");
+      // Spark keeps the negative symbol for a signed result.
+      result.append(isNegativeInput && toBase < 0 ? "-0" : "0");
       return true;
     }
 
