@@ -137,7 +137,14 @@ TEST_F(StepAwareAggregationRegistryTest, maskSupportIsDeclaredPerRegistry) {
       "stddev",
       "array_agg"};
   const std::unordered_set<std::string> reduceNames = {
-      "sum", "count", "min", "max", "avg", "approx_distinct"};
+      "sum",
+      "count",
+      "min",
+      "max",
+      "avg",
+      "approx_distinct",
+      "sketch_theta",
+      "sum_data_size_for_stats"};
   EXPECT_EQ(
       maskSupportedAggregations(getGroupbyAggregationRegistry()), groupbyNames);
   EXPECT_EQ(

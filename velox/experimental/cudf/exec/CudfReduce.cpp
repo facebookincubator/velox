@@ -40,6 +40,7 @@
 #include <cudf/reduction/approx_distinct_count.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/stream_compaction.hpp>
+#include <cudf/strings/attributes.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
@@ -853,19 +854,98 @@ struct ThetaSketchAggregator : ReduceAggregator {
   }
 };
 
-bool isThetaSketchRawInputSupported(
+// Returns the sum of the Presto serialized sizes of the non-null raw input
+// rows, as the CPU sum_data_size_for_stats does: for a string, its byte length
+// plus a 4-byte length field. NULL if there is no such row. The other steps sum
+// these sizes.
+struct SumDataSizeForStatsAggregator : ReduceAggregator {
+  SumDataSizeForStatsAggregator(
+      core::AggregationNode::Step step,
+      uint32_t inputIndex,
+      VectorPtr constant,
+      const TypePtr& resultType,
+      std::optional<uint32_t> maskIndex)
+      : ReduceAggregator{step, inputIndex, constant, resultType, maskIndex} {
+    VELOX_CHECK(
+        constant == nullptr,
+        "SumDataSizeForStatsAggregator does not support constant input");
+    VELOX_CHECK(
+        exec::isRawInput(step),
+        "SumDataSizeForStatsAggregator supports raw input steps only");
+  }
+
+  std::unique_ptr<cudf::column> doReduce(
+      cudf::table_view const& input,
+      TypePtr const& /* outputType */,
+      vector_size_t /* inputRowCount */,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr) override {
+    // Masked rows become null.
+    auto const injected = cudf_velox::materializeMaskedColumn(
+        input, inputIndex, maskIndex, stream, get_temp_mr());
+    auto const column = injected ? injected->view() : input.column(inputIndex);
+
+    int64_t const validRows = column.size() - column.null_count();
+    int64_t size = 0;
+    if (validRows > 0) {
+      auto const lengths = cudf::strings::count_bytes(
+          cudf::strings_column_view(column), stream, tempMrs());
+      auto const bytes = cudf::reduce(
+          lengths->view(),
+          *cudf::make_sum_aggregation<cudf::reduce_aggregation>(),
+          cudf::data_type{cudf::type_id::INT64},
+          stream,
+          tempMrs());
+      size =
+          static_cast<cudf::numeric_scalar<int64_t> const&>(*bytes).value(
+              stream) +
+          sizeof(int32_t) * validRows;
+    }
+    return cudf::make_column_from_scalar(
+        cudf::numeric_scalar<int64_t>(size, validRows > 0, stream, tempMrs()),
+        1,
+        stream,
+        withTempMr(mr));
+  }
+};
+
+bool isSumDataSizeForStatsRawInputSupported(
     const std::vector<TypePtr>& rawInputTypes) {
   return rawInputTypes.size() == 1 &&
-      cudf_velox::isTypeSupportedByCudf(rawInputTypes[0]) &&
-      cudf_velox::detail::isThetaSketchInputSupported(
-          cudf_velox::veloxToCudfDataType(rawInputTypes[0]).id());
+      (rawInputTypes[0]->isVarchar() || rawInputTypes[0]->isVarbinary());
+}
+
+bool isThetaSketchRawInputSupported(
+    const std::vector<TypePtr>& rawInputTypes) {
+  if (rawInputTypes.size() != 1 ||
+      !cudf_velox::isTypeSupportedByCudf(rawInputTypes[0])) {
+    return false;
+  }
+  // The CPU function has no signature for VARBINARY or for a logical type
+  // other than DATE and DECIMAL, though cuDF holds them as types it supports.
+  const auto& type = rawInputTypes[0];
+  if (type->isVarbinary() ||
+      !(type->isDate() || type->isDecimal() ||
+        *type == *createScalarType(type->kind()))) {
+    return false;
+  }
+  return cudf_velox::detail::isThetaSketchInputSupported(
+      cudf_velox::veloxToCudfDataType(type).id());
 }
 
 std::unique_ptr<ReduceAggregator> createReduceAggregator(
     const ResolvedAggregateInfo& p) {
   auto const& kind = p.kind;
   auto prefix = cudf_velox::CudfConfig::getInstance().functionNamePrefix;
-  if (kind.rfind(prefix + "sum", 0) == 0) {
+  // Checked before sum, whose name is a prefix of this one.
+  if (kind.rfind(prefix + "sum_data_size_for_stats", 0) == 0) {
+    if (exec::isRawInput(p.companionStep)) {
+      return std::make_unique<SumDataSizeForStatsAggregator>(
+          p.companionStep, p.inputIndex, p.constant, p.resultType, p.maskIndex);
+    }
+    return std::make_unique<ReduceSumAggregator>(
+        p.companionStep, p.inputIndex, p.constant, p.resultType, p.maskIndex);
+  } else if (kind.rfind(prefix + "sum", 0) == 0) {
     if (p.isDecimalAggregate) {
       return std::make_unique<ReduceDecimalSumAggregator>(
           p.companionStep, p.inputIndex, p.constant, p.resultType, p.maskIndex);
@@ -971,11 +1051,16 @@ bool canReduceBeEvaluatedByCudf(
       continue;
     }
 
-    // sketch_theta is checked on its raw input type at every step, so that all
-    // steps of one aggregation run on the same side.
-    if (getOriginalName(aggregate.call->name()) ==
-            CudfConfig::getInstance().functionNamePrefix + "sketch_theta" &&
+    // These functions are checked on their raw input type at every step, so
+    // that all steps of one aggregation run on the same side.
+    const auto name = getOriginalName(aggregate.call->name());
+    const auto& prefix = CudfConfig::getInstance().functionNamePrefix;
+    if (name == prefix + "sketch_theta" &&
         !isThetaSketchRawInputSupported(aggregate.rawInputTypes)) {
+      return false;
+    }
+    if (name == prefix + "sum_data_size_for_stats" &&
+        !isSumDataSizeForStatsRawInputSupported(aggregate.rawInputTypes)) {
       return false;
     }
 

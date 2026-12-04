@@ -150,6 +150,35 @@ void registerPrestoAggregateFunctions(const std::string& prefix) {
   maskSupportedAggregations(getReduceAggregationRegistry())
       .insert(prefix + "sketch_theta");
 
+  // sum_data_size_for_stats is global only. Its raw input type is checked like
+  // that of sketch_theta, and its other steps sum the partial sizes.
+  for (auto step :
+       {core::AggregationNode::Step::kSingle,
+        core::AggregationNode::Step::kPartial}) {
+    appendReduceAggregationFunctionForStep(
+        prefix + "sum_data_size_for_stats",
+        step,
+        FunctionSignatureBuilder()
+            .typeVariable("T")
+            .returnType("bigint")
+            .argumentType("T")
+            .build());
+  }
+  for (auto step :
+       {core::AggregationNode::Step::kIntermediate,
+        core::AggregationNode::Step::kFinal}) {
+    appendReduceAggregationFunctionForStep(
+        prefix + "sum_data_size_for_stats",
+        step,
+        FunctionSignatureBuilder()
+            .returnType("bigint")
+            .argumentType("bigint")
+            .build());
+  }
+  // Its masked rows are null-injected, and nulls have no size.
+  maskSupportedAggregations(getReduceAggregationRegistry())
+      .insert(prefix + "sum_data_size_for_stats");
+
   // array_agg takes any element type the GPU operators convert; the result
   // type check of the registry validation keeps the other types on the CPU.
   // The function is grouped only: CudfReduce has no aggregator for it, so the

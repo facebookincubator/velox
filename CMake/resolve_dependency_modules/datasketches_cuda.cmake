@@ -17,12 +17,12 @@ include_guard(GLOBAL)
 # Headers for the Theta sketch of the cuDF backend. Included by cudf.cmake after
 # cuDF, whose CCCL sources provide cudax.
 
-# datasketches-cuda commit 5e7d81c from 2026-12-03, built on CCCL 3.6.0 like
-# cuDF 26.12
-set(VELOX_datasketches_cuda_COMMIT 5e7d81ca02a20748c9ce33cc6720ff1dd04d28c6)
+# datasketches-cuda commit cf21bea from 2026-12-04 (apache/datasketches-cuda#23,
+# byte-range keys), built on CCCL 3.6.0 like cuDF 26.12
+set(VELOX_datasketches_cuda_COMMIT cf21beae97edd07927ac80bb83ad657a9846b33f)
 set(
   VELOX_datasketches_cuda_BUILD_SHA256_CHECKSUM
-  d585081b93ec8ac5290f4524c94013482a79460e1cc2faca5862656799ae5c81
+  9f2611b3bff03777f63291fe30ef4a682a75f315d3a745ec36bedd0291190bcb
 )
 set(
   VELOX_datasketches_cuda_SOURCE_URL

@@ -28,7 +28,8 @@
 namespace facebook::velox::cudf_velox::detail {
 
 /// Returns true for the column types thetaSketchCompactImage takes: those whose
-/// values the CPU sketch_theta hashes as a 64-bit integer or a double.
+/// values the CPU sketch_theta hashes as a 64-bit integer, a double or the
+/// bytes of a string.
 bool isThetaSketchInputSupported(cudf::type_id type);
 
 /**
