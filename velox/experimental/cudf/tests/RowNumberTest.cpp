@@ -22,11 +22,14 @@
 #include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/exec/Driver.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/BackpressureTestNode.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+
+#include <folly/ScopeGuard.h>
 
 #include <limits>
 
@@ -411,4 +414,53 @@ TEST_F(CudfRowNumberTest, floatKeysNanAndSignedZero) {
        makeFlatVector<int64_t>({4, 5, 6, 7})});
   assertGpuMatchesCpu(
       PlanBuilder().values({batch1, batch2}).rowNumber({"p"}).planNode());
+}
+
+// cuDF compares raw key values. 1'000'000 is 1000 s in milliseconds and 1 ms in
+// nanoseconds, so keys in different units must not share a partition.
+TEST_F(CudfRowNumberTest, keyTypeChangeAcrossBatchesThrows) {
+  using namespace facebook::velox::cudf_velox;
+  auto msBatch =
+      makeRowVector({"p"}, {makeFlatVector<Timestamp>({Timestamp(1'000, 0)})});
+  auto nsBatch = makeRowVector(
+      {"p"}, {makeFlatVector<Timestamp>({Timestamp(0, 1'000'000)})});
+  auto plan = PlanBuilder().values({msBatch}).rowNumber({"p"}).planNode();
+  core::PlanFragment fragment;
+  fragment.planNode = plan;
+  auto task = Task::create(
+      "row-number-key-types",
+      std::move(fragment),
+      0,
+      core::QueryCtx::create(driverExecutor_.get()),
+      Task::ExecutionMode::kParallel);
+  DriverCtx driverCtx(task, 0, 0, 0, 0);
+  CudfRowNumber rowNumber(
+      0,
+      &driverCtx,
+      std::dynamic_pointer_cast<const core::RowNumberNode>(plan));
+
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+  auto toCudfVector = [&](const RowVectorPtr& batch, cudf::type_id unit) {
+    config.timestampUnit = unit;
+    auto stream = cudfGlobalStreamPool().get_stream();
+    return std::make_shared<CudfVector>(
+        pool(),
+        batch->type(),
+        batch->size(),
+        with_arrow::toCudfTable(batch, pool(), stream, get_output_mr()),
+        stream);
+  };
+  rowNumber.addInput(
+      toCudfVector(msBatch, cudf::type_id::TIMESTAMP_MILLISECONDS));
+  ASSERT_NE(rowNumber.getOutput(), nullptr);
+  rowNumber.addInput(
+      toCudfVector(nsBatch, cudf::type_id::TIMESTAMP_NANOSECONDS));
+  VELOX_ASSERT_THROW(
+      rowNumber.getOutput(),
+      "Partition keys have different cuDF types than in earlier batches");
+  rowNumber.close();
 }

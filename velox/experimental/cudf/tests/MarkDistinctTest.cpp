@@ -15,12 +15,19 @@
  */
 
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/exec/CudfMarkDistinct.h"
+#include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
+#include "velox/experimental/cudf/exec/Utilities.h"
+#include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/exec/Driver.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+
+#include <folly/ScopeGuard.h>
 
 using namespace facebook::velox;
 using namespace facebook::velox::test;
@@ -315,4 +322,54 @@ TEST_F(CudfMarkDistinctTest, persistentStateAcrossInputStreams) {
   EXPECT_EQ(
       kExpectedDistinct,
       result->childAt(0)->asFlatVector<int64_t>()->valueAt(0));
+}
+
+// cuDF compares raw key values. 1'000'000 is 1000 s in milliseconds and 1 ms in
+// nanoseconds, so keys in different units must not match each other.
+TEST_F(CudfMarkDistinctTest, keyTypeChangeAcrossBatchesThrows) {
+  using namespace facebook::velox::cudf_velox;
+  auto msBatch =
+      makeRowVector({"k"}, {makeFlatVector<Timestamp>({Timestamp(1'000, 0)})});
+  auto nsBatch = makeRowVector(
+      {"k"}, {makeFlatVector<Timestamp>({Timestamp(0, 1'000'000)})});
+  auto plan =
+      PlanBuilder().values({msBatch}).markDistinct("m", {"k"}).planNode();
+  core::PlanFragment fragment;
+  fragment.planNode = plan;
+  auto task = Task::create(
+      "mark-distinct-key-types",
+      std::move(fragment),
+      0,
+      core::QueryCtx::create(driverExecutor_.get()),
+      Task::ExecutionMode::kParallel);
+  DriverCtx driverCtx(task, 0, 0, 0, 0);
+  CudfMarkDistinct markDistinct(
+      0,
+      &driverCtx,
+      std::dynamic_pointer_cast<const core::MarkDistinctNode>(plan));
+
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+  auto toCudfVector = [&](const RowVectorPtr& batch, cudf::type_id unit) {
+    config.timestampUnit = unit;
+    auto stream = cudfGlobalStreamPool().get_stream();
+    return std::make_shared<CudfVector>(
+        pool(),
+        batch->type(),
+        batch->size(),
+        with_arrow::toCudfTable(batch, pool(), stream, get_output_mr()),
+        stream);
+  };
+  markDistinct.addInput(
+      toCudfVector(msBatch, cudf::type_id::TIMESTAMP_MILLISECONDS));
+  ASSERT_NE(markDistinct.getOutput(), nullptr);
+  markDistinct.addInput(
+      toCudfVector(nsBatch, cudf::type_id::TIMESTAMP_NANOSECONDS));
+  VELOX_ASSERT_THROW(
+      markDistinct.getOutput(),
+      "Distinct keys have different cuDF types than in earlier batches");
+  markDistinct.close();
 }

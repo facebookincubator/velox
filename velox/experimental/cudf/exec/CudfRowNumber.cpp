@@ -33,6 +33,7 @@
 #include <cudf/sorting.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/type_checks.hpp>
 
 #include <algorithm>
 #include <utility>
@@ -90,6 +91,14 @@ void CudfRowNumber::doClose() {
 std::unique_ptr<cudf::column> CudfRowNumber::computePartitionedRowNumbers(
     cudf::table_view keys,
     cuda::stream_ref stream) {
+  // cuDF compares raw values, so a key whose cuDF type differs from the
+  // state's, such as a TIMESTAMP in another unit, would match wrong partitions.
+  if (stateKeys_) {
+    VELOX_CHECK(
+        cudf::have_same_types(stateKeys_->view(), keys),
+        "Partition keys have different cuDF types than in earlier batches, "
+        "such as TIMESTAMP columns in different units");
+  }
   auto tempMr = get_temp_mr();
   const auto numKeys = keys.num_columns();
   const std::vector<cudf::order> columnOrder(numKeys, cudf::order::ASCENDING);
