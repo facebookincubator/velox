@@ -834,8 +834,8 @@ struct ThetaSketchAggregator : ReduceAggregator {
     auto column = injected ? injected->view() : input.column(inputIndex);
     std::unique_ptr<cudf::table> nonNull;
     if (column.has_nulls()) {
-      nonNull = cudf::drop_nulls(
-          cudf::table_view({column}), {0}, stream, tempMrs());
+      nonNull =
+          cudf::drop_nulls(cudf::table_view({column}), {0}, stream, tempMrs());
       column = nonNull->view().column(0);
     }
 
@@ -896,9 +896,8 @@ struct SumDataSizeForStatsAggregator : ReduceAggregator {
           cudf::data_type{cudf::type_id::INT64},
           stream,
           tempMrs());
-      size =
-          static_cast<cudf::numeric_scalar<int64_t> const&>(*bytes).value(
-              stream) +
+      size = static_cast<cudf::numeric_scalar<int64_t> const&>(*bytes).value(
+                 stream) +
           sizeof(int32_t) * validRows;
     }
     return cudf::make_column_from_scalar(
@@ -915,8 +914,7 @@ bool isSumDataSizeForStatsRawInputSupported(
       (rawInputTypes[0]->isVarchar() || rawInputTypes[0]->isVarbinary());
 }
 
-bool isThetaSketchRawInputSupported(
-    const std::vector<TypePtr>& rawInputTypes) {
+bool isThetaSketchRawInputSupported(const std::vector<TypePtr>& rawInputTypes) {
   if (rawInputTypes.size() != 1 ||
       !cudf_velox::isTypeSupportedByCudf(rawInputTypes[0])) {
     return false;
