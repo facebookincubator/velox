@@ -16,6 +16,8 @@
 
 #include "velox/functions/axiom/Register.h"
 
+#include <algorithm>
+
 #include "velox/common/base/CheckedArithmetic.h"
 #include "velox/functions/Macros.h"
 #include "velox/functions/Registerer.h"
@@ -68,6 +70,66 @@ struct ArrayPrependFunction {
   }
 };
 
+// True if 'entry' and 'element' are both NULL, or equal. NULL compares as a
+// value, also in ROW fields and nested arrays.
+template <typename TEntry, typename TElement>
+bool equalNullAsValue(const TEntry& entry, const TElement* element) {
+  if (!entry.has_value() || element == nullptr) {
+    return !entry.has_value() && element == nullptr;
+  }
+  return entry.value().compare(
+             *element,
+             CompareFlags::equality(
+                 CompareFlags::NullHandlingMode::kNullAsValue)) == 0;
+}
+
+// True if an entry of 'array' and 'element' are both NULL, or equal.
+template <typename TArray, typename TElement>
+bool containsNullAsValue(const TArray& array, const TElement* element) {
+  return std::any_of(array.begin(), array.end(), [&](const auto& entry) {
+    return equalNullAsValue(entry, element);
+  });
+}
+
+template <typename TExec>
+struct ArrayContainsFunction {
+  VELOX_DEFINE_FUNCTION_TYPES(TExec);
+
+  bool callNullable(
+      bool& out,
+      const arg_type<Array<Generic<T1>>>* array,
+      const arg_type<Generic<T1>>* element) {
+    if (array == nullptr) {
+      return false;
+    }
+    out = containsNullAsValue(*array, element);
+    return true;
+  }
+};
+
+template <typename TExec>
+struct ArraysOverlapFunction {
+  VELOX_DEFINE_FUNCTION_TYPES(TExec);
+
+  bool callNullable(
+      bool& out,
+      const arg_type<Array<Generic<T1>>>* left,
+      const arg_type<Array<Generic<T1>>>* right) {
+    if (left == nullptr || right == nullptr) {
+      return false;
+    }
+    out = std::any_of(right->begin(), right->end(), [&](const auto& entry) {
+      if (!entry.has_value()) {
+        return containsNullAsValue(
+            *left, static_cast<const arg_type<Generic<T1>>*>(nullptr));
+      }
+      const auto element = entry.value();
+      return containsNullAsValue(*left, &element);
+    });
+    return true;
+  }
+};
+
 } // namespace
 
 void registerFunctions(std::string_view prefix) {
@@ -84,6 +146,16 @@ void registerFunctions(std::string_view prefix) {
       Array<Generic<T1>>,
       Generic<T1>,
       Array<Generic<T1>>>({name + "array_prepend"});
+  registerFunction<
+      ArrayContainsFunction,
+      bool,
+      Array<Generic<T1>>,
+      Generic<T1>>({name + "array_contains"});
+  registerFunction<
+      ArraysOverlapFunction,
+      bool,
+      Array<Generic<T1>>,
+      Array<Generic<T1>>>({name + "arrays_overlap"});
 }
 
 } // namespace facebook::velox::functions::axiom

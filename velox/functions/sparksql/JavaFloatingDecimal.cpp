@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "velox/functions/sparksql/specialforms/JavaFloatingDecimal.h"
+#include "velox/functions/sparksql/JavaFloatingDecimal.h"
 
 #include <algorithm>
 #include <array>
@@ -125,23 +125,14 @@ T wrappingShiftLeft(T value, int bits) {
   return static_cast<T>(static_cast<Unsigned>(value) << bits);
 }
 
-// Decimal form of a double: value == 0.<digits> * 10^decimalExponent.
-struct DecimalDigits {
-  // FloatingDecimal sizes its own buffer at 20 for doubles; the longest
-  // sequence this port produces is 19, from the integer path.
-  std::array<char, 24> digits{};
-  int size{0};
-  int decimalExponent{0};
-
-  void push(int digit) {
-    VELOX_DCHECK_LT(size, static_cast<int>(digits.size()));
-    digits[size++] = static_cast<char>('0' + digit);
-  }
-};
+void pushDigit(JavaDecimalDigits& result, int digit) {
+  VELOX_DCHECK_LT(result.size, static_cast<int>(result.digits.size()));
+  result.digits[result.size++] = static_cast<char>('0' + digit);
+}
 
 // Adds one to the last digit, carrying into the exponent when every digit is
 // a nine.
-void roundUp(DecimalDigits& result) {
+void roundUp(JavaDecimalDigits& result) {
   int index = result.size - 1;
   if (result.digits[index] == '9') {
     while (result.digits[index] == '9' && index > 0) {
@@ -192,7 +183,7 @@ int estimateDecimalExponent(uint64_t fractBits, int binaryExponent) {
 
 // Renders an integral value whose low 'insignificantDigits' digits carry no
 // information, rounding them away first.
-DecimalDigits developLongDigits(uint64_t value, int insignificantDigits) {
+JavaDecimalDigits developLongDigits(uint64_t value, int insignificantDigits) {
   int decimalExponent = 0;
   if (insignificantDigits != 0) {
     const uint64_t powerOfTen = kFivePow[insignificantDigits]
@@ -214,7 +205,7 @@ DecimalDigits developLongDigits(uint64_t value, int insignificantDigits) {
     ++decimalExponent;
   }
 
-  DecimalDigits result;
+  JavaDecimalDigits result;
   std::memcpy(result.digits.data(), buffer.data(), length);
   result.size = length;
   result.decimalExponent = decimalExponent + length;
@@ -225,7 +216,7 @@ DecimalDigits developLongDigits(uint64_t value, int insignificantDigits) {
 // fit in 'Integer'. 'Integer' is int32_t or int64_t, matching the two native
 // branches of FloatingDecimal, and every operation wraps the way Java's does.
 template <typename Integer>
-DecimalDigits generateDigitsNative(
+JavaDecimalDigits generateDigitsNative(
     uint64_t fractBits,
     int decimalExponent,
     int b5,
@@ -243,7 +234,7 @@ DecimalDigits generateDigitsNative(
   Integer m = wrappingShiftLeft(pow5(m5), m2);
   const Integer tens = wrappingMultiply(s, static_cast<Integer>(10));
 
-  DecimalDigits result;
+  JavaDecimalDigits result;
   int digit = static_cast<int>(b / s);
   b = wrappingMultiply(static_cast<Integer>(10), b % s);
   m = wrappingMultiply(m, static_cast<Integer>(10));
@@ -252,7 +243,7 @@ DecimalDigits generateDigitsNative(
   if (digit == 0 && !high) {
     --decimalExponent;
   } else {
-    result.push(digit);
+    pushDigit(result, digit);
   }
 
   // Scientific notation always prints a digit after the point, so the loop
@@ -273,7 +264,7 @@ DecimalDigits generateDigitsNative(
       low = true;
       high = true;
     }
-    result.push(digit);
+    pushDigit(result, digit);
   }
 
   result.decimalExponent = decimalExponent + 1;
@@ -432,7 +423,7 @@ class WideInteger {
 };
 
 // The quotient-digit loop for values whose B, M and 10*S exceed 64 bits.
-DecimalDigits generateDigitsWide(
+JavaDecimalDigits generateDigitsWide(
     uint64_t fractBits,
     int decimalExponent,
     int b5,
@@ -459,14 +450,14 @@ DecimalDigits generateDigitsWide(
   WideInteger tenS = s;
   tenS.multiplyBy(10);
 
-  DecimalDigits result;
+  JavaDecimalDigits result;
   int digit = b.takeQuotientDigit(s);
   bool low = b.compare(m) < 0;
   bool high = tenS.compareToSum(b, m) <= 0;
   if (digit == 0 && !high) {
     --decimalExponent;
   } else {
-    result.push(digit);
+    pushDigit(result, digit);
   }
 
   if (decimalExponent < -3 || decimalExponent >= 8) {
@@ -478,7 +469,7 @@ DecimalDigits generateDigitsWide(
     m.multiplyBy(10);
     low = b.compare(m) < 0;
     high = tenS.compareToSum(b, m) <= 0;
-    result.push(digit);
+    pushDigit(result, digit);
   }
 
   result.decimalExponent = decimalExponent + 1;
@@ -500,7 +491,11 @@ DecimalDigits generateDigitsWide(
   return result;
 }
 
-DecimalDigits toDecimalDigits(double value) {
+} // namespace
+
+JavaDecimalDigits toJavaDecimalDigits(double value) {
+  VELOX_DCHECK(std::isfinite(value));
+  VELOX_DCHECK_GT(value, 0);
   const auto bits = std::bit_cast<uint64_t>(value);
   const auto exponentBits = static_cast<int>((bits >> kExponentShift) & 0x7FF);
   uint64_t fractBits = bits & kSignificandMask;
@@ -580,11 +575,13 @@ DecimalDigits toDecimalDigits(double value) {
   return generateDigitsWide(fractBits, decimalExponent, b5, b2, s5, s2, m5, m2);
 }
 
+namespace {
+
 // FloatingDecimal.getChars: plain notation for exponents in (-3, 8], and
 // scientific notation otherwise, always with at least one digit after the
 // decimal point.
 void appendDecimalDigits(
-    const DecimalDigits& value,
+    const JavaDecimalDigits& value,
     bool isNegative,
     std::string& output) {
   if (isNegative) {
@@ -633,7 +630,7 @@ void appendJavaDouble(double value, std::string& output) {
     output.append(isNegative ? "-0.0" : "0.0");
     return;
   }
-  appendDecimalDigits(toDecimalDigits(std::abs(value)), isNegative, output);
+  appendDecimalDigits(toJavaDecimalDigits(std::abs(value)), isNegative, output);
 }
 
 } // namespace facebook::velox::functions::sparksql

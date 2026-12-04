@@ -397,6 +397,7 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase {
         /*memoryArbitrationPriority=*/0,
         /*spillDiskOpts=*/std::nullopt,
         /*onError=*/nullptr,
+        /*onObserved=*/nullptr,
         options != nullptr ? options : &localOptions());
   }
 
@@ -642,6 +643,7 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase {
         /*memoryArbitrationPriority=*/0,
         /*spillDiskOpts=*/std::nullopt,
         /*onError=*/nullptr,
+        /*onObserved=*/nullptr,
         &options);
     core::PlanNodeId exchangeId;
     auto reader = TaskCursor::create({
@@ -1504,6 +1506,7 @@ TEST_F(FixedPointTest, serialModeRejectsShuffle) {
           /*memoryArbitrationPriority=*/0,
           /*spillDiskOpts=*/std::nullopt,
           /*onError=*/nullptr,
+          /*onObserved=*/nullptr,
           &localOptions()),
       "A serial fixed point cannot run a shuffling body");
 }
@@ -3855,6 +3858,7 @@ TEST_F(FixedPointTest, groupedExecutionIsRejected) {
           /*memoryArbitrationPriority=*/0,
           /*spillDiskOpts=*/std::nullopt,
           /*onError=*/nullptr,
+          /*onObserved=*/nullptr,
           &localOptions()),
       "A fixed point does not support grouped execution");
 }
@@ -4481,6 +4485,7 @@ DEBUG_ONLY_TEST_F(FixedPointTest, failedBodyPlanStopsChainFirst) {
       /*memoryArbitrationPriority=*/0,
       /*spillDiskOpts=*/std::nullopt,
       /*onError=*/nullptr,
+      /*onObserved=*/nullptr,
       &localOptions());
   task->addSplit(node->id(), workersSplit({task->taskId()}));
   task->noMoreSplits(node->id());

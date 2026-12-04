@@ -56,7 +56,6 @@ velox_add_test_headers(
   MergeTestBase.h
   OperatorTestBase.h
   PlanBuilder.h
-  PortUtil.h
   Ports.h
   QueryAssertions.h
   RowContainerTestBase.h

@@ -165,6 +165,11 @@ struct CoercionEntry {
   TypePtr from;
   TypePtr to;
   int32_t cost;
+  /// True if the rule applies both when unifying types (leastCommonSuperType)
+  /// and when casting to a known type (coerce). False if it applies only when
+  /// casting to a known type, as Spark's BIGINT -> INTEGER and VARCHAR ->
+  /// INTEGER do.
+  bool widening{true};
 };
 
 /// Type coercion rules. Each instance owns a complete rule set and
@@ -260,8 +265,11 @@ class TypeCoercer {
       const TypePtr& fromType,
       std::string_view toTypeName) const;
 
-  /// Returns least common type for 'a' and 'b', i.e. a type that both 'a' and
-  /// 'b' are coercible to. Returns nullptr if no such type exists.
+  /// Returns least common type for 'a' and 'b', using only widening rules: 'b'
+  /// if 'a' widens to 'b', else 'a' if 'b' widens to 'a', else the third type
+  /// both widen to at the lowest total cost. Decimals don't unify through a
+  /// third type. Returns nullptr if no such type exists or two third types tie
+  /// for the lowest cost.
   ///
   /// When `a` and `b` are ROW types with different field names, the resulting
   /// ROW has empty field names for any positions where the corresponding field
@@ -270,10 +278,21 @@ class TypeCoercer {
 
  private:
   // Returns the coercion from scalar 'fromType' to 'toType' via a single rule
-  // lookup, or std::nullopt.
+  // lookup, or std::nullopt. With 'wideningOnly', considers only widening
+  // rules.
   std::optional<Coercion> coerceTypeBase(
       const TypePtr& fromType,
-      const TypePtr& toType) const;
+      const TypePtr& toType,
+      bool wideningOnly) const;
+
+  // Returns the least common type of scalars 'a' and 'b', or nullptr. See
+  // leastCommonSuperType.
+  TypePtr leastCommonSuperScalarType(const TypePtr& a, const TypePtr& b) const;
+
+  struct Rule {
+    Coercion coercion;
+    bool widening;
+  };
 
   struct PairHash {
     size_t operator()(const std::pair<std::string, std::string>& p) const {
@@ -283,9 +302,12 @@ class TypeCoercer {
     }
   };
 
-  // Flat map: (fromName, toName) -> Coercion{type, cost}.
-  std::unordered_map<std::pair<std::string, std::string>, Coercion, PairHash>
+  // Flat map: (fromName, toName) -> Rule.
+  std::unordered_map<std::pair<std::string, std::string>, Rule, PairHash>
       rules_;
+
+  // Targets of the widening rules, by source type name.
+  std::unordered_map<std::string, std::vector<TypePtr>> wideningTargets_;
 
   // Derived from the rule set at construction (max UNKNOWN->scalar cost + 1).
   int32_t unknownFallbackCost_{1};

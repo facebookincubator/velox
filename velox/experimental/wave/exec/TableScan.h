@@ -22,6 +22,7 @@
 #include "velox/exec/Task.h"
 #include "velox/experimental/wave/exec/ToWave.h"
 #include "velox/experimental/wave/exec/WaveDataSource.h"
+#include "velox/experimental/wave/exec/WaveSplitReader.h"
 #include "velox/expression/Expr.h"
 
 namespace facebook::velox::wave {
@@ -46,12 +47,16 @@ class TableScan : public WaveSourceOperator {
             driverCtx_->driverId,
             "",
             tableHandle_->connectorId())),
+        maxSplitPreloadPerDriver_(
+            driverCtx_->queryConfig().maxSplitPreloadPerDriver()),
         readBatchSize_(driverCtx_->task->queryCtx()
                            ->queryConfig()
                            .preferredOutputBatchRows()) {
     defines_ = std::move(defines);
     connector_ =
         connector::ConnectorRegistry::tryGet(tableHandle_->connectorId());
+    sharedState_ =
+        SharedScanState::get(driverCtx_->task->taskId(), planNodeId_);
   }
 
   std::vector<AdvanceResult> canAdvance(WaveStream& stream) override;
@@ -120,9 +125,12 @@ class TableScan : public WaveSourceOperator {
 
   std::shared_ptr<WaveDataSource> waveDataSource_;
 
+  // Shared with the TableScans of the other drivers of the scan.
+  std::shared_ptr<SharedScanState> sharedState_;
+
   int32_t maxPreloadedSplits_{0};
 
-  const int32_t maxSplitPreloadPerDriver_{0};
+  const int32_t maxSplitPreloadPerDriver_;
 
   // Callback passed to getSplitOrFuture() for triggering async
   // preload. The callback's lifetime is the lifetime of 'this'. This

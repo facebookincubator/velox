@@ -44,6 +44,13 @@ class DeltaColumnUpdater {
   /// (so that the delta readers can use this to choose which lines to read as
   /// well), not based on the positions in `result'.
   virtual void update(const RowSet& baseRows, VectorPtr& result) = 0;
+
+  /// True if update() commutes with a filter on map keys, e.g. a map concat
+  /// that only adds or replaces entries. The map keys filter of the updated
+  /// column then stays in the readers; see ScanSpec::setDeltaUpdate().
+  virtual bool keepsMapKeysFilter() const {
+    return false;
+  }
 };
 
 } // namespace facebook::velox::dwio::common

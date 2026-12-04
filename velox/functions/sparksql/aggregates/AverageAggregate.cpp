@@ -186,7 +186,7 @@ exec::AggregateRegistrationResult registerAverage(
   std::vector<std::shared_ptr<exec::AggregateFunctionSignature>> signatures;
 
   for (const auto& inputType :
-       {"smallint", "integer", "bigint", "real", "double"}) {
+       {"tinyint", "smallint", "integer", "bigint", "real", "double"}) {
     signatures.push_back(
         exec::AggregateFunctionSignatureBuilder()
             .returnType("double")
@@ -221,6 +221,9 @@ exec::AggregateRegistrationResult registerAverage(
         const auto& inputType = argTypes[0];
         if (exec::isRawInput(step)) {
           switch (inputType->kind()) {
+            case TypeKind::TINYINT:
+              return std::make_unique<AverageAggregate<int8_t, double, double>>(
+                  resultType);
             case TypeKind::SMALLINT:
               return std::make_unique<
                   AverageAggregate<int16_t, double, double>>(resultType);

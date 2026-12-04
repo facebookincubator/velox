@@ -26,7 +26,6 @@
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/common/Vector.h"
-#include "velox/dwio/nimble/encodings/SliceEncoding.h"
 #include "velox/dwio/nimble/encodings/common/Encoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
@@ -540,10 +539,10 @@ class ALPRDEncoding final
     auto* pool = &buffer.getMemoryPool();
     ScopedEncodingBuffer scratch(pool, options.encodingBufferPool);
     std::array<std::string_view, 4> children;
-    children[0] = sliceChild<uint16_t>(
-        metadata.children[0], offset, length, 0, scratch.get(), options);
-    children[1] = sliceChild<physicalType>(
-        metadata.children[1], offset, length, 0, scratch.get(), options);
+    children[0] = EncodingFactory::slice(
+        metadata.children[0], offset, length, scratch.get(), options);
+    children[1] = EncodingFactory::slice(
+        metadata.children[1], offset, length, scratch.get(), options);
     uint32_t exceptionCount = 0;
     if (metadata.exceptionCount != 0) {
       // Validate exception ordering and bounds before using lower_bound.
@@ -560,18 +559,17 @@ class ALPRDEncoding final
         // The signed 32-bit delta also covers offsets above INT32_MAX:
         // positions are uint32 values, so subtraction is modulo 2^32.
         const auto delta = static_cast<int32_t>(uint32_t{0} - offset);
-        children[2] = sliceChild<uint32_t>(
+        children[2] = EncodingFactory::slice(
             metadata.children[2],
             first - begin,
             exceptionCount,
             delta,
             scratch.get(),
             options);
-        children[3] = sliceChild<uint16_t>(
+        children[3] = EncodingFactory::slice(
             metadata.children[3],
             first - begin,
             exceptionCount,
-            0,
             scratch.get(),
             options);
       }
@@ -603,28 +601,6 @@ class ALPRDEncoding final
       return std::nullopt;
     }
     return result;
-  }
-
-  // Native slices retain only the touched data. Already wrapped children use
-  // composition because the generic slice factory cannot replay a Slice layout.
-  template <typename Child>
-  static std::string_view sliceChild(
-      std::string_view encoded,
-      uint32_t offset,
-      uint32_t length,
-      int64_t valueDelta,
-      Buffer& buffer,
-      const Encoding::Options& options) {
-    if (EncodingPrefix::encodingType(encoded) == EncodingType::Slice) {
-      return SliceEncoding<Child>::wrap(
-          encoded, offset, length, buffer, valueDelta, options);
-    }
-    const auto sliced =
-        EncodingFactory::slice(encoded, offset, length, buffer, options);
-    return valueDelta == 0
-        ? sliced
-        : SliceEncoding<Child>::wrap(
-              sliced, 0, length, buffer, valueDelta, options);
   }
 
   // Accepts validated metadata so the base can safely read the raw prefix.

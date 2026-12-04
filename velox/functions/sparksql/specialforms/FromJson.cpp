@@ -40,7 +40,7 @@
 #include "velox/functions/prestosql/json/JsonStringUtil.h"
 #include "velox/functions/prestosql/json/SIMDJsonUtil.h"
 #include "velox/functions/sparksql/GetJsonObject.h"
-#include "velox/functions/sparksql/specialforms/JavaFloatingDecimal.h"
+#include "velox/functions/sparksql/JavaFloatingDecimal.h"
 #include "velox/type/DecimalUtil.h"
 #include "velox/type/TimestampConversion.h"
 

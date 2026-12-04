@@ -256,7 +256,8 @@ TEST_F(HiveConnectorSerDeTest, hiveInsertTableHandle) {
       std::vector<std::string>{"id", "row"},
       std::vector<TypePtr>{VARCHAR(), BOOLEAN()},
       std::vector<HiveSortingColumnPtr>{std::make_shared<HiveSortingColumn>(
-          "id", core::SortOrder{true, true})});
+          "id", core::SortOrder{true, true})},
+      1);
 
   std::unordered_map<std::string, std::string> serdeParameters = {
       {"key1", "value1"},
