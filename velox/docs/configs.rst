@@ -1749,7 +1749,7 @@ Note: These configurations are experimental and subject to change.
 
        TIMESTAMP range filters pushed into a Parquet scan compare values at each column's file unit when the file has no INT96 columns. If a file has any INT96 column, read or not, libcudf decodes and compares all timestamp columns in that file at microseconds and drops sub-microsecond digits unless ``cudf.timestamp_unit`` is ``"ns"``.
 
-       As an interim guard until libcudf reports Parquet timestamp upscale overflow, a GPU Parquet data scan fails with a user error (no CPU fallback) when an INT64 TIMESTAMP column would be scaled up to a finer ``cudf.timestamp_unit`` and a read row group's footer min/max statistics fall outside the unit's range; known gaps of this interim check are INT96 columns, column chunks without min/max statistics, and Iceberg equality-delete files.
+       When a GPU Parquet data scan converts an INT64 TIMESTAMP column to a finer ``cudf.timestamp_unit``, it fails with a user error (no CPU fallback) if a row group being read has a footer minimum or maximum outside the target range. This check does not cover INT96 columns, column chunks without min/max statistics, or Iceberg equality-delete files.
 
 Cudf Hive Connector Configuration (Experimental)
 ------------------------------------------------

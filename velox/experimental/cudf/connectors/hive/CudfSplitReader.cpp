@@ -210,11 +210,8 @@ int64_t rowGroupOffset(const cudf::io::parquet::RowGroup& rowGroup) {
       : column.data_page_offset;
 }
 
-// Interim guard (D11): libcudf currently scales Parquet INT64 timestamp
-// columns up without checking for int64 overflow, which silently wraps values
-// outside the target unit's range. Remove this guard once libcudf throws on
-// Parquet timestamp upscale overflow.
-// Known gaps: INT96 columns and column chunks without min/max statistics.
+// Check INT64 timestamp bounds before converting to a finer unit. INT96
+// columns and column chunks without min/max statistics are not checked.
 void checkParquetTimestampStats(
     const cudf::io::parquet::FileMetaData& meta,
     const std::string& filePath,
