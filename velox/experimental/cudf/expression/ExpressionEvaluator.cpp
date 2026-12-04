@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 #include "velox/experimental/cudf/CudfConfig.h"
-#include "velox/experimental/cudf/TimestampUtils.h"
+#include "velox/experimental/cudf/expression/TimestampValidation.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Validation.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"

@@ -42,6 +42,7 @@ add_library(
   sparksql/HashFunction.cpp
   sparksql/SubStringFunction.cpp
   SubfieldFiltersToAst.cpp
+  TimestampValidation.cpp
 )
 
 target_link_libraries(

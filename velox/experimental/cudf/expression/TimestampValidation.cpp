@@ -14,34 +14,19 @@
  * limitations under the License.
  */
 
-#pragma once
+#include "velox/experimental/cudf/expression/TimestampValidation.h"
 
 #include "velox/common/base/Exceptions.h"
-#include "velox/core/Expressions.h"
-#include "velox/type/Filter.h"
-#include "velox/type/Subfield.h"
-#include "velox/type/Timestamp.h"
-#include "velox/type/Type.h"
-#include "velox/type/Variant.h"
-#include "velox/vector/BaseVector.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/ConstantVector.h"
 #include "velox/vector/FlatMapVector.h"
 #include "velox/vector/FlatVector.h"
 
-#include <cudf/types.hpp>
-
-#include <cstdint>
 #include <limits>
-#include <optional>
-#include <string>
-#include <string_view>
 
 namespace facebook::velox::cudf_velox {
 
-/// Returns the number of fractional second digits for a cuDF timestamp unit
-/// (0 for s, 3 for ms, 6 for us, 9 for ns).
-inline uint8_t timestampUnitPrecisionDigits(cudf::type_id unit) {
+uint8_t timestampUnitPrecisionDigits(cudf::type_id unit) {
   switch (unit) {
     case cudf::type_id::TIMESTAMP_SECONDS:
       return 0;
@@ -56,9 +41,7 @@ inline uint8_t timestampUnitPrecisionDigits(cudf::type_id unit) {
   }
 }
 
-/// Returns the config string name ("s", "ms", "us", "ns") for a cuDF timestamp
-/// unit.
-inline std::string_view timestampUnitName(cudf::type_id unit) {
+std::string_view timestampUnitName(cudf::type_id unit) {
   switch (unit) {
     case cudf::type_id::TIMESTAMP_SECONDS:
       return "s";
@@ -73,17 +56,13 @@ inline std::string_view timestampUnitName(cudf::type_id unit) {
   }
 }
 
-/// Returns true if the CPU reader timestamp precision (3=ms, 6=us, 9=ns) is
-/// finer than the configured cuDF timestamp unit.
-inline bool isReaderTimestampPrecisionFinerThanUnit(
+bool isReaderTimestampPrecisionFinerThanUnit(
     uint8_t readerPrecision,
     cudf::type_id unit) {
   return readerPrecision > timestampUnitPrecisionDigits(unit);
 }
 
-/// Returns true if 'value' has non-zero sub-unit fractional digits that would
-/// be lost when represented in 'unit'.
-inline bool hasSubUnitTimestampDigits(Timestamp value, cudf::type_id unit) {
+bool hasSubUnitTimestampDigits(Timestamp value, cudf::type_id unit) {
   switch (unit) {
     case cudf::type_id::TIMESTAMP_SECONDS:
       return value.getNanos() != 0;
@@ -98,8 +77,7 @@ inline bool hasSubUnitTimestampDigits(Timestamp value, cudf::type_id unit) {
   }
 }
 
-/// Returns true if 'value' fits within the int64 tick range of 'unit'.
-inline bool isTimestampInRange(Timestamp value, cudf::type_id unit) {
+bool isTimestampInRange(Timestamp value, cudf::type_id unit) {
   constexpr __int128_t kMin = std::numeric_limits<int64_t>::min();
   constexpr __int128_t kMax = std::numeric_limits<int64_t>::max();
   switch (unit) {
@@ -128,16 +106,12 @@ inline bool isTimestampInRange(Timestamp value, cudf::type_id unit) {
   }
 }
 
-/// Returns true if 'value' can be represented exactly in 'unit' (both in range
-/// and with no sub-unit digits).
-inline bool isTimestampRepresentable(Timestamp value, cudf::type_id unit) {
+bool isTimestampRepresentable(Timestamp value, cudf::type_id unit) {
   return !hasSubUnitTimestampDigits(value, unit) &&
       isTimestampInRange(value, unit);
 }
 
-/// Returns true if 'type' is TIMESTAMP or contains a TIMESTAMP leaf at any
-/// nesting depth.
-inline bool typeContainsTimestamp(const TypePtr& type) {
+bool typeContainsTimestamp(const TypePtr& type) {
   if (!type) {
     return false;
   }
@@ -152,8 +126,7 @@ inline bool typeContainsTimestamp(const TypePtr& type) {
   return false;
 }
 
-/// Returns true if 'expr' or any of its inputs has a type containing TIMESTAMP.
-inline bool exprContainsTimestamp(const core::TypedExprPtr& expr) {
+bool exprContainsTimestamp(const core::TypedExprPtr& expr) {
   if (!expr) {
     return false;
   }
@@ -168,9 +141,7 @@ inline bool exprContainsTimestamp(const core::TypedExprPtr& expr) {
   return false;
 }
 
-/// Returns true if any subfield filter in 'subfieldFilters' targets a
-/// TIMESTAMP column (or is a TimestampRange filter).
-inline bool subfieldFiltersReferenceTimestamp(
+bool subfieldFiltersReferenceTimestamp(
     const common::SubfieldFilters& subfieldFilters,
     const RowTypePtr& dataColumns) {
   for (const auto& [subfield, filter] : subfieldFilters) {
@@ -192,10 +163,7 @@ inline bool subfieldFiltersReferenceTimestamp(
   return false;
 }
 
-/// Returns true if 'filter' contains a TimestampRange with a finite bound that
-/// has sub-microsecond digits (excluding the +1ns / -1ns shift Velox applies to
-/// strict '>' / '<' on microsecond-aligned bounds).
-inline bool hasSubMicrosecondTimestampRangeBound(const common::Filter& filter) {
+bool hasSubMicrosecondTimestampRangeBound(const common::Filter& filter) {
   if (filter.kind() == common::FilterKind::kTimestampRange) {
     const auto& range = static_cast<const common::TimestampRange&>(filter);
     const bool lowerSubMicro = range.lower() != Timestamp::min() &&
@@ -217,19 +185,16 @@ inline bool hasSubMicrosecondTimestampRangeBound(const common::Filter& filter) {
   return false;
 }
 
-namespace timestamp_detail {
+namespace {
 
-inline bool checkTimestampValue(
-    Timestamp value,
-    cudf::type_id unit,
-    bool checkRange) {
+bool checkTimestampValue(Timestamp value, cudf::type_id unit, bool checkRange) {
   if (hasSubUnitTimestampDigits(value, unit)) {
     return false;
   }
   return !checkRange || isTimestampInRange(value, unit);
 }
 
-inline std::optional<std::string> findFirstUnrepresentableTimestampSlice(
+std::optional<std::string> findFirstUnrepresentableTimestampSlice(
     const BaseVector& vector,
     vector_size_t start,
     vector_size_t count,
@@ -412,24 +377,17 @@ inline std::optional<std::string> findFirstUnrepresentableTimestampSlice(
   }
 }
 
-} // namespace timestamp_detail
+} // namespace
 
-/// Returns a description of the first non-null TIMESTAMP in 'vector' (at any
-/// nesting depth) that cannot be represented in 'unit' (or an unsupported
-/// encoding carrying TIMESTAMP), or std::nullopt if all values are
-/// representable. When 'checkRange' is false, only sub-unit digits are checked.
-inline std::optional<std::string> findFirstUnrepresentableTimestamp(
+std::optional<std::string> findFirstUnrepresentableTimestamp(
     const BaseVector& vector,
     cudf::type_id unit,
-    bool checkRange = true) {
-  return timestamp_detail::findFirstUnrepresentableTimestampSlice(
+    bool checkRange) {
+  return findFirstUnrepresentableTimestampSlice(
       vector, 0, vector.size(), unit, checkRange);
 }
 
-/// Returns a description of the first non-null TIMESTAMP in 'value' (at any
-/// nesting depth) that cannot be represented in 'unit', or std::nullopt if all
-/// values are representable.
-inline std::optional<std::string> findFirstUnrepresentableTimestamp(
+std::optional<std::string> findFirstUnrepresentableTimestamp(
     const variant& value,
     const TypePtr& type,
     cudf::type_id unit) {
@@ -481,9 +439,7 @@ inline std::optional<std::string> findFirstUnrepresentableTimestamp(
   }
 }
 
-/// Returns a description of the first unrepresentable TIMESTAMP in a
-/// ConstantTypedExpr, or std::nullopt if representable.
-inline std::optional<std::string> findFirstUnrepresentableTimestamp(
+std::optional<std::string> findFirstUnrepresentableTimestamp(
     const core::ConstantTypedExpr& expr,
     cudf::type_id unit) {
   if (!typeContainsTimestamp(expr.type())) {
@@ -495,9 +451,7 @@ inline std::optional<std::string> findFirstUnrepresentableTimestamp(
   return findFirstUnrepresentableTimestamp(expr.value(), expr.type(), unit);
 }
 
-/// Recursively inspects 'expr' for any ConstantTypedExpr containing a TIMESTAMP
-/// not representable in 'unit'.
-inline std::optional<std::string> findUnrepresentableTimestampConstant(
+std::optional<std::string> findUnrepresentableTimestampConstant(
     const core::TypedExprPtr& expr,
     cudf::type_id unit) {
   if (!expr) {
