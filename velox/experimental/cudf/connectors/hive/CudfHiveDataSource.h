@@ -82,8 +82,8 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
 
   /// Returns a reason if the scan must fall back to CPU specifically because
   /// of TIMESTAMP reader precision or unrepresentable TIMESTAMP filter bounds
-  /// or constants, independent of any other unsupported-filter reason (such as
-  /// sampling).
+  /// or constants, even if another filter already requires a CPU scan
+  /// (for example, a pushed-down filter on a nested field).
   static std::optional<std::string> timestampFallbackReason(
       const RowTypePtr& outputType,
       const ConnectorTableHandlePtr& tableHandle,

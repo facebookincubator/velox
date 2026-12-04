@@ -462,7 +462,7 @@ bool cudfIsEnabledForCatalog(const ConnectorQueryCtx& connectorQueryCtx) {
 
 // Returns a reason if 'filters' and the scan's TIMESTAMP inputs require CPU
 // fallback specifically due to cudf.timestamp_unit (P1(a), P1(b), or P1(c)),
-// independent of other unsupported-filter reasons such as sampling.
+// even if a pushed-down filter on a nested field already requires a CPU scan.
 std::optional<std::string> timestampScanFallbackReason(
     const RowTypePtr& outputType,
     const HiveTableHandle& hiveTableHandle,
