@@ -63,9 +63,8 @@ using BufferPtr = boost::intrusive_ptr<Buffer>;
 //   just bits::nbytes(n) bytes.
 // - Code may read past the last valid byte only up to that end. Such reads stay
 //   inside the buffer's memory and never cross a page.
-// - Padding is not a property of every buffer. A function that needs it takes
-//   a Padded<T> (see Padded.h), so that its callers say where the padding comes
-//   from, such as an AlignedBuffer.
+// - Padding is not a property of every buffer. A function that needs it says so
+//   next to its signature, and its callers pass an AlignedBuffer.
 //
 // NOTE: References to sizes represent number of bytes.
 class Buffer {
