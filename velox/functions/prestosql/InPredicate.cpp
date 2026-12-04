@@ -317,9 +317,6 @@ class InPredicate : public exec::VectorFunction {
     VELOX_CHECK_EQ(inListType->kind(), TypeKind::ARRAY);
 
     const auto& values = inputArgs[1].constantValue;
-    VELOX_USER_CHECK_NOT_NULL(
-        values, "IN predicate supports only constant IN list");
-
     if (values->isNullAt(0)) {
       return std::make_shared<InPredicate>(nullptr, true);
     }

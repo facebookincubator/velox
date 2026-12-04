@@ -16,6 +16,7 @@
 
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/Expressions.h"
 #include "velox/expression/Expr.h"
 #include "velox/expression/VectorFunction.h"
@@ -257,6 +258,16 @@ TEST_F(InTest, const) {
   EXPECT_EQ(eval("5 in (1, 2)"), false);
   EXPECT_EQ(eval("1 in (1, 2)"), true);
   EXPECT_EQ(eval("1 in (1, 2)"), true);
+}
+
+TEST_F(InTest, nonConstantList) {
+  const auto data = makeRowVector({
+      makeNullableFlatVector<int64_t>({1, 2, std::nullopt}),
+      makeArrayVector<int64_t>({{1}, {3}, {}}),
+  });
+  VELOX_ASSERT_USER_THROW(
+      evaluate("\"in\"(c0, c1)", data),
+      "Argument must be constant: in, position 2");
 }
 
 /// Test IN applied to first argument that is dictionary encoded, but has the

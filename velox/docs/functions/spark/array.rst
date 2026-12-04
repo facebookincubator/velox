@@ -69,7 +69,7 @@ Array Functions
     ``pos`` is NULL. Array indices are 1-based and exception is thrown when ``pos`` is 0. The maximum
     negative index is -1. When ``legacyNegativeIndex`` is true, -1 points to the last but one position.
     Otherwise, -1 points to the last position. Index above array size appends the array or prepends the
-    array if index is negative, with 'null' elements. ::
+    array if index is negative, with 'null' elements. ``legacyNegativeIndex`` must be constant. ::
 
         SELECT array_insert(NULL, 1, 0, false); -- NULL
         SELECT array_insert(NULL, 1, 0, true); -- NULL
@@ -302,7 +302,7 @@ Array Functions
 
     Returns true if value matches at least one of the elements of the array.
     Supports BOOLEAN, REAL, DOUBLE, BIGINT, VARCHAR, TIMESTAMP, TIMESTAMP_UTC, DATE,
-    DECIMAL input types.
+    DECIMAL input types. The array must be constant.
 
 .. spark:function:: sequence(start, stop) -> array(T)
                     sequence(start, stop, step) -> array(T)

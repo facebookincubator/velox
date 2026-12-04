@@ -2359,13 +2359,13 @@ std::vector<std::shared_ptr<exec::FunctionSignature>> likeSignatures() {
       exec::FunctionSignatureBuilder()
           .returnType("boolean")
           .argumentType("varchar")
-          .constantArgumentType("varchar")
+          .argumentType("varchar")
           .build(),
       exec::FunctionSignatureBuilder()
           .returnType("boolean")
           .argumentType("varchar")
-          .constantArgumentType("varchar")
-          .constantArgumentType("varchar")
+          .argumentType("varchar")
+          .argumentType("varchar")
           .build(),
   };
 }

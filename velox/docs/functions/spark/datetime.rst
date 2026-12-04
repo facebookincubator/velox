@@ -394,7 +394,7 @@ These functions support TIMESTAMP and DATE input types.
 
     Adds an int or bigint interval ``value`` of type ``unit`` to ``timestamp``.
     Subtraction can be performed by using a negative ``value``.
-    Throws exception if ``unit`` is invalid.
+    Throws exception if ``unit`` is invalid or not constant.
     ``unit`` is case insensitive and must be one of the following:
     ``YEAR``, ``QUARTER``, ``MONTH``, ``WEEK``, ``DAY``, ``DAYOFYEAR``, ``HOUR``, ``MINUTE``, ``SECOND``,
     ``MILLISECOND``, ``MICROSECOND``. ::
@@ -423,7 +423,7 @@ These functions support TIMESTAMP and DATE input types.
 
     Returns ``timestamp2`` - ``timestamp1`` expressed in terms of ``unit``, the fraction
     part is truncated.
-    Throws exception if ``unit`` is invalid.
+    Throws exception if ``unit`` is invalid or not constant.
     ``unit`` is case insensitive and must be one of the following:
     ``YEAR``, ``QUARTER``, ``MONTH``, ``WEEK``, ``DAY``, ``HOUR``, ``MINUTE``, ``SECOND``,
     ``MILLISECOND``, ``MICROSECOND``. ::

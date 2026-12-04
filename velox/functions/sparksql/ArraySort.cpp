@@ -90,12 +90,8 @@ std::shared_ptr<exec::VectorFunction> makeSortArray(
   bool ascending = true;
   // Read optional sort ascending flag.
   if (inputArgs.size() == 2) {
-    BaseVector* boolVector = inputArgs[1].constantValue.get();
-    if (!boolVector || !boolVector->isConstantEncoding()) {
-      VELOX_USER_FAIL(
-          "{} requires a constant bool as the second argument.", name);
-    }
-    ascending = boolVector->as<ConstantVector<bool>>()->valueAt(0);
+    ascending =
+        inputArgs[1].constantValue->as<ConstantVector<bool>>()->valueAt(0);
   }
   // Nulls are considered smallest.
   bool nullsFirst = ascending;

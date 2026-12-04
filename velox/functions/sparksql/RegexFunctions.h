@@ -55,10 +55,16 @@ std::shared_ptr<exec::VectorFunction> makeRLike(
     const std::vector<exec::VectorFunctionArg>& inputArgs,
     const core::QueryConfig& config);
 
+/// Same as re2SearchSignatures(), but with a constant pattern.
+std::vector<std::shared_ptr<exec::FunctionSignature>> rlikeSignatures();
+
 std::shared_ptr<exec::VectorFunction> makeRegexExtract(
     const std::string& name,
     const std::vector<exec::VectorFunctionArg>& inputArgs,
     const core::QueryConfig& config);
+
+/// Same as re2ExtractSignatures(), but with a constant pattern.
+std::vector<std::shared_ptr<exec::FunctionSignature>> regexpExtractSignatures();
 
 /// Full implementation of RegexReplace found in SparkSQL only,
 /// due to semantic mismatches between Spark and Presto

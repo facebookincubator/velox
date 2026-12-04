@@ -19,6 +19,7 @@
 #include "velox/expression/Expr.h"
 #include "velox/expression/FieldReference.h"
 #include "velox/expression/VectorFunctionListener.h"
+#include "velox/functions/Udf.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/functions/prestosql/types/JsonType.h"
 #include "velox/parse/ExpressionsParser.h"
@@ -268,6 +269,81 @@ TEST_F(ExprCompilerTest, functionSignatureNotRegistered) {
   VELOX_ASSERT_THROW(
       compile(expression),
       "Scalar function concat not registered with arguments: (BIGINT, BIGINT)");
+}
+
+template <typename TExec>
+struct ConstantArgumentFunction {
+  VELOX_DEFINE_FUNCTION_TYPES(TExec);
+
+  void call(int64_t& result, int64_t value, int64_t /*constant*/) {
+    result = value;
+  }
+};
+
+TEST_F(ExprCompilerTest, constantArgument) {
+  registerFunction<
+      ConstantArgumentFunction,
+      int64_t,
+      int64_t,
+      Constant<int64_t>>({"constant_argument"});
+
+  auto rowType =
+      ROW({{"c0", BIGINT()}, {"c1", BIGINT()}, {"c2", ARRAY(BIGINT())}});
+  auto field = makeField(rowType);
+
+  // Simple function.
+  ASSERT_NO_THROW(compile(call("constant_argument", {field("c0"), bigint(1)})));
+  ASSERT_NO_THROW(compile(call(
+      "constant_argument",
+      {field("c0"),
+       std::make_shared<core::ConstantTypedExpr>(
+           BIGINT(), variant::null(TypeKind::BIGINT))})));
+  ASSERT_NO_THROW(compile(call(
+      "constant_argument",
+      {field("c0"), call("plus", {bigint(1), bigint(2)})})));
+  VELOX_ASSERT_THROW(
+      compile(call("constant_argument", {field("c0"), field("c1")})),
+      "Argument must be constant: constant_argument, position 2");
+
+  // Vector function. The check runs before the function factory.
+  VELOX_ASSERT_THROW(
+      compile(call("in", {field("c0"), field("c2")})),
+      "Argument must be constant: in, position 2");
+}
+
+TEST_F(ExprCompilerTest, constantVariadicArgument) {
+  const std::vector<TypePtr> inputTypes(3, BIGINT());
+  const auto constant = makeConstant<int64_t>(1, 1);
+
+  // A constant argument followed by non-constant variadic arguments.
+  {
+    auto signature = FunctionSignatureBuilder()
+                         .returnType("bigint")
+                         .constantArgumentType("bigint")
+                         .variableArity("bigint")
+                         .build();
+    ASSERT_NO_THROW(checkConstantArguments(
+        "test", *signature, inputTypes, {constant, nullptr, nullptr}));
+    VELOX_ASSERT_THROW(
+        checkConstantArguments(
+            "test", *signature, inputTypes, {nullptr, constant, constant}),
+        "Argument must be constant: test, position 1");
+  }
+
+  // Constant variadic arguments.
+  {
+    auto signature = FunctionSignatureBuilder()
+                         .returnType("bigint")
+                         .argumentType("bigint")
+                         .constantVariableArity("bigint")
+                         .build();
+    ASSERT_NO_THROW(checkConstantArguments(
+        "test", *signature, inputTypes, {nullptr, constant, constant}));
+    VELOX_ASSERT_THROW(
+        checkConstantArguments(
+            "test", *signature, inputTypes, {nullptr, constant, nullptr}),
+        "Argument must be constant: test, position 3");
+  }
 }
 
 TEST_F(ExprCompilerTest, constantFromFlatVector) {

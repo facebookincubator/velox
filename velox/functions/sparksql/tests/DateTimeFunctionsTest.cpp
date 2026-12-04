@@ -2213,6 +2213,20 @@ TEST_F(DateTimeFunctionsTest, timestampadd) {
       "Year is out of range after arithmetic");
 }
 
+TEST_F(DateTimeFunctionsTest, nonConstantUnit) {
+  const auto data = makeRowVector({
+      makeFlatVector<std::string>({"day"}),
+      makeFlatVector<int32_t>({1}),
+      makeFlatVector<Timestamp>({Timestamp(0, 0)}),
+  });
+  VELOX_ASSERT_USER_THROW(
+      evaluate("timestampadd(c0, c1, c2)", data),
+      "Argument must be constant: timestampadd, position 1");
+  VELOX_ASSERT_USER_THROW(
+      evaluate("timestampdiff(c0, c2, c2)", data),
+      "Argument must be constant: timestampdiff, position 1");
+}
+
 TEST_F(DateTimeFunctionsTest, timestampAddTimestampUtc) {
   const auto timestampAddUtc = [&](const std::string& unit,
                                    std::optional<int32_t> value,
