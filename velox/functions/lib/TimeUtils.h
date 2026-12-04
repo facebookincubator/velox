@@ -148,11 +148,19 @@ VELOX_GPU_COMPATIBLE inline Timestamp truncateTimestamp(
       return Timestamp(truncated.seconds, truncated.nanos);
     }
 
-    // Compute the truncation delta in local time and subtract it from the
-    // original instant. This preserves the original offset at ambiguous or
-    // nonexistent local-time boundaries.
     case DateTimeUnit::kMinute:
+      // UTC and fixed offsets have the same minute boundaries as UTC. Avoid
+      // converting to local time for these zones.
+      if (timeZone == nullptr || timeZone->id() == 0 ||
+          timeZone->offset().has_value()) {
+        return Timestamp(
+            truncateEpochTime({timestamp.getSeconds(), 0}, unit).seconds, 0);
+      }
+      [[fallthrough]];
     case DateTimeUnit::kHour: {
+      // Compute the truncation delta using the input instant's offset, even
+      // when the result crosses an offset transition. This matches Presto's
+      // Joda-Time minute and hour rounding without a local-to-UTC round trip.
       const int64_t localSeconds = getSeconds(timestamp, timeZone);
       const int64_t secondsDelta =
           localSeconds - truncateEpochTime({localSeconds, 0}, unit).seconds;

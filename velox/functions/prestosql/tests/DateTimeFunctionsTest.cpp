@@ -2574,6 +2574,11 @@ TEST_F(DateTimeFunctionsTest, dateTruncMinuteSessionTimezone) {
       {"Asia/Shanghai", -2'177'481'944, -2'177'482'003},
       // 1900-12-31T15:54:30Z; UTC offset 28800 seconds.
       {"Asia/Shanghai", -2'177'481'930, -2'177'481'960},
+      // Immediately before Kolkata's 1906 forward transition; +05:21:10.
+      {"Asia/Kolkata", -2'019'705'671, -2'019'705'730},
+      // At the transition; flooring 00:08:50 local to 00:08:00 enters the gap.
+      // Joda-Time uses the input's +05:30 offset, unlike Spark's gap handling.
+      {"Asia/Kolkata", -2'019'705'670, -2'019'705'720},
       // 2022-11-06T08:30:45Z; UTC offset -25200 seconds.
       {"America/Los_Angeles", 1'667'723'445, 1'667'723'400},
       // 2022-11-06T09:30:45Z; UTC offset -28800 seconds.
@@ -2586,6 +2591,8 @@ TEST_F(DateTimeFunctionsTest, dateTruncMinuteSessionTimezone) {
       {"UTC", -1, -60},
       // 2022-01-01T00:00:45Z; UTC offset 19800 seconds.
       {"+05:30", 1'640'995'245, 1'640'995'200},
+      // Negative fixed offset and fractional seconds before the epoch.
+      {"-05:30", -1, -60},
   };
   for (const auto& testCase : cases) {
     SCOPED_TRACE(
