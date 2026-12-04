@@ -139,22 +139,19 @@ VELOX_GPU_COMPATIBLE inline Timestamp truncateTimestamp(
     DateTimeUnit unit,
     const tz::TimeZone* timeZone) {
   switch (unit) {
-    // Units up to a minute truncate the UTC value directly: time zone offsets
-    // and daylight saving shifts are whole minutes.
+    // Second and subsecond units truncate the UTC value directly.
     case DateTimeUnit::kMicrosecond:
     case DateTimeUnit::kMillisecond:
-    case DateTimeUnit::kSecond:
-    case DateTimeUnit::kMinute: {
+    case DateTimeUnit::kSecond: {
       const auto truncated = truncateEpochTime(
           {timestamp.getSeconds(), timestamp.getNanos()}, unit);
       return Timestamp(truncated.seconds, truncated.nanos);
     }
 
-    // Hour truncation has to handle the corner case of daylight savings time
-    // boundaries. Since conversions from local timezone to UTC may be
-    // ambiguous, we need to be carefull about the roundtrip of converting to
-    // local time and back. So what we do is to calculate the truncation delta
-    // in UTC, then applying it to the input timestamp.
+    // Compute the truncation delta in local time and subtract it from the
+    // original instant. This preserves the original offset at ambiguous or
+    // nonexistent local-time boundaries.
+    case DateTimeUnit::kMinute:
     case DateTimeUnit::kHour: {
       const int64_t localSeconds = getSeconds(timestamp, timeZone);
       const int64_t secondsDelta =
