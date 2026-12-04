@@ -24,6 +24,7 @@ namespace facebook::velox::exec {
 namespace {
 
 // Copy from vector to stream.
+template <TypeKind Kind = TypeKind::INVALID>
 void serializeSwitch(
     const BaseVector& source,
     vector_size_t index,
@@ -125,6 +126,12 @@ void writeNulls(
   }
 }
 
+// Even unsupported kinds can occur in empty or all-null sequences.
+bool canDispatchArrayElementKind(TypeKind kind) {
+  return kind != TypeKind::UNKNOWN && kind != TypeKind::FUNCTION &&
+      kind != TypeKind::OPAQUE && kind != TypeKind::INVALID;
+}
+
 void serializeArray(
     const BaseVector& elements,
     vector_size_t offset,
@@ -133,11 +140,21 @@ void serializeArray(
     const ContainerRowSerdeOptions& options) {
   out.appendOne<int32_t>(size);
   writeNulls(elements, offset, size, out);
-  for (auto i = 0; i < size; ++i) {
-    if (!elements.isNullAt(i + offset)) {
-      serializeSwitch(elements, i + offset, out, options);
+  const auto kind = elements.typeKind();
+  auto serializeElements = [&]<TypeKind Kind>() {
+    for (auto i = 0; i < size; ++i) {
+      const auto index = offset + i;
+      if (!elements.isNullAt(index)) {
+        serializeSwitch<Kind>(elements, index, out, options);
+      }
     }
+  };
+  if (!canDispatchArrayElementKind(kind)) {
+    serializeElements.template operator()<TypeKind::INVALID>();
+    return;
   }
+  // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
+  VELOX_DYNAMIC_TYPE_DISPATCH(serializeElements.template operator(), kind);
 }
 
 void serializeArray(
@@ -145,13 +162,23 @@ void serializeArray(
     folly::Range<const vector_size_t*> indices,
     ByteOutputStream& out,
     const ContainerRowSerdeOptions& options) {
-  out.appendOne<int32_t>(indices.size());
+  const auto size = static_cast<vector_size_t>(indices.size());
+  out.appendOne<int32_t>(size);
   writeNulls(elements, indices, out);
-  for (auto i : indices) {
-    if (!elements.isNullAt(i)) {
-      serializeSwitch(elements, i, out, options);
+  const auto kind = elements.typeKind();
+  auto serializeElements = [&]<TypeKind Kind>() {
+    for (auto index : indices) {
+      if (!elements.isNullAt(index)) {
+        serializeSwitch<Kind>(elements, index, out, options);
+      }
     }
+  };
+  if (!canDispatchArrayElementKind(kind)) {
+    serializeElements.template operator()<TypeKind::INVALID>();
+    return;
   }
+  // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
+  VELOX_DYNAMIC_TYPE_DISPATCH(serializeElements.template operator(), kind);
 }
 
 template <>
@@ -190,13 +217,18 @@ void serializeOne<TypeKind::MAP>(
   }
 }
 
+template <TypeKind Kind>
 void serializeSwitch(
     const BaseVector& source,
     vector_size_t index,
     ByteOutputStream& stream,
     const ContainerRowSerdeOptions& options) {
-  VELOX_DYNAMIC_TYPE_DISPATCH(
-      serializeOne, source.typeKind(), source, index, stream, options);
+  if constexpr (Kind == TypeKind::INVALID) {
+    VELOX_DYNAMIC_TYPE_DISPATCH(
+        serializeOne, source.typeKind(), source, index, stream, options);
+  } else {
+    serializeOne<Kind>(source, index, stream, options);
+  }
 }
 
 // Copy from serialization to vector.
@@ -312,6 +344,38 @@ void deserializeOne<TypeKind::ROW>(
   result.setNull(index, false);
 }
 
+// Forward declarations; defined below deserializeArray so
+// deserializeArrayElements can call these specializations.
+template <>
+void deserializeOne<TypeKind::ARRAY>(
+    ByteInputStream& in,
+    vector_size_t index,
+    BaseVector& result);
+
+template <>
+void deserializeOne<TypeKind::MAP>(
+    ByteInputStream& in,
+    vector_size_t index,
+    BaseVector& result);
+
+// Deserializes 'size' elements of a fixed 'Kind' into 'elements' starting at
+// 'offset', reading null flags from 'nulls'.
+template <TypeKind Kind>
+void deserializeArrayElements(
+    ByteInputStream& in,
+    BaseVector& elements,
+    vector_size_t size,
+    vector_size_t offset,
+    const uint64_t* nulls) {
+  for (auto i = 0; i < size; ++i) {
+    if (bits::isBitSet(nulls, i)) {
+      elements.setNull(i + offset, true);
+    } else {
+      deserializeOne<Kind>(in, i + offset, elements);
+    }
+  }
+}
+
 // Reads the size, null flags and deserializes from 'in', appending to
 // the end of 'elements'. Returns the number of added elements and
 // sets 'offset' to the index of the first added element.
@@ -323,13 +387,20 @@ vector_size_t deserializeArray(
   offset = elements.size();
   elements.resize(offset + size);
   NullsReader nulls(in, size);
-  for (auto i = 0; i < size; ++i) {
-    if (bits::isBitSet(nulls.data(), i)) {
-      elements.setNull(i + offset, true);
-    } else {
-      deserializeSwitch(in, i + offset, elements);
+  const auto kind = elements.typeKind();
+  // Only non-null elements are serialized. When there are none, the element
+  // kind may be non-dispatchable (UNKNOWN, OPAQUE, FUNCTION), so set the null
+  // flags directly instead of dispatching on it.
+  if (bits::isAllSet(nulls.data(), 0, size)) {
+    if (size > 0) {
+      bits::fillBits(
+          elements.mutableRawNulls(), offset, offset + size, bits::kNull);
     }
+    return size;
   }
+  // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
+  VELOX_DYNAMIC_TYPE_DISPATCH(
+      deserializeArrayElements, kind, in, elements, size, offset, nulls.data());
   return size;
 }
 
@@ -378,7 +449,7 @@ void deserializeSwitch(
 }
 
 // Comparison of serialization and vector.
-template <bool typeProvidesCustomComparison>
+template <bool typeProvidesCustomComparison, TypeKind Kind = TypeKind::INVALID>
 std::optional<int32_t> compareSwitch(
     ByteInputStream& stream,
     const BaseVector& vector,
@@ -514,34 +585,34 @@ std::optional<int32_t> compareArrays(
     vector_size_t offset,
     vector_size_t rightSize,
     CompareFlags flags) {
-  int leftSize = left.read<int32_t>();
+  const auto leftSize = left.read<int32_t>();
   if (leftSize != rightSize && flags.equalsOnly) {
     return flags.ascending ? 1 : -1;
   }
-  auto compareSize = std::min(leftSize, rightSize);
+  const auto compareSize = std::min(leftSize, rightSize);
   NullsReader leftNulls(left, leftSize);
-  auto wrappedElements = elements.wrappedVector();
-  for (auto i = 0; i < compareSize; ++i) {
-    bool leftNull = bits::isBitSet(leftNulls.data(), i);
-    bool rightNull = elements.isNullAt(offset + i);
-
-    if (leftNull || rightNull) {
-      auto result = BaseVector::compareNulls(leftNull, rightNull, flags);
-      if (result.has_value() && result.value() == 0) {
-        continue;
+  const auto* wrappedElements = elements.wrappedVector();
+  const auto kind = wrappedElements->typeKind();
+  auto compareElements = [&]<TypeKind Kind>() -> std::optional<int32_t> {
+    for (auto i = 0; i < compareSize; ++i) {
+      const auto index = offset + i;
+      const bool leftNull = bits::isBitSet(leftNulls.data(), i);
+      const bool rightNull = elements.isNullAt(index);
+      auto result = (leftNull || rightNull)
+          ? BaseVector::compareNulls(leftNull, rightNull, flags)
+          : compareSwitch<elementTypeProvidesCustomComparison, Kind>(
+                left, *wrappedElements, elements.wrappedIndex(index), flags);
+      if (!result.has_value() || result.value() != 0) {
+        return result;
       }
-      return result;
     }
-
-    auto elementIndex = elements.wrappedIndex(offset + i);
-    auto result = compareSwitch<elementTypeProvidesCustomComparison>(
-        left, *wrappedElements, elementIndex, flags);
-    if (result.has_value() && result.value() == 0) {
-      continue;
-    }
-    return result;
+    return flags.ascending ? leftSize - rightSize : rightSize - leftSize;
+  };
+  if (!canDispatchArrayElementKind(kind)) {
+    return compareElements.template operator()<TypeKind::INVALID>();
   }
-  return flags.ascending ? (leftSize - rightSize) : (rightSize - leftSize);
+  // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
+  return VELOX_DYNAMIC_TYPE_DISPATCH(compareElements.template operator(), kind);
 }
 
 template <bool elementTypeProvidesCustomComparison>
@@ -550,35 +621,35 @@ std::optional<int32_t> compareArrayIndices(
     const BaseVector& elements,
     folly::Range<const vector_size_t*> rightIndices,
     CompareFlags flags) {
-  int32_t leftSize = left.read<int32_t>();
-  int32_t rightSize = rightIndices.size();
+  const auto leftSize = left.read<int32_t>();
+  const auto rightSize = static_cast<vector_size_t>(rightIndices.size());
   if (leftSize != rightSize && flags.equalsOnly) {
     return flags.ascending ? 1 : -1;
   }
-  auto compareSize = std::min(leftSize, rightSize);
+  const auto compareSize = std::min(leftSize, rightSize);
   NullsReader leftNulls(left, leftSize);
-  auto wrappedElements = elements.wrappedVector();
-  for (auto i = 0; i < compareSize; ++i) {
-    bool leftNull = bits::isBitSet(leftNulls.data(), i);
-    bool rightNull = elements.isNullAt(rightIndices[i]);
-
-    if (leftNull || rightNull) {
-      auto result = BaseVector::compareNulls(leftNull, rightNull, flags);
-      if (result.has_value() && result.value() == 0) {
-        continue;
+  const auto* wrappedElements = elements.wrappedVector();
+  const auto kind = wrappedElements->typeKind();
+  auto compareElements = [&]<TypeKind Kind>() -> std::optional<int32_t> {
+    for (auto i = 0; i < compareSize; ++i) {
+      const auto index = rightIndices[i];
+      const bool leftNull = bits::isBitSet(leftNulls.data(), i);
+      const bool rightNull = elements.isNullAt(index);
+      auto result = (leftNull || rightNull)
+          ? BaseVector::compareNulls(leftNull, rightNull, flags)
+          : compareSwitch<elementTypeProvidesCustomComparison, Kind>(
+                left, *wrappedElements, elements.wrappedIndex(index), flags);
+      if (!result.has_value() || result.value() != 0) {
+        return result;
       }
-      return result;
     }
-
-    auto elementIndex = elements.wrappedIndex(rightIndices[i]);
-    auto result = compareSwitch<elementTypeProvidesCustomComparison>(
-        left, *wrappedElements, elementIndex, flags);
-    if (result.has_value() && result.value() == 0) {
-      continue;
-    }
-    return result;
+    return flags.ascending ? leftSize - rightSize : rightSize - leftSize;
+  };
+  if (!canDispatchArrayElementKind(kind)) {
+    return compareElements.template operator()<TypeKind::INVALID>();
   }
-  return flags.ascending ? (leftSize - rightSize) : (rightSize - leftSize);
+  // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
+  return VELOX_DYNAMIC_TYPE_DISPATCH(compareElements.template operator(), kind);
 }
 
 template <
@@ -647,20 +718,25 @@ std::optional<int32_t> compare(
   return result;
 }
 
-template <bool typeProvidesCustomComparison>
+template <bool typeProvidesCustomComparison, TypeKind Kind>
 std::optional<int32_t> compareSwitch(
     ByteInputStream& stream,
     const BaseVector& vector,
     vector_size_t index,
     CompareFlags flags) {
-  return VELOX_DYNAMIC_TEMPLATE_TYPE_DISPATCH(
-      compare,
-      typeProvidesCustomComparison,
-      vector.typeKind(),
-      stream,
-      vector,
-      index,
-      flags);
+  if constexpr (Kind == TypeKind::INVALID) {
+    return VELOX_DYNAMIC_TEMPLATE_TYPE_DISPATCH(
+        compare,
+        typeProvidesCustomComparison,
+        vector.typeKind(),
+        stream,
+        vector,
+        index,
+        flags);
+  } else {
+    return compare<typeProvidesCustomComparison, Kind>(
+        stream, vector, index, flags);
+  }
 }
 
 // Returns a view over a serialized string with the string as a
@@ -680,7 +756,7 @@ StringView readStringView(ByteInputStream& stream, std::string& storage) {
 }
 
 // Comparison of two serializations.
-template <bool typeProvidesCustomComparison>
+template <bool typeProvidesCustomComparison, TypeKind Kind = TypeKind::INVALID>
 std::optional<int32_t> compareSwitch(
     ByteInputStream& left,
     ByteInputStream& right,
@@ -761,25 +837,26 @@ std::optional<int32_t> compareArrays(
   auto compareSize = std::min(leftSize, rightSize);
   NullsReader leftNulls(left, leftSize);
   NullsReader rightNulls(right, rightSize);
-  for (auto i = 0; i < compareSize; ++i) {
-    bool leftNull = bits::isBitSet(leftNulls.data(), i);
-    bool rightNull = bits::isBitSet(rightNulls.data(), i);
-    if (leftNull || rightNull) {
-      auto result = BaseVector::compareNulls(leftNull, rightNull, flags);
-      if (result.has_value() && result.value() == 0) {
-        continue;
+  const auto kind = elementType->kind();
+  auto compareElements = [&]<TypeKind Kind>() -> std::optional<int32_t> {
+    for (auto i = 0; i < compareSize; ++i) {
+      const bool leftNull = bits::isBitSet(leftNulls.data(), i);
+      const bool rightNull = bits::isBitSet(rightNulls.data(), i);
+      auto result = (leftNull || rightNull)
+          ? BaseVector::compareNulls(leftNull, rightNull, flags)
+          : compareSwitch<elementTypeProvidesCustomComparison, Kind>(
+                left, right, elementType, flags);
+      if (!result.has_value() || result.value() != 0) {
+        return result;
       }
-      return result;
     }
-
-    auto result = compareSwitch<elementTypeProvidesCustomComparison>(
-        left, right, elementType, flags);
-    if (result.has_value() && result.value() == 0) {
-      continue;
-    }
-    return result;
+    return flags.ascending ? leftSize - rightSize : rightSize - leftSize;
+  };
+  if (!canDispatchArrayElementKind(kind)) {
+    return compareElements.template operator()<TypeKind::INVALID>();
   }
-  return flags.ascending ? (leftSize - rightSize) : (rightSize - leftSize);
+  // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
+  return VELOX_DYNAMIC_TYPE_DISPATCH(compareElements.template operator(), kind);
 }
 
 template <
@@ -869,24 +946,29 @@ std::optional<int32_t> compare(
   return result;
 }
 
-template <bool typeProvidesCustomComparison>
+template <bool typeProvidesCustomComparison, TypeKind Kind>
 std::optional<int32_t> compareSwitch(
     ByteInputStream& left,
     ByteInputStream& right,
     const Type* type,
     CompareFlags flags) {
-  return VELOX_DYNAMIC_TEMPLATE_TYPE_DISPATCH(
-      compare,
-      typeProvidesCustomComparison,
-      type->kind(),
-      left,
-      right,
-      type,
-      flags);
+  if constexpr (Kind == TypeKind::INVALID) {
+    return VELOX_DYNAMIC_TEMPLATE_TYPE_DISPATCH(
+        compare,
+        typeProvidesCustomComparison,
+        type->kind(),
+        left,
+        right,
+        type,
+        flags);
+  } else {
+    return compare<typeProvidesCustomComparison, Kind>(
+        left, right, type, flags);
+  }
 }
 
 // Hash functions.
-template <bool typeProvidesCustomComparison>
+template <bool typeProvidesCustomComparison, TypeKind Kind = TypeKind::INVALID>
 uint64_t hashSwitch(ByteInputStream& stream, const Type* type);
 
 template <
@@ -934,15 +1016,22 @@ void hashArray(
     const Type* elementType,
     const TFunc& consumer) {
   NullsReader nulls(in, size);
-  for (auto i = 0; i < size; ++i) {
-    uint64_t hash;
-    if (bits::isBitSet(nulls.data(), i)) {
-      hash = BaseVector::kNullHash;
-    } else {
-      hash = hashSwitch<elementTypeProvidesCustomComparison>(in, elementType);
+  const auto kind = elementType->kind();
+  auto hashElements = [&]<TypeKind Kind>() {
+    for (auto i = 0; i < size; ++i) {
+      const auto hash = bits::isBitSet(nulls.data(), i)
+          ? BaseVector::kNullHash
+          : hashSwitch<elementTypeProvidesCustomComparison, Kind>(
+                in, elementType);
+      consumer(hash);
     }
-    consumer(hash);
+  };
+  if (!canDispatchArrayElementKind(kind)) {
+    hashElements.template operator()<TypeKind::INVALID>();
+    return;
   }
+  // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
+  VELOX_DYNAMIC_TYPE_DISPATCH(hashElements.template operator(), kind);
 }
 
 template <
@@ -1036,10 +1125,14 @@ uint64_t hashOne(ByteInputStream& in, const Type* type) {
   return hash;
 }
 
-template <bool typeProvidesCustomComparison>
+template <bool typeProvidesCustomComparison, TypeKind Kind>
 uint64_t hashSwitch(ByteInputStream& in, const Type* type) {
-  return VELOX_DYNAMIC_TEMPLATE_TYPE_DISPATCH(
-      hashOne, typeProvidesCustomComparison, type->kind(), in, type);
+  if constexpr (Kind == TypeKind::INVALID) {
+    return VELOX_DYNAMIC_TEMPLATE_TYPE_DISPATCH(
+        hashOne, typeProvidesCustomComparison, type->kind(), in, type);
+  } else {
+    return hashOne<typeProvidesCustomComparison, Kind>(in, type);
+  }
 }
 
 } // namespace
