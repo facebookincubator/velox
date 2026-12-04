@@ -24,7 +24,7 @@
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/connectors/common/BufferedInputBuilder.h"
-#include "velox/connectors/common/FileConnectorUtil.h"
+#include "velox/connectors/common/FileSplitReader.h"
 #include "velox/connectors/hive/HiveConnectorSplit.h"
 #include "velox/connectors/hive/TableHandle.h"
 #include "velox/connectors/hive/iceberg/IcebergMetadataColumns.h"
@@ -33,6 +33,8 @@
 #include <cudf/io/parquet.hpp>
 #include <cudf/join/distinct_hash_join.hpp>
 #include <cudf/types.hpp>
+#include <cudf/unary.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <limits>
 #include <unordered_map>
@@ -50,7 +52,6 @@ CudfEqualityDeleteFileReader::CudfEqualityDeleteFileReader(
     const std::shared_ptr<const velox_hive::HiveConfig>& hiveConfig,
     const std::shared_ptr<::facebook::velox::io::IoStatistics>& ioStatistics,
     const std::shared_ptr<::facebook::velox::IoStats>& ioStats,
-    ::facebook::velox::dwio::common::RuntimeStats& runtimeStats,
     const std::string& connectorId)
     : equalityColumnNames_(equalityColumnNames) {
   VELOX_CHECK(
@@ -87,18 +88,22 @@ CudfEqualityDeleteFileReader::CudfEqualityDeleteFileReader(
   dwio::common::ReaderOptions deleteReaderOpts(pool_);
   deleteReaderOpts.setDataIoStats(ioStatistics);
   deleteReaderOpts.setMetadataIoStats(ioStatistics);
-  ::facebook::velox::connector::configureReaderOptions(
+  ::facebook::velox::connector::FileSplitReader::configureReaderOptions(
       hiveConfig,
       connectorQueryCtx,
-      deleteFileSchema,
       deleteSplit,
+      deleteFileSchema,
       /*tableParameters=*/{},
+      /*serdeParameters=*/{},
       deleteReaderOpts);
 
   const FileHandleKey fileHandleKey{
       .filename = deleteFile.filePath,
       .tokenProvider = connectorQueryCtx->fsTokenProvider()};
-  auto deleteFileHandleCachePtr = fileHandleFactory->generate(fileHandleKey);
+  FileProperties fileProperties;
+  fileProperties.cancellationToken = connectorQueryCtx->cancellationToken();
+  auto deleteFileHandleCachePtr =
+      fileHandleFactory->generate(fileHandleKey, &fileProperties);
   auto deleteFileInput =
       ::facebook::velox::connector::BufferedInputBuilder::getInstance()->create(
           *deleteFileHandleCachePtr,
@@ -123,29 +128,17 @@ CudfEqualityDeleteFileReader::CudfEqualityDeleteFileReader(
       dwio::common::getReaderFactory(deleteReaderOpts.fileFormat())
           ->createReader(std::move(deleteFileInput), deleteReaderOpts);
 
-  if (!::facebook::velox::connector::testFilters(
-          scanSpec.get(),
-          deleteReader.get(),
-          deleteSplit->filePath,
-          deleteSplit->partitionKeys,
-          {},
-          hiveConfig->readTimestampPartitionValueAsLocalTime(
-              connectorQueryCtx->sessionProperties()))) {
-    runtimeStats.skippedSplitBytes += static_cast<int64_t>(deleteSplit->length);
-    numDeleteKeys_ = 0;
-    return;
-  }
-
   dwio::common::RowReaderOptions deleteRowReaderOpts;
-  ::facebook::velox::connector::configureRowReaderOptions(
-      {},
+  ::facebook::velox::connector::FileSplitReader::configureRowReaderOptions(
+      nullptr,
+      nullptr,
+      deleteSplit,
       scanSpec,
       nullptr,
       deleteFileSchema,
-      deleteSplit,
       nullptr,
-      nullptr,
-      nullptr,
+      {},
+      /*serdeParameters=*/{},
       deleteRowReaderOpts);
 
   auto deleteRowReader = deleteReader->createRowReader(deleteRowReaderOpts);
@@ -190,7 +183,7 @@ void CudfEqualityDeleteFileReader::directReadEqualityDeleteFile(
   auto stream = cudfGlobalStreamPool().get_stream();
   auto mr = get_output_mr();
   deleteKeyTable_ = castDecimalColumnsToVeloxTypes(
-      cudf::io::read_parquet(options, stream, mr).tbl,
+      cudf::io::read_parquet(options, stream, withTempMr(mr)).tbl,
       equalityColumnTypes,
       /*numPrependedColumns=*/0,
       stream,
@@ -257,7 +250,8 @@ void CudfEqualityDeleteFileReader::applyDeletes(
     cudf::table_view table,
     const std::vector<std::string>& inputColumnNames,
     cudf::mutable_column_view const& deleteMask,
-    cuda::stream_ref stream) {
+    cuda::stream_ref stream,
+    cudf::data_type timestampType) {
   const auto numRows = table.num_rows();
   if (empty() or numRows == 0) {
     return;
@@ -270,9 +264,21 @@ void CudfEqualityDeleteFileReader::applyDeletes(
   // Use hash join to find probe indices that match any delete key.
   // inner_join returns (probeIndices, buildindices); we only need the probe
   // side to know which data rows to delete.
-  const auto probeTable = table.select(equalityColumnIndices_);
+  auto probeTable = table.select(equalityColumnIndices_);
+  // Match the keys at the session unit, as when the data is read at that
+  // unit, but keep the columns deferred timestamp filters use unrounded.
+  std::vector<std::unique_ptr<cudf::column>> timestampKeys;
+  for (auto& key : probeTable) {
+    if (cudf::is_timestamp(key.type()) &&
+        key.type().id() != cudf::type_id::TIMESTAMP_DAYS &&
+        key.type() != timestampType) {
+      timestampKeys.push_back(
+          cudf::cast(key, timestampType, stream, tempMrs()));
+      key = timestampKeys.back()->view();
+    }
+  }
   const auto probeIndices =
-      deleteHashJoin_->inner_join(probeTable, stream, get_temp_mr()).first;
+      deleteHashJoin_->inner_join(probeTable, stream, tempMrs()).first;
 
   // Clear `deleteMask` at probe positions if any
   if (not probeIndices->is_empty()) {

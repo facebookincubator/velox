@@ -103,15 +103,15 @@ std::unique_ptr<cudf::column> CudfRowNumber::computePartitionedRowNumbers(
         "Partition keys have different cuDF types than in earlier batches, "
         "such as TIMESTAMP columns in different units");
   }
-  auto tempMr = get_temp_mr();
+  const auto tempResources = tempMrs();
   const auto numKeys = keys.num_columns();
   const std::vector<cudf::order> columnOrder(numKeys, cudf::order::ASCENDING);
   const std::vector<cudf::null_order> nullOrder(
       numKeys, cudf::null_order::BEFORE);
 
   // Stable sorting keeps each partition's rows in arrival order.
-  auto order =
-      cudf::stable_sorted_order(keys, columnOrder, nullOrder, stream, tempMr);
+  auto order = cudf::stable_sorted_order(
+      keys, columnOrder, nullOrder, stream, tempResources);
   std::unique_ptr<cudf::table> groupKeys;
   std::unique_ptr<cudf::column> groupSizes;
   {
@@ -120,7 +120,7 @@ std::unique_ptr<cudf::column> CudfRowNumber::computePartitionedRowNumbers(
         order->view(),
         cudf::out_of_bounds_policy::DONT_CHECK,
         stream,
-        cudf::memory_resources{tempMr, tempMr});
+        tempResources);
     cudf::groupby::groupby groups(
         sortedKeys->view(),
         cudf::null_policy::INCLUDE,
@@ -133,7 +133,8 @@ std::unique_ptr<cudf::column> CudfRowNumber::computePartitionedRowNumbers(
         cudf::make_count_aggregation<cudf::groupby_aggregation>(
             cudf::null_policy::INCLUDE));
     // Sort aggregation returns keys and counts in consecutive group order.
-    auto [uniqueKeys, results] = groups.aggregate(requests, stream, tempMr);
+    auto [uniqueKeys, results] =
+        groups.aggregate(requests, stream, tempResources);
     groupKeys = std::move(uniqueKeys);
     groupSizes = std::move(results[0].results[0]);
   }
@@ -165,13 +166,13 @@ std::unique_ptr<cudf::column> CudfRowNumber::computePartitionedRowNumbers(
         cudf::scan_type::EXCLUSIVE,
         cudf::null_policy::EXCLUDE,
         stream,
-        tempMr);
-    cudf::numeric_scalar<int64_t> zero(0, true, stream, tempMr);
+        tempResources);
+    cudf::numeric_scalar<int64_t> zero(0, true, stream, tempResources);
     std::unique_ptr<cudf::column> priorCounts;
     if (stateJoin_) {
       cudf::detail::join_streams(stateStreams, stream);
       groupStateIndices =
-          stateJoin_->left_join(groupKeys->view(), stream, tempMr);
+          stateJoin_->left_join(groupKeys->view(), stream, tempResources);
       auto gatheredCounts = cudf::gather(
           cudf::table_view{{stateCounts_->view()}},
           cudf::column_view{
@@ -179,9 +180,9 @@ std::unique_ptr<cudf::column> CudfRowNumber::computePartitionedRowNumbers(
           cudf::out_of_bounds_policy::NULLIFY,
           cudf::negative_index_policy::NOT_ALLOWED,
           stream,
-          cudf::memory_resources{tempMr, tempMr});
+          tempResources);
       priorCounts = cudf::replace_nulls(
-          gatheredCounts->get_column(0).view(), zero, stream, tempMr);
+          gatheredCounts->get_column(0).view(), zero, stream, tempResources);
     }
     groupColumns = groupKeys->release();
     groupKeys.reset();
@@ -194,8 +195,8 @@ std::unique_ptr<cudf::column> CudfRowNumber::computePartitionedRowNumbers(
                   cudf::binary_operator::ADD,
                   int64Type,
                   stream,
-                  tempMr)
-            : cudf::cast(groupSizes->view(), int64Type, stream, tempMr));
+                  tempResources)
+            : cudf::cast(groupSizes->view(), int64Type, stream, tempResources));
     // Mixed INT64/INT32 operations promote before arithmetic. Adjustments
     // can be negative when a group's start exceeds its prior count.
     auto adjustment = priorCounts ? cudf::binary_operation(
@@ -204,33 +205,34 @@ std::unique_ptr<cudf::column> CudfRowNumber::computePartitionedRowNumbers(
                                         cudf::binary_operator::SUB,
                                         int64Type,
                                         stream,
-                                        tempMr)
+                                        tempResources)
                                   : cudf::binary_operation(
                                         zero,
                                         groupStarts->view(),
                                         cudf::binary_operator::SUB,
                                         int64Type,
                                         stream,
-                                        tempMr);
+                                        tempResources);
     priorCounts.reset();
     groupStarts.reset();
     auto repeatedAdjustment = cudf::repeat(
         cudf::table_view{{adjustment->view()}},
         groupSizes->view(),
         stream,
-        tempMr);
+        tempResources);
     adjustment.reset();
     groupSizes.reset();
-    cudf::numeric_scalar<cudf::size_type> positionOne(1, true, stream, tempMr);
+    cudf::numeric_scalar<cudf::size_type> positionOne(
+        1, true, stream, tempResources);
     auto positions =
-        cudf::sequence(keys.num_rows(), positionOne, stream, tempMr);
+        cudf::sequence(keys.num_rows(), positionOne, stream, tempResources);
     sortedRowNumbers = cudf::binary_operation(
         positions->view(),
         repeatedAdjustment->get_column(0).view(),
         cudf::binary_operator::ADD,
         int64Type,
         stream,
-        tempMr);
+        tempResources);
   }
 
   // Restore the arrival order. The row numbers are only output when they are
@@ -241,7 +243,9 @@ std::unique_ptr<cudf::column> CudfRowNumber::computePartitionedRowNumbers(
           order->view(),
           cudf::table_view{{sortedRowNumbers->view()}},
           stream,
-          generateRowNumber_ && !limit_.has_value() ? get_output_mr() : tempMr)
+          generateRowNumber_ && !limit_.has_value()
+              ? withTempMr(get_output_mr())
+              : tempResources)
           ->release()[0]);
   sortedRowNumbers.reset();
   order.reset();
@@ -259,7 +263,7 @@ void CudfRowNumber::updatePartitionState(
     std::unique_ptr<rmm::device_uvector<cudf::size_type>> groupStateIndices,
     const std::vector<cuda::stream_ref>& stateStreams,
     cuda::stream_ref stream) {
-  auto tempMr = get_temp_mr();
+  const auto tempResources = tempMrs();
   const auto numKeys = groups->num_columns() - 1;
   // Split the partitions into seen ones, whose counts are scattered into a
   // copy of the state counts, and new ones, which are appended to the state.
@@ -268,21 +272,21 @@ void CudfRowNumber::updatePartitionState(
     const cudf::column_view indices{
         cudf::device_span<cudf::size_type const>{*groupStateIndices}};
     cudf::numeric_scalar<cudf::size_type> noMatch(
-        cudf::JoinNoMatch, true, stream, tempMr);
+        cudf::JoinNoMatch, true, stream, tempResources);
     auto matched = cudf::binary_operation(
         indices,
         noMatch,
         cudf::binary_operator::NOT_EQUAL,
         cudf::data_type{cudf::type_id::BOOL8},
         stream,
-        tempMr);
+        tempResources);
     matchedGroups = cudf::apply_retention_mask(
         cudf::table_view{{groups->get_column(numKeys).view(), indices}},
         matched->view(),
         stream,
-        tempMr);
+        tempResources);
     groups = cudf::apply_deletion_mask(
-        groups->view(), matched->view(), stream, tempMr);
+        groups->view(), matched->view(), stream, tempResources);
   }
 
   groupStateIndices.reset();
@@ -294,10 +298,10 @@ void CudfRowNumber::updatePartitionState(
     if (newKeys->num_rows() > 0) {
       std::vector<cudf::table_view> keysToConcat{
           stateKeys_->view(), newKeys->view()};
-      newKeys = cudf::concatenate(keysToConcat, stream, tempMr);
+      newKeys = cudf::concatenate(keysToConcat, stream, tempResources);
       std::vector<cudf::column_view> countsToConcat{
           stateCounts_->view(), newCounts->view()};
-      auto allCounts = cudf::concatenate(countsToConcat, stream, tempMr);
+      auto allCounts = cudf::concatenate(countsToConcat, stream, tempResources);
       newCounts.reset();
       // Free the old counts before the scatter below, so at most two count
       // columns of D rows coexist.
@@ -315,7 +319,7 @@ void CudfRowNumber::updatePartitionState(
               matchedGroups->get_column(1).view(),
               cudf::table_view{{stateCounts_->view()}},
               stream,
-              tempMr)
+              tempResources)
               ->release()[0]);
     } else {
       newCounts = std::move(stateCounts_);
@@ -331,7 +335,11 @@ void CudfRowNumber::updatePartitionState(
   countsStream_ = stream;
   if (newKeys) {
     auto newJoin = std::make_unique<cudf::distinct_hash_join>(
-        newKeys->view(), cudf::null_equality::EQUAL, 0.5, stream, tempMr);
+        newKeys->view(),
+        cudf::null_equality::EQUAL,
+        0.5,
+        stream,
+        get_temp_mr());
     stateJoin_ = std::move(newJoin);
     stateKeys_ = std::move(newKeys);
     keysStream_ = stream;
@@ -357,7 +365,7 @@ RowVectorPtr CudfRowNumber::doGetOutput() {
 
   auto* pool = cudfInput->pool();
   const auto stream = cudfInput->stream();
-  auto outputMr = get_output_mr();
+  const auto outputResources = withTempMr(get_output_mr());
   auto tableView = cudfInput->getTableView();
   // A zero-column cuDF table has no rows, so take the row count from the
   // vector.
@@ -376,15 +384,16 @@ RowVectorPtr CudfRowNumber::doGetOutput() {
     std::vector<std::unique_ptr<cudf::column>> columns;
     if (numOutput < numRows) {
       auto slice = cudf::slice(tableView, {0, numOutput}, stream)[0];
-      columns = cudf::table(slice, stream, outputMr).release();
+      columns = cudf::table(slice, stream, outputResources).release();
       cudfInput.reset();
     } else {
       columns = cudfInput->release()->release();
     }
     if (generateRowNumber_) {
       cudf::numeric_scalar<int64_t> first(
-          numTotalInput_ + 1, true, stream, get_temp_mr());
-      columns.push_back(cudf::sequence(numOutput, first, stream, outputMr));
+          numTotalInput_ + 1, true, stream, tempMrs());
+      columns.push_back(
+          cudf::sequence(numOutput, first, stream, outputResources));
     }
     numTotalInput_ += numOutput;
     outputTable = std::make_unique<cudf::table>(std::move(columns));
@@ -394,21 +403,21 @@ RowVectorPtr CudfRowNumber::doGetOutput() {
         tableView.select(partitionKeyIndices_), stream);
     if (limit_.has_value()) {
       cudf::numeric_scalar<int64_t> limit(
-          limit_.value(), true, stream, get_temp_mr());
+          limit_.value(), true, stream, tempMrs());
       auto mask = cudf::binary_operation(
           rowNumbers->view(),
           limit,
           cudf::binary_operator::LESS_EQUAL,
           cudf::data_type{cudf::type_id::BOOL8},
           stream,
-          get_temp_mr());
+          tempMrs());
       std::vector<cudf::column_view> columns(
           tableView.begin(), tableView.end());
       if (generateRowNumber_) {
         columns.push_back(rowNumbers->view());
       }
       outputTable = cudf::apply_retention_mask(
-          cudf::table_view{columns}, mask->view(), stream, outputMr);
+          cudf::table_view{columns}, mask->view(), stream, outputResources);
       if (outputTable->num_rows() == 0) {
         return nullptr;
       }

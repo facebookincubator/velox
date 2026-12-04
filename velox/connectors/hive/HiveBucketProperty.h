@@ -76,14 +76,20 @@ class HiveBucketProperty : public ISerializable {
 
   VELOX_DECLARE_EMBEDDED_ENUM_NAME(Kind);
 
-  /// Throws if 'bucketCount' is not positive, 'bucketedBy' is empty, or
-  /// 'bucketedTypes' has a different size than 'bucketedBy'.
+  /// Throws if 'bucketCount' is not positive, 'bucketedBy' is empty,
+  /// 'bucketedTypes' has a different size than 'bucketedBy', or
+  /// 'numUniqueKeyColumns' is above the number of 'sortedBy' columns.
+  ///
+  /// 'numUniqueKeyColumns' is the number of leading sort columns that identify
+  /// a row. A sorted write keeps the first row of each run of equal values in
+  /// these columns and drops the rest. Zero keeps every row.
   HiveBucketProperty(
       Kind kind,
       int32_t bucketCount,
       const std::vector<std::string>& bucketedBy,
       const std::vector<TypePtr>& bucketedTypes,
-      const std::vector<HiveSortingColumnPtr>& sortedBy);
+      const std::vector<HiveSortingColumnPtr>& sortedBy,
+      uint32_t numUniqueKeyColumns = 0);
 
   /// Returns the hash function that assigns rows to buckets.
   Kind kind() const {
@@ -111,6 +117,12 @@ class HiveBucketProperty : public ISerializable {
     return sortedBy_;
   }
 
+  /// Returns the number of leading sort columns that identify a row, or zero
+  /// when every row is kept.
+  uint32_t numUniqueKeyColumns() const {
+    return numUniqueKeyColumns_;
+  }
+
   folly::dynamic serialize() const override;
 
   static std::shared_ptr<HiveBucketProperty> deserialize(
@@ -129,6 +141,7 @@ class HiveBucketProperty : public ISerializable {
   const std::vector<std::string> bucketedBy_;
   const std::vector<TypePtr> bucketedTypes_;
   const std::vector<HiveSortingColumnPtr> sortedBy_;
+  const uint32_t numUniqueKeyColumns_;
 };
 
 using HiveBucketPropertyPtr = std::shared_ptr<const HiveBucketProperty>;

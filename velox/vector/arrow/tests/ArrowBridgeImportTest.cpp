@@ -18,6 +18,7 @@
 #include <arrow/c/abi.h>
 #include <arrow/c/bridge.h>
 #include <arrow/testing/gtest_util.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "velox/common/base/Nulls.h"
@@ -508,6 +509,24 @@ class ArrowBridgeImportTest : public testing::TestWithParam<bool>,
       EXPECT_EQ(vec.size(), expectedSize);
     });
   }
+
+  void assertRoundTrip(const VectorPtr& vector) {
+    ArrowSchema schema;
+    ArrowArray data;
+    velox::exportToArrow(vector, schema, ArrowOptions{});
+    velox::exportToArrow(vector, data, pool(), ArrowOptions{});
+
+    auto output = importFromArrow(schema, data, pool());
+    assertEqualVectors(vector, output);
+
+    if (isViewer()) {
+      schema.release(&schema);
+      data.release(&data);
+    } else {
+      EXPECT_EQ(nullptr, schema.release);
+      EXPECT_EQ(nullptr, data.release);
+    }
+  }
 };
 
 TEST_P(ArrowBridgeImportTest, scalar) {
@@ -608,24 +627,6 @@ TEST_P(ArrowBridgeImportTest, decimal32) {
 }
 
 TEST_P(ArrowBridgeImportTest, timestampUtc) {
-  auto roundtripVector = [&](const VectorPtr& input) {
-    ArrowSchema schema;
-    ArrowArray data;
-    velox::exportToArrow(input, schema, ArrowOptions{});
-    velox::exportToArrow(input, data, pool(), ArrowOptions{});
-
-    auto output = importFromArrow(schema, data, pool());
-    facebook::velox::test::assertEqualVectors(input, output);
-
-    if (isViewer()) {
-      schema.release(&schema);
-      data.release(&data);
-    } else {
-      EXPECT_EQ(nullptr, schema.release);
-      EXPECT_EQ(nullptr, data.release);
-    }
-  };
-
   auto flatVector = makeNullableFlatVector<Timestamp>(
       {
           Timestamp(0, 0),
@@ -635,7 +636,7 @@ TEST_P(ArrowBridgeImportTest, timestampUtc) {
           Timestamp(3155788800, 999'999'999),
       },
       TIMESTAMP_UTC());
-  roundtripVector(flatVector);
+  assertRoundTrip(flatVector);
 
   auto dictionaryValues = makeFlatVector<Timestamp>(
       {
@@ -646,7 +647,7 @@ TEST_P(ArrowBridgeImportTest, timestampUtc) {
       TIMESTAMP_UTC());
   auto dictionaryVector = BaseVector::wrapInDictionary(
       nullptr, makeIndicesInReverse(3), 3, dictionaryValues);
-  roundtripVector(dictionaryVector);
+  assertRoundTrip(dictionaryVector);
 
   using NullableTimestampArray =
       std::optional<std::vector<std::optional<Timestamp>>>;
@@ -662,7 +663,7 @@ TEST_P(ArrowBridgeImportTest, timestampUtc) {
   };
   auto nestedVector =
       makeNullableArrayVector<Timestamp>(nestedValues, ARRAY(TIMESTAMP_UTC()));
-  roundtripVector(nestedVector);
+  assertRoundTrip(nestedVector);
 }
 
 TEST_P(ArrowBridgeImportTest, withoutNullsBuffer) {
@@ -917,12 +918,12 @@ TEST_P(ArrowBridgeImportTest, map) {
 TEST_P(ArrowBridgeImportTest, booleanValuesSize) {
   constexpr int64_t kLength = 4'096;
   common::testutil::PageBeforeGuard page;
-  auto* rawValues = page.end() - bits::nbytes(kLength);
+  auto bitmap = page.atEnd<uint8_t>(bits::nbytes(kLength));
   for (int64_t i = 0; i < kLength; ++i) {
-    bits::setBit(rawValues, i, i % 3 == 0);
+    bits::setBit(bitmap.data(), i, i % 3 == 0);
   }
 
-  const void* buffers[2] = {nullptr, rawValues};
+  const void* buffers[2] = {nullptr, bitmap.data()};
   auto arrowArray = makeArrowArray(buffers, 2, kLength, 0);
   auto arrowSchema = makeArrowSchema("b");
   auto output = importFromArrow(arrowSchema, arrowArray, pool_.get());
@@ -950,6 +951,30 @@ TEST_P(ArrowBridgeImportTest, dictionary) {
     EXPECT_EQ(vec.encoding(), VectorEncoding::Simple::DICTIONARY);
     EXPECT_EQ(vec.size(), 60);
   });
+}
+
+TEST_P(ArrowBridgeImportTest, nestedDictionary) {
+  // Export writes a dictionary over a dictionary as an Arrow dictionary whose
+  // values are dictionary encoded too. Structs, arrays and maps take the
+  // types of their children from the schema.
+  auto dictionaryOverDictionary = wrapInDictionary(
+      makeIndices({2, 0, 1}),
+      wrapInDictionary(
+          makeIndices({1, 0, 1}), makeFlatVector<int64_t>({10, 20})));
+
+  // Struct child.
+  assertRoundTrip(makeRowVector({dictionaryOverDictionary}));
+
+  // Array elements.
+  assertRoundTrip(makeArrayVector({0, 1}, dictionaryOverDictionary));
+
+  // Map values.
+  assertRoundTrip(makeMapVector(
+      {0, 1}, makeFlatVector<int64_t>({1, 2, 3}), dictionaryOverDictionary));
+
+  // Three levels of dictionaries.
+  assertRoundTrip(makeRowVector(
+      {wrapInDictionary(makeIndices({1, 2, 0}), dictionaryOverDictionary)}));
 }
 
 TEST_P(ArrowBridgeImportTest, dictionaryEncodedNullType) {
@@ -1198,30 +1223,41 @@ TEST_P(ArrowBridgeImportTest, inputsMarkedReleased) {
   }
 }
 
-struct TestReleaseCalled {
-  static bool schemaReleaseCalled;
-  static bool arrayReleaseCalled;
-  static void releaseSchema(ArrowSchema*) {
-    schemaReleaseCalled = true;
+// Counts the releases of a structure in the int its private data points to.
+// Like a producer's release callback, releases the children that are not yet
+// released first.
+void countSchemaRelease(ArrowSchema* schema) {
+  for (int64_t i = 0; i < schema->n_children; ++i) {
+    if (schema->children[i]->release != nullptr) {
+      schema->children[i]->release(schema->children[i]);
+    }
   }
-  static void releaseArray(ArrowArray*) {
-    arrayReleaseCalled = true;
+  ++*static_cast<int*>(schema->private_data);
+  schema->release = nullptr;
+}
+
+void countArrayRelease(ArrowArray* array) {
+  for (int64_t i = 0; i < array->n_children; ++i) {
+    if (array->children[i]->release != nullptr) {
+      array->children[i]->release(array->children[i]);
+    }
   }
-};
-bool TestReleaseCalled::schemaReleaseCalled = false;
-bool TestReleaseCalled::arrayReleaseCalled = false;
+  ++*static_cast<int*>(array->private_data);
+  array->release = nullptr;
+}
 
 TEST_P(ArrowBridgeImportTest, releaseCalled) {
   const int32_t values[] = {1, 2, 3, 4};
   const void* buffers[] = {nullptr, values};
+  int numSchemaReleases{0};
+  int numArrayReleases{0};
 
   ArrowSchema arrowSchema = makeArrowSchema("i");
+  arrowSchema.release = countSchemaRelease;
+  arrowSchema.private_data = &numSchemaReleases;
   ArrowArray arrowArray = makeArrowArray(buffers, 2, 4, 0);
-
-  TestReleaseCalled::schemaReleaseCalled = false;
-  TestReleaseCalled::arrayReleaseCalled = false;
-  arrowSchema.release = TestReleaseCalled::releaseSchema;
-  arrowArray.release = TestReleaseCalled::releaseArray;
+  arrowArray.release = countArrayRelease;
+  arrowArray.private_data = &numArrayReleases;
 
   // Create a Velox Vector from Arrow and then destruct it. The owner calls
   // the release callbacks then, and the viewer leaves them to the caller.
@@ -1230,11 +1266,101 @@ TEST_P(ArrowBridgeImportTest, releaseCalled) {
   }
 
   if (isViewer()) {
-    EXPECT_FALSE(TestReleaseCalled::schemaReleaseCalled);
-    EXPECT_FALSE(TestReleaseCalled::arrayReleaseCalled);
+    EXPECT_EQ(numSchemaReleases, 0);
+    EXPECT_EQ(numArrayReleases, 0);
   } else {
-    EXPECT_TRUE(TestReleaseCalled::schemaReleaseCalled);
-    EXPECT_TRUE(TestReleaseCalled::arrayReleaseCalled);
+    EXPECT_EQ(numSchemaReleases, 1);
+    EXPECT_EQ(numArrayReleases, 1);
+  }
+}
+
+TEST_P(ArrowBridgeImportTest, releaseAfterFailedImport) {
+  const int64_t values[] = {1, 2, 3, 4};
+  const void* buffers[] = {nullptr, values};
+  int numSchemaReleases{0};
+  int numArrayReleases{0};
+
+  // Velox has no type for Arrow durations.
+  ArrowSchema arrowSchema = makeArrowSchema("tDu");
+  arrowSchema.release = countSchemaRelease;
+  arrowSchema.private_data = &numSchemaReleases;
+  ArrowArray arrowArray = makeArrowArray(buffers, 2, 4, 0);
+  arrowArray.release = countArrayRelease;
+  arrowArray.private_data = &numArrayReleases;
+
+  VELOX_ASSERT_THROW(
+      importFromArrow(arrowSchema, arrowArray, pool()),
+      "Unable to convert 'tDu' ArrowSchema format type to Velox");
+
+  // The owner marks the inputs released and releases each structure once. The
+  // viewer leaves the release callbacks alone and releases nothing.
+  if (isViewer()) {
+    EXPECT_EQ(arrowSchema.release, countSchemaRelease);
+    EXPECT_EQ(arrowArray.release, countArrayRelease);
+    EXPECT_EQ(numSchemaReleases, 0);
+    EXPECT_EQ(numArrayReleases, 0);
+  } else {
+    EXPECT_EQ(arrowSchema.release, nullptr);
+    EXPECT_EQ(arrowArray.release, nullptr);
+    EXPECT_EQ(numSchemaReleases, 1);
+    EXPECT_EQ(numArrayReleases, 1);
+  }
+}
+
+TEST_P(ArrowBridgeImportTest, releaseAfterFailedChildImport) {
+  const int32_t values[] = {1, 2, 3, 4};
+  const void* childBuffers[] = {nullptr, values};
+  const void* rowBuffers[] = {nullptr};
+  // Releases of the row, then of its two children.
+  std::vector<int> numSchemaReleases(3, 0);
+  std::vector<int> numArrayReleases(3, 0);
+
+  ArrowSchema childSchemas[] = {makeArrowSchema("i"), makeArrowSchema("i")};
+  ArrowArray childArrays[] = {
+      makeArrowArray(childBuffers, 2, 4, 0),
+      makeArrowArray(childBuffers, 2, 4, 0),
+  };
+  // The second child misses its values buffer, so the import fails after
+  // importing the first child.
+  childArrays[1].n_buffers = 1;
+  const char* names[] = {"a", "b"};
+  ArrowSchema* schemaChildren[2];
+  ArrowArray* arrayChildren[2];
+  for (int i = 0; i < 2; ++i) {
+    childSchemas[i].name = names[i];
+    childSchemas[i].release = countSchemaRelease;
+    childSchemas[i].private_data = &numSchemaReleases[i + 1];
+    childArrays[i].release = countArrayRelease;
+    childArrays[i].private_data = &numArrayReleases[i + 1];
+    schemaChildren[i] = &childSchemas[i];
+    arrayChildren[i] = &childArrays[i];
+  }
+
+  ArrowSchema arrowSchema = makeArrowSchema("+s");
+  arrowSchema.n_children = 2;
+  arrowSchema.children = schemaChildren;
+  arrowSchema.release = countSchemaRelease;
+  arrowSchema.private_data = &numSchemaReleases[0];
+  ArrowArray arrowArray = makeArrowArray(rowBuffers, 1, 4, 0);
+  arrowArray.n_children = 2;
+  arrowArray.children = arrayChildren;
+  arrowArray.release = countArrayRelease;
+  arrowArray.private_data = &numArrayReleases[0];
+
+  VELOX_ASSERT_THROW(
+      importFromArrow(arrowSchema, arrowArray, pool()),
+      "Primitive types expect two buffers as input");
+
+  if (isViewer()) {
+    EXPECT_EQ(arrowSchema.release, countSchemaRelease);
+    EXPECT_EQ(arrowArray.release, countArrayRelease);
+    EXPECT_THAT(numSchemaReleases, testing::ElementsAre(0, 0, 0));
+    EXPECT_THAT(numArrayReleases, testing::ElementsAre(0, 0, 0));
+  } else {
+    EXPECT_EQ(arrowSchema.release, nullptr);
+    EXPECT_EQ(arrowArray.release, nullptr);
+    EXPECT_THAT(numSchemaReleases, testing::ElementsAre(1, 1, 1));
+    EXPECT_THAT(numArrayReleases, testing::ElementsAre(1, 1, 1));
   }
 }
 

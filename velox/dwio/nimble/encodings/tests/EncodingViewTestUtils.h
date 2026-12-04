@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <span>
 #include <string>
@@ -35,6 +36,7 @@
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/encodings/common/Encoding.h"
+#include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/tests/TestUtils.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
 
@@ -107,25 +109,90 @@ class EncodingViewTest : public ::testing::TestWithParam<bool> {
       const nimble::Encoding::Options& options) {
     auto view = nimble::createEncodingView(encoded, pool_.get(), options);
     ASSERT_NE(view, nullptr);
+    expectViewReads(*view, values, positions);
+  }
+
+  // Checks every read of 'view', which holds 'values': each row at
+  // 'positions', ranges at both ends, and 'positions' as indexed and as
+  // selected rows.
+  template <typename T>
+  void expectViewReads(
+      const nimble::EncodingView& view,
+      const nimble::Vector<T>& values,
+      const std::vector<uint32_t>& positions) {
     for (const auto position : positions) {
       SCOPED_TRACE(fmt::format("position={}", position));
       T value;
-      view->readAt(position, &value);
+      view.readAt(position, &value);
       EXPECT_EQ(value, values[position]);
     }
     const auto rowCount = static_cast<uint32_t>(values.size());
-    expectRangeRead(*view, values, /*offset=*/0, /*length=*/0);
-    expectRangeRead(*view, values, rowCount, /*length=*/0);
+    expectRangeRead(view, values, /*offset=*/0, /*length=*/0);
+    expectRangeRead(view, values, rowCount, /*length=*/0);
     expectRangeRead(
-        *view, values, /*offset=*/0, std::min<uint32_t>(rowCount, 3));
+        view, values, /*offset=*/0, std::min<uint32_t>(rowCount, 3));
     if (rowCount > 0) {
       const auto tailLength = std::min<uint32_t>(rowCount, 3);
-      expectRangeRead(*view, values, rowCount - tailLength, tailLength);
+      expectRangeRead(view, values, rowCount - tailLength, tailLength);
     }
-    expectIndexedRead(*view, values, {});
-    expectIndexedRead(*view, values, positions);
-    expectSelectedRead(*view, values, {});
-    expectSelectedRead(*view, values, positions);
+    expectIndexedRead(view, values, {});
+    expectIndexedRead(view, values, positions);
+    expectSelectedRead(view, values, {});
+    expectSelectedRead(view, values, positions);
+  }
+
+  // Encodes each of 'valueSets' as Encoding with 'compressionType', with and
+  // without varint row counts, and checks with expectEncodedRebinds() that one
+  // view rebinds to each in turn.
+  template <typename Encoding>
+  void expectRebinds(
+      const std::vector<nimble::Vector<typename Encoding::cppDataType>>&
+          valueSets,
+      nimble::CompressionType compressionType =
+          nimble::CompressionType::Uncompressed) {
+    for (const auto useVarint : {false, true}) {
+      SCOPED_TRACE(fmt::format("useVarint={}", useVarint));
+      const nimble::Encoding::Options options{
+          .useVarintRowCount = useVarint,
+          .cacheEncodingView = cacheEncodingView(),
+      };
+      std::vector<std::string_view> encodings;
+      encodings.reserve(valueSets.size());
+      for (const auto& values : valueSets) {
+        encodings.push_back(
+            nimble::test::Encoder<Encoding>::encode(
+                *buffer_, values, compressionType, options));
+        ASSERT_EQ(
+            nimble::EncodingPrefix::encodingType(encodings.back()),
+            nimble::test::Encoder<Encoding>::encodingType());
+      }
+      expectEncodedRebinds(encodings, valueSets, options);
+    }
+  }
+
+  // Creates a view over the first of 'encodings' and rebinds it with 'options'
+  // to each of the others in turn. Checks that each rebind succeeds, and that
+  // the view then reads at every row the values of its encoding, which are at
+  // the same position in 'valueSets'.
+  template <typename T>
+  void expectEncodedRebinds(
+      const std::vector<std::string_view>& encodings,
+      const std::vector<nimble::Vector<T>>& valueSets,
+      const nimble::Encoding::Options& options) {
+    ASSERT_EQ(encodings.size(), valueSets.size());
+    auto view = nimble::createEncodingView(encodings[0], pool_.get(), options);
+    ASSERT_NE(view, nullptr);
+    for (size_t i = 0; i < encodings.size(); ++i) {
+      SCOPED_TRACE(fmt::format("encodingIndex={}", i));
+      if (i > 0) {
+        ASSERT_TRUE(view->rebind(encodings[i], options));
+      }
+      const auto& values = valueSets[i];
+      ASSERT_EQ(view->rowCount(), values.size());
+      std::vector<uint32_t> rows(values.size());
+      std::iota(rows.begin(), rows.end(), 0);
+      expectViewReads(*view, values, rows);
+    }
   }
 
   // Runs 'body' on several threads at once, and expects every run to return
@@ -288,6 +355,7 @@ class EncodingViewTest : public ::testing::TestWithParam<bool> {
     const auto numNonNulls = view.read(
         std::span<const uint32_t>{positions.data(), positions.size()},
         [&](uint32_t) { setNullCalled = true; },
+        /*addStringBuffer=*/nullptr,
         actual.data());
     EXPECT_EQ(numNonNulls, positions.size());
     EXPECT_FALSE(setNullCalled);

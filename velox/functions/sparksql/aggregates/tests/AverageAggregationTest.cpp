@@ -18,6 +18,7 @@
 #include <folly/init/Init.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/exec/HashAggregationStatNames.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/functions/lib/aggregates/tests/utils/AggregationTestBase.h"
@@ -157,6 +158,43 @@ TEST_F(AverageAggregationTest, avgAllNulls) {
               }),
       });
   assertQuery(plan, expected);
+}
+
+TEST_F(AverageAggregationTest, avgTinyint) {
+  // Spark avg accepts every numeric type and sums TINYINT as DOUBLE like the
+  // other integers.
+  std::vector<RowVectorPtr> vectors = {
+      makeRowVector({
+          makeFlatVector<int64_t>({0, 1, 2, 0, 1, 2, 0, 1}),
+          makeNullableFlatVector<int8_t>(
+              {127, -128, std::nullopt, 127, -128, std::nullopt, 1, 5}),
+      }),
+      makeRowVector({
+          makeFlatVector<int64_t>({0, 1, 2, 0, 1, 2, 0, 1}),
+          makeNullableFlatVector<int8_t>(
+              {127, -128, std::nullopt, 127, 0, std::nullopt, -1, 3}),
+      }),
+  };
+  createDuckDbTable(vectors);
+
+  AggregationTester(*this)
+      .inputs(vectors)
+      .aggregates({"spark_avg(c1)"})
+      .withCompanion()
+      .assertResults("SELECT avg(c1) FROM tmp");
+
+  AggregationTester(*this)
+      .inputs(vectors)
+      .groupBy({"c0"})
+      .aggregates({"spark_avg(c1)"})
+      .withCompanion()
+      .assertResults("SELECT c0, avg(c1) FROM tmp GROUP BY c0");
+
+  auto plan = PlanBuilder()
+                  .values(vectors)
+                  .window({"spark_avg(c1) over (partition by c0)"})
+                  .planNode();
+  assertQuery(plan, "SELECT c0, c1, avg(c1) OVER (PARTITION BY c0) FROM tmp");
 }
 
 TEST_F(AverageAggregationTest, avgDecimal) {
@@ -415,14 +453,15 @@ TEST_F(AverageAggregationTest, abandonPartialAggregation) {
               "SELECT k, avg(i) FILTER (WHERE m), "
               "avg(d) FILTER (WHERE m) FROM tmp GROUP BY k");
 
-  const auto stats = exec::toPlanStats(task->taskStats());
+  const auto stats =
+      exec::PlanNodeStats::extract(task->taskStats(), partialNodeId);
   EXPECT_LT(
       0,
-      stats.at(partialNodeId)
-          .customStats.at("abandonedPartialAggregationRows")
-          .sum);
+      stats.customSum(
+          exec::HashAggregationStatNames::kAbandonedPartialAggregationRows));
   EXPECT_GT(
-      stats.at(partialNodeId).customStats.at("toIntermediateFastPathCalls").sum,
+      stats.customSum(
+          exec::HashAggregationStatNames::kToIntermediateFastPathCalls),
       0);
 
   // Exercise the all-selected, non-null fast paths for different and matching
@@ -440,11 +479,10 @@ TEST_F(AverageAggregationTest, abandonPartialAggregation) {
              .config(core::QueryConfig::kAbandonPartialAggregationMinPct, 0)
              .assertResults("SELECT k, avg(b), avg(v) FROM tmp GROUP BY k");
 
-  const auto fastStats = exec::toPlanStats(task->taskStats());
   EXPECT_GE(
-      fastStats.at(fastPartialNodeId)
-          .customStats.at("toIntermediateFastPathCalls")
-          .sum,
+      exec::PlanNodeStats::extract(task->taskStats(), fastPartialNodeId)
+          .customSum(
+              exec::HashAggregationStatNames::kToIntermediateFastPathCalls),
       2);
 }
 

@@ -21,6 +21,7 @@
 #include <type_traits>
 
 #include <folly/Conv.h>
+#include <folly/json/json.h>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/type/Conversions.h"
@@ -81,6 +82,29 @@ Variant PartitionValue::fromString(
     const Type& type,
     TimestampMode timestampMode,
     DateMode dateMode) {
+  if (type.isArray()) {
+    folly::dynamic array;
+    try {
+      array = folly::parseJson(value);
+    } catch (const folly::json::parse_error& error) {
+      VELOX_USER_FAIL("Invalid JSON array: {}", error.what());
+    }
+    VELOX_USER_CHECK(array.isArray(), "Array value must be a JSON array");
+    const auto& elementType = *type.asArray().elementType();
+    std::vector<Variant> elements;
+    elements.reserve(array.size());
+    for (const auto& element : array) {
+      elements.push_back(
+          element.isNull() ? Variant::null(elementType.kind())
+                           : fromString(
+                                 element.isString() ? element.getString()
+                                                    : folly::toJson(element),
+                                 elementType,
+                                 timestampMode,
+                                 dateMode));
+    }
+    return Variant::array(std::move(elements));
+  }
   return VELOX_DYNAMIC_SCALAR_TYPE_DISPATCH(
       fromStringImpl, type.kind(), value, type, timestampMode, dateMode);
 }

@@ -83,7 +83,7 @@ void ResultStaging::setReturnBuffer(GpuArena& arena, ResultBuffer& result) {
 
 GpuArena& getSmallTransferArena() {
   static std::unique_ptr<GpuArena> arena = std::make_unique<GpuArena>(
-      10UL << 20, getHostAllocator(nullptr), 20UL << 20);
+      64UL << 20, getHostAllocator(nullptr), 256UL << 20);
   return *arena;
 }
 

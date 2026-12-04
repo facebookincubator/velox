@@ -18,6 +18,7 @@
 
 #include "velox/expression/ExprRewriteRegistry.h"
 #include "velox/functions/Registerer.h"
+#include "velox/functions/lib/ArrayRemove.h"
 #include "velox/functions/lib/ArrayRemoveNullFunction.h"
 #include "velox/functions/lib/ArrayShuffle.h"
 #include "velox/functions/lib/Repeat.h"
@@ -154,10 +155,14 @@ inline void registerArrayUnionFunctions(
 }
 
 template <typename T>
+using ArrayRemoveFunctionThrowOnNestedNull =
+    ArrayRemoveFunction<T, /*throwOnNestedNull=*/true>;
+
+template <typename T>
 inline void registerArrayRemoveFunctions(
     const std::string& prefix,
     std::string_view defaultOwner) {
-  registerFunction<ArrayRemoveFunction, Array<T>, Array<T>, T>(
+  registerFunction<ArrayRemoveFunctionThrowOnNestedNull, Array<T>, Array<T>, T>(
       {prefix + "array_remove"}, {}, true, defaultOwner);
 }
 

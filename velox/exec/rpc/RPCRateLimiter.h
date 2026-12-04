@@ -134,8 +134,22 @@ class RPCRateLimiter : public std::enable_shared_from_this<RPCRateLimiter> {
     /// Hard upper bound on the adaptive congestion window.
     int64_t hardLimit{0};
 
+    /// Floor the adaptive window cannot back off below, in thousandths of an
+    /// admission unit: the configured floor, raised to the probe floor and
+    /// capped at the ceiling. Zero when no floor applies: the limiter does not
+    /// adapt, or its floor reaches the ceiling and holds the window there.
+    int64_t floorMilli{0};
+
     /// In-flight requests right now.
     int64_t pending{0};
+
+    /// Callers parked in admitOrWait(). A positive count means work is ready
+    /// that the backend's window does not admit: the window is full, or, when
+    /// pacing a window below one unit, the next admission is not yet due, which
+    /// can hold callers with nothing in flight. A caller that abandons its wait
+    /// stays counted until the next wake-up, a release that frees a slot or
+    /// the pacing timer, which wakes every waiter.
+    int64_t waiting{0};
 
     /// High-water in-flight count over this limiter's lifetime.
     int64_t peakPending{0};
@@ -384,6 +398,10 @@ class RPCRateLimiter : public std::enable_shared_from_this<RPCRateLimiter> {
   static void setDefaultCapacity(int64_t capacity);
   static int64_t defaultCapacity();
 
+  /// Returns 'decreaseFactor' as a limiter applies it: clamped to [0.01, 0.99],
+  /// or the default when it is NaN.
+  static double effectiveDecreaseFactor(double decreaseFactor);
+
   /// Restores this backend to its as-constructed state. Intended only for
   /// tests. Resets in place rather than being destroyed and recreated, because
   /// outstanding tokens hold a back-pointer here and release through it.
@@ -465,8 +483,12 @@ class RPCRateLimiter : public std::enable_shared_from_this<RPCRateLimiter> {
       std::vector<ContinuePromise>& toNotify);
 
   // Reserves the single timer for nextPacedAdmission_ without calling the
-  // external Timekeeper. Caller holds mutex_.
-  std::optional<PacingTimerRequest> preparePacingTimerLocked();
+  // external Timekeeper. 'now' is the time at which the caller found admission
+  // too early. The timer is armed from it rather than from a new reading: time
+  // may pass nextPacedAdmission_ in between, and then no timer would wake the
+  // waiter. Caller holds mutex_.
+  std::optional<PacingTimerRequest> preparePacingTimerLocked(
+      std::chrono::steady_clock::time_point now);
 
   // Schedules a timer previously reserved under mutex_. Never called while
   // holding mutex_, because an injected Timekeeper may run callbacks inline.

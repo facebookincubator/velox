@@ -26,6 +26,7 @@
 #include <span>
 #include <string>
 #include <utility>
+#include <variant>
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -64,6 +65,7 @@
 #include "velox/dwio/nimble/writer/FlushPolicy.h"
 #include "velox/dwio/nimble/writer/WriterOptions.h"
 #include "velox/type/Filter.h"
+#include "velox/type/FloatingPointUtil.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 
 namespace facebook::nimble::fuzzer {
@@ -141,6 +143,7 @@ bool isStringCompatible(EncodingType encodingType) {
     case EncodingType::Dictionary:
     case EncodingType::RLE:
     case EncodingType::Fsst:
+    case EncodingType::MainlyInteger:
       return true;
     default:
       return false;
@@ -213,7 +216,8 @@ constexpr uint64_t kMinPairFiles = 10;
 // Encodings EncodingSizeEstimation can decline on the values rather than on
 // the stream type alone: Constant needs a single-valued stream, DeltaBlock a
 // per-block non-decreasing one, Sequence an arithmetic progression, Huffman an
-// alphabet of at least two values, Reversed values that mostly descend.
+// alphabet of at least two values, Reversed values that mostly descend,
+// MainlyInteger values that are mostly integers.
 // Whether they land is therefore a property of the data draw rather than of
 // the schema, so unappliedPairs() reports them but does not demand them.
 bool hasDataPrecondition(EncodingType encodingType) {
@@ -223,8 +227,50 @@ bool hasDataPrecondition(EncodingType encodingType) {
       encodingType == EncodingType::PartitionedEliasFano ||
       encodingType == EncodingType::Sequence ||
       encodingType == EncodingType::Reversed ||
+      encodingType == EncodingType::MainlyInteger ||
       encodingType == EncodingType::Huffman;
 }
+
+// Keeps Reversed as the only value candidate through a Nullable wrapper.
+// Its transformed values need ordered nested candidates for estimation and
+// encoding.
+template <typename T>
+class ForcedReversedEncodingSelectionPolicy
+    : public ManualEncodingSelectionPolicy<T> {
+ public:
+  explicit ForcedReversedEncodingSelectionPolicy(
+      std::optional<CompressionOptions> compressionOptions)
+      : ManualEncodingSelectionPolicy<T>{
+            {{EncodingType::Reversed, 1.0f}},
+            compressionOptions,
+            std::nullopt,
+            std::vector<std::pair<EncodingType, float>>{
+                {EncodingType::EliasFano, 1.0f},
+                {EncodingType::PartitionedEliasFano, 1.0f},
+                {EncodingType::DeltaBlock, 1.0f},
+            }},
+        compressionOptions_{std::move(compressionOptions)} {}
+
+ protected:
+  std::unique_ptr<EncodingSelectionPolicyBase> createImpl(
+      EncodingType parentEncodingType,
+      NestedEncodingIdentifier nestedEncodingIdentifier,
+      DataType nestedDataType) override {
+    if (parentEncodingType == EncodingType::Nullable &&
+        nestedEncodingIdentifier == EncodingIdentifiers::Nullable::Data) {
+      UNIQUE_PTR_FACTORY(
+          nestedDataType,
+          ForcedReversedEncodingSelectionPolicy,
+          compressionOptions_);
+    }
+    return ManualEncodingSelectionPolicy<T>::createImpl(
+        parentEncodingType, nestedEncodingIdentifier, nestedDataType);
+  }
+
+ private:
+  // Compression settings inherited by the nullable values policy.
+  const std::optional<CompressionOptions> compressionOptions_;
+};
 
 // Wraps 'creator' so an integral-only encoding is skipped on floating-point
 // streams alone, instead of being dropped from every schema that holds one.
@@ -321,6 +367,10 @@ DrawnWriterSettings randomizeWriterOptions(
 
   options.enableStreamDeduplication = folly::Random::oneIn(2, rng);
   options.fixedBitWidthUseExactBits = folly::Random::oneIn(2, rng);
+  // Typed lanes with a floor anywhere from every chunk to the default, so
+  // small fuzzed chunks reach them too.
+  options.fixedBitWidthTypedLanes = folly::Random::oneIn(2, rng);
+  options.fixedBitWidthTypedLanesMinValues = folly::Random::rand32(257, rng);
   // Ratios above 1.0 keep FSST even when it does not shrink the data, so the
   // encoding is actually exercised instead of rejected on size.
   options.fsstCompressionTargetRatio =
@@ -456,6 +506,15 @@ void collectPhysicalStreamRoles(const Type& type, PhysicalStreamRoles& roles) {
           array.offsetsDescriptor().offset(), "ArrayWithOffsets.offsets");
       roles.kinds.emplace(
           array.lengthsDescriptor().offset(), "ArrayWithOffsets.lengths");
+      collectPhysicalStreamRoles(*array.elements(), roles);
+      return;
+    }
+    case Kind::SlidingWindowArray: {
+      const auto& array = type.asSlidingWindowArray();
+      roles.kinds.emplace(
+          array.offsetsDescriptor().offset(), "SlidingWindowArray.offsets");
+      roles.kinds.emplace(
+          array.lengthsDescriptor().offset(), "SlidingWindowArray.lengths");
       collectPhysicalStreamRoles(*array.elements(), roles);
       return;
     }
@@ -629,7 +688,88 @@ enum class MissingBoundsReason {
 struct DecodedChunkBounds {
   std::optional<std::pair<ChunkStatValue, ChunkStatValue>> bounds{};
   std::optional<MissingBoundsReason> missingReason{};
+
+  // Smallest and largest non-null values, compared with
+  // lessThanInFilterOrder():
+  // - NaN counts as a value.
+  // - Empty exactly when every row is null.
+  // - Follows none of the writer's rules for when to store bounds, unlike
+  //   'bounds'.
+  std::optional<std::pair<ChunkStatValue, ChunkStatValue>> extremes{};
 };
+
+// Orders values as Velox filters compare them:
+// - NaN is larger than every other value, so x > 1 accepts a NaN row.
+// - Bounds that leave a NaN out would let that filter skip the row.
+template <typename T>
+bool lessThanInFilterOrder(const T& lhs, const T& rhs) {
+  if constexpr (std::is_floating_point_v<T>) {
+    return velox::util::floating_point::NaNAwareLessThan<T>{}(lhs, rhs);
+  } else {
+    return lhs < rhs;
+  }
+}
+
+template <typename T>
+bool isNaNValue(const T& value) {
+  if constexpr (std::is_floating_point_v<T>) {
+    return std::isnan(value);
+  } else {
+    return false;
+  }
+}
+
+// Returns how bounds break the contract that readers rely on to skip data by
+// them, or nothing when they keep it:
+// - No bound may be NaN.
+// - 'lowest' and 'highest', the extremes of the values the bounds describe,
+//   must lie within them, compared with lessThanInFilterOrder().
+// The check predicts nothing, so it holds whatever rules the writer uses to
+// decide when to store bounds.
+template <typename T>
+std::optional<std::string> findBoundsViolation(
+    const std::optional<T>& min,
+    const std::optional<T>& max,
+    const std::optional<T>& lowest,
+    const std::optional<T>& highest) {
+  if (min.has_value()) {
+    if (isNaNValue(*min)) {
+      return "min is NaN";
+    }
+    if (lowest.has_value() && lessThanInFilterOrder(*lowest, *min)) {
+      return fmt::format("min {} is above the value {}", *min, *lowest);
+    }
+  }
+  if (max.has_value()) {
+    if (isNaNValue(*max)) {
+      return "max is NaN";
+    }
+    if (highest.has_value() && lessThanInFilterOrder(*max, *highest)) {
+      return fmt::format("max {} is below the value {}", *max, *highest);
+    }
+  }
+  return std::nullopt;
+}
+
+// Checks the bounds a V2 chunk index stores for a chunk against the extremes
+// of its decoded values. See findBoundsViolation().
+std::optional<std::string> findChunkBoundsViolation(
+    const std::pair<ChunkStatValue, ChunkStatValue>& bounds,
+    const std::pair<ChunkStatValue, ChunkStatValue>& extremes) {
+  NIMBLE_CHECK_EQ(bounds.first.index(), bounds.second.index());
+  NIMBLE_CHECK_EQ(extremes.first.index(), bounds.first.index());
+  NIMBLE_CHECK_EQ(extremes.second.index(), bounds.first.index());
+  return std::visit(
+      [&](const auto& min) {
+        using T = std::decay_t<decltype(min)>;
+        return findBoundsViolation<T>(
+            min,
+            std::get<T>(bounds.second),
+            std::get<T>(extremes.first),
+            std::get<T>(extremes.second));
+      },
+      bounds.first);
+}
 
 template <typename T>
 DecodedChunkBounds materializedChunkBounds(
@@ -655,6 +795,7 @@ DecodedChunkBounds materializedChunkBounds(
 
   std::optional<T> min;
   std::optional<T> max;
+  bool hasNaN{false};
   for (uint32_t row = 0; row < rowCount; ++row) {
     const bool isNonNull = !encoding.isNullable() || numNonNulls == rowCount ||
         velox::bits::isBitSet(
@@ -663,28 +804,35 @@ DecodedChunkBounds materializedChunkBounds(
       continue;
     }
     const auto value = values[row];
-    if constexpr (std::is_floating_point_v<T>) {
-      if (std::isnan(value)) {
-        return {.missingReason = MissingBoundsReason::kNaN};
-      }
+    hasNaN |= isNaNValue(value);
+    if (!min.has_value() || lessThanInFilterOrder(value, *min)) {
+      min = value;
     }
-    min = min.has_value() ? std::min(*min, value) : value;
-    max = max.has_value() ? std::max(*max, value) : value;
+    if (!max.has_value() || lessThanInFilterOrder(*max, value)) {
+      max = value;
+    }
   }
   NIMBLE_CHECK(min.has_value());
   NIMBLE_CHECK(max.has_value());
-  if constexpr (std::is_same_v<T, std::string_view>) {
-    if (min->size() > maxStringStatSize || max->size() > maxStringStatSize) {
-      return {.missingReason = MissingBoundsReason::kLongString};
-    }
-  }
-  return {
-      .bounds =
+  DecodedChunkBounds result{
+      .extremes =
           std::pair{
               toChunkStatValue(*min),
               toChunkStatValue(*max),
           },
   };
+  if (hasNaN) {
+    result.missingReason = MissingBoundsReason::kNaN;
+    return result;
+  }
+  if constexpr (std::is_same_v<T, std::string_view>) {
+    if (min->size() > maxStringStatSize || max->size() > maxStringStatSize) {
+      result.missingReason = MissingBoundsReason::kLongString;
+      return result;
+    }
+  }
+  result.bounds = result.extremes;
+  return result;
 }
 
 DecodedChunkBounds decodedChunkBounds(
@@ -849,16 +997,54 @@ void makeSymbolRich(
     tokens.push_back(std::move(value));
   }
 
+  // The lengths of the strings decide how FSST encodes its decoded lengths, and
+  // how many strings one decoder call covers, so each column draws one regime:
+  // strings of varying lengths, strings of one length, strings with some empty
+  // ones, or strings with a few that are far longer than the rest.
+  const auto regime = folly::Random::rand32(4, rng);
+  constexpr uint32_t kMinLongTokens = 17 * 1'024;
+  constexpr uint32_t kLongTokenRange = 59 * 1'024;
   for (velox::vector_size_t i = 0; i < vector->size(); ++i) {
     if (vector->isNullAt(i)) {
       continue;
     }
     std::string value;
-    const auto numTokens = 3 + folly::Random::rand32(6, rng);
+    auto numTokens = 3 + folly::Random::rand32(6, rng);
+    if (regime == 1) {
+      numTokens = 4;
+    } else if (regime == 2 && folly::Random::oneIn(8, rng)) {
+      numTokens = 0;
+    } else if (regime == 3 && folly::Random::oneIn(256, rng)) {
+      numTokens = kMinLongTokens + folly::Random::rand32(kLongTokenRange, rng);
+    }
     for (uint32_t token = 0; token < numTokens; ++token) {
       value += tokens[folly::Random::rand32(kNumTokens, rng)];
     }
     vector->set(i, velox::StringView(value));
+  }
+}
+
+// Rewrites most non-null strings to canonical int64 spellings so MainlyInteger
+// passes its integer-majority estimate. Keeps random exception rows and nulls.
+void makeMostlyInteger(
+    velox::FlatVector<velox::StringView>* vector,
+    FuzzerGenerator& rng) {
+  static constexpr auto kBoundaryValues = std::to_array<int64_t>({
+      0,
+      -1,
+      1,
+      std::numeric_limits<int64_t>::min(),
+      std::numeric_limits<int64_t>::max(),
+  });
+  for (velox::vector_size_t i = 0; i < vector->size(); ++i) {
+    if (vector->isNullAt(i) || folly::Random::oneIn(10, rng)) {
+      continue;
+    }
+    const auto value = folly::Random::oneIn(8, rng)
+        ? kBoundaryValues[folly::Random::rand32(kBoundaryValues.size(), rng)]
+        : std::bit_cast<int64_t>(folly::Random::rand64(rng));
+    const auto spelled = fmt::format("{}", value);
+    vector->set(i, velox::StringView(spelled));
   }
 }
 
@@ -921,18 +1107,18 @@ void makeAllNull(velox::BaseVector& vector) {
   }
 }
 
-// Rewrites an integer column to a non-decreasing sequence, the one shape
-// DeltaBlock accepts. Repeats are drawn in so the result is not a pure ramp,
-// which would make the delta stream uniformly one. 'cursor' carries the last
+// Rewrites an integer column to a monotonic sequence. Repeats avoid a pure
+// ramp whose delta stream is uniformly one. 'cursor' carries the last
 // value emitted for this column across batches: the estimator checks ordering
 // per block and chunk boundaries do not follow batch boundaries, so a
 // per-batch restart would leave most blocks out of order and the shape
 // unusable.
 template <typename T>
-void makeNonDecreasing(
+void makeMonotonic(
     velox::FlatVector<T>* vector,
     int64_t& cursor,
     uint64_t totalRows,
+    bool descending,
     FuzzerGenerator& rng) {
   constexpr int64_t kMinValue = std::numeric_limits<T>::min();
   constexpr int64_t kMaxValue = std::numeric_limits<T>::max();
@@ -950,16 +1136,16 @@ void makeNonDecreasing(
       continue;
     }
     // The range guard is a backstop for a caller passing too few rows;
-    // saturating is still non-decreasing, just degenerate.
-    if (cursor < kMaxValue &&
-        folly::Random::randDouble01(rng) < stepProbability) {
-      ++cursor;
+    // saturating is still monotonic, just degenerate.
+    const bool canStep = descending ? cursor > kMinValue : cursor < kMaxValue;
+    if (canStep && folly::Random::randDouble01(rng) < stepProbability) {
+      cursor += descending ? -1 : 1;
     }
     vector->set(i, static_cast<T>(cursor));
   }
 }
 
-// The signed integer kinds makeNonDecreasing can rewrite. TIMESTAMP also
+// The signed integer kinds makeMonotonic can rewrite. TIMESTAMP also
 // reaches the writer as Int64 but is left alone: its Velox representation is
 // not a plain integer.
 bool isIntegerKind(velox::TypeKind kind) {
@@ -994,7 +1180,9 @@ enum class ColumnShape {
   kDefault,
   kConstant,
   kNonDecreasing,
+  kNonIncreasing,
   kCappingJson,
+  kMostlyInteger,
   kSharedPrefixes,
   // Nulls every row of every other batch, so a chunk cut at a batch boundary
   // is fully null. Nulling the whole column would not: the writer omits a
@@ -1019,11 +1207,17 @@ std::vector<ColumnShape> drawColumnShapes(
     } else if (
         isIntegerKind(schema->childAt(i)->kind()) &&
         folly::Random::oneIn(4, rng)) {
-      shapes.push_back(ColumnShape::kNonDecreasing);
+      shapes.push_back(
+          folly::Random::oneIn(2, rng) ? ColumnShape::kNonDecreasing
+                                       : ColumnShape::kNonIncreasing);
     } else if (
         schema->childAt(i)->kind() == velox::TypeKind::VARCHAR &&
         folly::Random::oneIn(2, rng)) {
       shapes.push_back(ColumnShape::kCappingJson);
+    } else if (
+        schema->childAt(i)->kind() == velox::TypeKind::VARCHAR &&
+        folly::Random::oneIn(2, rng)) {
+      shapes.push_back(ColumnShape::kMostlyInteger);
     } else if (
         (schema->childAt(i)->kind() == velox::TypeKind::REAL ||
          schema->childAt(i)->kind() == velox::TypeKind::DOUBLE) &&
@@ -1042,7 +1236,7 @@ std::vector<ColumnShape> drawColumnShapes(
 // the one shape that also applies to complex columns. Applied to only some
 // iterations so purely random data is still exercised.
 //
-// 'cursors' holds the running value of each non-decreasing column and is
+// 'cursors' holds the running value of each monotonic column and is
 // updated in place, so successive batches continue the sequence. 'batchIndex'
 // picks the batches kNullBatches nulls.
 void applyEncodingFriendlyShapes(
@@ -1074,8 +1268,11 @@ void applyEncodingFriendlyShapes(
     }
     const bool collapseToConstant =
         shapes.at(childIndex) == ColumnShape::kConstant;
-    const bool makeMonotonic =
-        shapes.at(childIndex) == ColumnShape::kNonDecreasing;
+    const bool isMonotonic =
+        shapes.at(childIndex) == ColumnShape::kNonDecreasing ||
+        shapes.at(childIndex) == ColumnShape::kNonIncreasing;
+    const bool descending =
+        shapes.at(childIndex) == ColumnShape::kNonIncreasing;
     const bool makeJson = shapes.at(childIndex) == ColumnShape::kCappingJson;
     auto& cursor = cursors.at(childIndex);
     switch (child->typeKind()) {
@@ -1087,33 +1284,49 @@ void applyEncodingFriendlyShapes(
       case velox::TypeKind::TINYINT:
         if (collapseToConstant) {
           makeConstant(child->asFlatVector<int8_t>());
-        } else if (makeMonotonic) {
-          makeNonDecreasing(
-              child->asFlatVector<int8_t>(), cursor, totalRows, rng);
+        } else if (isMonotonic) {
+          makeMonotonic(
+              child->asFlatVector<int8_t>(),
+              cursor,
+              totalRows,
+              descending,
+              rng);
         }
         break;
       case velox::TypeKind::SMALLINT:
         if (collapseToConstant) {
           makeConstant(child->asFlatVector<int16_t>());
-        } else if (makeMonotonic) {
-          makeNonDecreasing(
-              child->asFlatVector<int16_t>(), cursor, totalRows, rng);
+        } else if (isMonotonic) {
+          makeMonotonic(
+              child->asFlatVector<int16_t>(),
+              cursor,
+              totalRows,
+              descending,
+              rng);
         }
         break;
       case velox::TypeKind::INTEGER:
         if (collapseToConstant) {
           makeConstant(child->asFlatVector<int32_t>());
-        } else if (makeMonotonic) {
-          makeNonDecreasing(
-              child->asFlatVector<int32_t>(), cursor, totalRows, rng);
+        } else if (isMonotonic) {
+          makeMonotonic(
+              child->asFlatVector<int32_t>(),
+              cursor,
+              totalRows,
+              descending,
+              rng);
         }
         break;
       case velox::TypeKind::BIGINT:
         if (collapseToConstant) {
           makeConstant(child->asFlatVector<int64_t>());
-        } else if (makeMonotonic) {
-          makeNonDecreasing(
-              child->asFlatVector<int64_t>(), cursor, totalRows, rng);
+        } else if (isMonotonic) {
+          makeMonotonic(
+              child->asFlatVector<int64_t>(),
+              cursor,
+              totalRows,
+              descending,
+              rng);
         }
         break;
       case velox::TypeKind::REAL:
@@ -1140,6 +1353,8 @@ void applyEncodingFriendlyShapes(
         } else if (makeJson) {
           makeCappingJson(
               child->asFlatVector<velox::StringView>(), rowOffset, rng);
+        } else if (shapes.at(childIndex) == ColumnShape::kMostlyInteger) {
+          makeMostlyInteger(child->asFlatVector<velox::StringView>(), rng);
         } else {
           makeSymbolRich(child->asFlatVector<velox::StringView>(), rng);
         }
@@ -1385,6 +1600,14 @@ std::string NimbleWriterFuzzer::writeFile(
       "Encoding selection config produced no policy creator for '{}'.",
       selectionConfig);
   EncodingSelectionPolicyCreator policyCreator = std::move(*parsedCreator);
+  if (encodingType == EncodingType::Reversed) {
+    policyCreator =
+        [compressionOptions = writerOptions.compressionOptions](
+            DataType dataType) -> std::unique_ptr<EncodingSelectionPolicyBase> {
+      UNIQUE_PTR_FACTORY(
+          dataType, ForcedReversedEncodingSelectionPolicy, compressionOptions);
+    };
+  }
 
   // The write-side gate admits floating point directly for SimdForBitpack and
   // Huffman. A Nullable float's nested policy can also admit DeltaBlock after
@@ -1416,7 +1639,12 @@ std::string NimbleWriterFuzzer::writeFile(
       drawnSettings.metadataFlushThreshold);
   auto schema =
       std::dynamic_pointer_cast<const velox::RowType>(batches[0]->type());
-  verifyColumnStatistics(file, schema, batches, statsOptions);
+  verifyColumnStatistics(
+      file,
+      schema,
+      batches,
+      statsOptions,
+      folly::hash::hash_combine(iterationSeed, std::string_view{"lazyStats"}));
   verifySchemaAndStripeGroupConsistency(file, schema);
   return file;
 }
@@ -1639,6 +1867,18 @@ void NimbleWriterFuzzer::verifyChunkStatsMetadata(
         NIMBLE_CHECK(indexedNullCount.has_value());
         NIMBLE_CHECK_EQ(*indexedNullCount, nullCount);
         const auto indexedBounds = streamIndex->chunkBounds(first.chunkIndex);
+        if (indexedBounds.has_value() && decodedBounds.extremes.has_value()) {
+          const auto violation =
+              findChunkBoundsViolation(*indexedBounds, *decodedBounds.extremes);
+          NIMBLE_CHECK(
+              !violation.has_value(),
+              "Chunk bounds at offset {} in stripe {}, stream {} do not hold every value: {} (seed {}).",
+              offset,
+              stripe,
+              streamId,
+              violation.value_or(""),
+              options_.seed);
+        }
         const auto indexedMin = streamIndex->chunkMinValue(first.chunkIndex);
         const auto indexedMax = streamIndex->chunkMaxValue(first.chunkIndex);
         NIMBLE_CHECK_EQ(indexedBounds.has_value(), bounds.has_value());
@@ -1744,6 +1984,16 @@ struct ExpectedNodeStats {
   std::optional<std::string> stringMin;
   std::optional<std::string> stringMax;
 
+  // Smallest and largest floating-point values, compared with
+  // lessThanInFilterOrder():
+  // - NaN counts as a value.
+  // - Follow none of the writer's rules for when to store bounds, unlike
+  //   'floatingMin' and 'floatingMax'.
+  // The integer and string bounds above need no separate extremes, because
+  // the writer applies no such rules to them.
+  std::optional<double> floatingLowest;
+  std::optional<double> floatingHighest;
+
   std::unique_ptr<velox::dwio::common::ColumnStatistics> toCommonStatistics()
       const {
     bool hasNull = nullCount > 0;
@@ -1782,8 +2032,20 @@ struct ExpectedNodeStats {
   }
 };
 
-// Drops both bounds once a value is NaN, as the writer's statistics do.
+// Tracks two things for a floating-point value:
+// - The extremes, compared with lessThanInFilterOrder().
+// - The bounds the writer stores. Drops both once a value is NaN, as the
+//   writer's statistics do.
 void addFloatingPointValue(ExpectedNodeStats& stats, double value) {
+  if (!stats.floatingLowest.has_value() ||
+      lessThanInFilterOrder(value, *stats.floatingLowest)) {
+    stats.floatingLowest = value;
+  }
+  if (!stats.floatingHighest.has_value() ||
+      lessThanInFilterOrder(*stats.floatingHighest, value)) {
+    stats.floatingHighest = value;
+  }
+
   if (stats.floatingHasNanValues) {
     return;
   }
@@ -1942,13 +2204,175 @@ void accumulateNodeStats(
   }
 }
 
+// Checks the bounds of a node's file statistics against the extremes of its
+// values. See findBoundsViolation().
+std::optional<std::string> findFileBoundsViolation(
+    const velox::dwio::common::ColumnStatistics& actual,
+    const ExpectedNodeStats& values) {
+  if (const auto* integers =
+          dynamic_cast<const velox::dwio::common::IntegerColumnStatistics*>(
+              &actual);
+      integers != nullptr) {
+    return findBoundsViolation(
+        integers->getMinimum(),
+        integers->getMaximum(),
+        values.integralMin,
+        values.integralMax);
+  }
+  if (const auto* doubles =
+          dynamic_cast<const velox::dwio::common::DoubleColumnStatistics*>(
+              &actual);
+      doubles != nullptr) {
+    return findBoundsViolation(
+        doubles->getMinimum(),
+        doubles->getMaximum(),
+        values.floatingLowest,
+        values.floatingHighest);
+  }
+  if (const auto* strings =
+          dynamic_cast<const velox::dwio::common::StringColumnStatistics*>(
+              &actual);
+      strings != nullptr) {
+    return findBoundsViolation(
+        strings->getMinimum(),
+        strings->getMaximum(),
+        values.stringMin,
+        values.stringMax);
+  }
+  return std::nullopt;
+}
+
+// Formats a statistics bound, or "absent" when there is none.
+template <typename T>
+std::string formatBound(const std::optional<T>& bound) {
+  return bound.has_value() ? fmt::format("{}", *bound) : std::string{"absent"};
+}
+
+// Describes every field of 'stats', so that two statistics are equal exactly
+// when their descriptions are. Unlike the value, a NaN bound's description
+// equals itself.
+std::string describeStatistics(const ColumnStatistics& stats) {
+  const auto counts = fmt::format(
+      "values {}, nulls {}, logical size {}, physical size {}",
+      stats.getValueCount(),
+      stats.getNullCount(),
+      stats.getLogicalSize(),
+      stats.getPhysicalSize());
+  const auto describeBounded =
+      [&](std::string_view kind, const auto& min, const auto& max) {
+        return fmt::format(
+            "{}: {}, min {}, max {}",
+            kind,
+            counts,
+            formatBound(min),
+            formatBound(max));
+      };
+  switch (stats.getType()) {
+    case StatType::INTEGRAL: {
+      const auto* integral = stats.as<IntegralStatistics>();
+      return describeBounded(
+          "integral", integral->getMin(), integral->getMax());
+    }
+    case StatType::FLOATING_POINT: {
+      const auto* floating = stats.as<FloatingPointStatistics>();
+      return describeBounded(
+          "floating point", floating->getMin(), floating->getMax());
+    }
+    case StatType::STRING: {
+      const auto* strings = stats.as<StringStatistics>();
+      return describeBounded("string", strings->getMin(), strings->getMax());
+    }
+    case StatType::DEDUPLICATED: {
+      const auto* deduplicated = stats.as<DeduplicatedColumnStatistics>();
+      return fmt::format(
+          "deduplicated: count {}, logical size {}, base {}",
+          deduplicated->getDedupedCount(),
+          deduplicated->getDedupedLogicalSize(),
+          describeStatistics(*deduplicated->getBaseStatistics()));
+    }
+    case StatType::DEFAULT:
+      return fmt::format("default: {}", counts);
+  }
+  NIMBLE_UNREACHABLE("Unknown statistics type.");
+}
+
+// Checks that a lazy read of the stats section 'payload' returns, for every
+// node, the statistics and logical size in 'eager', which the eager read
+// returned. The lazy read builds each node's statistics, and the view of each
+// stream they read, on first use. So the nodes are visited in an order drawn
+// from 'lazyReadSeed', and half of them have their logical size read first.
+void verifyLazyColumnStatistics(
+    std::string_view payload,
+    const RowTypePtr& schema,
+    const std::vector<std::unique_ptr<ColumnStatistics>>& eager,
+    uint64_t lazyReadSeed,
+    uint64_t seed,
+    velox::memory::MemoryPool& pool) {
+  const auto lazy = VectorizedFileStats::deserialize(
+      payload, /*payloadHolder=*/nullptr, schema, pool);
+  FuzzerGenerator rng(lazyReadSeed);
+  std::vector<uint32_t> nodes(eager.size());
+  std::iota(nodes.begin(), nodes.end(), 0);
+  std::shuffle(nodes.begin(), nodes.end(), rng);
+  for (const auto node : nodes) {
+    const auto& expected = eager[node];
+    if (expected == nullptr) {
+      continue;
+    }
+    const auto verifyLogicalSize = [&] {
+      const auto logicalSize = lazy->logicalSize(node);
+      NIMBLE_CHECK(
+          logicalSize.has_value(),
+          "Lazy read has no logical size for node {} (seed {}).",
+          node,
+          seed);
+      NIMBLE_CHECK_EQ(
+          *logicalSize,
+          expected->getLogicalSize(),
+          "Node {} lazy logical size mismatch (seed {}).",
+          node,
+          seed);
+    };
+    const bool logicalSizeFirst = folly::Random::oneIn(2, rng);
+    if (logicalSizeFirst) {
+      verifyLogicalSize();
+    }
+    const auto* actual = lazy->columnStatistics(node);
+    NIMBLE_CHECK_NOT_NULL(
+        actual,
+        "Lazy read has no statistics for node {} (seed {}).",
+        node,
+        seed);
+    NIMBLE_CHECK_EQ(
+        describeStatistics(*actual),
+        describeStatistics(*expected),
+        "Node {} lazy statistics mismatch (seed {}).",
+        node,
+        seed);
+    if (!logicalSizeFirst) {
+      verifyLogicalSize();
+    }
+  }
+
+  const auto numNodes = static_cast<uint32_t>(eager.size());
+  NIMBLE_CHECK_NULL(
+      lazy->columnStatistics(numNodes),
+      "Lazy read has statistics past the last node (seed {}).",
+      seed);
+  NIMBLE_CHECK(
+      !lazy->logicalSize(numNodes).has_value(),
+      "Lazy read has a logical size past the last node (seed {}).",
+      seed);
+}
+
 } // namespace
 
 void NimbleWriterFuzzer::verifyColumnStatistics(
     const std::string& file,
     const RowTypePtr& schema,
     const std::vector<VectorPtr>& batches,
-    const VectorizedFileStats::Options& statsOptions) {
+    const VectorizedFileStats::Options& statsOptions,
+    uint64_t lazyReadSeed) {
   auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
   auto tablet = TabletReader::create(
       readFile, leafPool_.get(), test::makeTestTabletOptions(leafPool_.get()));
@@ -1988,6 +2412,13 @@ void NimbleWriterFuzzer::verifyColumnStatistics(
       continue;
     }
     auto actual = nimbleActual->toCommonStatistics();
+    const auto violation = findFileBoundsViolation(*actual, expected[node]);
+    NIMBLE_CHECK(
+        !violation.has_value(),
+        "Node {} file statistics do not hold every value: {} (seed {}).",
+        node,
+        violation.value_or(""),
+        options_.seed);
     auto expectedCommon = expected[node].toCommonStatistics();
 
     NIMBLE_CHECK_EQ(
@@ -2099,6 +2530,14 @@ void NimbleWriterFuzzer::verifyColumnStatistics(
           applyLengthLimit(expectedStr->getMaximum()));
     }
   }
+
+  verifyLazyColumnStatistics(
+      statsSection->content(),
+      schema,
+      columnStats,
+      lazyReadSeed,
+      options_.seed,
+      *leafPool_);
 }
 
 void NimbleWriterFuzzer::verifySchemaAndStripeGroupConsistency(
@@ -2280,7 +2719,7 @@ void NimbleWriterFuzzer::readAndVerify(
     readerOptions.setScanSpec(scanSpec);
     auto reader = factory->createReader(
         std::make_unique<velox::dwio::common::BufferedInput>(
-            readFile, *leafPool_),
+            readFile, velox::FileIoContext{.pool = leafPool_.get()}),
         readerOptions);
     checkSchema(*reader->rowType());
 
@@ -2364,6 +2803,11 @@ enum class LookupShape {
   kAtMost,
   kAtLeast,
   kBetween,
+  // Accepts only values above the column's largest value, so only
+  // floating-point NaN rows pass: Velox orders NaN above every other value.
+  // Anchored lookups never draw it, because it rejects their anchor rows. It
+  // stays last, so they draw from the shapes before it.
+  kAboveMax,
 };
 
 // An input row: the batch index, then the row within the batch.
@@ -2507,6 +2951,99 @@ LookupValues<T> drawValues(
       batches, column, randomRows, count, /*anchored=*/false);
 }
 
+// Returns the largest non-null, non-NaN value of column 'column', or nothing
+// when every row is null or NaN.
+template <typename T>
+std::optional<T> maxValue(
+    const std::vector<VectorPtr>& batches,
+    velox::column_index_t column,
+    const LookupRows& rows) {
+  auto values = collectValues<T>(
+      batches, column, rows.all, rows.all.size(), /*anchored=*/false);
+  if (values.values.empty()) {
+    return std::nullopt;
+  }
+  return std::move(values.values.back());
+}
+
+// Builds a floating-point filter that accepts only values above 'max', so only
+// NaN rows pass. The bound is the next larger value, inclusive, because
+// FloatingPointRange::testDoubleRange ignores whether a bound is exclusive:
+// statistics with maximum 'max' would never rule out x > max. Above +inf, the
+// bound stays exclusive.
+template <typename T>
+PointLookupFilter makeAboveMaxFloatingPointFilter(T max) {
+  const T lower = std::nextafter(max, std::numeric_limits<T>::infinity());
+  return {
+      std::make_unique<velox::common::FloatingPointRange<T>>(
+          lower,
+          /*lowerUnbounded=*/false,
+          /*lowerExclusive=*/lower == max,
+          lower,
+          /*upperUnbounded=*/true,
+          /*upperExclusive=*/false,
+          /*nullAllowed=*/false),
+      "aboveMax"};
+}
+
+// Builds a filter on column 'column' that accepts only values above the
+// column's largest value. File statistics may rule the file out for it only
+// when they cover every value, NaN included. Falls back to IS NULL when every
+// row is null or NaN.
+PointLookupFilter makeAboveMaxFilter(
+    const std::vector<VectorPtr>& batches,
+    velox::column_index_t column,
+    velox::TypeKind kind,
+    const LookupRows& rows) {
+  const auto isNull = [] {
+    return PointLookupFilter{
+        std::make_unique<velox::common::IsNull>(), "isNull"};
+  };
+  if (kind == velox::TypeKind::REAL) {
+    const auto max = maxValue<float>(batches, column, rows);
+    return max.has_value() ? makeAboveMaxFloatingPointFilter(*max) : isNull();
+  }
+  if (kind == velox::TypeKind::DOUBLE) {
+    const auto max = maxValue<double>(batches, column, rows);
+    return max.has_value() ? makeAboveMaxFloatingPointFilter(*max) : isNull();
+  }
+  if (kind == velox::TypeKind::VARCHAR || kind == velox::TypeKind::VARBINARY) {
+    const auto max = maxValue<std::string>(batches, column, rows);
+    if (!max.has_value()) {
+      return isNull();
+    }
+    return {
+        std::make_unique<velox::common::BytesRange>(
+            *max,
+            /*lowerUnbounded=*/false,
+            /*lowerExclusive=*/true,
+            *max,
+            /*upperUnbounded=*/true,
+            /*upperExclusive=*/false,
+            /*nullAllowed=*/false),
+        "aboveMax"};
+  }
+
+  // Reads the remaining kinds as integers. integerValueAt fails on any other.
+  const auto max = maxValue<int64_t>(batches, column, rows);
+  if (!max.has_value()) {
+    return isNull();
+  }
+  if (*max == std::numeric_limits<int64_t>::max()) {
+    // No value is larger, so the filter accepts the largest one.
+    return {
+        std::make_unique<velox::common::BigintRange>(
+            *max, *max, /*nullAllowed=*/false),
+        "equal"};
+  }
+  return {
+      std::make_unique<velox::common::BigintRange>(
+          *max + 1,
+          std::numeric_limits<int64_t>::max(),
+          /*nullAllowed=*/false),
+      "aboveMax"};
+}
+
 // Builds a range filter on floating-point values. Unanchored bounds are
 // randomly inclusive or exclusive. Equal bounds stay inclusive so the range is
 // not empty by construction.
@@ -2570,21 +3107,34 @@ PointLookupFilter makeFloatingPointFilter(
               /*upperExclusive=*/false,
               values.nullAllowed()),
           "atLeast"};
+    case LookupShape::kAboveMax:
+      NIMBLE_UNREACHABLE("makeAboveMaxFilter builds above-max filters.");
   }
   NIMBLE_UNREACHABLE("Unknown lookup shape.");
 }
 
 // Builds a filter on column 'column' whose bounds are drawn from the input:
-// equality, IN, at most, at least or between, as the column type allows.
-// Anchored filters accept every anchor row. Falls back to IS NULL when the
-// drawn rows hold no usable value.
+// equality, IN, at most, at least, between or above the largest value, as the
+// column type allows. Anchored filters accept every anchor row. Falls back to
+// IS NULL when the drawn rows hold no usable value.
 PointLookupFilter makeLookupFilter(
     const std::vector<VectorPtr>& batches,
     velox::column_index_t column,
     velox::TypeKind kind,
     const LookupRows& rows,
     FuzzerGenerator& rng) {
-  const auto shape = static_cast<LookupShape>(folly::Random::rand32(5, rng));
+  const auto numShapes = static_cast<uint32_t>(LookupShape::kAboveMax) +
+      (rows.anchors.empty() ? 1 : 0);
+  auto shape = static_cast<LookupShape>(folly::Random::rand32(numShapes, rng));
+  if (shape == LookupShape::kAboveMax) {
+    if (kind != velox::TypeKind::BOOLEAN &&
+        kind != velox::TypeKind::TIMESTAMP) {
+      return makeAboveMaxFilter(batches, column, kind, rows);
+    }
+    // Booleans have no range filter, and TimestampRange has no exclusive
+    // bound.
+    shape = LookupShape::kAtLeast;
+  }
   const uint32_t numValues = shape == LookupShape::kIn ? 3 : 2;
   const auto isNull = [] {
     return PointLookupFilter{
@@ -2643,6 +3193,8 @@ PointLookupFilter makeLookupFilter(
               "atLeast"};
         case LookupShape::kBetween:
           return {range(sorted.front(), sorted.back()), "between"};
+        case LookupShape::kAboveMax:
+          NIMBLE_UNREACHABLE("makeAboveMaxFilter builds above-max filters.");
       }
       NIMBLE_UNREACHABLE("Unknown lookup shape.");
     }
@@ -2724,6 +3276,9 @@ PointLookupFilter makeLookupFilter(
           return {range(velox::Timestamp::min(), sorted.back()), "atMost"};
         case LookupShape::kAtLeast:
           return {range(sorted.front(), velox::Timestamp::max()), "atLeast"};
+        case LookupShape::kAboveMax:
+          NIMBLE_UNREACHABLE(
+              "Timestamp lookups replace above-max with at least.");
       }
       NIMBLE_UNREACHABLE("Unknown lookup shape.");
     }
@@ -2821,6 +3376,51 @@ std::string describeFilters(
   return fmt::format("{}", fmt::join(descriptions, "; "));
 }
 
+// Runs the check the connector makes before it reads a split: whether the
+// statistics of a filtered column show that no row of the file passes its
+// filter. Returns whether the connector would skip the file. Fails when it
+// would skip a file holding 'expectedRows', the input rows that pass every
+// filter. 'fileStatsMode' names how 'reader' reads the statistics.
+bool fileSkippedByStats(
+    const velox::common::ScanSpec& scanSpec,
+    const velox::dwio::common::Reader& reader,
+    const RowTypePtr& schema,
+    const std::vector<VectorPtr>& batches,
+    const std::vector<ColumnFilter>& filters,
+    const std::vector<RowPosition>& expectedRows,
+    std::string_view fileStatsMode,
+    uint64_t seed) {
+  if (velox::common::testFilters(scanSpec, reader)) {
+    return false;
+  }
+  if (!expectedRows.empty()) {
+    const auto [batchIndex, row] = expectedRows.front();
+    const auto& batch = *batches[batchIndex]->asUnchecked<velox::RowVector>();
+    std::vector<std::string> columns;
+    columns.reserve(filters.size());
+    for (const auto& [column, lookup] : filters) {
+      const auto& name = schema->nameOf(column);
+      const auto stats =
+          reader.columnStatistics(reader.typeWithId()->childByName(name)->id());
+      columns.push_back(
+          fmt::format(
+              "{}: value {}, filter {}, statistics {}",
+              name,
+              batch.childAt(column)->toString(row),
+              lookup.filter->toString(),
+              stats == nullptr ? std::string{"none"} : stats->toString()));
+    }
+    NIMBLE_FAIL(
+        "File statistics skip a file holding a row that passes every filter (seed {}, {} file stats, batch {}, row {}). {}",
+        seed,
+        fileStatsMode,
+        batchIndex,
+        row,
+        fmt::join(columns, "; "));
+  }
+  return true;
+}
+
 } // namespace
 
 void NimbleWriterFuzzer::verifyPointLookup(
@@ -2837,6 +3437,8 @@ void NimbleWriterFuzzer::verifyPointLookup(
     return;
   }
   const auto description = describeFilters(schema, filters);
+  const bool lazyFileStats = folly::Random::oneIn(2, rng);
+  const std::string_view fileStatsMode = lazyFileStats ? "lazy" : "eager";
 
   std::vector<RowPosition> expectedRows;
   for (const auto& [batchIndex, row] : rows.all) {
@@ -2863,12 +3465,25 @@ void NimbleWriterFuzzer::verifyPointLookup(
   readerOptions.setDataIoStats(std::make_shared<velox::io::IoStatistics>());
   readerOptions.setMetadataIoStats(std::make_shared<velox::io::IoStatistics>());
   readerOptions.setScanSpec(scanSpec);
-  auto reader = velox::dwio::common::getReaderFactory(
-                    velox::dwio::common::FileFormat::NIMBLE)
-                    ->createReader(
-                        std::make_unique<velox::dwio::common::BufferedInput>(
-                            readFile, *leafPool_),
-                        readerOptions);
+  readerOptions.setNimbleLazyFileStats(lazyFileStats);
+  auto reader =
+      velox::dwio::common::getReaderFactory(
+          velox::dwio::common::FileFormat::NIMBLE)
+          ->createReader(
+              std::make_unique<velox::dwio::common::BufferedInput>(
+                  readFile, velox::FileIoContext{.pool = leafPool_.get()}),
+              readerOptions);
+  // The file is still read when the connector would skip it, so the row reader
+  // is checked to return no rows for it.
+  const bool skippedByFileStats = fileSkippedByStats(
+      *scanSpec,
+      *reader,
+      schema,
+      batches,
+      filters,
+      expectedRows,
+      fileStatsMode,
+      options_.seed);
   velox::dwio::common::RowReaderOptions rowOptions;
   rowOptions.setScanSpec(scanSpec);
   rowOptions.setRequestedType(schema);
@@ -2915,8 +3530,12 @@ void NimbleWriterFuzzer::verifyPointLookup(
       ++counts.numLookupsWithChunkSkips;
       counts.numChunkSkippedRows += stats.chunkSkippedRows;
     }
+    if (skippedByFileStats) {
+      ++counts.numLookupsPrunedByFileStats;
+    }
   };
   record(pointLookupCoverage_.byNumColumns[filters.size()]);
+  record(pointLookupCoverage_.byFileStatsMode[std::string{fileStatsMode}]);
   for (const auto& [column, lookup] : filters) {
     record(pointLookupCoverage_.byType[schema->childAt(column)->toString()]
                                       [std::string{lookup.kind}]);
@@ -3136,7 +3755,7 @@ bool NimbleWriterFuzzer::verifyEncodedColumn(
                 leafPool_.get(),
                 column->size(),
                 [&](auto i) {
-                  const auto value =
+                  const auto& value =
                       column
                           ->asUnchecked<velox::FlatVector<velox::StringView>>()
                           ->valueAt(i);
@@ -3219,9 +3838,11 @@ void NimbleWriterFuzzer::run() {
   fuzzerOptions.nullRatio = 0.2 * folly::Random::randDouble01(rng);
   // NaN and infinity are off by default and are exactly the values the
   // floating-point encodings are most likely to mishandle. A third of
-  // iterations leave NaN out, because a chunk holding one gets no min/max.
+  // iterations leave NaN out, because a chunk holding one gets no min/max. A
+  // third leave infinity out: a column holding +inf has no value above its
+  // largest one but NaN, so its file statistics can never rule out a lookup.
   fuzzerOptions.dataSpec = {/*includeNaN=*/!folly::Random::oneIn(3, rng),
-                            /*includeInfinity=*/true};
+                            /*includeInfinity=*/!folly::Random::oneIn(3, rng)};
   // Flat-map writers reject duplicate keys; normalization is what guarantees
   // the fuzzed maps are writable.
   fuzzerOptions.normalizeMapKeys = true;
@@ -3235,8 +3856,8 @@ void NimbleWriterFuzzer::run() {
   velox::VectorFuzzer vectorFuzzer(
       fuzzerOptions, leafPool_.get(), folly::Random::rand32(rng));
 
-  // Two thirds of iterations bias scalar columns toward ALP, ALPRD and FSST
-  // shapes; the rest stay purely random so the generic encodings
+  // Two thirds of iterations bias scalar columns toward ALP, ALPRD, FSST and
+  // MainlyInteger shapes; the rest stay purely random so the generic encodings
   // keep seeing adversarial input.
   const bool shapeForEncodings = !folly::Random::oneIn(3, rng);
   const auto columnShapes = drawColumnShapes(schema, rng);
@@ -3246,13 +3867,15 @@ void NimbleWriterFuzzer::run() {
           columnShapes.begin(),
           columnShapes.end(),
           ColumnShape::kNullBatches) != columnShapes.end();
-  // Seeded from the type minimum so a non-decreasing column spans the widest
-  // range its type allows before saturating.
+  // Starts each monotonic column at its type's boundary so it has room to
+  // step throughout the file.
   std::vector<int64_t> monotonicCursors(
       schema->size(), std::numeric_limits<int64_t>::min());
   for (auto i = 0; i < schema->size(); ++i) {
     if (columnShapes.at(i) == ColumnShape::kNonDecreasing) {
       monotonicCursors.at(i) = minValueOf(schema->childAt(i)->kind());
+    } else if (columnShapes.at(i) == ColumnShape::kNonIncreasing) {
+      monotonicCursors.at(i) = -(minValueOf(schema->childAt(i)->kind()) + 1);
     }
   }
 
@@ -3676,11 +4299,16 @@ void NimbleWriterFuzzer::logPointLookupCoverage() const {
             {{"lookups", counts.numLookups},
              {"withChunkSkips", counts.numLookupsWithChunkSkips},
              {"matchedRows", counts.numMatchedRows},
-             {"chunkSkippedRows", counts.numChunkSkippedRows}});
+             {"chunkSkippedRows", counts.numChunkSkippedRows},
+             {"prunedByFileStats", counts.numLookupsPrunedByFileStats}});
       };
   std::vector<std::string> byNumColumns;
   for (const auto& [numColumns, counts] : pointLookupCoverage_.byNumColumns) {
     byNumColumns.push_back(formatCounts(std::to_string(numColumns), counts));
+  }
+  std::vector<std::string> byFileStatsMode;
+  for (const auto& [mode, counts] : pointLookupCoverage_.byFileStatsMode) {
+    byFileStatsMode.push_back(formatCounts(mode, counts));
   }
   std::vector<std::string> typeLines;
   for (const auto& [type, byKind] : pointLookupCoverage_.byType) {
@@ -3694,10 +4322,14 @@ void NimbleWriterFuzzer::logPointLookupCoverage() const {
   LOG(WARNING) << fmt::format(
       "\nPoint lookup coverage:\n"
       "  columnsPerLookup: {}\n"
+      "  fileStatsModes: {}\n"
       "  matchedRowsPerLookup:\n{}\n"
       "  filtersByType:\n{}",
       byNumColumns.empty() ? std::string{"none"}
                            : fmt::format("{}", fmt::join(byNumColumns, " ")),
+      byFileStatsMode.empty()
+          ? std::string{"none"}
+          : fmt::format("{}", fmt::join(byFileStatsMode, " ")),
       formatKeyedCountBuckets(
           pointLookupCoverage_.lookupsByMatchedRows, kMaxMatchedRowsBucket),
       typeLines.empty() ? std::string{"    none"}
