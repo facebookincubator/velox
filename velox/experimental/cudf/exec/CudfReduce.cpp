@@ -21,6 +21,7 @@
 #include "velox/experimental/cudf/exec/DecimalAggregationHostOps.h"
 #include "velox/experimental/cudf/exec/DecimalAggregationState.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
+#include "velox/experimental/cudf/exec/ThetaSketchDevice.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
@@ -38,6 +39,7 @@
 #include <cudf/reduction.hpp>
 #include <cudf/reduction/approx_distinct_count.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
+#include <cudf/stream_compaction.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
@@ -802,6 +804,63 @@ struct ApproxDistinctAggregator : ReduceAggregator {
   std::int32_t precision_;
 };
 
+// Returns the compact image of a Theta sketch, the bytes the CPU sketch_theta
+// returns as both its intermediate and its final result. A raw-input step
+// sketches the non-null input rows; the other steps merge the images in the
+// non-null input rows.
+struct ThetaSketchAggregator : ReduceAggregator {
+  ThetaSketchAggregator(
+      core::AggregationNode::Step step,
+      uint32_t inputIndex,
+      VectorPtr constant,
+      const TypePtr& resultType,
+      std::optional<uint32_t> maskIndex)
+      : ReduceAggregator{step, inputIndex, constant, resultType, maskIndex} {
+    VELOX_CHECK(
+        constant == nullptr,
+        "ThetaSketchAggregator does not support constant input");
+  }
+
+  std::unique_ptr<cudf::column> doReduce(
+      cudf::table_view const& input,
+      TypePtr const& /* outputType */,
+      vector_size_t /* inputRowCount */,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr) override {
+    // The mask is set at raw input only. Masked rows become null.
+    auto const injected = cudf_velox::materializeMaskedColumn(
+        input, inputIndex, maskIndex, stream, get_temp_mr());
+    auto column = injected ? injected->view() : input.column(inputIndex);
+    std::unique_ptr<cudf::table> nonNull;
+    if (column.has_nulls()) {
+      nonNull = cudf::drop_nulls(
+          cudf::table_view({column}), {0}, stream, tempMrs());
+      column = nonNull->view().column(0);
+    }
+
+    auto const image = exec::isRawInput(step)
+        ? cudf_velox::detail::thetaSketchCompactImage(
+              column, stream, get_temp_mr())
+        : cudf_velox::detail::mergeThetaSketchCompactImages(
+              column, stream, get_temp_mr());
+    cudf::string_scalar const sketch{
+        std::string_view{
+            reinterpret_cast<char const*>(image.data()), image.size()},
+        /*is_valid=*/true,
+        stream,
+        tempMrs()};
+    return cudf::make_column_from_scalar(sketch, 1, stream, withTempMr(mr));
+  }
+};
+
+bool isThetaSketchRawInputSupported(
+    const std::vector<TypePtr>& rawInputTypes) {
+  return rawInputTypes.size() == 1 &&
+      cudf_velox::isTypeSupportedByCudf(rawInputTypes[0]) &&
+      cudf_velox::detail::isThetaSketchInputSupported(
+          cudf_velox::veloxToCudfDataType(rawInputTypes[0]).id());
+}
+
 std::unique_ptr<ReduceAggregator> createReduceAggregator(
     const ResolvedAggregateInfo& p) {
   auto const& kind = p.kind;
@@ -836,6 +895,9 @@ std::unique_ptr<ReduceAggregator> createReduceAggregator(
         p.companionStep, p.inputIndex, p.constant, p.resultType, p.maskIndex);
   } else if (kind.rfind(prefix + "approx_distinct", 0) == 0) {
     return std::make_unique<ApproxDistinctAggregator>(
+        p.companionStep, p.inputIndex, p.constant, p.resultType, p.maskIndex);
+  } else if (kind.rfind(prefix + "sketch_theta", 0) == 0) {
+    return std::make_unique<ThetaSketchAggregator>(
         p.companionStep, p.inputIndex, p.constant, p.resultType, p.maskIndex);
   } else {
     VELOX_NYI("Reduce aggregation not yet supported, kind: {}", kind);
@@ -907,6 +969,14 @@ bool canReduceBeEvaluatedByCudf(
 
     if (isCountFunctionName(aggregate.call->name())) {
       continue;
+    }
+
+    // sketch_theta is checked on its raw input type at every step, so that all
+    // steps of one aggregation run on the same side.
+    if (getOriginalName(aggregate.call->name()) ==
+            CudfConfig::getInstance().functionNamePrefix + "sketch_theta" &&
+        !isThetaSketchRawInputSupported(aggregate.rawInputTypes)) {
+      return false;
     }
 
     // Check input expressions can be evaluated by cuDF, expand the input first.

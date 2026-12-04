@@ -119,6 +119,37 @@ void registerPrestoAggregateFunctions(const std::string& prefix) {
           .argumentType("row(double,bigint)")
           .build());
 
+  // sketch_theta is global only. Every step returns the compact image the CPU
+  // function returns. The raw input type is not limited here:
+  // canReduceBeEvaluatedByCudf checks it for every step.
+  for (auto step :
+       {core::AggregationNode::Step::kSingle,
+        core::AggregationNode::Step::kPartial}) {
+    appendReduceAggregationFunctionForStep(
+        prefix + "sketch_theta",
+        step,
+        FunctionSignatureBuilder()
+            .typeVariable("T")
+            .returnType("varbinary")
+            .argumentType("T")
+            .build());
+  }
+  for (auto step :
+       {core::AggregationNode::Step::kIntermediate,
+        core::AggregationNode::Step::kFinal}) {
+    appendReduceAggregationFunctionForStep(
+        prefix + "sketch_theta",
+        step,
+        FunctionSignatureBuilder()
+            .returnType("varbinary")
+            .argumentType("varbinary")
+            .build());
+  }
+  // sketch_theta honors a FILTER mask: its masked rows are null-injected and
+  // nulls are not sketched.
+  maskSupportedAggregations(getReduceAggregationRegistry())
+      .insert(prefix + "sketch_theta");
+
   // array_agg takes any element type the GPU operators convert; the result
   // type check of the registry validation keeps the other types on the CPU.
   // The function is grouped only: CudfReduce has no aggregator for it, so the

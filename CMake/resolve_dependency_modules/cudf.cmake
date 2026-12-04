@@ -192,3 +192,7 @@ block(SCOPE_FOR VARIABLES)
   unset(BUILD_SHARED_LIBS)
   unset(BUILD_TESTING CACHE)
 endblock()
+
+# Kept in its own file: scripts/update-cudf-deps.sh rewrites checksums in this
+# one.
+include(${CMAKE_CURRENT_LIST_DIR}/datasketches_cuda.cmake)
