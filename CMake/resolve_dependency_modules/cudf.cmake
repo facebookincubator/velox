@@ -18,29 +18,7 @@ include_guard(GLOBAL)
 cmake_minimum_required(VERSION 4.0)
 
 include("${CMAKE_CURRENT_LIST_DIR}/rapids-cmake-source.cmake")
-
-# rmm commit 8c688be from 2026-11-17 (release/26.12 branch)
-set(VELOX_rmm_VERSION 26.12)
-set(VELOX_rmm_COMMIT 8c688befbc49f7bfbd2eebfb8733952f87ff3bfc)
-set(
-  VELOX_rmm_BUILD_SHA256_CHECKSUM
-  853ebc460d5dd0af8640b3de2d18f30c85e86c80fb89c6d8faaf29302563d8f7
-)
-set(VELOX_rmm_SOURCE_URL "https://github.com/rapidsai/rmm/archive/${VELOX_rmm_COMMIT}.tar.gz")
-velox_resolve_dependency_url(rmm)
-
-# kvikio commit d9b082b from 2026-11-14 (release/26.12 branch)
-set(VELOX_kvikio_VERSION 26.12)
-set(VELOX_kvikio_COMMIT d9b082b0423232f18a4de089b289d8f3ff84bc4b)
-set(
-  VELOX_kvikio_BUILD_SHA256_CHECKSUM
-  f95fd52a06795d635474879865373cf90497916ac1d6e7276245d1efe5409e0a
-)
-set(
-  VELOX_kvikio_SOURCE_URL
-  "https://github.com/rapidsai/kvikio/archive/${VELOX_kvikio_COMMIT}.tar.gz"
-)
-velox_resolve_dependency_url(kvikio)
+include("${CMAKE_CURRENT_LIST_DIR}/rmm-kvikio-source.cmake")
 
 # cudf commit 037e12a from 2026-11-18 (release/26.12 branch)
 set(VELOX_cudf_VERSION 26.12 CACHE STRING "cudf version")
@@ -120,24 +98,6 @@ block(SCOPE_FOR VARIABLES)
   set(CUDF_BUILD_STATIC_DEPS OFF)
   set(BUILD_SHARED_LIBS ON)
   set(KvikIO_BUILD_NSYS_PLUGIN OFF)
-
-  FetchContent_Declare(
-    rmm
-    URL ${VELOX_rmm_SOURCE_URL}
-    URL_HASH ${VELOX_rmm_BUILD_SHA256_CHECKSUM}
-    SOURCE_SUBDIR
-    cpp
-    UPDATE_DISCONNECTED 1
-  )
-
-  FetchContent_Declare(
-    kvikio
-    URL ${VELOX_kvikio_SOURCE_URL}
-    URL_HASH ${VELOX_kvikio_BUILD_SHA256_CHECKSUM}
-    SOURCE_SUBDIR
-    cpp
-    UPDATE_DISCONNECTED 1
-  )
 
   FetchContent_Declare(
     cudf

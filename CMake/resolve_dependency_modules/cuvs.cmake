@@ -17,16 +17,16 @@ include("${CMAKE_CURRENT_LIST_DIR}/rapids-cmake-source.cmake")
 
 if(NOT VELOX_ENABLE_CUDF)
   # Without cuDF nothing else provides rapids-cmake, rmm or kvikio, so cuVS
-  # brings them in with the pins that cudf.cmake uses.
+  # brings them in with the pins that cuDF would use.
   include("${CMAKE_CURRENT_LIST_DIR}/rmm-kvikio-source.cmake")
   FetchContent_MakeAvailable(rapids-cmake)
   FetchContent_GetProperties(rapids-cmake SOURCE_DIR VELOX_RAPIDS_CMAKE_SOURCE_DIR)
   include("${VELOX_RAPIDS_CMAKE_SOURCE_DIR}/RAPIDS.cmake")
 endif()
 
-# cuVS must be resolved after cuDF so it reuses cuDF's rapids-cmake, rmm,
-# kvikio, CCCL and cuco targets. Keep the commit on the same RAPIDS release as
-# cudf.cmake.
+# With cuDF, cuVS must be resolved after it so it reuses cuDF's rapids-cmake,
+# rmm, kvikio, CCCL and cuco targets. Keep the commit on the same RAPIDS release
+# as cudf.cmake.
 
 # cuvs commit facd61d from 2026-10-15 (main branch)
 set(VELOX_cuvs_VERSION 26.12)
@@ -67,8 +67,8 @@ block(SCOPE_FOR VARIABLES)
   set(CUVS_STATIC_RAPIDS_LIBRARIES OFF)
   set(DETECT_CONDA_ENV OFF)
   if(NOT VELOX_ENABLE_CUDF)
-    # Remote IO needs a newer libcurl than the system provides, and cuDF is
-    # what builds one.
+    # cuVS does not read remote files through kvikio, whose remote IO would
+    # fetch and build curl 8.23 unless the system has it.
     set(KvikIO_REMOTE_SUPPORT OFF)
     set(KvikIO_BUILD_TESTS OFF)
     set(KvikIO_BUILD_EXAMPLES OFF)

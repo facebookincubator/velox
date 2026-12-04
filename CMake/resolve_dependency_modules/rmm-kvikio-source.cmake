@@ -15,8 +15,8 @@
 include_guard(GLOBAL)
 
 # cuDF and cuVS both add rmm and kvikio with rapids_cpm_find(), which takes the
-# first FetchContent declaration. Declaring them here pins one version for
-# whichever of the two is built.
+# first FetchContent declaration. cudf.cmake includes this file, and cuvs.cmake
+# includes it when cuDF is off, so both build against the same pins.
 
 # rmm commit 8c688be from 2026-11-17 (release/26.12 branch)
 set(VELOX_rmm_VERSION 26.12)
