@@ -1586,6 +1586,13 @@ Spark-specific Configuration
      - integer
      -
      - The current task's Spark partition ID. It's set by the query engine (Spark) prior to task execution.
+   * - spark.legacy_ceil_floor_saturation
+     - bool
+     - false
+     - If true, the Spark :spark:func:`ceil` and :spark:func:`floor` functions on DOUBLE input return the
+       BIGINT limits for a result outside the BIGINT range even when ``spark.ansi_enabled`` is true, instead of
+       reporting an overflow error. Set to true to match Spark 3.5 to 4.2, which saturate in both modes; the
+       overflow error matches Spark 4.3 and later.
    * - spark.legacy_coding_error_action
      - bool
      - false
