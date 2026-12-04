@@ -1248,6 +1248,15 @@ TEST_F(CastExprTest, primitiveInvalidCornerCases) {
         {"٣"},
         "Unicode characters are not supported for conversion to integer types",
         VARCHAR());
+    // Unicode white spaces are not removed.
+    testInvalidCast<std::string>(
+        "smallint",
+        {"\u2002-100\u000f"},
+        "Unicode characters are not supported for conversion to integer types",
+        VARCHAR());
+    // Only white spaces and control characters.
+    testInvalidCast<std::string>(
+        "tinyint", {"   \u000f "}, "Invalid leading character");
   }
 
   // To floating-point.
@@ -1309,6 +1318,25 @@ TEST_F(CastExprTest, primitiveValidCornerCases) {
     testCast<double, int64_t>("bigint", {12345.12}, {12345});
     testCast<double, int64_t>("bigint", {12345.67}, {12346});
     testCast<std::string, int8_t>("tinyint", {"+1"}, {1});
+    // Leading and trailing white spaces and control characters are removed.
+    testCast<std::string, int16_t>(
+        "smallint",
+        {"\u000f100",
+         "\u000f100\u000f",
+         " -100\u000f",
+         " \u000f+100",
+         "\u001f101\u000e",
+         " \u001f-102\u000f "},
+        {100, 100, -100, 100, 101, -102});
+
+    // Legacy cast accepts Unicode characters and also removes Unicode white
+    // spaces.
+    setLegacyCast(true);
+    testCast<std::string, int16_t>(
+        "smallint",
+        {"\u2002-100\u000f", "\u2002\u001f-102\u000f\u2002"},
+        {-100, -102});
+    setLegacyCast(false);
   }
 
   // To floating-point.

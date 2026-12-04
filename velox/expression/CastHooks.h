@@ -110,8 +110,16 @@ class CastHooks {
   /// removeWhiteSpaces.
   virtual Expected<double> castStringToDouble(const StringView& data) const = 0;
 
-  /// Trims all leading and trailing UTF8 whitespaces.
+  /// Returns 'view' without the leading and trailing characters that casts
+  /// from strings ignore.
   virtual StringView removeWhiteSpaces(const StringView& view) const = 0;
+
+  /// Returns 'view' without the leading and trailing characters that casts
+  /// from strings to integral types also ignore. 'view' is guaranteed to be
+  /// non-empty and has been processed by removeWhiteSpaces. If the cast policy
+  /// rejects Unicode characters, 'view' contains only ASCII characters.
+  virtual StringView removeWhiteSpacesForIntegral(
+      const StringView& view) const = 0;
 
   /// Returns the options to cast from timestamp to string.
   virtual const TimestampToStringOptions& timestampToStringOptions() const = 0;
