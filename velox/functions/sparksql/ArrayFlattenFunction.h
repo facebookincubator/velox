@@ -16,6 +16,7 @@
 #pragma once
 
 #include "velox/functions/Udf.h"
+#include "velox/functions/sparksql/SparkErrors.h"
 
 namespace facebook::velox::functions::sparksql {
 
@@ -41,11 +42,14 @@ struct ArrayFlattenFunction {
       }
     }
 
-    VELOX_USER_CHECK_LE(
-        elementCount,
-        kMaxNumberOfElements,
-        "array flatten result exceeds the max array size limit {}",
-        kMaxNumberOfElements);
+    if (elementCount > kMaxNumberOfElements) {
+      SPARK_USER_FAIL(
+          kCollectionSizeLimitExceededFunction,
+          "({} vs. {}) array flatten result exceeds the max array size limit {}",
+          elementCount,
+          kMaxNumberOfElements,
+          kMaxNumberOfElements);
+    }
 
     out.reserve(elementCount);
     for (const auto& array : arrays) {

@@ -16,6 +16,7 @@
 #pragma once
 
 #include "velox/functions/Macros.h"
+#include "velox/functions/sparksql/SparkErrors.h"
 
 namespace facebook::velox::functions::sparksql {
 
@@ -36,12 +37,15 @@ struct ArrayConcatFunction {
     for (const auto& array : arrays) {
       elementCount += array.value().size();
     }
-    VELOX_USER_CHECK_LE(
-        elementCount,
-        kMaxElements,
-        "Unsuccessful try to concat arrays with {} elements due to exceeding the array size limit {}.",
-        elementCount,
-        kMaxElements);
+    if (elementCount > kMaxElements) {
+      SPARK_USER_FAIL(
+          kCollectionSizeLimitExceededFunction,
+          "({} vs. {}) Unsuccessful try to concat arrays with {} elements due to exceeding the array size limit {}.",
+          elementCount,
+          kMaxElements,
+          elementCount,
+          kMaxElements);
+    }
     out.reserve(elementCount);
     for (const auto& array : arrays) {
       out.add_items(array.value());

@@ -13,6 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 using namespace facebook::velox::test;
@@ -57,6 +59,31 @@ TEST_F(ArrayFlattenTest, nullArray) {
       {"null", "null", "[5, null, null, 6, null, null]"});
 
   testExpression("flatten(c0)", {arrayOfArrays}, expected);
+}
+
+TEST_F(ArrayFlattenTest, sizeLimit) {
+  // Eight inner arrays that each point to the same 2^28 constant elements,
+  // so the result size of 2^31 is above Spark's limit without allocating it.
+  constexpr vector_size_t kInnerSize = 1 << 28;
+  constexpr vector_size_t kNumInner = 8;
+  auto offsets = allocateOffsets(kNumInner, pool());
+  auto sizes = allocateSizes(kNumInner, pool());
+  auto* rawSizes = sizes->asMutable<vector_size_t>();
+  std::fill(rawSizes, rawSizes + kNumInner, kInnerSize);
+  const auto inner = std::make_shared<ArrayVector>(
+      pool(),
+      ARRAY(BIGINT()),
+      nullptr,
+      kNumInner,
+      offsets,
+      sizes,
+      makeConstant<int64_t>(1, kInnerSize));
+  const auto arrayOfArrays = makeArrayVector({0}, inner);
+
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluate("flatten(c0)", makeRowVector({arrayOfArrays})),
+      spark_error_code::kCollectionSizeLimitExceededFunction,
+      "(2147483648 vs. 2147483632) array flatten result exceeds the max array size limit 2147483632");
 }
 } // namespace
 } // namespace facebook::velox::functions::sparksql::test
