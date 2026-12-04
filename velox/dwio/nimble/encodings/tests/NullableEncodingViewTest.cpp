@@ -30,10 +30,12 @@
 #include <gtest/gtest.h>
 
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
+#include "velox/dwio/nimble/encodings/EliasFanoEncoding.h"
 #include "velox/dwio/nimble/encodings/FsstEncoding.h"
 #include "velox/dwio/nimble/encodings/NullableEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
+#include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 
 namespace facebook::nimble::test {
@@ -170,6 +172,64 @@ TEST_P(NullableEncodingViewTest, readsNonNullRows) {
   EXPECT_EQ(numNonNulls, indices.size());
   EXPECT_EQ(output, (std::array<int64_t, 4>{15, 10, 12, 12}));
   EXPECT_TRUE(nullIndices.empty());
+}
+
+TEST_P(NullableEncodingViewTest, readsSignedEliasFanoNonNullValues) {
+  // Nullable stores the non-null values of an integer column with their
+  // physical type. In physical values -3 follows 7, so the non-null values
+  // ascend and Elias-Fano encodes them.
+  const std::vector<std::optional<int32_t>> rows{
+      0, std::nullopt, 5, 7, std::nullopt, -3};
+  Vector<uint32_t> nonNullValues{pool_.get()};
+  Vector<bool> isNonNull{pool_.get(), rows.size()};
+  for (size_t i{0}; i < rows.size(); ++i) {
+    isNonNull[i] = rows[i].has_value();
+    if (rows[i].has_value()) {
+      nonNullValues.push_back(static_cast<uint32_t>(*rows[i]));
+    }
+  }
+  const std::string values{
+      Encoder<EliasFanoEncoding<uint32_t>>::encode(*buffer_, nonNullValues)};
+  const std::string nulls{
+      Encoder<TrivialEncoding<bool>>::encode(*buffer_, isNonNull)};
+  const std::string encoded{NullableEncoding<int32_t>::encodeNullable(
+      static_cast<uint32_t>(rows.size()), values, nulls, *buffer_)};
+
+  Encoding::Options options;
+  options.cacheEncodingView = cacheEncodingView();
+  auto view = createEncodingView(encoded, pool_.get(), options);
+  for (uint32_t i{0}; i < rows.size(); ++i) {
+    if (!rows[i].has_value()) {
+      continue;
+    }
+    SCOPED_TRACE(i);
+    int32_t value{0};
+    view->readAt(i, &value);
+    EXPECT_EQ(value, *rows[i]);
+  }
+}
+
+TEST_P(NullableEncodingViewTest, rejectsNonNullValuesOfAnotherType) {
+  Vector<int64_t> nonNullValues{pool_.get()};
+  nonNullValues.push_back(10);
+  Vector<bool> isNonNull{pool_.get(), 2};
+  isNonNull[0] = true;
+  isNonNull[1] = false;
+  const std::string values{
+      Encoder<TrivialEncoding<int64_t>>::encode(*buffer_, nonNullValues)};
+  const std::string nulls{
+      Encoder<TrivialEncoding<bool>>::encode(*buffer_, isNonNull)};
+  // Retypes the Nullable stream as int32_t, so that its int64_t values have
+  // neither its logical nor its physical type.
+  std::string encoded{NullableEncoding<int64_t>::encodeNullable(
+      /*rowCount=*/2, values, nulls, *buffer_)};
+  encoded[EncodingPrefix::kDataTypeOffset] = static_cast<char>(DataType::Int32);
+
+  Encoding::Options options;
+  options.cacheEncodingView = cacheEncodingView();
+  NIMBLE_ASSERT_FILE_THROW(
+      createEncodingView(encoded, pool_.get(), options),
+      "Nullable values must have the logical or physical type of the column");
 }
 
 TEST_P(NullableEncodingViewTest, readsNullRows) {
