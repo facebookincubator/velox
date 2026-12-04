@@ -22,6 +22,7 @@
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/exec/MaterializedPartitionedOutput.h"
+#include "velox/exec/MemoryReclaimer.h"
 #include "velox/exec/Task.h"
 
 namespace facebook::velox::exec {
@@ -105,7 +106,10 @@ void MaterializedOutputBufferManager::initializeTask(
           kind == velox::core::PartitionedOutputNode::Kind::kBroadcast,
       "Unsupported materialized output kind: {}",
       kind);
-  auto sinkPool = task->pool()->addLeafChild("materialized-output");
+  // Drivers allocate row groups from this pool. Its reclaimer suspends the
+  // driver while the pool waits for the arbitrator to grow it.
+  auto sinkPool = task->pool()->addLeafChild(
+      "materialized-output", true, exec::MemoryReclaimer::create());
   auto sink = sinkFactory_(transportOptions, task->taskId(), sinkPool.get());
   VELOX_CHECK_NOT_NULL(sink, "Exchange sink factory returned null");
   auto taskBuffer = std::make_shared<MaterializedOutputBuffer>(
