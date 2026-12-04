@@ -366,7 +366,8 @@ HiveConnectorTestBase::makeHiveInsertTableHandle(
     const bool writeEmptyFile,
     const std::unordered_map<std::string, std::string>& storageParameters,
     connector::hive::HiveConfig::InsertExistingPartitionsBehavior
-        insertExistingPartitionsBehavior) {
+        insertExistingPartitionsBehavior,
+    const bool inputSortedOnPartitionAndBucketKeys) {
   std::vector<std::shared_ptr<const connector::hive::HiveColumnHandle>>
       columnHandles;
   std::vector<std::string> bucketedBy;
@@ -425,7 +426,8 @@ HiveConnectorTestBase::makeHiveInsertTableHandle(
       serdeParameters,
       writeEmptyFile,
       std::make_shared<const connector::hive::HiveInsertFileNameGenerator>(),
-      storageParameters);
+      storageParameters,
+      inputSortedOnPartitionAndBucketKeys);
 }
 
 std::shared_ptr<connector::hive::HiveColumnHandle>

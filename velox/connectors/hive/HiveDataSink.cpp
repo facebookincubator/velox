@@ -210,7 +210,8 @@ HiveDataSink::HiveDataSink(
           connectorQueryCtx->spillConfig(),
           getFinishTimeSliceLimitMsFromHiveConfig(
               hiveConfig,
-              connectorQueryCtx->sessionProperties())),
+              connectorQueryCtx->sessionProperties()),
+          insertTableHandle->inputSortedOnPartitionAndBucketKeys()),
       insertTableHandle_(std::move(insertTableHandle)),
       hiveConfig_(hiveConfig),
       updateMode_(getUpdateMode()),
