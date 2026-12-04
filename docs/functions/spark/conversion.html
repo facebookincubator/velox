@@ -11,6 +11,7 @@
     <script src="../../_static/documentation_options.js?v=5929fcd5"></script>
     <script src="../../_static/doctools.js?v=9a2dae69"></script>
     <script src="../../_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script async="async" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
     <link rel="index" title="Index" href="../../genindex.html" />
     <link rel="search" title="Search" href="../../search.html" />
     <link rel="next" title="URL Functions" href="url.html" />
@@ -290,7 +291,26 @@ or returns NULL when ANSI mode is disabled.</p>
 <section id="cast-to-string">
 <h2>Cast to String<a class="headerlink" href="#cast-to-string" title="Link to this heading">¶</a></h2>
 <section id="id3">
-<h3>From DECIMAL<a class="headerlink" href="#id3" title="Link to this heading">¶</a></h3>
+<h3>From floating-point types<a class="headerlink" href="#id3" title="Link to this heading">¶</a></h3>
+<p>Casting a finite non-zero REAL or DOUBLE to STRING returns plain notation if the absolute value is at least
+<span class="math notranslate nohighlight">\(10^{-3}\)</span> and less than <span class="math notranslate nohighlight">\(10^7\)</span>, and computerized scientific notation otherwise. The result is the closest
+decimal to the input value among those with the fewest digits that round-trip to it. If one digit is enough, the result
+is the closest two-digit decimal instead, e.g. ‘4.9E-324’ rather than ‘5.0E-324’ for the smallest positive DOUBLE. On
+Java 18 and earlier, Spark returns different digits for some values, mostly large ones, e.g. ‘3.0000001E10’ for REAL
+3.0E10 and ‘9.999999999999999E22’ for DOUBLE 1.0E23. Positive and negative zero return ‘0.0’ and ‘-0.0’. Positive and
+negative infinity return ‘Infinity’ and ‘-Infinity’, and NaN returns ‘NaN’.</p>
+<p>Valid examples</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="mf">12345.0</span><span class="n">D</span> <span class="k">as</span> <span class="n">string</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'12345.0'</span>
+<span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="mf">1.0E-5</span> <span class="k">as</span> <span class="n">string</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'1.0E-5'</span>
+<span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="mf">1.0E23</span> <span class="k">as</span> <span class="n">string</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'1.0E23'</span>
+<span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="n">cast</span><span class="p">(</span><span class="mi">1032205760</span> <span class="k">as</span> <span class="nb">float</span><span class="p">)</span> <span class="k">as</span> <span class="n">string</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'1.03220576E9'</span>
+<span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="o">-</span><span class="mf">0.0</span><span class="n">D</span> <span class="k">as</span> <span class="n">string</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'-0.0'</span>
+<span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="n">cast</span><span class="p">(</span><span class="s1">'NaN'</span> <span class="k">as</span> <span class="n">double</span><span class="p">)</span> <span class="k">as</span> <span class="n">string</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'NaN'</span>
+</pre></div>
+</div>
+</section>
+<section id="id4">
+<h3>From DECIMAL<a class="headerlink" href="#id4" title="Link to this heading">¶</a></h3>
 <p><em>(ANSI compliant)</em></p>
 <p>Casting a DECIMAL to STRING returns a plain decimal value.
 The scale is preserved and trailing zeros are kept for normal (non-scientific) form.
@@ -311,8 +331,8 @@ When the absolute value is less than:math:<cite>10^{-6}</cite>, the result is fo
 </pre></div>
 </div>
 </section>
-<section id="id4">
-<h3>From TIMESTAMP<a class="headerlink" href="#id4" title="Link to this heading">¶</a></h3>
+<section id="id5">
+<h3>From TIMESTAMP<a class="headerlink" href="#id5" title="Link to this heading">¶</a></h3>
 <p>Casting a timestamp to a string returns ISO 8601 format with space as separator between date and time,
 and the year part is padded with zeros to 4 characters.
 The conversion precision is microsecond, and trailing zeros are not appended.
@@ -348,8 +368,8 @@ When the year exceeds 9999, a positive sign is added.</p>
 </section>
 <section id="cast-to-date">
 <h2>Cast to Date<a class="headerlink" href="#cast-to-date" title="Link to this heading">¶</a></h2>
-<section id="id5">
-<h3>From strings<a class="headerlink" href="#id5" title="Link to this heading">¶</a></h3>
+<section id="id6">
+<h3>From strings<a class="headerlink" href="#id6" title="Link to this heading">¶</a></h3>
 <p><em>(ANSI compliant)</em></p>
 <p>All Spark supported patterns are allowed:</p>
 <blockquote>
@@ -389,8 +409,8 @@ When ANSI mode is disabled, casting from invalid input values returns NULL.</p>
 </pre></div>
 </div>
 </section>
-<section id="id6">
-<h3>From TIMESTAMP_UTC<a class="headerlink" href="#id6" title="Link to this heading">¶</a></h3>
+<section id="id7">
+<h3>From TIMESTAMP_UTC<a class="headerlink" href="#id7" title="Link to this heading">¶</a></h3>
 <p><em>(ANSI compliant)</em></p>
 <p>Casting a timestamp_utc to date extracts the date from the stored timestamp
 fields without applying the session timezone.</p>
@@ -413,8 +433,8 @@ fields without applying the session timezone.</p>
 <p class="admonition-title">Note</p>
 <p>The TIME type was introduced in Apache Spark 4.1.0.</p>
 </div>
-<section id="id7">
-<h3>From strings<a class="headerlink" href="#id7" title="Link to this heading">¶</a></h3>
+<section id="id8">
+<h3>From strings<a class="headerlink" href="#id8" title="Link to this heading">¶</a></h3>
 <p><em>(ANSI compliant)</em></p>
 <p>Supported format is <code class="docutils literal notranslate"><span class="pre">H:m[:s[.SSSSSS]]</span></code> where:</p>
 <blockquote>
@@ -455,8 +475,8 @@ stored as microseconds since midnight (0 to 86,399,999,999).</p>
 </section>
 <section id="cast-to-decimal">
 <h2>Cast to Decimal<a class="headerlink" href="#cast-to-decimal" title="Link to this heading">¶</a></h2>
-<section id="id8">
-<h3>From varchar<a class="headerlink" href="#id8" title="Link to this heading">¶</a></h3>
+<section id="id9">
+<h3>From varchar<a class="headerlink" href="#id9" title="Link to this heading">¶</a></h3>
 <p><em>(ANSI compliant)</em></p>
 <p>Casting varchar to a decimal of given precision and scale is allowed.
 The behavior is similar with Presto except Spark allows leading and trailing white-spaces in input varchars.</p>
@@ -481,8 +501,8 @@ return NULL.</p>
 </pre></div>
 </div>
 </section>
-<section id="id9">
-<h3>From integral types<a class="headerlink" href="#id9" title="Link to this heading">¶</a></h3>
+<section id="id10">
+<h3>From integral types<a class="headerlink" href="#id10" title="Link to this heading">¶</a></h3>
 <p><em>(ANSI compliant)</em></p>
 <p>Casting an integral value to a decimal of given precision and scale is allowed.
 Supported types are tinyint, smallint, integer and bigint.</p>
@@ -523,8 +543,8 @@ and scale throws an error. Otherwise, such casts return NULL.</p>
 </pre></div>
 </div>
 </section>
-<section id="id10">
-<h3>From floating-point types<a class="headerlink" href="#id10" title="Link to this heading">¶</a></h3>
+<section id="id11">
+<h3>From floating-point types<a class="headerlink" href="#id11" title="Link to this heading">¶</a></h3>
 <p><em>(ANSI compliant)</em></p>
 <p>Casting a floating-point value to a decimal of given precision and scale is
 allowed. Supported types are real and double.</p>
@@ -580,8 +600,8 @@ precision and scale.</p>
 </section>
 <section id="cast-to-varbinary">
 <h2>Cast to Varbinary<a class="headerlink" href="#cast-to-varbinary" title="Link to this heading">¶</a></h2>
-<section id="id11">
-<h3>From integral types<a class="headerlink" href="#id11" title="Link to this heading">¶</a></h3>
+<section id="id12">
+<h3>From integral types<a class="headerlink" href="#id12" title="Link to this heading">¶</a></h3>
 <p>Casting integral value to varbinary type is allowed.
 Bytes of input value are converted into an array of bytes in little-endian order.
 Supported types are tinyint, smallint, integer and bigint.</p>
@@ -596,8 +616,8 @@ Supported types are tinyint, smallint, integer and bigint.</p>
 </section>
 <section id="cast-to-timestamp">
 <h2>Cast to Timestamp<a class="headerlink" href="#cast-to-timestamp" title="Link to this heading">¶</a></h2>
-<section id="id12">
-<h3>From integral types<a class="headerlink" href="#id12" title="Link to this heading">¶</a></h3>
+<section id="id13">
+<h3>From integral types<a class="headerlink" href="#id13" title="Link to this heading">¶</a></h3>
 <p>Casting integral value to timestamp type is allowed.
 The input value is treated as the number of seconds since the epoch (1970-01-01 00:00:00 UTC).
 Supported types are tinyint, smallint, integer and bigint.</p>
@@ -609,8 +629,8 @@ Supported types are tinyint, smallint, integer and bigint.</p>
 </pre></div>
 </div>
 </section>
-<section id="id13">
-<h3>From floating-point types<a class="headerlink" href="#id13" title="Link to this heading">¶</a></h3>
+<section id="id14">
+<h3>From floating-point types<a class="headerlink" href="#id14" title="Link to this heading">¶</a></h3>
 <p><em>(ANSI compliant)</em></p>
 <p>Casting from floating-point input to timestamp type is allowed.
 The input value is treated as the number of seconds since the epoch
@@ -646,8 +666,8 @@ error</p></li>
 </pre></div>
 </div>
 </section>
-<section id="id14">
-<h3>From strings<a class="headerlink" href="#id14" title="Link to this heading">¶</a></h3>
+<section id="id15">
+<h3>From strings<a class="headerlink" href="#id15" title="Link to this heading">¶</a></h3>
 <p><em>(ANSI compliant)</em></p>
 <p>Casting from strings to timestamp uses Spark-compatible timestamp parsing.
 The parser accepts date-only values, both <code class="docutils literal notranslate"><span class="pre">'</span> <span class="pre">'</span></code> and <code class="docutils literal notranslate"><span class="pre">'T'</span></code> as date-time
@@ -674,8 +694,8 @@ an error when ANSI mode is enabled.</p>
 </pre></div>
 </div>
 </section>
-<section id="id15">
-<h3>From boolean<a class="headerlink" href="#id15" title="Link to this heading">¶</a></h3>
+<section id="id16">
+<h3>From boolean<a class="headerlink" href="#id16" title="Link to this heading">¶</a></h3>
 <p>Casting from boolean to timestamp is supported.</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">true</span></code> - cast to <strong>1970-01-01 00:00:00.000001</strong></p></li>
@@ -687,8 +707,8 @@ an error when ANSI mode is enabled.</p>
 </pre></div>
 </div>
 </section>
-<section id="id16">
-<h3>From TIMESTAMP_UTC<a class="headerlink" href="#id16" title="Link to this heading">¶</a></h3>
+<section id="id17">
+<h3>From TIMESTAMP_UTC<a class="headerlink" href="#id17" title="Link to this heading">¶</a></h3>
 <p>Casting a TIMESTAMP_UTC to TIMESTAMP interprets the stored timestamp as a local
 timestamp in the session timezone and returns the corresponding UTC epoch. When
 the local timestamp falls in a DST spring-forward gap, Spark adjusts to the
@@ -703,8 +723,8 @@ post-transition timestamp instead of throwing.</p>
 </section>
 <section id="cast-to-timestamp-utc">
 <h2>Cast to TIMESTAMP UTC<a class="headerlink" href="#cast-to-timestamp-utc" title="Link to this heading">¶</a></h2>
-<section id="id17">
-<h3>From TIMESTAMP<a class="headerlink" href="#id17" title="Link to this heading">¶</a></h3>
+<section id="id18">
+<h3>From TIMESTAMP<a class="headerlink" href="#id18" title="Link to this heading">¶</a></h3>
 <p>Casting a TIMESTAMP to TIMESTAMP_UTC applies the session timezone offset so
 that the local timestamp is preserved. The stored epoch in TIMESTAMP_UTC
 represents the same timestamp fields as the local timestamp, treated as a UTC
@@ -716,8 +736,8 @@ epoch. When no session timezone is configured the cast is an identity operation.
 </pre></div>
 </div>
 </section>
-<section id="id18">
-<h3>From VARCHAR<a class="headerlink" href="#id18" title="Link to this heading">¶</a></h3>
+<section id="id19">
+<h3>From VARCHAR<a class="headerlink" href="#id19" title="Link to this heading">¶</a></h3>
 <p>Casting a string to timestamp_utc parses the input as a local timestamp,
 not subject to session timezone adjustment.
 Any timezone suffix in the string is accepted but ignored — only the
@@ -788,43 +808,44 @@ timestamp_utc (regardless of ANSI mode); <code class="docutils literal notransla
 </ul>
 </li>
 <li><a class="reference internal" href="#cast-to-string">Cast to String</a><ul>
-<li><a class="reference internal" href="#id3">From DECIMAL</a></li>
-<li><a class="reference internal" href="#id4">From TIMESTAMP</a></li>
+<li><a class="reference internal" href="#id3">From floating-point types</a></li>
+<li><a class="reference internal" href="#id4">From DECIMAL</a></li>
+<li><a class="reference internal" href="#id5">From TIMESTAMP</a></li>
 <li><a class="reference internal" href="#from-timestamp-utc">From TIMESTAMP_UTC</a></li>
 </ul>
 </li>
 <li><a class="reference internal" href="#cast-to-date">Cast to Date</a><ul>
-<li><a class="reference internal" href="#id5">From strings</a></li>
-<li><a class="reference internal" href="#id6">From TIMESTAMP_UTC</a></li>
+<li><a class="reference internal" href="#id6">From strings</a></li>
+<li><a class="reference internal" href="#id7">From TIMESTAMP_UTC</a></li>
 </ul>
 </li>
 <li><a class="reference internal" href="#cast-to-time">Cast to Time</a><ul>
-<li><a class="reference internal" href="#id7">From strings</a></li>
+<li><a class="reference internal" href="#id8">From strings</a></li>
 </ul>
 </li>
 <li><a class="reference internal" href="#cast-to-decimal">Cast to Decimal</a><ul>
-<li><a class="reference internal" href="#id8">From varchar</a></li>
-<li><a class="reference internal" href="#id9">From integral types</a></li>
+<li><a class="reference internal" href="#id9">From varchar</a></li>
+<li><a class="reference internal" href="#id10">From integral types</a></li>
 <li><a class="reference internal" href="#from-decimal-types">From decimal types</a></li>
-<li><a class="reference internal" href="#id10">From floating-point types</a></li>
+<li><a class="reference internal" href="#id11">From floating-point types</a></li>
 <li><a class="reference internal" href="#from-boolean">From boolean</a></li>
 </ul>
 </li>
 <li><a class="reference internal" href="#cast-to-varbinary">Cast to Varbinary</a><ul>
-<li><a class="reference internal" href="#id11">From integral types</a></li>
+<li><a class="reference internal" href="#id12">From integral types</a></li>
 </ul>
 </li>
 <li><a class="reference internal" href="#cast-to-timestamp">Cast to Timestamp</a><ul>
-<li><a class="reference internal" href="#id12">From integral types</a></li>
-<li><a class="reference internal" href="#id13">From floating-point types</a></li>
-<li><a class="reference internal" href="#id14">From strings</a></li>
-<li><a class="reference internal" href="#id15">From boolean</a></li>
-<li><a class="reference internal" href="#id16">From TIMESTAMP_UTC</a></li>
+<li><a class="reference internal" href="#id13">From integral types</a></li>
+<li><a class="reference internal" href="#id14">From floating-point types</a></li>
+<li><a class="reference internal" href="#id15">From strings</a></li>
+<li><a class="reference internal" href="#id16">From boolean</a></li>
+<li><a class="reference internal" href="#id17">From TIMESTAMP_UTC</a></li>
 </ul>
 </li>
 <li><a class="reference internal" href="#cast-to-timestamp-utc">Cast to TIMESTAMP UTC</a><ul>
-<li><a class="reference internal" href="#id17">From TIMESTAMP</a></li>
-<li><a class="reference internal" href="#id18">From VARCHAR</a></li>
+<li><a class="reference internal" href="#id18">From TIMESTAMP</a></li>
+<li><a class="reference internal" href="#id19">From VARCHAR</a></li>
 <li><a class="reference internal" href="#from-date">From DATE</a></li>
 </ul>
 </li>

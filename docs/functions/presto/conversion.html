@@ -792,6 +792,10 @@ This deviates from Presto, which rejects them.</p>
 <h3>From Floating-Point Types<a class="headerlink" href="#id5" title="Link to this heading">¶</a></h3>
 <p>By default, casting a real or double to string returns standard notation if the magnitude of input value is greater than
 or equal to 10 <sup>-3</sup> but less than 10 <sup>7</sup>, and returns scientific notation otherwise.</p>
+<p>The result is the closest decimal to the input value among those with the fewest digits that round-trip to it. If one
+digit is enough, the result is the closest two-digit decimal instead, e.g. ‘4.9E-324’ rather than ‘5.0E-324’ for the
+smallest positive double. Double.toString and Float.toString of Java 18 and earlier return different digits for some
+values, mostly large ones, e.g. ‘3.0000001E10’ for real 3.0E10 and ‘9.999999999999999E22’ for double 1.0E23.</p>
 <p>Positive zero returns ‘0.0’ and negative zero returns ‘-0.0’. Positive infinity returns ‘Infinity’ and negative infinity
 returns ‘-Infinity’. Positive and negative NaN returns ‘NaN’.</p>
 <p>If legacy_cast configuration property is true, the result is standard notation for all input value.</p>
@@ -801,6 +805,8 @@ returns ‘-Infinity’. Positive and negative NaN returns ‘NaN’.</p>
 <span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="n">double</span> <span class="s1">'12345.0'</span> <span class="k">as</span> <span class="n">varchar</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'12345.0'</span>
 <span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="n">double</span> <span class="s1">'-0.001'</span> <span class="k">as</span> <span class="n">varchar</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'-0.001'</span>
 <span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="n">double</span> <span class="s1">'-0.00012'</span> <span class="k">as</span> <span class="n">varchar</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'-1.2E-4'</span>
+<span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="n">double</span> <span class="s1">'0.00001'</span> <span class="k">as</span> <span class="n">varchar</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'1.0E-5'</span>
+<span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="n">double</span> <span class="s1">'1.0E23'</span> <span class="k">as</span> <span class="n">varchar</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'1.0E23'</span>
 <span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="n">double</span> <span class="s1">'0.0'</span> <span class="k">as</span> <span class="n">varchar</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'0.0'</span>
 <span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="n">double</span> <span class="s1">'-0.0'</span> <span class="k">as</span> <span class="n">varchar</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'-0.0'</span>
 <span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="n">infinity</span><span class="p">()</span> <span class="k">as</span> <span class="n">varchar</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'Infinity'</span>
@@ -813,6 +819,7 @@ returns ‘-Infinity’. Positive and negative NaN returns ‘NaN’.</p>
 <span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="n">real</span> <span class="s1">'12345.0'</span> <span class="k">as</span> <span class="n">varchar</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'12345.0'</span>
 <span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="n">real</span> <span class="s1">'-0.001'</span> <span class="k">as</span> <span class="n">varchar</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'-0.001'</span>
 <span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="n">real</span> <span class="s1">'-0.00012'</span> <span class="k">as</span> <span class="n">varchar</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'-1.2E-4'</span>
+<span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="n">real</span> <span class="s1">'1032205760.0'</span> <span class="k">as</span> <span class="n">varchar</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'1.03220576E9'</span>
 <span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="n">real</span> <span class="s1">'0.0'</span> <span class="k">as</span> <span class="n">varchar</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'0.0'</span>
 <span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="n">real</span> <span class="s1">'-0.0'</span> <span class="k">as</span> <span class="n">varchar</span><span class="p">);</span> <span class="o">--</span> <span class="s1">'-0.0'</span>
 </pre></div>
