@@ -231,7 +231,7 @@ class StreamDataParser {
 
   /// Returns true when this batch must be deserialized independently: for
   /// native Hybrid FlatMap layout, for Row/FlatMap null streams with real
-  /// nulls, or for ArrayWithOffsets and SlidingWindowMap streams. Always false
+  /// nulls, or for ArrayWithOffsets and MapWithOffsets streams. Always false
   /// for versions without a flags byte. Only valid after initialize().
   bool requiredBarrier() const {
     return requiredBarrier_;

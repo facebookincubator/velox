@@ -263,7 +263,7 @@ class RowVector : public BaseVector {
   /// any unloaded lazy.
   ///
   /// This is used for example in writing Nimble ArrayWithOffsets and
-  /// SlidingWindowMap.
+  /// MapWithOffsets.
   static VectorPtr pushDictionaryToRowVectorLeaves(const VectorPtr& input);
 
   VectorPtr& rawVectorForBatchReader() {

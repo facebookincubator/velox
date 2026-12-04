@@ -76,8 +76,8 @@ void addLabels(
       addLabels(map.values(), labelIndex, "", labels, offsetToLabel);
       break;
     }
-    case Kind::SlidingWindowMap: {
-      const auto& map = node->asSlidingWindowMap();
+    case Kind::MapWithOffsets: {
+      const auto& map = node->asMapWithOffsets();
       const auto offsetsOffset = map.offsetsDescriptor().offset();
       const auto lengthsOffset = map.lengthsDescriptor().offset();
       NIMBLE_DCHECK_LT(labelIndex, labels.size(), "Unexpected label index.");
@@ -230,8 +230,8 @@ StreamLabels::StreamLabels(const std::shared_ptr<const Type>& root) {
                 maxOffset, type.asMap().lengthsDescriptor().offset());
             break;
           }
-          case Kind::SlidingWindowMap: {
-            const auto& map = type.asSlidingWindowMap();
+          case Kind::MapWithOffsets: {
+            const auto& map = type.asMapWithOffsets();
             maxOffset =
                 std::max<size_t>(maxOffset, map.offsetsDescriptor().offset());
             maxOffset =

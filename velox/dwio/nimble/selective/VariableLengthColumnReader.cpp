@@ -1549,7 +1549,7 @@ DeduplicatedMapColumnReader::DeduplicatedMapColumnReader(
 
   const auto extractionType = scanSpec.extractionType();
   const bool hasDeltaUpdate = scanSpec.deltaUpdate() != nullptr;
-  auto& mapSchemaType = params.nimbleType()->asSlidingWindowMap();
+  auto& mapSchemaType = params.nimbleType()->asMapWithOffsets();
   // Skip creating child readers that extraction pushdown doesn't need.
   // This avoids registering their streams and reduces IO.
   if (needsKeyReader(extractionType, hasDeltaUpdate)) {

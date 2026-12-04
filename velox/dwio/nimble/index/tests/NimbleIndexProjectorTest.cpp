@@ -5098,7 +5098,7 @@ TEST_P(NimbleIndexProjectorTest, projectedTabletNullFlatMapsDeserialize) {
 
 TEST_P(NimbleIndexProjectorTest, projectedDedupStreamsDeserialize) {
   // A column in dictionaryArrayColumns stores its arrays as ArrayWithOffsets,
-  // and one in deduplicatedMapColumns stores its maps as SlidingWindowMap.
+  // and one in deduplicatedMapColumns stores its maps as MapWithOffsets.
   // Both keep one copy of a run of equal values: a per-row offsets stream
   // points into the lengths of the distinct values. Every value below repeats
   // in the next row, and features holds such arrays under its flat-map keys.
@@ -5169,7 +5169,7 @@ TEST_P(NimbleIndexProjectorTest, projectedDedupStreamsDeserialize) {
   auto projector = createProjector(subfields);
   const auto& projectedRow = projector->projectedNimbleType()->asRow();
   ASSERT_EQ(projectedRow.childAt(0)->kind(), Kind::ArrayWithOffsets);
-  ASSERT_EQ(projectedRow.childAt(1)->kind(), Kind::SlidingWindowMap);
+  ASSERT_EQ(projectedRow.childAt(1)->kind(), Kind::MapWithOffsets);
   ASSERT_EQ(
       projectedRow.childAt(2)->asFlatMap().childAt(0)->kind(),
       Kind::ArrayWithOffsets);

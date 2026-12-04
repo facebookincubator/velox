@@ -3204,7 +3204,7 @@ TEST_F(ProjectorTest, projectTypeRenamesEveryNestedContainerKind) {
   map->setChildren(
       builder.createScalarTypeBuilder(ScalarKind::Int32), makeNestedRow());
   map->setAttributes({{"container", "map"}});
-  auto slidingMap = builder.createSlidingWindowMapTypeBuilder();
+  auto slidingMap = builder.createMapWithOffsetsTypeBuilder();
   slidingMap->setChildren(
       builder.createScalarTypeBuilder(ScalarKind::Int32), makeNestedRow());
   slidingMap->setAttributes({{"container", "sliding_map"}});
@@ -3241,7 +3241,7 @@ TEST_F(ProjectorTest, projectTypeRenamesEveryNestedContainerKind) {
   EXPECT_EQ(
       projected.childAt(1)->asMap().values()->asRow().nameAt(0), "new_value");
   EXPECT_EQ(
-      projected.childAt(2)->asSlidingWindowMap().values()->asRow().nameAt(0),
+      projected.childAt(2)->asMapWithOffsets().values()->asRow().nameAt(0),
       "new_value");
 }
 

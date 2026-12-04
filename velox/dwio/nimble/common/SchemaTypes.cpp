@@ -58,7 +58,7 @@ std::string toString(Kind kind) {
     CASE(ArrayWithOffsets);
     CASE(Map);
     CASE(FlatMap);
-    CASE(SlidingWindowMap);
+    CASE(MapWithOffsets);
     CASE(HybridFlatMap);
     CASE(SlidingWindowArray);
 #undef CASE

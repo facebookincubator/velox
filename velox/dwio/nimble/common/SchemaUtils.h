@@ -77,11 +77,11 @@ const TypeBuilder& resolveValueStreamSubfield(
 
 /// Encoding types for top-level columns extracted from a nimble file schema.
 /// Records which columns use encoding-specific types (ArrayWithOffsets,
-/// SlidingWindowArray, SlidingWindowMap, FlatMap), enabling the Serializer
+/// SlidingWindowArray, MapWithOffsets, FlatMap), enabling the Serializer
 /// to produce output consistent with the file's encoding. A FlatMap column
 /// that is also in dictionaryArrayColumns, slidingWindowArrayColumns or
 /// deduplicatedMapColumns holds ArrayWithOffsets, SlidingWindowArray or
-/// SlidingWindowMap values under every key.
+/// MapWithOffsets values under every key.
 struct ColumnEncodings {
   folly::F14FastSet<std::string> dictionaryArrayColumns;
   /// Array columns, or FlatMap columns of arrays, written with
@@ -116,7 +116,7 @@ using ProjectedHybridFlatMaps =
 /// - Deep projection: "struct.nested_struct.field", "map[\"key\"].field", etc.
 ///
 /// When columnEncodings is provided, creates encoding-specific nimble types
-/// (ArrayWithOffsets, SlidingWindowArray, SlidingWindowMap, FlatMap) to match
+/// (ArrayWithOffsets, SlidingWindowArray, MapWithOffsets, FlatMap) to match
 /// data serialized with these encodings. When empty (default), uses plain
 /// nimble types. Projected Hybrid FlatMap nodes read their groups with `pool`,
 /// which they require (SchemaReader::getSchema()).
@@ -133,7 +133,7 @@ struct NimbleTypeProjection {
   std::vector<uint32_t> streamOffsets;
   /// Marks streams whose presence requires retaining the input decode barrier.
   /// This includes Row/FlatMap null streams, Hybrid FlatMap group key streams,
-  /// the offsets and lengths streams of ArrayWithOffsets and SlidingWindowMap,
+  /// the offsets and lengths streams of ArrayWithOffsets and MapWithOffsets,
   /// whose offsets index the distinct values of their own stripe, and those of
   /// SlidingWindowArray, whose offsets are positions in the elements of their
   /// own stripe.

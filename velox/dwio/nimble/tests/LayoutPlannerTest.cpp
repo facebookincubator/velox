@@ -94,8 +94,8 @@ void addNamedTypes(
           map.values(), folly::to<std::string>(prefix, "m.v:"), result);
       break;
     }
-    case nimble::Kind::SlidingWindowMap: {
-      auto& map = node.asSlidingWindowMap();
+    case nimble::Kind::MapWithOffsets: {
+      auto& map = node.asMapWithOffsets();
       result.emplace_back(map.offsetsDescriptor().offset(), prefix + "sm.o");
       result.emplace_back(map.lengthsDescriptor().offset(), prefix + "sm.l");
       addNamedTypes(

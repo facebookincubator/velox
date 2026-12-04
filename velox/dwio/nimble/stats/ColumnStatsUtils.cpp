@@ -115,15 +115,14 @@ void aggregateStats(
       }
       break;
     }
-    case Kind::SlidingWindowMap: {
-      const auto& slidingWindowMap = builder.asSlidingWindowMap();
-      offset = slidingWindowMap.lengthsDescriptor().offset();
+    case Kind::MapWithOffsets: {
+      const auto& mapWithOffsets = builder.asMapWithOffsets();
+      offset = mapWithOffsets.lengthsDescriptor().offset();
       columnStats[offset.value()].dedupedLogicalSize =
           columnStats[offset.value()].nullCount * kNullSize;
-      updateStats(
-          slidingWindowMap.offsetsDescriptor().offset(), offset.value());
-      aggregateStats(slidingWindowMap.keys(), columnStats, offset);
-      aggregateStats(slidingWindowMap.values(), columnStats, offset);
+      updateStats(mapWithOffsets.offsetsDescriptor().offset(), offset.value());
+      aggregateStats(mapWithOffsets.keys(), columnStats, offset);
+      aggregateStats(mapWithOffsets.values(), columnStats, offset);
       break;
     }
     case Kind::Scalar: {

@@ -1016,9 +1016,9 @@ void configureDictionary(
       configureDictionary(
           typeBuilder.asMap().values(), std::move(config), schemaBuilder);
       return;
-    case Kind::SlidingWindowMap:
+    case Kind::MapWithOffsets:
       configureDictionary(
-          typeBuilder.asSlidingWindowMap().values(),
+          typeBuilder.asMapWithOffsets().values(),
           std::move(config),
           schemaBuilder);
       return;
@@ -1853,20 +1853,20 @@ void initializeEncodingLayouts(
 
         break;
       }
-      case Kind::SlidingWindowMap: {
+      case Kind::MapWithOffsets: {
         NIMBLE_CHECK_EQ(
             encodingLayoutTree.schemaKind(),
-            Kind::SlidingWindowMap,
-            "Incompatible encoding layout node. Expecting SlidingWindowMap node.");
-        auto& mapBuilder = typeBuilder.asSlidingWindowMap();
+            Kind::MapWithOffsets,
+            "Incompatible encoding layout node. Expecting MapWithOffsets node.");
+        auto& mapBuilder = typeBuilder.asMapWithOffsets();
         SET_STREAM_CONTEXT(
-            mapBuilder, offsetsDescriptor, SlidingWindowMap::OffsetsStream);
+            mapBuilder, offsetsDescriptor, MapWithOffsets::OffsetsStream);
         SET_STREAM_CONTEXT(
-            mapBuilder, lengthsDescriptor, SlidingWindowMap::LengthsStream);
+            mapBuilder, lengthsDescriptor, MapWithOffsets::LengthsStream);
         if (encodingLayoutTree.childrenCount() > 0) {
           NIMBLE_CHECK(
               encodingLayoutTree.childrenCount() == 2,
-              "Invalid encoding layout tree. SlidingWindowMap node should have exactly two children.");
+              "Invalid encoding layout tree. MapWithOffsets node should have exactly two children.");
           initializeEncodingLayouts(
               mapBuilder.keys(), encodingLayoutTree.child(0));
           initializeEncodingLayouts(

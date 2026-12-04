@@ -60,7 +60,7 @@ class RowTypeBuilder;
 class FlatMapTypeBuilder;
 class HybridFlatMapTypeBuilder;
 class ArrayWithOffsetsTypeBuilder;
-class SlidingWindowMapTypeBuilder;
+class MapWithOffsetsTypeBuilder;
 class SlidingWindowArrayTypeBuilder;
 
 class StreamContext {
@@ -144,7 +144,7 @@ class TypeBuilder {
   TimestampMicroNanoTypeBuilder& asTimestampMicroNano();
   ArrayTypeBuilder& asArray();
   MapTypeBuilder& asMap();
-  SlidingWindowMapTypeBuilder& asSlidingWindowMap();
+  MapWithOffsetsTypeBuilder& asMapWithOffsets();
   RowTypeBuilder& asRow();
   FlatMapTypeBuilder& asFlatMap();
   HybridFlatMapTypeBuilder& asHybridFlatMap();
@@ -154,7 +154,7 @@ class TypeBuilder {
   const TimestampMicroNanoTypeBuilder& asTimestampMicroNano() const;
   const ArrayTypeBuilder& asArray() const;
   const MapTypeBuilder& asMap() const;
-  const SlidingWindowMapTypeBuilder& asSlidingWindowMap() const;
+  const MapWithOffsetsTypeBuilder& asMapWithOffsets() const;
   const RowTypeBuilder& asRow() const;
   const FlatMapTypeBuilder& asFlatMap() const;
   const HybridFlatMapTypeBuilder& asHybridFlatMap() const;
@@ -243,7 +243,7 @@ class MapTypeBuilder : public LengthsTypeBuilder {
   friend class SchemaBuilder;
 };
 
-class SlidingWindowMapTypeBuilder : public TypeBuilder {
+class MapWithOffsetsTypeBuilder : public TypeBuilder {
  public:
   const StreamDescriptorBuilder& offsetsDescriptor() const;
   const StreamDescriptorBuilder& lengthsDescriptor() const;
@@ -255,7 +255,7 @@ class SlidingWindowMapTypeBuilder : public TypeBuilder {
       std::shared_ptr<TypeBuilder> values);
 
  private:
-  explicit SlidingWindowMapTypeBuilder(SchemaBuilder& schemaBuilder);
+  explicit MapWithOffsetsTypeBuilder(SchemaBuilder& schemaBuilder);
 
   StreamDescriptorBuilder offsetsDescriptor_;
   StreamDescriptorBuilder lengthsDescriptor_;
@@ -522,9 +522,8 @@ class SchemaBuilder {
   // Create a map builder.
   std::shared_ptr<MapTypeBuilder> createMapTypeBuilder();
 
-  // Create a slidingwindowmap builder.
-  std::shared_ptr<SlidingWindowMapTypeBuilder>
-  createSlidingWindowMapTypeBuilder();
+  // Create a map with offsets builder.
+  std::shared_ptr<MapWithOffsetsTypeBuilder> createMapWithOffsetsTypeBuilder();
 
   /// Creates a sliding window array builder.
   std::shared_ptr<SlidingWindowArrayTypeBuilder>
@@ -620,7 +619,7 @@ class SchemaBuilder {
   friend class MapTypeBuilder;
   friend class FlatMapTypeBuilder;
   friend class HybridFlatMapTypeBuilder;
-  friend class SlidingWindowMapTypeBuilder;
+  friend class MapWithOffsetsTypeBuilder;
   friend class SlidingWindowArrayTypeBuilder;
   friend std::ostream& operator<<(
       std::ostream& out,

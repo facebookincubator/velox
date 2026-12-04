@@ -3277,9 +3277,9 @@ class SlidingWindowArrayFieldReaderFactory final : public FieldReaderFactory {
   const std::unique_ptr<FieldReaderFactory> elements_;
 };
 
-class SlidingWindowMapFieldReader final : public FieldReader {
+class MapWithOffsetsFieldReader final : public FieldReader {
  public:
-  SlidingWindowMapFieldReader(
+  MapWithOffsetsFieldReader(
       velox::memory::MemoryPool& pool,
       velox::TypePtr type,
       Decoder* offsetDecoder,
@@ -3298,7 +3298,7 @@ class SlidingWindowMapFieldReader final : public FieldReader {
   }
 
   std::optional<std::pair<uint32_t, uint64_t>> estimatedRowSize() const final {
-    // TODO: Implement estimatedTotalOutputSize for SlidingWindowMapFieldReader.
+    // TODO: Implement estimatedTotalOutputSize for MapWithOffsetsFieldReader.
     return std::nullopt;
   }
 
@@ -3972,10 +3972,10 @@ class SlidingWindowMapFieldReader final : public FieldReader {
   uint32_t cacheOffset_;
 };
 
-class SlidingWindowMapFieldReaderFactory final : public FieldReaderFactory {
+class MapWithOffsetsFieldReaderFactory final : public FieldReaderFactory {
  public:
   // Here the index is the index of the array lengths.
-  SlidingWindowMapFieldReaderFactory(
+  MapWithOffsetsFieldReaderFactory(
       velox::TypePtr veloxType,
       const Type* type,
       std::unique_ptr<FieldReaderFactory> keys,
@@ -3988,12 +3988,12 @@ class SlidingWindowMapFieldReaderFactory final : public FieldReaderFactory {
   std::unique_ptr<FieldReader> createReader(
       const folly::F14FastMap<offset_size, std::unique_ptr<Decoder>>& decoders)
       final {
-    return createReaderImpl<SlidingWindowMapFieldReader>(
+    return createReaderImpl<MapWithOffsetsFieldReader>(
         decoders,
-        nimbleType_->asSlidingWindowMap().offsetsDescriptor(),
+        nimbleType_->asMapWithOffsets().offsetsDescriptor(),
         [&]() {
           return getDecoder(
-              decoders, nimbleType_->asSlidingWindowMap().lengthsDescriptor());
+              decoders, nimbleType_->asMapWithOffsets().lengthsDescriptor());
         },
         [&]() { return keys_->createReader(decoders); },
         [&]() { return values_->createReader(decoders); });
@@ -7180,7 +7180,7 @@ std::unique_ptr<FieldReaderFactory> createFieldReaderFactory(
     case velox::TypeKind::MAP: {
       NIMBLE_CHECK(
           nimbleType->isMap() || nimbleType->isFlatMap() ||
-              nimbleType->isHybridFlatMap() || nimbleType->isSlidingWindowMap(),
+              nimbleType->isHybridFlatMap() || nimbleType->isMapWithOffsets(),
           "Provided schema doesn't match file schema.");
       NIMBLE_CHECK_EQ(
           veloxType->size(),
@@ -7238,8 +7238,8 @@ std::unique_ptr<FieldReaderFactory> createFieldReaderFactory(
             std::move(keys),
             std::move(values),
             pool);
-      } else if (nimbleType->isSlidingWindowMap()) {
-        const auto& nimbleMap = nimbleType->asSlidingWindowMap();
+      } else if (nimbleType->isMapWithOffsets()) {
+        const auto& nimbleMap = nimbleType->asMapWithOffsets();
         offsets.emplace_back(nimbleMap.offsetsDescriptor().offset());
         offsets.emplace_back(nimbleMap.lengthsDescriptor().offset());
         auto& keyType = veloxType->childAt(0);
@@ -7270,7 +7270,7 @@ std::unique_ptr<FieldReaderFactory> createFieldReaderFactory(
                   /*name=*/nullptr,
                   pool)
             : std::make_unique<NullFieldReaderFactory>(valueType->type(), pool);
-        return std::make_unique<SlidingWindowMapFieldReaderFactory>(
+        return std::make_unique<MapWithOffsetsFieldReaderFactory>(
             veloxType->type(),
             nimbleType.get(),
             std::move(keys),

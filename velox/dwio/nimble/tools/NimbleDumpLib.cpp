@@ -584,13 +584,13 @@ void NimbleDumpLib::emitSchema(bool collapseFlatMap) {
                 type.asSlidingWindowArray().lengthsDescriptor().offset());
         break;
       }
-      case Kind::SlidingWindowMap: {
+      case Kind::MapWithOffsets: {
         offsets = "o:" +
             folly::to<std::string>(
-                      type.asSlidingWindowMap().offsetsDescriptor().offset()) +
+                      type.asMapWithOffsets().offsetsDescriptor().offset()) +
             ",l:" +
             folly::to<std::string>(
-                      type.asSlidingWindowMap().lengthsDescriptor().offset());
+                      type.asMapWithOffsets().lengthsDescriptor().offset());
         break;
       }
     }

@@ -502,7 +502,7 @@ TEST(SchemaSerializationTest, slidingWindowArrayType) {
       array.elements()->asScalar().scalarDescriptor().scalarKind());
 }
 
-TEST(SchemaSerializationTest, slidingWindowMapType) {
+TEST(SchemaSerializationTest, mapWithOffsetsType) {
   SchemaBuilder schemaBuilder;
   NIMBLE_SCHEMA(
       schemaBuilder,
@@ -512,8 +512,8 @@ TEST(SchemaSerializationTest, slidingWindowMapType) {
   auto root = roundTrip(schemaBuilder);
   auto& row = root->asRow();
   ASSERT_EQ(1, row.childrenCount());
-  EXPECT_EQ(Kind::SlidingWindowMap, row.childAt(0)->kind());
-  auto& swm = row.childAt(0)->asSlidingWindowMap();
+  EXPECT_EQ(Kind::MapWithOffsets, row.childAt(0)->kind());
+  auto& swm = row.childAt(0)->asMapWithOffsets();
   EXPECT_EQ(
       ScalarKind::String,
       swm.keys()->asScalar().scalarDescriptor().scalarKind());
@@ -835,7 +835,7 @@ TEST(SchemaSerializationTest, schemaNodesFromTypeMatchesBuilderNodes) {
   offsetArray->setChildren(offsetArrayElement);
   offsetArray->setAttributes(kArrayAttrs);
 
-  auto slidingMap = schemaBuilder.createSlidingWindowMapTypeBuilder();
+  auto slidingMap = schemaBuilder.createMapWithOffsetsTypeBuilder();
   slidingMap->setChildren(
       schemaBuilder.createScalarTypeBuilder(ScalarKind::String),
       schemaBuilder.createScalarTypeBuilder(ScalarKind::Int32));

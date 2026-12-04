@@ -921,17 +921,17 @@ class MapFieldWriter : public MultiValueFieldWriter {
   StatisticsCollector* statisticsCollector_;
 };
 
-class SlidingWindowMapFieldWriter : public FieldWriter {
+class MapWithOffsetsFieldWriter : public FieldWriter {
  public:
-  SlidingWindowMapFieldWriter(
+  MapWithOffsetsFieldWriter(
       FieldWriterContext& context,
       const std::shared_ptr<const velox::dwio::common::TypeWithId>& type)
-      : FieldWriter{context, context.schemaBuilder().createSlidingWindowMapTypeBuilder()},
+      : FieldWriter{context, context.schemaBuilder().createMapWithOffsetsTypeBuilder()},
         offsetsStream_{context.createNullableContentStreamData<uint32_t>(
-            typeBuilder_->asSlidingWindowMap().offsetsDescriptor(),
+            typeBuilder_->asMapWithOffsets().offsetsDescriptor(),
             type->id())},
         lengthsStream_{context.createContentStreamData<uint32_t>(
-            typeBuilder_->asSlidingWindowMap().lengthsDescriptor(),
+            typeBuilder_->asMapWithOffsets().lengthsDescriptor(),
             type->id())},
         currentOffset_(0),
         cached_{false},
@@ -944,7 +944,7 @@ class SlidingWindowMapFieldWriter : public FieldWriter {
     NIMBLE_DCHECK_EQ(type->size(), 2, "Invalid map type.");
     keys_ = FieldWriter::create(context, type->childAt(0));
     values_ = FieldWriter::create(context, type->childAt(1));
-    typeBuilder_->asSlidingWindowMap().setChildren(
+    typeBuilder_->asMapWithOffsets().setChildren(
         keys_->typeBuilder(), values_->typeBuilder());
     cachedValue_ = velox::MapVector::create(
         type->type(), 1, context.bufferMemoryPool().get());
@@ -3837,7 +3837,7 @@ std::unique_ptr<FieldWriter> FieldWriter::create(
       } else if (context.hasFlatMapNodeId(type->id())) {
         field = createFlatMapFieldWriter(context, type);
       } else if (context.hasDeduplicatedMapNodeId(type->id())) {
-        field = std::make_unique<SlidingWindowMapFieldWriter>(context, type);
+        field = std::make_unique<MapWithOffsetsFieldWriter>(context, type);
       } else {
         field = std::make_unique<MapFieldWriter>(context, type);
       }

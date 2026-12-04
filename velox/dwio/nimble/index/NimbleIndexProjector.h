@@ -360,7 +360,7 @@ class NimbleIndexProjector {
   }
 
   /// Returns the projected nimble schema. Preserves encoding-specific types
-  /// (ArrayWithOffsets, SlidingWindowMap, FlatMap) from the file schema.
+  /// (ArrayWithOffsets, MapWithOffsets, FlatMap) from the file schema.
   /// Clients need this to build a Deserializer for the output data.
   const std::shared_ptr<const Type>& projectedNimbleType() const {
     return projection_->nimbleType;

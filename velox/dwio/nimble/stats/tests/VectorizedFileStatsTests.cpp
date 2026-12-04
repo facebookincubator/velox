@@ -1253,7 +1253,7 @@ TEST_F(VectorizedFileStatsTests, lazyStatsMatchEagerStats) {
     const auto nimbleType =
         buildProjectedNimbleType(*schema, subfields, encodings);
     ASSERT_TRUE(nimbleType->asRow().childAt(0)->isArrayWithOffsets());
-    ASSERT_TRUE(nimbleType->asRow().childAt(1)->isSlidingWindowMap());
+    ASSERT_TRUE(nimbleType->asRow().childAt(1)->isMapWithOffsets());
     ColumnStatistics rowStat(1'000, 0, 30'000, 15'000);
     DeduplicatedColumnStatistics arrayStat(
         std::make_unique<ColumnStatistics>(900, 100, 12'000, 6'000),

@@ -244,7 +244,7 @@ TEST(StreamLabelsTest, arrayWithOffsets) {
       "/0");
 }
 
-TEST(StreamLabelsTest, slidingWindowMap) {
+TEST(StreamLabelsTest, mapWithOffsets) {
   nimble::SchemaBuilder builder;
   NIMBLE_SCHEMA(
       builder,
@@ -256,7 +256,7 @@ TEST(StreamLabelsTest, slidingWindowMap) {
   auto nodes = builder.schemaNodes();
   auto root = nimble::SchemaReader::getSchema(nodes);
 
-  const auto& swm = root->asRow().childAt(0)->asSlidingWindowMap();
+  const auto& swm = root->asRow().childAt(0)->asMapWithOffsets();
   // Offsets and lengths map to same label "/0"
   EXPECT_EQ(labels.streamLabel(swm.offsetsDescriptor().offset()), "/0");
   EXPECT_EQ(labels.streamLabel(swm.lengthsDescriptor().offset()), "/0");
