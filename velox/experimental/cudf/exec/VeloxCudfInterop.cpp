@@ -16,8 +16,8 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
-#include "velox/experimental/cudf/expression/TimestampValidation.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
+#include "velox/experimental/cudf/expression/TimestampValidation.h"
 
 #include "velox/common/memory/Memory.h"
 #include "velox/type/Type.h"

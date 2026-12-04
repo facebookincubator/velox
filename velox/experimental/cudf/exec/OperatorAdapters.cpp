@@ -15,7 +15,6 @@
  */
 
 #include "velox/experimental/cudf/CudfConfig.h"
-#include "velox/experimental/cudf/expression/TimestampValidation.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnector.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveDataSource.h"
 #include "velox/experimental/cudf/connectors/hive/iceberg/CudfIcebergConnector.h"
@@ -43,6 +42,7 @@
 #include "velox/experimental/cudf/exec/Validation.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
+#include "velox/experimental/cudf/expression/TimestampValidation.h"
 #ifdef VELOX_ENABLE_UCX_EXCHANGE
 #include "velox/experimental/ucx-exchange/UcxExchange.h"
 #include "velox/experimental/ucx-exchange/UcxPartitionedOutput.h"
@@ -341,7 +341,10 @@ std::optional<std::string> checkNodeTimestampFallback(
     for (const auto& aggregate : agg->aggregates()) {
       if (aggregate.call) {
         if (auto reason = checkExprsTimestampFallback(
-                "Aggregation", agg->id(), aggregate.call->inputs(), validator)) {
+                "Aggregation",
+                agg->id(),
+                aggregate.call->inputs(),
+                validator)) {
           return reason;
         }
       }
@@ -401,9 +404,8 @@ std::optional<std::string> tableScanCannotReadReason(
   const auto scanConnector = velox::connector::ConnectorRegistry::tryGet(
       *op->operatorCtx()->task()->queryCtx(), connectorId);
   const bool isIcebergConnector =
-      std::dynamic_pointer_cast<
-          connector::hive::iceberg::CudfIcebergConnector>(scanConnector) !=
-      nullptr;
+      std::dynamic_pointer_cast<connector::hive::iceberg::CudfIcebergConnector>(
+          scanConnector) != nullptr;
   if (!std::dynamic_pointer_cast<connector::hive::CudfHiveConnector>(
           scanConnector) &&
       !isIcebergConnector) {
@@ -438,9 +440,8 @@ std::optional<std::string> tableScanTimestampFallbackReason(
   const auto scanConnector = velox::connector::ConnectorRegistry::tryGet(
       *op->operatorCtx()->task()->queryCtx(), connectorId);
   const bool isIcebergConnector =
-      std::dynamic_pointer_cast<
-          connector::hive::iceberg::CudfIcebergConnector>(scanConnector) !=
-      nullptr;
+      std::dynamic_pointer_cast<connector::hive::iceberg::CudfIcebergConnector>(
+          scanConnector) != nullptr;
   if (!std::dynamic_pointer_cast<connector::hive::CudfHiveConnector>(
           scanConnector) &&
       !isIcebergConnector) {

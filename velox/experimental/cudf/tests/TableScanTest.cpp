@@ -2276,9 +2276,7 @@ TEST_F(TableScanTest, timestampRangeFilter) {
   };
 
   for (const auto& [cpuReaderUnit, nanosPerTick] :
-       {std::pair{"3", 1'000'000},
-        std::pair{"6", 1'000},
-        std::pair{"9", 1}}) {
+       {std::pair{"3", 1'000'000}, std::pair{"6", 1'000}, std::pair{"9", 1}}) {
     SCOPED_TRACE(cpuReaderUnit);
     const auto ticksFromBound = [&](int64_t ticks) {
       return Timestamp::fromNanos(bound.toNanos() + ticks * nanosPerTick);
@@ -2533,12 +2531,11 @@ TEST_F(TableScanTest, mixedDecimalTimestampFilter) {
       {makeFlatVector<Timestamp>(
            {Timestamp(0, 0), Timestamp(0, 2'000'000), Timestamp(0, 2'000'000)}),
        makeFlatVector<int64_t>({100, 200, 200}, DECIMAL(5, 2))});
-  auto task =
-      AssertQueryBuilder(plan)
-          .maxDrivers(1)
-          .config(core::QueryConfig::kMaxSplitPreloadPerDriver, "2")
-          .splits(makeCudfHiveConnectorSplits(files))
-          .assertResults(expected);
+  auto task = AssertQueryBuilder(plan)
+                  .maxDrivers(1)
+                  .config(core::QueryConfig::kMaxSplitPreloadPerDriver, "2")
+                  .splits(makeCudfHiveConnectorSplits(files))
+                  .assertResults(expected);
   const auto planStats = toPlanStats(task->taskStats());
   const auto& stats = planStats.at(plan->id()).customStats;
   ASSERT_TRUE(

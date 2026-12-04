@@ -1500,12 +1500,11 @@ TEST_F(ToCudfSelectionTest, timestampReaderPrecisionFallsBack) {
   dwrf::registerDwrfWriterFactory();
 
   constexpr const char* kCpuHiveId = "test-cpu-hive-ts-p9";
-  auto cpuConnector =
-      connector::hive::HiveConnectorFactory().newConnector(
-          kCpuHiveId,
-          std::make_shared<config::ConfigBase>(
-              std::unordered_map<std::string, std::string>{}),
-          nullptr);
+  auto cpuConnector = connector::hive::HiveConnectorFactory().newConnector(
+      kCpuHiveId,
+      std::make_shared<config::ConfigBase>(
+          std::unordered_map<std::string, std::string>{}),
+      nullptr);
   connector::ConnectorRegistry::global().insert(kCpuHiveId, cpuConnector);
   SCOPE_EXIT {
     connector::ConnectorRegistry::global().erase(kCpuHiveId);
@@ -1532,15 +1531,16 @@ TEST_F(ToCudfSelectionTest, timestampReaderPrecisionFallsBack) {
     writer->close();
   }
 
-  auto plan = PlanBuilder()
-                  .startTableScan()
-                  .connectorId(kCpuHiveId)
-                  .outputType(rowType)
-                  .dataColumns(rowType)
-                  .assignments(HiveConnectorTestBase::allRegularColumns(rowType))
-                  .endTableScan()
-                  .singleAggregation({"k"}, {"max(ts)"})
-                  .planNode();
+  auto plan =
+      PlanBuilder()
+          .startTableScan()
+          .connectorId(kCpuHiveId)
+          .outputType(rowType)
+          .dataColumns(rowType)
+          .assignments(HiveConnectorTestBase::allRegularColumns(rowType))
+          .endTableScan()
+          .singleAggregation({"k"}, {"max(ts)"})
+          .planNode();
 
   auto makeSplit = [&]() {
     return connector::hive::HiveConnectorSplitBuilder(filePath)
@@ -1678,8 +1678,8 @@ TEST_F(ToCudfSelectionTest, timestampFlatMapValuesFallsBack) {
       keys,
       std::vector<VectorPtr>{subMicroVals},
       std::vector<BufferPtr>{nullptr});
-  auto input = makeRowVector(
-      {"k", "m"}, {makeFlatVector<int64_t>({1, 2}), flatMap});
+  auto input =
+      makeRowVector({"k", "m"}, {makeFlatVector<int64_t>({1, 2}), flatMap});
 
   auto plan = PlanBuilder()
                   .values({input})
@@ -1706,15 +1706,12 @@ TEST_F(ToCudfSelectionTest, timestampSequenceValuesFallsBack) {
   seqLengths->asMutable<vector_size_t>()[0] = 2;
   auto seqTs = std::make_shared<SequenceVector<Timestamp>>(
       pool(), 2, seqValues, seqLengths);
-  auto input = makeRowVector(
-      {"k", "ts"}, {makeFlatVector<int64_t>({1, 2}), seqTs});
+  auto input =
+      makeRowVector({"k", "ts"}, {makeFlatVector<int64_t>({1, 2}), seqTs});
 
   // Project only the integer column; plan inspection walks Values and must
   // safely fall back to CPU rather than throwing in DecodedVector.
-  auto plan = PlanBuilder()
-                  .values({input})
-                  .project({"k + 1 AS k1"})
-                  .planNode();
+  auto plan = PlanBuilder().values({input}).project({"k + 1 AS k1"}).planNode();
 
   std::shared_ptr<Task> gpuTask;
   auto gpuResult = AssertQueryBuilder(plan).copyResults(pool(), gpuTask);

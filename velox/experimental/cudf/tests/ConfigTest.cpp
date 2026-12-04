@@ -80,8 +80,7 @@ TEST(ConfigTest, rejectsNonPositiveBatchConcatTargets) {
 
 TEST(ConfigTest, timestampUnit) {
   CudfConfig defaultConfig;
-  EXPECT_EQ(
-      defaultConfig.timestampUnit, cudf::type_id::TIMESTAMP_MICROSECONDS);
+  EXPECT_EQ(defaultConfig.timestampUnit, cudf::type_id::TIMESTAMP_MICROSECONDS);
 
   for (const auto& [name, expected] :
        {std::pair{"s", cudf::type_id::TIMESTAMP_SECONDS},

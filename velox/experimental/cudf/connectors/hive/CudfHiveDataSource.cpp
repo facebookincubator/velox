@@ -16,7 +16,6 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
-#include "velox/experimental/cudf/expression/TimestampValidation.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnectorSplit.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveDataSource.h"
@@ -27,6 +26,7 @@
 #include "velox/experimental/cudf/expression/AstUtils.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 #include "velox/experimental/cudf/expression/SubfieldFiltersToAst.h"
+#include "velox/experimental/cudf/expression/TimestampValidation.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
 
 #include "velox/common/Casts.h"
@@ -498,7 +498,8 @@ std::optional<std::string> timestampScanFallbackReason(
   // reads/evaluates: projected output, subfield filters, and remaining filter.
   // For Iceberg, conservatively also check dataColumns() because split-time
   // equality-delete files can key on unprojected columns.
-  const bool scanUsesTimestamp = typeContainsTimestamp(outputType) ||
+  const bool scanUsesTimestamp =
+      typeContainsTimestamp(outputType) ||
       exprContainsTimestamp(filters.remainingFilter) ||
       subfieldFiltersReferenceTimestamp(
           filters.subfieldFilters, hiveTableHandle.dataColumns()) ||

@@ -136,11 +136,11 @@ TEST_F(CudfSplitReaderTest, timestampReadTypeFollowsCudfUnit) {
     FileHandleFactory fileHandleFactory(
         std::make_unique<FileHandleCache>(1000),
         std::make_unique<FileHandleGenerator>());
-    auto split = CudfHiveConnectorSplitBuilder(dataFile->getPath())
-                     .connectorId(
-                         ::facebook::velox::cudf_velox::exec::test::
-                             kCudfHiveConnectorId)
-                     .build();
+    auto split =
+        CudfHiveConnectorSplitBuilder(dataFile->getPath())
+            .connectorId(
+                ::facebook::velox::cudf_velox::exec::test::kCudfHiveConnectorId)
+            .build();
     CudfSplitReader reader(
         std::move(split),
         ::facebook::velox::cudf_velox::exec::test::CudfHiveConnectorTestBase::
@@ -150,9 +150,8 @@ TEST_F(CudfSplitReaderTest, timestampReadTypeFollowsCudfUnit) {
         &fileHandleFactory,
         ioExecutor_.get(),
         connectorQueryCtx.get(),
-        std::make_shared<CudfHiveConfig>(
-            std::make_shared<config::ConfigBase>(
-                std::unordered_map<std::string, std::string>{})),
+        std::make_shared<CudfHiveConfig>(std::make_shared<config::ConfigBase>(
+            std::unordered_map<std::string, std::string>{})),
         std::make_shared<io::IoStatistics>(),
         std::make_shared<IoStats>(),
         nullptr);
@@ -190,52 +189,50 @@ TEST_F(CudfSplitReaderTest, staleTimestampTypeSettingsIgnored) {
   const auto seconds =
       std::to_string(static_cast<int32_t>(cudf::type_id::TIMESTAMP_SECONDS));
 
-  const auto readChunk =
-      [&](const std::unordered_map<std::string, std::string>& connectorConfig,
-          const std::unordered_map<std::string, std::string>& session) {
-        auto sessionProperties = std::make_shared<config::ConfigBase>(
-            std::unordered_map<std::string, std::string>(session));
-        auto connectorQueryCtx = makeConnectorQueryCtx(sessionProperties.get());
-        FileHandleFactory fileHandleFactory(
-            std::make_unique<FileHandleCache>(1000),
-            std::make_unique<FileHandleGenerator>());
-        auto split = CudfHiveConnectorSplitBuilder(dataFile->getPath())
-                         .connectorId(
-                             ::facebook::velox::cudf_velox::exec::test::
-                                 kCudfHiveConnectorId)
-                         .build();
-        CudfSplitReader reader(
-            std::move(split),
-            ::facebook::velox::cudf_velox::exec::test::
-                CudfHiveConnectorTestBase::makeTableHandle(
-                    "parquet_table", rowType),
-            rowType,
-            {"c0"},
-            &fileHandleFactory,
-            ioExecutor_.get(),
-            connectorQueryCtx.get(),
-            std::make_shared<CudfHiveConfig>(
-                std::make_shared<config::ConfigBase>(
-                    std::unordered_map<std::string, std::string>(
-                        connectorConfig))),
-            std::make_shared<io::IoStatistics>(),
-            std::make_shared<IoStats>(),
-            nullptr);
-        dwio::common::RuntimeStats runtimeStats;
-        reader.prepareSplit(runtimeStats);
-        auto chunk = reader.next(std::numeric_limits<uint64_t>::max());
-        reader.stream().sync();
-        VELOX_CHECK(chunk.has_value());
-        auto unit = chunk->table->view().column(0).type().id();
-        auto vec = with_arrow::toVeloxColumn(
-            chunk->table->view(),
-            pool(),
-            rowType,
-            "",
-            reader.stream(),
-            cudf::get_current_device_resource_ref());
-        return std::pair{unit, vec};
-      };
+  const auto readChunk = [&](const std::unordered_map<std::string, std::string>&
+                                 connectorConfig,
+                             const std::unordered_map<std::string, std::string>&
+                                 session) {
+    auto sessionProperties = std::make_shared<config::ConfigBase>(
+        std::unordered_map<std::string, std::string>(session));
+    auto connectorQueryCtx = makeConnectorQueryCtx(sessionProperties.get());
+    FileHandleFactory fileHandleFactory(
+        std::make_unique<FileHandleCache>(1000),
+        std::make_unique<FileHandleGenerator>());
+    auto split =
+        CudfHiveConnectorSplitBuilder(dataFile->getPath())
+            .connectorId(
+                ::facebook::velox::cudf_velox::exec::test::kCudfHiveConnectorId)
+            .build();
+    CudfSplitReader reader(
+        std::move(split),
+        ::facebook::velox::cudf_velox::exec::test::CudfHiveConnectorTestBase::
+            makeTableHandle("parquet_table", rowType),
+        rowType,
+        {"c0"},
+        &fileHandleFactory,
+        ioExecutor_.get(),
+        connectorQueryCtx.get(),
+        std::make_shared<CudfHiveConfig>(std::make_shared<config::ConfigBase>(
+            std::unordered_map<std::string, std::string>(connectorConfig))),
+        std::make_shared<io::IoStatistics>(),
+        std::make_shared<IoStats>(),
+        nullptr);
+    dwio::common::RuntimeStats runtimeStats;
+    reader.prepareSplit(runtimeStats);
+    auto chunk = reader.next(std::numeric_limits<uint64_t>::max());
+    reader.stream().sync();
+    VELOX_CHECK(chunk.has_value());
+    auto unit = chunk->table->view().column(0).type().id();
+    auto vec = with_arrow::toVeloxColumn(
+        chunk->table->view(),
+        pool(),
+        rowType,
+        "",
+        reader.stream(),
+        cudf::get_current_device_resource_ref());
+    return std::pair{unit, vec};
+  };
 
   const auto [baselineUnit, baselineVec] = readChunk({}, {});
   const auto [staleUnit, staleVec] = readChunk(

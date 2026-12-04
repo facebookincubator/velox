@@ -301,8 +301,8 @@ std::optional<std::string> findUnrepresentableVariant(
     case TypeKind::ROW: {
       const auto& row = value.row();
       for (size_t i = 0; i < row.size() && i < type->size(); ++i) {
-        if (auto bad =
-                findUnrepresentableVariant(row[i], type->childAt(i), validator)) {
+        if (auto bad = findUnrepresentableVariant(
+                row[i], type->childAt(i), validator)) {
           return bad;
         }
       }

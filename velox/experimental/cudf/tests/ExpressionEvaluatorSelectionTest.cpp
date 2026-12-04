@@ -778,9 +778,10 @@ TEST_F(CudfExpressionSelectionTest, timestampConstantNotRepresentable) {
 
   auto tsRowType = ROW({{"ts", TIMESTAMP()}});
   auto makeEqExpr = [&](Timestamp val) {
-    auto field = std::make_shared<core::FieldAccessTypedExpr>(TIMESTAMP(), "ts");
-    auto constant = std::make_shared<core::ConstantTypedExpr>(
-        TIMESTAMP(), variant(val));
+    auto field =
+        std::make_shared<core::FieldAccessTypedExpr>(TIMESTAMP(), "ts");
+    auto constant =
+        std::make_shared<core::ConstantTypedExpr>(TIMESTAMP(), variant(val));
     return std::make_shared<core::CallTypedExpr>(
         BOOLEAN(), std::vector<core::TypedExprPtr>{field, constant}, "eq");
   };
@@ -797,7 +798,8 @@ TEST_F(CudfExpressionSelectionTest, timestampConstantNotRepresentable) {
   EXPECT_FALSE(canExprRunOnGpu(subMicroExpr, queryCtx_.get(), pool_.get()));
   EXPECT_FALSE(canExprRunOnGpu(year300000Expr, queryCtx_.get(), pool_.get()));
 
-  // At ns: sub-microsecond constant runs on GPU; year 300000 still stays on CPU.
+  // At ns: sub-microsecond constant runs on GPU; year 300000 still stays on
+  // CPU.
   config.timestampUnit = cudf::type_id::TIMESTAMP_NANOSECONDS;
   EXPECT_TRUE(canExprRunOnGpu(subMicroExpr, queryCtx_.get(), pool_.get()));
   EXPECT_FALSE(canExprRunOnGpu(year300000Expr, queryCtx_.get(), pool_.get()));
@@ -808,7 +810,9 @@ TEST_F(CudfExpressionSelectionTest, timestampConstantNotRepresentable) {
   EXPECT_TRUE(canExprRunOnGpu(year300000Expr, queryCtx_.get(), pool_.get()));
 }
 
-TEST_F(CudfExpressionSelectionTest, makeScalarFromValueRejectsSubUnitTimestamp) {
+TEST_F(
+    CudfExpressionSelectionTest,
+    makeScalarFromValueRejectsSubUnitTimestamp) {
   auto& config = CudfConfig::getInstance();
   const auto originalUnit = config.timestampUnit;
   SCOPE_EXIT {
@@ -830,8 +834,8 @@ TEST_F(CudfExpressionSelectionTest, makeScalarFromValueRejectsSubUnitTimestamp) 
   auto exactScalar = makeScalarFromValue<Timestamp>(
       TIMESTAMP(), Timestamp(1, 500'000), /*isNull=*/false);
   EXPECT_EQ(exactScalar->type().id(), cudf::type_id::TIMESTAMP_MICROSECONDS);
-  auto nullScalar = makeScalarFromValue<Timestamp>(
-      TIMESTAMP(), subMicro, /*isNull=*/true);
+  auto nullScalar =
+      makeScalarFromValue<Timestamp>(TIMESTAMP(), subMicro, /*isNull=*/true);
   EXPECT_FALSE(nullScalar->is_valid(getDefaultStreamForCurrentThread()));
 
   // Sub-microsecond value succeeds at ns.

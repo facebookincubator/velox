@@ -2348,16 +2348,15 @@ TEST_F(CudfIcebergReadTest, timestampPartitionAndFileFilters) {
            {Timestamp(1'577'836'800, 0), Timestamp(1'577'836'800, 0)}),
        makeFlatVector<Timestamp>({Timestamp(0, 0), Timestamp(0, 1'000'000)}),
        makeFlatVector<int64_t>({1, 2})});
-  auto task =
-      AssertQueryBuilder(plan)
-          .maxDrivers(1)
-          .connectorSessionProperty(
-              kCudfIcebergConnectorId,
-              facebook::velox::connector::hive::HiveConfig::
-                  kReadTimestampPartitionValueAsLocalTimeSession,
-              "false")
-          .splits(splits)
-          .assertResults(expected);
+  auto task = AssertQueryBuilder(plan)
+                  .maxDrivers(1)
+                  .connectorSessionProperty(
+                      kCudfIcebergConnectorId,
+                      facebook::velox::connector::hive::HiveConfig::
+                          kReadTimestampPartitionValueAsLocalTimeSession,
+                      "false")
+                  .splits(splits)
+                  .assertResults(expected);
   EXPECT_TRUE(toPlanStats(task->taskStats())
                   .at(plan->id())
                   .operatorStats.contains("CudfToVelox"));
@@ -2410,8 +2409,7 @@ TEST_F(CudfIcebergReadTest, timestampMillisStatsOutsideUnitRangeFails) {
     config.timestampUnit = originalUnit;
   };
   config.timestampUnit = cudf::type_id::TIMESTAMP_MILLISECONDS;
-  auto input =
-      makeRowVector({"ts"}, {makeFlatVector<Timestamp>({year300000})});
+  auto input = makeRowVector({"ts"}, {makeFlatVector<Timestamp>({year300000})});
   const auto stream = cudf::get_default_stream();
   auto table = with_arrow::toCudfTable(
       input, pool(), stream, cudf::get_current_device_resource_ref());

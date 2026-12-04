@@ -289,7 +289,11 @@ void CudfEqualityDeleteFileReader::applyDeletes(
   std::vector<std::unique_ptr<cudf::column>> timestampKeys;
   for (auto& key : probeTable) {
     if (auto normalized = normalizeTimestampColumnView(
-            key, timestampType, readTimestampPrecision, stream, get_temp_mr())) {
+            key,
+            timestampType,
+            readTimestampPrecision,
+            stream,
+            get_temp_mr())) {
       timestampKeys.push_back(std::move(normalized));
       key = timestampKeys.back()->view();
     }

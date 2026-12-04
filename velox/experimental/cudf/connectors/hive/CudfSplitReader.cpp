@@ -16,11 +16,11 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
-#include "velox/experimental/cudf/expression/TimestampValidation.h"
 #include "velox/experimental/cudf/connectors/hive/BufferedInputDataSource.h"
 #include "velox/experimental/cudf/connectors/hive/CudfSplitReader.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
+#include "velox/experimental/cudf/expression/TimestampValidation.h"
 
 #include "velox/common/caching/CacheTTLController.h"
 #include "velox/common/file/FileSystems.h"
@@ -275,7 +275,8 @@ void checkParquetTimestampStats(
           fileUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
         }
         if (fileUnit.has_value()) {
-          const auto fileDigits = TimestampValidator(*fileUnit).precisionDigits();
+          const auto fileDigits =
+              TimestampValidator(*fileUnit).precisionDigits();
           if (fileDigits < targetDigits) {
             int64_t scale = 1;
             for (uint8_t d = fileDigits; d < targetDigits; d += 3) {
@@ -305,7 +306,9 @@ void checkParquetTimestampStats(
   const auto& root = meta.schema.front();
   for (const auto childIdx : root.children_idx) {
     VELOX_CHECK_LT(
-        childIdx, meta.schema.size(), "Parquet schema child index out of range");
+        childIdx,
+        meta.schema.size(),
+        "Parquet schema child index out of range");
     const auto& name = meta.schema[childIdx].name;
     const auto lookupName = caseInsensitiveColumnNames
         ? ::facebook::velox::functions::stringImpl::utf8StrToLowerCopy(name)
@@ -331,7 +334,8 @@ void checkParquetTimestampStats(
       if (checked.leafIndex >= rowGroup.columns.size()) {
         continue;
       }
-      const auto& stats = rowGroup.columns[checked.leafIndex].meta_data.statistics;
+      const auto& stats =
+          rowGroup.columns[checked.leafIndex].meta_data.statistics;
       const auto& minBytes = stats.min_value ? stats.min_value : stats.min;
       const auto& maxBytes = stats.max_value ? stats.max_value : stats.max;
       for (const auto* bound : {&minBytes, &maxBytes}) {
@@ -480,7 +484,8 @@ CudfSplitReader::CudfSplitReader(
       connectorQueryCtx_(connectorQueryCtx),
       ioStatistics_(ioStatistics),
       ioStats_(ioStats),
-      sessionTimestampType_(cudf::data_type{CudfConfig::getInstance().timestampUnit}),
+      sessionTimestampType_(
+          cudf::data_type{CudfConfig::getInstance().timestampUnit}),
       cudfHiveConfig_(cudfHiveConfig),
       pool_(connectorQueryCtx->memoryPool()),
       baseReaderOpts_(pool_),

@@ -102,8 +102,7 @@ bool CompileState::compile(bool allowCpuFallback) {
     taskTimestampFallbackReason = findTaskTimestampFallbackReason(
         ctx->task->planFragment().planNode, ctx->task->queryCtx().get());
     if (taskTimestampFallbackReason.has_value()) {
-      LOG_FALLBACK(
-          "Task-level CPU fallback: {}", *taskTimestampFallbackReason);
+      LOG_FALLBACK("Task-level CPU fallback: {}", *taskTimestampFallbackReason);
       VELOX_CHECK(
           allowCpuFallback,
           "Replacement with cuDF operator failed: {}",
@@ -139,33 +138,34 @@ bool CompileState::compile(bool allowCpuFallback) {
     }
   };
 
-  auto getOperatorProperties =
-      [&registry, &taskTimestampFallbackReason, this, ctx](
-          const exec::Operator* op) {
-        OperatorProperties props;
-        auto adapter = registry.findAdapter(op);
-        props.adapter = adapter;
-        props.planNode = resolveOperatorPlanNode(op);
-        props.outputTypesConvertible = !props.planNode ||
-            isTypeSupportedByCudf(props.planNode->outputType());
-        if (taskTimestampFallbackReason && !op->is<exec::TableScan>()) {
-          return props;
-        }
-        if (adapter && props.planNode) {
-          static_cast<OperatorAdapter::Properties&>(props) =
-              adapter->properties(op, props.planNode, ctx);
-          props.customComparisonKey = adapter->findCustomComparisonKey(
-              props.planNode, ctx->task->queryCtx().get(), op->pool());
-        }
-        if (isAnyOf<CudfOperator>(op)) {
-          // CudfOperator is always fully GPU compatible
-          // (runs on GPU, accepts GPU input, produces GPU output).
-          props.canRunOnGPU = true;
-          props.acceptsGpuInput = true;
-          props.producesGpuOutput = true;
-        }
-        return props;
-      };
+  auto getOperatorProperties = [&registry,
+                                &taskTimestampFallbackReason,
+                                this,
+                                ctx](const exec::Operator* op) {
+    OperatorProperties props;
+    auto adapter = registry.findAdapter(op);
+    props.adapter = adapter;
+    props.planNode = resolveOperatorPlanNode(op);
+    props.outputTypesConvertible =
+        !props.planNode || isTypeSupportedByCudf(props.planNode->outputType());
+    if (taskTimestampFallbackReason && !op->is<exec::TableScan>()) {
+      return props;
+    }
+    if (adapter && props.planNode) {
+      static_cast<OperatorAdapter::Properties&>(props) =
+          adapter->properties(op, props.planNode, ctx);
+      props.customComparisonKey = adapter->findCustomComparisonKey(
+          props.planNode, ctx->task->queryCtx().get(), op->pool());
+    }
+    if (isAnyOf<CudfOperator>(op)) {
+      // CudfOperator is always fully GPU compatible
+      // (runs on GPU, accepts GPU input, produces GPU output).
+      props.canRunOnGPU = true;
+      props.acceptsGpuInput = true;
+      props.producesGpuOutput = true;
+    }
+    return props;
+  };
 
   // caching operator properties
   std::vector<OperatorProperties> opProps(operators.size());
