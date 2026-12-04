@@ -322,11 +322,17 @@ bool CompileState::compile(bool allowCpuFallback) {
   };
 
   auto getOperatorProperties =
-      [&registry, this, ctx](const exec::Operator* op) {
+      [&registry, &taskTimestampFallbackReason, this, ctx](
+          const exec::Operator* op) {
         OperatorProperties props;
         auto adapter = registry.findAdapter(op);
         props.adapter = adapter;
         props.planNode = resolveOperatorPlanNode(op);
+        props.outputTypesConvertible = !props.planNode ||
+            isTypeSupportedByCudf(props.planNode->outputType());
+        if (taskTimestampFallbackReason && !op->is<exec::TableScan>()) {
+          return props;
+        }
         if (adapter && props.planNode) {
           static_cast<OperatorAdapter::Properties&>(props) =
               adapter->properties(op, props.planNode, ctx);
@@ -340,8 +346,6 @@ bool CompileState::compile(bool allowCpuFallback) {
           props.acceptsGpuInput = true;
           props.producesGpuOutput = true;
         }
-        props.outputTypesConvertible = !props.planNode ||
-            isTypeSupportedByCudf(props.planNode->outputType());
         return props;
       };
 
@@ -352,15 +356,6 @@ bool CompileState::compile(bool allowCpuFallback) {
       operators.end(),
       opProps.begin(),
       getOperatorProperties);
-  if (taskTimestampFallbackReason.has_value()) {
-    for (size_t i = 0; i < operators.size(); ++i) {
-      if (!operators[i]->is<exec::TableScan>()) {
-        opProps[i].canRunOnGPU = false;
-        opProps[i].acceptsGpuInput = false;
-        opProps[i].producesGpuOutput = false;
-      }
-    }
-  }
   for (size_t i = 1; i < opProps.size(); ++i) {
     opProps[i].inputTypesConvertible =
         opProps[i - 1].planNode && opProps[i - 1].outputTypesConvertible;
