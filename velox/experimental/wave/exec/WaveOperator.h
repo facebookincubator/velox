@@ -89,6 +89,12 @@ class WaveOperator {
     VELOX_FAIL("Override for source or blocking operator");
   }
 
+  /// Returns true if the last launch on 'stream' left rows to retry, so that
+  /// its results are not complete. Does not change state.
+  virtual bool needsRetry(WaveStream& /*stream*/) const {
+    return false;
+  }
+
   virtual bool isSink() const {
     return false;
   }

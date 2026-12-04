@@ -173,6 +173,7 @@ class WaveDriver : public exec::SourceOperator {
       std::shared_ptr<GpuArena> arena,
       std::vector<std::unique_ptr<WaveOperator>> waveOperators,
       std::vector<OperandId> resultOrder_,
+      std::vector<std::pair<int32_t, Variant>> constantResults,
       std::shared_ptr<WaveRuntimeObjects> runtime);
 
   RowVectorPtr getOutput() override;
@@ -315,6 +316,10 @@ class WaveDriver : public exec::SourceOperator {
 
   // Top level column order in getOutput result.
   std::vector<OperandId> resultOrder_;
+
+  // Indices in 'resultOrder_' of the result columns that are constants, and
+  // their values. These are not computed on device.
+  std::vector<std::pair<int32_t, Variant>> constantResults_;
 
   /// Owns 'subfields_', 'operands_' and 'states_'
   std::shared_ptr<WaveRuntimeObjects> runtime_;

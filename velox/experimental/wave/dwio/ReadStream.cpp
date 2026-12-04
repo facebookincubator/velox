@@ -795,11 +795,32 @@ void ReadStream::readNested(Stream* stream) {
     }
   }
   programs_.clear();
+  refreshNestedOperands(*stream);
   // A level without elements stages its buffers without a launch. Later
   // batches of the stripe use the device copies of these buffers.
   if (currentStaging_->bytesToDevice() > 0) {
     currentStaging_->transfer(*waveStream, *stream, true);
     newStaging();
+  }
+}
+
+void ReadStream::refreshNestedOperands(Stream& stream) {
+  if (deviceOperands == nullptr) {
+    return;
+  }
+  for (auto i = 0; i < output.size(); ++i) {
+    auto* vector = output[i].get();
+    if (vector == nullptr ||
+        (vector->type()->kind() != TypeKind::ARRAY &&
+         vector->type()->kind() != TypeKind::MAP)) {
+      continue;
+    }
+    auto& host = operands[firstOutputOperandIdx + i];
+    vector->toOperand(&host);
+    if (deviceOperands != operands) {
+      stream.hostToDeviceAsync(
+          &deviceOperands[firstOutputOperandIdx + i], &host, sizeof(Operand));
+    }
   }
 }
 

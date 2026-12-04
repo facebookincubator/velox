@@ -15,6 +15,8 @@
  */
 
 #include "velox/experimental/wave/exec/Vectors.h"
+#include "velox/experimental/wave/common/StringView.h"
+#include "velox/vector/ComplexVector.h"
 
 namespace facebook::velox::wave {
 
@@ -67,6 +69,122 @@ void ensureVectors(
   }
 }
 
+namespace {
+// Fills 'target' with a copy of 'source'. The device memory is unified, so
+// the host writes it directly, except for flat values, which are added to
+// 'transfers'.
+void fillWaveVector(
+    const BaseVector* source,
+    WaveVector& target,
+    std::vector<Transfer>& transfers,
+    GpuArena& arena,
+    int64_t& totalBytes) {
+  const auto size = source->size();
+  target.resize(size, source->mayHaveNulls());
+  if (auto* rawNulls = source->rawNulls()) {
+    auto* nulls = target.nulls();
+    for (auto i = 0; i < size; ++i) {
+      nulls[i] = bits::isBitNull(rawNulls, i) ? kNull : kNotNull;
+    }
+    totalBytes += size;
+  }
+  auto& type = source->type();
+  switch (type->kind()) { // NOLINT(clang-diagnostic-switch-enum)
+    case TypeKind::BOOLEAN: {
+      auto* flat = source->asUnchecked<FlatVector<bool>>();
+      auto* values = target.values<bool>();
+      for (auto i = 0; i < size; ++i) {
+        values[i] = flat->valueAtFast(i);
+      }
+      totalBytes += size;
+      return;
+    }
+    case TypeKind::VARCHAR:
+    case TypeKind::VARBINARY: {
+      auto* strings =
+          source->asUnchecked<FlatVector<velox::StringView>>()->rawValues();
+      int64_t numBytes = 0;
+      for (auto i = 0; i < size; ++i) {
+        if (!strings[i].isInline() && !source->isNullAt(i)) {
+          numBytes += static_cast<int64_t>(strings[i].size());
+        }
+      }
+      char* chars = nullptr;
+      if (numBytes > 0) {
+        auto buffer = arena.allocateBytes(numBytes);
+        chars = buffer->as<char>();
+        target.addStringBuffer(std::move(buffer));
+      }
+      auto* values = target.values<StringView>();
+      for (auto i = 0; i < size; ++i) {
+        if (source->isNullAt(i)) {
+          memset(&values[i], 0, sizeof(StringView));
+          continue;
+        }
+        memcpy(&values[i], &strings[i], sizeof(StringView));
+        if (!strings[i].isInline()) {
+          VELOX_CHECK_NOT_NULL(chars);
+          memcpy(chars, strings[i].data(), strings[i].size());
+          values[i].setData(chars);
+          chars += strings[i].size();
+        }
+      }
+      totalBytes += numBytes + static_cast<int64_t>(size * sizeof(StringView));
+      return;
+    }
+    case TypeKind::ARRAY:
+    case TypeKind::MAP: {
+      auto* base = source->asUnchecked<ArrayVectorBase>();
+      auto* rawOffsets = base->rawOffsets();
+      auto* rawSizes = base->rawSizes();
+      for (auto i = 0; i < size; ++i) {
+        const bool isNull = source->isNullAt(i);
+        target.offsets()[i] = isNull ? 0 : rawOffsets[i];
+        target.sizes()[i] = isNull ? 0 : rawSizes[i];
+      }
+      totalBytes += static_cast<int64_t>(2 * sizeof(int32_t) * size);
+      std::vector<VectorPtr> sources;
+      if (type->kind() == TypeKind::ARRAY) {
+        sources.push_back(source->asUnchecked<ArrayVector>()->elements());
+      } else {
+        sources.push_back(source->asUnchecked<MapVector>()->mapKeys());
+        sources.push_back(source->asUnchecked<MapVector>()->mapValues());
+      }
+      std::vector<std::unique_ptr<WaveVector>> children;
+      for (auto& child : sources) {
+        auto flat = child;
+        BaseVector::flattenVector(flat);
+        children.push_back(WaveVector::create(flat->type(), arena));
+        fillWaveVector(
+            flat.get(), *children.back(), transfers, arena, totalBytes);
+      }
+      target.setChildren(std::move(children));
+      return;
+    }
+    case TypeKind::ROW: {
+      auto* row = source->asUnchecked<RowVector>();
+      std::vector<std::unique_ptr<WaveVector>> children;
+      for (auto& child : row->children()) {
+        auto flat = child;
+        BaseVector::flattenVector(flat);
+        children.push_back(WaveVector::create(flat->type(), arena));
+        fillWaveVector(
+            flat.get(), *children.back(), transfers, arena, totalBytes);
+      }
+      target.setChildren(std::move(children));
+      return;
+    }
+    default: {
+      auto bytes = size * type->cppSizeInBytes();
+      transfers.emplace_back(
+          source->values()->as<char>(), target.values<char>(), bytes);
+      totalBytes += static_cast<int64_t>(bytes);
+      return;
+    }
+  }
+}
+} // namespace
+
 void transferVector(
     const BaseVector* source,
     int32_t index,
@@ -78,32 +196,14 @@ void transferVector(
   if (waveVectors.size() <= index) {
     waveVectors.resize(index + 1);
   }
-  ensureWaveVector(waveVectors[index], source, arena);
+  if (!waveVectors[index]) {
+    waveVectors[index] = WaveVector::create(source->type(), arena);
+  }
+  fillWaveVector(source, *waveVectors[index], transfers, arena, totalBytes);
   if (operands.size() <= index) {
     operands.resize(index + 1);
   }
   waveVectors[index]->toOperand(&operands[index]);
-  auto values = source->values();
-  auto rawNulls = source->rawNulls();
-  if (values) {
-    auto rawValues = values->as<char>();
-    if (source->typeKind() == TypeKind::BOOLEAN) {
-      auto bytes = bits::nbytes(source->size());
-      transfers.emplace_back(
-          rawValues, waveVectors[index]->values<char>(), bytes);
-      totalBytes += bytes;
-    } else {
-      auto bytes = source->size() * source->type()->cppSizeInBytes();
-      transfers.emplace_back(
-          rawValues, waveVectors[index]->values<char>(), bytes);
-      totalBytes += bytes;
-    }
-    if (rawNulls) {
-      auto bytes = bits::nbytes(source->size());
-      transfers.emplace_back(rawNulls, waveVectors[index]->nulls(), bytes);
-      totalBytes += bytes;
-    }
-  }
 }
 
 void vectorsToDevice(

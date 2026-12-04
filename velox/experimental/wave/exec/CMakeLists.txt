@@ -21,10 +21,12 @@ add_library(
   OBJECT
   AggregateGen.cpp
   JoinGen.cpp
+  LambdaGen.cpp
   HashGen.cpp
   ExprKernel.cu
   Instruction.cpp
   RegisterFunctions.cpp
+  VarlenFunctions.cpp
   WaveRegistry.cpp
   ToWave.cpp
   SimpleAggregate.cpp
