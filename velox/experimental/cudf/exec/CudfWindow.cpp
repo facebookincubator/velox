@@ -292,6 +292,46 @@ std::unique_ptr<cudf::column> computeFullPartitionAverage(
   return std::move(result->release()[0]);
 }
 
+// Computes AVG over a whole partition from input widened to DECIMAL128.
+std::unique_ptr<cudf::column> computeFullPartitionDecimalAverage(
+    const cudf::table_view& partitionKeys,
+    cudf::column_view inputColumn,
+    const TypePtr& resultType,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) {
+  VELOX_CHECK(
+      inputColumn.type().id() == cudf::type_id::DECIMAL128,
+      "DECIMAL AVG input must be widened to DECIMAL128 (type is {})",
+      cudf::type_to_name(inputColumn.type()));
+
+  auto const tempMr = get_temp_mr();
+  auto sumAggregation = cudf::make_sum_aggregation<cudf::rolling_aggregation>();
+  auto const unbounded = cudf::window_bounds::unbounded();
+  auto sum = cudf::grouped_rolling_window(
+      partitionKeys,
+      inputColumn,
+      unbounded,
+      unbounded,
+      /*min_periods=*/1,
+      *sumAggregation,
+      stream,
+      tempMr);
+  auto countAggregation =
+      cudf::make_count_aggregation<cudf::rolling_aggregation>(
+          cudf::null_policy::EXCLUDE);
+  auto count = cudf::grouped_rolling_window(
+      partitionKeys,
+      inputColumn,
+      unbounded,
+      unbounded,
+      /*min_periods=*/1,
+      *countAggregation,
+      stream,
+      tempMr);
+  return finalizeDecimalAverage(
+      std::move(sum), std::move(count), resultType, stream, mr);
+}
+
 bool containsMap(const TypePtr& type) {
   if (type->isMap()) {
     return true;
@@ -1108,56 +1148,6 @@ std::unique_ptr<cudf::column> CudfWindow::computeNthValueColumn(
       partKeys, inputCol, func, std::move(agg), isFullPartition, stream, mr);
 }
 
-std::unique_ptr<cudf::column> CudfWindow::computeDecimalAverageColumn(
-    const cudf::table_view& partitionKeys,
-    cudf::column_view inputColumn,
-    const core::WindowNode::Function& function,
-    cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const {
-  VELOX_CHECK(
-      inputColumn.type().id() == cudf::type_id::DECIMAL128,
-      "DECIMAL AVG input must be widened to DECIMAL128 (type is {})",
-      cudf::type_to_name(inputColumn.type()));
-  const bool isFullPartition =
-      isFullPartitionFrame(function, !sortKeyIndices_.empty());
-  VELOX_CHECK(
-      isFullPartition, "DECIMAL AVG only supports partition-wide windows");
-
-  auto const tempMr = get_temp_mr();
-  // cuDF optimizes fully unbounded rolling windows into reduce-and-repeat for
-  // OVER (), or groupby plus a group-label gather for PARTITION BY. Reusing
-  // that path keeps row-to-group expansion and input ordering inside cuDF.
-  auto sumAggregation = cudf::make_sum_aggregation<cudf::rolling_aggregation>();
-  auto const unbounded = cudf::window_bounds::unbounded();
-  auto sum = cudf::grouped_rolling_window(
-      partitionKeys,
-      inputColumn,
-      unbounded,
-      unbounded,
-      /*min_periods=*/1,
-      *sumAggregation,
-      stream,
-      tempMr);
-  auto countAggregation =
-      cudf::make_count_aggregation<cudf::rolling_aggregation>(
-          cudf::null_policy::EXCLUDE);
-  auto count = cudf::grouped_rolling_window(
-      partitionKeys,
-      inputColumn,
-      unbounded,
-      unbounded,
-      /*min_periods=*/1,
-      *countAggregation,
-      stream,
-      tempMr);
-  return finalizeDecimalAverage(
-      std::move(sum),
-      std::move(count),
-      function.functionCall->type(),
-      stream,
-      mr);
-}
-
 std::unique_ptr<cudf::column> CudfWindow::computeAggregateColumn(
     const cudf::table_view& partKeys,
     cudf::column_view inputCol,
@@ -1361,8 +1351,11 @@ RowVectorPtr CudfWindow::doGetOutput() {
       const bool isFullPartition =
           isFullPartitionFrame(func, !sortKeyIndices_.empty());
       if (isDecimalAverage) {
-        windowResultCols[funcIndex] =
-            computeDecimalAverageColumn(partKeys, inputCol, func, stream_, mr);
+        VELOX_CHECK(
+            isFullPartition,
+            "DECIMAL AVG only supports partition-wide windows");
+        windowResultCols[funcIndex] = computeFullPartitionDecimalAverage(
+            partKeys, inputCol, func.functionCall->type(), stream_, mr);
       } else if (
           isFullPartition && partKeys.num_columns() == 0 &&
           (sortKeyIndices_.empty() || baseName == "avg")) {

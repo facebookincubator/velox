@@ -142,16 +142,6 @@ class CudfWindow : public CudfOperatorBase {
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) const;
 
-  // Computes partition-wide DECIMAL AVG from fully unbounded DECIMAL128 SUM
-  // and non-null COUNT columns. cuDF expands partition results to input rows;
-  // the shared finalizer preserves Velox result type and rounding semantics.
-  std::unique_ptr<cudf::column> computeDecimalAverageColumn(
-      const cudf::table_view& partitionKeys,
-      cudf::column_view inputColumn,
-      const core::WindowNode::Function& function,
-      cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const;
-
   // Dispatch ROWS window frames to grouped_rolling_window. RANGE frames are
   // handled separately by the batched grouped_range_rolling_window path.
   std::unique_ptr<cudf::column> invokeGroupedRollingWindow(
