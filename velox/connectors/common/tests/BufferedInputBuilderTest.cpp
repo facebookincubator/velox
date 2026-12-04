@@ -62,7 +62,7 @@ class BufferedInputBuilderTest : public testing::Test,
                          .build();
     FileHandle fileHandle;
     fileHandle.file = std::make_shared<InMemoryReadFile>(std::string("data"));
-    dwio::common::ReaderOptions readerOptions(pool());
+    dwio::common::ReaderOptions readerOptions(pool(), nullptr);
     readerOptions.setFileFormat(format);
 
     const auto input = BufferedInputBuilder::createDefault(

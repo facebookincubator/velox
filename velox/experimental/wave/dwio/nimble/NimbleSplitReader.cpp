@@ -52,7 +52,7 @@ NimbleSplitReader::NimbleSplitReader(
       params_.ioStats.get());
   // The same options and BufferedInput as a CPU reader of the split, e.g. a
   // CachedBufferedInput if there is a cache.
-  dwio::common::ReaderOptions readerOptions(queryCtx->memoryPool());
+  dwio::common::ReaderOptions readerOptions(queryCtx->memoryPool(), nullptr);
   connector::FileSplitReader::configureReaderOptions(
       params_.hiveConfig,
       queryCtx,
