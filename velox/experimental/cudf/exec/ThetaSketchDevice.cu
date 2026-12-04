@@ -24,9 +24,13 @@
 #include <cudf/utilities/span.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
+#include <rmm/device_uvector.hpp>
+#include <rmm/exec_policy.hpp>
+
 #include <cuda/iterator>
 #include <cuda/std/cstddef>
 #include <cuda/std/span>
+#include <thrust/copy.h>
 
 #include <datasketches/cuda/theta.hpp>
 
@@ -150,14 +154,15 @@ std::vector<uint8_t> mergeSerializedThetaSketches(
   }
 
   cudf::strings_column_view const strings(sketches);
-  CUDF_EXPECTS(
-      strings.offsets().type().id() == cudf::type_id::INT32,
-      "Serialized Theta sketches must have 32-bit offsets");
+  rmm::device_uvector<int64_t> deviceOffsets(sketches.size() + 1, stream, mr);
+  thrust::copy_n(
+      rmm::exec_policy_nosync(stream, mr),
+      cudf::detail::offsetalator_factory::make_input_iterator(
+          strings.offsets(), strings.offset()),
+      deviceOffsets.size(),
+      deviceOffsets.begin());
   auto const offsets = cudf::detail::make_std_vector(
-      cudf::device_span<cudf::size_type const>{
-          strings.offsets().data<cudf::size_type>() + strings.offset(),
-          static_cast<size_t>(sketches.size()) + 1},
-      stream);
+      cudf::device_span<int64_t const>{deviceOffsets}, stream);
   auto const bytes = cudf::detail::make_std_vector(
       cudf::device_span<uint8_t const>{
           reinterpret_cast<uint8_t const*>(strings.chars_begin(stream)) +
