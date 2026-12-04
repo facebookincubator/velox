@@ -161,12 +161,19 @@ std::optional<std::string> tableScanCannotReadReason(
     const exec::Operator* op,
     const core::TableScanNode& tableScanNode);
 
-/// Returns a reason if the cuDF connector declines 'tableScanNode'
+/// Returns a reason if the cuDF connector declines 'op'/'planNode'
 /// specifically because of TIMESTAMP reader precision or unrepresentable
 /// TIMESTAMP filter bounds/constants, independent of other rejection reasons.
 std::optional<std::string> tableScanTimestampFallbackReason(
     const exec::Operator* op,
-    const core::TableScanNode& tableScanNode);
+    const core::PlanNodePtr& planNode);
+
+/// Returns a reason to keep non-TableScan operators in the task on CPU if
+/// 'root' contains any statically detectable source of TIMESTAMP values not
+/// representable in the configured cudf.timestamp_unit.
+std::optional<std::string> findTaskTimestampFallbackReason(
+    const core::PlanNodePtr& root,
+    core::QueryCtx* queryCtx);
 
 /// Register all operator adapters.
 ///
