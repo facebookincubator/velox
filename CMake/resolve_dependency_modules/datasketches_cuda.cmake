@@ -14,8 +14,8 @@
 
 include_guard(GLOBAL)
 
-# Headers for the Theta sketch of the cuDF backend. Included by cudf.cmake after
-# cuDF, whose CCCL sources provide cudax.
+# Headers for the Theta sketch of the cuDF backend. Resolved after cuDF, whose
+# CCCL sources provide cudax.
 
 # datasketches-cuda commit cf21bea from 2026-12-04 (apache/datasketches-cuda#23,
 # byte-range keys), built on CCCL 3.6.0 like cuDF 26.12
@@ -30,14 +30,13 @@ set(
 )
 velox_resolve_dependency_url(datasketches_cuda)
 
-# Only the headers are used. SOURCE_SUBDIR names a directory without a
-# CMakeLists.txt, so the project's own build is not configured.
+# Download only: only the headers are used.
 FetchContent_Declare(
   datasketches_cuda
   URL ${VELOX_datasketches_cuda_SOURCE_URL}
   URL_HASH ${VELOX_datasketches_cuda_BUILD_SHA256_CHECKSUM}
   SOURCE_SUBDIR
-  include
+  no-cmake
   UPDATE_DISCONNECTED 1
 )
 FetchContent_MakeAvailable(datasketches_cuda)
@@ -55,29 +54,41 @@ set(
 )
 velox_resolve_dependency_url(datasketches_cpp)
 
+# Download only: only the headers are used.
 FetchContent_Declare(
   datasketches_cpp
   URL ${VELOX_datasketches_cpp_SOURCE_URL}
   URL_HASH ${VELOX_datasketches_cpp_BUILD_SHA256_CHECKSUM}
   SOURCE_SUBDIR
-  common/include
+  no-cmake
   UPDATE_DISCONNECTED 1
 )
 FetchContent_MakeAvailable(datasketches_cpp)
 
-# The Theta headers also include cudax, which is in the CCCL sources cuDF
-# fetched but not part of the cuDF build.
-set(VELOX_CUDAX_INCLUDE_DIR "${CPM_PACKAGE_CCCL_SOURCE_DIR}/cudax/include")
-if(NOT EXISTS "${VELOX_CUDAX_INCLUDE_DIR}/cuda/experimental")
-  message(FATAL_ERROR "cudax headers not found in the CCCL sources: ${VELOX_CUDAX_INCLUDE_DIR}")
+# The Theta headers also include cudax, which is in the CCCL sources a cuDF
+# built from source fetched but not part of the cuDF build. A system cuDF has
+# no cudax, so cudax_DIR must name it.
+find_package(
+  cudax
+  CONFIG
+  QUIET
+  NO_DEFAULT_PATH
+  HINTS "${CPM_PACKAGE_CCCL_SOURCE_DIR}/lib/cmake/cudax"
+)
+if(NOT cudax_FOUND)
+  message(
+    FATAL_ERROR
+    "The Theta sketch of the cuDF backend needs cudax of the CCCL version cuDF uses. "
+    "A cuDF that Velox builds from source (cudf_SOURCE=BUNDLED) provides it. "
+    "For a system cuDF, set cudax_DIR to the lib/cmake/cudax directory of that CCCL version."
+  )
 endif()
 
-add_library(velox_datasketches_cuda INTERFACE)
+add_library(datasketches_cuda INTERFACE)
+add_library(datasketches::cuda ALIAS datasketches_cuda)
 target_include_directories(
-  velox_datasketches_cuda
+  datasketches_cuda
   SYSTEM
-  INTERFACE
-    ${datasketches_cuda_SOURCE_DIR}/include
-    ${datasketches_cpp_SOURCE_DIR}/common/include
-    ${VELOX_CUDAX_INCLUDE_DIR}
+  INTERFACE ${datasketches_cuda_SOURCE_DIR}/include ${datasketches_cpp_SOURCE_DIR}/common/include
 )
+target_link_libraries(datasketches_cuda INTERFACE cudax::cudax)

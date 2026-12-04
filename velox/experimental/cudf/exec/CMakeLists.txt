@@ -15,7 +15,7 @@
 # Kept apart from velox_cudf_exec so that only this file sees the
 # datasketches-cuda, cudax and datasketches-cpp include directories.
 add_library(velox_cudf_theta_sketch ThetaSketchDevice.cu)
-target_link_libraries(velox_cudf_theta_sketch PUBLIC cudf::cudf PRIVATE velox_datasketches_cuda)
+target_link_libraries(velox_cudf_theta_sketch PUBLIC cudf::cudf PRIVATE datasketches::cuda)
 
 add_library(
   velox_cudf_exec
