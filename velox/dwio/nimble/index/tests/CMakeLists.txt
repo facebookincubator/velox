@@ -112,6 +112,14 @@ add_executable(nimble_index_projector_test NimbleIndexProjectorTest.cpp)
 add_test(nimble_index_projector_test nimble_index_projector_test)
 target_link_libraries(nimble_index_projector_test nimble_velox_index_test_base gtest_main)
 
+add_executable(nimble_index_projector_filter_test NimbleIndexProjectorFilterTest.cpp)
+add_test(nimble_index_projector_filter_test nimble_index_projector_filter_test)
+target_link_libraries(
+  nimble_index_projector_filter_test
+  nimble_velox_index_test_base
+  gtest_main
+)
+
 add_executable(nimble_index_scan_cursor_test IndexScanCursorTest.cpp)
 add_test(nimble_index_scan_cursor_test nimble_index_scan_cursor_test)
 target_link_libraries(nimble_index_scan_cursor_test nimble_velox_index_test_base Folly::folly)

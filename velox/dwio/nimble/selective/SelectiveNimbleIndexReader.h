@@ -18,6 +18,7 @@
 
 #include <folly/container/F14Map.h>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -33,6 +34,8 @@
 #include "velox/serializers/KeyEncoder.h"
 
 namespace facebook::nimble {
+
+class StreamReader;
 
 /// SelectiveNimbleIndexReader implements the IndexReader interface for
 /// Nimble files with cluster indexes. It handles:
@@ -52,6 +55,23 @@ class SelectiveNimbleIndexReader : public velox::dwio::common::IndexReader {
   /// an earlier stripe instead of building.
   static constexpr std::string_view kNumReusedFlatMapKeyNodes{
       "numReusedFlatMapKeyNodes"};
+
+  /// Runtime stat counting the stripes that lookups read through encoding
+  /// views (RowReaderOptions::nimbleIndexLookupEncodingView()).
+  static constexpr std::string_view kNumEncodingViewStripes{
+      "numEncodingViewStripes"};
+
+  /// Runtime stat counting the readers that switched from encoding views to
+  /// column readers, because a stripe holds an encoding without a view.
+  static constexpr std::string_view kNumEncodingViewFallbacks{
+      "numEncodingViewFallbacks"};
+
+  /// Runtime stat counting the readers whose options enable encoding views but
+  /// whose lookups read through column readers, because the lookup has
+  /// filters, prunes values nested in a column other than the keys of a
+  /// FlatMap, or reads a column that encoding views cannot read.
+  static constexpr std::string_view kNumEncodingViewIneligibleReaders{
+      "numEncodingViewIneligibleReaders"};
 
   SelectiveNimbleIndexReader(
       std::shared_ptr<ReaderBase> readerBase,
@@ -175,6 +195,11 @@ class SelectiveNimbleIndexReader : public velox::dwio::common::IndexReader {
   // index lookups for all encoded key bounds.
   void resolveRequestStripes();
 
+  // Maps each request from 'firstRequest' on to the stripes it reads, from the
+  // row range that the index lookup found for it, and resets its output state.
+  // Fills 'stripes_' and 'stripeToRequests_' with those stripes only.
+  void planRequestStripes(velox::vector_size_t firstRequest);
+
   // Loads the current stripe if not already loaded.
   // @return True if a stripe was loaded, false if no more stripes.
   bool loadStripe();
@@ -275,6 +300,44 @@ class SelectiveNimbleIndexReader : public velox::dwio::common::IndexReader {
       const velox::RowTypePtr& fileType,
       const velox::common::ScanSpec& scanSpec);
 
+  // How lookups through encoding views produce one column of 'outputType_'.
+  struct ViewColumn {
+    // Index of the column in the output of 'streamReader_', or nullopt for a
+    // constant column, which the reader does not read.
+    std::optional<size_t> readerColumn;
+
+    // Value of a constant column, such as a partition key.
+    velox::VectorPtr constantValue;
+
+    // For a FlatMap column read as a struct, the index of each field of the
+    // output struct in the struct that 'streamReader_' returns, or nullopt for
+    // a field that reads as null: a key that the file lacks, or a field that
+    // subfield pruning removed. Empty for other columns.
+    std::vector<std::optional<size_t>> structFields;
+  };
+
+  // Builds 'streamReader_' when the options enable encoding views and the
+  // lookups can read every column through them. Leaves it null otherwise.
+  void initEncodingViews();
+
+  // Returns the next batch of the current lookup, read through encoding views.
+  // Switches to column readers when a stripe holds an encoding without a view.
+  std::unique_ptr<Result> nextWithEncodingViews(
+      velox::vector_size_t maxOutputRows);
+
+  // Binds the projected streams of 'stripe' to 'streamReader_', unless the
+  // stripe is bound already.
+  void bindEncodingViewStripe(uint32_t stripe);
+
+  // Returns 'output', which 'streamReader_' filled, as a vector of
+  // 'outputType_'.
+  velox::RowVectorPtr alignEncodingViewOutput(
+      const velox::VectorPtr& output) const;
+
+  // Drops 'streamReader_' and continues the current lookup through column
+  // readers from 'firstRequest', the first request not yet returned.
+  void fallBackToColumnReaders(velox::vector_size_t firstRequest);
+
   const std::shared_ptr<ReaderBase> readerBase_;
   const velox::dwio::common::RowReaderOptions options_;
   const std::unique_ptr<const EncodingFactory> encodingFactory_;
@@ -326,6 +389,40 @@ class SelectiveNimbleIndexReader : public velox::dwio::common::IndexReader {
   velox::vector_size_t nextOutputRequest_{0};
   velox::vector_size_t lastReadyOutputRequest_{-1};
   velox::vector_size_t readyOutputRows_{0};
+
+  // Reads lookups through encoding views. Null when the options do not enable
+  // them, when the lookups cannot read every column through them, and after a
+  // fallback to column readers.
+  std::unique_ptr<StreamReader> streamReader_;
+
+  // File stream ids of the projected streams, in the stream order of
+  // 'streamReader_'.
+  std::vector<uint32_t> viewStreamIds_;
+
+  // How the encoding views produce each column of 'outputType_'.
+  std::vector<ViewColumn> viewColumns_;
+
+  // Stripe bound to 'streamReader_', kept across batches and lookups.
+  std::optional<uint32_t> viewBoundStripe_;
+
+  // Inputs of the streams of the bound stripe, which hold the bytes that the
+  // views point into.
+  std::vector<std::unique_ptr<velox::dwio::common::SeekableInputStream>>
+      viewStreamInputs_;
+
+  // Copies of the streams of the bound stripe that the input returned in
+  // several pieces.
+  std::vector<velox::BufferPtr> viewStreamCopies_;
+
+  // Output rows of each request of the current lookup, which
+  // maxRowsPerRequest caps.
+  std::vector<velox::vector_size_t> viewRequestRows_;
+
+  // First request of the current lookup that encoding views have not returned.
+  velox::vector_size_t nextViewRequest_{0};
+
+  // Last request of the current lookup with output rows, or -1.
+  velox::vector_size_t lastViewRequest_{-1};
 
   void addStat(std::string_view name, int64_t value) {
     stats_[std::string(name)].addValue(value);
