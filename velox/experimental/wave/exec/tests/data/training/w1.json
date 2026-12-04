@@ -1,0 +1,20 @@
+{
+  "comment": "Profile w1, the same as defaultTrainingDataConfig(false): generic dense, integer, id list and id score list columns, independent rows, hashed ids. 2 stripes of 4,000 rows per file, about 15 KB per row decoded.",
+  "numFiles": 64,
+  "stripesPerFile": 2,
+  "rowsPerStripe": 4000,
+  "rowsPerChunk": 4000,
+  "seed": 1,
+  "groups": [
+    {"name": "d", "kind": "dense", "count": 1600, "coverage": [0.05, 1],
+     "cardinality": [16, 65536], "zeroShare": 0.3},
+    {"name": "i", "kind": "integer", "count": 200, "coverage": [0.05, 1],
+     "cardinality": [2, 1048576], "zeroShare": 0.1},
+    {"name": "l", "kind": "idList", "count": 300, "coverage": [0.05, 1],
+     "meanLength": [1, 20], "maxLength": 1000, "vocabulary": [1000, 4194304],
+     "repeatShare": 0.3},
+    {"name": "s", "kind": "idScoreList", "count": 100, "coverage": [0.05, 1],
+     "cardinality": [16, 4096], "meanLength": [1, 20], "maxLength": 1000,
+     "vocabulary": [1000, 4194304], "repeatShare": 0.3}
+  ]
+}
