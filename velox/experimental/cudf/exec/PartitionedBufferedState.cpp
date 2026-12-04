@@ -17,6 +17,7 @@
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/PartitionedBufferedState.h"
+#include "velox/experimental/cudf/exec/Utilities.h"
 
 #include "velox/common/base/XxHashInline.h"
 
@@ -59,6 +60,10 @@ partitionByHashRouting(
   // TODO: cudf::hash_partition_indices() (cudf#20891) returns the row indices
   // grouped by bucket instead of the reordered table. With it the rows of one
   // target at a time could be gathered here.
+  // TODO: Gather the rows of every target into a table of its own in one
+  // pass, once libcudf can do that. The targets would then share no table,
+  // and PartitionedBufferedState would not have to copy slices out of a
+  // mostly unused table to release it.
   auto [partitioned, bucketOffsets] = cudf::hash_partition(
       input,
       routing.keyIndices,
@@ -94,14 +99,15 @@ std::vector<InputChunk> routeChunkByHash(
 
   auto [partitioned, offsets] =
       partitionByHashRouting(input.view, routing, input.stream, mr);
-  auto tableOwner = std::shared_ptr<cudf::table>(std::move(partitioned));
+  auto sharedTable = std::make_shared<SharedTable>(
+      std::move(partitioned), routing.numMostlyUnusedTables);
   // cudf::split() takes the offsets between the parts only.
   const std::vector<cudf::size_type> splits(
       offsets.begin() + 1, offsets.end() - 1);
-  auto views = cudf::split(tableOwner->view(), splits, input.stream);
+  auto views = cudf::split(sharedTable->table().view(), splits, input.stream);
   VELOX_CHECK_EQ(views.size(), chunks.size());
   const auto bytesPerRow =
-      static_cast<double>(tableOwner->alloc_size()) / input.size();
+      static_cast<double>(sharedTable->table().alloc_size()) / input.size();
   for (size_t i = 0; i < chunks.size(); ++i) {
     if (views[i].num_rows() > 0) {
       chunks[i] = InputChunk{
@@ -110,11 +116,49 @@ std::vector<InputChunk> routeChunkByHash(
           views[i],
           input.stream,
           nullptr,
-          tableOwner,
+          SharedTable::holdRows(sharedTable, views[i].num_rows()),
           static_cast<uint64_t>(bytesPerRow * views[i].num_rows())};
     }
   }
   return chunks;
+}
+
+SharedTable::SharedTable(
+    std::unique_ptr<cudf::table> table,
+    std::shared_ptr<size_t> numMostlyUnused)
+    : table_(std::move(table)), numMostlyUnused_(std::move(numMostlyUnused)) {
+  VELOX_CHECK_NOT_NULL(table_);
+}
+
+// static
+std::shared_ptr<SharedTable> SharedTable::holdRows(
+    const std::shared_ptr<SharedTable>& table,
+    size_t numRows) {
+  table->setNumRowsInUse(table->numRowsInUse_ + numRows);
+  // The holder keeps the table alive, and gives the rows back when its last
+  // copy is gone.
+  return std::shared_ptr<SharedTable>(
+      table.get(), [table, numRows](SharedTable* /*unused*/) {
+        table->setNumRowsInUse(table->numRowsInUse_ - numRows);
+      });
+}
+
+bool SharedTable::mostlyUnused() const {
+  return numRowsInUse_ > 0 &&
+      2 * numRowsInUse_ < static_cast<size_t>(table_->num_rows());
+}
+
+void SharedTable::setNumRowsInUse(size_t numRowsInUse) {
+  const bool wasMostlyUnused = mostlyUnused();
+  numRowsInUse_ = numRowsInUse;
+  if (numMostlyUnused_ == nullptr || mostlyUnused() == wasMostlyUnused) {
+    return;
+  }
+  if (wasMostlyUnused) {
+    --*numMostlyUnused_;
+  } else {
+    ++*numMostlyUnused_;
+  }
 }
 
 InputChunk makeOwnedChunk(CudfVectorPtr table, const TypePtr& type) {
@@ -145,18 +189,59 @@ InputChunk makeBorrowedChunk(
 }
 
 CudfVectorPtr releaseChunk(InputChunk chunk) {
-  auto table = std::move(chunk.owner);
-  if (!table) {
+  const auto numRows = chunk.size();
+  if (!chunk.owner) {
     // Copy the slice out, so that the table it shares with other chunks can
     // be released.
-    auto copy = std::make_unique<cudf::table>(
-        chunk.view, chunk.stream, withTempMr(get_output_mr()));
-    const auto numRows = copy->num_rows();
-    table = std::make_shared<CudfVector>(
-        chunk.pool, chunk.type, numRows, std::move(copy), chunk.stream);
+    std::vector<InputChunk> slice;
+    slice.push_back(std::move(chunk));
+    chunk = copyChunks(std::move(slice));
   }
-  VELOX_CHECK_EQ(table->size(), chunk.size());
-  return table;
+  VELOX_CHECK_EQ(chunk.owner->size(), numRows);
+  return std::move(chunk.owner);
+}
+
+InputChunk copyChunks(std::vector<InputChunk> chunks) {
+  VELOX_CHECK(!chunks.empty());
+  auto* pool = chunks.front().pool;
+  const auto type = chunks.front().type;
+  const auto stream = chunks.front().stream;
+
+  uint64_t flatSize{0};
+  std::unique_ptr<cudf::table> copy;
+  if (chunks.size() == 1) {
+    flatSize = chunks.front().flatSize;
+    copy = std::make_unique<cudf::table>(
+        chunks.front().view, stream, withTempMr(get_output_mr()));
+  } else {
+    std::vector<cudf::table_view> views;
+    std::vector<cuda::stream_ref> inputStreams;
+    views.reserve(chunks.size());
+    inputStreams.reserve(chunks.size());
+    for (const auto& chunk : chunks) {
+      flatSize += chunk.flatSize;
+      views.push_back(chunk.view);
+      inputStreams.push_back(chunk.stream);
+    }
+    try {
+      // Makes the chunks' streams wait for the copy, so that releasing the
+      // chunks cannot race it.
+      copy = concatenateViews(views, inputStreams, stream, get_output_mr());
+    } catch (...) {
+      // A copy that failed part way may still read the chunks on 'stream'.
+      // Wait for it before unwinding releases them.
+      stream.sync();
+      throw;
+    }
+  }
+  chunks.clear();
+
+  const auto numRows = copy->num_rows();
+  auto vector = std::make_shared<CudfVector>(
+      pool, type, numRows, std::move(copy), stream);
+  const auto view = vector->getTableView();
+  return InputChunk{
+      pool, type, view, stream, std::move(vector), nullptr, flatSize};
 }
 
 // static
@@ -179,6 +264,7 @@ PartitionedBufferedState::PartitionedBufferedState(
   routing_.keyIndices = ops_->keyIndices();
   routing_.seed = options_.hashSeed;
   routing_.numBuckets = options_.numBuckets;
+  routing_.numMostlyUnusedTables = std::make_shared<size_t>(0);
   updateRouting();
 }
 
@@ -195,23 +281,25 @@ void PartitionedBufferedState::addInput(CudfVectorPtr rawInput) {
 
   if (leaves_.size() == 1) {
     insert(0, std::move(prepared));
-    return;
+  } else {
+    if (routingStale_) {
+      updateRouting();
+    }
+    // One hash partitioning pass takes the batch to its leaves, however often
+    // they have been split.
+    auto chunks = ops_->routeInput(prepared, routing_);
+    VELOX_CHECK_EQ(chunks.size(), leaves_.size());
+    prepared = InputChunk{};
+    // A leaf that splits puts its children in its place, which moves the
+    // leaves after it. Going backwards keeps the leaves that still wait for
+    // their chunk where they were.
+    for (auto i = chunks.size(); i-- > 0;) {
+      insert(i, std::move(chunks[i]));
+    }
   }
-
-  if (routingStale_) {
-    updateRouting();
-  }
-  // One hash partitioning pass takes the batch to its leaves, however often
-  // they have been split.
-  auto chunks = ops_->routeInput(prepared, routing_);
-  VELOX_CHECK_EQ(chunks.size(), leaves_.size());
-  prepared = InputChunk{};
-  // A leaf that splits puts its children in its place, which moves the leaves
-  // after it. Going backwards keeps the leaves that still wait for their
-  // chunk where they were.
-  for (auto i = chunks.size(); i-- > 0;) {
-    insert(i, std::move(chunks[i]));
-  }
+  // Every chunk of this input is in a leaf now, so the rows that are still in
+  // use of a table are the ones that leaves hold.
+  releaseMostlyUnusedTables();
 }
 
 CudfVectorPtr PartitionedBufferedState::drainNextOutput() {
@@ -343,6 +431,7 @@ void PartitionedBufferedState::splitLeafAndAddInput(
   split.keyIndices = routing_.keyIndices;
   split.seed = routing_.seed;
   split.numBuckets = routing_.numBuckets;
+  split.numMostlyUnusedTables = routing_.numMostlyUnusedTables;
   split.bucketBounds.reserve(numChildren + 1);
   for (size_t child = 0; child <= numChildren; ++child) {
     split.bucketBounds.push_back(
@@ -456,6 +545,17 @@ bool PartitionedBufferedState::newLeafCouldPassLimits(
   }
   return bound->rows > options_.maxRowsPerLeaf ||
       (hasByteLimit() && bound->bytes > options_.maxBytesPerLeaf);
+}
+
+void PartitionedBufferedState::releaseMostlyUnusedTables() {
+  if (*routing_.numMostlyUnusedTables == 0) {
+    return;
+  }
+  for (auto& leaf : leaves_) {
+    if (leaf.state) {
+      numCopiedOutRows_ += ops_->releaseMostlyUnusedTables(*leaf.state);
+    }
+  }
 }
 
 void PartitionedBufferedState::updateRouting() {

@@ -41,6 +41,9 @@ struct DistinctLeafState final : public BufferedState {
   // Totals over 'chunks'.
   size_t rows{0};
   uint64_t flatSize{0};
+  // Number of chunks that are slices of a shared table. They are the last
+  // chunks of 'chunks', so that they are found without visiting the others.
+  size_t numSlices{0};
 };
 
 } // namespace
@@ -106,6 +109,33 @@ class CudfDistinct::DistinctBufferedStateOps final : public BufferedStateOps {
     }
     merge(state);
     return true;
+  }
+
+  size_t releaseMostlyUnusedTables(BufferedState& leaf) override {
+    auto& state = asLeafState(leaf);
+    auto& chunks = state.chunks;
+    std::vector<InputChunk> slices;
+    size_t numRows{0};
+    const auto firstSlice = chunks.size() - state.numSlices;
+    for (auto i = chunks.size(); i-- > firstSlice;) {
+      if (chunks[i].onMostlyUnusedTable()) {
+        numRows += chunks[i].size();
+        slices.push_back(std::move(chunks[i]));
+        // The last chunk, a slice that was already visited, fills the gap.
+        if (i + 1 < chunks.size()) {
+          chunks[i] = std::move(chunks.back());
+        }
+        chunks.pop_back();
+      }
+    }
+    if (slices.empty()) {
+      return 0;
+    }
+    // One copy holds the same keys as the slices, so the totals of the leaf
+    // and 'merged' stay as they are.
+    state.numSlices -= slices.size();
+    addChunk(state, copyChunks(std::move(slices)));
+    return numRows;
   }
 
   size_t leafRowCount(const BufferedState& leaf) const override {
@@ -176,8 +206,22 @@ class CudfDistinct::DistinctBufferedStateOps final : public BufferedStateOps {
   void append(DistinctLeafState& state, InputChunk chunk) const {
     state.rows += chunk.size();
     state.flatSize += chunk.flatSize;
-    state.chunks.push_back(std::move(chunk));
+    addChunk(state, std::move(chunk));
     state.merged = false;
+  }
+
+  // Adds 'chunk' to the chunks of 'state' and keeps the slices of shared
+  // tables last.
+  void addChunk(DistinctLeafState& state, InputChunk chunk) const {
+    auto& chunks = state.chunks;
+    const bool isSlice = chunk.tableOwner != nullptr;
+    chunks.push_back(std::move(chunk));
+    if (isSlice) {
+      ++state.numSlices;
+    } else if (state.numSlices > 0) {
+      // Trade places with the first slice.
+      std::swap(chunks.back(), chunks[chunks.size() - 1 - state.numSlices]);
+    }
   }
 
   // Replaces the chunks of 'state' by one chunk that holds every key once.
@@ -215,6 +259,7 @@ class CudfDistinct::DistinctBufferedStateOps final : public BufferedStateOps {
 
     state.rows = 0;
     state.flatSize = 0;
+    state.numSlices = 0;
     if (keys) {
       append(state, makeOwnedChunk(std::move(keys), owner_.outputType_));
     }
@@ -359,10 +404,18 @@ RowVectorPtr CudfDistinct::doGetOutput() {
 
   if (!statePartitionsRecorded_) {
     statePartitionsRecorded_ = true;
-    stats_.wlock()->addRuntimeStat(
+    auto lockedStats = stats_.wlock();
+    lockedStats->addRuntimeStat(
         std::string{kGroupbyStatePartitionsStat},
         RuntimeCounter(
             static_cast<int64_t>(partitionedBufferedState_->numLeaves())));
+    if (partitionedBufferedState_->numCopiedOutRows() > 0) {
+      lockedStats->addRuntimeStat(
+          std::string{kGroupbyStateCopiedOutRowsStat},
+          RuntimeCounter(
+              static_cast<int64_t>(
+                  partitionedBufferedState_->numCopiedOutRows())));
+    }
   }
 
   auto output = partitionedBufferedState_->drainNextOutput();

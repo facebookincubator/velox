@@ -35,6 +35,12 @@ namespace facebook::velox::cudf_velox {
 inline constexpr std::string_view kGroupbyStatePartitionsStat{
     "groupbyStatePartitions"};
 
+// Number of rows that the buffered state of a final or single grouped
+// aggregation copied out of the tables that its hash partitions share, to
+// release those tables. Not reported if no row was copied.
+inline constexpr std::string_view kGroupbyStateCopiedOutRowsStat{
+    "groupbyStateCopiedOutRows"};
+
 // Describes how rows are routed to targets. A hash of the keys puts every row
 // in one of 'numBuckets' buckets, the way cudf::hash_partition() assigns rows
 // to that many partitions, and target i takes the buckets
@@ -51,6 +57,9 @@ struct HashRouting {
   // rows must all be in the buckets [bucketBounds.front(),
   // bucketBounds.back()).
   std::vector<int32_t> bucketBounds;
+  // Counts the tables made by routeChunkByHash() with this routing that are
+  // mostly unused, see SharedTable. Null if nothing reads the count.
+  std::shared_ptr<size_t> numMostlyUnusedTables;
 
   int32_t numTargets() const {
     return static_cast<int32_t>(bucketBounds.size()) - 1;
@@ -69,6 +78,42 @@ struct HashRouting {
         cuda::stream_ref stream,
         rmm::device_async_resource_ref mr);
 
+// A table that chunks hold slices of, the way routing gives every target a
+// slice of one reordered table. The table lives until its last slice is
+// released, so one small slice can keep all of it allocated. The table knows
+// how many of its rows are in slices that are still held, which tells when
+// copying those slices out would free most of it.
+class SharedTable {
+ public:
+  // 'numMostlyUnused', if not null, counts the tables that are mostly unused.
+  SharedTable(
+      std::unique_ptr<cudf::table> table,
+      std::shared_ptr<size_t> numMostlyUnused);
+
+  // Returns a holder of 'numRows' rows of 'table', for a chunk that views
+  // them. The rows are in use until the holder and its copies are gone.
+  [[nodiscard]] static std::shared_ptr<SharedTable> holdRows(
+      const std::shared_ptr<SharedTable>& table,
+      size_t numRows);
+
+  const cudf::table& table() const {
+    return *table_;
+  }
+
+  // True if rows are in use, and they are less than half of the table's rows.
+  // Copying the slices that are held then frees more rows than it copies.
+  bool mostlyUnused() const;
+
+ private:
+  // Sets the number of rows in use and updates the count of mostly unused
+  // tables.
+  void setNumRowsInUse(size_t numRowsInUse);
+
+  const std::unique_ptr<cudf::table> table_;
+  const std::shared_ptr<size_t> numMostlyUnused_;
+  size_t numRowsInUse_{0};
+};
+
 struct InputChunk {
   InputChunk() : stream(cudaStream_t{cudaStreamDefault}) {}
 
@@ -78,7 +123,7 @@ struct InputChunk {
       cudf::table_view view,
       cuda::stream_ref stream,
       CudfVectorPtr owner,
-      std::shared_ptr<cudf::table> tableOwner = nullptr,
+      std::shared_ptr<SharedTable> tableOwner = nullptr,
       uint64_t flatSize = 0)
       : pool(pool),
         type(std::move(type)),
@@ -93,13 +138,19 @@ struct InputChunk {
   cudf::table_view view;
   cuda::stream_ref stream;
   CudfVectorPtr owner;
-  std::shared_ptr<cudf::table> tableOwner;
+  // Set if the chunk is a slice of a table that it shares with other chunks.
+  std::shared_ptr<SharedTable> tableOwner;
   // Approximate size of the rows in bytes. Set by whoever makes the chunk,
   // and zero where nothing uses it.
   uint64_t flatSize{0};
 
   size_t size() const {
     return static_cast<size_t>(view.num_rows());
+  }
+
+  // True if the chunk is a slice of a shared table that is mostly unused.
+  bool onMostlyUnusedTable() const {
+    return tableOwner != nullptr && tableOwner->mostlyUnused();
   }
 
   bool empty() const {
@@ -132,6 +183,11 @@ struct InputChunk {
 // chunk owns, or a copy of its rows when it is a slice of a table that it
 // shares with other chunks. The chunk must not be a borrowed one.
 [[nodiscard]] CudfVectorPtr releaseChunk(InputChunk chunk);
+
+// Returns one chunk that owns a copy of the rows of 'chunks' and has their
+// flat size. Releases the chunks, and with them their hold on the tables that
+// they are slices of. The chunks must have the same type.
+[[nodiscard]] InputChunk copyChunks(std::vector<InputChunk> chunks);
 
 // Serve as the opaque base type for strategy-owned leaf state.
 class BufferedState {
@@ -189,6 +245,15 @@ class BufferedStateOps {
   // merging does not make enough room.
   virtual bool compactLeaf(BufferedState& /*leaf*/) {
     return false;
+  }
+
+  // Replace the chunks of `leaf` that are slices of a mostly unused table
+  // (InputChunk::onMostlyUnusedTable()) by copies, so that the table is
+  // released, and return the number of rows copied. The leaf's row count
+  // stays as it is. PBS calls this for every leaf after an input that left
+  // such a table. A strategy whose leaves keep no chunks has nothing to do.
+  virtual size_t releaseMostlyUnusedTables(BufferedState& /*leaf*/) {
+    return 0;
   }
 
   // Report the logical row count PBS should track for this leaf.
@@ -260,6 +325,13 @@ class BufferedStateOps {
 // fits in half of each limit, so that the cost of merging is spread over at
 // least that much input, and split otherwise.
 //
+// Routing gives the leaves slices of one table, which lives until every leaf
+// has merged or copied its slice. A leaf that only buffers a small slice would
+// keep the whole table of every batch allocated. After each input, the slices
+// that are left on a table of which less than half is still in use are copied
+// out, which releases the table. A table that is mostly in use stays shared,
+// since copying its slices would cost more than it frees.
+//
 // Typical usage:
 // 1. Define a `BufferedStateOps` implementation for the operator.
 // 2. Store any operator-specific state inside a `BufferedState` subclass.
@@ -317,6 +389,11 @@ class PartitionedBufferedState {
     return leaves_.size();
   }
 
+  // Number of rows that were copied out of mostly unused tables.
+  size_t numCopiedOutRows() const {
+    return numCopiedOutRows_;
+  }
+
  private:
   struct Leaf {
     // The leaf holds the rows of the buckets [bucketBegin, bucketEnd).
@@ -358,6 +435,10 @@ class PartitionedBufferedState {
   // has more than one bucket to divide the input among.
   bool newLeafCouldPassLimits(size_t leafIndex, const InputChunk& input) const;
 
+  // Has the leaves copy out their slices of the tables that are mostly
+  // unused, if there are any.
+  void releaseMostlyUnusedTables();
+
   // Rebuilds the bucket bounds of the leaves after a split.
   void updateRouting();
 
@@ -369,6 +450,7 @@ class PartitionedBufferedState {
   HashRouting routing_;
   bool routingStale_{false};
   size_t nextLeafToDrain_{0};
+  size_t numCopiedOutRows_{0};
 };
 
 // Owns one active leaf for operators that may flush early instead of

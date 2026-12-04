@@ -115,6 +115,18 @@ class IdentityBufferedStateOps final : public BufferedStateOps {
     return true;
   }
 
+  size_t releaseMostlyUnusedTables(BufferedState& leaf) override {
+    auto& chunk = asLeaf(leaf).chunk;
+    if (!chunk.onMostlyUnusedTable()) {
+      return 0;
+    }
+    const auto numRows = chunk.size();
+    std::vector<InputChunk> slice;
+    slice.push_back(std::move(chunk));
+    chunk = copyChunks(std::move(slice));
+    return numRows;
+  }
+
   size_t leafRowCount(const BufferedState& leaf) const override {
     return asLeaf(leaf).chunk.size();
   }
@@ -361,6 +373,28 @@ class PartitionedBufferedStateTest : public ::testing::Test,
             output->getTableView(),
             output->stream(),
             output});
+  }
+
+  // Returns the keys 0 to 'numKeys' - 1 by the target that 'routing' gives
+  // them on the device.
+  std::vector<std::vector<int64_t>> keysByTarget(
+      int64_t numKeys,
+      const HashRouting& routing) {
+    std::vector<int64_t> keys(numKeys);
+    std::iota(keys.begin(), keys.end(), 0);
+    auto input = makeChunk(keys);
+    auto [table, offsets] = partitionByHashRouting(
+        input.view, routing, input.stream, get_output_mr());
+    const auto routedKeys = toKeys(
+        InputChunk{
+            pool_.get(), rowType_, table->view(), input.stream, nullptr});
+    std::vector<std::vector<int64_t>> targets(routing.numTargets());
+    for (int32_t target = 0; target < routing.numTargets(); ++target) {
+      targets[target].assign(
+          routedKeys.begin() + offsets[target],
+          routedKeys.begin() + offsets[target + 1]);
+    }
+    return targets;
   }
 
   std::vector<std::vector<int64_t>> drainAll(PartitionedBufferedState& state) {
@@ -853,7 +887,7 @@ TEST_F(PartitionedBufferedStateTest, routedChunksShareTheSizeOfTheirTable) {
   const auto chunks = routeChunkByHash(input, routing, get_output_mr());
   ASSERT_EQ(chunks.size(), 4);
 
-  const auto tableBytes = chunks[0].tableOwner->alloc_size();
+  const auto tableBytes = chunks[0].tableOwner->table().alloc_size();
   ASSERT_GT(tableBytes, 0);
   size_t numRows = 0;
   uint64_t numBytes = 0;
@@ -870,6 +904,167 @@ TEST_F(PartitionedBufferedStateTest, routedChunksShareTheSizeOfTheirTable) {
   }
   EXPECT_EQ(numRows, keys.size());
   EXPECT_LE(numBytes, tableBytes);
+}
+
+TEST_F(PartitionedBufferedStateTest, routedTableCountsRowsInUse) {
+  std::vector<int64_t> keys(1'000);
+  std::iota(keys.begin(), keys.end(), 0);
+  auto input = makeChunk(keys);
+
+  HashRouting routing;
+  routing.keyIndices = {0};
+  routing.seed = PartitionedBufferedState::kDefaultHashSeed;
+  routing.numBuckets = 16;
+  routing.bucketBounds = {0, 4, 8, 12, 16};
+  routing.numMostlyUnusedTables = std::make_shared<size_t>(0);
+  auto chunks = routeChunkByHash(input, routing, get_output_mr());
+  ASSERT_EQ(chunks.size(), 4);
+  for (const auto& chunk : chunks) {
+    // Less than half of the rows each, so that one chunk alone leaves the
+    // table mostly unused, and three of them do not.
+    ASSERT_GT(chunk.size(), 0);
+    ASSERT_LT(chunk.size(), keys.size() / 2);
+  }
+  EXPECT_FALSE(chunks[0].onMostlyUnusedTable());
+  EXPECT_EQ(*routing.numMostlyUnusedTables, 0);
+
+  chunks[1] = InputChunk{};
+  EXPECT_FALSE(chunks[0].onMostlyUnusedTable());
+  EXPECT_EQ(*routing.numMostlyUnusedTables, 0);
+
+  chunks[2] = InputChunk{};
+  chunks[3] = InputChunk{};
+  EXPECT_TRUE(chunks[0].onMostlyUnusedTable());
+  EXPECT_EQ(*routing.numMostlyUnusedTables, 1);
+
+  // A copy of a chunk holds the same rows.
+  auto copy = chunks[0];
+  EXPECT_TRUE(copy.onMostlyUnusedTable());
+  EXPECT_EQ(*routing.numMostlyUnusedTables, 1);
+  chunks[0] = InputChunk{};
+  EXPECT_TRUE(copy.onMostlyUnusedTable());
+  EXPECT_EQ(*routing.numMostlyUnusedTables, 1);
+
+  copy = InputChunk{};
+  EXPECT_EQ(*routing.numMostlyUnusedTables, 0);
+}
+
+TEST_F(PartitionedBufferedStateTest, copyingChunksReleasesTheirTable) {
+  std::vector<int64_t> keys(1'000);
+  std::iota(keys.begin(), keys.end(), 0);
+  auto input = makeChunk(keys);
+
+  HashRouting routing;
+  routing.keyIndices = {0};
+  routing.seed = PartitionedBufferedState::kDefaultHashSeed;
+  routing.numBuckets = 16;
+  routing.bucketBounds = {0, 4, 8, 12, 16};
+  auto chunks = routeChunkByHash(input, routing, get_output_mr());
+  ASSERT_EQ(chunks.size(), 4);
+  ASSERT_LT(chunks[0].size() + chunks[1].size(), 3 * keys.size() / 4);
+  const auto expected = toKeys(chunks[0]);
+  auto expectedOfTwo = toKeys(chunks[1]);
+  expectedOfTwo.insert(expectedOfTwo.end(), expected.begin(), expected.end());
+  const auto flatSizeOfTwo = chunks[0].flatSize + chunks[1].flatSize;
+
+  // The table stays allocated while one of its slices is held.
+  chunks[2] = InputChunk{};
+  chunks[3] = InputChunk{};
+  const auto bytesWithTable = cudfAllocatedBytes();
+  ASSERT_GT(bytesWithTable, 0);
+
+  std::vector<InputChunk> slices;
+  slices.push_back(std::move(chunks[1]));
+  slices.push_back(std::move(chunks[0]));
+  auto copy = copyChunks(std::move(slices));
+  EXPECT_EQ(copy.tableOwner, nullptr);
+  EXPECT_EQ(copy.flatSize, flatSizeOfTwo);
+  EXPECT_EQ(toKeys(copy), expectedOfTwo);
+  // The copy takes less than three quarters of what the table took, so at
+  // least a quarter of the table's 8'000 bytes is free again.
+  EXPECT_LE(cudfAllocatedBytes(), bytesWithTable - 2'000);
+}
+
+// A leaf that gets one row of a batch must not keep the routed table of the
+// whole batch allocated.
+TEST_F(PartitionedBufferedStateTest, smallSliceIsCopiedOutOfItsTable) {
+  auto ops = std::make_unique<IdentityBufferedStateOps>(pool_.get(), rowType_);
+  PartitionedBufferedState state(
+      std::move(ops), {.maxRowsPerLeaf = 1'000, .numBuckets = 16});
+
+  HashRouting quarters;
+  quarters.keyIndices = {0};
+  quarters.seed = PartitionedBufferedState::kDefaultHashSeed;
+  quarters.numBuckets = 16;
+  quarters.bucketBounds = {0, 4, 8, 12, 16};
+  const auto keys = keysByTarget(10'000, quarters);
+  auto take = [&](int32_t quarter, size_t begin, size_t end) {
+    VELOX_CHECK_LE(end, keys[quarter].size());
+    return std::vector<int64_t>(
+        keys[quarter].begin() + begin, keys[quarter].begin() + end);
+  };
+  auto concat = [](std::vector<int64_t> left,
+                   const std::vector<int64_t>& right) {
+    left.insert(left.end(), right.begin(), right.end());
+    return left;
+  };
+
+  // Splits into the buckets [0, 4) and [4, 8) with 600 rows each, and
+  // [8, 16) with none. The first two leaves share the table of the split.
+  state.addInput(makeCudfVector(concat(take(0, 0, 600), take(1, 0, 600))));
+  ASSERT_EQ(state.numLeaves(), 3);
+  EXPECT_EQ(state.numCopiedOutRows(), 0);
+
+  // The first leaf merges its 200 rows. The last leaf starts with a slice of
+  // one row, which is copied out of the table of 201 rows. Half of the table
+  // of the split is still in use, so it stays shared.
+  state.addInput(makeCudfVector(concat(take(0, 600, 800), take(2, 0, 1))));
+  EXPECT_EQ(state.numLeaves(), 3);
+  EXPECT_EQ(state.numCopiedOutRows(), 1);
+
+  auto outputs = drainAll(state);
+  std::vector<size_t> numRows;
+  for (const auto& output : outputs) {
+    numRows.push_back(output.size());
+  }
+  EXPECT_THAT(numRows, testing::UnorderedElementsAre(800, 600, 1));
+}
+
+// A table that was shared in an earlier call is released once most of it is
+// unused.
+TEST_F(PartitionedBufferedStateTest, tableOfSplitIsReleasedWhenMostlyUnused) {
+  auto ops = std::make_unique<IdentityBufferedStateOps>(pool_.get(), rowType_);
+  PartitionedBufferedState state(
+      std::move(ops), {.maxRowsPerLeaf = 1'000, .numBuckets = 16});
+
+  HashRouting quarters;
+  quarters.keyIndices = {0};
+  quarters.seed = PartitionedBufferedState::kDefaultHashSeed;
+  quarters.numBuckets = 16;
+  quarters.bucketBounds = {0, 4, 8, 12, 16};
+  const auto keys = keysByTarget(10'000, quarters);
+  ASSERT_GT(keys[0].size(), 400);
+  ASSERT_GT(keys[1].size(), 701);
+
+  // Splits into the buckets [0, 4) with 400 rows, [4, 8) with 700 and
+  // [8, 16) with none. The first two leaves share the table of the split.
+  std::vector<int64_t> batch(keys[0].begin(), keys[0].begin() + 400);
+  batch.insert(batch.end(), keys[1].begin(), keys[1].begin() + 700);
+  state.addInput(makeCudfVector(batch));
+  ASSERT_EQ(state.numLeaves(), 3);
+  EXPECT_EQ(state.numCopiedOutRows(), 0);
+
+  // The second leaf merges a row, which releases its 700 rows of the table.
+  // The 400 rows of the first leaf are copied out.
+  state.addInput(makeCudfVector({keys[1][700]}));
+  EXPECT_EQ(state.numCopiedOutRows(), 400);
+
+  auto outputs = drainAll(state);
+  std::vector<size_t> numRows;
+  for (const auto& output : outputs) {
+    numRows.push_back(output.size());
+  }
+  EXPECT_THAT(numRows, testing::UnorderedElementsAre(400, 701));
 }
 
 TEST_F(PartitionedBufferedStateTest, deviceRoutingKeepsKeysTogether) {

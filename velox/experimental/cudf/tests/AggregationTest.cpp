@@ -18,8 +18,11 @@
 #include "velox/experimental/cudf/exec/AggregationRegistry.h"
 #include "velox/experimental/cudf/exec/CudfConversion.h"
 #include "velox/experimental/cudf/exec/CudfGroupby.h"
+#include "velox/experimental/cudf/exec/GpuResources.h"
+#include "velox/experimental/cudf/exec/PartitionedBufferedState.h"
 #include "velox/experimental/cudf/exec/PrestoAggregateFunctions.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
+#include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
@@ -264,6 +267,54 @@ class AggregationTest : public OperatorTestBase {
 
   void setBatchSizeMaxThreshold(std::optional<int32_t> maxRows) {
     cudf_velox::CudfConfig::getInstance().batchSizeMaxThreshold = maxRows;
+  }
+
+  // Returns the 'numKeys' smallest BIGINT keys from zero up that the buffered
+  // state of the aggregation node 'planNodeId' puts in the hash buckets
+  // [bucketBegin, bucketEnd).
+  std::vector<int64_t> keysInBuckets(
+      const core::PlanNodeId& planNodeId,
+      int32_t bucketBegin,
+      int32_t bucketEnd,
+      size_t numKeys) {
+    using cudf_velox::PartitionedBufferedState;
+    const auto rowType = ROW("c0", BIGINT());
+    auto candidates = makeRowVector(
+        {"c0"},
+        {makeFlatVector<int64_t>(20'000, [](auto row) { return row; })});
+    auto stream = cudf_velox::cudfGlobalStreamPool().get_stream();
+    auto table = cudf_velox::with_arrow::toCudfTable(
+        candidates, pool(), stream, cudf_velox::get_output_mr());
+
+    cudf_velox::HashRouting routing;
+    routing.keyIndices = {0};
+    routing.seed = PartitionedBufferedState::hashSeedFor(planNodeId);
+    routing.numBuckets = PartitionedBufferedState::kDefaultNumBuckets;
+    routing.bucketBounds = {
+        0,
+        bucketBegin,
+        bucketEnd,
+        PartitionedBufferedState::kDefaultNumBuckets};
+    auto [routed, offsets] = cudf_velox::partitionByHashRouting(
+        table->view(), routing, stream, cudf_velox::get_output_mr());
+    auto routedRows = cudf_velox::with_arrow::toVeloxColumn(
+        routed->view(),
+        pool(),
+        rowType,
+        "",
+        stream,
+        cudf_velox::get_output_mr());
+    stream.sync();
+
+    auto* routedKeys = routedRows->childAt(0)->as<FlatVector<int64_t>>();
+    std::vector<int64_t> keys;
+    for (auto row = offsets[1]; row < offsets[2]; ++row) {
+      keys.push_back(routedKeys->valueAt(row));
+    }
+    VELOX_CHECK_GE(keys.size(), numKeys);
+    std::sort(keys.begin(), keys.end());
+    keys.resize(numKeys);
+    return keys;
   }
 
   RowTypePtr rowType_{
@@ -1584,6 +1635,68 @@ TEST_F(AggregationTest, partitionedBufferedStateByteLimit) {
   }
 }
 
+// A partition that gets one group of a batch must not keep the table that the
+// batch was routed in allocated.
+TEST_F(AggregationTest, partitionedBufferedStateReleasesSkewedBatch) {
+  constexpr int32_t kBatchRows = 1'200;
+  setBatchSizeMaxThreshold(1'000);
+  // The plan node id of the aggregation, which sets the seed of its hash.
+  const core::PlanNodeId expectedAggregationId{"1"};
+  const auto firstQuarter = keysInBuckets(expectedAggregationId, 0, 256, 600);
+  const auto secondQuarter =
+      keysInBuckets(expectedAggregationId, 256, 512, 600);
+  const auto upperHalf = keysInBuckets(expectedAggregationId, 512, 1'024, 1);
+
+  auto vectors = {
+      // Splits the state into the buckets [0, 256) and [256, 512) with 600
+      // groups each, and [512, 1024) with none.
+      makeRowVector({
+          makeFlatVector<int64_t>(
+              kBatchRows,
+              [&](auto row) {
+                return row < 600 ? firstQuarter[row] : secondQuarter[row - 600];
+              }),
+          makeFlatVector<int64_t>(kBatchRows, [](auto /*row*/) { return 1; }),
+      }),
+      // 200 groups merge into the first partition, and one group starts the
+      // last partition.
+      makeRowVector({
+          makeFlatVector<int64_t>(
+              kBatchRows,
+              [&](auto row) {
+                return row == 0 ? upperHalf[0] : firstQuarter[row % 200];
+              }),
+          makeFlatVector<int64_t>(kBatchRows, [](auto /*row*/) { return 1; }),
+      }),
+  };
+  createDuckDbTable(vectors);
+
+  core::PlanNodeId aggregationId;
+  auto plan = PlanBuilder()
+                  .values(vectors)
+                  .singleAggregation({"c0"}, {"sum(c1)"})
+                  .capturePlanNodeId(aggregationId)
+                  .planNode();
+  ASSERT_EQ(aggregationId, expectedAggregationId);
+
+  auto task =
+      AssertQueryBuilder(duckDbQueryRunner_)
+          .maxDrivers(1)
+          .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, kBatchRows)
+          .plan(plan)
+          .assertResults("SELECT c0, sum(c1) FROM tmp GROUP BY 1");
+  EXPECT_EQ(
+      streamingGroupbyStatSum(
+          task, aggregationId, cudf_velox::kGroupbyStatePartitionsStat),
+      3);
+  // The group of the last partition is copied out of the table of the second
+  // batch. The table of the split is half in use and stays shared.
+  EXPECT_EQ(
+      streamingGroupbyStatSum(
+          task, aggregationId, cudf_velox::kGroupbyStateCopiedOutRowsStat),
+      1);
+}
+
 // Many more distinct keys than fit in one leaf of the buffered state, so the
 // leaves are split several times and later batches are routed to the split
 // leaves.
@@ -1776,6 +1889,75 @@ TEST_F(AggregationTest, partitionedDistinctByteLimit) {
     cudf_velox::CudfConfig::getInstance().groupbyMaxPartitionBytes = 512;
     EXPECT_GE(runAndCountPartitions(single), 4);
   }
+}
+
+// A partition that gets one key of each batch must not keep the tables that
+// the batches were routed in allocated after the other partitions have merged
+// their keys.
+TEST_F(AggregationTest, partitionedDistinctReleasesSkewedBatches) {
+  constexpr int32_t kBatchRows = 150;
+  setBatchSizeMaxThreshold(1'000);
+  // The plan node id of the aggregation, which sets the seed of its hash.
+  const core::PlanNodeId expectedAggregationId{"1"};
+  const auto firstQuarter = keysInBuckets(expectedAggregationId, 0, 256, 300);
+  const auto secondQuarter =
+      keysInBuckets(expectedAggregationId, 256, 512, 750);
+  const auto upperHalf = keysInBuckets(expectedAggregationId, 512, 1'024, 5);
+
+  std::vector<RowVectorPtr> vectors;
+  // 300 keys of the buckets [0, 256) and then 750 keys of [256, 512). The
+  // state splits into these two partitions, and [512, 1024) with no keys,
+  // when the last of these batches arrives.
+  for (int32_t batch = 0; batch < 7; ++batch) {
+    vectors.push_back(makeRowVector({
+        makeFlatVector<int64_t>(
+            kBatchRows,
+            [&](auto row) {
+              const auto index = batch * kBatchRows + row;
+              return index < 300 ? firstQuarter[index]
+                                 : secondQuarter[index - 300];
+            }),
+    }));
+  }
+  // Each batch has one new key for the last partition and 149 keys that the
+  // first partition has. The first partition merges its keys when the fifth
+  // of these batches arrives, which leaves the tables of the first four with
+  // one row in use each.
+  for (int32_t batch = 0; batch < 5; ++batch) {
+    vectors.push_back(makeRowVector({
+        makeFlatVector<int64_t>(
+            kBatchRows,
+            [&](auto row) {
+              return row == 0 ? upperHalf[batch] : firstQuarter[row];
+            }),
+    }));
+  }
+  createDuckDbTable(vectors);
+
+  core::PlanNodeId aggregationId;
+  auto plan = PlanBuilder()
+                  .values(vectors)
+                  .singleAggregation({"c0"}, {})
+                  .capturePlanNodeId(aggregationId)
+                  .planNode();
+  ASSERT_EQ(aggregationId, expectedAggregationId);
+
+  auto task =
+      AssertQueryBuilder(duckDbQueryRunner_)
+          .maxDrivers(1)
+          .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, kBatchRows)
+          .plan(plan)
+          .assertResults("SELECT DISTINCT c0 FROM tmp");
+  EXPECT_EQ(
+      streamingGroupbyStatSum(
+          task, aggregationId, cudf_velox::kGroupbyStatePartitionsStat),
+      3);
+  // The four keys of the last partition are copied out of the tables of
+  // their batches.
+  EXPECT_EQ(
+      streamingGroupbyStatSum(
+          task, aggregationId, cudf_velox::kGroupbyStateCopiedOutRowsStat),
+      4);
 }
 
 TEST_F(AggregationTest, companionAggregatesStayOnNonStreamingPathWithRowCap) {

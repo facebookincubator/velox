@@ -1706,6 +1706,18 @@ class CudfGroupby::GroupbyBufferedStateOps final : public BufferedStateOps {
         mergeChunks(std::move(groupbyLeaf.chunk), std::move(input));
   }
 
+  size_t releaseMostlyUnusedTables(BufferedState& leaf) override {
+    auto& chunk = asLeafState(leaf).chunk;
+    if (!chunk.onMostlyUnusedTable()) {
+      return 0;
+    }
+    const auto numRows = chunk.size();
+    std::vector<InputChunk> slice;
+    slice.push_back(std::move(chunk));
+    chunk = copyChunks(std::move(slice));
+    return numRows;
+  }
+
   size_t leafRowCount(const BufferedState& leaf) const override {
     return asLeafState(leaf).chunk.size();
   }
@@ -2004,12 +2016,14 @@ class CudfGroupby::StreamingGroupbyBufferedStateOps final
           "the input column it is aggregated from",
           i);
     }
-    auto table = std::make_shared<cudf::table>(std::move(columns));
-    const auto flatSize = table->alloc_size();
+    // Only this chunk holds the table, so nothing counts its rows in use.
+    auto table = std::make_shared<SharedTable>(
+        std::make_unique<cudf::table>(std::move(columns)), nullptr);
+    const auto flatSize = table->table().alloc_size();
     InputChunk state{
         owner_.pool(),
         nullptr,
-        table->view(),
+        table->table().view(),
         stateStream(),
         nullptr,
         std::move(table),
@@ -2766,9 +2780,15 @@ void CudfGroupby::recordStatePartitions(const PartitionedBufferedState& state) {
     return;
   }
   statePartitionsRecorded_ = true;
-  stats_.wlock()->addRuntimeStat(
+  auto lockedStats = stats_.wlock();
+  lockedStats->addRuntimeStat(
       std::string{kGroupbyStatePartitionsStat},
       RuntimeCounter(static_cast<int64_t>(state.numLeaves())));
+  if (state.numCopiedOutRows() > 0) {
+    lockedStats->addRuntimeStat(
+        std::string{kGroupbyStateCopiedOutRowsStat},
+        RuntimeCounter(static_cast<int64_t>(state.numCopiedOutRows())));
+  }
 }
 
 void CudfGroupby::recordPartialFlushStats(const CudfVector& output) {
