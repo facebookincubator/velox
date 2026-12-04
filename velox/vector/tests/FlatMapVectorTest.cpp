@@ -1601,6 +1601,29 @@ TEST_F(FlatMapVectorTest, prepareForReuse) {
   }
 }
 
+TEST_F(FlatMapVectorTest, regrowKeepsBuffers) {
+  const vector_size_t size{1'000};
+  auto inMap = AlignedBuffer::allocate<bool>(size, pool_.get(), false);
+  bits::setBit(inMap->asMutable<uint64_t>(), 1);
+  auto flatMap = std::make_shared<FlatMapVector>(
+      pool_.get(),
+      MAP(INTEGER(), INTEGER()),
+      nullptr,
+      size,
+      maker_.flatVector<int32_t>({7}),
+      std::vector<VectorPtr>{
+          maker_.flatVector<int32_t>(size, [](auto row) { return row; })},
+      std::vector<BufferPtr>{inMap});
+  const auto* values = flatMap->mapValuesAt(0).get();
+
+  flatMap->resize(1);
+  flatMap->resize(2);
+
+  EXPECT_EQ(flatMap->inMapsAt(0).get(), inMap.get());
+  EXPECT_EQ(flatMap->mapValuesAt(0).get(), values);
+  EXPECT_TRUE(flatMap->isInMap(0, 1));
+}
+
 TEST_F(FlatMapVectorTest, primitiveKeys) {
   // bigint key.
   auto flatMapVector = maker_.flatMapVector<int64_t, double>({

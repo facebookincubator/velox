@@ -26,6 +26,7 @@
 #include "velox/common/testutil/TempDirectoryPath.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/type/Type.h"
+#include "velox/vector/FlatMapVector.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 #include "velox/vector/tests/utils/VectorAssertions.h"
 
@@ -658,6 +659,63 @@ TEST_P(SortBufferTest, releaseAfterOutputKeepsOutputReadable) {
     }
   }
   ASSERT_EQ(numOutputRows, kNumInputVectors * 256);
+}
+
+TEST_P(SortBufferTest, flatMapOutputReuse) {
+  const auto inputType =
+      ROW({"c0", "c1"}, {BIGINT(), MAP(INTEGER(), BIGINT())});
+  const auto makeInput = [&]() {
+    return makeRowVector({
+        makeFlatVector<int64_t>({5, 3, 1, 4, 6, 2}),
+        makeFlatMapVectorFromJson<int32_t, int64_t>(
+            {"{2: 50}", "{2: 30}", "{1: 10}", "{2: 40}", "{2: 60}", "{1: 20}"}),
+    });
+  };
+  const auto makeSortBuffer = [&](exec::SpillStats& spillStats) {
+    auto sortBuffer = std::make_unique<SortBuffer>(
+        inputType,
+        std::vector<column_index_t>{0},
+        std::vector<CompareFlags>{
+            {true, true, false, CompareFlags::NullHandlingMode::kNullAsValue}},
+        pool_.get(),
+        &nonReclaimableSection_,
+        prefixSortConfig_,
+        nullptr,
+        &spillStats);
+    sortBuffer->addInput(makeInput());
+    sortBuffer->noMoreInput();
+    return sortBuffer;
+  };
+
+  {
+    exec::SpillStats spillStats;
+    auto sortBuffer = makeSortBuffer(spillStats);
+    auto output = sortBuffer->getOutput(2);
+    velox::test::assertEqualVectors(
+        makeFlatMapVectorFromJson<int32_t, int64_t>({"{1: 10}", "{1: 20}"}),
+        output->childAt(1));
+    output.reset();
+
+    output = sortBuffer->getOutput(2);
+    velox::test::assertEqualVectors(
+        makeFlatMapVectorFromJson<int32_t, int64_t>({"{2: 30}", "{2: 40}"}),
+        output->childAt(1));
+    ASSERT_EQ(output->childAt(1)->as<FlatMapVector>()->numDistinctKeys(), 2);
+  }
+
+  {
+    exec::SpillStats spillStats;
+    auto sortBuffer = makeSortBuffer(spillStats);
+    auto first = sortBuffer->getOutput(2);
+    auto second = sortBuffer->getOutput(2);
+    velox::test::assertEqualVectors(
+        makeFlatMapVectorFromJson<int32_t, int64_t>({"{1: 10}", "{1: 20}"}),
+        first->childAt(1));
+    velox::test::assertEqualVectors(
+        makeFlatMapVectorFromJson<int32_t, int64_t>({"{2: 30}", "{2: 40}"}),
+        second->childAt(1));
+    ASSERT_EQ(second->childAt(1)->as<FlatMapVector>()->numDistinctKeys(), 1);
+  }
 }
 
 TEST_P(SortBufferTest, spill) {

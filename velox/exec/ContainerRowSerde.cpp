@@ -17,6 +17,7 @@
 #include "velox/exec/ContainerRowSerde.h"
 #include "velox/type/FloatingPointUtil.h"
 #include "velox/vector/ComplexVector.h"
+#include "velox/vector/FlatMapVector.h"
 #include "velox/vector/FlatVector.h"
 
 namespace facebook::velox::exec {
@@ -170,23 +171,73 @@ void serializeOne<TypeKind::ARRAY>(
       options);
 }
 
+// Writes the entries present in flatMap[index] in the layout of a map row, so
+// the bytes match those of the same map stored from a MapVector.
+void serializeFlatMap(
+    const FlatMapVector& flatMap,
+    vector_size_t index,
+    ByteOutputStream& out,
+    const ContainerRowSerdeOptions& options) {
+  std::vector<vector_size_t> channels;
+  if (options.isKey) {
+    channels = flatMap.sortedKeyIndices(index);
+  } else {
+    for (column_index_t channel = 0; channel < flatMap.numDistinctKeys();
+         ++channel) {
+      if (flatMap.isInMap(channel, index)) {
+        channels.push_back(channel);
+      }
+    }
+  }
+  serializeArray(*flatMap.distinctKeys(), channels, out, options);
+
+  const auto isNullValue = [&](vector_size_t channel) {
+    const auto& values = flatMap.mapValuesAt(channel);
+    return values == nullptr || values->isNullAt(index);
+  };
+  const auto numEntries = static_cast<vector_size_t>(channels.size());
+  out.appendOne<int32_t>(numEntries);
+  for (vector_size_t i = 0; i < numEntries; i += 64) {
+    uint64_t flags{0};
+    const auto end = std::min<vector_size_t>(64, numEntries - i);
+    for (auto bit = 0; bit < end; ++bit) {
+      if (isNullValue(channels[i + bit])) {
+        bits::setBit(&flags, bit, true);
+      }
+    }
+    out.appendOne<uint64_t>(flags);
+  }
+  for (auto channel : channels) {
+    if (!isNullValue(channel)) {
+      serializeSwitch(*flatMap.mapValuesAt(channel), index, out, options);
+    }
+  }
+}
+
 template <>
 void serializeOne<TypeKind::MAP>(
     const BaseVector& vector,
     vector_size_t index,
     ByteOutputStream& out,
     const ContainerRowSerdeOptions& options) {
-  auto map = vector.wrappedVector()->asUnchecked<MapVector>();
   auto wrappedIndex = vector.wrappedIndex(index);
-  if (options.isKey) {
-    auto indices = map->sortedKeyIndices(wrappedIndex);
-    serializeArray(*map->mapKeys(), indices, out, options);
-    serializeArray(*map->mapValues(), indices, out, options);
+  if (auto map = vector.wrappedVector()->as<MapVector>()) {
+    if (options.isKey) {
+      auto indices = map->sortedKeyIndices(wrappedIndex);
+      serializeArray(*map->mapKeys(), indices, out, options);
+      serializeArray(*map->mapValues(), indices, out, options);
+    } else {
+      auto size = map->sizeAt(wrappedIndex);
+      auto offset = map->offsetAt(wrappedIndex);
+      serializeArray(*map->mapKeys(), offset, size, out, options);
+      serializeArray(*map->mapValues(), offset, size, out, options);
+    }
   } else {
-    auto size = map->sizeAt(wrappedIndex);
-    auto offset = map->offsetAt(wrappedIndex);
-    serializeArray(*map->mapKeys(), offset, size, out, options);
-    serializeArray(*map->mapValues(), offset, size, out, options);
+    serializeFlatMap(
+        *vector.wrappedVector()->asChecked<FlatMapVector>(),
+        wrappedIndex,
+        out,
+        options);
   }
 }
 
@@ -349,11 +400,20 @@ void deserializeOne<TypeKind::ARRAY>(
   result.setNull(index, false);
 }
 
+void deserializeFlatMap(
+    ByteInputStream& in,
+    vector_size_t index,
+    FlatMapVector& flatMap);
+
 template <>
 void deserializeOne<TypeKind::MAP>(
     ByteInputStream& in,
     vector_size_t index,
     BaseVector& result) {
+  if (result.encoding() == VectorEncoding::Simple::FLAT_MAP) {
+    deserializeFlatMap(in, index, *result.asUnchecked<FlatMapVector>());
+    return;
+  }
   VELOX_CHECK_EQ(result.encoding(), VectorEncoding::Simple::MAP);
   auto map = result.asUnchecked<MapVector>();
   if (map->size() <= index) {
@@ -1040,6 +1100,64 @@ template <bool typeProvidesCustomComparison>
 uint64_t hashSwitch(ByteInputStream& in, const Type* type) {
   return VELOX_DYNAMIC_TEMPLATE_TYPE_DISPATCH(
       hashOne, typeProvidesCustomComparison, type->kind(), in, type);
+}
+
+// Returns the channel of 'keys[index]' in 'flatMap', adding the key if it is
+// missing. A new key is absent from every row, with null values.
+column_index_t findOrAddFlatMapKey(
+    FlatMapVector& flatMap,
+    const VectorPtr& keys,
+    vector_size_t index) {
+  if (auto channel = flatMap.getKeyChannel(keys, index)) {
+    return channel.value();
+  }
+  auto* pool = flatMap.pool();
+  const auto size = flatMap.size();
+  const column_index_t channel = flatMap.numDistinctKeys();
+  flatMap.appendDistinctKey(keys, index);
+  flatMap.inMapsAt(channel, true) =
+      AlignedBuffer::allocate<bool>(size, pool, false);
+  auto values = BaseVector::create(flatMap.valueType(), size, pool);
+  values->setNulls(AlignedBuffer::allocate<bool>(size, pool, bits::kNull));
+  flatMap.mapValuesAt(channel) = std::move(values);
+  return channel;
+}
+
+void deserializeFlatMap(
+    ByteInputStream& in,
+    vector_size_t index,
+    FlatMapVector& flatMap) {
+  if (flatMap.size() <= index) {
+    flatMap.resize(index + 1);
+  }
+  for (column_index_t channel = 0; channel < flatMap.numDistinctKeys();
+       ++channel) {
+    VELOX_DCHECK(
+        !flatMap.isInMap(channel, index),
+        "Flat map row must have no keys before deserializing into it: {}",
+        index);
+  }
+  auto keys = BaseVector::create(flatMap.keyType(), 0, flatMap.pool());
+  vector_size_t keyOffset{0};
+  const auto numEntries = deserializeArray(in, *keys, keyOffset);
+  std::vector<column_index_t> channels(numEntries);
+  for (auto i = 0; i < numEntries; ++i) {
+    channels[i] = findOrAddFlatMapKey(flatMap, keys, i);
+  }
+
+  VELOX_CHECK_EQ(in.read<int32_t>(), numEntries);
+  NullsReader valueNulls(in, numEntries);
+  for (auto i = 0; i < numEntries; ++i) {
+    const auto channel = channels[i];
+    bits::setBit(flatMap.ensureInMapAt(channel), index);
+    auto& values = flatMap.mapValuesAt(channel);
+    if (bits::isBitSet(valueNulls.data(), i)) {
+      values->setNull(index, true);
+    } else {
+      deserializeSwitch(in, index, *values);
+    }
+  }
+  flatMap.setNull(index, false);
 }
 
 } // namespace

@@ -22,6 +22,7 @@
 #include "velox/exec/VectorHasher.h"
 #include "velox/exec/tests/utils/RowContainerTestBase.h"
 #include "velox/type/tests/utils/CustomTypesForTesting.h"
+#include "velox/vector/FlatMapVector.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 
 using namespace facebook::velox::test;
@@ -1265,6 +1266,98 @@ TEST_P(RowContainerTest, extractNulls) {
     }
     EXPECT_EQ(numNulls, expectedNumNulls);
   }
+}
+
+TEST_F(RowContainerTest, flatMapDependent) {
+  const auto mapType = MAP(INTEGER(), BIGINT());
+  RowContainer data({BIGINT()}, {mapType}, pool());
+  auto first = makeRowVector({
+      makeFlatVector<int64_t>({1, 2, 3}),
+      makeFlatMapVectorFromJson<int32_t, int64_t>(
+          {"{1: 10, 2: 20}", "null", "{3: null}"}),
+  });
+  auto second = makeRowVector({
+      makeFlatVector<int64_t>({4, 5}),
+      makeFlatMapVectorFromJson<int32_t, int64_t>({"{7: 70}", "{}"}),
+  });
+  auto third = makeRowVector({
+      makeFlatVector<int64_t>({6}),
+      makeMapVectorFromJson<int32_t, int64_t>({"{1: 12, 8: 80}"}),
+  });
+  auto rows = store(data, first);
+  for (auto* row : store(data, second)) {
+    rows.push_back(row);
+  }
+  for (auto* row : store(data, third)) {
+    rows.push_back(row);
+  }
+  ASSERT_FALSE(data.hasFlatMaps(0));
+  ASSERT_TRUE(data.hasFlatMaps(1));
+
+  VectorPtr result = BaseVector::create(mapType, 0, pool());
+  data.extractColumn(rows.data(), rows.size(), 1, result);
+  ASSERT_EQ(result->encoding(), VectorEncoding::Simple::MAP);
+  assertEqualVectors(
+      makeMapVectorFromJson<int32_t, int64_t>({
+          "{1: 10, 2: 20}",
+          "null",
+          "{3: null}",
+          "{7: 70}",
+          "{}",
+          "{1: 12, 8: 80}",
+      }),
+      result);
+
+  data.ensureFlatMapResult(1, result);
+  ASSERT_EQ(result->encoding(), VectorEncoding::Simple::FLAT_MAP);
+  data.extractColumn(rows.data(), rows.size(), 1, result);
+  assertEqualVectors(
+      makeFlatMapVectorFromJson<int32_t, int64_t>({
+          "{1: 10, 2: 20}",
+          "null",
+          "{3: null}",
+          "{7: 70}",
+          "{}",
+          "{1: 12, 8: 80}",
+      }),
+      result);
+  ASSERT_EQ(result->as<FlatMapVector>()->numDistinctKeys(), 5);
+
+  // Extracting from the first row reuses the keys and their buffers.
+  auto* flatMap = result->as<FlatMapVector>();
+  const auto* sevenValues =
+      flatMap->mapValuesAt(flatMap->getKeyChannel(7).value()).get();
+  data.extractColumn(rows.data() + 3, 2, 1, result);
+  ASSERT_EQ(result->size(), 6);
+  assertEqualVectors(
+      makeFlatMapVectorFromJson<int32_t, int64_t>({"{7: 70}", "{}"}),
+      result->slice(0, 2));
+  ASSERT_EQ(flatMap->numDistinctKeys(), 5);
+  ASSERT_EQ(
+      flatMap->mapValuesAt(flatMap->getKeyChannel(7).value()).get(),
+      sevenValues);
+
+  // Values of a key still held elsewhere are not overwritten.
+  {
+    const auto held = flatMap->projectKey(7);
+    data.extractColumn(rows.data(), 1, 1, result);
+    assertEqualVectors(
+        makeFlatMapVectorFromJson<int32_t, int64_t>({"{1: 10, 2: 20}"}),
+        result->slice(0, 1));
+    assertEqualVectors(
+        makeNullableFlatVector<int64_t>({70, std::nullopt}), held->slice(0, 2));
+  }
+
+  // Extracting at an offset keeps the keys of the rows before it.
+  data.extractColumn(rows.data(), 3, 1, result, 0);
+  data.extractColumn(rows.data() + 3, 2, 1, result, 1);
+  assertEqualVectors(
+      makeFlatMapVectorFromJson<int32_t, int64_t>(
+          {"{1: 10, 2: 20}", "{7: 70}", "{}"}),
+      result->slice(0, 3));
+
+  data.clear();
+  ASSERT_TRUE(data.hasFlatMaps(1));
 }
 
 TEST_F(RowContainerTest, erase) {
