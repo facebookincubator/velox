@@ -281,7 +281,7 @@ TEST_F(ToCudfSelectionTest, rowNumberRunsOnGpu) {
                     .config("cudf.enabled", true)
                     .config(cudf_velox::CudfConfig::kCudfAllowCpuFallback, true)
                     .assertResults(expected);
-    const auto stats = toOperatorStats(task->taskStats());
+    const auto stats = task->taskStats().operatorStats();
     EXPECT_EQ(stats.count("CudfRowNumber"), onGpu ? 1 : 0);
     EXPECT_EQ(stats.count("RowNumber"), onGpu ? 0 : 1);
   };

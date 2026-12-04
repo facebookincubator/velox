@@ -23,7 +23,6 @@
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
 #include "velox/exec/Driver.h"
-#include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/BackpressureTestNode.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
@@ -61,7 +60,7 @@ class CudfRowNumberTest : public OperatorTestBase {
             .config(cudf_velox::CudfConfig::kCudfAllowCpuFallback, true)
             .maxDrivers(1)
             .copyResults(pool(), expectedTask);
-    const auto stats = toOperatorStats(expectedTask->taskStats());
+    const auto stats = expectedTask->taskStats().operatorStats();
     EXPECT_EQ(stats.count("RowNumber"), 1);
     EXPECT_EQ(stats.count("CudfRowNumber"), 0);
     return assertGpuResults(plan, expected);
@@ -79,7 +78,7 @@ class CudfRowNumberTest : public OperatorTestBase {
             .maxDrivers(1)
             .copyResults(pool(), task);
     facebook::velox::test::assertEqualVectors(expected, actual);
-    const auto stats = toOperatorStats(task->taskStats());
+    const auto stats = task->taskStats().operatorStats();
     EXPECT_EQ(stats.count("CudfRowNumber"), 1);
     EXPECT_EQ(stats.count("RowNumber"), 0);
     return task;
@@ -193,9 +192,7 @@ TEST_F(CudfRowNumberTest, noKeysZeroColumnInput) {
           ? assertGpuResults(plan, makeRowVector(ROW({}), 4))
           : assertGpuMatchesCpu(plan);
       EXPECT_EQ(
-          toOperatorStats(task->taskStats())
-              .at("CudfRowNumber")
-              .outputPositions,
+          task->taskStats().operatorStats().at("CudfRowNumber").outputPositions,
           limit ? 4 : 9);
     }
   }
@@ -248,7 +245,7 @@ TEST_F(CudfRowNumberTest, limitNoKeysFinishesEarly) {
                       return row % 3;
                     })}));
       // Stop in or at the end of the second batch, leaving two unread batches.
-      const auto stats = toOperatorStats(task->taskStats()).at("CudfRowNumber");
+      const auto stats = task->taskStats().operatorStats().at("CudfRowNumber");
       EXPECT_EQ(stats.outputPositions, limit);
       EXPECT_EQ(stats.inputPositions, 6);
     }
