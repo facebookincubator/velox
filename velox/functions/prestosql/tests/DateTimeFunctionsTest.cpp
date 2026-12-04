@@ -2557,6 +2557,61 @@ TEST_F(DateTimeFunctionsTest, dateTrunc) {
       dateTrunc("year", Timestamp(998'474'645, 321'001'234)));
 }
 
+TEST_F(DateTimeFunctionsTest, dateTruncMinuteSessionTimezone) {
+  struct TestCase {
+    const char* timeZone;
+    int64_t inputSeconds;
+    int64_t expectedSeconds;
+  };
+  // Expected values follow Joda-Time ISOChronology.minuteOfHour().roundFloor,
+  // used by Presto for legacy TIMESTAMP semantics.
+  const std::vector<TestCase> cases{
+      // 1900-01-01T04:29:13Z; UTC offset 29143 seconds.
+      {"Asia/Shanghai", -2'208'972'647, -2'208'972'703},
+      // 1883-11-18T19:59:59Z; UTC offset -28378 seconds.
+      {"America/Los_Angeles", -2'717'640'001, -2'717'640'002},
+      // 1900-12-31T15:54:16Z; UTC offset 29143 seconds.
+      {"Asia/Shanghai", -2'177'481'944, -2'177'482'003},
+      // 1900-12-31T15:54:30Z; UTC offset 28800 seconds.
+      {"Asia/Shanghai", -2'177'481'930, -2'177'481'960},
+      // 2022-11-06T08:30:45Z; UTC offset -25200 seconds.
+      {"America/Los_Angeles", 1'667'723'445, 1'667'723'400},
+      // 2022-11-06T09:30:45Z; UTC offset -28800 seconds.
+      {"America/Los_Angeles", 1'667'727'045, 1'667'727'000},
+      // 2022-03-13T09:59:59Z; UTC offset -28800 seconds.
+      {"America/Los_Angeles", 1'647'165'599, 1'647'165'540},
+      // 2022-03-13T10:00:01Z; UTC offset -25200 seconds.
+      {"America/Los_Angeles", 1'647'165'601, 1'647'165'600},
+      // 1969-12-31T23:59:59Z; UTC offset 0 seconds.
+      {"UTC", -1, -60},
+      // 2022-01-01T00:00:45Z; UTC offset 19800 seconds.
+      {"+05:30", 1'640'995'245, 1'640'995'200},
+  };
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(
+        fmt::format("{}: {}", testCase.timeZone, testCase.inputSeconds));
+    setQueryTimeZone(testCase.timeZone);
+    const std::optional<Timestamp> input{
+        Timestamp(testCase.inputSeconds, 123'456'789)};
+    EXPECT_EQ(
+        Timestamp(testCase.expectedSeconds, 0),
+        evaluateOnce<Timestamp>("date_trunc('minute', c0)", input));
+  }
+
+  // The session zone must not affect timestamps when adjustment is disabled.
+  setQueryTimeZone("Asia/Shanghai");
+  disableAdjustTimestampToTimezone();
+  EXPECT_EQ(
+      Timestamp(-2'208'972'660, 0),
+      evaluateOnce<Timestamp>(
+          "date_trunc('minute', c0)",
+          std::optional<Timestamp>{Timestamp(-2'208'972'647, 123'456'789)}));
+  EXPECT_EQ(
+      std::nullopt,
+      evaluateOnce<Timestamp>(
+          "date_trunc('minute', c0)", std::optional<Timestamp>{}));
+}
+
 TEST_F(DateTimeFunctionsTest, dateTruncDate) {
   const auto dateTrunc = [&](const std::string& unit,
                              std::optional<int32_t> date) {
