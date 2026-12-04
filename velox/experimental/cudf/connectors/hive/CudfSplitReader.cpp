@@ -45,6 +45,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <cuda_runtime.h>
 #include <nvtx3/nvtx3.hpp>
@@ -151,6 +152,29 @@ std::unique_ptr<cudf::column> castDecimalColumns(
   return col;
 }
 
+// Recursively casts each timestamp leaf to 'target'. TIMESTAMP_DAYS represents
+// DATE and keeps its type.
+std::unique_ptr<cudf::column> castTimestampColumns(
+    std::unique_ptr<cudf::column> column,
+    cudf::data_type target,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) {
+  if (cudf::is_timestamp(column->type()) &&
+      column->type().id() != cudf::type_id::TIMESTAMP_DAYS) {
+    if (column->type() != target) {
+      return cudf::cast(column->view(), target, stream, withTempMr(mr));
+    }
+  } else if (column->num_children() > 0) {
+    return rebuildWithTransformedChildren(
+        std::move(column), [&](auto& children) {
+          for (auto& child : children) {
+            child = castTimestampColumns(std::move(child), target, stream, mr);
+          }
+        });
+  }
+  return column;
+}
+
 } // namespace
 
 std::unique_ptr<cudf::table> castDecimalColumnsToVeloxTypes(
@@ -172,14 +196,10 @@ std::unique_ptr<cudf::table> castDecimalColumnsToVeloxTypes(
   return std::make_unique<cudf::table>(std::move(columns));
 }
 
-std::optional<cudf::type_id> constantTimestampType(
+cudf::type_id constantTimestampType(
     const CudfHiveConfig& config,
     const config::ConfigBase* session) {
-  const auto timestampType = config.timestampTypeSession(session).id();
-  if (timestampType == cudf::type_id::TIMESTAMP_DAYS) {
-    return std::nullopt;
-  }
-  return timestampType;
+  return config.timestampTypeSession(session).id();
 }
 
 CudfSplitReader::CudfSplitReader(
@@ -208,6 +228,8 @@ CudfSplitReader::CudfSplitReader(
       connectorQueryCtx_(connectorQueryCtx),
       ioStatistics_(ioStatistics),
       ioStats_(ioStats),
+      sessionTimestampType_(cudfHiveConfig->timestampTypeSession(
+          connectorQueryCtx->sessionProperties())),
       cudfHiveConfig_(cudfHiveConfig),
       pool_(connectorQueryCtx->memoryPool()),
       baseReaderOpts_(pool_),
@@ -349,6 +371,14 @@ void CudfSplitReader::setPushdownFilter(const cudf::ast::expression* filter) {
   hasSplitSpecificPushdownFilter_ = true;
 }
 
+void CudfSplitReader::setNativeTimestampFilter(
+    const cudf::ast::expression* filter,
+    cudf::data_type timestampType) {
+  VELOX_CHECK_NOT_NULL(filter);
+  subfieldFilterAst_ = filter;
+  nativeTimestampType_ = timestampType;
+}
+
 void CudfSplitReader::prepareSplit(dwio::common::RuntimeStats& runtimeStats) {
   stream_ = cudfGlobalStreamPool().get_stream();
   fileMetaDatas();
@@ -380,6 +410,17 @@ std::optional<CudfSplitReader::TableChunk> CudfSplitReader::next(
   auto chunkOpt = readNextChunk();
   if (!chunkOpt.has_value()) {
     return std::nullopt;
+  }
+
+  // Filters applied in readNextChunk() compare at the read units; callers see
+  // only the session unit.
+  if (nativeTimestampType_) {
+    auto columns = chunkOpt->table->release();
+    for (auto& column : columns) {
+      column = castTimestampColumns(
+          std::move(column), sessionTimestampType_, stream_, get_output_mr());
+    }
+    chunkOpt->table = std::make_unique<cudf::table>(std::move(columns));
   }
 
   TotalScanTimeCallbackData* callbackData =
@@ -713,8 +754,7 @@ void CudfSplitReader::setupReaderOptions() {
           .allow_mismatched_pq_schemas(
               cudfHiveConfig_->isAllowMismatchedCudfHiveSchemasSession(
                   sessionProperties))
-          .timestamp_type(
-              cudfHiveConfig_->timestampTypeSession(sessionProperties))
+          .timestamp_type(nativeTimestampType_.value_or(sessionTimestampType_))
           // cuDF currently only folds ASCII letters, unlike the CPU reader's
           // UTF-8 folding, so non-ASCII names (rare case) that differ in case
           // do not match.

@@ -1099,6 +1099,17 @@ TEST_F(PlanNodeToStringTest, topNDenseRank) {
   topNRankPlanNodeToStringTest("dense_rank");
 }
 
+TEST_F(PlanNodeToStringTest, observe) {
+  auto op = PlanBuilder()
+                .tableScan(ROW({"a", "b"}, {VARCHAR(), BIGINT()}))
+                .observe({"count(b)", "max(b)"}, {"a"})
+                .planNode();
+  ASSERT_EQ("-- Observe[1]\n", op->toString());
+  ASSERT_EQ(
+      "-- Observe[1][a0 := count(ROW[\"b\"]), a1 := max(ROW[\"b\"])] -> a:VARCHAR\n",
+      op->toString(true, false));
+}
+
 TEST_F(PlanNodeToStringTest, markDistinct) {
   {
     SCOPED_TRACE("single-marker");

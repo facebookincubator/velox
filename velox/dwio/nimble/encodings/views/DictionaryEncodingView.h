@@ -100,7 +100,7 @@ class DictionaryEncodingView final : public TypedEncodingView<T> {
   // is created over or rebound to, to views.
   void bind(std::string_view data) {
     const char* pos = data.data() + this->dataOffset_;
-    alphabet_ = detail::rebindTypedEncodingView<T>(
+    alphabet_ = detail::rebindTypedEncodingView<alphabetType>(
         std::move(alphabet_),
         this->readSizedBytes(pos, "Dictionary alphabet"),
         this->pool_,
@@ -116,7 +116,8 @@ class DictionaryEncodingView final : public TypedEncodingView<T> {
 
   T readTypedAt(uint32_t index) const final {
     NIMBLE_CHECK_LT(index, this->rowCount_);
-    return alphabet_->readAt(indices_->readAt(index));
+    return detail::castFromPhysicalType<T>(
+        alphabet_->readAt(indices_->readAt(index)));
   }
 
   // Reads the alphabet indices of the rows, then gathers their values with one
@@ -143,7 +144,12 @@ class DictionaryEncodingView final : public TypedEncodingView<T> {
         output);
   }
 
-  std::unique_ptr<TypedEncodingView<T>> alphabet_;
+  // Dictionary serializes floating alphabets with their logical type and all
+  // other alphabets with their physical type.
+  using alphabetType =
+      std::conditional_t<isFloatingPointType<T>(), T, physicalType>;
+
+  std::unique_ptr<TypedEncodingView<alphabetType>> alphabet_;
   std::unique_ptr<TypedEncodingView<uint32_t>> indices_;
 };
 

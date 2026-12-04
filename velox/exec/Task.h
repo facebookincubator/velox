@@ -78,6 +78,13 @@ struct TaskDeletionLatch {
 
 class Task : public std::enable_shared_from_this<Task> {
  public:
+  /// Receives 'partial', the partial aggregates an Observe operator computed
+  /// over the rows of one driver, keyed by the ObserveNode's id. Drivers call
+  /// it concurrently, so it must be thread-safe. 'partial' is allocated from
+  /// the operator's pool: copy it to keep it past the call.
+  using ObservedCallback = std::function<
+      void(const core::PlanNodeId& planNodeId, const RowVector& partial)>;
+
   /// Threading mode the task is executed.
   enum class ExecutionMode {
     /// Mode that executes the query serially (single-threaded) on the calling
@@ -115,6 +122,8 @@ class Task : public std::enable_shared_from_this<Task> {
   /// and callback options. Default is std::nullopt (no spilling).
   /// @param onError Optional callback to receive an exception if task
   /// execution fails.
+  /// @param onObserved Receives the partial aggregates of each ObserveNode in
+  /// the plan. Required for a plan with an ObserveNode.
   /// @param fixedPointOptions Coordinator-supplied hooks for a plan containing
   /// a FixedPointNode, or nullptr for none.  Ignored for any other plan.
   /// @param nested Set only by a FixedPointLoop on a sub-task it creates, to
@@ -130,6 +139,7 @@ class Task : public std::enable_shared_from_this<Task> {
       int32_t memoryArbitrationPriority = 0,
       std::optional<common::SpillDiskOptions> spillDiskOpts = std::nullopt,
       std::function<void(std::exception_ptr)> onError = nullptr,
+      ObservedCallback onObserved = nullptr,
       const FixedPointOptions* fixedPointOptions = nullptr,
       const NestedFixedPoint* nested = nullptr);
 
@@ -143,6 +153,7 @@ class Task : public std::enable_shared_from_this<Task> {
       int32_t memoryArbitrationPriority = 0,
       std::optional<common::SpillDiskOptions> spillDiskOpts = std::nullopt,
       std::function<void(std::exception_ptr)> onError = nullptr,
+      ObservedCallback onObserved = nullptr,
       const FixedPointOptions* fixedPointOptions = nullptr,
       const NestedFixedPoint* nested = nullptr);
 
@@ -657,6 +668,13 @@ class Task : public std::enable_shared_from_this<Task> {
 
   void setError(const std::string& message);
 
+  /// Hands 'partial', the partial aggregates the Observe operator of
+  /// 'planNodeId' computed over the rows of one driver, to the onObserved
+  /// callback.
+  void publishObserved(
+      const core::PlanNodeId& planNodeId,
+      const RowVector& partial) const;
+
   /// Returns all the peer operators of the 'caller' operator from a given
   /// 'pipelineId' in this task.
   std::vector<Operator*> findPeerOperators(int pipelineId, Operator* caller);
@@ -1010,6 +1028,7 @@ class Task : public std::enable_shared_from_this<Task> {
       ConsumerSupplier consumerSupplier,
       int32_t memoryArbitrationPriority = 0,
       std::function<void(std::exception_ptr)> onError = nullptr,
+      ObservedCallback onObserved = nullptr,
       std::weak_ptr<PersistentState> fixedPointState = {},
       std::shared_ptr<memory::MemoryPool> fixedPointStatePool = nullptr,
       std::shared_ptr<TaskDeletionLatch> ownerDeletionLatch = nullptr,
@@ -1516,6 +1535,9 @@ class Task : public std::enable_shared_from_this<Task> {
   // The function that is executed when the task encounters its first error,
   // that is, setError() is called for the first time.
   std::function<void(std::exception_ptr)> onError_;
+
+  // Receives the partial aggregates of the plan's ObserveNodes.
+  const ObservedCallback onObserved_;
 
   std::vector<std::unique_ptr<DriverFactory>> driverFactories_;
   // A slot holds its driver until the driver has closed. A terminated driver

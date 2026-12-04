@@ -90,6 +90,7 @@ set(
   FunctionResolutionTest.cpp
   SpillStatsTest.cpp
   MarkSortedTest.cpp
+  ObserveTest.cpp
   PartitionedOutputTest.cpp
   # group3 (~584s): SpillerTest 584 + 8 lightweight
   SpillerTest.cpp

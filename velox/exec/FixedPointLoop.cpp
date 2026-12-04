@@ -920,6 +920,7 @@ exec::TaskPtr createSubTask(
       /*memoryArbitrationPriority=*/0,
       /*spillDiskOpts=*/std::nullopt,
       /*onError=*/nullptr,
+      /*onObserved=*/nullptr,
       &options,
       &nested);
 }

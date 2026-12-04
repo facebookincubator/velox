@@ -881,20 +881,15 @@ PlanBuilder& PlanBuilder::tableWriteMerge(
   return *this;
 }
 
-core::PlanNodePtr PlanBuilder::createIntermediateOrFinalAggregation(
+std::vector<core::AggregationNode::Aggregate>
+PlanBuilder::createIntermediateOrFinalAggregates(
     core::AggregationNode::Step step,
-    const core::AggregationNode* partialAggNode) {
-  // Create intermediate or final aggregation using same grouping keys and same
-  // aggregate function names.
-  const auto& partialAggregates = partialAggNode->aggregates();
-  const auto& groupingKeys = partialAggNode->groupingKeys();
-
-  auto numAggregates = partialAggregates.size();
-  auto numGroupingKeys = groupingKeys.size();
-
+    const std::vector<core::AggregationNode::Aggregate>& partialAggregates,
+    size_t numGroupingKeys) {
+  // Create intermediate or final aggregates with the same function names.
   std::vector<core::AggregationNode::Aggregate> aggregates;
-  aggregates.reserve(numAggregates);
-  for (auto i = 0; i < numAggregates; i++) {
+  aggregates.reserve(partialAggregates.size());
+  for (auto i = 0; i < partialAggregates.size(); i++) {
     // Resolve final or intermediate aggregation result type using raw input
     // types for the partial aggregation.
     auto name = partialAggregates[i].call->name();
@@ -920,14 +915,23 @@ core::PlanNodePtr PlanBuilder::createIntermediateOrFinalAggregation(
         std::make_shared<core::CallTypedExpr>(type, std::move(inputs), name);
     aggregates.emplace_back(aggregate);
   }
+  return aggregates;
+}
 
+core::PlanNodePtr PlanBuilder::createIntermediateOrFinalAggregation(
+    core::AggregationNode::Step step,
+    const core::AggregationNode* partialAggNode) {
+  // Create intermediate or final aggregation using same grouping keys and same
+  // aggregate function names.
+  const auto& groupingKeys = partialAggNode->groupingKeys();
   auto aggregationNode = std::make_shared<core::AggregationNode>(
       nextPlanNodeId(),
       step,
       groupingKeys,
       partialAggNode->preGroupedKeys(),
       partialAggNode->aggregateNames(),
-      aggregates,
+      createIntermediateOrFinalAggregates(
+          step, partialAggNode->aggregates(), groupingKeys.size()),
       partialAggNode->ignoreNullKeys(),
       partialAggNode->noGroupsSpanBatches(),
       planNode_);
@@ -985,6 +989,22 @@ PlanBuilder& PlanBuilder::finalAggregation() {
   auto step = core::AggregationNode::Step::kFinal;
 
   planNode_ = createIntermediateOrFinalAggregation(step, aggNode);
+  return *this;
+}
+
+PlanBuilder& PlanBuilder::finalAggregation(const core::ObserveNode& observe) {
+  const auto step = core::AggregationNode::Step::kFinal;
+  planNode_ = std::make_shared<core::AggregationNode>(
+      nextPlanNodeId(),
+      step,
+      /*groupingKeys=*/std::vector<core::FieldAccessTypedExprPtr>{},
+      /*preGroupedKeys=*/std::vector<core::FieldAccessTypedExprPtr>{},
+      observe.aggregateNames(),
+      createIntermediateOrFinalAggregates(
+          step, observe.aggregates(), /*numGroupingKeys=*/0),
+      /*ignoreNullKeys=*/false,
+      /*noGroupsSpanBatches=*/false,
+      planNode_);
   return *this;
 }
 
@@ -3149,6 +3169,30 @@ PlanBuilder& PlanBuilder::markSorted(
                   .sortingOrders(sortingOrders)
                   .source(planNode_)
                   .build();
+  return *this;
+}
+
+PlanBuilder& PlanBuilder::observe(
+    const std::vector<std::string>& aggregates,
+    const std::vector<std::string>& outputColumns) {
+  VELOX_CHECK_NOT_NULL(planNode_, "Observe cannot be the source node");
+  auto aggregatesAndNames = createAggregateExpressionsAndNames(
+      aggregates, /*masks=*/{}, core::AggregationNode::Step::kPartial);
+  auto outputType = planNode_->outputType();
+  if (!outputColumns.empty()) {
+    std::vector<TypePtr> types;
+    types.reserve(outputColumns.size());
+    for (const auto& name : outputColumns) {
+      types.push_back(outputType->findChild(name));
+    }
+    outputType = ROW(std::vector<std::string>(outputColumns), std::move(types));
+  }
+  planNode_ = std::make_shared<core::ObserveNode>(
+      nextPlanNodeId(),
+      std::move(aggregatesAndNames.names),
+      std::move(aggregatesAndNames.aggregates),
+      std::move(outputType),
+      planNode_);
   return *this;
 }
 

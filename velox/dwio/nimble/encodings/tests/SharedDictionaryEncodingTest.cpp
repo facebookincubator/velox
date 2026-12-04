@@ -34,6 +34,7 @@
 #include <vector>
 
 #include <fmt/core.h>
+#include "velox/common/Casts.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/NimbleException.h"
@@ -104,11 +105,13 @@ class SharedDictionaryEncodingTest : public ::testing::Test {
   std::string encodeShared(
       const std::vector<uint32_t>& indices,
       const Encoding::Options& options = {}) {
+    // Every row is in the dictionary, so the encoding stores none of the
+    // values.
+    const std::vector<int32_t> values(indices.size());
     const auto encoded = SharedDictionaryEncoding<int32_t>::encode(
-        indices,
-        /*inDictionary=*/{},
-        /*exceptions=*/{},
-        createNestedPolicy,
+        createSharedDictionaryPolicy<int32_t>(),
+        SharedDictionaryEncodingInput{.indices = indices},
+        values,
         *buffer_,
         options);
     return std::string{encoded};
@@ -152,6 +155,17 @@ class SharedDictionaryEncodingTest : public ::testing::Test {
     ManualEncodingSelectionPolicyFactory factory{
         {{encodingType, 1.0}}, std::nullopt};
     return factory.createPolicy(dataType);
+  }
+
+  // The policy of a SharedDictionary value stream of T. Its children select
+  // FixedBitWidth, or Trivial where FixedBitWidth does not apply.
+  template <typename T>
+  static std::unique_ptr<EncodingSelectionPolicy<T>>
+  createSharedDictionaryPolicy() {
+    ManualEncodingSelectionPolicyFactory factory{
+        {{EncodingType::FixedBitWidth, 1.0}}, std::nullopt};
+    return velox::checkedPointerCast<EncodingSelectionPolicy<T>>(
+        factory.createPolicy(TypeTraits<T>::dataType));
   }
 
   std::shared_ptr<velox::memory::MemoryPool> rootPool_;
@@ -1058,7 +1072,7 @@ TEST_F(SharedDictionaryEncodingTest, materializeAllIntegerTypes) {
 
 TEST_F(SharedDictionaryEncodingTest, publicApiMaterializesAndSkipsRows) {
   const std::vector<uint32_t> indices{2, 0, 3, 1, 2};
-  const auto encoded = test::encodeSharedDictionary(*buffer_, indices);
+  const auto encoded = encodeShared(indices);
 
   const std::vector<int32_t> alphabetValues{10, 20, 30, 40};
   Encoding::Options options;
@@ -1086,8 +1100,95 @@ TEST_F(SharedDictionaryEncodingTest, publicApiMaterializesAndSkipsRows) {
   EXPECT_EQ(std::vector<int32_t>(suffix.begin(), suffix.end()), expectedSuffix);
 }
 
+// The policy of a SharedDictionary value stream that records the children an
+// encoding creates through createImpl(). The tests predetermine the encoding,
+// so select() is never called.
+class RecordingEncodingSelectionPolicy final
+    : public EncodingSelectionPolicy<int32_t> {
+ public:
+  explicit RecordingEncodingSelectionPolicy(
+      std::vector<std::pair<NestedEncodingIdentifier, DataType>>& children)
+      : children_{children} {}
+
+  EncodingSelectionResult select(
+      std::span<const uint32_t> /*values*/,
+      const Statistics<uint32_t>& /*statistics*/,
+      const Encoding::Options& /*options*/) final {
+    NIMBLE_UNREACHABLE("The test predetermines the encoding.");
+  }
+
+  EncodingSelectionResult selectNullable(
+      std::span<const uint32_t> /*values*/,
+      std::span<const bool> /*nulls*/,
+      const Statistics<uint32_t>& /*statistics*/,
+      const Encoding::Options& /*options*/) final {
+    NIMBLE_UNREACHABLE("The test predetermines the encoding.");
+  }
+
+ protected:
+  std::unique_ptr<EncodingSelectionPolicyBase> createImpl(
+      EncodingType /*parentEncodingType*/,
+      NestedEncodingIdentifier nestedEncodingIdentifier,
+      DataType nestedDataType) final {
+    children_.emplace_back(nestedEncodingIdentifier, nestedDataType);
+    ManualEncodingSelectionPolicyFactory factory{
+        {{EncodingType::Trivial, 1.0}}, std::nullopt};
+    return factory.createPolicy(nestedDataType);
+  }
+
+ private:
+  std::vector<std::pair<NestedEncodingIdentifier, DataType>>& children_;
+};
+
+TEST_F(SharedDictionaryEncodingTest, encodePassesChildIdentifiers) {
+  std::vector<std::pair<NestedEncodingIdentifier, DataType>> children;
+
+  {
+    SCOPED_TRACE("no misses");
+    const std::vector<int32_t> values{40, 7, 40};
+    const std::vector<uint32_t> indices{1, 0, 1};
+    SharedDictionaryEncoding<int32_t>::encode(
+        std::make_unique<RecordingEncodingSelectionPolicy>(children),
+        SharedDictionaryEncodingInput{.indices = indices},
+        values,
+        *buffer_);
+    EXPECT_THAT(
+        children,
+        testing::ElementsAre(
+            std::pair{
+                EncodingIdentifiers::SharedDictionary::Indices,
+                DataType::Uint32}));
+  }
+
+  {
+    SCOPED_TRACE("with misses");
+    children.clear();
+    const std::vector<int32_t> values{40, 5, 7};
+    const std::vector<uint32_t> indices{1, 0};
+    const std::array<bool, 3> inDictionary{true, false, true};
+    SharedDictionaryEncoding<int32_t>::encode(
+        std::make_unique<RecordingEncodingSelectionPolicy>(children),
+        SharedDictionaryEncodingInput{
+            .indices = indices, .inDictionary = inDictionary},
+        values,
+        *buffer_);
+    EXPECT_THAT(
+        children,
+        testing::ElementsAre(
+            std::pair{
+                EncodingIdentifiers::SharedDictionary::Indices,
+                DataType::Uint32},
+            std::pair{
+                EncodingIdentifiers::SharedDictionary::InDictionary,
+                DataType::Bool},
+            std::pair{
+                EncodingIdentifiers::SharedDictionary::Exceptions,
+                DataType::Uint32}));
+  }
+}
+
 TEST_F(SharedDictionaryEncodingTest, encodingRejectsInvalidAlphabet) {
-  const auto encoded = test::encodeSharedDictionary(*buffer_, {0});
+  const auto encoded = encodeShared({0});
 
   {
     SCOPED_TRACE("missing alphabet");
@@ -1112,7 +1213,7 @@ TEST_F(SharedDictionaryEncodingTest, encodingRejectsInvalidAlphabet) {
 
 TEST_F(SharedDictionaryEncodingTest, viewReadsRowsThroughAlphabet) {
   const std::vector<uint32_t> indices{2, 0, 3, 1, 2, 2, 0};
-  const std::string encoded{test::encodeSharedDictionary(*buffer_, indices)};
+  const std::string encoded{encodeShared(indices)};
   const std::vector<int32_t> alphabetValues{10, 20, 30, 40};
   Encoding::Options options;
   options.sharedDictionaryAlphabet =
@@ -1154,11 +1255,12 @@ TEST_F(SharedDictionaryEncodingTest, viewReadsRowsThroughAlphabet) {
 
 TEST_F(SharedDictionaryEncodingTest, viewReadsStringRows) {
   const std::vector<uint32_t> indices{3, 1, 1, 0, 2};
+  // Every row is in the dictionary, so the encoding stores none of the values.
+  const std::vector<std::string_view> values(indices.size());
   const std::string encoded{SharedDictionaryEncoding<std::string_view>::encode(
-      indices,
-      /*inDictionary=*/{},
-      /*exceptions=*/{},
-      createNestedPolicy,
+      createSharedDictionaryPolicy<std::string_view>(),
+      SharedDictionaryEncodingInput{.indices = indices},
+      values,
       *buffer_)};
   const std::vector<std::string_view> alphabetValues{
       "apple", "banana", "", "cherry"};
@@ -1227,11 +1329,12 @@ TEST_F(SharedDictionaryEncodingTest, viewPassesBuffersOfAlphabetStrings) {
       "banana bread with walnuts",
   };
   const std::vector<uint32_t> indices{3, 1, 1, 0, 2};
+  // Every row is in the dictionary, so the encoding stores none of the values.
+  const std::vector<std::string_view> values(indices.size());
   const std::string encoded{SharedDictionaryEncoding<std::string_view>::encode(
-      indices,
-      /*inDictionary=*/{},
-      /*exceptions=*/{},
-      createNestedPolicy,
+      createSharedDictionaryPolicy<std::string_view>(),
+      SharedDictionaryEncodingInput{.indices = indices},
+      values,
       *buffer_)};
   const std::vector<std::string_view> expectedRows{
       "banana bread with walnuts",
@@ -1331,7 +1434,7 @@ TEST_F(SharedDictionaryEncodingTest, viewPassesBuffersOfAlphabetStrings) {
 
 TEST_F(SharedDictionaryEncodingTest, viewReadsNullableRows) {
   // Rows 1 and 3 are null, and the shared dictionary encodes the other rows.
-  const std::string values{test::encodeSharedDictionary(*buffer_, {2, 0, 1})};
+  const std::string values{encodeShared({2, 0, 1})};
   const std::array<bool, 5> nonNulls{true, false, true, false, true};
   const ManualEncodingSelectionPolicyFactory nullsPolicyFactory{
       {{EncodingType::Trivial, 1.0}}, std::nullopt};
@@ -1364,7 +1467,7 @@ TEST_F(SharedDictionaryEncodingTest, viewReadsNullableRows) {
 }
 
 TEST_F(SharedDictionaryEncodingTest, viewRejectsInvalidAlphabet) {
-  const std::string encoded{test::encodeSharedDictionary(*buffer_, {0})};
+  const std::string encoded{encodeShared({0})};
 
   {
     SCOPED_TRACE("missing alphabet");
@@ -1389,7 +1492,7 @@ TEST_F(SharedDictionaryEncodingTest, viewRejectsInvalidAlphabet) {
 TEST_F(SharedDictionaryEncodingTest, viewRejectsFloatingPointData) {
   // Shared dictionaries hold integral and string values only, so no writer
   // produces a floating-point stream. Relabel an integer stream to get one.
-  std::string encoded{test::encodeSharedDictionary(*buffer_, {0})};
+  std::string encoded{encodeShared({0})};
   encoded[1] = static_cast<char>(DataType::Float);
   const std::vector<int32_t> alphabetValues{10};
   Encoding::Options options;
@@ -1463,8 +1566,7 @@ TEST_F(SharedDictionaryEncodingTest, sliceConvertsToLocalDictionary) {
 
   for (const auto& testCase : scenarios) {
     SCOPED_TRACE(testCase.name);
-    const auto encoded =
-        test::encodeSharedDictionary(*buffer_, testCase.sourceIndices);
+    const auto encoded = encodeShared(testCase.sourceIndices);
 
     Encoding::Options options;
     options.sharedDictionaryAlphabet =
@@ -1506,7 +1608,7 @@ TEST_F(SharedDictionaryEncodingTest, sliceConvertsToLocalDictionary) {
 
 TEST_F(SharedDictionaryEncodingTest, sliceConvertsToConstantEncoding) {
   const std::vector<uint32_t> indices{0, 0, 0, 1};
-  const auto encoded = test::encodeSharedDictionary(*buffer_, indices);
+  const auto encoded = encodeShared(indices);
 
   const std::vector<int32_t> alphabetValues{100, 200, 300};
   Encoding::Options options;
@@ -1629,9 +1731,30 @@ void expectExceptionsRoundTrip(
     const std::vector<T>& entries,
     const std::vector<T>& values,
     velox::memory::MemoryPool* pool) {
+  Vector<uint32_t> indices{pool};
+  Vector<bool> inDictionary{pool};
+  for (const auto& value : values) {
+    const auto it = std::find(entries.begin(), entries.end(), value);
+    inDictionary.push_back(it != entries.end());
+    if (it != entries.end()) {
+      indices.push_back(static_cast<uint32_t>(it - entries.begin()));
+    }
+  }
+  // Flags are passed only with misses.
+  if (indices.size() == values.size()) {
+    inDictionary.clear();
+  }
   Buffer buffer{*pool};
-  const auto encoded =
-      test::encodeSharedDictionaryWithExceptions<T>(entries, values, buffer);
+  ManualEncodingSelectionPolicyFactory factory{
+      {{EncodingType::FixedBitWidth, 1.0}}, std::nullopt};
+  const auto encoded = SharedDictionaryEncoding<T>::encode(
+      velox::checkedPointerCast<EncodingSelectionPolicy<T>>(
+          factory.createPolicy(TypeTraits<T>::dataType)),
+      SharedDictionaryEncodingInput{
+          .indices = {indices.data(), indices.size()},
+          .inDictionary = {inDictionary.data(), inDictionary.size()}},
+      values,
+      buffer);
   std::vector<velox::BufferPtr> stringBuffers;
   auto encoding = EncodingFactory{exceptionsOptions(entries, pool)}.create(
       *pool, encoded, [&](uint32_t size) {
@@ -1647,8 +1770,12 @@ void expectExceptionsRoundTrip(
 TEST_F(SharedDictionaryEncodingTest, noMissesStoreOnlyIndices) {
   const std::vector<int32_t> entries{7, 40};
   const std::vector<int32_t> values{40, 7, 40};
-  const auto encoded = test::encodeSharedDictionaryWithExceptions<int32_t>(
-      entries, values, *buffer_);
+  const std::vector<uint32_t> indices{1, 0, 1};
+  const auto encoded = SharedDictionaryEncoding<int32_t>::encode(
+      createSharedDictionaryPolicy<int32_t>(),
+      SharedDictionaryEncodingInput{.indices = indices},
+      values,
+      *buffer_);
   const auto children = splitChildren(encoded);
   EXPECT_THAT(
       decodeChild<uint32_t>(children.indices, pool_.get()),
@@ -1663,8 +1790,14 @@ TEST_F(SharedDictionaryEncodingTest, exceptionsRoundTrip) {
   // The worked example of SharedDictionaryEncoding.
   const std::vector<int32_t> entries{7, 40};
   const std::vector<int32_t> values{40, 5, 7, 40};
-  const auto encoded = test::encodeSharedDictionaryWithExceptions<int32_t>(
-      entries, values, *buffer_);
+  const std::vector<uint32_t> indices{1, 0, 1};
+  const std::array<bool, 4> inDictionary{true, false, true, true};
+  const auto encoded = SharedDictionaryEncoding<int32_t>::encode(
+      createSharedDictionaryPolicy<int32_t>(),
+      SharedDictionaryEncodingInput{
+          .indices = indices, .inDictionary = inDictionary},
+      values,
+      *buffer_);
   EXPECT_EQ(
       EncodingPrefix::encodingType(encoded), EncodingType::SharedDictionary);
   EXPECT_EQ(EncodingPrefix::readRowCount(encoded, /*useVarint=*/false), 4);
@@ -1676,7 +1809,7 @@ TEST_F(SharedDictionaryEncodingTest, exceptionsRoundTrip) {
       decodeFlags(children.inDictionary, pool_.get()),
       testing::ElementsAre(1, 0, 1, 1));
   EXPECT_THAT(
-      decodeChild<int32_t>(children.exceptions, pool_.get()),
+      decodeChild<uint32_t>(children.exceptions, pool_.get()),
       testing::ElementsAre(5));
 
   auto encoding =
@@ -1694,8 +1827,14 @@ TEST_F(SharedDictionaryEncodingTest, exceptionsOnlyRoundTrip) {
   // Every row is a miss, so the stream stores no indices.
   const std::vector<int32_t> entries{7, 40};
   const std::vector<int32_t> values{1, 2, 1};
-  const auto encoded = test::encodeSharedDictionaryWithExceptions<int32_t>(
-      entries, values, *buffer_);
+  const std::vector<uint32_t> indices{};
+  const std::array<bool, 3> inDictionary{false, false, false};
+  const auto encoded = SharedDictionaryEncoding<int32_t>::encode(
+      createSharedDictionaryPolicy<int32_t>(),
+      SharedDictionaryEncodingInput{
+          .indices = indices, .inDictionary = inDictionary},
+      values,
+      *buffer_);
   const auto children = splitChildren(encoded);
   EXPECT_TRUE(children.indices.empty());
   EXPECT_FALSE(children.inDictionary.empty());
@@ -1740,9 +1879,15 @@ TEST_F(SharedDictionaryEncodingTest, exceptionStringsOutliveEncoding) {
   // the stream bytes are gone.
   const std::vector<std::string_view> entries{"us", "ca"};
   const std::vector<std::string_view> values{"ca", "mexico", "us"};
+  const std::vector<uint32_t> indices{1, 0};
+  const std::array<bool, 3> inDictionary{true, false, true};
   auto encoded = std::make_unique<std::string>(
-      test::encodeSharedDictionaryWithExceptions<std::string_view>(
-          entries, values, *buffer_));
+      SharedDictionaryEncoding<std::string_view>::encode(
+          createSharedDictionaryPolicy<std::string_view>(),
+          SharedDictionaryEncodingInput{
+              .indices = indices, .inDictionary = inDictionary},
+          values,
+          *buffer_));
   const auto options = exceptionsOptions(entries, pool_.get());
   Vector<std::string_view> output{pool_.get(), values.size()};
   {
@@ -1760,11 +1905,21 @@ TEST_F(SharedDictionaryEncodingTest, exceptionsSkipAndMaterialize) {
   const std::vector<int32_t> entries{10, 20, 30};
   std::vector<int32_t> values;
   values.reserve(100);
+  std::vector<uint32_t> indices;
+  std::array<bool, 100> inDictionary{};
   for (int32_t i = 0; i < 100; ++i) {
-    values.push_back(i % 7 == 0 ? 1'000 + i : entries[i % 3]);
+    inDictionary[i] = i % 7 != 0;
+    if (inDictionary[i]) {
+      indices.push_back(i % 3);
+    }
+    values.push_back(inDictionary[i] ? entries[i % 3] : 1'000 + i);
   }
-  const auto encoded = test::encodeSharedDictionaryWithExceptions<int32_t>(
-      entries, values, *buffer_);
+  const auto encoded = SharedDictionaryEncoding<int32_t>::encode(
+      createSharedDictionaryPolicy<int32_t>(),
+      SharedDictionaryEncodingInput{
+          .indices = indices, .inDictionary = inDictionary},
+      values,
+      *buffer_);
   auto encoding =
       createEncoding(encoded, exceptionsOptions(entries, pool_.get()));
 
@@ -1794,8 +1949,14 @@ TEST_F(SharedDictionaryEncodingTest, exceptionsSkipAndMaterialize) {
 TEST_F(SharedDictionaryEncodingTest, exceptionsDebugString) {
   const std::vector<int32_t> entries{7, 40};
   const std::vector<int32_t> values{40, 5};
-  const auto encoded = test::encodeSharedDictionaryWithExceptions<int32_t>(
-      entries, values, *buffer_);
+  const std::vector<uint32_t> indices{1};
+  const std::array<bool, 2> inDictionary{true, false};
+  const auto encoded = SharedDictionaryEncoding<int32_t>::encode(
+      createSharedDictionaryPolicy<int32_t>(),
+      SharedDictionaryEncodingInput{
+          .indices = indices, .inDictionary = inDictionary},
+      values,
+      *buffer_);
   const auto debugString =
       createEncoding(encoded, exceptionsOptions(entries, pool_.get()))
           ->debugString(0);
@@ -1810,8 +1971,8 @@ TEST_F(SharedDictionaryEncodingTest, exceptionsRejectCorruptChildren) {
   const auto twoIndices = encodeTrivial<uint32_t>(indices, *buffer_);
   const std::array<bool, 3> twoInDictionary{true, false, true};
   const auto flags = encodeTrivial<bool>(twoInDictionary, *buffer_);
-  const std::array<int32_t, 1> exception{5};
-  const auto oneException = encodeTrivial<int32_t>(exception, *buffer_);
+  const std::array<uint32_t, 1> exception{5};
+  const auto oneException = encodeTrivial<uint32_t>(exception, *buffer_);
   {
     SCOPED_TRACE("well formed");
     EXPECT_THAT(
@@ -1828,14 +1989,14 @@ TEST_F(SharedDictionaryEncodingTest, exceptionsRejectCorruptChildren) {
   }
   {
     SCOPED_TRACE("index and exception rows differ from rows");
-    const std::array<int32_t, 2> twoExceptions{5, 6};
+    const std::array<uint32_t, 2> twoExceptions{5, 6};
     NIMBLE_ASSERT_FILE_THROW(
         createEncoding(
             assembleChildren(
                 3,
                 twoIndices,
                 flags,
-                encodeTrivial<int32_t>(twoExceptions, *buffer_)),
+                encodeTrivial<uint32_t>(twoExceptions, *buffer_)),
             options),
         "Shared dictionary index and exception counts differ from row count.");
   }
@@ -1966,12 +2127,12 @@ TEST_F(SharedDictionaryEncodingTest, indexOutsideAlphabetFails) {
     SCOPED_TRACE("with misses");
     const std::array<uint32_t, 2> indices{0, 2};
     const std::array<bool, 3> inDictionary{true, false, true};
-    const std::array<int32_t, 1> exception{5};
+    const std::array<uint32_t, 1> exception{5};
     const auto encoded = assembleChildren(
         3,
         encodeTrivial<uint32_t>(indices, *buffer_),
         encodeTrivial<bool>(inDictionary, *buffer_),
-        encodeTrivial<int32_t>(exception, *buffer_));
+        encodeTrivial<uint32_t>(exception, *buffer_));
     auto encoding = createEncoding(encoded, options);
     NIMBLE_ASSERT_FILE_THROW(
         encoding->materialize(3, output.data()),
@@ -1982,8 +2143,14 @@ TEST_F(SharedDictionaryEncodingTest, indexOutsideAlphabetFails) {
 TEST_F(SharedDictionaryEncodingTest, exceptionsUnsupportedOperationsThrow) {
   const std::vector<int32_t> entries{7, 40};
   const std::vector<int32_t> values{40, 5, 7};
-  const std::string encoded{test::encodeSharedDictionaryWithExceptions<int32_t>(
-      entries, values, *buffer_)};
+  const std::vector<uint32_t> dictionaryIndices{1, 0};
+  const std::array<bool, 3> inDictionary{true, false, true};
+  const std::string encoded{SharedDictionaryEncoding<int32_t>::encode(
+      createSharedDictionaryPolicy<int32_t>(),
+      SharedDictionaryEncodingInput{
+          .indices = dictionaryIndices, .inDictionary = inDictionary},
+      values,
+      *buffer_)};
   const auto options = exceptionsOptions(entries, pool_.get());
   {
     SCOPED_TRACE("materializeIndices");
@@ -2012,56 +2179,63 @@ TEST_F(SharedDictionaryEncodingTest, exceptionsUnsupportedOperationsThrow) {
 
 TEST_F(SharedDictionaryEncodingTest, encodeRejectsMismatchedInputs) {
   const std::vector<uint32_t> indices{0, 1};
-  const std::vector<int32_t> exceptions{5};
+  // Encodes 'values' with 'input' and the helpers' child policies.
+  const auto encode = [&](std::span<const int32_t> values,
+                          const SharedDictionaryEncodingInput& input) {
+    return SharedDictionaryEncoding<int32_t>::encode(
+        createSharedDictionaryPolicy<int32_t>(), input, values, *buffer_);
+  };
   {
-    SCOPED_TRACE("flags without exceptions");
+    SCOPED_TRACE("flags without misses");
+    const std::vector<int32_t> values{7, 40};
     const std::array<bool, 2> inDictionary{true, true};
     NIMBLE_ASSERT_THROW(
-        SharedDictionaryEncoding<int32_t>::encode(
-            indices,
-            inDictionary,
-            /*exceptions=*/{},
-            test::sharedDictionaryNestedPolicyCreator(),
-            *buffer_),
-        "Shared dictionary in-dictionary flags and exceptions must be passed "
-        "together.");
+        encode(values, {.indices = indices, .inDictionary = inDictionary}),
+        "Shared dictionary in-dictionary flags must flag a miss.");
   }
   {
     SCOPED_TRACE("flags not covering every row");
-    const std::array<bool, 3> inDictionary{true, false, true};
+    const std::vector<int32_t> values{7, 5, 40};
+    const std::array<bool, 2> inDictionary{true, false};
     NIMBLE_ASSERT_THROW(
-        SharedDictionaryEncoding<int32_t>::encode(
-            std::span<const uint32_t>{indices.data(), 1},
-            inDictionary,
-            exceptions,
-            test::sharedDictionaryNestedPolicyCreator(),
-            *buffer_),
+        encode(
+            values,
+            {.indices = std::span<const uint32_t>{indices.data(), 1},
+             .inDictionary = inDictionary}),
         "Shared dictionary in-dictionary flags must cover every row.");
   }
   {
     SCOPED_TRACE("true flags differing from indices");
+    const std::vector<int32_t> values{7, 5, 40};
     const std::array<bool, 3> inDictionary{true, false, false};
     NIMBLE_ASSERT_THROW(
-        SharedDictionaryEncoding<int32_t>::encode(
-            indices,
-            inDictionary,
-            exceptions,
-            test::sharedDictionaryNestedPolicyCreator(),
-            *buffer_),
+        encode(values, {.indices = indices, .inDictionary = inDictionary}),
         "Shared dictionary in-dictionary flags must match the index count.");
+  }
+  {
+    SCOPED_TRACE("indices differing from values without flags");
+    const std::vector<int32_t> values{7, 5, 40};
+    NIMBLE_ASSERT_THROW(
+        encode(values, {.indices = indices}),
+        "SharedDictionary index count differs from value count.");
   }
 }
 
 TEST_F(SharedDictionaryEncodingTest, capturesExceptionsLayout) {
   // Children follow EncodingIdentifiers::SharedDictionary: indices,
-  // inDictionary, exceptions.
-  const std::vector<int32_t> entries{7, 40};
+  // inDictionary, exceptions. The dictionary is [7, 40].
   {
     SCOPED_TRACE("some rows in the dictionary");
     const std::vector<int32_t> values{40, 5};
+    const std::vector<uint32_t> indices{1};
+    const std::array<bool, 2> inDictionary{true, false};
     const auto layout = EncodingLayoutCapture::capture(
-        test::encodeSharedDictionaryWithExceptions<int32_t>(
-            entries, values, *buffer_),
+        SharedDictionaryEncoding<int32_t>::encode(
+            createSharedDictionaryPolicy<int32_t>(),
+            SharedDictionaryEncodingInput{
+                .indices = indices, .inDictionary = inDictionary},
+            values,
+            *buffer_),
         Encoding::Options{});
     EXPECT_EQ(layout.encodingType(), EncodingType::SharedDictionary);
     ASSERT_EQ(layout.childrenCount(), 3);
@@ -2076,14 +2250,18 @@ TEST_F(SharedDictionaryEncodingTest, capturesExceptionsLayout) {
     EXPECT_EQ(
         layout.child(EncodingIdentifiers::SharedDictionary::Exceptions)
             ->encodingType(),
-        EncodingType::Trivial);
+        EncodingType::FixedBitWidth);
   }
   {
     SCOPED_TRACE("no row in the dictionary");
     const std::vector<int32_t> values{5};
+    const std::array<bool, 1> inDictionary{false};
     const auto layout = EncodingLayoutCapture::capture(
-        test::encodeSharedDictionaryWithExceptions<int32_t>(
-            entries, values, *buffer_),
+        SharedDictionaryEncoding<int32_t>::encode(
+            createSharedDictionaryPolicy<int32_t>(),
+            SharedDictionaryEncodingInput{.inDictionary = inDictionary},
+            values,
+            *buffer_),
         Encoding::Options{});
     ASSERT_EQ(layout.childrenCount(), 3);
     EXPECT_FALSE(layout.child(EncodingIdentifiers::SharedDictionary::Indices)

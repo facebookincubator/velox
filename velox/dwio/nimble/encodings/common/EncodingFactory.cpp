@@ -280,6 +280,9 @@ std::string_view EncodingFactory::slice(
     int64_t valueDelta,
     Buffer& buffer,
     const Encoding::Options& options) {
+  if (valueDelta == 0) {
+    return slice(encoded, offset, length, buffer, options);
+  }
   ScopedEncodingBuffer scopedBuffer{
       &buffer.getMemoryPool(), options.encodingBufferPool};
   const auto sliced =
@@ -393,69 +396,8 @@ std::string_view EncodingFactory::encode(
     }
     case EncodingType::SharedDictionary: {
       if constexpr (isSharedDictionaryType<T>()) {
-        const auto& sharedDictionaryInput = selection.sharedDictionaryInput();
-        NIMBLE_CHECK(
-            sharedDictionaryInput.has_value(),
-            "SharedDictionary encoding requires writer-provided dictionary "
-            "indices.");
-        const auto& inDictionary = sharedDictionaryInput->inDictionary;
-        // The values the dictionary misses, in row order.
-        Vector<T> exceptions{&buffer.getMemoryPool()};
-        if (inDictionary.empty()) {
-          NIMBLE_CHECK_EQ(
-              sharedDictionaryInput->indices.size(),
-              castedValues.size(),
-              "SharedDictionary index count differs from value count.");
-        } else {
-          NIMBLE_CHECK_EQ(
-              inDictionary.size(),
-              castedValues.size(),
-              "SharedDictionary in-dictionary flag count differs from value "
-              "count.");
-          for (size_t i = 0; i < castedValues.size(); ++i) {
-            if (!inDictionary[i]) {
-              exceptions.push_back(
-                  detail::castFromPhysicalType<T>(castedValues[i]));
-            }
-          }
-        }
-        // Temporary. The policy creator gets only a data type, so the children
-        // are told apart by data type and creation order. encode() creates
-        // them in order: indices (unless every row is a miss), inDictionary,
-        // then exceptions. Uint32 exceptions follow the indices.
-        // TODO: Remove this when shared dictionary children get their
-        // identifiers through encodeNested.
-        bool indicesPending =
-            !sharedDictionaryInput->indices.empty() || exceptions.empty();
-        EncodingSelectionPolicyCreator nestedPolicyCreator =
-            [&selection, &indicesPending](DataType nestedDataType)
-            -> std::unique_ptr<EncodingSelectionPolicyBase> {
-          if (nestedDataType == DataType::Uint32 && indicesPending) {
-            indicesPending = false;
-            return selection.template createNestedPolicy<uint32_t>(
-                EncodingType::SharedDictionary,
-                EncodingIdentifiers::SharedDictionary::Indices);
-          }
-          if (nestedDataType == DataType::Bool) {
-            return selection.template createNestedPolicy<bool>(
-                EncodingType::SharedDictionary,
-                EncodingIdentifiers::SharedDictionary::InDictionary);
-          }
-          NIMBLE_CHECK_EQ(
-              nestedDataType,
-              TypeTraits<T>::dataType,
-              "SharedDictionary exceptions must use the stream data type.");
-          return selection.template createNestedPolicy<T>(
-              EncodingType::SharedDictionary,
-              EncodingIdentifiers::SharedDictionary::Exceptions);
-        };
         return SharedDictionaryEncoding<T>::encode(
-            sharedDictionaryInput->indices,
-            inDictionary,
-            std::span<const T>{exceptions.data(), exceptions.size()},
-            nestedPolicyCreator,
-            buffer,
-            options);
+            selection, castedValues, buffer, options);
       }
       NIMBLE_INCOMPATIBLE_ENCODING(
           "SharedDictionary encoding only supports integer or string data "

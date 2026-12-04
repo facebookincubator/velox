@@ -962,6 +962,41 @@ TEST_F(DateTimeFunctionsTest, nextDay) {
   EXPECT_EQ(nextDay("2015-07-23", ""), std::nullopt);
 }
 
+TEST_F(DateTimeFunctionsTest, nextDayAnsi) {
+  enableAnsiMode();
+  const auto startDates =
+      makeNullableFlatVector<int32_t>({parseDate("2015-07-23")}, DATE());
+  const auto nextDay = [&](const std::string& dayOfWeek) {
+    return evaluateOnce<int32_t>(
+        fmt::format("next_day(c0, '{}')", dayOfWeek),
+        makeRowVector({startDates}));
+  };
+  const auto nextDayNonConstant = [&](const std::string& dayOfWeek) {
+    return evaluateOnce<int32_t>(
+        "next_day(c0, c1)",
+        makeRowVector(
+            {startDates, makeNullableFlatVector<std::string>({dayOfWeek})}));
+  };
+
+  // A valid day of week is not affected.
+  EXPECT_EQ(nextDay("Mon"), parseDate("2015-07-27"));
+  EXPECT_EQ(nextDayNonConstant("Mon"), parseDate("2015-07-27"));
+
+  // An invalid day of week throws, with a constant or non-constant argument.
+  VELOX_ASSERT_USER_THROW(nextDay("xx"), "Illegal input for day of week: xx");
+  VELOX_ASSERT_USER_THROW(
+      nextDayNonConstant("xx"), "Illegal input for day of week: xx");
+  VELOX_ASSERT_USER_THROW(nextDay(""), "Illegal input for day of week: ");
+
+  // A NULL start date returns NULL without an error.
+  EXPECT_EQ(
+      evaluateOnce<int32_t>(
+          "next_day(c0, 'xx')",
+          makeRowVector(
+              {makeNullableFlatVector<int32_t>({std::nullopt}, DATE())})),
+      std::nullopt);
+}
+
 TEST_F(DateTimeFunctionsTest, getTimestamp) {
   const auto getTimestamp = [&](const std::optional<StringView>& dateString,
                                 const std::string& format) {
@@ -1997,6 +2032,23 @@ TEST_F(DateTimeFunctionsTest, timestampdiff) {
           "year",
           parseTimestamp("2020-02-29 10:00:00.500"),
           parseTimestamp("2018-02-28 10:00:00.500")));
+
+  // One more whole second than fits, less a sub-second part that brings the
+  // difference to exactly INT64_MAX microseconds.
+  EXPECT_EQ(
+      INT64_MAX,
+      timestampDiff(
+          "microsecond",
+          Timestamp(-1, 999'999'000),
+          Timestamp(9'223'372'036'854, 775'806'000)));
+  // One microsecond more does not fit in 64 bits: an error, not a wrapped
+  // value.
+  VELOX_ASSERT_USER_THROW(
+      timestampDiff(
+          "microsecond",
+          Timestamp(-1, 999'999'000),
+          Timestamp(9'223'372'036'854, 775'807'000)),
+      "Timestamp difference overflows in microseconds");
 }
 
 TEST_F(DateTimeFunctionsTest, timestampadd) {
@@ -2139,28 +2191,26 @@ TEST_F(DateTimeFunctionsTest, timestampadd) {
       parseTimestamp("1968-02-28 12:00:00"),
       timestampadd("year", -1, parseTimestamp("1969-02-28 12:00:00")));
 
+  // A result outside the Timestamp range is an error, not a wrapped value.
+  VELOX_ASSERT_USER_THROW(
+      timestampadd("second", 1, Timestamp::max()),
+      "Timestamp is out of range after arithmetic");
+
   // A result far outside the supported range throws, also in a time zone with
-  // DST rules. In debug builds the Timestamp constructor checks the range
-  // first.
+  // DST rules.
   setQueryTimeZone("America/Los_Angeles");
-#ifndef NDEBUG
-  const std::string outOfRange = "Timestamp seconds out of range";
-#else
-  const std::string outOfRange =
-      "Timepoint is outside of supported timestamp seconds since epoch range";
-#endif
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW(
       timestampadd(
           "year",
           std::numeric_limits<int32_t>::max(),
           parseTimestamp("1800-01-01 00:00:00")),
-      outOfRange);
-  VELOX_ASSERT_THROW(
+      "Timestamp is out of range after arithmetic");
+  VELOX_ASSERT_USER_THROW(
       timestampadd(
           "year",
           std::numeric_limits<int32_t>::min(),
           parseTimestamp("1800-01-01 00:00:00")),
-      outOfRange);
+      "Year is out of range after arithmetic");
 }
 
 TEST_F(DateTimeFunctionsTest, timestampAddTimestampUtc) {
@@ -2251,6 +2301,47 @@ TEST_F(DateTimeFunctionsTest, monthsBetween) {
           parseTimestamp("1997-02-21 10:30:00"),
           parseTimestamp("1996-03-21 11:00:00"),
           true));
+
+  // The time of day is the time since the start of the day in the session time
+  // zone, which differs from the local time on days with daylight saving time
+  // transitions. 1972-04-30 19:00:00 UTC is 12:00:00 in Los Angeles, 11 hours
+  // after the start of the day.
+  setQueryTimeZone("America/Los_Angeles");
+  EXPECT_EQ(
+      1.950268817204301,
+      monthsBetween(
+          parseTimestamp("1972-04-30 19:00:00"),
+          parseTimestamp("1972-03-01 08:00:00"),
+          false));
+  EXPECT_EQ(
+      1.95026882,
+      monthsBetween(
+          parseTimestamp("1972-04-30 19:00:00"),
+          parseTimestamp("1972-03-01 08:00:00"),
+          true));
+  EXPECT_EQ(
+      1.049731182795699,
+      monthsBetween(
+          parseTimestamp("1972-06-01 07:00:00"),
+          parseTimestamp("1972-04-30 19:00:00"),
+          false));
+  // 1972-10-29 20:00:00 UTC is 12:00:00 in Los Angeles, 13 hours after the
+  // start of the day.
+  EXPECT_EQ(
+      1.9206989247311828,
+      monthsBetween(
+          parseTimestamp("1972-10-29 20:00:00"),
+          parseTimestamp("1972-09-01 07:00:00"),
+          false));
+  // 2018-11-04 in Sao Paulo starts at 01:00:00, so 2018-11-04 14:00:00 UTC,
+  // which is 12:00:00 there, is 11 hours after the start of the day.
+  setQueryTimeZone("America/Sao_Paulo");
+  EXPECT_EQ(
+      1.1115591397849462,
+      monthsBetween(
+          parseTimestamp("2018-11-04 14:00:00"),
+          parseTimestamp("2018-10-01 03:00:00"),
+          false));
 }
 TEST_F(DateTimeFunctionsTest, dateFormat) {
   const auto dateFormat = [&](std::optional<Timestamp> timestamp,
