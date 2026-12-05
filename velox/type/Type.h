@@ -65,7 +65,7 @@ constexpr column_index_t kConstantChannel =
 /// These logical definitions each serve slightly different purposes.
 /// These type sets are:
 /// - TypeKind, along with TypeTraits, in TypeKind.h
-/// - Type (RowType, BigIntType, ect.)
+/// - Type (RowType, BigIntType, etc.)
 /// - Templated Types (Row<T...>, Map<K, V>, ...)
 ///     C++ templated classes. Never instantiated, used to pass limited type
 ///     information into template parameters.
