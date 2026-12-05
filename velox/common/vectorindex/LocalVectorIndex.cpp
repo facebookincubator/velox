@@ -23,11 +23,12 @@ namespace facebook::velox::common::vectorindex {
 std::unique_ptr<LocalVectorIndexReader> LocalVectorIndexFormats::makeReader(
     const std::string& format,
     VectorIndexMetric metric,
-    const LocalVectorIndex::SearchOptions& searchOptions) const {
+    const LocalVectorIndex::SearchOptions& searchOptions,
+    std::shared_ptr<const LocalVectorIndexAccelerator> accelerator) const {
   const auto found = find(format);
   VELOX_USER_CHECK_NOT_NULL(
       found, "Local vector index format is not registered: {}", format);
-  return found->makeReader(metric, searchOptions);
+  return found->makeReader(metric, searchOptions, std::move(accelerator));
 }
 
 } // namespace facebook::velox::common::vectorindex

@@ -59,7 +59,8 @@ TEST_F(FaissLocalVectorIndexTest, search) {
        {VectorIndexKind::kFlat,
         VectorIndexKind::kIvfFlat,
         VectorIndexKind::kIvfSq,
-        VectorIndexKind::kHnswSq}) {
+        VectorIndexKind::kHnswSq,
+        VectorIndexKind::kCagra}) {
     SCOPED_TRACE(VectorIndexKindName::toName(kind));
     const auto bytes = build(kind);
     const FaissLocalVectorIndex index(
@@ -87,13 +88,16 @@ TEST_F(FaissLocalVectorIndexTest, format) {
   const auto format = FaissLocalVectorIndex::format();
   const auto bytes = build(VectorIndexKind::kIvfFlat);
   const auto index =
-      format->makeReader(VectorIndexMetric::kCosine, {{"ivf.nprobe", "1"}})
+      format
+          ->makeReader(
+              VectorIndexMetric::kCosine, {{"ivf.nprobe", "1"}}, nullptr)
           ->open(bytes);
   EXPECT_EQ(2, index->dimension());
   EXPECT_EQ(3, index->size());
 
   VELOX_ASSERT_USER_THROW(
-      format->makeReader(VectorIndexMetric::kCosine, {{"hnsw.M", "8"}}),
+      format->makeReader(
+          VectorIndexMetric::kCosine, {{"hnsw.M", "8"}}, nullptr),
       "Vector index option is not a search setting: hnsw.M");
 }
 
