@@ -17,6 +17,7 @@
 
 #include "velox/core/FixedPointPlanNodes.h"
 #include "velox/exec/FixedPointLoop.h"
+#include "velox/exec/FixedPointStatNames.h"
 #include "velox/exec/HashTable.h"
 #include "velox/exec/Operator.h"
 #include "velox/exec/OperatorType.h"
@@ -129,6 +130,11 @@ class StateSourceOperator : public exec::SourceOperator {
     }
     // A failed loop fails the task, which stops this driver.
     VELOX_CHECK(loop_->succeeded(), "The fixed point failed");
+    if (driverIndex_ == 0) {
+      addRuntimeStat(
+          FixedPointStatNames::kNumIterations,
+          RuntimeCounter(loop_->iterations()));
+    }
     if (emits_) {
       batches_ = loop_->state()->getVector(stateName_);
     }
