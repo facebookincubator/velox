@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -207,25 +208,15 @@ SubIntSplitEncoding<T>::SubIntSplitEncoding(
       decodeBuf_{&pool},
       pendingBuf_{&pool} {
   NIMBLE_CHECK_FILE(
-      data.size() >= this->dataOffset() + subintsplit::kStreamHeaderSize,
+      data.size() >= this->dataOffset(),
       "SubIntSplit stream header is truncated.");
-  const char* pos = data.data() + this->dataOffset();
-  const auto header = subintsplit::readStreamHeader(pos);
-  NIMBLE_CHECK_FILE(
-      header.numSections > 0,
-      "SubIntSplit stream must contain at least one section.");
-  NIMBLE_CHECK_FILE(
-      header.numSections <= sizeof(physicalType) * 8,
-      "SubIntSplit stream has too many sections.");
-  NIMBLE_CHECK_FILE(
-      (header.flags & ~subintsplit::kKnownFlags) == 0,
-      "SubIntSplit stream has unsupported flags.");
+  data.remove_prefix(this->dataOffset());
+  std::array<subintsplit::SectionHeader, subintsplit::kMaxSections> headers;
+  const auto header =
+      subintsplit::readHeaders(data, sizeof(physicalType) * 8, headers);
   deltaEncoded_ = (header.flags & subintsplit::kFlagDelta) != 0;
   sections_.load(
-      {pos, data.size() - this->dataOffset() - subintsplit::kStreamHeaderSize},
-      header.numSections,
-      stringBufferFactory,
-      options);
+      data, {headers.data(), header.numSections}, stringBufferFactory, options);
 }
 
 template <typename T>

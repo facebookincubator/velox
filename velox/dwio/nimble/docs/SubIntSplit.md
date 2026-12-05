@@ -221,7 +221,8 @@ gaps, overlap, out-of-range endpoints, and incomplete coverage.
 legacy visitor dispatcher also recognizes it, so full materialization and
 selective reads share the same encoded format.
 
-`SectionTable` parses every child header and creates its nested decoder. It then
+`readHeaders()` checks the stream and child headers for both the decoder and the
+view. `SectionTable` then creates the nested decoder of each child and
 classifies the children:
 
 - Constant children are read once and folded into a single shifted value.
@@ -404,12 +405,13 @@ declares an interface and its `.cpp` supplies the policy or algorithm.
 | `CostModel.cpp` | Planner computation | Evaluates Trivial, FixedBitWidth, Constant, MainlyConstant, Dictionary, RLE, and Varint estimates | Estimates and candidate exclusions must derive from the same sampled evidence |
 | `DeltaTransform.h` | Optional write transform and sequential read recovery | Physical values ↔ first value plus zigzag residuals | Arithmetic is bit-preserving for signed extrema; transformed streams require decoding from row zero |
 | `Format.h` | Persistent write/read boundary | Section count, flags, ranges, child sizes, and payload offsets | Header sizes and field order remain compatible with stored data; each range fits in one-byte endpoints |
+| `Format.cpp` | Header reading and validation | Encoded bytes and physical width; produces checked section headers | Rejects truncated headers, unknown flags, gaps, overlaps, out-of-range bits, and payload sizes that do not match the stream |
 | `Sampler.h` | Planner-only preprocessing | Full physical-value span and `SamplerConfig`; produces `uint64_t` samples | Sampling is bounded, deterministic, and block-stratified so local runs survive |
 | `SectionAccumulator.h` | Full and selective decode hot path | Decoded unsigned section values, range masks, shifts, and an output span | Scalar and AVX2 paths produce identical physical bits and never leak bits outside a section width |
 | `SectionEncoder.h` | Full-data write hot path | One `SectionPlan`, all input values, selection state, and buffer options; produces one child payload | Extraction uses the narrowest safe unsigned type and passes exact bit width plus sampled exclusions to nested selection |
 | `SectionMetrics.h` | Planner statistics interface | Declares range, run, cardinality, and dominant-value measurements consumed by cost models | Metrics describe extracted section values rather than whole input values |
 | `SectionMetrics.cpp` | Planner statistics implementation | Candidate-range samples and reusable frequency storage; produces `SectionMetrics` | Exact distinct counts stop at the configured cap and scratch state is reset between ranges |
-| `SectionTable.h` | Decoder construction and cursor ownership | Serialized section headers and child payloads; produces classified child decoders | Every dynamic child advances by the same logical row count; constants never consume a child cursor |
+| `SectionTable.h` | Decoder construction and cursor ownership | Checked section headers and child payloads; produces classified child decoders | Every dynamic child advances by the same logical row count; constants never consume a child cursor |
 | `SplitBoundaries.h` | Preserved-layout configuration interface | Declares config keys and parse/serialize APIs for ranges and candidate exclusions | Preserve mode describes a complete physical-width partition |
 | `SplitBoundaries.cpp` | Preserved-layout parsing and validation | Text configs ↔ section plans | Rejects gaps, overlaps, malformed endpoints, out-of-range bits, and exclusion-count mismatches |
 | `SplitSelector.h` | Planner entry point | Samples, physical width, full row count, and `SelectorConfig`; returns `SelectorResult` | Sentinel defaults preserve standard planning and reported total cost matches the returned plan |

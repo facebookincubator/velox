@@ -26,6 +26,7 @@
 
 #include <folly/ScopeGuard.h>
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
+#include "velox/dwio/nimble/encodings/subintsplit/Format.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
 
 namespace facebook::nimble {
@@ -50,9 +51,6 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
   }
 
  private:
-  // Each section holds at least one bit of the physical type.
-  static constexpr uint8_t kMaxSections{sizeof(physicalType) * 8};
-
   bool rebindImpl(std::string_view data) final {
     bind(data);
     return true;
@@ -62,43 +60,20 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
   // or rebound to, and binds the encoding of each to a view. Rebinds the views
   // of the sections that the view had.
   void bind(std::string_view data) {
-    const char* position = data.data() + this->dataOffset_;
-    const auto numSections = encoding::read<uint8_t>(position);
-    // Skip the reserved section-order byte.
-    encoding::read<uint8_t>(position);
-    NIMBLE_CHECK_GT(numSections, 0);
-    NIMBLE_CHECK_FILE_LE(
-        numSections,
-        kMaxSections,
-        "SubIntSplit section count exceeds the bit width of its data type.");
+    data.remove_prefix(this->dataOffset_);
+    std::array<subintsplit::SectionHeader, subintsplit::kMaxSections> headers;
+    const auto numSections =
+        subintsplit::readHeaders(data, sizeof(physicalType) * 8, headers)
+            .numSections;
 
-    // The headers of the sections precede their encodings, so the first pass
-    // reads the headers and keeps the encoded size of each section.
-    std::array<uint32_t, kMaxSections> encodedSizes{};
     sections_.resize(numSections);
-    uint8_t expectedBitStart{0};
+    const char* position = data.data();
     for (uint8_t section{0}; section < numSections; ++section) {
-      const auto bitStart = encoding::read<uint8_t>(position);
-      const auto bitEnd = encoding::read<uint8_t>(position);
-      encodedSizes[section] = encoding::readUint32(position);
-      NIMBLE_CHECK_EQ(bitStart, expectedBitStart);
-      NIMBLE_CHECK_GE(bitEnd, bitStart);
-      NIMBLE_CHECK_LT(bitEnd, sizeof(physicalType) * 8);
-      const auto width = bitEnd - bitStart + 1;
+      const auto& [range, encodedSize] = headers[section];
       auto& target = sections_[section];
-      target.bitStart = bitStart;
-      target.mask = width == 64 ? ~uint64_t{0} : (uint64_t{1} << width) - 1;
-      target.storageBytes = sectionStorageBytes(width);
-      expectedBitStart = bitEnd + 1;
-    }
-    NIMBLE_CHECK_EQ(expectedBitStart, sizeof(physicalType) * 8);
-
-    for (uint8_t section{0}; section < numSections; ++section) {
-      const auto encodedSize = encodedSizes[section];
-      NIMBLE_CHECK_LE(
-          encodedSize,
-          static_cast<size_t>(data.data() + data.size() - position));
-      auto& target = sections_[section];
+      target.bitStart = range.bitStart;
+      target.mask = range.mask();
+      target.storageBytes = sectionStorageBytes(range.width());
       target.view = rebindEncodingView(
           std::move(target.view),
           {position, encodedSize},
@@ -109,7 +84,6 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
           target.view->dataType(), sectionDataType(target.storageBytes));
       position += encodedSize;
     }
-    NIMBLE_CHECK_EQ(position, data.data() + data.size());
   }
 
   struct Section {
