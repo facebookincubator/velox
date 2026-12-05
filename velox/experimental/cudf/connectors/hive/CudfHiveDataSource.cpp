@@ -726,46 +726,48 @@ std::unique_ptr<CudfSplitReader> CudfHiveDataSource::createCudfSplitReader() {
 }
 
 void CudfHiveDataSource::convertSplit(std::shared_ptr<ConnectorSplit> split) {
-  // Dynamic cast split to `CudfHiveConnectorSplit`
-  if (std::dynamic_pointer_cast<CudfHiveConnectorSplit>(split)) {
-    split_ = std::dynamic_pointer_cast<CudfHiveConnectorSplit>(split);
-    return;
+  if (auto cudfSplit =
+          std::dynamic_pointer_cast<CudfHiveConnectorSplit>(split)) {
+    split_ = std::move(cudfSplit);
+  } else {
+    // Convert `HiveConnectorSplit` to `CudfHiveConnectorSplit`
+    auto hiveSplit = checkedPointerCast<hive::HiveConnectorSplit>(split);
+
+    // Remove "file:" prefix from the file path if present
+    std::string cleanedPath = hiveSplit->filePath;
+    constexpr std::string_view kFilePrefix = "file:";
+    constexpr std::string_view kS3APrefix = "s3a:";
+    if (cleanedPath.compare(0, kFilePrefix.size(), kFilePrefix) == 0) {
+      cleanedPath = cleanedPath.substr(kFilePrefix.size());
+    } else if (cleanedPath.compare(0, kS3APrefix.size(), kS3APrefix) == 0) {
+      // KvikIO does not support "s3a:" prefix. We need to translate it to
+      // "s3:".
+      cleanedPath.erase(kS3APrefix.size() - 2, 1);
+    }
+
+    auto cudfHiveSplitBuilder = CudfHiveConnectorSplitBuilder(cleanedPath)
+                                    .fileFormat(hiveSplit->fileFormat)
+                                    .start(hiveSplit->start)
+                                    .length(hiveSplit->length)
+                                    .connectorId(hiveSplit->connectorId)
+                                    .splitWeight(hiveSplit->splitWeight);
+    for (auto const& infoColumn : hiveSplit->infoColumns) {
+      cudfHiveSplitBuilder.infoColumn(infoColumn.first, infoColumn.second);
+    }
+    for (const auto& [name, value] : hiveSplit->partitionKeys) {
+      cudfHiveSplitBuilder.partitionKey(name, value);
+    }
+    if (hiveSplit->properties.has_value()) {
+      cudfHiveSplitBuilder.fileProperties(hiveSplit->properties.value());
+    }
+    split_ = cudfHiveSplitBuilder.build();
   }
 
-  // Convert `HiveConnectorSplit` to `CudfHiveConnectorSplit`
-  auto hiveSplit = checkedPointerCast<hive::HiveConnectorSplit>(split);
-
+  // TODO: Remove once the Nimble reader lands.
   VELOX_CHECK_EQ(
-      hiveSplit->fileFormat,
+      split_->fileFormat,
       dwio::common::FileFormat::PARQUET,
-      "Unsupported file format for conversion from HiveConnectorSplit to CudfHiveConnectorSplit");
-
-  // Remove "file:" prefix from the file path if present
-  std::string cleanedPath = hiveSplit->filePath;
-  constexpr std::string_view kFilePrefix = "file:";
-  constexpr std::string_view kS3APrefix = "s3a:";
-  if (cleanedPath.compare(0, kFilePrefix.size(), kFilePrefix) == 0) {
-    cleanedPath = cleanedPath.substr(kFilePrefix.size());
-  } else if (cleanedPath.compare(0, kS3APrefix.size(), kS3APrefix) == 0) {
-    // KvikIO does not support "s3a:" prefix. We need to translate it to "s3:".
-    cleanedPath.erase(kS3APrefix.size() - 2, 1);
-  }
-
-  auto cudfHiveSplitBuilder = CudfHiveConnectorSplitBuilder(cleanedPath)
-                                  .start(hiveSplit->start)
-                                  .length(hiveSplit->length)
-                                  .connectorId(hiveSplit->connectorId)
-                                  .splitWeight(hiveSplit->splitWeight);
-  for (auto const& infoColumn : hiveSplit->infoColumns) {
-    cudfHiveSplitBuilder.infoColumn(infoColumn.first, infoColumn.second);
-  }
-  for (const auto& [name, value] : hiveSplit->partitionKeys) {
-    cudfHiveSplitBuilder.partitionKey(name, value);
-  }
-  if (hiveSplit->properties.has_value()) {
-    cudfHiveSplitBuilder.fileProperties(hiveSplit->properties.value());
-  }
-  split_ = cudfHiveSplitBuilder.build();
+      "Unsupported file format for CudfHiveConnectorSplit");
 
   VLOG(1) << "Adding split " << split_->toString();
 }
