@@ -198,6 +198,30 @@ TYPED_TEST(FixedBitWidthFuzzerTest, correctness) {
   fuzzer.run();
 }
 
+// FOR: integer types
+using ForTypes = ::testing::Types<
+    ForEncoding<int8_t>,
+    ForEncoding<uint8_t>,
+    ForEncoding<int16_t>,
+    ForEncoding<uint16_t>,
+    ForEncoding<int32_t>,
+    ForEncoding<uint32_t>,
+    ForEncoding<int64_t>,
+    ForEncoding<uint64_t>>;
+
+template <typename E>
+class ForFuzzerTest : public ::testing::Test {};
+TYPED_TEST_SUITE(ForFuzzerTest, ForTypes);
+
+TYPED_TEST(ForFuzzerTest, correctness) {
+  EncodingFuzzer<TypeParam> fuzzer(
+      FLAGS_fuzzer_iterations,
+      FLAGS_fuzzer_max_rows,
+      FLAGS_fuzzer_seed,
+      FLAGS_fuzzer_compression);
+  fuzzer.run();
+}
+
 // Delta: integer types
 using DeltaTypes = ::testing::Types<
     DeltaEncoding<int8_t>,
