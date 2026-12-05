@@ -908,6 +908,50 @@ TEST_F(SsdFileTest, ssdReadWithoutChecksumCheck) {
 #endif
 }
 
+TEST_F(SsdFileTest, shortRead) {
+  constexpr int64_t kSsdSize = 16 * SsdFile::kRegionSize;
+  initializeCache(kSsdSize);
+
+  // The SSD cache gets one 4 KiB entry.
+  auto pins = makePins(
+      fileName_.id(),
+      /*startOffset=*/0,
+      /*minSize=*/4096,
+      /*maxSize=*/4096,
+      /*totalSize=*/4096);
+  ASSERT_EQ(pins.size(), 1);
+  ssdFile_->write(pins);
+  ASSERT_EQ(pins.front().entry()->ssdFile(), ssdFile_.get());
+  const auto ssdOffset = pins.front().entry()->ssdOffset();
+
+  // The RAM cache drops the entry. The next read must then load it from the
+  // SSD cache.
+  pins.front().entry()->setExclusiveToShared();
+  pins.clear();
+  cache_->clear();
+  ASSERT_EQ(cache_->refreshStats().numEntries, 0);
+
+  // The SSD cache file is truncated so that only the first 1 KiB of the 4 KiB
+  // entry remains. The SSD cache still records the entry as 4 KiB.
+  const auto ssdFilePath = fmt::format("{}/ssdtest", tempDirectory_->getPath());
+  ASSERT_EQ(::truncate(ssdFilePath.c_str(), ssdOffset + 1024), 0);
+
+  // The next read loads the entry from the SSD cache into a new RAM cache
+  // entry. preadv() returns only 1 KiB of the 4 KiB.
+  const RawFileCacheKey key{fileName_.id(), 0};
+  pins.push_back(cache_->findOrCreate(key, 4096));
+  ASSERT_TRUE(pins.front().entry()->isExclusive());
+  std::vector<SsdPin> ssdPins;
+  ssdPins.push_back(ssdFile_->find(key));
+  ASSERT_FALSE(ssdPins.front().empty());
+  VELOX_ASSERT_THROW(ssdFile_->load(ssdPins, pins), "Short SSD cache read");
+
+  // SsdFile::read() counts the short read as an SSD read error.
+  SsdCacheStats stats;
+  ssdFile_->updateStats(stats);
+  ASSERT_EQ(stats.readSsdErrors, 1);
+}
+
 TEST_F(SsdFileTest, writeInNoSpaceState) {
   constexpr int64_t kSsdSize = 16 * SsdFile::kRegionSize;
   initializeCache(kSsdSize);
