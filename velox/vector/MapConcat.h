@@ -41,7 +41,9 @@ struct MapConcatConfig {
 /// constant, the result is a FlatMapVector. A key that only one input has
 /// shares the map values of that input instead of copying them, and entry
 /// order within a map is not defined. When every input is a MapVector, the
-/// result is a MapVector. Mixing the two encodings fails.
+/// result is a MapVector whose entries follow the order in which their keys
+/// first appear in the inputs, so a duplicate key keeps the position of its
+/// first occurrence. Mixing the two encodings fails.
 VectorPtr mapConcat(
     memory::MemoryPool* pool,
     const TypePtr& outputType,

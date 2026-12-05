@@ -123,6 +123,57 @@ TEST_F(MapConcatTest, duplicateKeys) {
       "Duplicate map key was found: a2");
 }
 
+// A duplicate key keeps the position of its first occurrence and takes the
+// value of its last occurrence. assertEqualVectors ignores the entry order of
+// maps, so the test checks map_keys and map_values.
+TEST_F(MapConcatTest, duplicateKeysOrder) {
+  {
+    auto data = makeRowVector({
+        SparkFunctionBaseTest::makeMapVector<int32_t, int32_t>({
+            {{1, 10}, {2, 20}, {3, 30}},
+            {{5, 50}, {6, 60}, {7, 70}, {8, 80}},
+        }),
+        SparkFunctionBaseTest::makeMapVector<int32_t, int32_t>({
+            {{4, 40}, {2, 21}, {1, 11}},
+            {{8, 81}, {9, 90}, {5, 51}},
+        }),
+    });
+
+    velox::test::assertEqualVectors(
+        makeArrayVectorFromJson<int32_t>({"[1, 2, 3, 4]", "[5, 6, 7, 8, 9]"}),
+        evaluate("map_keys(map_concat(c0, c1, c0))", data));
+    velox::test::assertEqualVectors(
+        makeArrayVectorFromJson<int32_t>(
+            {"[10, 20, 30, 40]", "[50, 60, 70, 80, 90]"}),
+        evaluate("map_values(map_concat(c0, c1, c0))", data));
+    velox::test::assertEqualVectors(
+        makeArrayVectorFromJson<int32_t>(
+            {"[11, 21, 30, 40]", "[51, 60, 70, 81, 90]"}),
+        evaluate("map_values(map_concat(c0, c1))", data));
+  }
+
+  // Complex keys.
+  {
+    auto data = makeRowVector({
+        SparkFunctionBaseTest::makeMapVector(
+            {0},
+            makeArrayVectorFromJson<int32_t>({"[1]", "[2]", "[3]"}),
+            makeFlatVector<int32_t>({10, 20, 30})),
+        SparkFunctionBaseTest::makeMapVector(
+            {0},
+            makeArrayVectorFromJson<int32_t>({"[4]", "[2]", "[1]"}),
+            makeFlatVector<int32_t>({40, 21, 11})),
+    });
+
+    velox::test::assertEqualVectors(
+        makeNestedArrayVectorFromJson<int32_t>({"[[1], [2], [3], [4]]"}),
+        evaluate("map_keys(map_concat(c0, c1))", data));
+    velox::test::assertEqualVectors(
+        makeArrayVectorFromJson<int32_t>({"[11, 21, 30, 40]"}),
+        evaluate("map_values(map_concat(c0, c1))", data));
+  }
+}
+
 TEST_F(MapConcatTest, flatMapWithMap) {
   auto flatMap = makeFlatMapVectorFromJson<int64_t, int64_t>({
       "{1:10, 2:20}",
