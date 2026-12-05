@@ -377,6 +377,23 @@ key differences are listed below.
   comparable. The implication is that MAP type cannot be used as a join, group
   by or order by key in Spark.
 
+CalendarInterval
+^^^^^^^^^^^^^^^^
+
+Spark's ``INTERVAL`` custom type stores three independent signed components:
+32-bit months, 32-bit days and 64-bit microseconds, packed into ``HUGEINT``.
+Months and days are calendar units and are not converted to fixed durations.
+This type is distinct from ``INTERVAL YEAR TO MONTH`` and
+``INTERVAL DAY TO SECOND``. Equality compares all three components, but
+``INTERVAL`` values cannot be ordered.
+
+Register the type and its ``VARCHAR`` cast during initialization using
+``registerCalendarIntervalType()`` from
+``velox/functions/sparksql/types/CalendarIntervalRegistration.h`` and link
+``velox_spark_type_registration``. Registration is explicit, not built in.
+See :ref:`spark-calendar-interval-cast` for the text representation.
+Date and timestamp arithmetic with this type is not supported.
+
 Type Coercion
 ~~~~~~~~~~~~~
 Type coercion is the implicit conversion of a value from one type to

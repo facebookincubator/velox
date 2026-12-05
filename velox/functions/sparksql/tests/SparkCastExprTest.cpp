@@ -22,6 +22,8 @@
 #include "velox/functions/prestosql/tests/CastBaseTest.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/registration/Register.h"
+#include "velox/functions/sparksql/types/CalendarInterval.h"
+#include "velox/functions/sparksql/types/CalendarIntervalRegistration.h"
 #include "velox/parse/TypeResolver.h"
 
 using namespace facebook::velox;
@@ -1875,6 +1877,31 @@ TEST_F(SparkCastExprTest, legacyCastModeIgnoresSessionAnsiOn) {
   auto expected =
       makeNullableFlatVector<int32_t>({std::nullopt, 123}, INTEGER());
   assertEqualVectors(expected, result);
+}
+
+TEST_F(SparkCastExprTest, calendarIntervalToString) {
+  registerCalendarIntervalType();
+  for (const bool ansiEnabled : {false, true}) {
+    SCOPED_TRACE(ansiEnabled);
+    setAnsiSupport(ansiEnabled);
+    testCast(
+        makeNullableFlatVector<int128_t>(
+            {CalendarInterval(14, -5, -3'723'000'001).pack(),
+             CalendarInterval(0, 0, 0).pack(),
+             CalendarInterval(0, 0, 1).pack(),
+             CalendarInterval(0, 0, -1).pack(),
+             std::nullopt},
+            CALENDAR_INTERVAL()),
+        makeNullableFlatVector<std::string>(
+            {"1 years 2 months -5 days -1 hours -2 minutes -3.000001 seconds",
+             "0 seconds",
+             "0.000001 seconds",
+             "-0.000001 seconds",
+             std::nullopt}));
+    testCast(
+        makeNullableFlatVector<int128_t>({std::nullopt}, CALENDAR_INTERVAL()),
+        makeNullableFlatVector<std::string>({std::nullopt}));
+  }
 }
 
 // ============================================================================
