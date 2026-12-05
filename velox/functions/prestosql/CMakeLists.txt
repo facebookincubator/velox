@@ -55,7 +55,6 @@ velox_add_library(
   MapExcept.cpp
   MapKeysAndValues.cpp
   MapSubset.cpp
-  MapZipWith.cpp
   Not.cpp
   Reduce.cpp
   Reverse.cpp
