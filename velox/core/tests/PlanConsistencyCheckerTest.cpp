@@ -148,6 +148,41 @@ TEST_F(PlanConsistencyCheckerTest, project) {
   }
 }
 
+TEST_F(PlanConsistencyCheckerTest, parallelProject) {
+  auto valuesNode =
+      std::make_shared<ValuesNode>(nextId(), std::vector<RowVectorPtr>{});
+  auto input = std::make_shared<ProjectNode>(
+      nextId(),
+      std::vector<std::string>{"identity"},
+      std::vector<TypedExprPtr>{Lit(1)},
+      valuesNode);
+  const auto makeParallelProject = [&](std::vector<std::string> names,
+                                       std::vector<std::string> identities) {
+    return std::make_shared<ParallelProjectNode>(
+        nextId(),
+        std::move(names),
+        std::vector<std::vector<TypedExprPtr>>{{Lit(true)}, {Lit(1)}},
+        std::move(identities),
+        input);
+  };
+
+  ASSERT_NO_THROW(
+      PlanConsistencyChecker::check(makeParallelProject({"a", "b"}, {})));
+  ASSERT_NO_THROW(
+      PlanConsistencyChecker::check(
+          makeParallelProject({"a", "b"}, {"identity"})));
+  VELOX_ASSERT_THROW(
+      PlanConsistencyChecker::check(
+          makeParallelProject({"identity", "b"}, {"identity"})),
+      "Duplicate output column: identity");
+  VELOX_ASSERT_THROW(
+      PlanConsistencyChecker::check(makeParallelProject({"", "b"}, {})),
+      "Output column name cannot be empty");
+  VELOX_ASSERT_THROW(
+      PlanConsistencyChecker::check(makeParallelProject({"a", "a"}, {})),
+      "Duplicate output column: a");
+}
+
 TEST_F(PlanConsistencyCheckerTest, aggregation) {
   auto valuesNode =
       std::make_shared<ValuesNode>(nextId(), std::vector<RowVectorPtr>{});
