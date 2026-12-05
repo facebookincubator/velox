@@ -17,6 +17,7 @@
 #pragma once
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/common/base/Macros.h"
 
 #include <folly/CPortability.h>
 
@@ -30,6 +31,10 @@
 
 #ifdef __BMI2__
 #include <x86intrin.h>
+#endif
+
+#ifdef __CUDACC__
+#include <cuda/std/bit>
 #endif
 
 // Remove once we upgrade folly.
@@ -125,7 +130,7 @@ inline void negate(uint64_t* bits, int32_t size) {
 }
 
 template <typename T, typename U>
-constexpr inline T roundUp(T value, U factor) {
+VELOX_GPU_COMPATIBLE constexpr inline T roundUp(T value, U factor) {
   return (value + (factor - 1)) / factor * factor;
 }
 
@@ -134,11 +139,11 @@ constexpr inline T divRoundUp(T value, U factor) {
   return (value + (factor - 1)) / factor;
 }
 
-constexpr inline uint64_t lowMask(int32_t bits) {
+VELOX_GPU_COMPATIBLE constexpr inline uint64_t lowMask(int32_t bits) {
   return bits >= 64 ? ~uint64_t{0} : (1ULL << bits) - 1;
 }
 
-constexpr inline uint64_t highMask(int32_t bits) {
+VELOX_GPU_COMPATIBLE constexpr inline uint64_t highMask(int32_t bits) {
   return lowMask(bits) << (64 - bits);
 }
 
@@ -213,8 +218,13 @@ inline bool testWords(
  * @param fullWordFunc function to invoke for a full word;
  *  takes index of the word
  */
+// nvcc checks the callables against the device even for a host caller, so in a
+// CUDA translation unit a host lambda passed here must be implicitly constexpr
+// and the unit built with --expt-relaxed-constexpr. Do not silence that check
+// with nv_exec_check_disable: it would also accept a device caller passing a
+// host-only callable, which nvcc then miscompiles.
 template <typename PartialWordFunc, typename FullWordFunc>
-inline void forEachWord(
+VELOX_GPU_COMPATIBLE inline void forEachWord(
     int32_t begin,
     int32_t end,
     PartialWordFunc partialWordFunc,
@@ -358,15 +368,30 @@ inline void fillBits(uint64_t* bits, int32_t begin, int32_t end, bool value) {
       [bits, value](int32_t idx) { bits[idx] = value ? -1 : 0; });
 }
 
-inline int32_t countBits(const uint64_t* bits, int32_t begin, int32_t end) {
+namespace detail {
+// Returns the number of set bits in 'word'. Device code must not call
+// std::popcount: for a 64-bit word it calls a builtin that nvcc lacks on the
+// device, and under --expt-relaxed-constexpr the kernel then computes a wrong
+// count with no diagnostic.
+VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE int popcount(uint64_t word) {
+#ifdef __CUDA_ARCH__
+  return cuda::std::popcount(word);
+#else
+  return std::popcount(word);
+#endif
+}
+} // namespace detail
+
+VELOX_GPU_COMPATIBLE inline int32_t
+countBits(const uint64_t* bits, int32_t begin, int32_t end) {
   int32_t count = 0;
   forEachWord(
       begin,
       end,
       [&count, bits](int32_t idx, uint64_t mask) {
-        count += std::popcount(bits[idx] & mask);
+        count += detail::popcount(bits[idx] & mask);
       },
-      [&count, bits](int32_t idx) { count += std::popcount(bits[idx]); });
+      [&count, bits](int32_t idx) { count += detail::popcount(bits[idx]); });
   return count;
 }
 
