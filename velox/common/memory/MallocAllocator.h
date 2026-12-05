@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <folly/CppAttributes.h>
+
 #include "velox/common/base/ConcurrentCounter.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/common/memory/MemoryAllocator.h"
@@ -117,24 +119,27 @@ class MallocAllocator : public MemoryAllocator {
 
   void* allocateZeroFilledWithoutRetry(uint64_t bytes) override;
 
-  /// Attempts in-place reallocation via ::realloc(). Returns nullptr when
-  /// ::realloc() cannot satisfy the request, in which case the caller falls
-  /// back to allocate + memcpy + free. Preconditions for using ::realloc():
-  /// 1. p must be non-null. ::realloc(nullptr, n) would behave like malloc,
-  ///    but we route nullptr through allocateBytes so the caller picks up
-  ///    cache eviction on the fallback.
-  /// 2. The requested alignment must be at most kMinAlignment. ::realloc()
-  ///    guarantees only kMinAlignment on the returned pointer (and may move
-  ///    the data to a new address), so larger alignments cannot be honored.
-  /// 3. p must already be aligned to the requested alignment. MemoryAllocator
-  ///    is a standalone module that may be used outside MemoryPool, so we
-  ///    cannot rely on the caller to pass an alignment matching the original
-  ///    allocation.
-  void* reallocateBytesWithoutRetry(
+  // Uses ::realloc for alignments up to kMinAlignment and optional jemalloc
+  // xallocx growth for larger alignments. Returns nullptr for the caller's
+  // allocate-copy-free fallback. Requires a non-null, already aligned pointer.
+  void* FOLLY_NULLABLE reallocateBytesWithoutRetry(
       void* p,
       uint64_t oldSize,
       uint64_t newSize,
       uint16_t alignment) override;
+
+  // Grows 'p' to 'newSize' without moving it, using jemalloc xallocx().
+  // Returns nullptr when 'p' is null or misaligned, the flag is off, the block
+  // is small, the request does not grow, or jemalloc cannot extend the block in
+  // place. Throws if 'newSize' is not a multiple of 'alignment'.
+  void* FOLLY_NULLABLE growAlignedInPlace(
+      void* p,
+      uint64_t oldSize,
+      uint64_t newSize,
+      uint16_t alignment);
+
+  // Logs and records a reallocation that would exceed 'capacity_'.
+  void reportReallocateLimitExceeded(uint64_t oldSize, uint64_t newSize);
 
   // Increments current usage and check current 'allocatedBytes_' counter to
   // make sure current usage does not go above 'capacity_'. If it goes above
