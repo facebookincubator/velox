@@ -1,0 +1,136 @@
+/*
+ * Copyright (c) Facebook, Inc. and its affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+#include "velox/type/HugeInt.h"
+#include "velox/type/Type.h"
+
+namespace facebook::velox {
+
+/// C++ equivalent of Spark's CalendarInterval.
+/// Three independent fields: months, days, microseconds.
+/// Months and days are calendar units and must NOT be normalized.
+///
+/// Packed into int128_t matching Spark UnsafeRow layout:
+///   low  64 bits: months (low 32) | days (high 32)
+///   high 64 bits: microseconds
+struct CalendarInterval {
+  int32_t months{0};
+  int32_t days{0};
+  int64_t microseconds{0};
+
+  CalendarInterval() = default;
+
+  CalendarInterval(int32_t months, int32_t days, int64_t microseconds)
+      : months(months), days(days), microseconds(microseconds) {}
+
+  /// Pack into int128_t for storage in FlatVector<int128_t>.
+  int128_t pack() const {
+    return HugeInt::build(
+        microseconds,
+        (static_cast<uint64_t>(days) << 32) | static_cast<uint32_t>(months));
+  }
+
+  /// Unpack from int128_t stored in FlatVector<int128_t>.
+  static CalendarInterval unpack(int128_t packed) {
+    return CalendarInterval(
+        static_cast<int32_t>(HugeInt::lower(packed)),
+        static_cast<int32_t>(HugeInt::lower(packed) >> 32),
+        static_cast<int64_t>(HugeInt::upper(packed)));
+  }
+
+  bool operator==(const CalendarInterval& other) const {
+    return months == other.months && days == other.days &&
+        microseconds == other.microseconds;
+  }
+
+  bool operator!=(const CalendarInterval& other) const {
+    return !(*this == other);
+  }
+
+  /// Formats space-separated "<value> <unit>" pairs in years, months, days,
+  /// hours, minutes and seconds order. Splits months into years and months,
+  /// and microseconds into hours, minutes and seconds, preserving each sign.
+  /// Omits zero components, except that a zero interval is "0 seconds".
+  /// Seconds have up to six fractional digits, without trailing zeros.
+  /// Examples:
+  ///   {0, 0, 0} -> "0 seconds"
+  ///   {14, 0, 0} -> "1 years 2 months"
+  ///   {0, 5, 0} -> "5 days"
+  ///   {0, 0, 3'723'000'000} -> "1 hours 2 minutes 3 seconds"
+  ///   {14, 5, 3'723'000'000} ->
+  ///     "1 years 2 months 5 days 1 hours 2 minutes 3 seconds"
+  std::string toString() const;
+
+  /// Bounds the formatted size, including signs, units and fractional seconds.
+  static constexpr int32_t kMaxStringSize = 96;
+
+  /// Writes to a buffer of at least kMaxStringSize bytes and returns the number
+  /// of bytes written, without a terminating null.
+  int32_t toString(char* buffer) const;
+};
+
+/// Represents Spark's calendar interval using HUGEINT storage.
+class CalendarIntervalType final : public HugeintType {
+  CalendarIntervalType() = default;
+
+ public:
+  static std::shared_ptr<const CalendarIntervalType> create() = delete;
+
+  static std::shared_ptr<const CalendarIntervalType> get() {
+    VELOX_CONSTEXPR_SINGLETON CalendarIntervalType kInstance;
+    return {std::shared_ptr<const CalendarIntervalType>{}, &kInstance};
+  }
+
+  const char* name() const override {
+    return "INTERVAL";
+  }
+
+  /// Calendar units have no fixed duration and cannot be ordered.
+  bool isOrderable() const override {
+    return false;
+  }
+
+  bool equivalent(const Type& other) const override {
+    return this == &other;
+  }
+
+  std::string toString() const override {
+    return name();
+  }
+
+  folly::dynamic serialize() const override {
+    folly::dynamic obj = folly::dynamic::object;
+    obj["name"] = "Type";
+    obj["type"] = name();
+    return obj;
+  }
+};
+
+FOLLY_ALWAYS_INLINE std::shared_ptr<const CalendarIntervalType>
+CALENDAR_INTERVAL() {
+  return CalendarIntervalType::get();
+}
+
+FOLLY_ALWAYS_INLINE bool isCalendarIntervalType(const TypePtr& type) {
+  return type == CALENDAR_INTERVAL();
+}
+
+} // namespace facebook::velox
