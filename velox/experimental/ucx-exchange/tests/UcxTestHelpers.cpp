@@ -21,13 +21,82 @@
 #include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <folly/ScopeGuard.h>
+#include <folly/executors/CPUThreadPoolExecutor.h>
+#include <folly/synchronization/Baton.h>
 #include <rmm/device_buffer.hpp>
+#include <chrono>
+#include <condition_variable>
+#include <future>
+#include <mutex>
+#include <thread>
+
+#include "velox/experimental/ucx-exchange/Communicator.h"
+#include "velox/serializers/PrestoSerializer.h"
+#include "velox/vector/VectorStream.h"
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
 using namespace facebook::velox::core;
 
 namespace facebook::velox::ucx_exchange {
+
+namespace {
+// Runs each added function on a thread pool and counts the functions that
+// have not yet run and been destroyed, so that a test can wait for them.
+class TestExecutor : public folly::Executor {
+ public:
+  void add(folly::Func function) override {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ++numPending_;
+    }
+    try {
+      threads_.add([this, function = std::move(function)]() mutable {
+        SCOPE_EXIT {
+          // Destroys what the function holds before it counts as done.
+          function = nullptr;
+          functionDone();
+        };
+        function();
+      });
+    } catch (...) {
+      functionDone();
+      throw;
+    }
+  }
+
+  bool waitUntilIdle(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return idle_.wait_for(lock, timeout, [this] { return numPending_ == 0; });
+  }
+
+ private:
+  void functionDone() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (--numPending_ == 0) {
+      idle_.notify_all();
+    }
+  }
+
+  folly::CPUThreadPoolExecutor threads_{std::thread::hardware_concurrency()};
+  std::mutex mutex_;
+  std::condition_variable idle_;
+  int64_t numPending_{0};
+};
+
+// Drives every producer task that the helpers below create. QueryCtx keeps a
+// raw pointer to its executor, so one executor lives as long as the test
+// binary and no task holds a dangling one.
+TestExecutor* testExecutor() {
+  static auto* executor = new TestExecutor();
+  return executor;
+}
+} // namespace
+
+bool waitForTestExecutor(std::chrono::milliseconds timeout) {
+  return testExecutor()->waitUntilIdle(timeout);
+}
 
 std::shared_ptr<Task> createSourceTask(
     std::string_view taskId,
@@ -55,16 +124,12 @@ std::shared_ptr<Task> createSourceTask(
   auto planFragment =
       exec::test::PlanBuilder().values({rowVector}).planFragment();
 
-  std::shared_ptr<folly::Executor> executor(
-      std::make_shared<folly::CPUThreadPoolExecutor>(
-          std::thread::hardware_concurrency()));
-
   std::unordered_map<std::string, std::string> configSettings{
       {velox::core::QueryConfig::kMaxOutputBufferSize,
        std::to_string(kMaxOutputBufferSize)}};
 
   auto queryCtx = core::QueryCtx::create(
-      executor.get(), core::QueryConfig(std::move(configSettings)));
+      testExecutor(), core::QueryConfig(std::move(configSettings)));
 
   auto task = Task::create(
       std::string{taskId},
@@ -133,17 +198,13 @@ std::shared_ptr<Task> createPartitionedOutputTask(
           .partitionedOutput(partitionKeys, numPartitions, replicateNullsAndAny)
           .planFragment();
 
-  std::shared_ptr<folly::Executor> executor(
-      std::make_shared<folly::CPUThreadPoolExecutor>(
-          std::thread::hardware_concurrency()));
-
   std::unordered_map<std::string, std::string> configSettings{
       {velox::core::QueryConfig::kMaxOutputBufferSize,
        std::to_string(kMaxOutputBufferSize)}};
   configSettings.insert(extraConfig.begin(), extraConfig.end());
 
   auto queryCtx = core::QueryCtx::create(
-      executor.get(), core::QueryConfig(std::move(configSettings)));
+      testExecutor(), core::QueryConfig(std::move(configSettings)));
 
   auto task = Task::create(
       std::string{taskId},
@@ -153,6 +214,47 @@ std::shared_ptr<Task> createPartitionedOutputTask(
       Task::ExecutionMode::kParallel);
 
   return task;
+}
+
+std::shared_ptr<Task> makeProducerTask(
+    const std::string& taskId,
+    memory::MemoryPool* pool) {
+  return makeProducerTaskWithExecutor(taskId, pool, testExecutor());
+}
+
+std::shared_ptr<Task> makeProducerTaskWithExecutor(
+    const std::string& taskId,
+    memory::MemoryPool* pool,
+    folly::Executor* executor) {
+  const auto& rowType = UcxTestData::kTestRowType;
+  std::vector<VectorPtr> columns;
+  for (const auto& type : rowType->children()) {
+    columns.emplace_back(BaseVector::create(type, 1, pool));
+  }
+  auto values = std::make_shared<RowVector>(
+      pool, rowType, BufferPtr(nullptr), 1, std::move(columns));
+
+  auto planFragment = exec::test::PlanBuilder()
+                          .values({values})
+                          .partitionedOutput(
+                              {},
+                              1,
+                              /*replicateNullsAndAny=*/false,
+                              /*outputLayout=*/{},
+                              "Presto",
+                              std::string{core::TransportKind::kUcx})
+                          .planFragment();
+
+  // The task is never started, but a failure posts setError() to the executor.
+  auto queryCtx = core::QueryCtx::create(
+      executor,
+      core::QueryConfig(std::unordered_map<std::string, std::string>{}));
+  return Task::create(
+      taskId,
+      std::move(planFragment),
+      0,
+      std::move(queryCtx),
+      Task::ExecutionMode::kParallel);
 }
 
 std::shared_ptr<cudf_velox::CudfVector> makeCudfVector(
@@ -358,6 +460,92 @@ std::vector<std::string> getStringCol(
   }
   return str_vec; // rely on the compiler's Return-Value-Optimization to avoid a
                   // vector copy.
+}
+
+std::unique_ptr<cudf::packed_columns> makePackedColumns(vector_size_t numRows) {
+  auto stream = cuda::stream_ref{cudaStream_t{cudaStreamDefault}};
+  auto table = makeTable(numRows, UcxTestData::kTestRowType, stream);
+  auto packed =
+      std::make_unique<cudf::packed_columns>(cudf::pack(table->view(), stream));
+  stream.sync();
+  return packed;
+}
+
+UcxExchangeQueue::SourceId addSource(UcxExchangeQueue& queue) {
+  std::lock_guard<std::mutex> l(queue.mutex());
+  return queue.addSourceLocked();
+}
+
+PackedTableWithStreamPtr dequeue(UcxExchangeQueue& queue, bool& atEnd) {
+  std::lock_guard<std::mutex> l(queue.mutex());
+  ContinueFuture future = ContinueFuture::makeEmpty();
+  ContinuePromise stalePromise = ContinuePromise::makeEmpty();
+  return queue.dequeueLocked(0, &atEnd, &future, &stalePromise);
+}
+
+void runConcurrently(
+    const std::function<void()>& first,
+    const std::function<void()>& second) {
+  folly::Baton<> startFirst;
+  folly::Baton<> startSecond;
+  std::thread firstThread([&] {
+    startFirst.wait();
+    first();
+  });
+  std::thread secondThread([&] {
+    startSecond.wait();
+    second();
+  });
+  startFirst.post();
+  startSecond.post();
+  firstThread.join();
+  secondThread.join();
+}
+
+void registerSerdes() {
+  if (!isRegisteredVectorSerde()) {
+    serializer::presto::PrestoVectorSerde::registerVectorSerde();
+  }
+  if (!isRegisteredNamedVectorSerde(
+          VectorSerde::kindName(VectorSerde::Kind::kPresto))) {
+    serializer::presto::PrestoVectorSerde::registerNamedVectorSerde();
+  }
+}
+
+std::optional<std::chrono::milliseconds> postedActionLatency(
+    Communicator& communicator,
+    std::chrono::milliseconds timeout) {
+  auto ran = std::make_shared<std::promise<void>>();
+  auto future = ran->get_future();
+  const auto start = std::chrono::steady_clock::now();
+  communicator.postToLoop([ran]() { ran->set_value(); });
+  if (future.wait_for(timeout) != std::future_status::ready) {
+    return std::nullopt;
+  }
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - start);
+}
+
+bool isWholeUtf8(std::string_view text) {
+  size_t i = 0;
+  while (i < text.size()) {
+    const auto lead = static_cast<unsigned char>(text[i]);
+    const size_t length = lead < 0x80 ? 1
+        : (lead >> 5) == 0x06         ? 2
+        : (lead >> 4) == 0x0E         ? 3
+        : (lead >> 3) == 0x1E         ? 4
+                                      : 0;
+    if (length == 0 || i + length > text.size()) {
+      return false;
+    }
+    for (size_t j = 1; j < length; ++j) {
+      if ((static_cast<unsigned char>(text[i + j]) & 0xC0) != 0x80) {
+        return false;
+      }
+    }
+    i += length;
+  }
+  return true;
 }
 
 } // namespace facebook::velox::ucx_exchange

@@ -23,7 +23,10 @@ namespace facebook::velox::ucx_exchange {
 
 /// @brief Mocks one or more cudf partitioned output operators. Each
 /// operator pushes data into a set of partitions.
-/// The operators run in separate threads, one thread per driver.
+/// The operators run in separate threads, one thread per driver. Like
+/// UcxPartitionedOutput, a thread waits after an enqueue while the task's
+/// output queue holds more than its maxOutputBufferSize, until consumers read
+/// it down, the task is removed or requestStop() is called.
 class UcxPartitionedOutputMock {
  public:
   UcxPartitionedOutputMock(

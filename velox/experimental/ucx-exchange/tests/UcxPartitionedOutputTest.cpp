@@ -33,6 +33,7 @@
 #include "velox/core/QueryConfig.h"
 #include "velox/exec/Driver.h"
 #include "velox/exec/OutputTransportRegistry.h"
+#include "velox/exec/tests/utils/TaskMonitor.h"
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeRegistration.h"
@@ -69,6 +70,11 @@ class UcxPartitionedOutputTest : public testing::Test {
       queueManager_->deleteResults(taskId_, destination);
     }
     queueManager_->removeTask(taskId_);
+    // The deletions finish the output, and the finish posted to the task's
+    // executor may hold the last reference to the task, whose plan's vectors
+    // were allocated from pool_. Waits until every task is destroyed.
+    driverCtx_.reset();
+    exec::test::TaskMonitor::waitForAllTasksDeleted();
   }
 
   // Builds the key column, marking the rows in 'nullRows' invalid.
@@ -240,17 +246,13 @@ class UcxPartitionedOutputTest : public testing::Test {
     std::vector<std::vector<int32_t>> packets;
     while (true) {
       std::shared_ptr<cudf::packed_columns> payload;
+      bool isEnd{false};
       queueManager_->getData(
-          taskId_,
-          destination,
-          [&payload](
-              std::shared_ptr<cudf::packed_columns> data,
-              vector_size_t /*numRows*/,
-              std::vector<int64_t> /*remainingBytes*/) {
-            payload = std::move(data);
+          taskId_, destination, [&payload, &isEnd](ReaderStep step) {
+            isEnd = step.kind == ReaderStep::Kind::kEnd;
+            payload = std::move(step.data);
           });
-      // A null payload is the end-of-stream marker.
-      if (payload == nullptr) {
+      if (isEnd) {
         break;
       }
       auto unpacked = cudf::unpack(*payload);
@@ -362,17 +364,16 @@ TEST_F(UcxPartitionedOutputTest, preservesColumnLessOutputRowCounts) {
     while (true) {
       std::shared_ptr<cudf::packed_columns> payload;
       vector_size_t payloadRows = 0;
+      bool isEnd{false};
       queueManager_->getData(
           taskId_,
           destination,
-          [&payload, &payloadRows](
-              std::shared_ptr<cudf::packed_columns> data,
-              vector_size_t numRows,
-              std::vector<int64_t> /*remainingBytes*/) {
-            payload = std::move(data);
-            payloadRows = numRows;
+          [&payload, &payloadRows, &isEnd](ReaderStep step) {
+            isEnd = step.kind == ReaderStep::Kind::kEnd;
+            payload = std::move(step.data);
+            payloadRows = step.numRows;
           });
-      if (payload == nullptr) {
+      if (isEnd) {
         EXPECT_EQ(payloadRows, 0);
         break;
       }

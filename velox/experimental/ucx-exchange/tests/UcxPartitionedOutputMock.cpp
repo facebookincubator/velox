@@ -14,6 +14,10 @@
  * limitations under the License.
  */
 #include "velox/experimental/ucx-exchange/tests/UcxPartitionedOutputMock.h"
+
+#include <chrono>
+#include <thread>
+
 #include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
 #include "velox/experimental/ucx-exchange/UcxQueues.h"
 #include "velox/experimental/ucx-exchange/tests/UcxTestHelpers.h"
@@ -81,6 +85,15 @@ void UcxPartitionedOutputMock::publishDataChunks() {
       stream.sync();
       queueManager_->enqueue(
           taskId_, partition, std::move(packedCols), numRowsPerChunk_);
+      // Waits while the output queue is full, as UcxPartitionedOutput does.
+      // Without it, the producers queue all their chunks on the GPU at once.
+      ContinueFuture future = ContinueFuture::makeEmpty();
+      if (queueManager_->checkBlocked(taskId_, &future)) {
+        // Polls, so that requestStop() also ends a wait.
+        while (!stopRequested_ && !future.isReady()) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      }
     }
   }
   // tell the queue manager that we are done.

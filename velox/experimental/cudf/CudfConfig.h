@@ -63,6 +63,8 @@ struct CudfConfig {
       "cudf.intra_node_exchange"};
   static constexpr const char* kUcxxBlockingProgress{"ucxx.blocking_progress"};
   static constexpr const char* kUcxExchangeLogLevel{"cudf.exchange_log_level"};
+  static constexpr const char* kExchangeHandshakeTimeoutMs{
+      "cudf.exchange_handshake_timeout_ms"};
   static constexpr const char* kUcxPartitionedOutputBatchRows{
       "cudf.partitioned_output_batch_rows"};
   /// Query session configs for the cuDF Operators.
@@ -97,7 +99,10 @@ struct CudfConfig {
   /// UCX exchange -- is a user error from exec::Task, never a silent fallback.
   bool exchange{false};
 
-  /// Whether to enable error handling in UCXX endpoints.
+  /// Whether UCXX endpoints report peer failures. Without it, a failed peer is
+  /// never reported, so a channel to that peer ends only when one of its tasks
+  /// ends, for example when the coordinator aborts the query. A consumer then
+  /// waits until the coordinator aborts the task.
   bool ucxxErrorHandling{true};
 
   /// Whether intra-node exchange optimization is enabled.
@@ -117,6 +122,11 @@ struct CudfConfig {
 
   /// VLOG level for ucx-exchange source files.
   int32_t exchangeLogLevel{0};
+
+  /// How long a UCX exchange source waits for its producer to answer the
+  /// handshake, in milliseconds. A source that gets no answer in time fails
+  /// its consumer. A producer of an older protocol version never answers.
+  int32_t exchangeHandshakeTimeoutMs{30'000};
 
   /// Minimum number of rows to accumulate in UCX partitioned output before
   /// flushing. Small inputs are buffered and concatenated when this threshold

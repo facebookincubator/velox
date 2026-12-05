@@ -20,8 +20,11 @@
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 #include <folly/Executor.h>
+#include <chrono>
 #include <cuda/stream>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <vector>
 #include "velox/common/memory/MemoryPool.h"
@@ -29,6 +32,7 @@
 #include "velox/exec/Task.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
+#include "velox/experimental/ucx-exchange/UcxExchangeQueue.h"
 #include "velox/experimental/ucx-exchange/tests/UcxTestData.h"
 
 #include <cudf/binaryop.hpp>
@@ -36,12 +40,21 @@
 
 namespace facebook::velox::ucx_exchange {
 
+class Communicator;
+
 static const uint64_t FOUR_GBYTES = 4294967296;
 
 /*const std::vector<std::string> kTestColumnNames = {"c0", "c1","c2"};
 const std::vector<TypePtr> kTestColumnTypes = {INTEGER(), DOUBLE(),VARCHAR()};
 const facebook::velox::RowTypePtr kTestRowType =
     ROW(kTestColumnNames, kTestColumnTypes);*/
+
+/// Waits up to 'timeout' until every function posted to the executor of the
+/// tasks that these helpers create has run and been destroyed. Returns true if
+/// they have. A finished output posts Task::setAllOutputConsumed() there, and
+/// the posted function holds the task, whose plan's vectors come from the
+/// test's memory pool: a test waits for it before it destroys the pool.
+bool waitForTestExecutor(std::chrono::milliseconds timeout);
 
 /// @brief Helper function to create a source Task for testing purposes.
 /// Creates a simple task associated with a plan fragment that consists of a
@@ -99,6 +112,23 @@ std::shared_ptr<facebook::velox::exec::Task> createPartitionedOutputTask(
     const std::unordered_map<std::string, std::string>& extraConfig = {},
     bool replicateNullsAndAny = false);
 
+/// Returns a producer task whose plan ends in a UCX PartitionedOutputNode with
+/// one partition. The task is not started: a test initializes its output with
+/// UcxOutputQueueManager::initializeTask(), drives the output queue directly,
+/// and removes the task from the manager at the end. 'pool' holds the plan's
+/// Values data and must outlive the task. The task's executor, which runs the
+/// task's failure, lives as long as the test binary.
+std::shared_ptr<exec::Task> makeProducerTask(
+    const std::string& taskId,
+    memory::MemoryPool* pool);
+
+/// Same as above, but the task's executor is 'executor', which must outlive
+/// the task.
+std::shared_ptr<exec::Task> makeProducerTaskWithExecutor(
+    const std::string& taskId,
+    memory::MemoryPool* pool,
+    folly::Executor* executor);
+
 /// @brief Helper function to create a CudfVector for testing.
 /// Uses makeTable when tableGenerator is null, or tableGenerator->makeTable()
 /// when provided.
@@ -127,6 +157,37 @@ std::unique_ptr<cudf::table> makeTable(
     std::size_t numRows,
     facebook::velox::RowTypePtr rowType,
     cuda::stream_ref stream);
+
+/// Packs a 'numRows'-row table of UcxTestData::kTestRowType, as a producer
+/// would enqueue it.
+std::unique_ptr<cudf::packed_columns> makePackedColumns(vector_size_t numRows);
+
+/// Adds a source to 'queue' under the queue's lock and returns its ID.
+UcxExchangeQueue::SourceId addSource(UcxExchangeQueue& queue);
+
+/// Dequeues one table from 'queue' for consumer 0, with the queue's lock held.
+/// Sets 'atEnd' if the consumer has reached the end.
+PackedTableWithStreamPtr dequeue(UcxExchangeQueue& queue, bool& atEnd);
+
+/// Registers the Presto vector serde and its named serde, unless they are
+/// registered: a serialized-page transport needs them, and PlanBuilder needs a
+/// registered serde name on an exchange node, which the UCX transport ignores.
+void registerSerdes();
+
+/// Posts an empty action to the loop of 'communicator' and returns how long it
+/// took to run, or nullopt if it did not run within 'timeout'.
+std::optional<std::chrono::milliseconds> postedActionLatency(
+    Communicator& communicator,
+    std::chrono::milliseconds timeout);
+
+/// Returns whether 'text' consists of whole UTF-8 characters.
+bool isWholeUtf8(std::string_view text);
+
+/// Runs 'first' and 'second' on two threads that start together, and returns
+/// once both have finished.
+void runConcurrently(
+    const std::function<void()>& first,
+    const std::function<void()>& second);
 
 /// @brief testing utility for dumping the contents of a string column.
 /// @param str_column_view The string column view to be dumped.
