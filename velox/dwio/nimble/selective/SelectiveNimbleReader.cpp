@@ -33,6 +33,7 @@
 #include "velox/dwio/nimble/selective/ReaderBase.h"
 #include "velox/dwio/nimble/selective/RowSizeTracker.h"
 #include "velox/dwio/nimble/selective/SelectiveNimbleIndexReader.h"
+#include "velox/dwio/nimble/tablet/TabletReaderCache.h"
 #include "velox/serializers/KeyEncoder.h"
 
 namespace facebook::nimble {
@@ -105,18 +106,16 @@ std::vector<velox::core::SortOrder> toVeloxSortOrders(
 // includes all descendants and null overhead. We just need to find the
 // projected top-level columns and sum their sizes.
 uint64_t sumProjectedLogicalSize(
-    const velox::dwio::common::TypeWithId& rootTypeWithId,
-    const std::vector<std::unique_ptr<ColumnStatistics>>& columnStats,
+    const ReaderBase& readerBase,
     const velox::common::ScanSpec& scanSpec) {
+  const auto& rootTypeWithId = *readerBase.fileSchemaWithId();
   uint64_t size = 0;
   for (uint32_t i = 0; i < rootTypeWithId.size(); ++i) {
     if (auto* childSpec =
             scanSpec.childByName(rootTypeWithId.type()->asRow().nameOf(i));
         childSpec != nullptr && rootTypeWithId.childAt(i) != nullptr) {
-      auto id = rootTypeWithId.childAt(i)->id();
-      if (id < columnStats.size() && columnStats[id]) {
-        size += columnStats[id]->getLogicalSize();
-      }
+      size += readerBase.fileColumnLogicalSize(rootTypeWithId.childAt(i)->id())
+                  .value_or(0);
     }
   }
   return size;
@@ -659,34 +658,43 @@ void SelectiveNimbleRowReader::computeSkipRowRanges() {
       streams_.stripeIndex(),
       currentStripe_,
       "Chunk statistics must come from the current stripe.");
-  const auto* scanSpec = options_.scanSpec().get();
+  auto* scanSpec = options_.scanSpec().get();
   if (scanSpec == nullptr) {
     return;
   }
 
   const auto& nimbleRoot = readerBase_->nimbleSchema()->asRow();
   const auto& rootType = readerBase_->fileSchemaWithId();
+  const auto& rootRowType = rootType->type()->asRow();
   const auto numStripeRows =
       readerBase_->tablet().stripeRowCount(currentStripe_);
-  for (uint32_t i = 0; i < rootType->size() && i < nimbleRoot.childrenCount();
-       ++i) {
-    const auto* childSpec =
-        scanSpec->childByName(rootType->type()->asRow().nameOf(i));
-    if (childSpec == nullptr || childSpec->filter() == nullptr ||
-        !childSpec->readFromFile() || childSpec->hasTransform() ||
-        !nimbleRoot.childAt(i)->isScalar()) {
+
+  // Visits the scan spec's children because a file can have hundreds of columns
+  // and a scan usually filters a few. Uses stableChildren() because the
+  // constructor can run this on a read-ahead thread.
+  const auto stableChildren = scanSpec->stableChildren();
+  for (const auto& childSpec : *stableChildren) {
+    const auto* filter = childSpec->filter();
+    if (filter == nullptr || !childSpec->readFromFile() ||
+        childSpec->hasTransform()) {
+      continue;
+    }
+    const auto fileColumn =
+        rootRowType.getChildIdxIfExists(childSpec->fieldName());
+    if (!fileColumn.has_value() || *fileColumn >= nimbleRoot.childrenCount() ||
+        !nimbleRoot.childAt(*fileColumn)->isScalar()) {
       continue;
     }
     const auto streamId =
-        nimbleRoot.childAt(i)->asScalar().scalarDescriptor().offset();
+        nimbleRoot.childAt(*fileColumn)->asScalar().scalarDescriptor().offset();
     const auto streamIndex = streams_.streamIndex(streamId);
     if (streamIndex == nullptr) {
       continue;
     }
     filterStreamByChunkStats(
         *streamIndex,
-        childSpec->filter(),
-        rootType->childAt(i)->type(),
+        filter,
+        rootType->childAt(*fileColumn)->type(),
         numStripeRows,
         skipRanges_);
   }
@@ -752,12 +760,11 @@ void SelectiveNimbleRowReader::computeStatsBasedRowSize() const {
     return;
   }
   statsBasedRowSizeAttempted_ = true;
-  const auto& columnStats = readerBase_->fileColumnStats();
-  if (columnStats.empty()) {
+  if (!readerBase_->hasFileColumnStatistics()) {
     return;
   }
-  auto totalLogicalSize = sumProjectedLogicalSize(
-      *readerBase_->fileSchemaWithId(), columnStats, *options_.scanSpec());
+  auto totalLogicalSize =
+      sumProjectedLogicalSize(*readerBase_, *options_.scanSpec());
   auto totalRows = readerBase_->tablet().tabletRowCount();
   if (totalRows > 0) {
     statsBasedRowSize_ = std::max<size_t>(1, totalLogicalSize / totalRows);
@@ -978,7 +985,7 @@ void SelectiveNimbleRowReader::initIndexBounds() {
 
   // Single lookup to get the exact file-level row range.
   const auto lookupResult = clusterIndex_->lookup(
-      index::IndexLookup::LookupRequest::rangeScan({encodedBounds}));
+      *index::IndexLookup::LookupRequest::rangeScan({encodedBounds}));
   const auto rowRanges = lookupResult[0];
   if (rowRanges.empty()) {
     skipRemainingStripes();
@@ -1031,11 +1038,12 @@ void SelectiveNimbleRowReader::narrowToRows(RowRange rows) {
 }
 
 void SelectiveNimbleRowReader::maybeUpdateRandomSkip(int64_t rowsSkipped) {
-  if (readerBase_->randomSkip() && rowsSkipped > 0) {
-    const auto skip = readerBase_->randomSkip()->nextSkip();
-    readerBase_->randomSkip()->consume(
-        std::min(static_cast<int64_t>(skip), rowsSkipped));
+  if (readerBase_->randomSkip() == nullptr || rowsSkipped <= 0) {
+    return;
   }
+
+  // The rows aren't read, so their hits are dropped.
+  readerBase_->randomSkip()->forEachHit(rowsSkipped, [](uint64_t) {});
 }
 
 void SelectiveNimbleRowReader::restoreFilters() {
@@ -1144,13 +1152,14 @@ std::optional<uint64_t> SelectiveNimbleReader::numberOfRows() const {
 
 std::unique_ptr<dwio::common::ColumnStatistics>
 SelectiveNimbleReader::columnStatistics(uint32_t index) const {
-  const auto& stats = readerBase_->fileColumnStats();
-  // Return nullptr if the index is out of range (e.g., no vectorized stats
-  // section) or if the column has no statistics (e.g., unsupported type).
-  if (index >= stats.size() || !stats[index]) {
+  const auto* stats = readerBase_->fileColumnStatistics(index);
+
+  // Return nullptr if the index is out of range or the file has no vectorized
+  // stats section.
+  if (stats == nullptr) {
     return nullptr;
   }
-  return stats[index]->toCommonStatistics();
+  return stats->toCommonStatistics();
 }
 
 const RowTypePtr& SelectiveNimbleReader::rowType() const {
@@ -1212,7 +1221,16 @@ std::unique_ptr<dwio::common::Reader>
 SelectiveNimbleReaderFactory::createReader(
     std::unique_ptr<dwio::common::BufferedInput> input,
     const dwio::common::ReaderOptions& options) {
-  return std::make_unique<SelectiveNimbleReader>(std::move(input), options);
+  if (tabletReaderCache_ == nullptr || !options.loadClusterIndex()) {
+    return std::make_unique<SelectiveNimbleReader>(std::move(input), options);
+  }
+
+  // The tablet outlives this reader. That is safe for the reader's file handle,
+  // which the tablet reads only while it is built.
+  const auto cachedTablet = tabletReaderCache_->get(
+      input->getReadFile(), TabletReader::configureOptions(options));
+  return std::make_unique<SelectiveNimbleReader>(
+      ReaderBase::create(std::move(input), cachedTablet, options), options);
 }
 
 std::unique_ptr<dwio::common::Reader>

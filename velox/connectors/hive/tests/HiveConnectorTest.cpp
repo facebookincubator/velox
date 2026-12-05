@@ -14,12 +14,15 @@
  * limitations under the License.
  */
 
+#include <folly/CancellationToken.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 
 #include "velox/common/Casts.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/file/FileSystems.h"
+#include "velox/common/file/tests/FaultyFileSystem.h"
 #include "velox/connectors/ConnectorRegistry.h"
 #include "velox/connectors/common/ExtractionUtils.h"
 #include "velox/connectors/common/FileDataSource.h"
@@ -38,8 +41,26 @@ using namespace facebook::velox::exec::test;
 
 class HiveConnectorTest : public exec::test::HiveConnectorTestBase {
  protected:
+  // Records the options of every file opened for read through the faulty file
+  // system in 'fileOpens_'. HiveConnectorTestBase::TearDown removes the hook.
+  void recordFileOpens() {
+    tests::utils::faultyFileSystem()->setFilesystemInjectionHook(
+        [this](tests::utils::FaultFileSystemOperation* op) {
+          if (op->type ==
+              tests::utils::FaultFileSystemOperation::Type::kOpenFileForRead) {
+            fileOpens_.push_back(
+                static_cast<
+                    tests::utils::FaultFileSystemOpenFileForReadOperation*>(op)
+                    ->options);
+          }
+        });
+  }
+
   std::shared_ptr<memory::MemoryPool> pool_ =
       memory::memoryManager()->addLeafPool();
+
+  // Options of the files opened since recordFileOpens(), in open order.
+  std::vector<filesystems::FileOptions> fileOpens_;
 };
 
 void validateNullConstant(const ScanSpec& spec, const Type& type) {
@@ -77,17 +98,19 @@ bool mapKeyIsNotNull(const ScanSpec& mapSpec) {
 
 TEST_F(HiveConnectorTest, hiveConfig) {
   ASSERT_EQ(
-      HiveConfig::insertExistingPartitionsBehaviorString(
-          HiveConfig::InsertExistingPartitionsBehavior::kError),
+      HiveConfig::toName(HiveConfig::InsertExistingPartitionsBehavior::kError),
       "ERROR");
   ASSERT_EQ(
-      HiveConfig::insertExistingPartitionsBehaviorString(
+      HiveConfig::toName(
           HiveConfig::InsertExistingPartitionsBehavior::kOverwrite),
       "OVERWRITE");
   ASSERT_EQ(
-      HiveConfig::insertExistingPartitionsBehaviorString(
+      HiveConfig::toInsertExistingPartitionsBehavior("OVERWRITE"),
+      HiveConfig::InsertExistingPartitionsBehavior::kOverwrite);
+  VELOX_ASSERT_THROW(
+      HiveConfig::toName(
           static_cast<HiveConfig::InsertExistingPartitionsBehavior>(100)),
-      "UNKNOWN BEHAVIOR 100");
+      "Invalid enum value: 100");
 }
 
 TEST_F(HiveConnectorTest, makeScanSpecRequiredSubfieldsMultilevel) {
@@ -104,11 +127,10 @@ TEST_F(HiveConnectorTest, makeScanSpecRequiredSubfieldsMultilevel) {
             "statsBasedFilterReorderDisabled {}",
             statsBasedFilterReorderDisabled));
 
-    auto scanSpec = connector::makeScanSpec(
+    auto scanSpec = connector::FileDataSource::makeScanSpec(
         rowType,
         groupSubfields(subfields),
         /*subfieldFilters=*/{},
-        /*indexColumns=*/{},
         /*dataColumns=*/nullptr,
         /*partitionKeys=*/{},
         /*infoColumns=*/{},
@@ -147,12 +169,11 @@ TEST_F(HiveConnectorTest, makeScanSpecRequiredSubfieldsMergeFields) {
              {"c0c0c2", BIGINT()}})},
        {"c0c1", ROW({{"c0c1c0", BIGINT()}, {"c0c1c1", BIGINT()}})}});
   auto rowType = ROW({{"c0", columnType}});
-  auto scanSpec = connector::makeScanSpec(
+  auto scanSpec = connector::FileDataSource::makeScanSpec(
       rowType,
       groupSubfields(makeSubfields(
           {"c0.c0c0.c0c0c0", "c0.c0c0.c0c0c2", "c0.c0c1", "c0.c0c1.c0c1c0"})),
       /*subfieldFilters=*/{},
-      /*indexColumns=*/{},
       /*dataColumns=*/nullptr,
       /*partitionKeys=*/{},
       /*infoColumns=*/{},
@@ -174,11 +195,10 @@ TEST_F(HiveConnectorTest, makeScanSpecRequiredSubfieldsMergeArray) {
   auto columnType =
       ARRAY(ROW({{"c0c0", BIGINT()}, {"c0c1", BIGINT()}, {"c0c2", BIGINT()}}));
   auto rowType = ROW({{"c0", columnType}});
-  auto scanSpec = connector::makeScanSpec(
+  auto scanSpec = connector::FileDataSource::makeScanSpec(
       rowType,
       groupSubfields(makeSubfields({"c0[1].c0c0", "c0[2].c0c2"})),
       /*subfieldFilters=*/{},
-      /*indexColumns=*/{},
       /*dataColumns=*/nullptr,
       /*partitionKeys=*/{},
       /*infoColumns=*/{},
@@ -201,11 +221,10 @@ TEST_F(HiveConnectorTest, makeScanSpecRequiredSubfieldsMergeArrayNegative) {
   auto subfields = makeSubfields({"c0[1].c0c0", "c0[-1].c0c2"});
   auto groupedSubfields = groupSubfields(subfields);
   VELOX_ASSERT_USER_THROW(
-      connector::makeScanSpec(
+      connector::FileDataSource::makeScanSpec(
           rowType,
           groupedSubfields,
           /*subfieldFilters=*/{},
-          /*indexColumns=*/{},
           /*dataColumns=*/nullptr,
           /*partitionKeys=*/{},
           /*infoColumns=*/{},
@@ -220,11 +239,10 @@ TEST_F(HiveConnectorTest, makeScanSpecRequiredSubfieldsMergeMap) {
       MAP(BIGINT(),
           ROW({{"c0c0", BIGINT()}, {"c0c1", BIGINT()}, {"c0c2", BIGINT()}}));
   auto rowType = ROW({{"c0", columnType}});
-  auto scanSpec = connector::makeScanSpec(
+  auto scanSpec = connector::FileDataSource::makeScanSpec(
       rowType,
       groupSubfields(makeSubfields({"c0[10].c0c0", "c0[20].c0c2"})),
       /*subfieldFilters=*/{},
-      /*indexColumns=*/{},
       /*dataColumns=*/nullptr,
       /*partitionKeys=*/{},
       /*infoColumns=*/{},
@@ -252,11 +270,10 @@ TEST_F(
     HiveConnectorTest,
     makeScanSpecRequiredSubfieldsFlatMapFeatureSelectionStringKeys) {
   auto rowType = ROW({{"c0", MAP(VARCHAR(), BIGINT())}});
-  auto scanSpec = connector::makeScanSpec(
+  auto scanSpec = connector::FileDataSource::makeScanSpec(
       rowType,
       groupSubfields(makeSubfields({"c0[\"foo\"]"})),
       /*subfieldFilters=*/{},
-      /*indexColumns=*/{},
       /*dataColumns=*/nullptr,
       /*partitionKeys=*/{},
       /*infoColumns=*/{},
@@ -275,11 +292,10 @@ TEST_F(HiveConnectorTest, makeScanSpecRequiredSubfieldsAllSubscripts) {
   auto rowType = ROW({{"c0", columnType}});
   for (auto* path : {"c0", "c0[*]", "c0[*][*]"}) {
     SCOPED_TRACE(path);
-    auto scanSpec = connector::makeScanSpec(
+    auto scanSpec = connector::FileDataSource::makeScanSpec(
         rowType,
         groupSubfields(makeSubfields({path})),
         /*subfieldFilters=*/{},
-        /*indexColumns=*/{},
         /*dataColumns=*/nullptr,
         /*partitionKeys=*/{},
         /*infoColumns=*/{},
@@ -298,11 +314,10 @@ TEST_F(HiveConnectorTest, makeScanSpecRequiredSubfieldsAllSubscripts) {
     ASSERT_FALSE(elements->childByName("c0c0")->isConstant());
     ASSERT_FALSE(elements->childByName("c0c1")->isConstant());
   }
-  auto scanSpec = connector::makeScanSpec(
+  auto scanSpec = connector::FileDataSource::makeScanSpec(
       rowType,
       groupSubfields(makeSubfields({"c0[*][*].c0c0"})),
       /*subfieldFilters=*/{},
-      /*indexColumns=*/{},
       /*dataColumns=*/nullptr,
       /*partitionKeys=*/{},
       /*infoColumns=*/{},
@@ -324,11 +339,10 @@ TEST_F(HiveConnectorTest, makeScanSpecRequiredSubfieldsAllSubscripts) {
 TEST_F(HiveConnectorTest, makeScanSpecRequiredSubfieldsDoubleMapKey) {
   auto rowType =
       ROW({{"c0", MAP(REAL(), BIGINT())}, {"c1", MAP(DOUBLE(), BIGINT())}});
-  auto scanSpec = connector::makeScanSpec(
+  auto scanSpec = connector::FileDataSource::makeScanSpec(
       rowType,
       groupSubfields(makeSubfields({"c0[0]", "c1[-1]"})),
       /*subfieldFilters=*/{},
-      /*indexColumns=*/{},
       /*dataColumns=*/nullptr,
       /*partitionKeys=*/{},
       /*infoColumns=*/{},
@@ -354,12 +368,11 @@ TEST_F(HiveConnectorTest, makeScanSpecRequiredSubfieldsDoubleMapKey) {
   ASSERT_FALSE(applyFilter(*keysFilter, -2.0));
 
   // Integer min and max means infinities.
-  scanSpec = connector::makeScanSpec(
+  scanSpec = connector::FileDataSource::makeScanSpec(
       rowType,
       groupSubfields(makeSubfields(
           {"c0[-9223372036854775808]", "c1[9223372036854775807]"})),
       /*subfieldFilters=*/{},
-      /*indexColumns=*/{},
       /*dataColumns=*/nullptr,
       /*partitionKeys=*/{},
       /*infoColumns=*/{},
@@ -376,12 +389,11 @@ TEST_F(HiveConnectorTest, makeScanSpecRequiredSubfieldsDoubleMapKey) {
                    ->filter();
   ASSERT_TRUE(applyFilter(*keysFilter, 1e100));
   ASSERT_FALSE(applyFilter(*keysFilter, 9223372036854700000.0));
-  scanSpec = connector::makeScanSpec(
+  scanSpec = connector::FileDataSource::makeScanSpec(
       rowType,
       groupSubfields(makeSubfields(
           {"c0[9223372036854775807]", "c0[-9223372036854775808]"})),
       /*subfieldFilters=*/{},
-      /*indexColumns=*/{},
       /*dataColumns=*/nullptr,
       /*partitionKeys=*/{},
       /*infoColumns=*/{},
@@ -396,11 +408,10 @@ TEST_F(HiveConnectorTest, makeScanSpecRequiredSubfieldsDoubleMapKey) {
   ASSERT_TRUE(applyFilter(*keysFilter, 1e30f));
 
   // Unrepresentable values.
-  scanSpec = connector::makeScanSpec(
+  scanSpec = connector::FileDataSource::makeScanSpec(
       rowType,
       groupSubfields(makeSubfields({"c0[-100000000]", "c0[100000000]"})),
       /*subfieldFilters=*/{},
-      /*indexColumns=*/{},
       /*dataColumns=*/nullptr,
       /*partitionKeys=*/{},
       /*infoColumns=*/{},
@@ -434,16 +445,15 @@ TEST_F(HiveConnectorTest, makeScanSpecRequiredSubfieldsOnlyInFilters) {
   auto readerOutputType = ROW({{"c0", c0Type}});
 
   SubfieldFilters filters;
-  filters.emplace(Subfield("c0.c0c0"), exec::equal(42));
-  filters.emplace(Subfield("c0.c0c2"), exec::isNotNull());
-  filters.emplace(Subfield("c0.c0c3"), exec::isNotNull());
-  filters.emplace(Subfield("c1.c1c0.c1c0c0"), exec::equal(43));
+  filters.emplace(Subfield("c0.c0c0"), Filter::equal(42));
+  filters.emplace(Subfield("c0.c0c2"), Filter::isNotNull());
+  filters.emplace(Subfield("c0.c0c3"), Filter::isNotNull());
+  filters.emplace(Subfield("c1.c1c0.c1c0c0"), Filter::equal(43));
 
-  auto scanSpec = connector::makeScanSpec(
+  auto scanSpec = connector::FileDataSource::makeScanSpec(
       readerOutputType,
       groupSubfields(makeSubfields({"c0.c0c1", "c0.c0c3"})),
       filters,
-      /*indexColumns=*/{},
       /*dataColumns=*/ROW({{"c0", c0Type}, {"c1", c1Type}}),
       /*partitionKeys=*/{},
       /*infoColumns=*/{},
@@ -521,12 +531,11 @@ TEST_F(HiveConnectorTest, makeScanSpecDuplicateSubfields) {
   auto c0Type = MAP(BIGINT(), MAP(BIGINT(), BIGINT()));
   auto c1Type = MAP(VARCHAR(), MAP(BIGINT(), BIGINT()));
   auto rowType = ROW({{"c0", c0Type}, {"c1", c1Type}});
-  auto scanSpec = connector::makeScanSpec(
+  auto scanSpec = connector::FileDataSource::makeScanSpec(
       rowType,
       groupSubfields(makeSubfields(
           {"c0[10][1]", "c0[10][2]", "c1[\"foo\"][1]", "c1[\"foo\"][2]"})),
       /*subfieldFilters=*/{},
-      /*indexColumns=*/{},
       /*dataColumns=*/nullptr,
       /*partitionKeys=*/{},
       /*infoColumns=*/{},
@@ -543,12 +552,11 @@ TEST_F(HiveConnectorTest, makeScanSpecDuplicateSubfields) {
 TEST_F(HiveConnectorTest, makeScanSpecFilterPartitionKey) {
   auto rowType = ROW({{"c0", BIGINT()}});
   SubfieldFilters filters;
-  filters.emplace(Subfield("ds"), exec::equal("2023-10-13"));
-  auto scanSpec = connector::makeScanSpec(
+  filters.emplace(Subfield("ds"), Filter::equal("2023-10-13"));
+  auto scanSpec = connector::FileDataSource::makeScanSpec(
       rowType,
       /*outputSubfields=*/{},
       filters,
-      /*indexColumns=*/{},
       /*dataColumns=*/rowType,
       /*partitionKeys=*/{{"ds", nullptr}},
       /*infoColumns=*/{},
@@ -565,11 +573,10 @@ TEST_F(HiveConnectorTest, makeScanSpecPrunedMapNonNullMapKey) {
           {ROW(
               {{"c0c0", MAP(BIGINT(), MAP(BIGINT(), BIGINT()))},
                {"c0c1", BIGINT()}})});
-  auto scanSpec = connector::makeScanSpec(
+  auto scanSpec = connector::FileDataSource::makeScanSpec(
       rowType,
       groupSubfields(makeSubfields({"c0.c0c1"})),
       /*subfieldFilters=*/{},
-      /*indexColumns=*/{},
       /*dataColumns=*/nullptr,
       /*partitionKeys=*/{},
       /*infoColumns=*/{},
@@ -582,11 +589,10 @@ TEST_F(HiveConnectorTest, makeScanSpecPrunedMapNonNullMapKey) {
       *c0->childByName("c0c0"), *MAP(BIGINT(), MAP(BIGINT(), BIGINT())));
   ASSERT_FALSE(c0->childByName("c0c1")->isConstant());
 
-  scanSpec = connector::makeScanSpec(
+  scanSpec = connector::FileDataSource::makeScanSpec(
       rowType,
       groupSubfields(makeSubfields({"c0.c0c0"})),
       /*subfieldFilters=*/{},
-      /*indexColumns=*/{},
       /*dataColumns=*/nullptr,
       /*partitionKeys=*/{},
       /*infoColumns=*/{},
@@ -599,310 +605,8 @@ TEST_F(HiveConnectorTest, makeScanSpecPrunedMapNonNullMapKey) {
   ASSERT_TRUE(mapKeyIsNotNull(*c0c0));
 }
 
-TEST_F(HiveConnectorTest, extractFiltersFromRemainingFilter) {
-  auto queryCtx = core::QueryCtx::create();
-  exec::SimpleExpressionEvaluator evaluator(queryCtx.get(), pool_.get());
-  auto rowType = ROW(
-      {{"c0", BIGINT()},
-       {"c1", BIGINT()},
-       {"c2", DECIMAL(20, 0)},
-       {"c3", BOOLEAN()}});
-
-  auto expr = parseExpr("not (c0 > 0 or c1 > 0)", rowType);
-  SubfieldFilters filters;
-  double sampleRate = 1;
-  auto remaining = connector::extractFiltersFromRemainingFilter(
-      expr, &evaluator, filters, sampleRate);
-  ASSERT_FALSE(remaining);
-  ASSERT_EQ(sampleRate, 1);
-  ASSERT_EQ(filters.size(), 2);
-  ASSERT_GT(filters.count(Subfield("c0")), 0);
-  ASSERT_GT(filters.count(Subfield("c1")), 0);
-
-  expr = parseExpr("not (c0 > 0 or c1 > c0)", rowType);
-  filters.clear();
-  remaining = connector::extractFiltersFromRemainingFilter(
-      expr, &evaluator, filters, sampleRate);
-  ASSERT_EQ(sampleRate, 1);
-  ASSERT_EQ(filters.size(), 1);
-  ASSERT_GT(filters.count(Subfield("c0")), 0);
-  ASSERT_TRUE(remaining);
-  ASSERT_EQ(remaining->toString(), "not(gt(ROW[\"c1\"],ROW[\"c0\"]))");
-
-  expr = parseExpr(
-      "not (c2 > 1::decimal(20, 0) or c2 < 0::decimal(20, 0))", rowType);
-  filters.clear();
-  remaining = connector::extractFiltersFromRemainingFilter(
-      expr, &evaluator, filters, sampleRate);
-  ASSERT_EQ(sampleRate, 1);
-  ASSERT_GT(filters.count(Subfield("c2")), 0);
-  auto expectedFilter = exec::betweenHugeint(0, 1);
-  ASSERT_TRUE(expectedFilter->testingEquals(*filters.at(Subfield("c2"))));
-  ASSERT_FALSE(remaining);
-
-  expr = parseExpr("c3", rowType);
-  filters.clear();
-  remaining = connector::extractFiltersFromRemainingFilter(
-      expr, &evaluator, filters, sampleRate);
-  ASSERT_FALSE(remaining);
-  ASSERT_EQ(filters.size(), 1);
-  ASSERT_TRUE(
-      exec::boolEqual(true)->testingEquals(*filters.at(Subfield("c3"))));
-
-  expr = parseExpr("not c3", rowType);
-  filters.clear();
-  remaining = connector::extractFiltersFromRemainingFilter(
-      expr, &evaluator, filters, sampleRate);
-  ASSERT_FALSE(remaining);
-  ASSERT_EQ(filters.size(), 1);
-  ASSERT_TRUE(
-      exec::boolEqual(false)->testingEquals(*filters.at(Subfield("c3"))));
-
-  // parseExpr gives AND/OR with 2 arguments.  We need to construct the node
-  // manually to have more than 2.
-  expr = std::make_shared<core::CallTypedExpr>(
-      BOOLEAN(),
-      expression::kAnd,
-      parseExpr("c0 > 0", rowType),
-      parseExpr("c1 > 0", rowType),
-      parseExpr("c2 > 0::decimal(20, 0)", rowType));
-  filters.clear();
-  remaining = connector::extractFiltersFromRemainingFilter(
-      expr, &evaluator, filters, sampleRate);
-  ASSERT_EQ(sampleRate, 1);
-  ASSERT_EQ(filters.size(), 3);
-  ASSERT_TRUE(filters.contains(Subfield("c0")));
-  ASSERT_TRUE(filters.contains(Subfield("c1")));
-  ASSERT_TRUE(filters.contains(Subfield("c2")));
-  ASSERT_FALSE(remaining);
-
-  expr = std::make_shared<core::CallTypedExpr>(
-      BOOLEAN(),
-      expression::kAnd,
-      parseExpr("c0 % 2 = 0", rowType),
-      parseExpr("c1 % 3 = 0", rowType),
-      parseExpr("c2 > 0::decimal(20, 0)", rowType));
-  filters.clear();
-  remaining = connector::extractFiltersFromRemainingFilter(
-      expr, &evaluator, filters, sampleRate);
-  ASSERT_EQ(sampleRate, 1);
-  ASSERT_EQ(filters.size(), 1);
-  ASSERT_TRUE(filters.contains(Subfield("c2")));
-  ASSERT_TRUE(remaining);
-  ASSERT_EQ(
-      remaining->toString(),
-      "and(eq(mod(ROW[\"c0\"],2),0),eq(mod(ROW[\"c1\"],3),0))");
-
-  // Test VARCHAR OR filter pushdown:
-  // n_name = 'FRANCE' OR n_name = 'GERMANY' should push down as
-  // BytesValues('FRANCE', 'GERMANY').
-  {
-    auto varcharRowType = ROW({"n_name"}, {VARCHAR()});
-    expr = parseExpr("n_name = 'FRANCE' or n_name = 'GERMANY'", varcharRowType);
-    filters.clear();
-    remaining = connector::extractFiltersFromRemainingFilter(
-        expr, &evaluator, filters, sampleRate);
-    ASSERT_FALSE(remaining);
-    ASSERT_EQ(sampleRate, 1);
-    ASSERT_EQ(filters.size(), 1);
-    ASSERT_TRUE(filters.contains(Subfield("n_name")));
-    auto* filter = filters.at(Subfield("n_name")).get();
-    ASSERT_TRUE(filter->is(FilterKind::kBytesValues));
-    auto* bytesValues = filter->as<BytesValues>();
-    ASSERT_EQ(bytesValues->values().size(), 2);
-    ASSERT_TRUE(bytesValues->values().count("FRANCE"));
-    ASSERT_TRUE(bytesValues->values().count("GERMANY"));
-  }
-}
-
-TEST_F(HiveConnectorTest, prestoTableSampling) {
-  auto queryCtx = core::QueryCtx::create();
-  exec::SimpleExpressionEvaluator evaluator(queryCtx.get(), pool_.get());
-  auto rowType = ROW({"c0"}, {BIGINT()});
-
-  auto expr = parseExpr("rand() < 0.5", rowType);
-  SubfieldFilters filters;
-  double sampleRate = 1;
-  auto remaining = connector::extractFiltersFromRemainingFilter(
-      expr, &evaluator, filters, sampleRate);
-  ASSERT_FALSE(remaining);
-  ASSERT_EQ(sampleRate, 0.5);
-  ASSERT_TRUE(filters.empty());
-
-  expr = parseExpr("c0 > 0 and rand() < 0.5", rowType);
-  filters.clear();
-  sampleRate = 1;
-  remaining = connector::extractFiltersFromRemainingFilter(
-      expr, &evaluator, filters, sampleRate);
-  ASSERT_FALSE(remaining);
-  ASSERT_EQ(sampleRate, 0.5);
-  ASSERT_EQ(filters.size(), 1);
-  ASSERT_GT(filters.count(Subfield("c0")), 0);
-
-  expr = parseExpr("rand() < 0.5 and rand() < 0.5", rowType);
-  filters.clear();
-  sampleRate = 1;
-  remaining = connector::extractFiltersFromRemainingFilter(
-      expr, &evaluator, filters, sampleRate);
-  ASSERT_FALSE(remaining);
-  ASSERT_EQ(sampleRate, 0.25);
-  ASSERT_TRUE(filters.empty());
-
-  expr = parseExpr("c0 > 0 or rand() < 0.5", rowType);
-  filters.clear();
-  sampleRate = 1;
-  remaining = connector::extractFiltersFromRemainingFilter(
-      expr, &evaluator, filters, sampleRate);
-  ASSERT_TRUE(remaining);
-  ASSERT_EQ(*remaining, *expr);
-  ASSERT_EQ(sampleRate, 1);
-  ASSERT_TRUE(filters.empty());
-}
-
-#define VELOX_ASSERT_FILTER(expected, actual)   \
-  ASSERT_TRUE(expected->testingEquals(*actual)) \
-      << expected->toString() << " vs " << actual->toString();
-
-TEST_F(HiveConnectorTest, disjuncts) {
-  auto queryCtx = core::QueryCtx::create();
-  exec::SimpleExpressionEvaluator evaluator(queryCtx.get(), pool_.get());
-  auto rowType = ROW({"c0", "c1", "c2"}, {BIGINT(), BIGINT(), DECIMAL(20, 0)});
-
-  {
-    auto expr =
-        parseExpr("(c0 > 0 and c0 < 10) or (c0 > 5 and c0 < 15)", rowType);
-
-    SubfieldFilters filters;
-    double sampleRate = 1;
-    auto remaining = connector::extractFiltersFromRemainingFilter(
-        expr, &evaluator, filters, sampleRate);
-    ASSERT_TRUE(remaining == nullptr);
-    ASSERT_EQ(sampleRate, 1);
-    ASSERT_EQ(filters.size(), 1);
-    VELOX_ASSERT_FILTER(exec::between(1, 14), filters.begin()->second);
-  }
-
-  {
-    auto expr = parseExpr("(c0 between -10 and 12)", rowType);
-
-    SubfieldFilters filters;
-    double sampleRate = 1;
-    auto remaining = connector::extractFiltersFromRemainingFilter(
-        expr, &evaluator, filters, sampleRate);
-    ASSERT_TRUE(remaining == nullptr);
-    ASSERT_EQ(sampleRate, 1);
-    ASSERT_EQ(filters.size(), 1);
-    ASSERT_EQ(filters.begin()->first, Subfield("c0"));
-    VELOX_ASSERT_FILTER(exec::between(-10, 12), filters.begin()->second);
-
-    expr = parseExpr("(c0 > 0 and c0 < 10) or (c0 > 5 and c0 < 15)", rowType);
-    remaining = connector::extractFiltersFromRemainingFilter(
-        expr, &evaluator, filters, sampleRate);
-    ASSERT_TRUE(remaining == nullptr);
-    ASSERT_EQ(sampleRate, 1);
-    ASSERT_EQ(filters.size(), 1);
-    ASSERT_EQ(filters.begin()->first, Subfield("c0"));
-    VELOX_ASSERT_FILTER(exec::between(1, 12), filters.begin()->second);
-  }
-
-  {
-    auto expr = parseExpr("c0 not in (1, 3) or c0 in (1, 2)", rowType);
-    SubfieldFilters filters;
-    double sampleRate = 1;
-    auto remaining = connector::extractFiltersFromRemainingFilter(
-        expr, &evaluator, filters, sampleRate);
-    ASSERT_EQ(remaining, expr);
-    ASSERT_EQ(sampleRate, 1);
-    ASSERT_TRUE(filters.empty());
-  }
-}
-
-#undef VELOX_ASSERT_FILTER
-
-/// A mock filesystem that delegates to the local filesystem but captures
-/// the FileOptions::fileReadOps passed to openFileForRead. Used to verify
-/// that FileSplitReader::createReader() propagates table identity (dbName,
-/// tableName) into fileReadOps.
-class CapturingFileSystem : public filesystems::FileSystem {
- public:
-  static constexpr std::string_view kScheme = "capture:";
-
-  static folly::F14FastMap<std::string, std::string>& capturedFileReadOps() {
-    static folly::F14FastMap<std::string, std::string> instance;
-    return instance;
-  }
-
-  explicit CapturingFileSystem(std::shared_ptr<const config::ConfigBase> config)
-      : FileSystem(std::move(config)) {}
-
-  std::string name() const override {
-    return "capture";
-  }
-
-  std::string_view extractPath(std::string_view path) const override {
-    if (path.substr(0, kScheme.size()) == kScheme) {
-      return path.substr(kScheme.size());
-    }
-    return path;
-  }
-
-  std::unique_ptr<ReadFile> openFileForRead(
-      std::string_view path,
-      const filesystems::FileOptions& options) override {
-    capturedFileReadOps() = options.fileReadOps;
-    auto localPath = extractPath(path);
-    return filesystems::getFileSystem(localPath, config_)
-        ->openFileForRead(localPath, options);
-  }
-
-  std::unique_ptr<WriteFile> openFileForWrite(
-      std::string_view,
-      const filesystems::FileOptions&) override {
-    VELOX_UNSUPPORTED();
-  }
-
-  void remove(std::string_view) override {
-    VELOX_UNSUPPORTED();
-  }
-
-  void rename(std::string_view, std::string_view, bool) override {
-    VELOX_UNSUPPORTED();
-  }
-
-  bool exists(std::string_view path) override {
-    auto localPath = extractPath(path);
-    return filesystems::getFileSystem(localPath, config_)->exists(localPath);
-  }
-
-  std::vector<std::string> list(std::string_view) override {
-    VELOX_UNSUPPORTED();
-  }
-
-  void mkdir(std::string_view, const filesystems::DirectoryOptions&) override {
-    VELOX_UNSUPPORTED();
-  }
-
-  void rmdir(std::string_view) override {
-    VELOX_UNSUPPORTED();
-  }
-};
-
-void registerCapturingFileSystem() {
-  static bool registered = false;
-  if (!registered) {
-    filesystems::registerFileSystem(
-        [](std::string_view path) {
-          return path.find(CapturingFileSystem::kScheme) == 0;
-        },
-        [](std::shared_ptr<const config::ConfigBase> config, std::string_view) {
-          return std::make_shared<CapturingFileSystem>(std::move(config));
-        });
-    registered = true;
-  }
-}
-
 TEST_F(HiveConnectorTest, fileReadOpsTableIdentityPropagation) {
-  registerCapturingFileSystem();
+  recordFileOpens();
 
   // Write test data to a local temp file.
   auto rowType = ROW({"c0"}, {BIGINT()});
@@ -922,16 +626,17 @@ TEST_F(HiveConnectorTest, fileReadOpsTableIdentityPropagation) {
       /*sampleRate=*/1.0,
       /*dbName=*/"test_db");
 
-  // Build the split using the capturing filesystem scheme so that
-  // openFileForRead captures the fileReadOps populated by FileSplitReader.
-  auto split = exec::test::HiveConnectorSplitBuilder(
-                   fmt::format("capture:{}", filePath->getPath()))
-                   .fileFormat(dwio::common::FileFormat::DWRF)
-                   .build();
+  // Build the split on the faulty file system so that its open hook sees the
+  // fileReadOps populated by FileSplitReader.
+  auto split =
+      exec::test::HiveConnectorSplitBuilder(
+          tests::utils::FaultyFileSystem::scheme() + filePath->getPath())
+          .fileFormat(dwio::common::FileFormat::DWRF)
+          .build();
 
   // Build and run a table scan. This exercises the full pipeline:
   // FileSplitReader::createReader() -> FileHandleGenerator ->
-  // CapturingFileSystem.
+  // FaultyFileSystem.
   auto plan = PlanBuilder()
                   .startTableScan()
                   .outputType(rowType)
@@ -945,13 +650,18 @@ TEST_F(HiveConnectorTest, fileReadOpsTableIdentityPropagation) {
 
   // Verify that FileSplitReader propagated dbName and tableName into
   // fileReadOps.
-  auto& captured = CapturingFileSystem::capturedFileReadOps();
-  ASSERT_EQ(captured.at(std::string(kDbNameKey)), "test_db");
-  ASSERT_EQ(captured.at(std::string(kTableNameKey)), "test_table");
+  const folly::F14FastMap<std::string, std::string> expected{
+      {std::string(kDbNameKey), "test_db"},
+      {std::string(kTableNameKey), "test_table"},
+  };
+  EXPECT_THAT(
+      fileOpens_,
+      testing::ElementsAre(
+          testing::Field(&filesystems::FileOptions::fileReadOps, expected)));
 }
 
 TEST_F(HiveConnectorTest, setFileReadOpsForwardsToFileSystem) {
-  registerCapturingFileSystem();
+  recordFileOpens();
 
   const auto rowType = ROW({"c0"}, {BIGINT()});
   const auto tableHandle = makeTableHandle(
@@ -965,11 +675,11 @@ TEST_F(HiveConnectorTest, setFileReadOpsForwardsToFileSystem) {
   const config::ConfigBase sessionProperties({});
   auto connector = ConnectorRegistry::tryGet(kHiveConnectorId);
 
-  // Returns the options a new data source opens its split's file with, calling
-  // setFileReadOps() first when 'fileReadOps' is set. Each call writes its own
-  // file because file handles are cached by path and a cached handle is not
-  // reopened.
-  auto openFileReadOps =
+  // Returns the options of each file a new data source opens for its split,
+  // calling setFileReadOps() first when 'fileReadOps' is set. Each call writes
+  // its own file because file handles are cached by path and a cached handle is
+  // not reopened.
+  auto openFileOptions =
       [&](std::optional<folly::F14FastMap<std::string, std::string>>
               fileReadOps) {
         auto filePath = TempFilePath::create();
@@ -993,34 +703,37 @@ TEST_F(HiveConnectorTest, setFileReadOpsForwardsToFileSystem) {
           checkedPointerCast<FileDataSource>(dataSource.get())
               ->setFileReadOps(std::move(*fileReadOps));
         }
-        CapturingFileSystem::capturedFileReadOps().clear();
+        fileOpens_.clear();
         dataSource->addSplit(
             exec::test::HiveConnectorSplitBuilder(
-                fmt::format("capture:{}", filePath->getPath()))
+                tests::utils::FaultyFileSystem::scheme() + filePath->getPath())
                 .fileFormat(dwio::common::FileFormat::DWRF)
                 .build());
-        return CapturingFileSystem::capturedFileReadOps();
+        return fileOpens_;
       };
 
   const folly::F14FastMap<std::string, std::string> tableIdentity{
       {std::string(kDbNameKey), "test_db"},
       {std::string(kTableNameKey), "test_table"},
   };
-  EXPECT_EQ(openFileReadOps(std::nullopt), tableIdentity);
+  EXPECT_THAT(
+      openFileOptions(std::nullopt),
+      testing::ElementsAre(
+          testing::Field(
+              &filesystems::FileOptions::fileReadOps, tableIdentity)));
 
   auto expected = tableIdentity;
   expected.emplace("test.key", "test.value");
-  EXPECT_EQ(
-      openFileReadOps(
+  EXPECT_THAT(
+      openFileOptions(
           folly::F14FastMap<std::string, std::string>{
               {"test.key", "test.value"},
           }),
-      expected);
+      testing::ElementsAre(
+          testing::Field(&filesystems::FileOptions::fileReadOps, expected)));
 }
 
 TEST_F(HiveConnectorTest, splitFileReadOpsAddKeys) {
-  registerCapturingFileSystem();
-
   const auto rowType = ROW({"c0"}, {BIGINT()});
   const auto filePath = TempFilePath::create();
   writeToFile(
@@ -1062,10 +775,10 @@ TEST_F(HiveConnectorTest, splitFileReadOpsAddKeys) {
       {"sharedKey", "splitValue"},
       {std::string(kTableNameKey), "split_table"},
   };
-  CapturingFileSystem::capturedFileReadOps().clear();
+  recordFileOpens();
   dataSource->addSplit(
       exec::test::HiveConnectorSplitBuilder(
-          fmt::format("capture:{}", filePath->getPath()))
+          tests::utils::FaultyFileSystem::scheme() + filePath->getPath())
           .fileFormat(dwio::common::FileFormat::DWRF)
           .fileProperties(fileProperties)
           .build());
@@ -1077,7 +790,47 @@ TEST_F(HiveConnectorTest, splitFileReadOpsAddKeys) {
       {std::string(kDbNameKey), "test_db"},
       {std::string(kTableNameKey), "test_table"},
   };
-  EXPECT_EQ(CapturingFileSystem::capturedFileReadOps(), expected);
+  EXPECT_THAT(
+      fileOpens_,
+      testing::ElementsAre(
+          testing::Field(&filesystems::FileOptions::fileReadOps, expected)));
+}
+
+TEST_F(HiveConnectorTest, queryCancellationReachesFileOpen) {
+  const auto rowType = ROW("c0", BIGINT());
+  const auto filePath = TempFilePath::create();
+  writeToFile(
+      filePath->getPath(),
+      makeNamedRowVector("c0", makeFlatVector<int64_t>({1, 2, 3})));
+  const config::ConfigBase sessionProperties({});
+  folly::CancellationSource cancellation;
+  const auto connectorQueryCtx = ConnectorQueryCtx::Builder()
+                                     .operatorPool(pool_.get())
+                                     .connectorPool(pool_.get())
+                                     .sessionProperties(&sessionProperties)
+                                     .queryId("query.HiveConnectorTest")
+                                     .taskId("task.HiveConnectorTest")
+                                     .planNodeId("planNodeId.HiveConnectorTest")
+                                     .cancellationToken(cancellation.getToken())
+                                     .build();
+  auto dataSource = ConnectorRegistry::tryGet(kHiveConnectorId)
+                        ->createDataSource(
+                            rowType,
+                            makeTableHandle(),
+                            allRegularColumns(rowType),
+                            connectorQueryCtx.get());
+  recordFileOpens();
+  dataSource->addSplit(
+      exec::test::HiveConnectorSplitBuilder(
+          tests::utils::FaultyFileSystem::scheme() + filePath->getPath())
+          .fileFormat(dwio::common::FileFormat::DWRF)
+          .build());
+
+  ASSERT_THAT(fileOpens_, testing::SizeIs(1));
+  const auto& openCancellation = fileOpens_[0].cancellationToken;
+  EXPECT_FALSE(openCancellation.isCancellationRequested());
+  cancellation.requestCancellation();
+  EXPECT_TRUE(openCancellation.isCancellationRequested());
 }
 
 /// Verifies that getRuntimeStats() merge logic allows IoStats (ReadFile-layer)
@@ -1168,11 +921,10 @@ TEST_F(HiveConnectorTest, extractionScanSpecMapKeepsBothChildren) {
   // does not prune map children.  The extraction is applied post-read.
   auto hiveType = MAP(VARCHAR(), BIGINT());
   auto rowType = ROW({{"col", hiveType}});
-  auto scanSpec = connector::makeScanSpec(
+  auto scanSpec = connector::FileDataSource::makeScanSpec(
       rowType,
       /*outputSubfields=*/{},
       /*subfieldFilters=*/{},
-      /*indexColumns=*/{},
       /*dataColumns=*/nullptr,
       /*partitionKeys=*/{},
       /*infoColumns=*/{},
@@ -1205,11 +957,10 @@ TEST_F(HiveConnectorTest, extractionScanSpecSizeKeepsBothChildren) {
   // (extraction is post-read).
   auto hiveType = MAP(VARCHAR(), BIGINT());
   auto rowType = ROW({{"col", hiveType}});
-  auto scanSpec = connector::makeScanSpec(
+  auto scanSpec = connector::FileDataSource::makeScanSpec(
       rowType,
       /*outputSubfields=*/{},
       /*subfieldFilters=*/{},
-      /*indexColumns=*/{},
       /*dataColumns=*/nullptr,
       /*partitionKeys=*/{},
       /*infoColumns=*/{},
@@ -1237,11 +988,10 @@ TEST_F(HiveConnectorTest, extractionScanSpecStructFieldPruning) {
   // Extraction with StructField should prune unneeded fields.
   auto hiveType = ROW({{"x", INTEGER()}, {"y", DOUBLE()}, {"z", VARCHAR()}});
   auto rowType = ROW({{"col", hiveType}});
-  auto scanSpec = connector::makeScanSpec(
+  auto scanSpec = connector::FileDataSource::makeScanSpec(
       rowType,
       /*outputSubfields=*/{},
       /*subfieldFilters=*/{},
-      /*indexColumns=*/{},
       /*dataColumns=*/nullptr,
       /*partitionKeys=*/{},
       /*infoColumns=*/{},
@@ -1306,11 +1056,10 @@ TEST_F(HiveConnectorTest, extractionScanSpecMapKeyFilterString) {
   // type-preserving.
   auto hiveType = MAP(VARCHAR(), BIGINT());
   auto rowType = ROW({{"col", hiveType}});
-  auto scanSpec = connector::makeScanSpec(
+  auto scanSpec = connector::FileDataSource::makeScanSpec(
       rowType,
       /*outputSubfields=*/{},
       /*subfieldFilters=*/{},
-      /*indexColumns=*/{},
       /*dataColumns=*/nullptr,
       /*partitionKeys=*/{},
       /*infoColumns=*/{},
@@ -1347,11 +1096,10 @@ TEST_F(HiveConnectorTest, extractionScanSpecMapKeyFilterInt) {
   // ScanSpec.
   auto hiveType = MAP(BIGINT(), VARCHAR());
   auto rowType = ROW({{"col", hiveType}});
-  auto scanSpec = connector::makeScanSpec(
+  auto scanSpec = connector::FileDataSource::makeScanSpec(
       rowType,
       /*outputSubfields=*/{},
       /*subfieldFilters=*/{},
-      /*indexColumns=*/{},
       /*dataColumns=*/nullptr,
       /*partitionKeys=*/{},
       /*infoColumns=*/{},
@@ -1389,11 +1137,10 @@ TEST_F(HiveConnectorTest, extractionScanSpecMapKeyFilterThenMapKeys) {
   // configure kKeys extraction on the remaining chain.
   auto hiveType = MAP(VARCHAR(), BIGINT());
   auto rowType = ROW({{"col", hiveType}});
-  auto scanSpec = connector::makeScanSpec(
+  auto scanSpec = connector::FileDataSource::makeScanSpec(
       rowType,
       /*outputSubfields=*/{},
       /*subfieldFilters=*/{},
-      /*indexColumns=*/{},
       /*dataColumns=*/nullptr,
       /*partitionKeys=*/{},
       /*infoColumns=*/{},

@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "velox/core/Expressions.h"
+#include "velox/common/serialization/DeserializationRegistry.h"
 
 #include <folly/hash/Hash.h>
 
@@ -62,17 +63,15 @@ folly::dynamic ITypedExpr::serializeBase(std::string_view name) const {
 
 // static
 void ITypedExpr::registerSerDe() {
-  auto& registry = DeserializationWithContextRegistryForSharedPtr();
-
-  registry.Register("CallTypedExpr", core::CallTypedExpr::create);
-  registry.Register("CastTypedExpr", core::CastTypedExpr::create);
-  registry.Register("ConcatTypedExpr", core::ConcatTypedExpr::create);
-  registry.Register("ConstantTypedExpr", core::ConstantTypedExpr::create);
-  registry.Register("DereferenceTypedExpr", core::DereferenceTypedExpr::create);
-  registry.Register("FieldAccessTypedExpr", core::FieldAccessTypedExpr::create);
-  registry.Register("InputTypedExpr", core::InputTypedExpr::create);
-  registry.Register("LambdaTypedExpr", core::LambdaTypedExpr::create);
-  registry.Register("NullIfTypedExpr", core::NullIfTypedExpr::create);
+  registerDeserializerWithContext<CallTypedExpr>();
+  registerDeserializerWithContext<CastTypedExpr>();
+  registerDeserializerWithContext<ConcatTypedExpr>();
+  registerDeserializerWithContext<ConstantTypedExpr>();
+  registerDeserializerWithContext<DereferenceTypedExpr>();
+  registerDeserializerWithContext<FieldAccessTypedExpr>();
+  registerDeserializerWithContext<InputTypedExpr>();
+  registerDeserializerWithContext<LambdaTypedExpr>();
+  registerDeserializerWithContext<NullIfTypedExpr>();
 }
 
 void InputTypedExpr::accept(
@@ -82,7 +81,7 @@ void InputTypedExpr::accept(
 }
 
 folly::dynamic InputTypedExpr::serialize() const {
-  return ITypedExpr::serializeBase("InputTypedExpr");
+  return ITypedExpr::serializeBase(getClassName());
 }
 
 // static
@@ -112,7 +111,7 @@ void ConstantTypedExpr::accept(
 }
 
 folly::dynamic ConstantTypedExpr::serialize() const {
-  auto obj = ITypedExpr::serializeBase("ConstantTypedExpr");
+  auto obj = ITypedExpr::serializeBase(getClassName());
   if (valueVector_) {
     std::ostringstream out;
     saveVector(*valueVector_, out);
@@ -429,7 +428,7 @@ uint64_t hashImpl(const TypePtr& type, const Variant& value) {
 
 size_t ConstantTypedExpr::localHash() const {
   static const size_t kBaseHash =
-      folly::hasher<std::string_view>()("ConstantTypedExpr");
+      folly::hasher<std::string_view>()(getClassName());
 
   uint64_t h;
 
@@ -466,7 +465,7 @@ void CallTypedExpr::accept(
 }
 
 folly::dynamic CallTypedExpr::serialize() const {
-  auto obj = ITypedExpr::serializeBase("CallTypedExpr");
+  auto obj = ITypedExpr::serializeBase(getClassName());
   obj["functionName"] = name_;
   return obj;
 }
@@ -546,7 +545,7 @@ void FieldAccessTypedExpr::accept(
 }
 
 folly::dynamic FieldAccessTypedExpr::serialize() const {
-  auto obj = ITypedExpr::serializeBase("FieldAccessTypedExpr");
+  auto obj = ITypedExpr::serializeBase(getClassName());
   obj["fieldName"] = name_;
   return obj;
 }
@@ -576,7 +575,7 @@ void DereferenceTypedExpr::accept(
 }
 
 folly::dynamic DereferenceTypedExpr::serialize() const {
-  auto obj = ITypedExpr::serializeBase("DereferenceTypedExpr");
+  auto obj = ITypedExpr::serializeBase(getClassName());
   obj["fieldIndex"] = index_;
   return obj;
 }
@@ -638,7 +637,7 @@ void ConcatTypedExpr::accept(
 }
 
 folly::dynamic ConcatTypedExpr::serialize() const {
-  return ITypedExpr::serializeBase("ConcatTypedExpr");
+  return ITypedExpr::serializeBase(getClassName());
 }
 
 // static
@@ -668,7 +667,7 @@ void LambdaTypedExpr::accept(
 }
 
 folly::dynamic LambdaTypedExpr::serialize() const {
-  auto obj = ITypedExpr::serializeBase("LambdaTypedExpr");
+  auto obj = ITypedExpr::serializeBase(getClassName());
   obj["signature"] = signature_->serialize();
   obj["body"] = body_->serialize();
   return obj;
@@ -701,7 +700,7 @@ void CastTypedExpr::accept(
 }
 
 folly::dynamic CastTypedExpr::serialize() const {
-  auto obj = ITypedExpr::serializeBase("CastTypedExpr");
+  auto obj = ITypedExpr::serializeBase(getClassName());
   obj["isTryCast"] = isTryCast_;
   return obj;
 }
@@ -731,7 +730,7 @@ TypedExprPtr NullIfTypedExpr::rewriteInputNames(
 
 size_t NullIfTypedExpr::localHash() const {
   static const size_t kBaseHash =
-      folly::hasher<std::string_view>()("NullIfTypedExpr");
+      folly::hasher<std::string_view>()(getClassName());
   return bits::hashMix(kBaseHash, commonType_->hashKind());
 }
 
@@ -741,9 +740,7 @@ bool NullIfTypedExpr::operator==(const ITypedExpr& other) const {
     return false;
   }
   return *type() == *otherNullIf->type() &&
-      *commonType_ == *otherNullIf->commonType_ &&
-      *inputs()[0] == *otherNullIf->inputs()[0] &&
-      *inputs()[1] == *otherNullIf->inputs()[1];
+      *commonType_ == *otherNullIf->commonType_ && equalInputs(*otherNullIf);
 }
 
 std::string NullIfTypedExpr::toString() const {
@@ -766,7 +763,7 @@ void NullIfTypedExpr::accept(
 }
 
 folly::dynamic NullIfTypedExpr::serialize() const {
-  auto obj = ITypedExpr::serializeBase("NullIfTypedExpr");
+  auto obj = ITypedExpr::serializeBase(getClassName());
   obj["commonType"] = commonType_->serialize();
   return obj;
 }

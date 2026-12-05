@@ -1392,14 +1392,26 @@ void exportRows(
   }
 }
 
+// Returns true if the offsets of the first 'numRows' rows of 'vec' can be
+// exported as they are, along with all its 'numElements' elements: the rows are
+// back to back from 0 to 'numElements', and null rows are empty. The offsets
+// and sizes of null rows, and elements that no non-null row covers, are
+// undefined. 'nulls' are the nulls to export, see nullsToExport().
 template <typename Vector>
-bool isCompact(const Vector& vec) {
-  for (vector_size_t i = 1; i < vec.size(); ++i) {
-    if (vec.offsetAt(i - 1) + vec.sizeAt(i - 1) != vec.offsetAt(i)) {
+bool isCompact(
+    const Vector& vec,
+    vector_size_t numRows,
+    vector_size_t numElements,
+    const uint64_t* nulls) {
+  int64_t end = 0;
+  for (vector_size_t i = 0; i < numRows; ++i) {
+    const auto size = vec.sizeAt(i);
+    if (vec.offsetAt(i) != end || (size != 0 && isNull(nulls, i))) {
       return false;
     }
+    end += size;
   }
-  return true;
+  return end == numElements;
 }
 
 template <typename Vector>
@@ -1417,7 +1429,9 @@ void exportOffsets(
       checkedPlus<size_t>(out.length, 1), pool);
   auto rawOffsets = offsets->asMutable<vector_size_t>();
 
-  if (!rows.changed() && isCompact(vec)) {
+  // 'childRows' still selects every element, so its count is their number.
+  if (!rows.changed() &&
+      isCompact(vec, rows.count(), childRows.count(), nulls)) {
     vector_size_t rowCount = rows.count();
     memcpy(rawOffsets, vec.rawOffsets(), sizeof(vector_size_t) * rowCount);
     rawOffsets[rowCount] = rowCount == 0
@@ -1638,6 +1652,10 @@ void exportConstantValue(
         }
       }
 
+      // The value lives inside the constant vector, which the exported array
+      // does not hold, so the array gets its own copy.
+      auto values = AlignedBuffer::allocate<char>(bufferSize, pool);
+      std::memcpy(values->asMutable<char>(), vec.valuesAsVoid(), bufferSize);
       valuesVector = VELOX_DYNAMIC_SCALAR_TYPE_DISPATCH(
           createFlatVector,
           vec.typeKind(),
@@ -1645,7 +1663,7 @@ void exportConstantValue(
           vec.type(),
           vec.nulls(),
           1,
-          wrapInBufferViewAsViewer(vec.valuesAsVoid(), bufferSize),
+          std::move(values),
           vec.mayHaveNulls() ? 1 : 0,
           std::move(stringBuffers));
     }
@@ -2146,64 +2164,51 @@ TypePtr importFromArrow(const ArrowSchema& arrowSchema) {
   // For dictionaries, format encodes the index type, while the dictionary value
   // is encoded in the dictionary member, as per
   // https://arrow.apache.org/docs/format/CDataInterface.html#dictionary-encoded-arrays.
-
-  const char* format = arrowSchema.dictionary ? arrowSchema.dictionary->format
-                                              : arrowSchema.format;
-  ArrowSchema schema =
-      arrowSchema.dictionary ? *arrowSchema.dictionary : arrowSchema;
-  return importFromArrowImpl(format, schema);
+  // The dictionary values may be dictionary encoded too.
+  if (arrowSchema.dictionary) {
+    return importFromArrow(*arrowSchema.dictionary);
+  }
+  return importFromArrowImpl(arrowSchema.format, arrowSchema);
 }
 
 namespace {
 
 enum class TimeUnit { kSecond, kMilli, kMicro, kNano };
 
-TimeUnit getTimeUnit(const ArrowSchema& arrowSchema) {
-  const char* format = arrowSchema.dictionary ? arrowSchema.dictionary->format
-                                              : arrowSchema.format;
+// Returns the unit of a time ("tt") or timestamp ("ts") format. 'kind' is the
+// second character of the format.
+template <typename T>
+T getUnit(const ArrowSchema& arrowSchema, char kind) {
+  const char* format = arrowSchema.format;
   VELOX_USER_CHECK_NOT_NULL(format);
   VELOX_USER_CHECK_GE(
       strlen(format),
       3,
-      "The arrow format string of time should contain 'tt' and unit char.");
+      "The arrow format string should contain 't{}' and unit char.",
+      kind);
   VELOX_USER_CHECK_EQ(format[0], 't', "The first character should be 't'.");
-  VELOX_USER_CHECK_EQ(format[1], 't', "The second character should be 't'.");
+  VELOX_USER_CHECK_EQ(
+      format[1], kind, "The second character should be '{}'.", kind);
   switch (format[2]) {
     case 's':
-      return TimeUnit::kSecond;
+      return T::kSecond;
     case 'm':
-      return TimeUnit::kMilli;
+      return T::kMilli;
     case 'u':
-      return TimeUnit::kMicro;
+      return T::kMicro;
     case 'n':
-      return TimeUnit::kNano;
+      return T::kNano;
     default:
       VELOX_UNREACHABLE();
   }
 }
 
+TimeUnit getTimeUnit(const ArrowSchema& arrowSchema) {
+  return getUnit<TimeUnit>(arrowSchema, 't');
+}
+
 TimestampUnit getTimestampUnit(const ArrowSchema& arrowSchema) {
-  const char* format = arrowSchema.dictionary ? arrowSchema.dictionary->format
-                                              : arrowSchema.format;
-  VELOX_USER_CHECK_NOT_NULL(format);
-  VELOX_USER_CHECK_GE(
-      strlen(format),
-      3,
-      "The arrow format string of timestamp should contain 'ts' and unit char.");
-  VELOX_USER_CHECK_EQ(format[0], 't', "The first character should be 't'.");
-  VELOX_USER_CHECK_EQ(format[1], 's', "The second character should be 's'.");
-  switch (format[2]) {
-    case 's':
-      return TimestampUnit::kSecond;
-    case 'm':
-      return TimestampUnit::kMilli;
-    case 'u':
-      return TimestampUnit::kMicro;
-    case 'n':
-      return TimestampUnit::kNano;
-    default:
-      VELOX_UNREACHABLE();
-  }
+  return getUnit<TimestampUnit>(arrowSchema, 's');
 }
 
 VectorPtr importFromArrowImpl(
@@ -2328,7 +2333,6 @@ VectorPtr createDictionaryVector(
       "Only int32 indices are supported for arrow conversion");
   auto indices = wrapInBufferView(
       arrowArray.buffers[1], arrowArray.length * sizeof(vector_size_t));
-  auto type = importFromArrow(*arrowSchema.dictionary);
   auto wrapped = importFromArrowImpl(
       *arrowSchema.dictionary, *arrowArray.dictionary, pool, isViewer);
   return BaseVector::wrapInDictionary(
@@ -2915,8 +2919,11 @@ VectorPtr importFromArrowImpl(
         arrowArray.n_buffers,
         2,
         "Primitive types expect two buffers as input.");
+    // BOOLEAN values are a bitmap, one bit per row.
     auto values = wrapInBufferView(
-        arrowArray.buffers[1], arrowArray.length * type->cppSizeInBytes());
+        arrowArray.buffers[1],
+        type->isBoolean() ? bits::nbytes(arrowArray.length)
+                          : arrowArray.length * type->cppSizeInBytes());
 
     return VELOX_DYNAMIC_SCALAR_TYPE_DISPATCH(
         createFlatVector,
@@ -2966,20 +2973,20 @@ VectorPtr importFromArrowImpl(
           delete toDelete;
         }
       });
-  VectorPtr imported = importFromArrowImpl(
-      arrowSchema,
-      arrowArray,
+  // The releasers own the structures from here on, also if the import fails,
+  // so mark the inputs released before importing from the copies.
+  arrowSchema.release = nullptr;
+  arrowArray.release = nullptr;
+
+  return importFromArrowImpl(
+      *schemaReleaser,
+      *arrayReleaser,
       pool,
       /*isViewer=*/false,
       [&schemaReleaser, &arrayReleaser](const void* buffer, size_t length) {
         return wrapInBufferViewAsOwner(
             buffer, length, schemaReleaser, arrayReleaser);
       });
-
-  arrowSchema.release = nullptr;
-  arrowArray.release = nullptr;
-
-  return imported;
 }
 
 } // namespace

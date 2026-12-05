@@ -18,6 +18,7 @@
 #include "folly/container/F14Map.h"
 #include "folly/container/F14Set.h"
 #include "velox/dwio/nimble/common/Buffer.h"
+#include "velox/dwio/nimble/common/HybridFlatMap.h"
 #include "velox/dwio/nimble/common/MetricsLogger.h"
 #include "velox/dwio/nimble/common/NimbleConfig.h"
 #include "velox/dwio/nimble/common/SharedDictionaryConfig.h"
@@ -58,8 +59,13 @@ struct WriterOptions {
         .blockBitPackingBlockSize = blockBitPackingBlockSize,
         .fixedBitWidthUseExactBits = fixedBitWidthUseExactBits,
         .sortDictionaryAlphabet = sortDictionaryAlphabet,
+        .fixedBitWidthTypedLanes = fixedBitWidthTypedLanes,
+        .fixedBitWidthTypedLanesMinValues = fixedBitWidthTypedLanesMinValues,
+        .fixedBitWidthTypedLanesOpenzlLevel =
+            fixedBitWidthTypedLanesOpenzlLevel,
         .subIntSplitDeltaPreTransform =
             FLAGS_nimble_subintsplit_delta_pretransform,
+        .reversedMinDescendingRatio = reversedMinDescendingRatio,
         .sharedDictionaryAlphabet = {},
         .fsstCompressionTargetRatio = fsstCompressionTargetRatio};
   }
@@ -169,8 +175,10 @@ struct WriterOptions {
   /// read can load a stripe's keys together with its data, and ignores the
   /// maxRowsPerKeyChunk of clusterIndexConfig. Readers that predate kStripe
   /// read the stripes of its files, but fail to open the cluster index.
-  /// kStripe requires clusterIndexConfig, and a cluster index implementation
-  /// built on ClusterIndexWriterBase.
+  /// kStripe requires clusterIndexConfig, and a cluster index whose factory
+  /// supports it. Such an index can store more data of each stripe in more
+  /// index streams after the key stream: see
+  /// ClusterIndexFactory::numIndexStreams().
   /// EXPERIMENTAL: Cluster index is not production-ready. Do not enable for
   /// production tables without consulting the Nimble team (oncall: dwios).
   index::KeyStreamLayout clusterIndexKeyStreamLayout{
@@ -252,6 +260,33 @@ struct WriterOptions {
   /// using dictionary maps.
   folly::F14FastSet<std::string> deduplicatedMapColumns{};
 
+  /// Columns whose arrays are written as sliding window arrays: each row is a
+  /// window over one shared elements stream, so a row that slides the
+  /// previous row stores only its new elements. Suits sliding-window event
+  /// features. Supports arrays of fixed-width scalars. A column must not also
+  /// be in dictionaryArrayColumns.
+  /// NOTE: For each column, ALL the arrays inside this column are written as
+  /// sliding window arrays.
+  /// EXPERIMENTAL: Not production-ready. Readers built before this schema kind
+  /// cannot read the files it writes. Do not enable for production tables
+  /// without consulting the Nimble team (oncall: dwios).
+  folly::F14FastSet<std::string> slidingWindowArrayColumns{};
+
+  /// Top-level MAP columns written as Hybrid FlatMaps, each grouping its keys
+  /// as its HybridFlatMap says. Each grouping lists its groups in ascending
+  /// group ID order, ending with Default, which may be the only group and then
+  /// holds every key. A stripe stores one key-major batch of each such column,
+  /// so a stripe must hold the rows of one write. Without a
+  /// bufferPolicyFactory, call flush() after each write(). With one, each
+  /// BufferRange it emits must hold one input. StripeRawSizeBufferPolicy can
+  /// put several inputs in one range.
+  /// Top-level null rows are rejected unless ignoreTopLevelNulls is set. A
+  /// column listed here cannot also be in flatMapColumns or be targeted by a
+  /// shared dictionary. dictionaryArrayColumns, slidingWindowArrayColumns and
+  /// deduplicatedMapColumns apply to the arrays and maps in its values.
+  /// Experimental: Hybrid FlatMap files are not production-ready yet.
+  folly::F14FastMap<std::string, HybridFlatMap> hybridFlatMapColumns{};
+
   /// The metric logger would come populated with access descriptor information,
   /// application generated query id or specific sampling configs.
   std::shared_ptr<MetricsLogger> metricsLogger{};
@@ -273,20 +308,12 @@ struct WriterOptions {
   /// encodings, based on history data.
   std::optional<EncodingLayoutTree> encodingLayoutTree{};
 
-  /// Velox subfield paths whose stored VARCHAR value streams prefer FSST.
-  /// Paths identify fields in the input schema and are resolved to the matching
-  /// stored data streams during construction; nested ROW fields use '.', while
-  /// ARRAY elements and MAP values use '[*]'. Targeting a cluster-index key is
-  /// rejected; non-key paths are resolved against the stored schema. A chunk
-  /// that misses FSST's compression target safely falls back to Trivial. FSST
-  /// and its fallback use the writer's normal encoding compression policy.
-  /// Targeting the same value stream with shared dictionary encoding is
-  /// rejected. Field names containing Velox subfield separators such as '.'
-  /// are not addressable as literal names through this interface.
-  std::vector<std::string> fsstEncodingSubfields{};
-
-  /// INTEGER, BIGINT, REAL and DOUBLE value streams pinned to SubIntSplit.
-  /// Paths use the same syntax as fsstEncodingSubfields. Cluster-index keys,
+  /// Velox subfield paths whose INTEGER, BIGINT, REAL and DOUBLE value streams
+  /// are pinned to SubIntSplit. Paths identify fields in the input schema and
+  /// are resolved to the matching stored data streams during construction;
+  /// nested ROW fields use '.', while ARRAY elements and MAP values use '[*]'.
+  /// Field names containing Velox subfield separators such as '.' are not
+  /// addressable as literal names through this interface. Cluster-index keys,
   /// duplicate targets and shared dictionary collisions are rejected.
   /// Explicit encodingLayoutTree entries take precedence.
   std::vector<std::string> subIntSplitEncodingSubfields{};
@@ -309,6 +336,8 @@ struct WriterOptions {
 
   /// When true, FOR-family payloads use the exact required bit width. When
   /// false, FixedBitWidth and PFOR round to byte or bucket boundaries.
+  /// FixedBitWidth chunks that take typed lanes (see fixedBitWidthTypedLanes)
+  /// use the byte-rounded width either way.
   bool fixedBitWidthUseExactBits{false};
 
   /// When true, integer dictionary alphabets are sorted by value. See
@@ -317,9 +346,32 @@ struct WriterOptions {
   /// without consulting the Nimble team (oncall: dwios).
   bool sortDictionaryAlphabet{false};
 
+  /// Stores eligible FixedBitWidth chunks as typed lanes (see
+  /// Encoding::Options::fixedBitWidthTypedLanes). Applies to every chunk the
+  /// writer encodes as FixedBitWidth: freshly selected, replayed from
+  /// encodingLayoutTree or the selection cache, and nested. Off by default.
+  bool fixedBitWidthTypedLanes{false};
+
+  /// Minimum number of values in a chunk for fixedBitWidthTypedLanes.
+  uint64_t fixedBitWidthTypedLanesMinValues{256};
+
+  /// MetaInternal compression level for FixedBitWidth chunks that take typed
+  /// lanes (see Encoding::Options::fixedBitWidthTypedLanesOpenzlLevel). Like
+  /// the typed lanes, it reaches every chunk the writer encodes through
+  /// buildEncodingOptions(), whatever encodingSelectionPolicyCreator was built
+  /// from: fresh, replayed, shared-dictionary and nested chunks alike. It must
+  /// be in [1, 9] and requires compressionOptions.compressionType to be
+  /// MetaInternal; the writer rejects anything else. Unset by default.
+  std::optional<int32_t> fixedBitWidthTypedLanesOpenzlLevel{};
+
   /// FSST is kept only when its final encoded size is at most this fraction of
   /// the original string bytes.
   double fsstCompressionTargetRatio{0.6};
+
+  /// Reversed estimates a stream only when its values descend between adjacent
+  /// rows more than this many times as often as they ascend. See
+  /// Encoding::Options::reversedMinDescendingRatio.
+  double reversedMinDescendingRatio{1.0};
 
   /// Maximum number of scratch vector buffers retained by each per-encode-task
   /// scratch pool. 0 disables scratch vector buffer caching. Disabled by

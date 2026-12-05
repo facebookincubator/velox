@@ -22,6 +22,9 @@
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+#include "velox/exec/tests/utils/QueryAssertions.h"
+#include "velox/exec/tests/utils/TaskMonitor.h"
+#include "velox/vector/FlatMapVector.h"
 
 #include "folly/synchronization/EventCount.h"
 
@@ -34,18 +37,15 @@ class MergeJoinTest : public HiveConnectorTestBase {
  protected:
   using OperatorTestBase::assertQuery;
 
-  CursorParameters makeCursorParameters(
-      const std::shared_ptr<const core::PlanNode>& planNode,
+  // Returns a builder that runs 'planNode' with the specified output batch
+  // size.
+  AssertQueryBuilder queryBuilder(
+      const core::PlanNodePtr& planNode,
       uint32_t preferredOutputBatchSize) {
-    auto queryCtx = core::QueryCtx::create(executor_.get());
-
-    CursorParameters params;
-    params.planNode = planNode;
-    params.queryCtx = queryCtx;
-    params.queryCtx->testingOverrideConfigUnsafe(
-        {{core::QueryConfig::kPreferredOutputBatchRows,
-          std::to_string(preferredOutputBatchSize)}});
-    return params;
+    AssertQueryBuilder builder(planNode, duckDbQueryRunner_);
+    builder.config(
+        core::QueryConfig::kPreferredOutputBatchRows, preferredOutputBatchSize);
+    return builder;
   }
 
   std::vector<RowVectorPtr> generateInput(const std::vector<VectorPtr>& keys) {
@@ -211,14 +211,13 @@ class MergeJoinTest : public HiveConnectorTestBase {
       const std::function<std::vector<RowVectorPtr>(
           const std::vector<RowVectorPtr>&)>& inputTransform) {
     // Test INNER join.
-    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    PlanBuilder builder;
     core::PlanNodePtr mergeJoinNode;
-    auto plan = PlanBuilder(planNodeIdGenerator)
-                    .values(inputTransform(leftInput))
+    auto plan = builder.values(inputTransform(leftInput))
                     .mergeJoin(
                         {"c0"},
                         {"u_c0"},
-                        PlanBuilder(planNodeIdGenerator)
+                        builder.newPlan()
                             .values(inputTransform(rightInput))
                             .project(
                                 {"c1 AS u_c1",
@@ -234,28 +233,26 @@ class MergeJoinTest : public HiveConnectorTestBase {
     ASSERT_TRUE(mergeJoinNode->supportsBarrier());
 
     // Use very small output batch size.
-    assertQuery(
-        makeCursorParameters(plan, 16),
+    queryBuilder(plan, 16).assertResults(
         "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM t, u WHERE t.c0 = u.c0");
 
     // Use regular output batch size.
-    assertQuery(
-        makeCursorParameters(plan, 1024),
-        "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM t, u WHERE t.c0 = u.c0");
+    queryBuilder(plan, 1024)
+        .assertResults(
+            "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM t, u WHERE t.c0 = u.c0");
 
     // Use very large output batch size.
-    assertQuery(
-        makeCursorParameters(plan, 10'000),
-        "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM t, u WHERE t.c0 = u.c0");
+    queryBuilder(plan, 10'000)
+        .assertResults(
+            "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM t, u WHERE t.c0 = u.c0");
 
     // Test LEFT join.
-    planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-    auto leftPlan = PlanBuilder(planNodeIdGenerator)
-                        .values(inputTransform(leftInput))
+    builder = PlanBuilder();
+    auto leftPlan = builder.values(inputTransform(leftInput))
                         .mergeJoin(
                             {"c0"},
                             {"u_c0"},
-                            PlanBuilder(planNodeIdGenerator)
+                            builder.newPlan()
                                 .values(inputTransform(rightInput))
                                 .project(
                                     {"c1 as u_c1",
@@ -269,28 +266,27 @@ class MergeJoinTest : public HiveConnectorTestBase {
                         .planNode();
 
     // Use very small output batch size.
-    assertQuery(
-        makeCursorParameters(leftPlan, 16),
-        "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM t LEFT JOIN u ON t.c0 = u.c0");
+    queryBuilder(leftPlan, 16)
+        .assertResults(
+            "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM t LEFT JOIN u ON t.c0 = u.c0");
 
     // Use regular output batch size.
-    assertQuery(
-        makeCursorParameters(leftPlan, 1024),
-        "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM t LEFT JOIN u ON t.c0 = u.c0");
+    queryBuilder(leftPlan, 1024)
+        .assertResults(
+            "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM t LEFT JOIN u ON t.c0 = u.c0");
 
     // Use very large output batch size.
-    assertQuery(
-        makeCursorParameters(leftPlan, 10'000),
-        "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM t LEFT JOIN u ON t.c0 = u.c0");
+    queryBuilder(leftPlan, 10'000)
+        .assertResults(
+            "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM t LEFT JOIN u ON t.c0 = u.c0");
 
     // Test RIGHT join.
-    planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-    auto rightPlan = PlanBuilder(planNodeIdGenerator)
-                         .values(inputTransform(rightInput))
+    builder = PlanBuilder();
+    auto rightPlan = builder.values(inputTransform(rightInput))
                          .mergeJoin(
                              {"c0"},
                              {"u_c0"},
-                             PlanBuilder(planNodeIdGenerator)
+                             builder.newPlan()
                                  .values(inputTransform(leftInput))
                                  .project(
                                      {"c1 as u_c1",
@@ -304,32 +300,31 @@ class MergeJoinTest : public HiveConnectorTestBase {
                          .planNode();
 
     // Use very small output batch size.
-    assertQuery(
-        makeCursorParameters(rightPlan, 16),
-        "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM u RIGHT JOIN t ON t.c0 = u.c0");
+    queryBuilder(rightPlan, 16)
+        .assertResults(
+            "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM u RIGHT JOIN t ON t.c0 = u.c0");
 
     // Use regular output batch size.
-    assertQuery(
-        makeCursorParameters(rightPlan, 1024),
-        "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM u RIGHT JOIN t ON t.c0 = u.c0");
+    queryBuilder(rightPlan, 1024)
+        .assertResults(
+            "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM u RIGHT JOIN t ON t.c0 = u.c0");
 
     // Use very large output batch size.
-    assertQuery(
-        makeCursorParameters(rightPlan, 10'000),
-        "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM u RIGHT JOIN t ON t.c0 = u.c0");
+    queryBuilder(rightPlan, 10'000)
+        .assertResults(
+            "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM u RIGHT JOIN t ON t.c0 = u.c0");
 
     // Test right join and left join with same result.
     auto expectedResult = AssertQueryBuilder(leftPlan).copyResults(pool_.get());
     AssertQueryBuilder(rightPlan).assertResults(expectedResult);
 
     // Test FULL join.
-    planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-    auto fullPlan = PlanBuilder(planNodeIdGenerator)
-                        .values(inputTransform(rightInput))
+    builder = PlanBuilder();
+    auto fullPlan = builder.values(inputTransform(rightInput))
                         .mergeJoin(
                             {"c0"},
                             {"u_c0"},
-                            PlanBuilder(planNodeIdGenerator)
+                            builder.newPlan()
                                 .values(inputTransform(leftInput))
                                 .project(
                                     {"c1 as u_c1",
@@ -343,19 +338,19 @@ class MergeJoinTest : public HiveConnectorTestBase {
                         .planNode();
 
     // Use very small output batch size.
-    assertQuery(
-        makeCursorParameters(fullPlan, 16),
-        "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM u FULL OUTER JOIN t ON t.c0 = u.c0");
+    queryBuilder(fullPlan, 16)
+        .assertResults(
+            "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM u FULL OUTER JOIN t ON t.c0 = u.c0");
 
     // Use regular output batch size.
-    assertQuery(
-        makeCursorParameters(fullPlan, 1024),
-        "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM u FULL OUTER JOIN t ON t.c0 = u.c0");
+    queryBuilder(fullPlan, 1024)
+        .assertResults(
+            "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM u FULL OUTER JOIN t ON t.c0 = u.c0");
 
     // Use very large output batch size.
-    assertQuery(
-        makeCursorParameters(fullPlan, 10'000),
-        "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM u FULL OUTER JOIN t ON t.c0 = u.c0");
+    queryBuilder(fullPlan, 10'000)
+        .assertResults(
+            "SELECT t.c0, t.c1, u.c1, t.c2, u.c2, t.c3, u.c3 FROM u FULL OUTER JOIN t ON t.c0 = u.c0");
   }
 
   void testJoin(
@@ -390,10 +385,10 @@ class MergeJoinTest : public HiveConnectorTestBase {
     };
 
     for (auto joinType : joinTypes) {
-      auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+      PlanBuilder builder;
       core::PlanNodeId leftScanId;
       core::PlanNodeId rightScanId;
-      auto op = PlanBuilder(planNodeIdGenerator)
+      auto op = builder
                     .tableScan(
                         ROW({"c0", "c1", "c2", "c3"},
                             {VARCHAR(), VARCHAR(), VARCHAR(), VARCHAR()}))
@@ -401,7 +396,7 @@ class MergeJoinTest : public HiveConnectorTestBase {
                     .mergeJoin(
                         {"c0", "c1"},
                         {"rc0", "rc1"},
-                        PlanBuilder(planNodeIdGenerator)
+                        builder.newPlan()
                             .tableScan(
                                 ROW({"rc0", "rc1", "rc2"},
                                     {VARCHAR(), VARCHAR(), VARCHAR()}))
@@ -423,10 +418,10 @@ class MergeJoinTest : public HiveConnectorTestBase {
 
     {
       // anti join
-      auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+      PlanBuilder builder;
       core::PlanNodeId leftScanId;
       core::PlanNodeId rightScanId;
-      auto op = PlanBuilder(planNodeIdGenerator)
+      auto op = builder
                     .tableScan(
                         ROW({"c0", "c1", "c2", "c3"},
                             {VARCHAR(), VARCHAR(), VARCHAR(), VARCHAR()}))
@@ -434,7 +429,7 @@ class MergeJoinTest : public HiveConnectorTestBase {
                     .mergeJoin(
                         {"c0", "c1"},
                         {"rc0", "rc1"},
-                        PlanBuilder(planNodeIdGenerator)
+                        builder.newPlan()
                             .tableScan(
                                 ROW({"rc0", "rc1", "rc2"},
                                     {VARCHAR(), VARCHAR(), VARCHAR()}))
@@ -522,23 +517,19 @@ TEST_F(MergeJoinTest, aggregationOverJoin) {
       makeNamedRowVector("t_c0", makeFlatVector<int32_t>({1, 2, 3, 4, 5}));
   auto right = makeNamedRowVector("u_c0", makeFlatVector<int32_t>({2, 4, 6}));
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"t_c0"},
-              {"u_c0"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "",
-              {"t_c0", "u_c0"},
-              core::JoinType::kInner)
-          .singleAggregation({}, {"count(1)"})
-          .planNode();
+  PlanBuilder builder;
+  auto plan = builder.values({left})
+                  .mergeJoin(
+                      {"t_c0"},
+                      {"u_c0"},
+                      builder.newPlan().values({right}).planNode(),
+                      "",
+                      {"t_c0", "u_c0"},
+                      core::JoinType::kInner)
+                  .singleAggregation({}, {"count(1)"})
+                  .planNode();
 
-  auto result = readSingleValue(plan);
-  ASSERT_FALSE(result.isNull());
-  ASSERT_EQ(2, result.value<int64_t>());
+  AssertQueryBuilder(plan).assertSingleResult(int64_t{2});
 }
 
 TEST_F(MergeJoinTest, nonFirstJoinKeys) {
@@ -555,18 +546,16 @@ TEST_F(MergeJoinTest, nonFirstJoinKeys) {
           makeFlatVector<int32_t>({2, 4, 6}),
       });
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"t_key"},
-              {"u_key"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "",
-              {"t_key", "t_data", "u_data"},
-              core::JoinType::kInner)
-          .planNode();
+  PlanBuilder builder;
+  auto plan = builder.values({left})
+                  .mergeJoin(
+                      {"t_key"},
+                      {"u_key"},
+                      builder.newPlan().values({right}).planNode(),
+                      "",
+                      {"t_key", "t_data", "u_data"},
+                      core::JoinType::kInner)
+                  .planNode();
 
   assertQuery(plan, "VALUES (2, 40, 23), (4, 20, 22)");
 }
@@ -597,13 +586,12 @@ TEST_F(MergeJoinTest, innerJoinFilter) {
   createDuckDbTable("u", {right});
 
   auto plan = [&](const std::string& filter) {
-    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-    return PlanBuilder(planNodeIdGenerator)
-        .values({left})
+    PlanBuilder builder;
+    return builder.values({left})
         .mergeJoin(
             {"t_c0"},
             {"u_c0"},
-            PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
+            builder.newPlan().values({right}).planNode(),
             filter,
             {"t_c0", "u_c0", "u_c1"},
             core::JoinType::kInner)
@@ -638,9 +626,9 @@ TEST_F(MergeJoinTest, innerJoinFilter) {
       "SELECT t_c0, u_c0, u_c1 FROM t, u WHERE t_c0 = u_c0 AND (t_c1 + u_c0) % 2 = 0");
 
   // Very small output batch size.
-  assertQuery(
-      makeCursorParameters(plan("(t_c1 + u_c1) % 2 = 0"), 16),
-      "SELECT t_c0, u_c0, u_c1 FROM t, u WHERE t_c0 = u_c0 AND (t_c1 + u_c1) % 2 = 0");
+  queryBuilder(plan("(t_c1 + u_c1) % 2 = 0"), 16)
+      .assertResults(
+          "SELECT t_c0, u_c0, u_c1 FROM t, u WHERE t_c0 = u_c0 AND (t_c1 + u_c1) % 2 = 0");
 }
 
 TEST_F(MergeJoinTest, leftAndRightJoinFilter) {
@@ -662,14 +650,14 @@ TEST_F(MergeJoinTest, leftAndRightJoinFilter) {
   createDuckDbTable("t", {left});
   createDuckDbTable("u", {right});
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  PlanBuilder builder;
   auto leftPlan = [&](const std::string& filter) {
-    return PlanBuilder(planNodeIdGenerator)
+    return builder.newPlan()
         .values({left})
         .mergeJoin(
             {"t_c0"},
             {"u_c0"},
-            PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
+            builder.newPlan().values({right}).planNode(),
             filter,
             {"t_c0", "t_c1", "u_c1"},
             core::JoinType::kLeft)
@@ -677,12 +665,12 @@ TEST_F(MergeJoinTest, leftAndRightJoinFilter) {
   };
 
   auto rightPlan = [&](const std::string& filter) {
-    return PlanBuilder(planNodeIdGenerator)
+    return builder.newPlan()
         .values({right})
         .mergeJoin(
             {"u_c0"},
             {"t_c0"},
-            PlanBuilder(planNodeIdGenerator).values({left}).planNode(),
+            builder.newPlan().values({left}).planNode(),
             filter,
             {"t_c0", "t_c1", "u_c1"},
             core::JoinType::kRight)
@@ -691,13 +679,13 @@ TEST_F(MergeJoinTest, leftAndRightJoinFilter) {
 
   // Test with different output batch sizes.
   for (auto batchSize : {1, 3, 16}) {
-    assertQuery(
-        makeCursorParameters(leftPlan("(t_c1 + u_c1) % 2 = 0"), batchSize),
-        "SELECT t_c0, t_c1, u_c1 FROM t LEFT JOIN u ON t_c0 = u_c0 AND (t_c1 + u_c1) % 2 = 0");
+    queryBuilder(leftPlan("(t_c1 + u_c1) % 2 = 0"), batchSize)
+        .assertResults(
+            "SELECT t_c0, t_c1, u_c1 FROM t LEFT JOIN u ON t_c0 = u_c0 AND (t_c1 + u_c1) % 2 = 0");
 
-    assertQuery(
-        makeCursorParameters(rightPlan("(t_c1 + u_c1) % 2 = 0"), batchSize),
-        "SELECT t_c0, t_c1, u_c1 FROM u RIGHT JOIN t ON t_c0 = u_c0 AND (t_c1 + u_c1) % 2 = 0");
+    queryBuilder(rightPlan("(t_c1 + u_c1) % 2 = 0"), batchSize)
+        .assertResults(
+            "SELECT t_c0, t_c1, u_c1 FROM u RIGHT JOIN t ON t_c0 = u_c0 AND (t_c1 + u_c1) % 2 = 0");
   }
 
   // A left-side row with multiple matches on the right side.
@@ -725,16 +713,16 @@ TEST_F(MergeJoinTest, leftAndRightJoinFilter) {
           "t_c1 + u_c1 < 3",
           "t_c1 + u_c1 > 100",
           "t_c1 + u_c1 < 100"}) {
-      assertQuery(
-          makeCursorParameters(leftPlan(filter), batchSize),
-          fmt::format(
-              "SELECT t_c0, t_c1, u_c1 FROM t LEFT JOIN u ON t_c0 = u_c0 AND {}",
-              filter));
-      assertQuery(
-          makeCursorParameters(rightPlan(filter), batchSize),
-          fmt::format(
-              "SELECT t_c0, t_c1, u_c1 FROM u RIGHT JOIN t ON t_c0 = u_c0 AND {}",
-              filter));
+      queryBuilder(leftPlan(filter), batchSize)
+          .assertResults(
+              fmt::format(
+                  "SELECT t_c0, t_c1, u_c1 FROM t LEFT JOIN u ON t_c0 = u_c0 AND {}",
+                  filter));
+      queryBuilder(rightPlan(filter), batchSize)
+          .assertResults(
+              fmt::format(
+                  "SELECT t_c0, t_c1, u_c1 FROM u RIGHT JOIN t ON t_c0 = u_c0 AND {}",
+                  filter));
     }
   }
 }
@@ -751,23 +739,22 @@ TEST_F(MergeJoinTest, outerJoinRejectedRowsAtOutputBoundary) {
   createDuckDbTable("u", {right});
 
   for (auto rightJoin : {false, true}) {
-    auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+    PlanBuilder builder;
     auto plan =
-        PlanBuilder(ids)
-            .values({rightJoin ? right : left})
+        builder.values({rightJoin ? right : left})
             .mergeJoin(
                 {rightJoin ? "u_c0" : "t_c0"},
                 {rightJoin ? "t_c0" : "u_c0"},
-                PlanBuilder(ids).values({rightJoin ? left : right}).planNode(),
+                builder.newPlan().values({rightJoin ? left : right}).planNode(),
                 "u_c1 > t_c1 + 10",
                 {"t_c0", "t_c1", "u_c1"},
                 rightJoin ? core::JoinType::kRight : core::JoinType::kLeft)
             .planNode();
     for (auto batchSize : {3, 4}) {
-      assertQuery(
-          makeCursorParameters(plan, batchSize),
-          "SELECT t_c0, t_c1, u_c1 FROM t LEFT JOIN u "
-          "ON t_c0 = u_c0 AND u_c1 > t_c1 + 10");
+      queryBuilder(plan, batchSize)
+          .assertResults(
+              "SELECT t_c0, t_c1, u_c1 FROM t LEFT JOIN u "
+              "ON t_c0 = u_c0 AND u_c1 > t_c1 + 10");
     }
   }
 }
@@ -783,23 +770,22 @@ TEST_F(MergeJoinTest, fullOuterJoinRejectedRowsAtOutputBoundary) {
   createDuckDbTable("t", {left});
   createDuckDbTable("u", {right});
 
-  auto ids = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan = PlanBuilder(ids)
-                  .values({left})
+  PlanBuilder builder;
+  auto plan = builder.values({left})
                   .mergeJoin(
                       {"t_c0"},
                       {"u_c0"},
-                      PlanBuilder(ids).values({right}).planNode(),
+                      builder.newPlan().values({right}).planNode(),
                       "u_c1 > t_c1 + 10",
                       {"t_c0", "t_c1", "u_c0", "u_c1"},
                       core::JoinType::kFull)
                   .planNode();
   for (auto batchSize : {3, 4, 6}) {
     SCOPED_TRACE(fmt::format("batchSize: {}", batchSize));
-    assertQuery(
-        makeCursorParameters(plan, batchSize),
-        "SELECT t_c0, t_c1, u_c0, u_c1 FROM t FULL OUTER JOIN u "
-        "ON t_c0 = u_c0 AND u_c1 > t_c1 + 10");
+    queryBuilder(plan, batchSize)
+        .assertResults(
+            "SELECT t_c0, t_c1, u_c0, u_c1 FROM t FULL OUTER JOIN u "
+            "ON t_c0 = u_c0 AND u_c1 > t_c1 + 10");
   }
 }
 
@@ -825,19 +811,17 @@ TEST_F(MergeJoinTest, rightJoinWithDuplicateMatch) {
   createDuckDbTable("t", {left});
   createDuckDbTable("u", {right});
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  PlanBuilder builder;
 
-  auto rightPlan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"a"},
-              {"c"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "b < d",
-              {"a", "b", "c", "d"},
-              core::JoinType::kRight)
-          .planNode();
+  auto rightPlan = builder.values({left})
+                       .mergeJoin(
+                           {"a"},
+                           {"c"},
+                           builder.newPlan().values({right}).planNode(),
+                           "b < d",
+                           {"a", "b", "c", "d"},
+                           core::JoinType::kRight)
+                       .planNode();
   AssertQueryBuilder(rightPlan, duckDbQueryRunner_)
       .assertResults("SELECT * from t RIGHT JOIN u ON a = c AND b < d");
 }
@@ -862,19 +846,17 @@ TEST_F(MergeJoinTest, rightJoinFilterWithNull) {
   createDuckDbTable("t", {left});
   createDuckDbTable("u", {right});
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  PlanBuilder builder;
 
-  auto rightPlan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"a"},
-              {"c"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "b < d",
-              {"a", "b", "c", "d"},
-              core::JoinType::kRight)
-          .planNode();
+  auto rightPlan = builder.values({left})
+                       .mergeJoin(
+                           {"a"},
+                           {"c"},
+                           builder.newPlan().values({right}).planNode(),
+                           "b < d",
+                           {"a", "b", "c", "d"},
+                           core::JoinType::kRight)
+                       .planNode();
   AssertQueryBuilder(rightPlan, duckDbQueryRunner_)
       .assertResults("SELECT * from t RIGHT JOIN u ON a = c AND b < d");
 }
@@ -897,15 +879,15 @@ TEST_F(MergeJoinTest, fisrtRowsNull) {
   createDuckDbTable("t", {left});
   createDuckDbTable("u", {right});
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  PlanBuilder builder;
 
   auto plan = [&](core::JoinType type) {
-    return PlanBuilder(planNodeIdGenerator)
+    return builder.newPlan()
         .values({left})
         .mergeJoin(
             {"a"},
             {"c"},
-            PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
+            builder.newPlan().values({right}).planNode(),
             "b < d",
             {"a", "b", "c", "d"},
             type)
@@ -931,18 +913,16 @@ TEST_F(MergeJoinTest, numDrivers) {
   auto left = makeNamedRowVector("t_c0", makeFlatVector<int32_t>({1, 2, 3}));
   auto right = makeNamedRowVector("u_c0", makeFlatVector<int32_t>({0, 2, 5}));
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left}, true)
-          .mergeJoin(
-              {"t_c0"},
-              {"u_c0"},
-              PlanBuilder(planNodeIdGenerator).values({right}, true).planNode(),
-              "",
-              {"t_c0", "u_c0"},
-              core::JoinType::kInner)
-          .planNode();
+  PlanBuilder builder;
+  auto plan = builder.values({left}, true)
+                  .mergeJoin(
+                      {"t_c0"},
+                      {"u_c0"},
+                      builder.newPlan().values({right}, true).planNode(),
+                      "",
+                      {"t_c0", "u_c0"},
+                      core::JoinType::kInner)
+                  .planNode();
 
   auto task = AssertQueryBuilder(plan).maxDrivers(5).assertResults(
       {Variant(2), Variant(2)});
@@ -991,10 +971,10 @@ TEST_F(MergeJoinTest, lazyVectors) {
   };
 
   for (auto joinType : joinTypes) {
-    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    PlanBuilder builder;
     core::PlanNodeId leftScanId;
     core::PlanNodeId rightScanId;
-    auto op = PlanBuilder(planNodeIdGenerator)
+    auto op = builder
                   .tableScan(
                       ROW({"c0", "c1", "c2", "c3"},
                           {INTEGER(), BIGINT(), INTEGER(), VARCHAR()}))
@@ -1002,7 +982,7 @@ TEST_F(MergeJoinTest, lazyVectors) {
                   .mergeJoin(
                       {"c0"},
                       {"rc0"},
-                      PlanBuilder(planNodeIdGenerator)
+                      builder.newPlan()
                           .tableScan(ROW({"rc0", "rc1"}, {INTEGER(), BIGINT()}))
                           .capturePlanNodeId(rightScanId)
                           .planNode(),
@@ -1028,18 +1008,16 @@ TEST_F(MergeJoinTest, dictionaryOutput) {
       makeNamedRowVector("t_c0", makeFlatVector<int32_t>({1, 2, 3, 4, 5}));
   auto right = makeNamedRowVector("u_c0", makeFlatVector<int32_t>({2, 4, 6}));
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"t_c0"},
-              {"u_c0"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "",
-              {"t_c0", "u_c0"},
-              core::JoinType::kInner)
-          .planFragment();
+  PlanBuilder builder;
+  auto plan = builder.values({left})
+                  .mergeJoin(
+                      {"t_c0"},
+                      {"u_c0"},
+                      builder.newPlan().values({right}).planNode(),
+                      "",
+                      {"t_c0", "u_c0"},
+                      core::JoinType::kInner)
+                  .planFragment();
 
   // Run task with special callback so we can capture results without them being
   // copied/flattened.
@@ -1059,7 +1037,7 @@ TEST_F(MergeJoinTest, dictionaryOutput) {
       });
 
   task->start(2);
-  waitForTaskCompletion(task.get());
+  TaskMonitor::waitForCompletion(*task);
 
   for (const auto& child : output->children()) {
     EXPECT_TRUE(isDictionary(child->encoding()));
@@ -1085,18 +1063,16 @@ TEST_F(MergeJoinTest, semiJoin) {
                           const std::string& sql,
                           const std::vector<std::string>& outputLayout,
                           core::JoinType joinType) {
-    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-    auto plan =
-        PlanBuilder(planNodeIdGenerator)
-            .values({left})
-            .mergeJoin(
-                {"t0"},
-                {"u0"},
-                PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-                filter,
-                outputLayout,
-                joinType)
-            .planNode();
+    PlanBuilder builder;
+    auto plan = builder.values({left})
+                    .mergeJoin(
+                        {"t0"},
+                        {"u0"},
+                        builder.newPlan().values({right}).planNode(),
+                        filter,
+                        outputLayout,
+                        joinType)
+                    .planNode();
     AssertQueryBuilder(plan, duckDbQueryRunner_).assertResults(sql);
   };
 
@@ -1131,15 +1107,12 @@ TEST_F(MergeJoinTest, semiJoinWithMultipleMatchVectors) {
                           const std::string& sql,
                           const std::vector<std::string>& outputLayout,
                           core::JoinType joinType) {
-    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-    auto plan = PlanBuilder(planNodeIdGenerator)
-                    .values(leftVectors)
+    PlanBuilder builder;
+    auto plan = builder.values(leftVectors)
                     .mergeJoin(
                         {"t0"},
                         {"u0"},
-                        PlanBuilder(planNodeIdGenerator)
-                            .values(rightVectors)
-                            .planNode(),
+                        builder.newPlan().values(rightVectors).planNode(),
                         filter,
                         outputLayout,
                         joinType)
@@ -1179,15 +1152,12 @@ TEST_F(MergeJoinTest, semiJoinWithMultiMatchedRowsWithFilter) {
                           const std::string& sql,
                           const std::vector<std::string>& outputLayout,
                           core::JoinType joinType) {
-    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-    auto plan = PlanBuilder(planNodeIdGenerator)
-                    .values(split(left, 2))
+    PlanBuilder builder;
+    auto plan = builder.values(split(left, 2))
                     .mergeJoin(
                         {"t0"},
                         {"u0"},
-                        PlanBuilder(planNodeIdGenerator)
-                            .values(split(right, 2))
-                            .planNode(),
+                        builder.newPlan().values(split(right, 2)).planNode(),
                         filter,
                         outputLayout,
                         joinType)
@@ -1231,15 +1201,12 @@ TEST_F(MergeJoinTest, semiJoinWithOneMatchedRowWithFilter) {
                           const std::string& sql,
                           const std::vector<std::string>& outputLayout,
                           core::JoinType joinType) {
-    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-    auto plan = PlanBuilder(planNodeIdGenerator)
-                    .values(split(left, 2))
+    PlanBuilder builder;
+    auto plan = builder.values(split(left, 2))
                     .mergeJoin(
                         {"t0"},
                         {"u0"},
-                        PlanBuilder(planNodeIdGenerator)
-                            .values(split(right, 2))
-                            .planNode(),
+                        builder.newPlan().values(split(right, 2)).planNode(),
                         filter,
                         outputLayout,
                         joinType)
@@ -1280,33 +1247,30 @@ TEST_F(MergeJoinTest, rightJoin) {
   createDuckDbTable("u", {right});
 
   // Right join.
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto rightPlan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"t0"},
-              {"u0"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "t0 > 2",
-              {"t0", "u0"},
-              core::JoinType::kRight)
-          .planNode();
+  PlanBuilder builder;
+  auto rightPlan = builder.values({left})
+                       .mergeJoin(
+                           {"t0"},
+                           {"u0"},
+                           builder.newPlan().values({right}).planNode(),
+                           "t0 > 2",
+                           {"t0", "u0"},
+                           core::JoinType::kRight)
+                       .planNode();
   AssertQueryBuilder(rightPlan, duckDbQueryRunner_)
       .assertResults(
           "SELECT * FROM t RIGHT JOIN u ON t.t0 = u.u0 AND t.t0 > 2");
 
-  auto leftPlan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({right})
-          .mergeJoin(
-              {"u0"},
-              {"t0"},
-              PlanBuilder(planNodeIdGenerator).values({left}).planNode(),
-              "t0 > 2",
-              {"t0", "u0"},
-              core::JoinType::kLeft)
-          .planNode();
+  auto leftPlan = builder.newPlan()
+                      .values({right})
+                      .mergeJoin(
+                          {"u0"},
+                          {"t0"},
+                          builder.newPlan().values({left}).planNode(),
+                          "t0 > 2",
+                          {"t0", "u0"},
+                          core::JoinType::kLeft)
+                      .planNode();
   auto expectedResult = AssertQueryBuilder(leftPlan).copyResults(pool_.get());
   AssertQueryBuilder(rightPlan).assertResults(expectedResult);
 }
@@ -1323,28 +1287,26 @@ TEST_F(MergeJoinTest, nullKeys) {
   createDuckDbTable("u", {right});
 
   // Inner join.
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"t0"},
-              {"u0"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "",
-              {"t0", "u0"},
-              core::JoinType::kInner)
-          .planNode();
+  PlanBuilder builder;
+  auto plan = builder.newPlan()
+                  .values({left})
+                  .mergeJoin(
+                      {"t0"},
+                      {"u0"},
+                      builder.newPlan().values({right}).planNode(),
+                      "",
+                      {"t0", "u0"},
+                      core::JoinType::kInner)
+                  .planNode();
   AssertQueryBuilder(plan, duckDbQueryRunner_)
       .assertResults("SELECT * FROM t, u WHERE t.t0 = u.u0");
 
   // Left join.
-  plan = PlanBuilder(planNodeIdGenerator)
-             .values({left})
+  plan = builder.values({left})
              .mergeJoin(
                  {"t0"},
                  {"u0"},
-                 PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
+                 builder.newPlan().values({right}).planNode(),
                  "",
                  {"t0", "u0"},
                  core::JoinType::kLeft)
@@ -1368,18 +1330,16 @@ TEST_F(MergeJoinTest, antiJoinWithFilter) {
   createDuckDbTable("u", {right});
 
   // Anti join.
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"t0"},
-              {"u0"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "t0 > 2",
-              {"t0"},
-              core::JoinType::kAnti)
-          .planNode();
+  PlanBuilder builder;
+  auto plan = builder.values({left})
+                  .mergeJoin(
+                      {"t0"},
+                      {"u0"},
+                      builder.newPlan().values({right}).planNode(),
+                      "t0 > 2",
+                      {"t0"},
+                      core::JoinType::kAnti)
+                  .planNode();
 
   AssertQueryBuilder(plan, duckDbQueryRunner_)
       .assertResults(
@@ -1398,19 +1358,17 @@ TEST_F(MergeJoinTest, antiJoinFailed) {
   createDuckDbTable("u", {right});
 
   // Anti join.
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values(split(left, 10))
-          .orderBy({"t0"}, false)
-          .mergeJoin(
-              {"t0"},
-              {"u0"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "",
-              {"t0"},
-              core::JoinType::kAnti)
-          .planNode();
+  PlanBuilder builder;
+  auto plan = builder.values(split(left, 10))
+                  .orderBy({"t0"}, false)
+                  .mergeJoin(
+                      {"t0"},
+                      {"u0"},
+                      builder.newPlan().values({right}).planNode(),
+                      "",
+                      {"t0"},
+                      core::JoinType::kAnti)
+                  .planNode();
 
   AssertQueryBuilder(plan, duckDbQueryRunner_)
       .config(core::QueryConfig::kMaxOutputBatchRows, 10)
@@ -1437,18 +1395,16 @@ TEST_F(MergeJoinTest, antiJoinWithTwoJoinKeys) {
   createDuckDbTable("u", {right});
 
   // Anti join.
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"a"},
-              {"c"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "b < d",
-              {"a", "b"},
-              core::JoinType::kAnti)
-          .planNode();
+  PlanBuilder builder;
+  auto plan = builder.values({left})
+                  .mergeJoin(
+                      {"a"},
+                      {"c"},
+                      builder.newPlan().values({right}).planNode(),
+                      "b < d",
+                      {"a", "b"},
+                      core::JoinType::kAnti)
+                  .planNode();
 
   AssertQueryBuilder(plan, duckDbQueryRunner_)
       .assertResults(
@@ -1468,30 +1424,27 @@ TEST_F(MergeJoinTest, matchRatioStats) {
     createDuckDbTable("t", {left});
     createDuckDbTable("u", {right});
 
-    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    PlanBuilder builder;
     core::PlanNodeId mergeJoinNodeId;
-    auto plan =
-        PlanBuilder(planNodeIdGenerator)
-            .values({left})
-            .mergeJoin(
-                {"t0"},
-                {"u0"},
-                PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-                "",
-                {"t0", "u0"},
-                core::JoinType::kInner)
-            .capturePlanNodeId(mergeJoinNodeId)
-            .planNode();
+    auto plan = builder.values({left})
+                    .mergeJoin(
+                        {"t0"},
+                        {"u0"},
+                        builder.newPlan().values({right}).planNode(),
+                        "",
+                        {"t0", "u0"},
+                        core::JoinType::kInner)
+                    .capturePlanNodeId(mergeJoinNodeId)
+                    .planNode();
 
     auto task = AssertQueryBuilder(plan, duckDbQueryRunner_)
                     .assertResults("SELECT t0, u0 FROM t, u WHERE t0 = u0");
 
-    auto stats = toPlanStats(task->taskStats());
-    ASSERT_EQ(stats.at(mergeJoinNodeId).outputRows, 5);
-
-    auto runtimeStats = stats.at(mergeJoinNodeId).customStats;
-    ASSERT_EQ(runtimeStats.at("matchedLeftRows").sum, 5);
-    ASSERT_EQ(runtimeStats.at("matchedRightRows").sum, 5);
+    const auto mergeJoinStats =
+        PlanNodeStats::extract(task->taskStats(), mergeJoinNodeId);
+    ASSERT_EQ(mergeJoinStats.outputRows, 5);
+    ASSERT_EQ(mergeJoinStats.customSum("matchedLeftRows"), 5);
+    ASSERT_EQ(mergeJoinStats.customSum("matchedRightRows"), 5);
   }
 
   // Inner join with partial match.
@@ -1504,32 +1457,29 @@ TEST_F(MergeJoinTest, matchRatioStats) {
     createDuckDbTable("t", {left});
     createDuckDbTable("u", {right});
 
-    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    PlanBuilder builder;
     core::PlanNodeId mergeJoinNodeId;
-    auto plan =
-        PlanBuilder(planNodeIdGenerator)
-            .values({left})
-            .mergeJoin(
-                {"t0"},
-                {"u0"},
-                PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-                "",
-                {"t0", "u0"},
-                core::JoinType::kInner)
-            .capturePlanNodeId(mergeJoinNodeId)
-            .planNode();
+    auto plan = builder.values({left})
+                    .mergeJoin(
+                        {"t0"},
+                        {"u0"},
+                        builder.newPlan().values({right}).planNode(),
+                        "",
+                        {"t0", "u0"},
+                        core::JoinType::kInner)
+                    .capturePlanNodeId(mergeJoinNodeId)
+                    .planNode();
 
     auto task = AssertQueryBuilder(plan, duckDbQueryRunner_)
                     .assertResults("SELECT t0, u0 FROM t, u WHERE t0 = u0");
 
-    auto stats = toPlanStats(task->taskStats());
-    ASSERT_EQ(stats.at(mergeJoinNodeId).outputRows, 3);
-
-    auto runtimeStats = stats.at(mergeJoinNodeId).customStats;
+    const auto mergeJoinStats =
+        PlanNodeStats::extract(task->taskStats(), mergeJoinNodeId);
+    ASSERT_EQ(mergeJoinStats.outputRows, 3);
     // Only 3 left rows match (2, 4, 6).
-    ASSERT_EQ(runtimeStats.at("matchedLeftRows").sum, 3);
+    ASSERT_EQ(mergeJoinStats.customSum("matchedLeftRows"), 3);
     // Only 3 right rows match (2, 4, 6).
-    ASSERT_EQ(runtimeStats.at("matchedRightRows").sum, 3);
+    ASSERT_EQ(mergeJoinStats.customSum("matchedRightRows"), 3);
   }
 
   // Left join - all left rows appear in output.
@@ -1542,32 +1492,29 @@ TEST_F(MergeJoinTest, matchRatioStats) {
     createDuckDbTable("t", {left});
     createDuckDbTable("u", {right});
 
-    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    PlanBuilder builder;
     core::PlanNodeId mergeJoinNodeId;
-    auto plan =
-        PlanBuilder(planNodeIdGenerator)
-            .values({left})
-            .mergeJoin(
-                {"t0"},
-                {"u0"},
-                PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-                "",
-                {"t0", "u0"},
-                core::JoinType::kLeft)
-            .capturePlanNodeId(mergeJoinNodeId)
-            .planNode();
+    auto plan = builder.values({left})
+                    .mergeJoin(
+                        {"t0"},
+                        {"u0"},
+                        builder.newPlan().values({right}).planNode(),
+                        "",
+                        {"t0", "u0"},
+                        core::JoinType::kLeft)
+                    .capturePlanNodeId(mergeJoinNodeId)
+                    .planNode();
 
     auto task =
         AssertQueryBuilder(plan, duckDbQueryRunner_)
             .assertResults("SELECT t0, u0 FROM t LEFT JOIN u ON t0 = u0");
 
-    auto stats = toPlanStats(task->taskStats());
-    ASSERT_EQ(stats.at(mergeJoinNodeId).outputRows, 5);
-
-    auto runtimeStats = stats.at(mergeJoinNodeId).customStats;
+    const auto mergeJoinStats =
+        PlanNodeStats::extract(task->taskStats(), mergeJoinNodeId);
+    ASSERT_EQ(mergeJoinStats.outputRows, 5);
     // Only 2 left rows match (2, 4).
-    ASSERT_EQ(runtimeStats.at("matchedLeftRows").sum, 2);
-    ASSERT_EQ(runtimeStats.at("matchedRightRows").sum, 2);
+    ASSERT_EQ(mergeJoinStats.customSum("matchedLeftRows"), 2);
+    ASSERT_EQ(mergeJoinStats.customSum("matchedRightRows"), 2);
   }
 
   // Join with duplicate keys (cartesian product).
@@ -1580,32 +1527,29 @@ TEST_F(MergeJoinTest, matchRatioStats) {
     createDuckDbTable("t", {left});
     createDuckDbTable("u", {right});
 
-    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    PlanBuilder builder;
     core::PlanNodeId mergeJoinNodeId;
-    auto plan =
-        PlanBuilder(planNodeIdGenerator)
-            .values({left})
-            .mergeJoin(
-                {"t0"},
-                {"u0"},
-                PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-                "",
-                {"t0", "u0"},
-                core::JoinType::kInner)
-            .capturePlanNodeId(mergeJoinNodeId)
-            .planNode();
+    auto plan = builder.values({left})
+                    .mergeJoin(
+                        {"t0"},
+                        {"u0"},
+                        builder.newPlan().values({right}).planNode(),
+                        "",
+                        {"t0", "u0"},
+                        core::JoinType::kInner)
+                    .capturePlanNodeId(mergeJoinNodeId)
+                    .planNode();
 
     auto task = AssertQueryBuilder(plan, duckDbQueryRunner_)
                     .assertResults("SELECT t0, u0 FROM t, u WHERE t0 = u0");
 
-    auto stats = toPlanStats(task->taskStats());
-    ASSERT_EQ(stats.at(mergeJoinNodeId).outputRows, 12);
-
-    auto runtimeStats = stats.at(mergeJoinNodeId).customStats;
+    const auto mergeJoinStats =
+        PlanNodeStats::extract(task->taskStats(), mergeJoinNodeId);
+    ASSERT_EQ(mergeJoinStats.outputRows, 12);
     // 3 left rows with key=1 and 2 left rows with key=2.
-    ASSERT_EQ(runtimeStats.at("matchedLeftRows").sum, 5);
+    ASSERT_EQ(mergeJoinStats.customSum("matchedLeftRows"), 5);
     // 2 right rows with key=1 and 3 right rows with key=2.
-    ASSERT_EQ(runtimeStats.at("matchedRightRows").sum, 5);
+    ASSERT_EQ(mergeJoinStats.customSum("matchedRightRows"), 5);
   }
 }
 
@@ -1620,26 +1564,23 @@ TEST_F(MergeJoinTest, planNodeStats) {
   createDuckDbTable("t", {left});
   createDuckDbTable("u", {right});
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  PlanBuilder builder;
   core::PlanNodeId mergeJoinNodeId;
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"t0"},
-              {"u0"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "",
-              {"t0", "u0"},
-              core::JoinType::kInner)
-          .capturePlanNodeId(mergeJoinNodeId)
-          .planNode();
+  auto plan = builder.values({left})
+                  .mergeJoin(
+                      {"t0"},
+                      {"u0"},
+                      builder.newPlan().values({right}).planNode(),
+                      "",
+                      {"t0", "u0"},
+                      core::JoinType::kInner)
+                  .capturePlanNodeId(mergeJoinNodeId)
+                  .planNode();
 
   auto task = AssertQueryBuilder(plan, duckDbQueryRunner_)
                   .assertResults("SELECT t0, u0 FROM t, u WHERE t0 = u0");
 
-  auto planStats = toPlanStats(task->taskStats());
-  const auto& stats = planStats.at(mergeJoinNodeId);
+  const auto stats = PlanNodeStats::extract(task->taskStats(), mergeJoinNodeId);
 
   // Two operators implement this one plan node.
   ASSERT_EQ(stats.operatorStats.size(), 2);
@@ -1728,16 +1669,12 @@ TEST_F(MergeJoinTest, streamLeftSideInstallmentBoundaries) {
                 testCase.name,
                 core::JoinTypeName::toName(joinType),
                 streamLeft));
-        auto planNodeIdGenerator =
-            std::make_shared<core::PlanNodeIdGenerator>();
-        auto plan = PlanBuilder(planNodeIdGenerator)
-                        .values(leftInput)
+        PlanBuilder builder;
+        auto plan = builder.values(leftInput)
                         .mergeJoin(
                             {"t0"},
                             {"u0"},
-                            PlanBuilder(planNodeIdGenerator)
-                                .values(rightInput)
-                                .planNode(),
+                            builder.newPlan().values(rightInput).planNode(),
                             "",
                             {"t0", "t1", "u1"},
                             joinType)
@@ -1798,28 +1735,26 @@ TEST_F(MergeJoinTest, streamLeftSideInertWhereUnsupported) {
   for (const auto& testCase : testCases) {
     SCOPED_TRACE(testCase.name);
     core::PlanNodeId mergeJoinNodeId;
-    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-    auto plan =
-        PlanBuilder(planNodeIdGenerator)
-            .values(leftInput)
-            .mergeJoin(
-                {"t0"},
-                {"u0"},
-                PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-                testCase.filter,
-                {"t0", "t1", "u1"},
-                testCase.joinType)
-            .capturePlanNodeId(mergeJoinNodeId)
-            .planNode();
+    PlanBuilder builder;
+    auto plan = builder.values(leftInput)
+                    .mergeJoin(
+                        {"t0"},
+                        {"u0"},
+                        builder.newPlan().values({right}).planNode(),
+                        testCase.filter,
+                        {"t0", "t1", "u1"},
+                        testCase.joinType)
+                    .capturePlanNodeId(mergeJoinNodeId)
+                    .planNode();
 
     auto task = AssertQueryBuilder(plan, duckDbQueryRunner_)
                     .config(core::QueryConfig::kMergeJoinStreamLeftSide, "true")
                     .config(core::QueryConfig::kPreferredOutputBatchRows, 3)
                     .assertResults(testCase.duckDbSql);
 
-    const auto runtimeStats =
-        PlanNodeStats::extract(task->taskStats(), mergeJoinNodeId).customStats;
-    ASSERT_EQ(runtimeStats.at("streamedLeftBatches").sum, 0);
+    const auto mergeJoinStats =
+        PlanNodeStats::extract(task->taskStats(), mergeJoinNodeId);
+    ASSERT_EQ(mergeJoinStats.customSum("streamedLeftBatches"), 0);
   }
 }
 
@@ -1873,13 +1808,12 @@ TEST_F(MergeJoinTest, streamLeftSideWithFilter) {
                 streamLeft,
                 outputBatchRows));
         core::PlanNodeId joinId;
-        auto ids = std::make_shared<core::PlanNodeIdGenerator>();
-        auto plan = PlanBuilder(ids)
-                        .values(leftInput)
+        PlanBuilder builder;
+        auto plan = builder.values(leftInput)
                         .mergeJoin(
                             {"t0"},
                             {"u0"},
-                            PlanBuilder(ids).values(rightInput).planNode(),
+                            builder.newPlan().values(rightInput).planNode(),
                             filter,
                             {"t1", "u1"})
                         .capturePlanNodeId(joinId)
@@ -1896,8 +1830,7 @@ TEST_F(MergeJoinTest, streamLeftSideWithFilter) {
                         filter));
         const auto streamedBatches =
             PlanNodeStats::extract(task->taskStats(), joinId)
-                .customStats.at("streamedLeftBatches")
-                .sum;
+                .customSum("streamedLeftBatches");
         if (streamLeft == std::string_view("true")) {
           ASSERT_GT(streamedBatches, 0);
         } else {
@@ -1952,15 +1885,12 @@ TEST_F(MergeJoinTest, streamLeftSideMultiBatchKeyGroup) {
               core::JoinTypeName::toName(joinType),
               streamLeft));
       core::PlanNodeId mergeJoinNodeId;
-      auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-      auto plan = PlanBuilder(planNodeIdGenerator)
-                      .values(leftInput)
+      PlanBuilder builder;
+      auto plan = builder.values(leftInput)
                       .mergeJoin(
                           {"t0"},
                           {"u0"},
-                          PlanBuilder(planNodeIdGenerator)
-                              .values(rightInput)
-                              .planNode(),
+                          builder.newPlan().values(rightInput).planNode(),
                           "",
                           {"t0", "t1", "u1"},
                           joinType)
@@ -1983,10 +1913,10 @@ TEST_F(MergeJoinTest, streamLeftSideMultiBatchKeyGroup) {
       // only sign that streaming engaged at all. Key 1 spans five batches, so
       // a streamed run has to drop some; without it the config could quietly
       // become inert and every result assertion above would still pass.
-      const auto runtimeStats =
-          PlanNodeStats::extract(task->taskStats(), mergeJoinNodeId)
-              .customStats;
-      const auto streamedBatches = runtimeStats.at("streamedLeftBatches").sum;
+      const auto mergeJoinStats =
+          PlanNodeStats::extract(task->taskStats(), mergeJoinNodeId);
+      const auto streamedBatches =
+          mergeJoinStats.customSum("streamedLeftBatches");
       if (streamLeft == std::string_view("true")) {
         ASSERT_GT(streamedBatches, 0);
       } else {
@@ -2013,18 +1943,16 @@ TEST_F(MergeJoinTest, antiJoinWithUniqueJoinKeys) {
   createDuckDbTable("u", {right});
 
   // Anti join.
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"a"},
-              {"c"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "b < d",
-              {"a", "b"},
-              core::JoinType::kAnti)
-          .planNode();
+  PlanBuilder builder;
+  auto plan = builder.values({left})
+                  .mergeJoin(
+                      {"a"},
+                      {"c"},
+                      builder.newPlan().values({right}).planNode(),
+                      "b < d",
+                      {"a", "b"},
+                      core::JoinType::kAnti)
+                  .planNode();
 
   AssertQueryBuilder(plan, duckDbQueryRunner_)
       .assertResults(
@@ -2046,18 +1974,16 @@ TEST_F(MergeJoinTest, antiJoinNoFilter) {
   createDuckDbTable("u", {right});
 
   // Anti join.
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"t0"},
-              {"u0"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "",
-              {"t0"},
-              core::JoinType::kAnti)
-          .planNode();
+  PlanBuilder builder;
+  auto plan = builder.values({left})
+                  .mergeJoin(
+                      {"t0"},
+                      {"u0"},
+                      builder.newPlan().values({right}).planNode(),
+                      "",
+                      {"t0"},
+                      core::JoinType::kAnti)
+                  .planNode();
 
   AssertQueryBuilder(plan, duckDbQueryRunner_)
       .assertResults(
@@ -2079,18 +2005,16 @@ TEST_F(MergeJoinTest, fullOuterJoin) {
   createDuckDbTable("u", {right});
 
   // Full outer join.
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"t0"},
-              {"u0"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "t0 > 2",
-              {"t0", "u0"},
-              core::JoinType::kFull)
-          .planNode();
+  PlanBuilder builder;
+  auto plan = builder.values({left})
+                  .mergeJoin(
+                      {"t0"},
+                      {"u0"},
+                      builder.newPlan().values({right}).planNode(),
+                      "t0 > 2",
+                      {"t0", "u0"},
+                      core::JoinType::kFull)
+                  .planNode();
   AssertQueryBuilder(plan, duckDbQueryRunner_)
       .assertResults(
           "SELECT * FROM t FULL OUTER JOIN u ON t.t0 = u.u0 AND t.t0 > 2");
@@ -2139,18 +2063,16 @@ TEST_F(MergeJoinTest, fullOuterJoinNoFilter) {
   createDuckDbTable("u", {right});
 
   // Full outer join.
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"t0", "t1", "t2", "t3"},
-              {"u0", "u1", "u2", "u3"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "",
-              {"t0", "t1"},
-              core::JoinType::kFull)
-          .planNode();
+  PlanBuilder builder;
+  auto plan = builder.values({left})
+                  .mergeJoin(
+                      {"t0", "t1", "t2", "t3"},
+                      {"u0", "u1", "u2", "u3"},
+                      builder.newPlan().values({right}).planNode(),
+                      "",
+                      {"t0", "t1"},
+                      core::JoinType::kFull)
+                  .planNode();
   AssertQueryBuilder(plan, duckDbQueryRunner_)
       .assertResults(
           "SELECT t0, t1 FROM t FULL OUTER JOIN u ON t3 = u3 and t2 = u2 and t1 = u1 and t.t0 = u.u0");
@@ -2172,18 +2094,16 @@ TEST_F(MergeJoinTest, fullOuterJoinWithNullCompare) {
   createDuckDbTable("u", {right});
 
   // Full outer join.
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"t0", "t1"},
-              {"u0", "u1"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "",
-              {"t0", "t1", "u0", "u1"},
-              core::JoinType::kFull)
-          .planNode();
+  PlanBuilder builder;
+  auto plan = builder.values({left})
+                  .mergeJoin(
+                      {"t0", "t1"},
+                      {"u0", "u1"},
+                      builder.newPlan().values({right}).planNode(),
+                      "",
+                      {"t0", "t1", "u0", "u1"},
+                      core::JoinType::kFull)
+                  .planNode();
   AssertQueryBuilder(plan, duckDbQueryRunner_)
       .assertResults(
           "SELECT t0, t1, u0, u1 FROM t FULL OUTER JOIN u ON t.t0 = u.u0 and t1 = u1");
@@ -2202,19 +2122,16 @@ TEST_F(MergeJoinTest, complexTypedFilter) {
           const std::vector<std::string>& outputLayout) {
         createDuckDbTable("t", left);
         createDuckDbTable("u", {right});
-        auto planNodeIdGenerator =
-            std::make_shared<core::PlanNodeIdGenerator>();
-        auto plan =
-            PlanBuilder(planNodeIdGenerator)
-                .values(left)
-                .mergeJoin(
-                    {"t_c0"},
-                    {"u_c0"},
-                    PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-                    filter,
-                    outputLayout,
-                    core::JoinType::kLeft)
-                .planNode();
+        PlanBuilder builder;
+        auto plan = builder.values(left)
+                        .mergeJoin(
+                            {"t_c0"},
+                            {"u_c0"},
+                            builder.newPlan().values({right}).planNode(),
+                            filter,
+                            outputLayout,
+                            core::JoinType::kLeft)
+                        .planNode();
 
         std::string outputs;
         for (auto i = 0; i < outputLayout.size(); ++i) {
@@ -2225,12 +2142,12 @@ TEST_F(MergeJoinTest, complexTypedFilter) {
         }
 
         for (size_t outputBatchSize : {1000, 1024, 13}) {
-          assertQuery(
-              makeCursorParameters(plan, outputBatchSize),
-              fmt::format(
-                  "SELECT {} FROM t LEFT JOIN u ON t_c0 = u_c0 AND {}",
-                  outputs,
-                  queryFilter));
+          queryBuilder(plan, outputBatchSize)
+              .assertResults(
+                  fmt::format(
+                      "SELECT {} FROM t LEFT JOIN u ON t_c0 = u_c0 AND {}",
+                      outputs,
+                      queryFilter));
         }
       };
 
@@ -2315,13 +2232,12 @@ DEBUG_ONLY_TEST_F(MergeJoinTest, failureOnRightSide) {
   createDuckDbTable("u", right);
 
   // Test INNER join.
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan = PlanBuilder(planNodeIdGenerator)
-                  .values(left)
+  PlanBuilder builder;
+  auto plan = builder.values(left)
                   .mergeJoin(
                       {"c0"},
                       {"u_c0"},
-                      PlanBuilder(planNodeIdGenerator)
+                      builder.newPlan()
                           .values(right)
                           .project({"c1 AS u_c1", "c0 AS u_c0"})
                           .planNode(),
@@ -2363,12 +2279,11 @@ DEBUG_ONLY_TEST_F(MergeJoinTest, failureOnRightSide) {
 
   // Use very small output batch size.
   VELOX_ASSERT_THROW(
-      assertQuery(
-          makeCursorParameters(plan, 16),
+      queryBuilder(plan, 16).assertResults(
           "SELECT t.c0, t.c1, u.c1 FROM t, u WHERE t.c0 = u.c0"),
       "Expected");
 
-  waitForAllTasksToBeDeleted();
+  TaskMonitor::waitForAllTasksDeleted();
 }
 
 TEST_F(MergeJoinTest, barrier) {
@@ -2404,19 +2319,18 @@ TEST_F(MergeJoinTest, barrier) {
 
   {
     // Inner join.
-    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    PlanBuilder builder;
     core::PlanNodeId leftNodeId;
     core::PlanNodeId rightNodeId;
     auto plan =
-        PlanBuilder(planNodeIdGenerator)
-            .startTableScan()
+        builder.startTableScan()
             .outputType(std::static_pointer_cast<const RowType>(left->type()))
             .endTableScan()
             .capturePlanNodeId(leftNodeId)
             .mergeJoin(
                 {"t0"},
                 {"u0"},
-                PlanBuilder(planNodeIdGenerator)
+                builder.newPlan()
                     .startTableScan()
                     .outputType(
                         std::static_pointer_cast<const RowType>(right->type()))
@@ -2429,18 +2343,16 @@ TEST_F(MergeJoinTest, barrier) {
             .planNode();
     for (const auto& testData : testSettings) {
       SCOPED_TRACE(testData.toString());
-      AssertQueryBuilder queryBuilder(plan, duckDbQueryRunner_);
-      queryBuilder.barrierExecution(testData.hasBarrier)
-          .serialExecution(testData.serialExecution)
-          .maxDrivers(testData.serialExecution ? 1 : 3);
-      queryBuilder.split(
-          leftNodeId, makeHiveConnectorSplit(leftFile->getPath()));
-      queryBuilder.split(
-          rightNodeId, makeHiveConnectorSplit(rightFile->getPath()));
-      queryBuilder.config(core::QueryConfig::kMaxOutputBatchRows, 32);
-
-      const auto task = queryBuilder.assertResults(
-          "SELECT t0, t1, u0, u1 FROM t INNER JOIN u ON t.t0 = u.u0");
+      const auto task =
+          AssertQueryBuilder(plan, duckDbQueryRunner_)
+              .barrierExecution(testData.hasBarrier)
+              .serialExecution(testData.serialExecution)
+              .maxDrivers(testData.serialExecution ? 1 : 3)
+              .split(leftNodeId, makeHiveConnectorSplit(leftFile->getPath()))
+              .split(rightNodeId, makeHiveConnectorSplit(rightFile->getPath()))
+              .config(core::QueryConfig::kMaxOutputBatchRows, 32)
+              .assertResults(
+                  "SELECT t0, t1, u0, u1 FROM t INNER JOIN u ON t.t0 = u.u0");
       ASSERT_EQ(task->taskStats().numBarriers, testData.hasBarrier ? 1 : 0);
       ASSERT_EQ(
           task->taskStats().numFinishedSplits,
@@ -2450,19 +2362,18 @@ TEST_F(MergeJoinTest, barrier) {
 
   {
     // Full join.
-    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    PlanBuilder builder;
     core::PlanNodeId leftNodeId;
     core::PlanNodeId rightNodeId;
     auto plan =
-        PlanBuilder(planNodeIdGenerator)
-            .startTableScan()
+        builder.startTableScan()
             .outputType(std::static_pointer_cast<const RowType>(left->type()))
             .endTableScan()
             .capturePlanNodeId(leftNodeId)
             .mergeJoin(
                 {"t0"},
                 {"u0"},
-                PlanBuilder(planNodeIdGenerator)
+                builder.newPlan()
                     .startTableScan()
                     .outputType(
                         std::static_pointer_cast<const RowType>(right->type()))
@@ -2475,18 +2386,16 @@ TEST_F(MergeJoinTest, barrier) {
             .planNode();
     for (const auto& testData : testSettings) {
       SCOPED_TRACE(testData.toString());
-      AssertQueryBuilder queryBuilder(plan, duckDbQueryRunner_);
-      queryBuilder.barrierExecution(testData.hasBarrier)
-          .serialExecution(testData.serialExecution)
-          .maxDrivers(testData.serialExecution ? 1 : 3);
-      queryBuilder.split(
-          leftNodeId, makeHiveConnectorSplit(leftFile->getPath()));
-      queryBuilder.split(
-          rightNodeId, makeHiveConnectorSplit(rightFile->getPath()));
-      queryBuilder.config(core::QueryConfig::kMaxOutputBatchRows, 32);
-
-      const auto task = queryBuilder.assertResults(
-          "SELECT t0, t1, u0, u1 FROM t FULL OUTER JOIN u ON t.t0 = u.u0");
+      const auto task =
+          AssertQueryBuilder(plan, duckDbQueryRunner_)
+              .barrierExecution(testData.hasBarrier)
+              .serialExecution(testData.serialExecution)
+              .maxDrivers(testData.serialExecution ? 1 : 3)
+              .split(leftNodeId, makeHiveConnectorSplit(leftFile->getPath()))
+              .split(rightNodeId, makeHiveConnectorSplit(rightFile->getPath()))
+              .config(core::QueryConfig::kMaxOutputBatchRows, 32)
+              .assertResults(
+                  "SELECT t0, t1, u0, u1 FROM t FULL OUTER JOIN u ON t.t0 = u.u0");
       ASSERT_EQ(task->taskStats().numBarriers, testData.hasBarrier ? 1 : 0);
       ASSERT_EQ(task->taskStats().numFinishedSplits, 2);
     }
@@ -2494,19 +2403,18 @@ TEST_F(MergeJoinTest, barrier) {
 
   {
     // Right join.
-    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    PlanBuilder builder;
     core::PlanNodeId leftNodeId;
     core::PlanNodeId rightNodeId;
     auto plan =
-        PlanBuilder(planNodeIdGenerator)
-            .startTableScan()
+        builder.startTableScan()
             .outputType(std::static_pointer_cast<const RowType>(left->type()))
             .endTableScan()
             .capturePlanNodeId(leftNodeId)
             .mergeJoin(
                 {"t0"},
                 {"u0"},
-                PlanBuilder(planNodeIdGenerator)
+                builder.newPlan()
                     .startTableScan()
                     .outputType(
                         std::static_pointer_cast<const RowType>(right->type()))
@@ -2519,18 +2427,16 @@ TEST_F(MergeJoinTest, barrier) {
             .planNode();
     for (const auto& testData : testSettings) {
       SCOPED_TRACE(testData.toString());
-      AssertQueryBuilder queryBuilder(plan, duckDbQueryRunner_);
-      queryBuilder.barrierExecution(testData.hasBarrier)
-          .serialExecution(testData.serialExecution)
-          .maxDrivers(testData.serialExecution ? 1 : 3);
-      queryBuilder.split(
-          leftNodeId, makeHiveConnectorSplit(leftFile->getPath()));
-      queryBuilder.split(
-          rightNodeId, makeHiveConnectorSplit(rightFile->getPath()));
-      queryBuilder.config(core::QueryConfig::kMaxOutputBatchRows, 32);
-
-      const auto task = queryBuilder.assertResults(
-          "SELECT t0, t1, u0, u1 FROM t RIGHT JOIN u ON t.t0 = u.u0");
+      const auto task =
+          AssertQueryBuilder(plan, duckDbQueryRunner_)
+              .barrierExecution(testData.hasBarrier)
+              .serialExecution(testData.serialExecution)
+              .maxDrivers(testData.serialExecution ? 1 : 3)
+              .split(leftNodeId, makeHiveConnectorSplit(leftFile->getPath()))
+              .split(rightNodeId, makeHiveConnectorSplit(rightFile->getPath()))
+              .config(core::QueryConfig::kMaxOutputBatchRows, 32)
+              .assertResults(
+                  "SELECT t0, t1, u0, u1 FROM t RIGHT JOIN u ON t.t0 = u.u0");
       ASSERT_EQ(task->taskStats().numBarriers, testData.hasBarrier ? 1 : 0);
       ASSERT_EQ(task->taskStats().numFinishedSplits, 2);
     }
@@ -2538,19 +2444,18 @@ TEST_F(MergeJoinTest, barrier) {
 
   {
     // Left join.
-    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    PlanBuilder builder;
     core::PlanNodeId leftNodeId;
     core::PlanNodeId rightNodeId;
     auto plan =
-        PlanBuilder(planNodeIdGenerator)
-            .startTableScan()
+        builder.startTableScan()
             .outputType(std::static_pointer_cast<const RowType>(left->type()))
             .endTableScan()
             .capturePlanNodeId(leftNodeId)
             .mergeJoin(
                 {"t0"},
                 {"u0"},
-                PlanBuilder(planNodeIdGenerator)
+                builder.newPlan()
                     .startTableScan()
                     .outputType(
                         std::static_pointer_cast<const RowType>(right->type()))
@@ -2563,18 +2468,16 @@ TEST_F(MergeJoinTest, barrier) {
             .planNode();
     for (const auto& testData : testSettings) {
       SCOPED_TRACE(testData.toString());
-      AssertQueryBuilder queryBuilder(plan, duckDbQueryRunner_);
-      queryBuilder.barrierExecution(testData.hasBarrier)
-          .serialExecution(testData.serialExecution)
-          .maxDrivers(testData.serialExecution ? 1 : 3);
-      queryBuilder.split(
-          leftNodeId, makeHiveConnectorSplit(leftFile->getPath()));
-      queryBuilder.split(
-          rightNodeId, makeHiveConnectorSplit(rightFile->getPath()));
-      queryBuilder.config(core::QueryConfig::kMaxOutputBatchRows, 32);
-
-      const auto task = queryBuilder.assertResults(
-          "SELECT t0, t1, u0, u1 FROM t LEFT JOIN u ON t.t0 = u.u0");
+      const auto task =
+          AssertQueryBuilder(plan, duckDbQueryRunner_)
+              .barrierExecution(testData.hasBarrier)
+              .serialExecution(testData.serialExecution)
+              .maxDrivers(testData.serialExecution ? 1 : 3)
+              .split(leftNodeId, makeHiveConnectorSplit(leftFile->getPath()))
+              .split(rightNodeId, makeHiveConnectorSplit(rightFile->getPath()))
+              .config(core::QueryConfig::kMaxOutputBatchRows, 32)
+              .assertResults(
+                  "SELECT t0, t1, u0, u1 FROM t LEFT JOIN u ON t.t0 = u.u0");
       ASSERT_EQ(task->taskStats().numBarriers, testData.hasBarrier ? 1 : 0);
       ASSERT_EQ(
           task->taskStats().numFinishedSplits,
@@ -2584,19 +2487,18 @@ TEST_F(MergeJoinTest, barrier) {
 
   {
     // Anti join.
-    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    PlanBuilder builder;
     core::PlanNodeId leftNodeId;
     core::PlanNodeId rightNodeId;
     auto plan =
-        PlanBuilder(planNodeIdGenerator)
-            .startTableScan()
+        builder.startTableScan()
             .outputType(std::static_pointer_cast<const RowType>(left->type()))
             .endTableScan()
             .capturePlanNodeId(leftNodeId)
             .mergeJoin(
                 {"t0"},
                 {"u0"},
-                PlanBuilder(planNodeIdGenerator)
+                builder.newPlan()
                     .startTableScan()
                     .outputType(
                         std::static_pointer_cast<const RowType>(right->type()))
@@ -2609,25 +2511,23 @@ TEST_F(MergeJoinTest, barrier) {
             .planNode();
     for (const auto& testData : testSettings) {
       SCOPED_TRACE(testData.toString());
-      AssertQueryBuilder queryBuilder(plan, duckDbQueryRunner_);
-      queryBuilder.barrierExecution(testData.hasBarrier)
-          .serialExecution(testData.serialExecution)
-          .maxDrivers(testData.serialExecution ? 1 : 3);
-      queryBuilder.split(
-          leftNodeId, makeHiveConnectorSplit(leftFile->getPath()));
-      queryBuilder.split(
-          rightNodeId, makeHiveConnectorSplit(rightFile->getPath()));
-      queryBuilder.config(core::QueryConfig::kMaxOutputBatchRows, 32);
-
-      const auto task = queryBuilder.assertResults(
-          "SELECT t0, t1 FROM t WHERE NOT exists (select u0, u1 from u where t0 = u0)");
+      const auto task =
+          AssertQueryBuilder(plan, duckDbQueryRunner_)
+              .barrierExecution(testData.hasBarrier)
+              .serialExecution(testData.serialExecution)
+              .maxDrivers(testData.serialExecution ? 1 : 3)
+              .split(leftNodeId, makeHiveConnectorSplit(leftFile->getPath()))
+              .split(rightNodeId, makeHiveConnectorSplit(rightFile->getPath()))
+              .config(core::QueryConfig::kMaxOutputBatchRows, 32)
+              .assertResults(
+                  "SELECT t0, t1 FROM t WHERE NOT exists (select u0, u1 from u where t0 = u0)");
       ASSERT_EQ(task->taskStats().numBarriers, testData.hasBarrier ? 1 : 0);
       ASSERT_EQ(
           task->taskStats().numFinishedSplits,
           (testData.hasBarrier || !testData.serialExecution) ? 2 : 1);
     }
   }
-  waitForAllTasksToBeDeleted();
+  TaskMonitor::waitForAllTasksDeleted();
 }
 
 TEST_F(MergeJoinTest, antiJoinWithFilterWithMultiMatchedRows) {
@@ -2640,18 +2540,16 @@ TEST_F(MergeJoinTest, antiJoinWithFilterWithMultiMatchedRows) {
   createDuckDbTable("u", {right});
 
   // Anti join.
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"t0"},
-              {"u0"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "t0 > 2",
-              {"t0"},
-              core::JoinType::kAnti)
-          .planNode();
+  PlanBuilder builder;
+  auto plan = builder.values({left})
+                  .mergeJoin(
+                      {"t0"},
+                      {"u0"},
+                      builder.newPlan().values({right}).planNode(),
+                      "t0 > 2",
+                      {"t0"},
+                      core::JoinType::kAnti)
+                  .planNode();
 
   AssertQueryBuilder(plan, duckDbQueryRunner_)
       .assertResults(
@@ -2673,15 +2571,12 @@ TEST_F(MergeJoinTest, antiJoinWithTwoJoinKeysInDifferentBatch) {
   createDuckDbTable("u", {right});
 
   // Anti join.
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan = PlanBuilder(planNodeIdGenerator)
-                  .values({split(left, 2)})
+  PlanBuilder builder;
+  auto plan = builder.values({split(left, 2)})
                   .mergeJoin(
                       {"a"},
                       {"c"},
-                      PlanBuilder(planNodeIdGenerator)
-                          .values({split(right, 2)})
-                          .planNode(),
+                      builder.newPlan().values({split(right, 2)}).planNode(),
                       "b < d",
                       {"a", "b"},
                       core::JoinType::kAnti)
@@ -2736,21 +2631,19 @@ TEST_F(MergeJoinTest, dynamicOutputBatchSizing) {
           makeFlatVector<int64_t>(numRows, [](auto row) { return row * 100; }),
       });
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  PlanBuilder builder;
   core::PlanNodeId mergeJoinNodeId;
 
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"t_c0"},
-              {"u_c0"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "",
-              {"t_c0", "t_c1", "u_c1"},
-              core::JoinType::kInner)
-          .capturePlanNodeId(mergeJoinNodeId)
-          .planNode();
+  auto plan = builder.values({left})
+                  .mergeJoin(
+                      {"t_c0"},
+                      {"u_c0"},
+                      builder.newPlan().values({right}).planNode(),
+                      "",
+                      {"t_c0", "t_c1", "u_c1"},
+                      core::JoinType::kInner)
+                  .capturePlanNodeId(mergeJoinNodeId)
+                  .planNode();
 
   // Set a very high preferred row count (10000) but a relatively small byte
   // limit. The dynamic sizing should compute batch size based on
@@ -2863,22 +2756,20 @@ TEST_F(MergeJoinTest, dynamicOutputBatchSizingWithFilter) {
   createDuckDbTable("t", {left});
   createDuckDbTable("u", {right});
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  PlanBuilder builder;
   core::PlanNodeId mergeJoinNodeId;
 
   // The filter references t_c3 and u_c3 which are NOT in the output projection.
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"t_c0"},
-              {"u_c0"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "(t_c3 + u_c3) % 3 = 0",
-              {"t_c0", "t_c1", "t_c2", "u_c1", "u_c2"},
-              core::JoinType::kInner)
-          .capturePlanNodeId(mergeJoinNodeId)
-          .planNode();
+  auto plan = builder.values({left})
+                  .mergeJoin(
+                      {"t_c0"},
+                      {"u_c0"},
+                      builder.newPlan().values({right}).planNode(),
+                      "(t_c3 + u_c3) % 3 = 0",
+                      {"t_c0", "t_c1", "t_c2", "u_c1", "u_c2"},
+                      core::JoinType::kInner)
+                  .capturePlanNodeId(mergeJoinNodeId)
+                  .planNode();
 
   const uint32_t highPreferredRows = 10000;
   const uint64_t preferredBytes = 10000;
@@ -2920,21 +2811,19 @@ TEST_F(MergeJoinTest, dynamicOutputBatchSizingDisabledByDefault) {
           makeFlatVector<int64_t>(numRows, [](auto row) { return row * 100; }),
       });
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  PlanBuilder builder;
   core::PlanNodeId mergeJoinNodeId;
 
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"t_c0"},
-              {"u_c0"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "",
-              {"t_c0", "t_c1", "u_c1"},
-              core::JoinType::kInner)
-          .capturePlanNodeId(mergeJoinNodeId)
-          .planNode();
+  auto plan = builder.values({left})
+                  .mergeJoin(
+                      {"t_c0"},
+                      {"u_c0"},
+                      builder.newPlan().values({right}).planNode(),
+                      "",
+                      {"t_c0", "t_c1", "u_c1"},
+                      core::JoinType::kInner)
+                  .capturePlanNodeId(mergeJoinNodeId)
+                  .planNode();
 
   // Use the default config (mergeJoinOutputBatchStartSize = 0), which disables
   // dynamic batch sizing. The batch size should be fixed at
@@ -2997,19 +2886,17 @@ TEST_F(MergeJoinTest, fullOuterJoinWithoutDuplicateMatch) {
   createDuckDbTable("t", {left});
   createDuckDbTable("u", {right});
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  PlanBuilder builder;
 
-  auto rightPlan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"a"},
-              {"c"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "b < d",
-              {"a", "b", "c", "d"},
-              core::JoinType::kFull)
-          .planNode();
+  auto rightPlan = builder.values({left})
+                       .mergeJoin(
+                           {"a"},
+                           {"c"},
+                           builder.newPlan().values({right}).planNode(),
+                           "b < d",
+                           {"a", "b", "c", "d"},
+                           core::JoinType::kFull)
+                       .planNode();
   AssertQueryBuilder(rightPlan, duckDbQueryRunner_)
       .assertResults("SELECT * from t FULL OUTER JOIN u ON a = c AND b < d");
 }
@@ -3035,19 +2922,17 @@ TEST_F(MergeJoinTest, fullOuterJoinWithDuplicateMatch) {
   createDuckDbTable("t", {left});
   createDuckDbTable("u", {right});
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  PlanBuilder builder;
 
-  auto rightPlan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"a"},
-              {"c"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "b < d",
-              {"a", "b", "c", "d"},
-              core::JoinType::kFull)
-          .planNode();
+  auto rightPlan = builder.values({left})
+                       .mergeJoin(
+                           {"a"},
+                           {"c"},
+                           builder.newPlan().values({right}).planNode(),
+                           "b < d",
+                           {"a", "b", "c", "d"},
+                           core::JoinType::kFull)
+                       .planNode();
   AssertQueryBuilder(rightPlan, duckDbQueryRunner_)
       .assertResults("SELECT * from t FULL OUTER JOIN u ON a = c AND b < d");
 }
@@ -3077,19 +2962,17 @@ TEST_F(MergeJoinTest, fullOuterJoinRightRowIdCollisionAcrossBatches) {
   createDuckDbTable("t", {left});
   createDuckDbTable("u", {rightBatch1, rightBatch2});
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan = PlanBuilder(planNodeIdGenerator)
-                  .values({left})
-                  .mergeJoin(
-                      {"a"},
-                      {"c"},
-                      PlanBuilder(planNodeIdGenerator)
-                          .values({rightBatch1, rightBatch2})
-                          .planNode(),
-                      "b < d",
-                      {"a", "b", "c", "d"},
-                      core::JoinType::kFull)
-                  .planNode();
+  PlanBuilder builder;
+  auto plan =
+      builder.values({left})
+          .mergeJoin(
+              {"a"},
+              {"c"},
+              builder.newPlan().values({rightBatch1, rightBatch2}).planNode(),
+              "b < d",
+              {"a", "b", "c", "d"},
+              core::JoinType::kFull)
+          .planNode();
 
   AssertQueryBuilder(plan, duckDbQueryRunner_)
       .config(core::QueryConfig::kPreferredOutputBatchRows, 32)
@@ -3119,18 +3002,16 @@ TEST_F(MergeJoinTest, flatMapVectorInnerJoin) {
           }),
       });
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"t_c0"},
-              {"u_c0"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "",
-              {"t_c0", "t_c1", "u_c1"},
-              core::JoinType::kInner)
-          .planNode();
+  PlanBuilder builder;
+  auto plan = builder.values({left})
+                  .mergeJoin(
+                      {"t_c0"},
+                      {"u_c0"},
+                      builder.newPlan().values({right}).planNode(),
+                      "",
+                      {"t_c0", "t_c1", "u_c1"},
+                      core::JoinType::kInner)
+                  .planNode();
 
   auto expected = makeRowVector({
       makeFlatVector<int64_t>({1, 2}),
@@ -3144,9 +3025,10 @@ TEST_F(MergeJoinTest, flatMapVectorInnerJoin) {
       }),
   });
 
-  CursorParameters params;
-  params.planNode = plan;
-  auto [cursor, results] = readCursor(params);
+  TaskPtr task;
+  auto results = AssertQueryBuilder(plan).results(task);
+
+  ASSERT_EQ(results.size(), 1);
   facebook::velox::test::assertEqualVectors(expected, results[0]);
   ASSERT_EQ(
       results[0]->childAt(1)->wrappedVector()->encoding(),
@@ -3178,18 +3060,16 @@ TEST_F(MergeJoinTest, flatMapVectorLeftJoin) {
           }),
       });
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"t_c0"},
-              {"u_c0"},
-              PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
-              "",
-              {"t_c0", "t_c1", "u_c1"},
-              core::JoinType::kLeft)
-          .planNode();
+  PlanBuilder builder;
+  auto plan = builder.values({left})
+                  .mergeJoin(
+                      {"t_c0"},
+                      {"u_c0"},
+                      builder.newPlan().values({right}).planNode(),
+                      "",
+                      {"t_c0", "t_c1", "u_c1"},
+                      core::JoinType::kLeft)
+                  .planNode();
 
   auto expected = makeRowVector({
       makeFlatVector<int64_t>({1, 2, 3}),
@@ -3205,9 +3085,10 @@ TEST_F(MergeJoinTest, flatMapVectorLeftJoin) {
       }),
   });
 
-  CursorParameters params;
-  params.planNode = plan;
-  auto [cursor, results] = readCursor(params);
+  TaskPtr task;
+  auto results = AssertQueryBuilder(plan).results(task);
+
+  ASSERT_EQ(results.size(), 1);
   facebook::velox::test::assertEqualVectors(expected, results[0]);
   ASSERT_EQ(
       results[0]->childAt(1)->wrappedVector()->encoding(),
@@ -3215,4 +3096,366 @@ TEST_F(MergeJoinTest, flatMapVectorLeftJoin) {
   ASSERT_EQ(
       results[0]->childAt(2)->wrappedVector()->encoding(),
       VectorEncoding::Simple::FLAT_MAP);
+}
+
+// The filter reads a flat map column that is not projected, so its filter
+// input column starts as a regular map and becomes a flat map when the copied
+// rows are flushed.
+TEST_F(MergeJoinTest, flatMapVectorFilterOnlyColumn) {
+  auto left = makeRowVector(
+      {"t_c0", "t_c1"},
+      {
+          makeFlatVector<int64_t>({1, 2, 3}),
+          makeFlatMapVector<int64_t, int64_t>({
+              {{1, 10}, {2, 20}},
+              {{1, 30}},
+              {{2, 50}},
+          }),
+      });
+  auto right = makeRowVector(
+      {"u_c0", "u_c1"},
+      {
+          makeFlatVector<int64_t>({1, 2, 3}),
+          makeFlatMapVector<int64_t, int64_t>({
+              {{1, 200}},
+              {{3, 300}},
+              {{1, 100}, {2, 500}},
+          }),
+      });
+
+  PlanBuilder builder;
+  auto plan = builder.values({left})
+                  .mergeJoin(
+                      {"t_c0"},
+                      {"u_c0"},
+                      builder.newPlan().values({right}).planNode(),
+                      "element_at(u_c1, 1) > 150",
+                      {"t_c0", "t_c1"},
+                      core::JoinType::kInner)
+                  .planNode();
+
+  auto expected = makeRowVector({
+      makeFlatVector<int64_t>({1}),
+      makeFlatMapVector<int64_t, int64_t>({{{1, 10}, {2, 20}}}),
+  });
+  facebook::velox::test::assertEqualVectors(
+      expected, AssertQueryBuilder(plan).copyResults(pool()));
+
+  // One row per output batch, so the filter input column is reused across
+  // batches whose rows hold different keys.
+  facebook::velox::test::assertEqualVectors(
+      expected,
+      AssertQueryBuilder(plan)
+          .config(core::QueryConfig::kPreferredOutputBatchRows, "1")
+          .config(core::QueryConfig::kMaxOutputBatchRows, "1")
+          .copyResults(pool()));
+}
+
+// Right side key groups span several batches, so the right side output is
+// copied row by row into flat output columns; other output batches start
+// without a left or right side batch. All must keep flat maps flat.
+TEST_F(MergeJoinTest, flatMapVectorAcrossBatches) {
+  using Entries = std::vector<std::pair<int32_t, std::optional<int64_t>>>;
+  auto makeBatches = [&](std::string_view prefix,
+                         const std::vector<std::vector<int64_t>>& keyBatches) {
+    std::vector<RowVectorPtr> maps;
+    std::vector<RowVectorPtr> flatMaps;
+    int32_t batch{0};
+    for (const auto& keyBatch : keyBatches) {
+      std::vector<std::optional<Entries>> entries;
+      for (vector_size_t row = 0; row < keyBatch.size(); ++row) {
+        if (row % 5 == 2) {
+          entries.emplace_back(std::nullopt);
+          continue;
+        }
+        Entries rowEntries;
+        for (int32_t key = batch; key < batch + 3; ++key) {
+          if ((row + key) % 2 == 0) {
+            rowEntries.emplace_back(
+                key,
+                row % 3 == 0
+                    ? std::nullopt
+                    : std::optional<int64_t>(keyBatch[row] * 10 + key));
+          }
+        }
+        entries.emplace_back(std::move(rowEntries));
+      }
+      auto keys = makeFlatVector<int64_t>(keyBatch);
+      auto map = makeNullableMapVector<int32_t, int64_t>(entries);
+      const std::vector<std::string> names = {
+          fmt::format("{}0", prefix), fmt::format("{}1", prefix)};
+      maps.push_back(makeRowVector(names, {keys, map}));
+      flatMaps.push_back(makeRowVector(
+          names, {keys, facebook::velox::test::withFlatMapBase(map)}));
+      ++batch;
+    }
+    return std::make_pair(maps, flatMaps);
+  };
+  const auto [leftMaps, leftFlatMaps] =
+      makeBatches("t", {{0, 1, 1, 2}, {3, 5, 5, 6}, {7, 9}});
+  const auto [rightMaps, rightFlatMaps] =
+      makeBatches("u", {{1, 1, 1}, {1, 2, 2}, {4, 5, 5}, {5, 8, 9}, {9}});
+
+  auto makePlan = [&](const std::vector<RowVectorPtr>& left,
+                      const std::vector<RowVectorPtr>& right,
+                      core::JoinType joinType) {
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    return PlanBuilder(planNodeIdGenerator)
+        .values(left)
+        .mergeJoin(
+            {"t0"},
+            {"u0"},
+            PlanBuilder(planNodeIdGenerator).values(right).planNode(),
+            "",
+            {"t0", "t1", "u0", "u1"},
+            joinType)
+        .planNode();
+  };
+
+  for (auto joinType :
+       {core::JoinType::kInner,
+        core::JoinType::kLeft,
+        core::JoinType::kRight,
+        core::JoinType::kFull}) {
+    SCOPED_TRACE(core::JoinTypeName::toName(joinType));
+    CursorParameters params;
+    params.queryConfigs = {
+        {core::QueryConfig::kPreferredOutputBatchRows, "4"},
+        {core::QueryConfig::kMaxOutputBatchRows, "4"},
+    };
+    assertFlatMapResults(
+        params,
+        makePlan(leftMaps, rightMaps, joinType),
+        makePlan(leftFlatMaps, rightFlatMaps, joinType),
+        {1, 3});
+  }
+}
+
+DEBUG_ONLY_TEST_F(MergeJoinTest, flatMapVectorReleasesRightBatches) {
+  constexpr int32_t kNumRightBatches{8};
+  auto left = makeRowVector(
+      {"t0"}, {makeFlatVector<int64_t>(kNumRightBatches, [](auto row) {
+        return row;
+      })});
+  std::vector<RowVectorPtr> right;
+  for (int32_t batch = 0; batch < kNumRightBatches; ++batch) {
+    right.push_back(makeRowVector(
+        {"u0", "u1"},
+        {
+            makeFlatVector<int64_t>({batch}),
+            makeFlatMapVector<int64_t, int64_t>({{{batch, batch * 10}}}),
+        }));
+  }
+
+  for (auto joinType :
+       {core::JoinType::kInner, core::JoinType::kLeft, core::JoinType::kFull}) {
+    SCOPED_TRACE(core::JoinTypeName::toName(joinType));
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    auto plan =
+        PlanBuilder(planNodeIdGenerator)
+            .values({left})
+            .mergeJoin(
+                {"t0"},
+                {"u0"},
+                PlanBuilder(planNodeIdGenerator).values(right).planNode(),
+                "",
+                {"t0", "u1"},
+                joinType)
+            .planNode();
+
+    int32_t maxPinned{0};
+    SCOPED_TESTVALUE_SET(
+        "facebook::velox::exec::Driver::runInternal::getOutput",
+        std::function<void(Operator*)>([&](Operator* op) {
+          if (op->operatorType() != "MergeJoin") {
+            return;
+          }
+          int32_t numPinned{0};
+          for (const auto& batch : right) {
+            if (batch->childAt(1).use_count() > 1) {
+              ++numPinned;
+            }
+          }
+          maxPinned = std::max(maxPinned, numPinned);
+        }));
+
+    auto results =
+        AssertQueryBuilder(plan)
+            .config(core::QueryConfig::kPreferredOutputBatchRows, "100")
+            .config(core::QueryConfig::kMaxOutputBatchRows, "100")
+            .copyResults(pool());
+    ASSERT_EQ(results->size(), kNumRightBatches);
+    ASSERT_LE(maxPinned, 1);
+  }
+}
+
+// Right side key groups span batches, so right rows are copied into flat output
+// columns. Each row holds a few of many keys, right rows repeat for several
+// left rows, and a right batch may hold maps instead of flat maps. A flat map
+// used only by the filter is copied as well.
+TEST_F(MergeJoinTest, flatMapVectorCopiedSparseKeys) {
+  using Entries = std::vector<std::pair<int32_t, std::optional<int64_t>>>;
+  constexpr int32_t kNumKeys{200};
+  auto makeBatches = [&](std::string_view prefix,
+                         const std::vector<std::vector<int64_t>>& keyBatches) {
+    std::vector<RowVectorPtr> maps;
+    std::vector<RowVectorPtr> flatMaps;
+    int32_t batch{0};
+    for (const auto& keyBatch : keyBatches) {
+      std::vector<std::optional<Entries>> entries;
+      for (vector_size_t row = 0; row < keyBatch.size(); ++row) {
+        if (row % 5 == 2) {
+          entries.emplace_back(std::nullopt);
+          continue;
+        }
+        Entries rowEntries;
+        const int32_t firstKey = (row * 37 + batch * 11) % kNumKeys;
+        for (int32_t i = 0; i < 3; ++i) {
+          rowEntries.emplace_back(
+              (firstKey + i * 67) % kNumKeys,
+              (row + i) % 4 == 0
+                  ? std::nullopt
+                  : std::optional<int64_t>(keyBatch[row] * 10 + i));
+        }
+        entries.emplace_back(std::move(rowEntries));
+      }
+      auto keys = makeFlatVector<int64_t>(keyBatch);
+      auto map = makeNullableMapVector<int32_t, int64_t>(entries);
+      const std::vector<std::string> names = {
+          fmt::format("{}0", prefix), fmt::format("{}1", prefix)};
+      maps.push_back(makeRowVector(names, {keys, map}));
+      flatMaps.push_back(makeRowVector(
+          names, {keys, facebook::velox::test::withFlatMapBase(map)}));
+      ++batch;
+    }
+    return std::make_pair(maps, flatMaps);
+  };
+  const auto [leftMaps, leftFlatMaps] =
+      makeBatches("t", {{1, 1, 2, 5, 5, 5, 7}, {8, 9, 9}});
+  const auto [rightMaps, rightFlatMaps] = makeBatches(
+      "u", {{1, 1, 1}, {1, 2, 3}, {5, 5}, {5, 6, 7, 8}, {8, 9}, {9, 9}});
+  std::vector<RowVectorPtr> rightMixed;
+  for (auto i = 0; i < rightMaps.size(); ++i) {
+    rightMixed.push_back(i % 2 == 0 ? rightMaps[i] : rightFlatMaps[i]);
+  }
+
+  auto makePlan = [&](const std::vector<RowVectorPtr>& left,
+                      const std::vector<RowVectorPtr>& right,
+                      const std::string& filter,
+                      const std::vector<std::string>& outputs,
+                      core::JoinType joinType) {
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    return PlanBuilder(planNodeIdGenerator)
+        .values(left)
+        .mergeJoin(
+            {"t0"},
+            {"u0"},
+            PlanBuilder(planNodeIdGenerator).values(right).planNode(),
+            filter,
+            outputs,
+            joinType)
+        .planNode();
+  };
+
+  CursorParameters params;
+  params.queryConfigs = {
+      {core::QueryConfig::kPreferredOutputBatchRows, "3"},
+      {core::QueryConfig::kMaxOutputBatchRows, "3"},
+  };
+  const std::vector<std::string> allColumns{"t0", "t1", "u0", "u1"};
+  for (auto joinType :
+       {core::JoinType::kInner,
+        core::JoinType::kLeft,
+        core::JoinType::kRight,
+        core::JoinType::kFull}) {
+    SCOPED_TRACE(core::JoinTypeName::toName(joinType));
+    {
+      SCOPED_TRACE("flat maps");
+      assertFlatMapResults(
+          params,
+          makePlan(leftMaps, rightMaps, "", allColumns, joinType),
+          makePlan(leftFlatMaps, rightFlatMaps, "", allColumns, joinType),
+          {1, 3});
+    }
+    {
+      SCOPED_TRACE("maps and flat maps");
+      assertFlatMapResults(
+          params,
+          makePlan(leftMaps, rightMaps, "", allColumns, joinType),
+          makePlan(leftFlatMaps, rightMixed, "", allColumns, joinType),
+          {1});
+    }
+    {
+      SCOPED_TRACE("filter only");
+      const std::string filter{
+          "element_at(u1, 67::INTEGER) IS NULL OR "
+          "element_at(t1, 37::INTEGER) IS NOT NULL"};
+      const std::vector<std::string> outputs{"t0", "u0"};
+      assertFlatMapResults(
+          params,
+          makePlan(leftMaps, rightMaps, filter, outputs, joinType),
+          makePlan(leftFlatMaps, rightFlatMaps, filter, outputs, joinType),
+          {});
+    }
+  }
+}
+
+TEST_F(MergeJoinTest, flatMapVectorCopiedKeysAbsentFromCopiedRows) {
+  auto left = makeRowVector({"t0"}, {makeFlatVector<int64_t>({1, 1})});
+  std::vector<RowVectorPtr> right{
+      makeRowVector(
+          {"u0", "u1"},
+          {
+              makeFlatVector<int64_t>({1, 1}),
+              makeFlatMapVector<int32_t, int64_t>({{{1, 10}}, {{2, 20}}}),
+          }),
+      makeRowVector(
+          {"u0", "u1"},
+          {
+              makeFlatVector<int64_t>({1, 2, 2}),
+              makeFlatMapVector<int32_t, int64_t>({
+                  {{3, 30}},
+                  {{1'000, 1}, {3, 31}},
+                  {{1'000, 2}},
+              }),
+          }),
+  };
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan = PlanBuilder(planNodeIdGenerator)
+                  .values({left})
+                  .mergeJoin(
+                      {"t0"},
+                      {"u0"},
+                      PlanBuilder(planNodeIdGenerator).values(right).planNode(),
+                      "",
+                      {"t0", "u1"},
+                      core::JoinType::kInner)
+                  .planNode();
+  auto expected = makeRowVector({
+      makeFlatVector<int64_t>({1, 1, 1, 1, 1, 1}),
+      makeFlatMapVector<int32_t, int64_t>({
+          {{1, 10}},
+          {{2, 20}},
+          {{3, 30}},
+          {{1, 10}},
+          {{2, 20}},
+          {{3, 30}},
+      }),
+  });
+
+  CursorParameters params;
+  params.planNode = plan;
+  auto cursor = TaskCursor::create(params);
+  std::vector<RowVectorPtr> results;
+  readCursorAsync(
+      *cursor,
+      [](TaskCursor* taskCursor) {
+        taskCursor->setNoMoreSplits();
+        return ContinueFuture::makeEmpty();
+      },
+      5'000'000,
+      [&](const RowVectorPtr& vector) { results.push_back(vector); });
+  ASSERT_EQ(results.size(), 1);
+  facebook::velox::test::assertEqualVectors(expected, results[0]);
 }

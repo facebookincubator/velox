@@ -74,6 +74,8 @@ void extractCompressionType(
     case EncodingType::Fsst:
     case EncodingType::PFOR:
     case EncodingType::PartitionedEliasFano:
+    case EncodingType::Reversed:
+    case EncodingType::MainlyInteger:
     case EncodingType::SimdForBitpack:
     // SubIntSplit integration is disabled; it carries no separate compression
     // byte, so treat it like the other encodings handled here.
@@ -342,13 +344,25 @@ void traverseEncodings(
       break;
     }
     case EncodingType::Fsst: {
+      const Encoding::Options options{.useVarintRowCount = useVarintRowCount};
       traverseEncodings(
-          FsstEncoding::lengthsEncoding(stream),
+          FsstEncoding::lengthsEncoding(stream, options),
           level + 1,
           0,
           "Lengths",
           useVarintRowCount,
           visitor);
+      const auto decodedLengths =
+          FsstEncoding::decodedLengthsEncoding(stream, options);
+      if (!decodedLengths.empty()) {
+        traverseEncodings(
+            decodedLengths,
+            level + 1,
+            1,
+            "DecodedLengths",
+            useVarintRowCount,
+            visitor);
+      }
       break;
     }
     case EncodingType::SparseBool: {
@@ -383,6 +397,43 @@ void traverseEncodings(
           visitor);
       break;
     }
+    case EncodingType::MainlyInteger: {
+      // A child the stream omits is not traversed.
+      const char* pos = stream.data() + dataOffset;
+      const char* const end = stream.data() + stream.size();
+      const uint32_t isIntegerBytes = varint::readVarint32(&pos);
+      if (isIntegerBytes > 0) {
+        traverseEncodings(
+            {pos, isIntegerBytes},
+            level + 1,
+            0,
+            "IsInteger",
+            useVarintRowCount,
+            visitor);
+      }
+      pos += isIntegerBytes;
+      const uint32_t integerBytes = varint::readVarint32(&pos);
+      if (integerBytes > 0) {
+        traverseEncodings(
+            {pos, integerBytes},
+            level + 1,
+            1,
+            "Integers",
+            useVarintRowCount,
+            visitor);
+      }
+      pos += integerBytes;
+      if (pos < end) {
+        traverseEncodings(
+            {pos, static_cast<size_t>(end - pos)},
+            level + 1,
+            2,
+            "Exceptions",
+            useVarintRowCount,
+            visitor);
+      }
+      break;
+    }
     case EncodingType::Dictionary: {
       const char* pos = stream.data() + dataOffset;
       const uint32_t alphabetBytes = encoding::readUint32(pos);
@@ -404,19 +455,20 @@ void traverseEncodings(
       break;
     }
     case EncodingType::SharedDictionary: {
-      const char* pos = stream.data() + prefixSize(stream, useVarintRowCount);
-      const auto indicesOffset = static_cast<size_t>(pos - stream.data());
-      NIMBLE_CHECK_LT(
-          indicesOffset,
-          stream.size(),
-          "Shared dictionary encoding is missing its indices.");
-      traverseEncodings(
-          {pos, stream.size() - indicesOffset},
-          level + 1,
-          0,
-          "Indices",
+      traverseSharedDictionaryChildren(
+          stream,
           useVarintRowCount,
-          visitor);
+          [&](std::string_view child,
+              uint32_t childIndex,
+              const std::string& childName) {
+            traverseEncodings(
+                child,
+                level + 1,
+                childIndex,
+                childName,
+                useVarintRowCount,
+                visitor);
+          });
       break;
     }
     case EncodingType::RLE: {
@@ -485,6 +537,16 @@ void traverseEncodings(
           visitor);
       break;
     }
+    case EncodingType::Reversed: {
+      traverseEncodings(
+          stream.substr(dataOffset),
+          level + 1,
+          0,
+          "Values",
+          useVarintRowCount,
+          visitor);
+      break;
+    }
     case EncodingType::Sentinel: {
       const char* pos = stream.data() + dataOffset + 8;
       traverseEncodings(
@@ -526,6 +588,28 @@ void traverseEncodings(
             EncodingPropertyType,
             EncodingProperty> /* properties */)> visitor) {
   traverseEncodings(stream, 0, 0, "", /*useVarintRowCount=*/false, visitor);
+}
+
+void traverseSharedDictionaryChildren(
+    std::string_view stream,
+    bool useVarintRowCount,
+    const std::function<void(std::string_view, uint32_t, const std::string&)>&
+        visitor) {
+  // A child the stream omits is not traversed.
+  std::string_view body = stream.substr(prefixSize(stream, useVarintRowCount));
+  const auto indices = encoding::readLengthPrefixedBytes(body);
+  if (!indices.empty()) {
+    visitor(indices, /*index=*/0, "Indices");
+  }
+  const auto inDictionary = encoding::readLengthPrefixedBytes(body);
+  if (!inDictionary.empty()) {
+    visitor(inDictionary, /*index=*/1, "InDictionary");
+  }
+
+  // The exceptions run to the end of the stream.
+  if (!body.empty()) {
+    visitor(body, /*index=*/2, "Exceptions");
+  }
 }
 
 std::string getStreamInputLabel(nimble::ChunkedStream& stream) {

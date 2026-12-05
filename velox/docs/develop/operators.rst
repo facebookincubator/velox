@@ -40,6 +40,7 @@ AggregationNode             HashAggregation or StreamingAggregation
 GroupIdNode                 GroupId
 MarkDistinctNode            MarkDistinct
 MarkSortedNode              MarkSorted
+ObserveNode                 Observe
 HashJoinNode                HashProbe and HashBuild
 MergeJoinNode               MergeJoin
 NestedLoopJoinNode          NestedLoopJoinProbe and NestedLoopJoinBuild
@@ -65,6 +66,7 @@ RowNumberNode               RowNumber
 TopNRowNumberNode           TopNRowNumber
 MixedUnionNode              MixedUnion
 RPCNode                     RPC
+PythonCallNode              PythonCall
 ==========================  ==============================================   ===========================
 
 Plan Nodes
@@ -1138,6 +1140,34 @@ batch.
   * - sortingOrders
     - Sorting order for each sorting key above. The supported sort orders are asc nulls first, asc nulls last, desc nulls first and desc nulls last.
 
+ObserveNode
+~~~~~~~~~~~
+
+The Observe operator passes input columns through and computes global aggregates over its
+input on the side, for the caller of the task. Each operator instance computes the aggregates' partial (intermediate) state over the rows it sees
+and hands that one row to the task's ``onObserved`` callback, keyed by the node's id. The
+caller merges the partial rows of all drivers and tasks with a final aggregation. Creating a
+task for a plan with an ObserveNode fails without the callback.
+
+The operator hands over its row when its input ends. When the pipeline stops before that,
+such as under a LIMIT or after a failure, it hands over the row from what it saw so far; the
+caller knows whether the task failed and decides whether to keep the rows of a failed task. The row is allocated from the operator's memory pool:
+the callback copies it to keep it past the call.
+
+.. list-table::
+  :widths: 10 30
+  :align: left
+  :header-rows: 1
+
+  * - Property
+    - Description
+  * - aggregateNames
+    - Names of the columns of the partial row, one per aggregate.
+  * - aggregates
+    - Aggregates to compute. Each aggregate's call type is its intermediate type, as for a partial AggregationNode. Inputs are input columns or constants, and masks are input columns. DISTINCT and ordering are not supported.
+  * - outputType
+    - Input columns to pass through, a subset of the input in any order. Columns only the aggregates read can be left out.
+
 MixedUnionNode
 ~~~~~~~~~~~~~~
 
@@ -1277,6 +1307,69 @@ the RPC node reads them by name.
 .. note::
    ``streamingMode`` is what the query asked for, not what the function will do
    about it — see :ref:`Execution mode and dispatch path <RPCDispatchPath>`.
+
+.. _PythonCallNode:
+
+PythonCallNode
+~~~~~~~~~~~~~~
+
+The Python call operation evaluates Python functions, such as Python UDFs, on
+its input and outputs their results next to the input columns it passes
+through. The calls run in a Python worker process, one per driver, started in
+the node's Python environment. ``velox/exec/python/README.md`` defines the
+protocol between Velox and the worker, and how Velox values map to Python
+values. The corresponding operator is ``PythonCall``, built when Velox is built
+with ``VELOX_ENABLE_PYTHON_CALL``.
+
+An upstream ``ProjectNode`` computes argument expressions into columns;
+arguments may also be constants. A call whose argument is another Python call,
+as in ``f(g(x))``, runs both functions in the worker, and ``g``'s results reach
+``f`` without a round trip through Velox. Equal calls run once: calls of the
+same functions on the same arguments, when every function among them is
+deterministic. Each call that involves a nondeterministic function runs on its
+own.
+
+A query that runs Python calls sets the resolvers of its environment URIs on its
+``QueryCtx`` as a ``PythonEnvironmentResolvers`` registry. Each resolver turns
+the URIs of one scheme into a Python interpreter to start;
+``FileEnvironmentResolver`` handles ``file://<interpreter path>``.
+
+A row whose call fails, because the function raised or returned a value that is
+not of the declared type, fails the query. A call wrapped in ``try`` returns
+NULL for that row instead. A MAP result whose keys repeat under Velox's
+equality, such as REAL keys that differ in Python but are equal once stored,
+fails the same way.
+
+.. list-table::
+   :widths: 10 30
+   :align: left
+   :header-rows: 1
+
+   * - Property
+     - Description
+   * - environmentUri
+     - URI of the Python environment the worker runs in, such as
+       ``file:///usr/bin/python3``.
+   * - pythonVersion
+     - The Python major.minor version the functions were pickled with. The
+       environment's interpreter must run the same version.
+   * - functions
+     - The functions the calls run: each function's own name, used in error
+       messages, its pickled code, and whether it is deterministic. Each is
+       stored under a key unique in the node, which the calls use as their
+       name. A function's own name can't serve as the key: two functions can
+       share one, as Python lambdas, all named ``<lambda>``, do; and calls of
+       one key must have one result type, so a function called for two result
+       types needs two keys.
+   * - names
+     - Names of the calls' output columns, one per call.
+   * - calls
+     - The calls, each a ``CallTypedExpr`` that names a function in
+       ``functions``, possibly wrapped in ``try``. Their arguments are input
+       columns, constants, or other Python calls.
+   * - outputType
+     - The calls' columns and the input columns passed through, in any order
+       (stated explicitly to allow column pruning).
 
 GPU Operators (cuDF)
 --------------------

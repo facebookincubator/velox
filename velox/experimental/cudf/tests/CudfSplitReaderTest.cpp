@@ -18,6 +18,7 @@
 #include "velox/experimental/cudf/connectors/hive/CudfSplitReader.h"
 #include "velox/experimental/cudf/tests/utils/CudfHiveConnectorTestBase.h"
 
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/caching/FileHandle.h"
 #include "velox/common/config/Config.h"
 
@@ -66,15 +67,7 @@ TEST_F(CudfSplitReaderTest, setsPushdownFilterAfterReadingMetadata) {
 
   auto properties = std::make_shared<config::ConfigBase>(
       std::unordered_map<std::string, std::string>{});
-  auto connectorQueryCtx =
-      ::facebook::velox::connector::ConnectorQueryCtx::Builder()
-          .operatorPool(pool_.get())
-          .connectorPool(pool_.get())
-          .sessionProperties(properties.get())
-          .queryId("query.CudfSplitReaderTest")
-          .taskId("task.CudfSplitReaderTest")
-          .planNodeId("plan.CudfSplitReaderTest")
-          .build();
+  auto connectorQueryCtx = makeConnectorQueryCtx(properties.get());
   FileHandleFactory fileHandleFactory(
       std::make_unique<FileHandleCache>(1000),
       std::make_unique<FileHandleGenerator>());
@@ -118,6 +111,41 @@ TEST_F(CudfSplitReaderTest, setsPushdownFilterAfterReadingMetadata) {
   EXPECT_EQ(runtimeStats.processedSplits, 1);
 }
 
+TEST_F(CudfSplitReaderTest, timestampConfigRejectsDays) {
+  const auto days =
+      std::to_string(static_cast<int32_t>(cudf::type_id::TIMESTAMP_DAYS));
+  const auto micros = std::to_string(
+      static_cast<int32_t>(cudf::type_id::TIMESTAMP_MICROSECONDS));
+  const config::ConfigBase emptySession(
+      std::unordered_map<std::string, std::string>{});
+  const config::ConfigBase daysSession(
+      std::unordered_map<std::string, std::string>{
+          {CudfHiveConfig::kTimestampTypeSession, days}});
+  const config::ConfigBase microsSession(
+      std::unordered_map<std::string, std::string>{
+          {CudfHiveConfig::kTimestampTypeSession, micros}});
+  const CudfHiveConfig daysConfig(
+      std::make_shared<config::ConfigBase>(
+          std::unordered_map<std::string, std::string>{
+              {CudfHiveConfig::kTimestampType, days}}));
+  const CudfHiveConfig microsConfig(
+      std::make_shared<config::ConfigBase>(
+          std::unordered_map<std::string, std::string>{
+              {CudfHiveConfig::kTimestampType, micros}}));
+  VELOX_ASSERT_USER_THROW(
+      daysConfig.timestampType(), "Invalid Parquet TIMESTAMP reader unit");
+  VELOX_ASSERT_USER_THROW(
+      daysConfig.timestampTypeSession(&emptySession),
+      "Invalid Parquet TIMESTAMP reader unit");
+  VELOX_ASSERT_USER_THROW(
+      microsConfig.timestampTypeSession(&daysSession),
+      "Invalid Parquet TIMESTAMP reader unit");
+  // A valid session override still takes precedence over the connector.
+  EXPECT_EQ(
+      daysConfig.timestampTypeSession(&microsSession).id(),
+      cudf::type_id::TIMESTAMP_MICROSECONDS);
+}
+
 // The reader casts file timestamps to the session's
 // parquet.reader.timestamp_type when the session sets it, and to the
 // connector's parquet.reader.timestamp-type otherwise.
@@ -141,15 +169,7 @@ TEST_F(CudfSplitReaderTest, timestampTypeFollowsSession) {
           const std::unordered_map<std::string, std::string>& session) {
         auto sessionProperties = std::make_shared<config::ConfigBase>(
             std::unordered_map<std::string, std::string>(session));
-        auto connectorQueryCtx =
-            ::facebook::velox::connector::ConnectorQueryCtx::Builder()
-                .operatorPool(pool_.get())
-                .connectorPool(pool_.get())
-                .sessionProperties(sessionProperties.get())
-                .queryId("query.CudfSplitReaderTest")
-                .taskId("task.CudfSplitReaderTest")
-                .planNodeId("plan.CudfSplitReaderTest")
-                .build();
+        auto connectorQueryCtx = makeConnectorQueryCtx(sessionProperties.get());
         FileHandleFactory fileHandleFactory(
             std::make_unique<FileHandleCache>(1000),
             std::make_unique<FileHandleGenerator>());

@@ -55,11 +55,12 @@ class SentinelEncodingView final : public TypedEncodingView<T> {
         payloadSize,
         "Sentinel encoding is missing its null count or value-stream length");
     const char* position = data.data() + this->dataOffset_;
+    const char* const dataEnd = data.data() + data.size();
     const auto numNulls = encoding::readUint32(position);
     NIMBLE_CHECK_LE(
         numNulls, this->rowCount_, "Sentinel null count exceeds row count");
     const auto valuesSize = encoding::readUint32(position);
-    const auto remainingSize = static_cast<size_t>(data.end() - position);
+    const auto remainingSize = static_cast<size_t>(dataEnd - position);
     constexpr auto kSentinelSize =
         std::is_same_v<physicalType, std::string_view> ? sizeof(uint32_t)
                                                        : sizeof(physicalType);
@@ -77,44 +78,47 @@ class SentinelEncodingView final : public TypedEncodingView<T> {
       const auto sentinelSize = encoding::readUint32(position);
       NIMBLE_CHECK_LE(
           sentinelSize,
-          static_cast<size_t>(data.end() - position),
+          static_cast<size_t>(dataEnd - position),
           "Sentinel string exceeds payload bounds");
       sentinel_ = {position, sentinelSize};
       position += sentinelSize;
     } else {
       sentinel_ = encoding::read<physicalType>(position);
     }
-    NIMBLE_CHECK_EQ(
-        position, data.end(), "Sentinel encoding has trailing data");
+    NIMBLE_CHECK_EQ(position, dataEnd, "Sentinel encoding has trailing data");
     NIMBLE_CHECK_EQ(
         values_->rowCount(),
         this->rowCount_,
         "Sentinel child row count must match its parent");
   }
 
+  /// Reads the rows with one read of the child that takes `addStringBuffer`,
+  /// so that the child passes the buffers of the strings, then clears the rows
+  /// that equal the sentinel. Reads never return the sentinel, which points
+  /// into the input.
   uint32_t read(
       std::span<const uint32_t> indices,
       const std::function<void(uint32_t)>& setNull,
+      const std::function<void(velox::BufferPtr)>& addStringBuffer,
       void* output) const final {
     NIMBLE_CHECK_LE(indices.size(), std::numeric_limits<uint32_t>::max());
     auto* physicalOutput = static_cast<physicalType*>(output);
-    values_->readAt(indices, physicalOutput);
+    values_->read(
+        indices, /*setNull=*/[](uint32_t) {}, addStringBuffer, physicalOutput);
     return normalizeNulls(
         physicalOutput, static_cast<uint32_t>(indices.size()), &setNull);
   }
 
+  /// Does the same as the read of indices above for ordered, disjoint ranges.
   uint32_t read(
       std::span<const RowRange> ranges,
       const std::function<void(uint32_t)>& setNull,
+      const std::function<void(velox::BufferPtr)>& addStringBuffer,
       void* output) const final {
     const auto numRows = this->checkReadRanges(ranges);
     auto* physicalOutput = static_cast<physicalType*>(output);
-    uint32_t outputOffset{0};
-    for (const auto& range : ranges) {
-      values_->read(
-          range.startRow, range.numRows(), physicalOutput + outputOffset);
-      outputOffset += range.numRows();
-    }
+    values_->read(
+        ranges, /*setNull=*/[](uint32_t) {}, addStringBuffer, physicalOutput);
     return normalizeNulls(physicalOutput, numRows, &setNull);
   }
 

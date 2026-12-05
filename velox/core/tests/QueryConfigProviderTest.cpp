@@ -16,10 +16,25 @@
 
 #include "velox/core/QueryConfigProvider.h"
 #include <gtest/gtest.h>
+#include <algorithm>
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/QueryConfig.h"
 
 using namespace facebook::velox::config;
 using namespace facebook::velox::core;
+
+namespace {
+
+// Returns the property named 'name'. Fails if there is none.
+const ConfigProperty& getProperty(
+    const std::vector<ConfigProperty>& properties,
+    std::string_view name) {
+  const auto it = std::ranges::find(properties, name, &ConfigProperty::name);
+  VELOX_CHECK(it != properties.end(), "Property not found: {}", name);
+  return *it;
+}
+
+} // namespace
 
 class QueryConfigProviderTest : public ::testing::Test {
  protected:
@@ -49,89 +64,106 @@ TEST_F(QueryConfigProviderTest, noDuplicateNames) {
 }
 
 TEST_F(QueryConfigProviderTest, knownProperties) {
-  auto props = provider_.properties();
-
-  auto findProp =
-      [&](const std::string& name) -> std::optional<ConfigProperty> {
-    for (const auto& prop : props) {
-      if (prop.name == name) {
-        return prop;
-      }
-    }
-    return std::nullopt;
-  };
+  const auto props = provider_.properties();
 
   // Check a boolean property.
-  auto spillEnabled = findProp(QueryConfig::kSpillEnabled);
-  ASSERT_TRUE(spillEnabled.has_value());
-  EXPECT_EQ(spillEnabled->type, ConfigPropertyType::kBoolean);
-  EXPECT_EQ(spillEnabled->defaultValue, "false");
+  const auto& spillEnabled = getProperty(props, QueryConfig::kSpillEnabled);
+  EXPECT_EQ(spillEnabled.type, ConfigPropertyType::kBoolean);
+  EXPECT_EQ(spillEnabled.defaultValue, "false");
 
   // Check a string property.
-  auto sessionTz = findProp(QueryConfig::kSessionTimezone);
-  ASSERT_TRUE(sessionTz.has_value());
-  EXPECT_EQ(sessionTz->type, ConfigPropertyType::kString);
-  EXPECT_EQ(sessionTz->defaultValue, "");
+  const auto& sessionTz = getProperty(props, QueryConfig::kSessionTimezone);
+  EXPECT_EQ(sessionTz.type, ConfigPropertyType::kString);
+  EXPECT_EQ(sessionTz.defaultValue, "");
 
   // Check an integer property (macro-registered).
-  auto startTime = findProp(QueryConfig::kSessionStartTime);
-  ASSERT_TRUE(startTime.has_value());
-  EXPECT_EQ(startTime->type, ConfigPropertyType::kInteger);
-  EXPECT_EQ(startTime->defaultValue, "0");
+  const auto& startTime = getProperty(props, QueryConfig::kSessionStartTime);
+  EXPECT_EQ(startTime.type, ConfigPropertyType::kInteger);
+  EXPECT_EQ(startTime.defaultValue, "0");
 
   // Check a double property (macro-registered).
-  auto cpuOverhead =
-      findProp(QueryConfig::kExprAdaptiveCpuSamplingMaxOverheadPct);
-  ASSERT_TRUE(cpuOverhead.has_value());
-  EXPECT_EQ(cpuOverhead->type, ConfigPropertyType::kDouble);
-  EXPECT_EQ(cpuOverhead->defaultValue, "1");
+  const auto& cpuOverhead =
+      getProperty(props, QueryConfig::kExprAdaptiveCpuSamplingMaxOverheadPct);
+  EXPECT_EQ(cpuOverhead.type, ConfigPropertyType::kDouble);
+  EXPECT_EQ(cpuOverhead.defaultValue, "1");
 
-  auto rpcRateLimiterMinLimit = findProp(QueryConfig::kRpcRateLimiterMinLimit);
-  ASSERT_TRUE(rpcRateLimiterMinLimit.has_value());
-  EXPECT_EQ(rpcRateLimiterMinLimit->type, ConfigPropertyType::kInteger);
-  EXPECT_EQ(rpcRateLimiterMinLimit->defaultValue, "50");
+  const auto& rpcRateLimiterMinLimit =
+      getProperty(props, QueryConfig::kRpcRateLimiterMinLimit);
+  EXPECT_EQ(rpcRateLimiterMinLimit.type, ConfigPropertyType::kInteger);
+  EXPECT_EQ(rpcRateLimiterMinLimit.defaultValue, "50");
 
-  auto rpcRateLimiterMaxLimit = findProp(QueryConfig::kRpcRateLimiterMaxLimit);
-  ASSERT_TRUE(rpcRateLimiterMaxLimit.has_value());
-  EXPECT_EQ(rpcRateLimiterMaxLimit->type, ConfigPropertyType::kInteger);
-  EXPECT_EQ(rpcRateLimiterMaxLimit->defaultValue, "200");
+  const auto& rpcRateLimiterMaxLimit =
+      getProperty(props, QueryConfig::kRpcRateLimiterMaxLimit);
+  EXPECT_EQ(rpcRateLimiterMaxLimit.type, ConfigPropertyType::kInteger);
+  EXPECT_EQ(rpcRateLimiterMaxLimit.defaultValue, "200");
 
-  auto rpcRateLimiterHardLimit =
-      findProp(QueryConfig::kRpcRateLimiterHardLimit);
-  ASSERT_TRUE(rpcRateLimiterHardLimit.has_value());
-  EXPECT_EQ(rpcRateLimiterHardLimit->type, ConfigPropertyType::kInteger);
-  EXPECT_EQ(rpcRateLimiterHardLimit->defaultValue, "-1");
+  const auto& rpcRateLimiterTightenLimit =
+      getProperty(props, QueryConfig::kRpcRateLimiterTightenLimit);
+  EXPECT_EQ(rpcRateLimiterTightenLimit.type, ConfigPropertyType::kBoolean);
+  EXPECT_EQ(rpcRateLimiterTightenLimit.defaultValue, "false");
+
+  const auto& rpcRateLimiterHardLimit =
+      getProperty(props, QueryConfig::kRpcRateLimiterHardLimit);
+  EXPECT_EQ(rpcRateLimiterHardLimit.type, ConfigPropertyType::kInteger);
+  EXPECT_EQ(rpcRateLimiterHardLimit.defaultValue, "-1");
 }
 
-TEST(QueryConfigProviderConfigOverridesTest, overridesApplied) {
-  QueryConfigProvider provider(
-      {{QueryConfig::kSpillEnabled, "true"},
-       {QueryConfig::kSessionTimezone, "UTC"}});
-  auto props = provider.properties();
-
-  auto findProp =
-      [&](const std::string& name) -> std::optional<ConfigProperty> {
-    for (const auto& prop : props) {
-      if (prop.name == name) {
-        return prop;
-      }
-    }
-    return std::nullopt;
-  };
+TEST_F(QueryConfigProviderTest, overridesApplied) {
+  const QueryConfigProvider provider(
+      /*configOverrides=*/
+      {
+          {QueryConfig::kSpillEnabled, "true"},
+          {QueryConfig::kSessionTimezone, "UTC"},
+      },
+      /*fixedProperties=*/{});
+  const auto props = provider.properties();
 
   // Overridden properties reflect config-file values.
-  auto spillEnabled = findProp(QueryConfig::kSpillEnabled);
-  ASSERT_TRUE(spillEnabled.has_value());
-  EXPECT_EQ(spillEnabled->defaultValue, "true");
-
-  auto sessionTz = findProp(QueryConfig::kSessionTimezone);
-  ASSERT_TRUE(sessionTz.has_value());
-  EXPECT_EQ(sessionTz->defaultValue, "UTC");
+  EXPECT_EQ(
+      getProperty(props, QueryConfig::kSpillEnabled).defaultValue, "true");
+  EXPECT_EQ(
+      getProperty(props, QueryConfig::kSessionTimezone).defaultValue, "UTC");
 
   // Non-overridden properties retain code defaults.
-  auto startTime = findProp(QueryConfig::kSessionStartTime);
-  ASSERT_TRUE(startTime.has_value());
-  EXPECT_EQ(startTime->defaultValue, "0");
+  EXPECT_EQ(
+      getProperty(props, QueryConfig::kSessionStartTime).defaultValue, "0");
+}
+
+TEST_F(QueryConfigProviderTest, fixedProperties) {
+  // A fixed property takes its value from the config overrides, and it is the
+  // only fixed property.
+  {
+    const QueryConfigProvider provider(
+        /*configOverrides=*/{{QueryConfig::kIgnoreTimeZoneLabel, "true"}},
+        /*fixedProperties=*/{QueryConfig::kIgnoreTimeZoneLabel});
+    const auto props = provider.properties();
+
+    const auto& property =
+        getProperty(props, QueryConfig::kIgnoreTimeZoneLabel);
+    EXPECT_EQ(property.defaultValue, "true");
+    EXPECT_TRUE(property.fixed);
+    EXPECT_EQ(std::ranges::count_if(props, &ConfigProperty::fixed), 1);
+  }
+
+  // A fixed property without a config override keeps the code default.
+  {
+    const QueryConfigProvider provider(
+        /*configOverrides=*/{},
+        /*fixedProperties=*/{QueryConfig::kIgnoreTimeZoneLabel});
+    const auto props = provider.properties();
+
+    const auto& property =
+        getProperty(props, QueryConfig::kIgnoreTimeZoneLabel);
+    EXPECT_EQ(property.defaultValue, "false");
+    EXPECT_TRUE(property.fixed);
+  }
+}
+
+TEST_F(QueryConfigProviderTest, unknownFixedProperty) {
+  VELOX_ASSERT_RUNTIME_THROW(
+      QueryConfigProvider(
+          /*configOverrides=*/{}, /*fixedProperties=*/{"unknown"}),
+      "Unknown fixed query config property: unknown");
 }
 
 TEST_F(QueryConfigProviderTest, normalizePassthrough) {

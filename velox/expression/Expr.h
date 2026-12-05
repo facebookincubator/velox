@@ -20,8 +20,10 @@
 #include <vector>
 
 #include <folly/container/F14Map.h>
+#include <folly/container/F14Set.h>
 
 #include "velox/common/time/CpuWallTimer.h"
+#include "velox/core/ExprDag.h"
 #include "velox/core/ExpressionEvaluator.h"
 #include "velox/exec/trace/TraceWriter.h"
 #include "velox/expression/EvalCtx.h"
@@ -349,20 +351,14 @@ class Expr {
     isMultiplyReferenced_ = true;
   }
 
-  /// True if this is a special form where the next argument will always be
-  /// evaluated on a subset of the rows for which the previous one was
-  /// evaluated.  This is true of AND and no other at this time.  This implies
-  /// that lazies can be loaded on first use and not before starting evaluating
-  /// the form.  This is so because a subsequent use will never access rows that
-  /// were not in scope for the previous one.
-  virtual bool evaluatesArgumentsOnNonIncreasingSelection() const {
-    return false;
-  }
-
   std::vector<common::Subfield> extractSubfields() const;
 
+  // Appends the subfields this expression reads to 'subfields'. 'visited'
+  // holds the expressions already walked, so a shared subexpression adds its
+  // subfields once.
   virtual void extractSubfieldsImpl(
       folly::F14FastMap<std::string, int32_t>* shadowedNames,
+      folly::F14FastSet<const Expr*>* visited,
       std::vector<common::Subfield>* subfields) const;
 
   template <typename T>
@@ -390,6 +386,14 @@ class Expr {
     return distinctFields_;
   }
 
+  /// When this expression is evaluated as a filter, returns the fields in
+  /// distinctFields() that it reads for every row that passes. A lazy vector
+  /// for one of these fields is therefore loaded for all passing rows. A field
+  /// outside this set may be read for only some of them, e.g. a field used in
+  /// one branch of an IF, so a caller that also outputs it must load it before
+  /// evaluation.
+  std::vector<FieldReference*> fieldsReadForAllPassingRows() const;
+
   static bool isSameFields(
       const std::vector<FieldReference*>& fields1,
       const std::vector<FieldReference*>& fields2);
@@ -406,7 +410,9 @@ class Expr {
   }
 
   /// @param recursive If true, the output includes input expressions and all
-  /// their inputs recursively.
+  /// their inputs recursively. A shared subexpression is written out once,
+  /// followed by an "as #N" label, and every later occurrence prints just
+  /// "#N".
   virtual std::string toString(bool recursive = true) const;
 
   /// Return the expression as SQL string.
@@ -468,8 +474,6 @@ class Expr {
       const SelectivityVector& rows,
       EvalCtx& context,
       VectorPtr& result) const;
-
-  void clearMetaData();
 
   // No need to peel encoding or remove sure nulls for default null propagating
   // expressions when the expression has single parent(the expression that
@@ -599,7 +603,36 @@ class Expr {
       VectorPtr& result);
 
  protected:
-  void appendInputs(std::stringstream& stream) const;
+  /// True if this is a special form where the next argument will always be
+  /// evaluated on a subset of the rows for which the previous one was
+  /// evaluated.  This is true of AND and no other at this time.  This implies
+  /// that lazies can be loaded on first use and not before starting evaluating
+  /// the form.  This is so because a subsequent use will never access rows that
+  /// were not in scope for the previous one.
+  virtual bool evaluatesArgumentsOnNonIncreasingSelection() const {
+    return false;
+  }
+
+  using ToStringContext = core::ExprDag::ToStringContext<Expr>;
+
+  // Appends this node's textual form to 'out', printing inputs with
+  // appendInputs() so that sharing is preserved. The default prints the name
+  // and the inputs.
+  //
+  // Invariant: a subclass that overrides toString() must also override this.
+  // One that prints inputs makes toString(true) return toStringWithSharing();
+  // one that does not, such as a constant, prints toString() here.
+  virtual void appendToString(std::string& out, ToStringContext& ctx) const;
+
+  // Prints this expression and its inputs, writing each shared subexpression
+  // once.
+  std::string toStringWithSharing() const;
+
+  // Appends this node's textual form, or "#N" for a shared node printed
+  // before.
+  void appendWithSharing(std::string& out, ToStringContext& ctx) const;
+
+  void appendInputs(std::string& out, ToStringContext& ctx) const;
 
   void appendInputsSql(
       std::stringstream& stream,
@@ -868,6 +901,10 @@ class ExprSet {
   /// used by memory arbitration to reclaim memory.
   void clearCache();
 
+  /// Releases the results of shared subexpressions computed for the current
+  /// batch, which are valid only within that batch.
+  void clearSharedSubexprs();
+
   core::ExecCtx* execCtx() const {
     return execCtx_;
   }
@@ -924,8 +961,6 @@ class ExprSet {
       bool excludeSpecialForm = false) const;
 
  protected:
-  void clearSharedSubexprs();
-
   /// Initializes adaptive CPU sampling state on the EvalCtx. Sets
   /// sampling flags, max overhead percentage, and measures CpuWallTimer
   /// overhead once per ExprSet.
@@ -1070,8 +1105,13 @@ bool unregisterExprSetListener(
 
 class SimpleExpressionEvaluator : public core::ExpressionEvaluator {
  public:
-  SimpleExpressionEvaluator(core::QueryCtx* queryCtx, memory::MemoryPool* pool)
-      : queryCtx_(queryCtx), pool_(pool) {}
+  /// @param driverUniqueId Driver unique id of the ExecCtx the evaluator
+  /// compiles with. See core::ExecCtx::driverUniqueId().
+  SimpleExpressionEvaluator(
+      core::QueryCtx* queryCtx,
+      memory::MemoryPool* pool,
+      std::optional<int64_t> driverUniqueId = std::nullopt)
+      : queryCtx_(queryCtx), pool_(pool), driverUniqueId_(driverUniqueId) {}
 
   std::unique_ptr<ExprSet> compile(
       const core::TypedExprPtr& expression) override {
@@ -1105,6 +1145,7 @@ class SimpleExpressionEvaluator : public core::ExpressionEvaluator {
 
   core::QueryCtx* const queryCtx_;
   memory::MemoryPool* const pool_;
+  const std::optional<int64_t> driverUniqueId_;
   std::unique_ptr<core::ExecCtx> execCtx_;
 };
 

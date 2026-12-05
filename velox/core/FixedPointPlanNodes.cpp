@@ -218,11 +218,9 @@ FixedPointNode::FixedPointNode(
         "FixedPointNode: stopWhenDeltaEmpty requires a non-shuffling fixed "
         "point, because the delta is local to a worker");
   }
-  // Worker 0 publishes iteration t+1's verdict only after every worker has
-  // received t's (see FixedPointOptions::publishVerdict).  Gathering every
-  // worker's partial rows ensures that; for a root that reads worker 0's own
-  // state, the body's shuffle does: worker 0's iteration reads rows every peer
-  // produces in the same iteration.
+  // A root that reads worker 0's own state decides for every worker from that
+  // state alone.  The body's shuffle is what brings every worker's rows into
+  // worker 0's state in each iteration.
   if (convergenceConfig_.verdictOnWorkerZero() &&
       convergenceConfig_.plan->root().inputs.empty()) {
     VELOX_USER_CHECK_GT(
@@ -625,6 +623,29 @@ void validateStages(
 void FixedPointNode::validatePlans() const {
   validateStages(
       body_, "plan", "the rows written back to the output state entry");
+  // A loop runs its plans in sub-tasks that hand observations to no one.
+  const auto checkNoObserve = [](const PlanNode* plan, std::string_view what) {
+    const auto* observe =
+        plan == nullptr ? nullptr : PlanNode::findFirstNode<ObserveNode>(plan);
+    VELOX_USER_CHECK_NULL(
+        observe,
+        "FixedPointNode: an ObserveNode in {} is not supported: {}",
+        what,
+        observe == nullptr ? "" : observe->id());
+  };
+  for (const auto& stage : body_.stages()) {
+    checkNoObserve(stage.plan.get(), "the body");
+  }
+  if (convergenceConfig_.plan.has_value()) {
+    for (const auto& stage : convergenceConfig_.plan->stages()) {
+      checkNoObserve(stage.plan.get(), "the convergence plan");
+    }
+  }
+  for (const auto& declaration : stateDeclarations_) {
+    checkNoObserve(
+        declaration->initialPlan().get(),
+        fmt::format("the initial plan for state {}", declaration->name()));
+  }
 }
 
 void FixedPointNode::validateWorkerCounts() const {

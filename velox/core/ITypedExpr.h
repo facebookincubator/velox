@@ -16,6 +16,7 @@
 #pragma once
 
 #include <atomic>
+#include "velox/core/ExprDag.h"
 
 #include <folly/container/F14Map.h>
 
@@ -51,21 +52,9 @@ struct ITypedExprComparer {
   bool operator()(const ITypedExpr* lhs, const ITypedExpr* rhs) const;
 };
 
-/// State threaded through sharing-aware expression printing. Expressions form a
-/// DAG: a shared subexpression is one node reached from several parents.
-/// Printing such a DAG as a tree takes time and space exponential in its depth.
-/// With this context each shared subexpression is written out once, followed by
-/// an "as #N" label, and every later occurrence prints just "#N".
-struct ExprToStringContext {
-  /// Number of times each node is reached in the DAG rooted at the expression
-  /// being printed. A node reached more than once is shared.
-  folly::F14FastMap<const ITypedExpr*, uint32_t> refCounts;
-
-  /// Labels assigned to shared nodes that have already been printed in full.
-  folly::F14FastMap<const ITypedExpr*, uint32_t> labels;
-
-  uint32_t nextLabel{1};
-};
+/// State for printing an expression with each shared subexpression written
+/// out once. See ExprDag::ToStringContext.
+using ExprToStringContext = ExprDag::ToStringContext<ITypedExpr>;
 
 /// Strongly-typed expression, e.g. literal, function call, etc.
 class ITypedExpr : public ISerializable {
@@ -197,8 +186,11 @@ class ITypedExpr : public ISerializable {
       return cached;
     }
 
-    // Combine this node's hash with its inputs' stored hashes.
-    size_t hash = bits::hashMix(type_->hashKind(), localHash());
+    // Combine this node's hash with its inputs' stored hashes. An input row
+    // equals any other input row, whatever its type, so its type stays out of
+    // its hash.
+    size_t hash = isInputKind() ? localHash()
+                                : bits::hashMix(type_->hashKind(), localHash());
     for (const auto& input : inputs_) {
       hash = bits::hashMix(hash, input->hash());
     }
@@ -239,6 +231,15 @@ class ITypedExpr : public ISerializable {
   std::string toStringWithSharing() const;
 
   folly::dynamic serializeBase(std::string_view name) const;
+
+  // Returns true if 'lhs' and 'rhs' are equal. Returns true right away for the
+  // same node, so a subexpression shared by both sides is compared once, not
+  // once per path to it.
+  static bool equal(const TypedExprPtr& lhs, const TypedExprPtr& rhs);
+
+  // Returns true if the inputs of this expression and 'other' are pairwise
+  // equal, compared with equal().
+  bool equalInputs(const ITypedExpr& other) const;
 
   std::vector<TypedExprPtr> rewriteInputsRecursive(
       const std::unordered_map<std::string, TypedExprPtr>& mapping) const {

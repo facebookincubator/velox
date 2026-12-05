@@ -23,6 +23,7 @@ namespace facebook::velox {
 
 template <typename T>
 void DictionaryVector<T>::setInternalState() {
+  VELOX_DCHECK_BUFFER_ALIGNED(indices_, vector_size_t);
   rawIndices_ = indices_->as<vector_size_t>();
 
   // Sanity check indices for non-null positions. Enabled in debug mode only to
@@ -87,8 +88,8 @@ DictionaryVector<T>::DictionaryVector(
       dictionaryIndices->size(),
       length * sizeof(vector_size_t),
       "Malformed dictionary, index array is shorter than DictionaryVector");
-  dictionaryValues_ = dictionaryValues;
-  indices_ = dictionaryIndices;
+  dictionaryValues_ = std::move(dictionaryValues);
+  indices_ = std::move(dictionaryIndices);
   setInternalState();
 }
 

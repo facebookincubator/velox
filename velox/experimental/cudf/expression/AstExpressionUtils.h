@@ -283,6 +283,11 @@ bool isOpAndInputsSupported(
 bool isAstExprSupported(const core::TypedExprPtr& expr) {
   using Op = cudf::ast::ast_operator;
 
+  // Root literals use a scalar fill rather than a decimal AST operation.
+  if (expr->isConstantKind() && expr->type()->isDecimal()) {
+    return true;
+  }
+
   // Reject expressions with types not yet supported in AST/JIT (currently
   // TIMESTAMP and DECIMAL).
   if (containsAstUnsupportedType(expr)) {
@@ -768,7 +773,7 @@ std::vector<ColumnOrView> precomputeSubexpressions(
           *scalars[scalarIndex],
           inputColumnViews[dependent_column_index].size(),
           stream,
-          get_output_mr());
+          withTempMr(get_output_mr()));
       precomputedColumns.push_back(std::move(newColumn));
     } else if (ins_name == "nested_column") {
       // Nested column already exists in input. Don't materialize.

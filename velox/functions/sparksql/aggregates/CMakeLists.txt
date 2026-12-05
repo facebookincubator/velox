@@ -17,7 +17,7 @@ velox_add_library(
   AverageAggregate.cpp
   BitmapConstructAggAggregate.cpp
   BitmapOrAggAggregate.cpp
-  BitwiseXorAggregate.cpp
+  BitwiseAggregates.cpp
   BloomFilterAggAggregate.cpp
   CentralMomentsAggregate.cpp
   CollectListAggregate.cpp
@@ -36,7 +36,7 @@ velox_add_library(
   AverageAggregate.h
   BitmapConstructAggAggregate.h
   BitmapOrAggAggregate.h
-  BitwiseXorAggregate.h
+  BitwiseAggregates.h
   BloomFilterAggAggregate.h
   CentralMomentsAggregate.h
   CollectListAggregate.h

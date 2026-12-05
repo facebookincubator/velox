@@ -176,6 +176,10 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
     bool overloaded{false};
     /// True when the shared limiter already applied the overload.
     bool sharedOverloadHandled{false};
+    /// True when a rejection since the last take was not named as a lack of
+    /// capacity. Such a rejection keeps WINDOW_AIMD's driver backoff under any
+    /// policy.
+    bool nonCapacityOverload{false};
   };
 
   /// Pairs completed responses with their query-pool memory charge.
@@ -262,6 +266,10 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
     int64_t numCompletionsSignaled{0};
     // Rejected rows admitted again for another attempt.
     int64_t numCapacityRetries{0};
+    // Hinted rejections of a rate quota, retried or not.
+    int64_t numQuotaRejections{0};
+    // Hinted rejections for lack of serving capacity, retried or not.
+    int64_t numCapacityRejections{0};
     // Retries a hint's minRetries granted after its budget ran out.
     int64_t numCapacityRetryFloorRetries{0};
     // Transport-reported overloaded attempts summed over completed rows.
@@ -317,6 +325,11 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
     capacityRetryEnabled_.store(enabled, std::memory_order_relaxed);
   }
 
+  /// Raises a PER_ROW window and its ceiling to 'maxWindow' when that is
+  /// higher. Never lowers either. Call before the first dispatch.
+  /// Thread-safe.
+  void raisePerRowMaxWindow(int64_t maxWindow);
+
   /// Set both the starting limit and the ceiling to maxWindow, overriding the
   /// per-mode default chosen in setStreamingMode(). This yields a fixed window
   /// only while no samples/errors are fed: onUnitError still halves it and
@@ -356,18 +369,8 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
 
   /// Drop every retained input vector, regardless of activeRowCount.
   ///
-  /// Called from RPCOperator::close() and ~RPCOperator(). In-flight RPC
-  /// callbacks hold a shared_ptr to this object, so it can outlive the
-  /// operator, the Task and the query's memory pools. The input vectors were
-  /// allocated from upstream operators' pools, so holding them past teardown
-  /// leaves a non-zero reservation on those pools; the arbitrator's
-  /// pool->reservedBytes() == 0 check then throws from ~MemoryPoolImpl() and
-  /// terminates the worker. If instead the last callback lands after the pools
-  /// are gone, ~RPCState() frees into freed memory.
-  ///
   /// Safe to call while RPCs are outstanding: completion callbacks only
-  /// deposit RPCResponse values and never read flatColumns, which is read
-  /// solely by the driver thread when building output.
+  /// deposit responses and never read the retained input vectors.
   void releaseAllInputBatches();
 
   /// Stops accepting completions and releases all retained resources.
@@ -386,8 +389,7 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
   /// into readyRows_ and notifies waiting drivers. The callback runs on
   /// the RPC client's executor thread, acquiring mutex_ internally.
   ///
-  /// @param selfPtr Shared pointer to this RPCState, captured by the callback
-  ///        to prevent premature destruction.
+  /// @param selfPtr Keeps this RPCState alive while registering the callbacks.
   /// @param rowId Globally unique row ID for correlation.
   /// @param location Row's location in the stored input batch.
   /// @param future The SemiFuture from client->call().
@@ -460,7 +462,7 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
   /// The callback runs on the RPC client's executor thread, acquiring
   /// mutex_ internally.
   ///
-  /// @param selfPtr Shared pointer to this RPCState (prevent destruction).
+  /// @param selfPtr Keeps this RPCState alive while registering the callbacks.
   /// @param future The normalized SemiFuture produced from
   ///        AsyncRPCFunction::flushBatch().
   /// @param rowLocations Locations mapping each request to its input batch
@@ -609,13 +611,19 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
   // Completes retry rows whose budget ran out with their last rejection.
   void failExpiredRetries(std::vector<RetryRow> expired);
 
-  // Moves a completed row into readyRows_ and notifies waiters. Called from
-  // the RPC completion callback, which runs on an executor thread.
-  void completeRow(
+  // Records the row completion and notifies waiters. Returns false if the
+  // state closed before the completion could be recorded.
+  bool completeRow(
       int64_t rowId,
       RowLocation location,
       RPCResponse response,
       int64_t rttNs);
+
+  // Records the batch completion time and notifies waiters. Returns false if
+  // the state closed before the completion could be recorded.
+  bool signalBatchCompletion(
+      std::atomic<int64_t>& completionTimeNs,
+      int64_t completedAtNs);
 
   // Extract the pending waiter promises and clear the queue, returning them
   // so the caller can fulfill them AFTER releasing mutex_. Must be called with
@@ -625,6 +633,10 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
   // would acquire that lock under mutex_ and invert lock order against the
   // driver thread (a potential deadlock TSAN flags).
   [[nodiscard]] std::vector<ContinuePromise> takeWaitersLocked();
+
+  // Counts a hinted rejection by the limit it hit. Must be called with mutex_
+  // held.
+  void countRejectionLocked(velox::rpc::CapacityRetryCause cause);
 
   // Extracts the ready batch referenced by 'it': computes its round-trip
   // latency, moves out the responses (capturing any error), erases the entry,
@@ -662,6 +674,9 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
   RetryFeedback retryFeedback_;
   // Rejected attempts sent back for another admission.
   int64_t numCapacityRetries_{0};
+  // Hinted rejections by the limit they hit; kUnknown counts in neither.
+  int64_t numQuotaRejections_{0};
+  int64_t numCapacityRejections_{0};
   // Retries scheduled past their hint's budget because of its minRetries.
   int64_t numCapacityRetryFloorRetries_{0};
   // Deadline (nanos) of the armed retry wake-up timer, or 0 when none is

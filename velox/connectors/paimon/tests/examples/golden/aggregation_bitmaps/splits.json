@@ -1,0 +1,46 @@
+[ {
+  "name" : "PaimonConnectorSplit",
+  "connectorId" : "paimon",
+  "snapshotId" : 3,
+  "tableType" : "PRIMARY_KEY",
+  "rawConvertible" : false,
+  "dataFiles" : [ {
+    "filePath" : "data/data-0dc5709a-41f1-4b12-8261-b7a488931f47-0.nimble",
+    "fileFormat" : "nimble",
+    "fileSize" : 2359,
+    "rowCount" : 5,
+    "level" : 0,
+    "minSequenceNumber" : 0,
+    "maxSequenceNumber" : 4,
+    "deleteRowCount" : 0,
+    "creationTimeMs" : 1795757725780,
+    "fileType" : "DATA",
+    "sourceType" : "APPEND"
+  }, {
+    "filePath" : "data/data-f072c2a8-e9c9-48ed-a7ba-d5b502aef2de-0.nimble",
+    "fileFormat" : "nimble",
+    "fileSize" : 2291,
+    "rowCount" : 2,
+    "level" : 0,
+    "minSequenceNumber" : 9,
+    "maxSequenceNumber" : 10,
+    "deleteRowCount" : 0,
+    "creationTimeMs" : 1795757726037,
+    "fileType" : "DATA",
+    "sourceType" : "APPEND"
+  }, {
+    "filePath" : "data/data-dfc04353-b4a0-4841-9c1a-dccb18a19a90-0.nimble",
+    "fileFormat" : "nimble",
+    "fileSize" : 2312,
+    "rowCount" : 4,
+    "level" : 0,
+    "minSequenceNumber" : 5,
+    "maxSequenceNumber" : 8,
+    "deleteRowCount" : 0,
+    "creationTimeMs" : 1795757725906,
+    "fileType" : "DATA",
+    "sourceType" : "APPEND"
+  } ],
+  "partitionKeys" : { },
+  "tableBucketNumber" : 0
+} ]

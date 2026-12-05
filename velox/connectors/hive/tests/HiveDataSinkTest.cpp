@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "velox/common/caching/AsyncDataCache.h"
 #include "velox/common/io/IoStatistics.h"
@@ -21,6 +22,7 @@
 
 #include <folly/ScopeGuard.h>
 #include <folly/init/Init.h>
+#include <folly/json.h>
 #include <folly/system/HardwareConcurrency.h>
 #include <re2/re2.h>
 #include "velox/common/base/Fs.h"
@@ -29,17 +31,20 @@
 #include "velox/connectors/ConnectorRegistry.h"
 #include "velox/connectors/hive/HiveConnector.h"
 #include "velox/connectors/hive/HiveDataSink.h"
+#include "velox/connectors/hive/SortingWriter.h"
+#include "velox/core/TableWriteTraits.h"
 #include "velox/dwio/common/BufferedInput.h"
 #include "velox/dwio/common/Options.h"
 #include "velox/dwio/common/tests/utils/RuntimeStatsInjectingWriter.h"
 #include "velox/dwio/dwrf/reader/DwrfReader.h"
-#include "velox/dwio/dwrf/writer/FlushPolicy.h"
 #include "velox/dwio/dwrf/writer/Writer.h"
 #include "velox/exec/Operator.h"
+#include "velox/exec/tests/utils/AssertQueryBuilder.h"
 
 #ifdef VELOX_ENABLE_PARQUET
 #include "velox/dwio/parquet/RegisterParquetReader.h"
 #include "velox/dwio/parquet/RegisterParquetWriter.h"
+#include "velox/dwio/parquet/common/ParquetConfig.h"
 #include "velox/dwio/parquet/reader/ParquetReader.h"
 #include "velox/dwio/parquet/writer/Writer.h"
 #endif
@@ -65,8 +70,7 @@ class HiveDataSinkTest : public exec::test::HiveConnectorTestBase {
     parquet::registerParquetWriterFactory();
 #endif
     Type::registerSerDe();
-    HiveSortingColumn::registerSerDe();
-    HiveBucketProperty::registerSerDe();
+    HiveConnector::registerSerDe();
 
     rowType_ =
         ROW({"c0", "c1", "c2", "c3", "c4", "c5", "c6"},
@@ -157,23 +161,24 @@ class HiveDataSinkTest : public exec::test::HiveConnectorTestBase {
       const std::vector<std::string>& partitionedBy = {},
       const std::shared_ptr<connector::hive::HiveBucketProperty>&
           bucketProperty = nullptr,
-      const std::shared_ptr<dwio::common::WriterOptions>& writerOptions =
-          nullptr,
-      const bool ensureFiles = false) {
+      const bool writeEmptyFile = false,
+      connector::hive::LocationHandle::TableType tableType =
+          connector::hive::LocationHandle::TableType::kNew,
+      HiveConfig::InsertExistingPartitionsBehavior
+          insertExistingPartitionsBehavior =
+              HiveConfig::InsertExistingPartitionsBehavior::kError) {
     return makeHiveInsertTableHandle(
         outputRowType->names(),
         outputRowType->children(),
         partitionedBy,
         bucketProperty,
-        makeLocationHandle(
-            outputDirectoryPath,
-            std::nullopt,
-            connector::hive::LocationHandle::TableType::kNew),
+        makeLocationHandle(outputDirectoryPath, std::nullopt, tableType),
         fileFormat,
         CompressionKind::CompressionKind_ZSTD,
         {}, // serdeParameters
-        writerOptions,
-        ensureFiles);
+        writeEmptyFile,
+        {}, // storageParameters
+        insertExistingPartitionsBehavior);
   }
 
   std::shared_ptr<HiveDataSink> createDataSink(
@@ -183,9 +188,7 @@ class HiveDataSinkTest : public exec::test::HiveConnectorTestBase {
       const std::vector<std::string>& partitionedBy = {},
       const std::shared_ptr<connector::hive::HiveBucketProperty>&
           bucketProperty = nullptr,
-      const std::shared_ptr<dwio::common::WriterOptions>& writerOptions =
-          nullptr,
-      const bool ensureFiles = false) {
+      const bool writeEmptyFile = false) {
     return std::make_shared<HiveDataSink>(
         rowType,
         createHiveInsertTableHandle(
@@ -194,8 +197,7 @@ class HiveDataSinkTest : public exec::test::HiveConnectorTestBase {
             fileFormat,
             partitionedBy,
             bucketProperty,
-            writerOptions,
-            ensureFiles),
+            writeEmptyFile),
         connectorQueryCtx_.get(),
         CommitStrategy::kNoCommit,
         connectorConfig_);
@@ -209,6 +211,130 @@ class HiveDataSinkTest : public exec::test::HiveConnectorTestBase {
       }
     }
     return files;
+  }
+
+  std::shared_ptr<HiveBucketProperty> uniqueKeyBucketProperty(
+      uint32_t numUniqueKeyColumns) {
+    const auto sortColumn = [](const char* name, bool ascending) {
+      return std::make_shared<HiveSortingColumn>(
+          name, core::SortOrder{ascending, ascending});
+    };
+    return std::make_shared<HiveBucketProperty>(
+        HiveBucketProperty::Kind::kHiveCompatible,
+        1,
+        std::vector<std::string>{"k1"},
+        std::vector<TypePtr>{INTEGER()},
+        std::vector<HiveSortingColumnPtr>{
+            sortColumn("k1", true),
+            sortColumn("k2", true),
+            sortColumn("version", false),
+            sortColumn("payload", true)},
+        numUniqueKeyColumns);
+  }
+
+  static RowTypePtr uniqueKeyRowType() {
+    return ROW(
+        {{"k1", INTEGER()},
+         {"k2", VARCHAR()},
+         {"version", BIGINT()},
+         {"payload", VARCHAR()}});
+  }
+
+  // Duplicates of (1, a) within a write and across writes, and an exact copy of
+  // (2, b). The winner of (1, a) is version 200 with the smaller payload.
+  std::vector<RowVectorPtr> uniqueKeyInput() {
+    const auto names = uniqueKeyRowType()->names();
+    return {
+        makeRowVector(
+            names,
+            {makeFlatVector<int32_t>({2, 1, 1}),
+             makeFlatVector<std::string>({"b", "a", "a"}),
+             makeFlatVector<int64_t>({10, 100, 200}),
+             makeFlatVector<std::string>({"q", "x", "y"})}),
+        makeRowVector(
+            names,
+            {makeFlatVector<int32_t>({1, 1, 2}),
+             makeFlatVector<std::string>({"a", "c", "b"}),
+             makeFlatVector<int64_t>({200, 50, 10}),
+             makeFlatVector<std::string>({"b", "z", "q"})})};
+  }
+
+  RowVectorPtr uniqueKeyRows() {
+    return makeRowVector(
+        {makeFlatVector<int32_t>({1, 1, 2}),
+         makeFlatVector<std::string>({"a", "c", "b"}),
+         makeFlatVector<int64_t>({200, 50, 10}),
+         makeFlatVector<std::string>({"b", "z", "q"})});
+  }
+
+  RowVectorPtr allUniqueKeyInputRows() {
+    return makeRowVector(
+        {makeFlatVector<int32_t>({1, 1, 1, 1, 2, 2}),
+         makeFlatVector<std::string>({"a", "a", "a", "c", "b", "b"}),
+         makeFlatVector<int64_t>({200, 200, 100, 50, 10, 10}),
+         makeFlatVector<std::string>({"b", "y", "x", "z", "q", "q"})});
+  }
+
+  struct UniqueKeyWrite {
+    RowVectorPtr rows;
+    DataSink::Stats stats;
+    uint64_t numDuplicateRows;
+    int64_t committedRowCount;
+  };
+
+  // Writes 'uniqueKeyInput()' into one bucket file and reads it back in file
+  // order. 'numUniqueKeyColumns' is set as the session property and
+  // 'tableNumUniqueKeyColumns' on the table's bucket property.
+  UniqueKeyWrite writeUniqueKeyRows(
+      uint32_t numUniqueKeyColumns,
+      uint32_t tableNumUniqueKeyColumns,
+      bool spill) {
+    connectorSessionProperties_->set(
+        HiveConfig::kSortWriterNumUniqueKeyColumnsSession,
+        std::to_string(numUniqueKeyColumns));
+    const auto outputDirectory = TempDirectoryPath::create();
+    const auto spillDirectory = TempDirectoryPath::create();
+    const auto spillConfig = getSpillConfig(spillDirectory->getPath(), 1);
+    if (spill) {
+      setConnectorQueryContext(
+          connector::ConnectorQueryCtx::Builder()
+              .operatorPool(opPool_.get())
+              .connectorPool(connectorPool_.get())
+              .sessionProperties(connectorSessionProperties_.get())
+              .spillConfig(spillConfig.get())
+              .queryId("query.HiveDataSinkTest")
+              .taskId("task.HiveDataSinkTest")
+              .planNodeId("planNodeId.HiveDataSinkTest")
+              .build());
+    }
+    auto dataSink = createDataSink(
+        uniqueKeyRowType(),
+        outputDirectory->getPath(),
+        dwio::common::FileFormat::DWRF,
+        {},
+        uniqueKeyBucketProperty(tableNumUniqueKeyColumns));
+    for (const auto& vector : uniqueKeyInput()) {
+      dataSink->appendData(vector);
+      if (spill) {
+        memory::testingRunArbitration();
+      }
+    }
+    while (!dataSink->finish()) {
+    }
+    int64_t committedRowCount = 0;
+    for (const auto& message : dataSink->close()) {
+      committedRowCount += folly::parseJson(message)["rowCount"].asInt();
+    }
+    const auto files = listFiles(outputDirectory->getPath());
+    VELOX_CHECK_EQ(files.size(), 1);
+    return {
+        AssertQueryBuilder(
+            PlanBuilder().tableScan(uniqueKeyRowType()).planNode())
+            .split(makeHiveConnectorSplit(files[0]))
+            .copyResults(pool()),
+        dataSink->stats(),
+        dataSink->numDuplicateRows(),
+        committedRowCount};
   }
 
   void verifyWrittenData(const std::string& dirPath, uint32_t numFiles = 1) {
@@ -998,6 +1124,160 @@ TEST_F(HiveDataSinkTest, sortWriterMemoryReclaimDuringFinish) {
   verifyWrittenData(outputDirectory->getPath(), numBuckets);
 }
 
+TEST_F(HiveDataSinkTest, uniqueKeyDropsDuplicateKeys) {
+  const auto write = writeUniqueKeyRows(2, 0, /*spill=*/false);
+  velox::test::assertEqualVectors(uniqueKeyRows(), write.rows);
+  ASSERT_EQ(
+      write.stats.writerRuntimeStats
+          .at(SortingWriter::kSortingWriterDedupedRows)
+          .sum,
+      3);
+  ASSERT_EQ(write.numDuplicateRows, 3);
+  ASSERT_EQ(write.committedRowCount, 3);
+}
+
+TEST_F(HiveDataSinkTest, uniqueKeyFromTable) {
+  // The table declares the key and the session property stays at zero.
+  const auto write = writeUniqueKeyRows(0, 2, /*spill=*/false);
+  velox::test::assertEqualVectors(uniqueKeyRows(), write.rows);
+  ASSERT_EQ(write.numDuplicateRows, 3);
+  ASSERT_EQ(write.committedRowCount, 3);
+}
+
+TEST_F(HiveDataSinkTest, uniqueKeyFromTableWinsOverSession) {
+  // The table's key of 2 columns applies, not the session's 3.
+  velox::test::assertEqualVectors(
+      uniqueKeyRows(), writeUniqueKeyRows(3, 2, /*spill=*/false).rows);
+}
+
+TEST_F(HiveDataSinkTest, uniqueKeyAbsentKeepsEveryRow) {
+  const auto write = writeUniqueKeyRows(0, 0, /*spill=*/false);
+  velox::test::assertEqualVectors(allUniqueKeyInputRows(), write.rows);
+  ASSERT_EQ(
+      write.stats.writerRuntimeStats.count(
+          SortingWriter::kSortingWriterDedupedRows),
+      0);
+  ASSERT_EQ(write.numDuplicateRows, 0);
+  ASSERT_EQ(write.committedRowCount, 6);
+}
+
+TEST_F(HiveDataSinkTest, uniqueKeyCoversMoreColumns) {
+  // Unique on (k1, k2, version): version 100 of (1, a) survives, and the
+  // payload y of version 200 and the copy of (2, b) are dropped.
+  velox::test::assertEqualVectors(
+      makeRowVector(
+          {makeFlatVector<int32_t>({1, 1, 1, 2}),
+           makeFlatVector<std::string>({"a", "a", "c", "b"}),
+           makeFlatVector<int64_t>({200, 100, 50, 10}),
+           makeFlatVector<std::string>({"b", "x", "z", "q"})}),
+      writeUniqueKeyRows(3, 0, /*spill=*/false).rows);
+}
+
+TEST_F(HiveDataSinkTest, uniqueKeyColumnMustBeWritten) {
+  // k2 is a partition column, so the file does not hold it and it cannot be
+  // part of the key.
+  const auto outputDirectory = TempDirectoryPath::create();
+  connectorSessionProperties_->set(
+      HiveConfig::kSortWriterNumUniqueKeyColumnsSession, "2");
+  VELOX_ASSERT_THROW(
+      createDataSink(
+          uniqueKeyRowType(),
+          outputDirectory->getPath(),
+          dwio::common::FileFormat::DWRF,
+          {"k2"},
+          uniqueKeyBucketProperty(0)),
+      "Unique key column is not among the written columns: k2");
+  connectorSessionProperties_->set(
+      HiveConfig::kSortWriterNumUniqueKeyColumnsSession, "1");
+  createDataSink(
+      uniqueKeyRowType(),
+      outputDirectory->getPath(),
+      dwio::common::FileFormat::DWRF,
+      {"k2"},
+      uniqueKeyBucketProperty(0));
+}
+
+TEST_F(HiveDataSinkTest, uniqueKeyRequiresBucketedTable) {
+  const auto outputDirectory = TempDirectoryPath::create();
+  connectorSessionProperties_->set(
+      HiveConfig::kSortWriterNumUniqueKeyColumnsSession, "1");
+  VELOX_ASSERT_THROW(
+      createDataSink(uniqueKeyRowType(), outputDirectory->getPath()),
+      "Unique key columns require a bucketed table with sort columns");
+}
+
+TEST_F(HiveDataSinkTest, uniqueKeyAboveSortColumns) {
+  const auto outputDirectory = TempDirectoryPath::create();
+  connectorSessionProperties_->set(
+      HiveConfig::kSortWriterNumUniqueKeyColumnsSession, "5");
+  VELOX_ASSERT_THROW(
+      createDataSink(
+          uniqueKeyRowType(),
+          outputDirectory->getPath(),
+          dwio::common::FileFormat::DWRF,
+          {},
+          uniqueKeyBucketProperty(0)),
+      "The number of unique key columns is above the number of sort columns");
+
+  // A bucketed table without sort columns has none to build a key from.
+  const auto unsorted = std::make_shared<HiveBucketProperty>(
+      HiveBucketProperty::Kind::kHiveCompatible,
+      1,
+      std::vector<std::string>{"k1"},
+      std::vector<TypePtr>{INTEGER()},
+      std::vector<HiveSortingColumnPtr>{});
+  connectorSessionProperties_->set(
+      HiveConfig::kSortWriterNumUniqueKeyColumnsSession, "1");
+  VELOX_ASSERT_THROW(
+      createDataSink(
+          uniqueKeyRowType(),
+          outputDirectory->getPath(),
+          dwio::common::FileFormat::DWRF,
+          {},
+          unsorted),
+      "The number of unique key columns is above the number of sort columns");
+}
+
+TEST_F(HiveDataSinkTest, uniqueKeyDropsDuplicateKeysAcrossSpilledRuns) {
+  connectorSessionProperties_->set(
+      HiveConfig::kSortWriterMaxOutputRowsSession, "2");
+  const auto write = writeUniqueKeyRows(2, 0, /*spill=*/true);
+  velox::test::assertEqualVectors(uniqueKeyRows(), write.rows);
+  ASSERT_GT(write.stats.spillStats.spilledBytes, 0);
+  ASSERT_EQ(
+      write.stats.writerRuntimeStats
+          .at(SortingWriter::kSortingWriterDedupedRows)
+          .sum,
+      3);
+  ASSERT_EQ(write.committedRowCount, 3);
+}
+
+TEST_F(HiveDataSinkTest, uniqueKeyTableWriterReportsRowsKept) {
+  const auto outputDirectory = TempDirectoryPath::create();
+  const auto plan = PlanBuilder()
+                        .values(uniqueKeyInput())
+                        .startTableWriter()
+                        .insertHandle(createHiveInsertTableHandle(
+                            uniqueKeyRowType(),
+                            outputDirectory->getPath(),
+                            dwio::common::FileFormat::DWRF,
+                            {},
+                            uniqueKeyBucketProperty(0)))
+                        .endTableWriter()
+                        .planNode();
+  const auto result = AssertQueryBuilder(plan)
+                          .connectorSessionProperty(
+                              exec::test::kHiveConnectorId,
+                              HiveConfig::kSortWriterNumUniqueKeyColumnsSession,
+                              "2")
+                          .copyResults(pool());
+  const auto* rowCount =
+      result->childAt(core::TableWriteTraits::kRowCountChannel)
+          ->asFlatVector<int64_t>();
+  ASSERT_FALSE(rowCount->isNullAt(0));
+  ASSERT_EQ(rowCount->valueAt(0), 3);
+}
+
 DEBUG_ONLY_TEST_F(HiveDataSinkTest, sortWriterFailureTest) {
   auto vectors = createVectors(500, 10);
 
@@ -1063,28 +1343,82 @@ TEST_F(HiveDataSinkTest, insertTableHandleToString) {
       bucketProperty);
   ASSERT_EQ(
       insertTableHandle->toString(),
-      "HiveInsertTableHandle [dwrf zstd], [inputColumns: [ HiveColumnHandle [name: c0, columnType: Regular, dataType: BIGINT, requiredSubfields: [ ]] HiveColumnHandle [name: c1, columnType: Regular, dataType: INTEGER, requiredSubfields: [ ]] HiveColumnHandle [name: c2, columnType: Regular, dataType: SMALLINT, requiredSubfields: [ ]] HiveColumnHandle [name: c3, columnType: Regular, dataType: REAL, requiredSubfields: [ ]] HiveColumnHandle [name: c4, columnType: Regular, dataType: DOUBLE, requiredSubfields: [ ]] HiveColumnHandle [name: c5, columnType: PartitionKey, dataType: VARCHAR, requiredSubfields: [ ]] HiveColumnHandle [name: c6, columnType: PartitionKey, dataType: BOOLEAN, requiredSubfields: [ ]] ], locationHandle: LocationHandle [targetPath: /path/to/test, writePath: /path/to/test, tableType: kNew, tableFileName: ], bucketProperty: \nHiveBucketProperty[<HIVE_COMPATIBLE 4>\n\tBucket Columns:\n\t\tc5\n\tBucket Types:\n\t\tVARCHAR\n\tSortedBy Columns:\n\t\t[COLUMN[c5] ORDER[DESC NULLS LAST]]\n]\n, fileNameGenerator: HiveInsertFileNameGenerator]");
+      "HiveInsertTableHandle [dwrf zstd], [inputColumns: [ HiveColumnHandle [name: c0, columnType: Regular, dataType: BIGINT, requiredSubfields: [ ]] HiveColumnHandle [name: c1, columnType: Regular, dataType: INTEGER, requiredSubfields: [ ]] HiveColumnHandle [name: c2, columnType: Regular, dataType: SMALLINT, requiredSubfields: [ ]] HiveColumnHandle [name: c3, columnType: Regular, dataType: REAL, requiredSubfields: [ ]] HiveColumnHandle [name: c4, columnType: Regular, dataType: DOUBLE, requiredSubfields: [ ]] HiveColumnHandle [name: c5, columnType: PartitionKey, dataType: VARCHAR, requiredSubfields: [ ]] HiveColumnHandle [name: c6, columnType: PartitionKey, dataType: BOOLEAN, requiredSubfields: [ ]] ], locationHandle: LocationHandle [targetPath: /path/to/test, writePath: /path/to/test, tableType: kNew, tableFileName: ], bucketProperty: \nHiveBucketProperty[<HIVE_COMPATIBLE 4>\n\tBucket Columns:\n\t\tc5\n\tBucket Types:\n\t\tVARCHAR\n\tSortedBy Columns:\n\t\t[COLUMN[c5] ORDER[DESC NULLS LAST]]\n]\n, insertExistingPartitionsBehavior: ERROR, fileNameGenerator: HiveInsertFileNameGenerator]");
+}
+
+// A partitioned write to an existing table reports each partition's update
+// mode from the insert handle's behavior for existing partitions, whatever the
+// session property says. A handle without a behavior, such as one serialized
+// before the handle carried it, follows the session property.
+TEST_F(HiveDataSinkTest, insertExistingPartitionsBehavior) {
+  connectorSessionProperties_->set(
+      HiveConfig::kInsertExistingPartitionsBehaviorSession, "OVERWRITE");
+  const auto vectors = createVectors(10, 1);
+  const auto updateModes =
+      [&](const std::shared_ptr<const HiveInsertTableHandle>& handle) {
+        auto dataSink = std::make_shared<HiveDataSink>(
+            rowType_,
+            handle,
+            connectorQueryCtx_.get(),
+            CommitStrategy::kNoCommit,
+            connectorConfig_);
+        dataSink->appendData(vectors[0]);
+        EXPECT_TRUE(dataSink->finish());
+        std::set<std::string> modes;
+        for (const auto& partition : dataSink->close()) {
+          modes.insert(
+              folly::parseJson(partition)[HiveCommitMessage::kUpdateMode]
+                  .asString());
+        }
+        return modes;
+      };
+  std::vector<std::shared_ptr<TempDirectoryPath>> outputDirectories;
+  const auto makeHandle =
+      [&](HiveConfig::InsertExistingPartitionsBehavior behavior) {
+        outputDirectories.push_back(TempDirectoryPath::create());
+        return createHiveInsertTableHandle(
+            rowType_,
+            outputDirectories.back()->getPath(),
+            dwio::common::FileFormat::DWRF,
+            {"c5"},
+            /*bucketProperty=*/nullptr,
+            /*writeEmptyFile=*/false,
+            connector::hive::LocationHandle::TableType::kExisting,
+            behavior);
+      };
+
+  EXPECT_THAT(
+      updateModes(
+          makeHandle(HiveConfig::InsertExistingPartitionsBehavior::kOverwrite)),
+      testing::ElementsAre("OVERWRITE"));
+  EXPECT_THAT(
+      updateModes(
+          makeHandle(HiveConfig::InsertExistingPartitionsBehavior::kError)),
+      testing::ElementsAre("NEW"));
+
+  auto serialized =
+      makeHandle(HiveConfig::InsertExistingPartitionsBehavior::kError)
+          ->serialize();
+  serialized.erase("insertExistingPartitionsBehavior");
+  const auto unset = HiveInsertTableHandle::create(serialized);
+  ASSERT_FALSE(unset->insertExistingPartitionsBehavior().has_value());
+  EXPECT_THAT(updateModes(unset), testing::ElementsAre("OVERWRITE"));
 }
 
 #ifdef VELOX_ENABLE_PARQUET
-TEST_F(HiveDataSinkTest, flushPolicyWithParquet) {
+// The Parquet session property 'writer_row_group_rows' caps the rows of each
+// row group.
+TEST_F(HiveDataSinkTest, parquetRowGroupRows) {
+  connectorSessionProperties_->set(
+      dwio::common::formatSessionProperty(
+          dwio::common::FileFormat::PARQUET,
+          parquet::ParquetConfig::kWriterRowGroupRowsSession),
+      "500");
   const auto outputDirectory = TempDirectoryPath::create();
-  auto flushPolicyFactory = []() {
-    return std::make_unique<parquet::DefaultFlushPolicy>(1234, 0);
-  };
-  auto writeOptions = std::make_shared<dwio::common::WriterOptions>();
-  writeOptions->flushPolicyFactory = flushPolicyFactory;
   auto dataSink = createDataSink(
-      rowType_,
-      outputDirectory->getPath(),
-      dwio::common::FileFormat::PARQUET,
-      {},
-      nullptr,
-      writeOptions);
+      rowType_, outputDirectory->getPath(), dwio::common::FileFormat::PARQUET);
 
-  const int numBatches = 10;
-  const auto vectors = createVectors(500, numBatches);
-  for (const auto& vector : vectors) {
+  for (const auto& vector : createVectors(1'000, 5)) {
     dataSink->appendData(vector);
   }
   ASSERT_TRUE(dataSink->finish());
@@ -1093,16 +1427,18 @@ TEST_F(HiveDataSinkTest, flushPolicyWithParquet) {
   dwio::common::ReaderOptions readerOpts(pool_.get());
   readerOpts.setDataIoStats(dataIoStats_);
   readerOpts.setMetadataIoStats(metadataIoStats_);
-  const std::vector<std::string> filePaths =
-      listFiles(outputDirectory->getPath());
-  auto bufferedInput = std::make_unique<dwio::common::BufferedInput>(
-      std::make_shared<LocalReadFile>(filePaths[0]), readerOpts.memoryPool());
-
+  const auto filePaths = listFiles(outputDirectory->getPath());
+  ASSERT_EQ(filePaths.size(), 1);
   auto reader = std::make_unique<facebook::velox::parquet::ParquetReader>(
-      std::move(bufferedInput), readerOpts);
-  auto fileMeta = reader->fileMetaData();
-  EXPECT_EQ(fileMeta.numRowGroups(), 10);
-  EXPECT_EQ(fileMeta.rowGroup(0).numRows(), 500);
+      std::make_unique<dwio::common::BufferedInput>(
+          std::make_shared<LocalReadFile>(filePaths[0]),
+          FileIoContext{.pool = &readerOpts.memoryPool()}),
+      readerOpts);
+  const auto fileMeta = reader->fileMetaData();
+  ASSERT_EQ(fileMeta.numRowGroups(), 10);
+  for (int i = 0; i < fileMeta.numRowGroups(); ++i) {
+    EXPECT_EQ(fileMeta.rowGroup(i).numRows(), 500);
+  }
 }
 
 TEST_F(
@@ -1111,9 +1447,6 @@ TEST_F(
   connectorSessionProperties_->set(
       HiveConfig::kParquetMaxTargetFileSizeSession, "8KB");
   constexpr uint64_t kMaxTargetFileSizeBytes = 8 * 1024;
-
-  auto writeOptions = std::make_shared<dwio::common::WriterOptions>();
-  writeOptions->compressionKind = CompressionKind::CompressionKind_NONE;
 
   auto rowType = ROW("payload", VARCHAR());
 
@@ -1130,8 +1463,7 @@ TEST_F(
       outputDirectory->getPath(),
       dwio::common::FileFormat::PARQUET,
       {},
-      bucketProperty,
-      writeOptions);
+      bucketProperty);
 
   constexpr int32_t kNumRows = 500;
   constexpr int32_t kNumBatches = 5;
@@ -1156,7 +1488,8 @@ TEST_F(
   ASSERT_EQ(filePaths.size(), 1);
 
   auto bufferedInput = std::make_unique<dwio::common::BufferedInput>(
-      std::make_shared<LocalReadFile>(filePaths[0]), readerOpts.memoryPool());
+      std::make_shared<LocalReadFile>(filePaths[0]),
+      FileIoContext{.pool = &readerOpts.memoryPool()});
   auto reader = std::make_unique<facebook::velox::parquet::ParquetReader>(
       std::move(bufferedInput), readerOpts);
   auto fileMeta = reader->fileMetaData();
@@ -1166,45 +1499,7 @@ TEST_F(
 }
 #endif
 
-TEST_F(HiveDataSinkTest, flushPolicyWithDWRF) {
-  const auto outputDirectory = TempDirectoryPath::create();
-  auto flushPolicyFactory = []() {
-    return std::make_unique<dwrf::DefaultFlushPolicy>(1234, 0);
-  };
-
-  auto writeOptions = std::make_shared<dwio::common::WriterOptions>();
-  writeOptions->flushPolicyFactory = flushPolicyFactory;
-  auto dataSink = createDataSink(
-      rowType_,
-      outputDirectory->getPath(),
-      dwio::common::FileFormat::DWRF,
-      {},
-      nullptr,
-      writeOptions);
-
-  const int numBatches = 10;
-  const auto vectors = createVectors(500, numBatches);
-  for (const auto& vector : vectors) {
-    dataSink->appendData(vector);
-  }
-  ASSERT_TRUE(dataSink->finish());
-  dataSink->close();
-
-  dwio::common::ReaderOptions readerOpts(pool_.get());
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-  const std::vector<std::string> filePaths =
-      listFiles(outputDirectory->getPath());
-  auto bufferedInput = std::make_unique<dwio::common::BufferedInput>(
-      std::make_shared<LocalReadFile>(filePaths[0]), readerOpts.memoryPool());
-
-  auto reader = std::make_unique<facebook::velox::dwrf::DwrfReader>(
-      readerOpts, std::move(bufferedInput));
-  ASSERT_EQ(reader->getNumberOfStripes(), 10);
-  ASSERT_EQ(reader->getRowsPerStripe()[0], 500);
-}
-
-TEST_F(HiveDataSinkTest, ensureFilesNoData) {
+TEST_F(HiveDataSinkTest, writeEmptyFileNoData) {
   const auto outputDirectory = TempDirectoryPath::create();
   auto dataSink = createDataSink(
       rowType_,
@@ -1212,8 +1507,7 @@ TEST_F(HiveDataSinkTest, ensureFilesNoData) {
       dwio::common::FileFormat::DWRF,
       {}, // partitionBy
       nullptr, // bucketProperty
-      nullptr, // writeOptions
-      true // ensureFiles
+      true // writeEmptyFile
   );
 
   ASSERT_TRUE(dataSink->finish());
@@ -1230,7 +1524,7 @@ TEST_F(HiveDataSinkTest, ensureFilesNoData) {
   verifyWrittenData(outputDirectory->getPath());
 }
 
-TEST_F(HiveDataSinkTest, ensureFilesWithData) {
+TEST_F(HiveDataSinkTest, writeEmptyFileWithData) {
   const auto outputDirectory = TempDirectoryPath::create();
   auto dataSink = createDataSink(
       rowType_,
@@ -1238,8 +1532,7 @@ TEST_F(HiveDataSinkTest, ensureFilesWithData) {
       dwio::common::FileFormat::DWRF,
       {}, // partitionBy
       nullptr, // bucketProperty
-      nullptr, // writeOptions
-      true // ensureFiles
+      true // writeEmptyFile
   );
 
   const int numBatches = 10;
@@ -1261,7 +1554,7 @@ TEST_F(HiveDataSinkTest, ensureFilesWithData) {
   verifyWrittenData(outputDirectory->getPath());
 }
 
-TEST_F(HiveDataSinkTest, ensureFilesUnsupported) {
+TEST_F(HiveDataSinkTest, writeEmptyFileUnsupported) {
   VELOX_ASSERT_THROW(
       makeHiveInsertTableHandle(
           rowType_->names(),
@@ -1275,10 +1568,9 @@ TEST_F(HiveDataSinkTest, ensureFilesUnsupported) {
           dwio::common::FileFormat::DWRF,
           CompressionKind::CompressionKind_ZSTD,
           {}, // serdeParameters
-          nullptr, // writerOptions
-          true // ensureFiles
+          true // writeEmptyFile
           ),
-      "ensureFiles is not supported with partition keys in the data");
+      "writeEmptyFile is not supported with partition keys in the data");
 
   VELOX_ASSERT_THROW(
       makeHiveInsertTableHandle(
@@ -1298,10 +1590,9 @@ TEST_F(HiveDataSinkTest, ensureFilesUnsupported) {
           dwio::common::FileFormat::DWRF,
           CompressionKind::CompressionKind_ZSTD,
           {}, // serdeParameters
-          nullptr, // writerOptions
-          true // ensureFiles
+          true // writeEmptyFile
           ),
-      "ensureFiles is not supported with bucketing");
+      "writeEmptyFile is not supported with bucketing");
 }
 
 TEST_F(HiveDataSinkTest, fileRotationBasic) {
@@ -1971,129 +2262,14 @@ TEST_F(HiveDataSinkTest, lazyVectorForParquet) {
 }
 #endif
 
-// Test to verify that each writer has its own nonReclaimableSection
-// pointer when writerOptions is shared.
-TEST_F(HiveDataSinkTest, sharedWriterOptionsWithMultipleWriters) {
-  const auto outputDirectory = TempDirectoryPath::create();
-
-  const int32_t numBuckets = 3;
-  auto bucketProperty = std::make_shared<HiveBucketProperty>(
-      HiveBucketProperty::Kind::kHiveCompatible,
-      numBuckets,
-      std::vector<std::string>{"c0"},
-      std::vector<TypePtr>{BIGINT()},
-      std::vector<HiveSortingColumnPtr>{});
-
-  // Create shared writer options (this simulates the scenario where
-  // insertTableHandle_->writerOptions() returns a shared object)
-  auto sharedWriterOptions = std::make_shared<dwio::common::WriterOptions>();
-
-  // Create a data sink with multiple writers (one for each bucket)
-  auto dataSink = createDataSink(
-      rowType_,
-      outputDirectory->getPath(),
-      dwio::common::FileFormat::DWRF,
-      {},
-      bucketProperty,
-      sharedWriterOptions);
-
-  const auto vectors = createVectors(200, 3);
-
-  // Write data - this should work without throwing exceptions
-  for (const auto& vector : vectors) {
-    dataSink->appendData(vector);
-  }
-
-  while (!dataSink->finish()) {
-  }
-  const auto partitions = dataSink->close();
-
-  ASSERT_GT(partitions.size(), 1);
-  createDuckDbTable(vectors);
-  verifyWrittenData(
-      outputDirectory->getPath(), static_cast<uint32_t>(partitions.size()));
-}
-
-TEST_F(HiveDataSinkTest, sessionDwrfConfigsMergeIntoProvidedFormatOptions) {
-  connectorSessionProperties_->set(
-      dwio::common::formatSessionProperty(
-          dwio::common::FileFormat::DWRF,
-          dwrf::Config::kOrcWriterMaxStripeSizeSession),
-      "32MB");
-
-  auto writerOptions = std::make_shared<dwio::common::WriterOptions>();
-  auto dwrfOptions = std::make_shared<dwrf::DwrfWriterOptions>();
-  dwrfOptions->schemaAttributes[0] = {{"existing", "attribute"}};
-  writerOptions->formatSpecificOptions = dwrfOptions;
-
-  const auto outputDirectory = TempDirectoryPath::create();
-  auto dataSink = createDataSink(
-      rowType_,
-      outputDirectory->getPath(),
-      dwio::common::FileFormat::DWRF,
-      {},
-      nullptr,
-      writerOptions);
-
-  dataSink->appendData(createVectors(10, 1).front());
-
-  EXPECT_EQ(dwrfOptions->config->get(dwrf::Config::STRIPE_SIZE), 32UL << 20);
-  ASSERT_EQ(dwrfOptions->schemaAttributes.size(), 1);
-  EXPECT_EQ(
-      dwrfOptions->schemaAttributes.at(0),
-      (std::vector<std::pair<std::string, std::string>>{
-          {"existing", "attribute"}}));
-}
-
-#ifdef VELOX_ENABLE_PARQUET
-TEST_F(HiveDataSinkTest, sessionParquetConfigsMergeIntoProvidedFormatOptions) {
-  connectorSessionProperties_->set(
-      dwio::common::formatSessionProperty(
-          dwio::common::FileFormat::PARQUET,
-          parquet::ParquetConfig::kWriterBatchSizeSession),
-      "97");
-  connectorSessionProperties_->set(
-      dwio::common::formatSessionProperty(
-          dwio::common::FileFormat::PARQUET,
-          parquet::ParquetConfig::kWriterRowGroupSizeSession),
-      "2MB");
-
-  auto writerOptions = std::make_shared<dwio::common::WriterOptions>();
-  auto parquetOptions = std::make_shared<parquet::ParquetWriterOptions>();
-  parquetOptions->batchSize = 11;
-  parquetOptions->rowGroupSizeBytes = 1 << 20;
-  parquetOptions->bufferGrowRatio = 1.7;
-  writerOptions->formatSpecificOptions = parquetOptions;
-
-  const auto outputDirectory = TempDirectoryPath::create();
-  auto dataSink = createDataSink(
-      rowType_,
-      outputDirectory->getPath(),
-      dwio::common::FileFormat::PARQUET,
-      {},
-      nullptr,
-      writerOptions);
-
-  dataSink->appendData(createVectors(10, 1).front());
-
-  EXPECT_EQ(parquetOptions->batchSize, 97);
-  EXPECT_EQ(parquetOptions->rowGroupSizeBytes, 2 << 20);
-  EXPECT_EQ(parquetOptions->bufferGrowRatio, 1.7);
-}
-#endif
-
 DEBUG_ONLY_TEST_F(HiveDataSinkTest, perWriterMemoryPool) {
   const auto outputDirectory = TempDirectoryPath::create();
-  auto writerOptions = std::make_shared<dwio::common::WriterOptions>();
-
   const auto rowType = ROW({"c0", "p0"}, {BIGINT(), VARCHAR()});
   auto dataSink = createDataSink(
       rowType,
       outputDirectory->getPath(),
       dwio::common::FileFormat::DWRF,
-      {"p0"},
-      nullptr,
-      writerOptions);
+      {"p0"});
 
   std::set<std::string> writerPoolNames;
   SCOPED_TESTVALUE_SET(
@@ -2121,15 +2297,33 @@ DEBUG_ONLY_TEST_F(HiveDataSinkTest, perWriterMemoryPool) {
   ASSERT_EQ(dataSink->close().size(), 2);
 }
 
-TEST_F(HiveDataSinkTest, sanitizeFileName) {
-  auto sanitizeFileName = [](std::string fileName) {
-    HiveInsertFileNameGenerator::sanitizeFileName(fileName);
-    return fileName;
-  };
-  ASSERT_EQ(sanitizeFileName("abc"), "abc");
-  ASSERT_EQ(sanitizeFileName("abc_.-ABC012"), "abc_.-ABC012");
-  ASSERT_EQ(sanitizeFileName("abc_.-ABC012\\/"), "abc_.-ABC012__");
-  ASSERT_EQ(sanitizeFileName("local://abc/bcd/"), "local___abc_bcd_");
+// Generated file names replace the characters of the query, task and plan node
+// ids that are unsafe in a file name with '_'.
+TEST_F(HiveDataSinkTest, generatedFileNamesAreSafe) {
+  const auto queryCtx =
+      connector::ConnectorQueryCtx::Builder()
+          .operatorPool(opPool_.get())
+          .connectorPool(connectorPool_.get())
+          .sessionProperties(connectorSessionProperties_.get())
+          .queryId("local://query")
+          .taskId("task/1")
+          .planNodeId("node\\2")
+          .build();
+  const auto handle = createHiveInsertTableHandle(rowType_, "/tmp/out");
+  const HiveInsertFileNameGenerator generator;
+
+  const auto [target, write] = generator.gen(
+      std::nullopt,
+      handle,
+      *queryCtx,
+      /*maxNumBuckets=*/1,
+      /*commitRequired=*/false);
+  EXPECT_THAT(target, testing::StartsWith("task_1_0_node_2_"));
+  EXPECT_EQ(write, target);
+
+  const auto [bucketTarget, bucketWrite] = generator.gen(
+      3, handle, *queryCtx, /*maxNumBuckets=*/16, /*commitRequired=*/false);
+  EXPECT_EQ(bucketTarget, "003_0_local___query");
 }
 
 } // namespace

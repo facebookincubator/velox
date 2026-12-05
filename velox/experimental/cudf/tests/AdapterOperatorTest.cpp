@@ -28,6 +28,7 @@
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
+#include "velox/type/tests/utils/CustomTypesForTesting.h"
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -199,6 +200,48 @@ class DecliningAdapter : public cudf_velox::OperatorAdapter {
         "createReplacements() must not be called for a declined operator");
   }
 };
+
+// Accepts FilterProject but declares a key with custom comparison, so the
+// driver adapter must keep the operator on CPU.
+class CustomComparisonKeyAdapter : public cudf_velox::OperatorAdapter {
+ public:
+  CustomComparisonKeyAdapter()
+      : cudf_velox::OperatorAdapter("CustomComparisonKey") {}
+
+  bool canHandle(const exec::Operator* op) const override {
+    return dynamic_cast<const exec::FilterProject*>(op) != nullptr;
+  }
+
+  bool canRunOnGPU(
+      const exec::Operator* /*op*/,
+      const core::PlanNodePtr& /*planNode*/,
+      exec::DriverCtx* /*ctx*/) const override {
+    return true;
+  }
+
+  bool acceptsGpuInput() const override {
+    return true;
+  }
+
+  bool producesGpuOutput() const override {
+    return true;
+  }
+
+  std::vector<core::TypedExprPtr> comparisonKeys(
+      const core::PlanNodePtr& /*planNode*/) const override {
+    return {std::make_shared<core::FieldAccessTypedExpr>(
+        facebook::velox::test::BIGINT_TYPE_WITH_CUSTOM_COMPARISON(), "c0")};
+  }
+
+  std::vector<std::unique_ptr<exec::Operator>> createReplacements(
+      const exec::Operator* /*op*/,
+      const core::PlanNodePtr& /*planNode*/,
+      exec::DriverCtx* /*ctx*/,
+      int32_t /*operatorId*/) const override {
+    VELOX_FAIL(
+        "createReplacements() must not be called for a custom comparison key");
+  }
+};
 } // namespace
 
 TEST_F(AdapterOperatorTest, adapterStatsMergedIntoPlanNode) {
@@ -297,7 +340,7 @@ TEST_F(AdapterOperatorTest, declinedOperatorIsRejectedWithoutFallback) {
   std::shared_ptr<exec::Task> task;
   VELOX_ASSERT_THROW(
       AssertQueryBuilder(plan).copyResults(pool(), task),
-      "Replacement with cuDF operator failed");
+      "Replacement with cuDF operator failed: declined by adapter Declining");
 }
 
 // Verify that fallback keeps FilterProject on CPU.
@@ -384,4 +427,125 @@ TEST_F(AdapterOperatorTest, fromVeloxRejectsDeviceInput) {
   VELOX_ASSERT_THROW(
       AssertQueryBuilder(plan).copyResults(pool()),
       "CudfFromVelox received a device-resident CudfVector");
+}
+
+// A declared key with custom comparison keeps the operator on CPU.
+TEST_F(AdapterOperatorTest, customComparisonKeyIsRejectedWithoutFallback) {
+  registerAdapterFirst(std::make_unique<CustomComparisonKeyAdapter>());
+
+  auto data =
+      makeNamedRowVector("c0", makeFlatVector<int64_t>({1, 2, 3, 4, 5}));
+  auto plan = PlanBuilder().values({data}).project({"c0 * 2 as x"}).planNode();
+
+  VELOX_ASSERT_THROW(
+      AssertQueryBuilder(plan).copyResults(pool()),
+      "Replacement with cuDF operator failed: keys need custom comparison: "
+      "\"c0\" of type BIGINT TYPE WITH CUSTOM COMPARISON");
+}
+
+TEST_F(AdapterOperatorTest, customComparisonKeyRunsOnCpuWithFallback) {
+  enableCpuFallback();
+  registerAdapterFirst(std::make_unique<CustomComparisonKeyAdapter>());
+
+  auto data =
+      makeNamedRowVector("c0", makeFlatVector<int64_t>({1, 2, 3, 4, 5}));
+  core::PlanNodeId beforeId;
+  core::PlanNodeId projNodeId;
+  core::PlanNodeId afterId;
+  auto plan = PlanBuilder()
+                  .values({data})
+                  .orderBy({"c0"}, false)
+                  .capturePlanNodeId(beforeId)
+                  .project({"c0 * 2 as x"})
+                  .capturePlanNodeId(projNodeId)
+                  .orderBy({"x"}, false)
+                  .capturePlanNodeId(afterId)
+                  .planNode();
+
+  std::shared_ptr<exec::Task> task;
+  auto results = AssertQueryBuilder(plan).copyResults(pool(), task);
+  facebook::velox::test::assertEqualVectors(
+      makeNamedRowVector("x", makeFlatVector<int64_t>({2, 4, 6, 8, 10})),
+      results);
+
+  auto stats = toPlanStats(task->taskStats());
+  auto& projStats = stats.at(projNodeId);
+  EXPECT_EQ(projStats.operatorStats.count("FilterProject"), 1);
+  EXPECT_EQ(projStats.operatorStats.count("CudfFilterProject"), 0);
+  EXPECT_EQ(projStats.operatorStats.count("CudfFromVelox"), 0);
+  EXPECT_EQ(projStats.operatorStats.count("CudfToVelox"), 0);
+  // The GPU operators on either side convert to and from the CPU operator.
+  EXPECT_EQ(stats.at(beforeId).operatorStats.count("CudfToVelox"), 1);
+  EXPECT_EQ(stats.at(afterId).operatorStats.count("CudfFromVelox"), 1);
+}
+
+TEST_F(AdapterOperatorTest, keyedAdaptersDeclareComparisonKeys) {
+  const auto customType =
+      facebook::velox::test::BIGINT_TYPE_WITH_CUSTOM_COMPARISON();
+  // Returns plans that each have 'keyType' in exactly one key list and BIGINT
+  // elsewhere, with the names of the adapters that declare that list. Each row
+  // also has a custom comparison column that no key reads.
+  const auto makePlans = [&](const TypePtr& keyType) {
+    auto idGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    const auto source = [&](const std::string& prefix) {
+      return PlanBuilder(idGenerator)
+          .values({BaseVector::create<RowVector>(
+              ROW({prefix + "k", prefix + "v", prefix + "p"},
+                  {keyType, BIGINT(), customType}),
+              0,
+              pool())});
+    };
+    const auto build = source("u_").planNode();
+    return std::vector<std::pair<std::vector<std::string>, core::PlanNodePtr>>{
+        {{"Aggregation"}, source("").singleAggregation({"k"}, {}).planNode()},
+        {{"HashJoinBuild", "HashJoinProbe"},
+         source("").hashJoin({"k"}, {"u_k"}, build, "", {"v"}).planNode()},
+        {{"HashJoinBuild", "HashJoinProbe"},
+         source("")
+             .hashJoin({"v"}, {"u_v"}, build, "k = u_k", {"v"})
+             .planNode()},
+        {{"NestedLoopJoinBuild", "NestedLoopJoinProbe"},
+         source("").nestedLoopJoin(build, "k = u_k", {"v"}).planNode()},
+        {{"OrderBy"}, source("").orderBy({"k"}, false).planNode()},
+        {{"TopN"}, source("").topN({"k"}, 1, false).planNode()},
+        {{"TopNRowNumber"},
+         source("").topNRowNumber({"k"}, {"v"}, 1, true).planNode()},
+        {{"TopNRowNumber"},
+         source("").topNRowNumber({"v"}, {"k"}, 1, true).planNode()},
+        {{"MarkDistinct"}, source("").markDistinct("m", {"k"}).planNode()},
+        {{"CallbackSink", "LocalMerge"},
+         source("").localMerge({"k"}).planNode()},
+        {{"Window"},
+         source("")
+             .window({"count(v) over (partition by k order by v)"})
+             .planNode()},
+        {{"Window"},
+         source("")
+             .window({"count(v) over (partition by v order by k)"})
+             .planNode()},
+    };
+  };
+
+  std::unordered_map<std::string, const cudf_velox::OperatorAdapter*> adapters;
+  for (const auto& adapter :
+       cudf_velox::OperatorAdapterRegistry::getInstance().getAdapters()) {
+    adapters.emplace(adapter->name(), adapter.get());
+  }
+  const auto queryCtx = core::QueryCtx::create();
+  for (const auto& [keyType, expected] : std::vector<std::pair<TypePtr, bool>>{
+           {customType, true}, {ROW({customType}), true}, {BIGINT(), false}}) {
+    for (const auto& [adapterNames, plan] : makePlans(keyType)) {
+      for (const auto& name : adapterNames) {
+        SCOPED_TRACE(fmt::format("{}: {}", name, plan->toString(true, false)));
+        const auto key = adapters.at(name)->findCustomComparisonKey(
+            plan, queryCtx.get(), pool());
+        if (!expected) {
+          EXPECT_EQ(key, nullptr);
+          continue;
+        }
+        ASSERT_TRUE(key && key->isFieldAccessKind());
+        EXPECT_EQ(key->asUnchecked<core::FieldAccessTypedExpr>()->name(), "k");
+      }
+    }
+  }
 }

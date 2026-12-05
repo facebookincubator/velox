@@ -36,6 +36,7 @@
 #include "velox/dwio/nimble/encodings/views/PFOREncodingView.h"
 #include "velox/dwio/nimble/encodings/views/PartitionedEliasFanoEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/RLEEncodingView.h"
+#include "velox/dwio/nimble/encodings/views/ReversedEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/SentinelEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/SequenceEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/SimdForBitpackEncodingView.h"
@@ -45,31 +46,6 @@
 #include "velox/dwio/nimble/encodings/views/VarintEncodingView.h"
 
 namespace facebook::nimble {
-namespace {
-
-// Checks that 'data' starts with a complete encoding prefix, so that reading
-// the prefix stays inside it.
-void checkEncodingPrefix(std::string_view data, bool useVarintRowCount) {
-  if (!useVarintRowCount) {
-    NIMBLE_CHECK_FILE_GE(
-        data.size(),
-        EncodingPrefix::kFixedPrefixSize,
-        "Truncated encoding prefix.");
-    return;
-  }
-  size_t end = EncodingPrefix::kRowCountOffset;
-  while (end < data.size() && (static_cast<uint8_t>(data[end]) & 0x80) != 0) {
-    ++end;
-  }
-  NIMBLE_CHECK_FILE_LT(end, data.size(), "Truncated encoding prefix.");
-  NIMBLE_CHECK_FILE_LT(
-      end - EncodingPrefix::kRowCountOffset,
-      5,
-      "Encoding row count varint is too long.");
-}
-
-} // namespace
-
 namespace detail {
 
 template <typename T>
@@ -78,7 +54,8 @@ std::unique_ptr<TypedEncodingView<T>> createTypedEncodingView(
     velox::memory::MemoryPool* pool,
     const Encoding::Options& options) {
   using physicalType = typename TypeTraits<T>::physicalType;
-  checkEncodingPrefix(data, options.useVarintRowCount);
+  auto body = data;
+  EncodingPrefix::consume(body, options.useVarintRowCount);
   if constexpr (std::is_same_v<T, bool>) {
     NIMBLE_CHECK_FILE_EQ(
         EncodingPrefix::readDataType(data),
@@ -183,6 +160,13 @@ std::unique_ptr<TypedEncodingView<T>> createTypedEncodingView(
       NIMBLE_INCOMPATIBLE_ENCODING(
           "Sequence encoding only supports integral data types, got {}.",
           TypeTraits<T>::dataType);
+    case EncodingType::Reversed:
+      if constexpr (isIntegralType<T>()) {
+        return std::make_unique<ReversedEncodingView<T>>(data, pool, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "Reversed encoding only supports integral data types, got {}.",
+          TypeTraits<T>::dataType);
     case EncodingType::Huffman:
       if constexpr (
           isIntegralType<physicalType>() &&
@@ -254,8 +238,25 @@ std::unique_ptr<TypedEncodingView<T>> createTypedEncodingView(
   }
 }
 
+template <typename T>
+std::unique_ptr<TypedEncodingView<T>> rebindTypedEncodingView(
+    std::unique_ptr<TypedEncodingView<T>> view,
+    std::string_view data,
+    velox::memory::MemoryPool* pool,
+    const Encoding::Options& options) {
+  if (view != nullptr && view->rebind(data, options)) {
+    return view;
+  }
+  return createTypedEncodingView<T>(data, pool, options);
+}
+
 #define INSTANTIATE_CREATE_TYPED_ENCODING_VIEW(T)                         \
   template std::unique_ptr<TypedEncodingView<T>> createTypedEncodingView( \
+      std::string_view data,                                              \
+      velox::memory::MemoryPool* pool,                                    \
+      const Encoding::Options& options);                                  \
+  template std::unique_ptr<TypedEncodingView<T>> rebindTypedEncodingView( \
+      std::unique_ptr<TypedEncodingView<T>> view,                         \
       std::string_view data,                                              \
       velox::memory::MemoryPool* pool,                                    \
       const Encoding::Options& options)
@@ -297,6 +298,7 @@ bool supportsEncodingView(EncodingType encodingType) {
       EncodingType::EliasFano,
       EncodingType::PartitionedEliasFano,
       EncodingType::Sequence,
+      EncodingType::Reversed,
       EncodingType::Huffman,
       EncodingType::PFOR,
       EncodingType::SimdForBitpack,
@@ -315,8 +317,9 @@ std::unique_ptr<EncodingView> createEncodingView(
     std::string_view data,
     velox::memory::MemoryPool* pool,
     const Encoding::Options& options) {
-  checkEncodingPrefix(data, options.useVarintRowCount);
-  const auto dataType = EncodingPrefix::dataType(data);
+  auto body = data;
+  const auto prefix = EncodingPrefix::consume(body, options.useVarintRowCount);
+  const auto dataType = EncodingPrefix::dataType(prefix);
   switch (dataType) {
     case DataType::Int8:
       return detail::createTypedEncodingView<int8_t>(data, pool, options);
@@ -346,6 +349,17 @@ std::unique_ptr<EncodingView> createEncodingView(
     default:
       NIMBLE_UNSUPPORTED("{} does not support EncodingView.", dataType);
   }
+}
+
+std::unique_ptr<EncodingView> rebindEncodingView(
+    std::unique_ptr<EncodingView> view,
+    std::string_view data,
+    velox::memory::MemoryPool* pool,
+    const Encoding::Options& options) {
+  if (view != nullptr && view->rebind(data, options)) {
+    return view;
+  }
+  return createEncodingView(data, pool, options);
 }
 
 } // namespace facebook::nimble

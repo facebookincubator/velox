@@ -16,6 +16,8 @@
 
 #include "velox/dwio/nimble/selective/ReaderBase.h"
 
+#include <cstring>
+
 #include "velox/buffer/Buffer.h"
 #include "velox/common/file/File.h"
 #include "velox/dwio/common/InputStream.h"
@@ -79,10 +81,11 @@ class SeekableStreamLoader final : public StreamLoader {
 };
 
 std::shared_ptr<const facebook::nimble::Type> loadSchema(
-    const TabletReader& tablet) {
+    const TabletReader& tablet,
+    memory::MemoryPool& pool) {
   auto section = tablet.loadOptionalSection(kSchemaSectionString);
   NIMBLE_CHECK(section.has_value());
-  return SchemaDeserializer::deserialize(section->content().data());
+  return SchemaDeserializer::deserialize(section->content().data(), &pool);
 }
 
 TypePtr getFileSchema(
@@ -111,12 +114,15 @@ std::unique_ptr<velox::dwio::common::BufferedInput> maybePreloadInput(
   }
   auto buffer = velox::AlignedBuffer::allocateExact<char>(
       fileSize, &options.memoryPool());
+  const auto& inputContext = input->getInputStream()->fileIoContext();
   velox::dwio::common::ReadFileInputStream(
       readFile,
       velox::dwio::common::MetricsLog::voidLog(),
       options.dataIoStats().get(),
-      /*ioStats=*/nullptr,
-      input->getInputStream()->fileIoContext().fileOpts)
+      velox::FileIoContext{
+          .ioStats = inputContext.ioStats,
+          .fileOpts = inputContext.fileOpts,
+          .cancellationToken = inputContext.cancellationToken})
       .read(
           buffer->asMutable<char>(),
           fileSize,
@@ -124,7 +130,7 @@ std::unique_ptr<velox::dwio::common::BufferedInput> maybePreloadInput(
           velox::dwio::common::LogType::FILE);
   return std::make_unique<velox::dwio::common::BufferedInput>(
       std::make_shared<velox::InMemoryReadFile>(std::move(buffer)),
-      options.memoryPool());
+      velox::FileIoContext{.pool = &options.memoryPool()});
 }
 } // namespace
 
@@ -142,17 +148,19 @@ std::shared_ptr<ReaderBase> ReaderBase::create(
   auto* pool = &options.memoryPool();
   const auto& randomSkip = options.randomSkip();
   const auto& scanSpec = options.scanSpec();
-  const auto nimbleSchema = loadSchema(*tablet);
+  const auto nimbleSchema = loadSchema(*tablet, *pool);
   auto fileSchema =
       asRowType(getFileSchema(options, convertToVeloxType(*nimbleSchema)));
 
   return std::shared_ptr<ReaderBase>(new ReaderBase(
       std::move(input),
       std::move(tablet),
+      /*sharedTablet=*/false,
       randomSkip,
       scanSpec,
       nimbleSchema,
       std::move(fileSchema),
+      options.nimbleLazyFileStats(),
       pool));
 }
 
@@ -177,20 +185,24 @@ std::shared_ptr<ReaderBase> ReaderBase::create(
   return std::shared_ptr<ReaderBase>(new ReaderBase(
       std::move(input),
       std::move(tablet),
+      /*sharedTablet=*/true,
       randomSkip,
       scanSpec,
       cachedTablet->nimbleSchema(),
       std::move(fileSchema),
+      options.nimbleLazyFileStats(),
       pool));
 }
 
 ReaderBase::ReaderBase(
     std::unique_ptr<velox::dwio::common::BufferedInput> input,
     std::shared_ptr<TabletReader> tablet,
+    bool sharedTablet,
     const std::shared_ptr<velox::random::RandomSkipTracker>& randomSkip,
     const std::shared_ptr<velox::common::ScanSpec>& scanSpec,
     std::shared_ptr<const Type> nimbleSchema,
     velox::RowTypePtr fileSchema,
+    bool lazyFileStats,
     velox::memory::MemoryPool* pool)
     : input_{std::move(input)},
       tablet_{std::move(tablet)},
@@ -200,8 +212,11 @@ ReaderBase::ReaderBase(
       nimbleSchema_{std::move(nimbleSchema)},
       fileSchema_{std::move(fileSchema)},
       fileColumnStats_{[&]() -> std::vector<std::unique_ptr<ColumnStatistics>> {
-        auto statsSection =
-            tablet_->loadOptionalSection(std::string(kVectorizedStatsSection));
+        if (lazyFileStats) {
+          return {};
+        }
+        auto statsSection = tablet_->loadOptionalSection(
+            std::string(kVectorizedStatsSection), /*keepCache=*/sharedTablet);
         if (!statsSection.has_value()) {
           return {};
         }
@@ -211,7 +226,47 @@ ReaderBase::ReaderBase(
           return {};
         }
         return fileStats->toColumnStatistics(fileSchema_, nimbleSchema_);
+      }()},
+      lazyStats_{[&]() -> std::unique_ptr<VectorizedFileStats> {
+        if (!lazyFileStats) {
+          return nullptr;
+        }
+        auto statsSection = tablet_->loadOptionalSection(
+            std::string(kVectorizedStatsSection), /*keepCache=*/sharedTablet);
+        if (!statsSection.has_value()) {
+          return nullptr;
+        }
+        auto section =
+            std::make_shared<const Section>(std::move(*statsSection));
+        const auto payload = section->content();
+        return VectorizedFileStats::deserialize(
+            payload, std::move(section), fileSchema_, *pool_);
       }()} {}
+
+bool ReaderBase::hasFileColumnStatistics() const {
+  return lazyStats_ != nullptr || !fileColumnStats_.empty();
+}
+
+const ColumnStatistics* ReaderBase::fileColumnStatistics(
+    uint32_t nodeId) const {
+  if (lazyStats_ != nullptr) {
+    return lazyStats_->columnStatistics(nodeId);
+  }
+  return nodeId < fileColumnStats_.size() ? fileColumnStats_[nodeId].get()
+                                          : nullptr;
+}
+
+std::optional<uint64_t> ReaderBase::fileColumnLogicalSize(
+    uint32_t nodeId) const {
+  if (lazyStats_ != nullptr) {
+    return lazyStats_->logicalSize(nodeId);
+  }
+  const auto* stats = fileColumnStatistics(nodeId);
+  if (stats == nullptr) {
+    return std::nullopt;
+  }
+  return stats->getLogicalSize();
+}
 
 void LazyInput::load() {
   if (!loaded_) {

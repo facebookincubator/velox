@@ -182,11 +182,15 @@ EncodingLayout EncodingLayoutCapture::capture(
       EncodingPrefix::prefixSize(encoding, options.useVarintRowCount);
   CompressionType compressionType = CompressionType::Uncompressed;
 
-  if (encodingType == EncodingType::FixedBitWidth ||
+  if (encodingType == EncodingType::Fsst) {
+    compressionType =
+        FsstEncoding::parseHeader(encoding, prefixSize).compressionType;
+  } else if (
+      encodingType == EncodingType::FixedBitWidth ||
       encodingType == EncodingType::Trivial ||
       encodingType == EncodingType::BlockBitPacking ||
       encodingType == EncodingType::BlockBitPackingV2 ||
-      encodingType == EncodingType::FOR || encodingType == EncodingType::Fsst) {
+      encodingType == EncodingType::FOR) {
     compressionType =
         encoding::peek<uint8_t, CompressionType>(encoding.data() + prefixSize);
   }
@@ -356,6 +360,19 @@ EncodingLayout EncodingLayoutCapture::capture(
       FsstEncoding::captureNestedEncoding(encoding, children, options);
       break;
     }
+    case EncodingType::MainlyInteger: {
+      // Children by EncodingIdentifiers::MainlyInteger: is-integer stream,
+      // integers, exceptions. A child the stream omits has no layout.
+      const char* pos = encoding.data() + prefixSize;
+      const char* const end = encoding.data() + encoding.size();
+      children.reserve(3);
+      const uint32_t isIntegerBytes = varint::readVarint32(&pos);
+      captureChild(children, pos, isIntegerBytes, options);
+      const uint32_t integerBytes = varint::readVarint32(&pos);
+      captureChild(children, pos, integerBytes, options);
+      captureChild(children, pos, static_cast<uint32_t>(end - pos), options);
+      break;
+    }
     case EncodingType::SparseBool: {
       children.reserve(1);
       children.emplace_back(
@@ -395,16 +412,27 @@ EncodingLayout EncodingLayoutCapture::capture(
       break;
     }
     case EncodingType::SharedDictionary: {
-      children.reserve(1);
-      const char* pos = encoding.data() + prefixSize;
-      const auto indicesOffset = static_cast<size_t>(pos - encoding.data());
-      NIMBLE_CHECK_LT(
-          indicesOffset,
-          encoding.size(),
-          "Shared dictionary encoding is missing its indices.");
-      children.emplace_back(
-          EncodingLayoutCapture::capture(
-              {pos, encoding.size() - indicesOffset}, options));
+      // Children by EncodingIdentifiers::SharedDictionary: indices,
+      // inDictionary, exceptions. A stream without misses has only indices.
+      // A child the stream omits has no layout.
+      std::string_view body = encoding.substr(prefixSize);
+      const auto indices = encoding::readLengthPrefixedBytes(body);
+      const auto inDictionary = encoding::readLengthPrefixedBytes(body);
+      const auto captureSharedDictionaryChild = [&](std::string_view child) {
+        const char* pos = child.data();
+        captureChild(
+            children, pos, static_cast<uint32_t>(child.size()), options);
+      };
+      if (inDictionary.empty()) {
+        children.reserve(1);
+        captureSharedDictionaryChild(indices);
+        break;
+      }
+      children.reserve(3);
+      captureSharedDictionaryChild(indices);
+      captureSharedDictionaryChild(inDictionary);
+      // The exceptions run to the end of the encoding.
+      captureSharedDictionaryChild(body);
       break;
     }
     case EncodingType::RLE: {
@@ -457,6 +485,14 @@ EncodingLayout EncodingLayoutCapture::capture(
       // For nullable encodings we only capture the data encoding part, so we
       // are "overwriting" the current captured node with the nested data node.
       return EncodingLayoutCapture::capture({pos, dataBytes}, options);
+    }
+    case EncodingType::Reversed: {
+      // Unlike Nullable and Sentinel, Reversed changes the values its nested
+      // stream holds, so the layout keeps the Reversed node and captures the
+      // nested stream as its only child.
+      children.emplace_back(
+          EncodingLayoutCapture::capture(encoding.substr(prefixSize), options));
+      break;
     }
     case EncodingType::Sentinel: {
       // For sentinel encodings we only capture the data encoding part, so we

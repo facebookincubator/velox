@@ -60,6 +60,9 @@ class ConstantExpr : public SpecialForm {
   std::string toSql(
       std::vector<VectorPtr>* complexConstants = nullptr) const override;
 
+ protected:
+  void appendToString(std::string& out, ToStringContext& ctx) const override;
+
  private:
   VectorPtr sharedConstantValue_;
   bool needToSetIsAscii_;

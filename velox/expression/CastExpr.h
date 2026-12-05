@@ -109,6 +109,9 @@ class CastExpr : public SpecialForm {
       const TypePtr& toType,
       VectorPtr& result);
 
+ protected:
+  void appendToString(std::string& out, ToStringContext& ctx) const override;
+
  private:
   VectorPtr applyMap(
       const SelectivityVector& rows,
@@ -447,6 +450,10 @@ class CastCallToSpecialForm : public FunctionCallToSpecialForm {
       std::vector<ExprPtr>&& compiledChildren,
       bool trackCpuUsage,
       const core::QueryConfig& config) override;
+
+  VectorFunctionMetadata metadata() const override {
+    return VectorFunctionMetadata{};
+  }
 };
 
 class TryCastCallToSpecialForm : public FunctionCallToSpecialForm {
@@ -458,6 +465,10 @@ class TryCastCallToSpecialForm : public FunctionCallToSpecialForm {
       std::vector<ExprPtr>&& compiledChildren,
       bool trackCpuUsage,
       const core::QueryConfig& config) override;
+
+  VectorFunctionMetadata metadata() const override {
+    return VectorFunctionMetadata{};
+  }
 };
 } // namespace facebook::velox::exec
 

@@ -24,10 +24,10 @@ namespace {
 uint32_t checkedVarint32Size(std::string_view data) {
   constexpr uint32_t kMaxBytes = varint::maxVarintSizeForBitWidth(32);
   for (uint32_t i = 0; i < kMaxBytes; ++i) {
-    NIMBLE_CHECK_LT(i, data.size(), "Truncated uint32 varint.");
+    NIMBLE_CHECK_FILE_LT(i, data.size(), "Truncated uint32 varint.");
     const auto byte = static_cast<uint8_t>(data[i]);
     if (i == kMaxBytes - 1) {
-      NIMBLE_CHECK_LT(byte, 16, "Invalid uint32 varint.");
+      NIMBLE_CHECK_FILE_LT(byte, 16, "Invalid uint32 varint.");
     }
     if ((byte & 0x80) == 0) {
       return i + 1;
@@ -80,10 +80,11 @@ std::string_view EncodingPrefix::consume(
     bool useVarint) {
   uint32_t size = kFixedPrefixSize;
   if (useVarint) {
-    NIMBLE_CHECK_GE(data.size(), kRowCountOffset, "Truncated encoding prefix.");
+    NIMBLE_CHECK_FILE_GE(
+        data.size(), kRowCountOffset, "Truncated encoding prefix.");
     size = kRowCountOffset + checkedVarint32Size(data.substr(kRowCountOffset));
   } else {
-    NIMBLE_CHECK_GE(data.size(), size, "Truncated encoding prefix.");
+    NIMBLE_CHECK_FILE_GE(data.size(), size, "Truncated encoding prefix.");
   }
   const auto prefix = data.substr(0, size);
   data.remove_prefix(size);

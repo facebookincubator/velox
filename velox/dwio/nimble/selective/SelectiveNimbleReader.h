@@ -21,11 +21,30 @@
 namespace facebook::nimble {
 
 class ReaderBase;
+class TabletReaderCache;
 
+/// Creates selective Nimble readers.
 class SelectiveNimbleReaderFactory : public velox::dwio::common::ReaderFactory {
  public:
-  SelectiveNimbleReaderFactory()
-      : ReaderFactory(velox::dwio::common::FileFormat::NIMBLE) {}
+  /// With 'tabletReaderCache' set, the readers that load the cluster index,
+  /// such as index lookups, share one TabletReader per file from the cache.
+  /// The shared tablet keeps the file footer and the cluster index root parsed
+  /// in memory, so a lookup on a file the cache holds does not read them again.
+  /// Readers that do not load the cluster index are unaffected.
+  ///
+  /// The cache keys tablets by file name and builds each one with the options
+  /// of the first reader of its file. Those options also decide how the tablet
+  /// keeps the rest of the metadata and the cluster index between lookups:
+  /// ReaderOptions::pinMetadata() and pinIndex() keep them parsed in memory,
+  /// and cacheMetadata() and cacheIndex() cache them in the reader's data
+  /// cache. A file name must therefore always refer to the same contents, and
+  /// the readers of one file must use compatible options. The cache must
+  /// outlive every reader this factory creates, and a data cache the tablets
+  /// use must outlive the cache.
+  explicit SelectiveNimbleReaderFactory(
+      TabletReaderCache* tabletReaderCache = nullptr)
+      : ReaderFactory(velox::dwio::common::FileFormat::NIMBLE),
+        tabletReaderCache_{tabletReaderCache} {}
 
   std::unique_ptr<velox::dwio::common::Reader> createReader(
       std::unique_ptr<velox::dwio::common::BufferedInput>,
@@ -36,11 +55,19 @@ class SelectiveNimbleReaderFactory : public velox::dwio::common::ReaderFactory {
   std::unique_ptr<velox::dwio::common::Reader> createReader(
       std::shared_ptr<ReaderBase> readerBase,
       const velox::dwio::common::ReaderOptions& options);
+
+ private:
+  // Shares tablets among the readers that load the cluster index. Null shares
+  // none.
+  TabletReaderCache* const tabletReaderCache_;
 };
 
-inline void registerSelectiveNimbleReaderFactory() {
+/// Registers a SelectiveNimbleReaderFactory with 'tabletReaderCache'. Does
+/// nothing if a Nimble reader factory is already registered.
+inline void registerSelectiveNimbleReaderFactory(
+    TabletReaderCache* tabletReaderCache = nullptr) {
   velox::dwio::common::registerReaderFactory(
-      std::make_shared<SelectiveNimbleReaderFactory>());
+      std::make_shared<SelectiveNimbleReaderFactory>(tabletReaderCache));
 }
 
 inline void unregisterSelectiveNimbleReaderFactory() {

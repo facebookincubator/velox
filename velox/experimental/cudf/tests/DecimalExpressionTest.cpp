@@ -76,6 +76,22 @@ class CudfDecimalTest : public exec::test::OperatorTestBase {
   }
 };
 
+TEST_F(CudfDecimalTest, standaloneDecimalLiterals) {
+  auto input = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
+  auto plan =
+      exec::test::PlanBuilder()
+          .values({input})
+          .filter("c0 > 1")
+          .project({
+              "c0",
+              "cast('-12.34' as decimal(7, 2)) as short_decimal",
+              "cast('12345678901234567890.12' as decimal(38, 2)) as long_decimal",
+              "cast(null as decimal(7, 2)) as null_decimal",
+          })
+          .planNode();
+  assertCpuAndGpuAgree(plan);
+}
+
 TEST_F(CudfDecimalTest, decimal64And128ArithmeticAndComparison) {
   // Short decimal (64-bit) uses scale 2, long decimal (128-bit) uses scale 10.
   auto rowType = ROW({

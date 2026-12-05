@@ -86,7 +86,6 @@ class CudfEqualityDeleteFileReader {
   /// @param hiveConfig Hive configuration.
   /// @param ioStatistics IO statistics collector.
   /// @param ioStats IO stats tracker.
-  /// @param runtimeStats Runtime statistics for recording skipped bytes.
   /// @param connectorId Connector identifier.
   CudfEqualityDeleteFileReader(
       const velox_iceberg::IcebergDeleteFile& deleteFile,
@@ -99,7 +98,6 @@ class CudfEqualityDeleteFileReader {
       const std::shared_ptr<const velox_hive::HiveConfig>& hiveConfig,
       const std::shared_ptr<::facebook::velox::io::IoStatistics>& ioStatistics,
       const std::shared_ptr<::facebook::velox::IoStats>& ioStats,
-      ::facebook::velox::dwio::common::RuntimeStats& runtimeStats,
       const std::string& connectorId);
 
   /// Applies equality deletes to the output CudfVector by clearing the
@@ -113,11 +111,14 @@ class CudfEqualityDeleteFileReader {
   ///   resolve equality column indices.
   /// @param rowMask Mutable view of row mask column.
   /// @param stream CUDA stream for kernel launches.
+  /// @param timestampType The session timestamp type to match the timestamp
+  ///   keys of 'table' at, as they may have been read at another unit.
   void applyDeletes(
       cudf::table_view table,
       const std::vector<std::string>& inputColumnNames,
       cudf::mutable_column_view const& rowMask,
-      cuda::stream_ref stream);
+      cuda::stream_ref stream,
+      cudf::data_type timestampType);
 
   /// Returns the number of delete key tuples loaded from the file.
   size_t numDeleteKeys() const {

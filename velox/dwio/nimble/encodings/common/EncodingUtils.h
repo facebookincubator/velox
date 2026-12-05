@@ -30,11 +30,13 @@
 #include "velox/dwio/nimble/encodings/FsstEncoding.h"
 #include "velox/dwio/nimble/encodings/HuffmanEncoding.h"
 #include "velox/dwio/nimble/encodings/MainlyConstantEncoding.h"
+#include "velox/dwio/nimble/encodings/MainlyIntegerEncoding.h"
 #include "velox/dwio/nimble/encodings/NullableEncoding.h"
 #include "velox/dwio/nimble/encodings/PFOREncoding.h"
 #include "velox/dwio/nimble/encodings/PartitionedEliasFanoEncoding.h"
 #include "velox/dwio/nimble/encodings/PrefixEncoding.h"
 #include "velox/dwio/nimble/encodings/RLEEncoding.h"
+#include "velox/dwio/nimble/encodings/ReversedEncoding.h"
 #include "velox/dwio/nimble/encodings/SequenceEncoding.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/SimdForBitpackEncoding.h"
@@ -113,6 +115,8 @@ auto encodingTypeDispatchString(Encoding& encoding, F f) {
       return f(static_cast<PrefixEncoding&>(encoding));
     case EncodingType::Fsst:
       return f(static_cast<FsstEncoding&>(encoding));
+    case EncodingType::MainlyInteger:
+      return f(static_cast<MainlyIntegerEncoding&>(encoding));
     default:
       NIMBLE_UNSUPPORTED("{}", encoding.encodingType());
   }
@@ -197,6 +201,14 @@ auto encodingTypeDispatchNonString(Encoding& encoding, F&& f) {
       }
       NIMBLE_UNREACHABLE(
           "Sequence encoding only supports integral data types, got {}.",
+          encoding.dataType());
+    case EncodingType::Reversed:
+      if constexpr (isIntegralType<T>()) {
+        return dispatchBySerializedIntegerType<ReversedEncoding>(
+            encoding, std::forward<F>(f));
+      }
+      NIMBLE_UNREACHABLE(
+          "Reversed encoding only supports integral data types, got {}.",
           encoding.dataType());
     case EncodingType::ALPRD:
       if constexpr (isFloatingPointType<T>()) {
