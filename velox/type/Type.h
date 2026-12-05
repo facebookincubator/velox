@@ -57,7 +57,7 @@ using column_index_t = uint32_t;
 constexpr column_index_t kConstantChannel =
     std::numeric_limits<column_index_t>::max();
 
-/// Velox type system supports a small set of SQL-compatible composeable types:
+/// Velox type system supports a small set of SQL-compatible composable types:
 /// BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, HUGEINT, REAL, DOUBLE, VARCHAR,
 /// VARBINARY, TIMESTAMP, ARRAY, MAP, ROW
 ///
