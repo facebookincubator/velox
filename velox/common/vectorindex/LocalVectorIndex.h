@@ -30,6 +30,8 @@
 
 namespace facebook::velox::common::vectorindex {
 
+class LocalVectorIndexAccelerator;
+
 /// A local index: an index over a group of embeddings, each with an id, that
 /// finds the embeddings nearest to a query. A vector index keeps one local
 /// index per group of nearby embeddings; a search looks only in the groups
@@ -99,11 +101,14 @@ class LocalVectorIndexFormat {
   virtual ~LocalVectorIndexFormat() = default;
 
   /// Returns a reader of local indexes built for 'metric' that searches them
-  /// with 'searchOptions'. Throws a user error for a search setting this
-  /// format does not support.
+  /// with 'searchOptions', using 'accelerator', the query's (see
+  /// LocalVectorIndexAccelerator::kRegistryKey), if not null. A format that
+  /// cannot use an accelerator ignores it. Throws a user error for a search
+  /// setting this format does not support.
   virtual std::unique_ptr<LocalVectorIndexReader> makeReader(
       VectorIndexMetric metric,
-      const LocalVectorIndex::SearchOptions& searchOptions) const = 0;
+      const LocalVectorIndex::SearchOptions& searchOptions,
+      std::shared_ptr<const LocalVectorIndexAccelerator> accelerator) const = 0;
 };
 
 /// The local vector index formats of a query, by name.
@@ -114,11 +119,12 @@ class LocalVectorIndexFormats
 
   /// Returns a reader of local indexes in the format named 'format'. Throws a
   /// user error if no such format is registered. See
-  /// LocalVectorIndexFormat::makeReader for 'metric' and 'searchOptions'.
+  /// LocalVectorIndexFormat::makeReader for the other arguments.
   std::unique_ptr<LocalVectorIndexReader> makeReader(
       const std::string& format,
       VectorIndexMetric metric,
-      const LocalVectorIndex::SearchOptions& searchOptions) const;
+      const LocalVectorIndex::SearchOptions& searchOptions,
+      std::shared_ptr<const LocalVectorIndexAccelerator> accelerator) const;
 };
 
 } // namespace facebook::velox::common::vectorindex

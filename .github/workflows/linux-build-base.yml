@@ -579,7 +579,8 @@ jobs:
           ctest --output-on-failure
 
   faiss-gpu:
-    # Builds FAISS GPU with cuVS, which the adapters build leaves out.
+    # Builds FAISS GPU with cuVS, which the adapters build leaves out, and its
+    # tests, which faiss-gpu-tests runs on a GPU.
     name: Linux release with FAISS GPU
     if: ${{ inputs.is-full-mode && ! inputs.use-clang && !github.event.repository.fork }}
     runs-on: 32-core-ubuntu
@@ -592,6 +593,9 @@ jobs:
       VELOX_DEPENDENCY_SOURCE: SYSTEM
       cudf_SOURCE: BUNDLED
       CUDA_VERSION: '12.9'
+      GPU_TEST_DIR: _build/release/faiss-gpu-tests
+    outputs:
+      changes: ${{ steps.changes.outputs.faiss-gpu }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -639,7 +643,7 @@ jobs:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-linux-adapters-gcc
 
-      - name: Build FAISS GPU
+      - name: Build FAISS GPU Tests
         if: steps.changes.outputs.faiss-gpu == 'true'
         env:
           MAKEFLAGS: NUM_THREADS=32 MAX_HIGH_MEM_JOBS=12 MAX_LINK_JOBS=12
@@ -662,8 +666,68 @@ jobs:
           ccache -sz
           make release \
             EXTRA_CMAKE_FLAGS="${EXTRA_CMAKE_FLAGS[*]}" \
-            TARGETS="faiss"
+            TARGETS="velox_vector_index_gpu_test velox_exec_VectorSearchJoinGpuTest nimble_vector_index_gpu_test"
           ccache -s
+
+      - name: Package FAISS GPU Tests
+        if: steps.changes.outputs.faiss-gpu == 'true'
+        run: |
+          tests=(
+            _build/release/velox/common/vectorindex/tests/velox_vector_index_gpu_test
+            _build/release/velox/exec/tests/velox_exec_VectorSearchJoinGpuTest
+            _build/release/velox/dwio/nimble/index/tests/nimble_vector_index_gpu_test
+          )
+          mkdir -p "$GPU_TEST_DIR/lib"
+          cp "${tests[@]}" "$GPU_TEST_DIR/"
+          # The shared libraries the tests load, apart from the CUDA driver and
+          # the C and C++ runtimes of the GPU machine.
+          ldd "${tests[@]}" |
+            sed -n 's/[^\/]*\(\/[^ ]*\) .*/\1/p' |
+            grep -vE '^/(lib|usr/lib|lib64)/(libcuda|librt\.so|libm\.so|libstdc\+\+\.so|ld-linux-x86-64\.so|libc\.so)' |
+            sort -u |
+            xargs -r cp -L -t "$GPU_TEST_DIR/lib/"
+          tar -cf faiss-gpu-tests.tar -C "$(dirname "$GPU_TEST_DIR")" "$(basename "$GPU_TEST_DIR")"
+
+      - name: Upload FAISS GPU Tests
+        if: steps.changes.outputs.faiss-gpu == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: faissgputests
+          path: faiss-gpu-tests.tar
+          retention-days: 1
+
+  faiss-gpu-tests:
+    name: FAISS GPU tests
+    runs-on: 4-core-ubuntu-gpu-t4
+    needs: faiss-gpu
+    if: ${{ needs.faiss-gpu.outputs.changes == 'true' && needs.faiss-gpu.result == 'success' }}
+    timeout-minutes: 45
+    steps:
+      - name: Install Packages
+        run: |
+          sudo apt-get update && sudo apt-get install -y cuda-toolkit-12-9
+
+      - name: Check NVIDIA Driver Version
+        run: |
+          nvidia-smi
+
+      - name: Download FAISS GPU Tests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: faissgputests
+
+      - name: Run FAISS GPU Tests
+        run: |
+          tar -xf faiss-gpu-tests.tar
+          cd faiss-gpu-tests
+          export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          status=0
+          for test in velox_vector_index_gpu_test velox_exec_VectorSearchJoinGpuTest nimble_vector_index_gpu_test; do
+            echo "::group::$test"
+            ./"$test" || status=1
+            echo "::endgroup::"
+          done
+          exit $status
 
   ubuntu-debug:
     runs-on: 32-core-ubuntu
