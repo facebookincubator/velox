@@ -72,6 +72,7 @@ velox_add_test_headers(
 
 target_link_libraries(
   velox_exec_test_lib
+  velox_parse_utils
   velox_local_exchange_source
   velox_vector_test_lib
   velox_vector_fuzzer

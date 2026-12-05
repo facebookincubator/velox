@@ -23,7 +23,7 @@ velox_add_library(
   SqlExpressionsParser.h
   TypeResolver.h
 )
-velox_link_libraries(velox_parse_expression velox_type velox_parse_utils velox_expression)
+velox_link_libraries(velox_parse_expression velox_type velox_expression)
 
 velox_add_library(velox_parse_parser ExpressionsParser.cpp HEADERS ExpressionsParser.h)
 velox_link_libraries(velox_parse_parser velox_parse_expression velox_type velox_duckdb_parser)
@@ -33,6 +33,7 @@ velox_link_libraries(
   velox_parse_utils
   velox_buffer
   velox_exec
+  velox_parse_expression
   velox_type
   velox_vector
   velox_function_registry
