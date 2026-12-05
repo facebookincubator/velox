@@ -19,7 +19,6 @@ velox_add_library(
   FromJson.cpp
   GetArrayStructFields.cpp
   GetStructField.cpp
-  JavaFloatingDecimal.cpp
   MakeDecimal.cpp
   SparkCastExpr.cpp
   SparkCastHooks.cpp
@@ -29,7 +28,6 @@ velox_add_library(
   FromJson.h
   GetArrayStructFields.h
   GetStructField.h
-  JavaFloatingDecimal.h
   MakeDecimal.h
   SparkCastExpr.h
   SparkCastHooks.h
@@ -38,6 +36,7 @@ velox_add_library(
 velox_link_libraries(
   velox_functions_spark_specialforms
   fmt::fmt
+  velox_spark_java_floating_decimal
   velox_spark_query_config
   velox_functions_lib
   velox_functions_json

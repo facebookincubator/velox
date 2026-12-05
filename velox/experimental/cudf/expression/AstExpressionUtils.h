@@ -283,6 +283,11 @@ bool isOpAndInputsSupported(
 bool isAstExprSupported(const core::TypedExprPtr& expr) {
   using Op = cudf::ast::ast_operator;
 
+  // Root literals use a scalar fill rather than a decimal AST operation.
+  if (expr->isConstantKind() && expr->type()->isDecimal()) {
+    return true;
+  }
+
   // Reject expressions with types not yet supported in AST/JIT (currently
   // TIMESTAMP and DECIMAL).
   if (containsAstUnsupportedType(expr)) {

@@ -36,28 +36,12 @@ const auto& exprKindNames() {
 }
 } // namespace
 
+VELOX_DEFINE_ENUM_NAME(ExprKind, exprKindNames);
+
 TypedExprPtr ITypedExpr::withInputs(std::vector<TypedExprPtr> inputs) const {
   VELOX_CHECK_EQ(inputs.size(), inputs_.size());
   return withInputsImpl(std::move(inputs));
 }
-
-VELOX_DEFINE_ENUM_NAME(ExprKind, exprKindNames);
-
-namespace {
-void countReferences(
-    const ITypedExpr& expr,
-    folly::F14FastMap<const ITypedExpr*, uint32_t>& refCounts) {
-  auto [it, inserted] = refCounts.emplace(&expr, 1);
-  if (!inserted) {
-    // Already visited this node's subtree; just record the extra reference.
-    ++it->second;
-    return;
-  }
-  for (const auto& input : expr.inputs()) {
-    countReferences(*input, refCounts);
-  }
-}
-} // namespace
 
 void ITypedExpr::appendToString(std::string& out, ExprToStringContext& /*ctx*/)
     const {
@@ -66,31 +50,12 @@ void ITypedExpr::appendToString(std::string& out, ExprToStringContext& /*ctx*/)
 
 void ITypedExpr::appendWithSharing(std::string& out, ExprToStringContext& ctx)
     const {
-  if (auto it = ctx.labels.find(this); it != ctx.labels.end()) {
-    out += '#';
-    out += std::to_string(it->second);
-    return;
-  }
-
-  appendToString(out, ctx);
-
-  // Label a shared non-leaf node the first time it is printed, so later
-  // occurrences reference it by "#N" instead of re-expanding it. Leaves are
-  // cheap to reprint, so they are left unlabeled to avoid noise.
-  if (!inputs().empty()) {
-    if (auto it = ctx.refCounts.find(this);
-        it != ctx.refCounts.end() && it->second > 1) {
-      const uint32_t id = ctx.nextLabel++;
-      ctx.labels.emplace(this, id);
-      out += " as #";
-      out += std::to_string(id);
-    }
-  }
+  ctx.append(*this, out, [&] { appendToString(out, ctx); });
 }
 
 std::string ITypedExpr::toStringWithSharing() const {
   ExprToStringContext ctx;
-  countReferences(*this, ctx.refCounts);
+  ctx.refCounts = ExprDag::countReferences(*this);
   std::string out;
   appendWithSharing(out, ctx);
   return out;
@@ -103,6 +68,56 @@ size_t ITypedExprHasher::operator()(const ITypedExpr* expr) const {
 bool ITypedExprComparer::operator()(
     const ITypedExpr* lhs,
     const ITypedExpr* rhs) const {
-  return *lhs == *rhs;
+  return lhs == rhs || *lhs == *rhs;
+}
+
+bool ITypedExpr::operator==(const ITypedExpr& other) const {
+  if (this == &other) {
+    return true;
+  }
+  EqualityContext ctx;
+  return equals(other, ctx);
+}
+
+bool ITypedExpr::equals(const ITypedExpr& other, EqualityContext& /*ctx*/)
+    const {
+  return *this == other;
+}
+
+// static
+bool ITypedExpr::equal(
+    const TypedExprPtr& lhs,
+    const TypedExprPtr& rhs,
+    EqualityContext& ctx) {
+  if (lhs == rhs || ctx.contains({lhs.get(), rhs.get()})) {
+    return true;
+  }
+  if (!lhs->equals(*rhs, ctx)) {
+    return false;
+  }
+  ctx.emplace(lhs.get(), rhs.get());
+  return true;
+}
+
+bool ITypedExpr::equalInputs(const ITypedExpr& other, EqualityContext& ctx)
+    const {
+  return std::equal(
+      inputs_.begin(),
+      inputs_.end(),
+      other.inputs_.begin(),
+      other.inputs_.end(),
+      [&](const TypedExprPtr& lhs, const TypedExprPtr& rhs) {
+        return equal(lhs, rhs, ctx);
+      });
+}
+
+folly::dynamic ITypedExpr::serialize() const {
+  SerializeContext ctx;
+  ctx.refCounts = ExprDag::countReferences(*this);
+  return serializeNode(ctx);
+}
+
+folly::dynamic ITypedExpr::serializeNode(SerializeContext& /*ctx*/) const {
+  return serialize();
 }
 } // namespace facebook::velox::core

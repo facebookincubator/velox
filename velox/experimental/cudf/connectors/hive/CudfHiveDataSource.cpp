@@ -199,6 +199,63 @@ SubfieldFilterDecimalTypes parquetDecimalTypes(
   return decimalTypes;
 }
 
+SubfieldFilterTimestampTypes parquetTimestampTypes(
+    std::span<const cudf::io::parquet::SchemaElement> schema,
+    bool fileColumnNamesReadAsLowerCase) {
+  using ParquetType = cudf::io::parquet::Type;
+  using ConvertedType = cudf::io::parquet::ConvertedType;
+  VELOX_CHECK(!schema.empty(), "Cannot build a filter from an empty schema");
+  SubfieldFilterTimestampTypes types;
+  for (const auto index : schema.front().children_idx) {
+    VELOX_CHECK_LT(
+        index, schema.size(), "Parquet schema child index out of range");
+    const auto& column = schema[index];
+    std::optional<cudf::type_id> type;
+    if (column.type == ParquetType::INT96) {
+      type = cudf::type_id::TIMESTAMP_NANOSECONDS;
+    } else if (column.logical_type.has_value()) {
+      const auto& logical = *column.logical_type;
+      if (logical.is_timestamp_millis()) {
+        type = cudf::type_id::TIMESTAMP_MILLISECONDS;
+      } else if (logical.is_timestamp_micros()) {
+        type = cudf::type_id::TIMESTAMP_MICROSECONDS;
+      } else if (logical.is_timestamp_nanos()) {
+        type = cudf::type_id::TIMESTAMP_NANOSECONDS;
+      }
+    } else if (column.converted_type == ConvertedType::TIMESTAMP_MILLIS) {
+      type = cudf::type_id::TIMESTAMP_MILLISECONDS;
+    } else if (column.converted_type == ConvertedType::TIMESTAMP_MICROS) {
+      type = cudf::type_id::TIMESTAMP_MICROSECONDS;
+    }
+    if (type) {
+      types.emplace(
+          fileColumnNamesReadAsLowerCase
+              ? functions::stringImpl::utf8StrToLowerCopy(column.name)
+              : column.name,
+          *type);
+    }
+  }
+  return types;
+}
+
+// cuDF overrides the timestamp unit for all of a file's columns at once and
+// decodes INT96 as int64 nanoseconds, which overflow outside 1677-2262. Read
+// files with any INT96 column as microseconds unless the session asks for
+// nanoseconds; otherwise keep each column's native unit (EMPTY).
+cudf::data_type parquetTimestampReadType(
+    std::span<const cudf::io::parquet::SchemaElement> schema,
+    cudf::type_id sessionType) {
+  if (std::ranges::none_of(schema, [](const auto& element) {
+        return element.type == cudf::io::parquet::Type::INT96;
+      })) {
+    return cudf::data_type{cudf::type_id::EMPTY};
+  }
+  return cudf::data_type{
+      sessionType == cudf::type_id::TIMESTAMP_NANOSECONDS
+          ? sessionType
+          : cudf::type_id::TIMESTAMP_MICROSECONDS};
+}
+
 // Returns whether a constant-folded filter keeps every row. A null constant
 // keeps none, matching SQL three-valued logic.
 bool isTrueConstant(
@@ -616,15 +673,22 @@ CudfHiveDataSource::CudfHiveDataSource(
         optimizeQueryCtx_->queryConfig());
   }
 
-  // Keep a logical-width AST for filters that must run after the Parquet read.
-  // A second AST with split-specific physical widths is built after reading
-  // each Parquet footer.
+  // Keep an AST with logical decimal widths for filters that must run after the
+  // Parquet read. addSplit() rebuilds it at each file's timestamp units and,
+  // for decimal filters, builds a second AST with physical widths for pushdown.
   if (!subfieldFilters_.empty()) {
     auto const readerFilterType = getTableRowType();
     hasDecimalSubfieldFilter_ =
         hasDecimalSubfieldFilter(subfieldFilters_, readerFilterType);
+    hasTimestampSubfieldFilter_ =
+        hasTimestampSubfieldFilter(subfieldFilters_, readerFilterType);
     subfieldFilterAst_ = &createAstFromSubfieldFilters(
-        subfieldFilters_, subfieldTree_, subfieldScalars_, readerFilterType);
+        subfieldFilters_,
+        subfieldTree_,
+        subfieldScalars_,
+        readerFilterType,
+        {.timestampType = constantTimestampType(
+             *cudfHiveConfig_, connectorQueryCtx_->sessionProperties())});
   }
 
   {
@@ -662,46 +726,48 @@ std::unique_ptr<CudfSplitReader> CudfHiveDataSource::createCudfSplitReader() {
 }
 
 void CudfHiveDataSource::convertSplit(std::shared_ptr<ConnectorSplit> split) {
-  // Dynamic cast split to `CudfHiveConnectorSplit`
-  if (std::dynamic_pointer_cast<CudfHiveConnectorSplit>(split)) {
-    split_ = std::dynamic_pointer_cast<CudfHiveConnectorSplit>(split);
-    return;
+  if (auto cudfSplit =
+          std::dynamic_pointer_cast<CudfHiveConnectorSplit>(split)) {
+    split_ = std::move(cudfSplit);
+  } else {
+    // Convert `HiveConnectorSplit` to `CudfHiveConnectorSplit`
+    auto hiveSplit = checkedPointerCast<hive::HiveConnectorSplit>(split);
+
+    // Remove "file:" prefix from the file path if present
+    std::string cleanedPath = hiveSplit->filePath;
+    constexpr std::string_view kFilePrefix = "file:";
+    constexpr std::string_view kS3APrefix = "s3a:";
+    if (cleanedPath.compare(0, kFilePrefix.size(), kFilePrefix) == 0) {
+      cleanedPath = cleanedPath.substr(kFilePrefix.size());
+    } else if (cleanedPath.compare(0, kS3APrefix.size(), kS3APrefix) == 0) {
+      // KvikIO does not support "s3a:" prefix. We need to translate it to
+      // "s3:".
+      cleanedPath.erase(kS3APrefix.size() - 2, 1);
+    }
+
+    auto cudfHiveSplitBuilder = CudfHiveConnectorSplitBuilder(cleanedPath)
+                                    .fileFormat(hiveSplit->fileFormat)
+                                    .start(hiveSplit->start)
+                                    .length(hiveSplit->length)
+                                    .connectorId(hiveSplit->connectorId)
+                                    .splitWeight(hiveSplit->splitWeight);
+    for (auto const& infoColumn : hiveSplit->infoColumns) {
+      cudfHiveSplitBuilder.infoColumn(infoColumn.first, infoColumn.second);
+    }
+    for (const auto& [name, value] : hiveSplit->partitionKeys) {
+      cudfHiveSplitBuilder.partitionKey(name, value);
+    }
+    if (hiveSplit->properties.has_value()) {
+      cudfHiveSplitBuilder.fileProperties(hiveSplit->properties.value());
+    }
+    split_ = cudfHiveSplitBuilder.build();
   }
 
-  // Convert `HiveConnectorSplit` to `CudfHiveConnectorSplit`
-  auto hiveSplit = checkedPointerCast<hive::HiveConnectorSplit>(split);
-
+  // TODO: Remove once the Nimble reader lands.
   VELOX_CHECK_EQ(
-      hiveSplit->fileFormat,
+      split_->fileFormat,
       dwio::common::FileFormat::PARQUET,
-      "Unsupported file format for conversion from HiveConnectorSplit to CudfHiveConnectorSplit");
-
-  // Remove "file:" prefix from the file path if present
-  std::string cleanedPath = hiveSplit->filePath;
-  constexpr std::string_view kFilePrefix = "file:";
-  constexpr std::string_view kS3APrefix = "s3a:";
-  if (cleanedPath.compare(0, kFilePrefix.size(), kFilePrefix) == 0) {
-    cleanedPath = cleanedPath.substr(kFilePrefix.size());
-  } else if (cleanedPath.compare(0, kS3APrefix.size(), kS3APrefix) == 0) {
-    // KvikIO does not support "s3a:" prefix. We need to translate it to "s3:".
-    cleanedPath.erase(kS3APrefix.size() - 2, 1);
-  }
-
-  auto cudfHiveSplitBuilder = CudfHiveConnectorSplitBuilder(cleanedPath)
-                                  .start(hiveSplit->start)
-                                  .length(hiveSplit->length)
-                                  .connectorId(hiveSplit->connectorId)
-                                  .splitWeight(hiveSplit->splitWeight);
-  for (auto const& infoColumn : hiveSplit->infoColumns) {
-    cudfHiveSplitBuilder.infoColumn(infoColumn.first, infoColumn.second);
-  }
-  for (const auto& [name, value] : hiveSplit->partitionKeys) {
-    cudfHiveSplitBuilder.partitionKey(name, value);
-  }
-  if (hiveSplit->properties.has_value()) {
-    cudfHiveSplitBuilder.fileProperties(hiveSplit->properties.value());
-  }
-  split_ = cudfHiveSplitBuilder.build();
+      "Unsupported file format for CudfHiveConnectorSplit");
 
   VLOG(1) << "Adding split " << split_->toString();
 }
@@ -730,7 +796,7 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
   }
 
   // An empty split has no footer to build the filter from.
-  if (hasDecimalSubfieldFilter_ and
+  if ((hasDecimalSubfieldFilter_ or hasTimestampSubfieldFilter_) and
       not cudfSplitReader_->fileMetaDatas().empty()) {
     const auto& fileMetadatas = cudfSplitReader_->fileMetaDatas();
     const auto readerFilterType = getTableRowType();
@@ -738,19 +804,49 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
     const auto fileColumnNamesReadAsLowerCase =
         hiveConfig.isFileColumnNamesReadAsLowerCase(
             connectorQueryCtx_->sessionProperties());
-    pushdownFilterTree_ = cudf::ast::tree{};
-    pushdownFilterScalars_.clear();
-    const auto decimalTypes = parquetDecimalTypes(
-        fileMetadatas.front().schema,
-        readerFilterType,
-        fileColumnNamesReadAsLowerCase);
-    const auto& filter = createAstFromSubfieldFilters(
-        subfieldFilters_,
-        pushdownFilterTree_,
-        pushdownFilterScalars_,
-        readerFilterType,
-        &decimalTypes);
-    cudfSplitReader_->setPushdownFilter(&filter);
+    const auto timestampType = constantTimestampType(
+        *cudfHiveConfig_, connectorQueryCtx_->sessionProperties());
+    SubfieldFilterTimestampTypes timestampTypes;
+    if (hasTimestampSubfieldFilter_) {
+      const auto& schema = fileMetadatas.front().schema;
+      const auto readType = parquetTimestampReadType(schema, timestampType);
+      timestampTypes =
+          parquetTimestampTypes(schema, fileColumnNamesReadAsLowerCase);
+      if (readType.id() != cudf::type_id::EMPTY) {
+        for (auto& [_, type] : timestampTypes) {
+          type = readType.id();
+        }
+      }
+      subfieldTree_ = cudf::ast::tree{};
+      subfieldScalars_.clear();
+      subfieldFilterAst_ = &createAstFromSubfieldFilters(
+          subfieldFilters_,
+          subfieldTree_,
+          subfieldScalars_,
+          readerFilterType,
+          {.timestampTypes = &timestampTypes, .timestampType = timestampType});
+      cudfSplitReader_->setNativeTimestampFilter(subfieldFilterAst_, readType);
+    }
+    // Without a decimal filter, the pushdown AST would match the one above.
+    if (!hasDecimalSubfieldFilter_) {
+      cudfSplitReader_->setPushdownFilter(subfieldFilterAst_);
+    } else {
+      pushdownFilterTree_ = cudf::ast::tree{};
+      pushdownFilterScalars_.clear();
+      const auto decimalTypes = parquetDecimalTypes(
+          fileMetadatas.front().schema,
+          readerFilterType,
+          fileColumnNamesReadAsLowerCase);
+      const auto& filter = createAstFromSubfieldFilters(
+          subfieldFilters_,
+          pushdownFilterTree_,
+          pushdownFilterScalars_,
+          readerFilterType,
+          {.decimalTypes = &decimalTypes,
+           .timestampTypes = &timestampTypes,
+           .timestampType = timestampType});
+      cudfSplitReader_->setPushdownFilter(&filter);
+    }
   }
   cudfSplitReader_->prepareSplit(runtimeStats_);
 
@@ -1091,7 +1187,8 @@ CudfHiveDataSource::makePartitionKeyScalars(cuda::stream_ref stream) const {
     scalars.push_back(makeScalarFromConstantExpr(
         std::make_shared<core::ConstantTypedExpr>(constant),
         pool_,
-        partitionKey.type->isTimestamp() ? timestampType : std::nullopt,
+        partitionKey.type->isTimestamp() ? std::make_optional(timestampType)
+                                         : std::nullopt,
         stream));
   }
   return scalars;

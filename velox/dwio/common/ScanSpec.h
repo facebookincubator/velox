@@ -377,10 +377,16 @@ class ScanSpec {
   }
 
   /// Installs 'update' and moves the filters of 'this' and its descendants out
-  /// of the readers; see setFilterEnabled(). Passing nullptr re-enables them.
+  /// of the readers; see setFilterEnabled(). Passing nullptr re-enables all
+  /// filters.
   void setDeltaUpdate(dwio::common::DeltaColumnUpdater* update) {
     deltaUpdate_ = update;
     setFilterEnabled(update == nullptr);
+    if (update != nullptr && update->keepsMapKeysFilter()) {
+      if (auto* keys = childByName(kMapKeysFieldName)) {
+        keys->enableFilterInSubTree(true);
+      }
+    }
   }
 
   void resetDeltaUpdates() {

@@ -633,7 +633,7 @@ TEST_F(EliasFanoEncodingTest, rejectsMissingUpperBits) {
           *buffer_, values);
   std::string malformed{encoded};
   const auto upperByteOffset =
-      malformed.size() - folly::compression::kUpperTrailingBytes - 1;
+      malformed.size() - nimble::detail::elias_fano::kUpperTrailingBytes - 1;
   malformed[upperByteOffset] = 0;
 
   NIMBLE_ASSERT_FILE_THROW(

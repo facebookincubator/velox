@@ -68,6 +68,7 @@ std::optional<int64_t> CudfHiveConnectorSplit::fileSize() const {
 CudfHiveConnectorSplit::CudfHiveConnectorSplit(
     const std::string& connectorId,
     const std::string& _filePath,
+    dwio::common::FileFormat _fileFormat,
     uint64_t _start,
     uint64_t _length,
     int64_t _splitWeight,
@@ -77,6 +78,7 @@ CudfHiveConnectorSplit::CudfHiveConnectorSplit(
     std::optional<FileProperties> _properties)
     : facebook::velox::connector::ConnectorSplit(connectorId, _splitWeight),
       filePath(stripFilePrefix(_filePath)),
+      fileFormat(_fileFormat),
       start(_start),
       length(_length),
       cudfSourceInfo(std::make_unique<cudf::io::source_info>(filePath)),
@@ -89,6 +91,11 @@ std::shared_ptr<CudfHiveConnectorSplit> CudfHiveConnectorSplit::create(
     const folly::dynamic& obj) {
   const auto connectorId = obj["connectorId"].asString();
   const auto filePath = obj["filePath"].asString();
+  // Splits serialized before the format was recorded are Parquet.
+  const auto& fileFormatObj = obj.getDefault("fileFormat", nullptr);
+  const auto fileFormat = fileFormatObj == nullptr
+      ? dwio::common::FileFormat::PARQUET
+      : dwio::common::toFileFormat(fileFormatObj.asString());
   const auto start = static_cast<uint64_t>(obj["start"].asInt());
   const auto length = static_cast<uint64_t>(obj["length"].asInt());
   const auto splitWeight = obj["splitWeight"].asInt();
@@ -114,6 +121,7 @@ std::shared_ptr<CudfHiveConnectorSplit> CudfHiveConnectorSplit::create(
   return std::make_shared<CudfHiveConnectorSplit>(
       connectorId,
       filePath,
+      fileFormat,
       start,
       length,
       splitWeight,
@@ -126,6 +134,7 @@ folly::dynamic CudfHiveConnectorSplit::serialize() const {
   folly::dynamic obj = folly::dynamic::object;
   obj["connectorId"] = connectorId;
   obj["filePath"] = filePath;
+  obj["fileFormat"] = dwio::common::FileFormatName::toName(fileFormat);
   obj["start"] = start;
   obj["length"] = length;
   obj["splitWeight"] = splitWeight;

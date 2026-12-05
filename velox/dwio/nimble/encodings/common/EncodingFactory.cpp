@@ -280,6 +280,9 @@ std::string_view EncodingFactory::slice(
     int64_t valueDelta,
     Buffer& buffer,
     const Encoding::Options& options) {
+  if (valueDelta == 0) {
+    return slice(encoded, offset, length, buffer, options);
+  }
   ScopedEncodingBuffer scopedBuffer{
       &buffer.getMemoryPool(), options.encodingBufferPool};
   const auto sliced =

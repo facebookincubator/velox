@@ -17,3 +17,6 @@ them. Each case directory holds:
 `PaimonGoldenTableTest` reads the splits with Velox and compares the rows with
 `expected.json`. File names and creation times change whenever the tables are
 regenerated.
+
+Generate these fixtures with `Zstd` compression. `MetaInternal` requires an
+internal decompressor and cannot be read by the OSS test.

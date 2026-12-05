@@ -18,14 +18,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <cstring>
 #include <optional>
 #include <type_traits>
 
-#include "velox/common/base/BitUtil.h"
 #include "velox/dwio/nimble/common/FixedBitArray.h"
 #include "velox/dwio/nimble/common/OrderedInteger.h"
-#include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/encodings/DeltaBlockEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
@@ -72,27 +69,13 @@ class DeltaBlockEncodingView final : public TypedEncodingView<T> {
   // starts over even when the packed data of 'data' lies at the same address.
   void bind(std::string_view data) {
     viewId_ = nextViewId();
-    const char* pos = data.data() + this->dataOffset_;
-    blockSize_ = static_cast<uint16_t>(varint::readVarint32(&pos));
-    numBlocks_ = varint::readVarint32(&pos);
-    NIMBLE_CHECK_GT(blockSize_, 0);
-    NIMBLE_CHECK_EQ(
-        numBlocks_, velox::bits::divRoundUp(this->rowCount_, blockSize_));
-
-    blockBases_.resize(numBlocks_);
-    for (uint32_t i = 0; i < numBlocks_; ++i) {
-      blockBases_[i] = fromOrdered<T>(varint::readVarint64(&pos));
-    }
-
-    bitWidths_.resize(numBlocks_);
-    std::memcpy(bitWidths_.data(), pos, numBlocks_ * sizeof(uint8_t));
-    pos += numBlocks_ * sizeof(uint8_t);
-
-    blockOffsets_.resize(numBlocks_);
-    for (uint32_t i = 0; i < numBlocks_; ++i) {
-      blockOffsets_[i] = varint::readVarint32(&pos);
-    }
-    packedData_ = pos;
+    const auto header = DeltaBlockEncoding<T>::parseHeader(
+        data.substr(this->dataOffset_), this->rowCount_);
+    blockSize_ = header.blockSize;
+    numBlocks_ = header.numBlocks;
+    DeltaBlockEncoding<T>::readBlocks(
+        header, blockBases_, bitWidths_, blockOffsets_);
+    packedData_ = header.packedData.data();
   }
 
   // Monotonic per-instantiation id. A freed view's address can be reused by a
