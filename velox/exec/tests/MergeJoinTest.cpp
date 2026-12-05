@@ -449,6 +449,104 @@ class MergeJoinTest : public HiveConnectorTestBase {
   }
 };
 
+TEST_F(MergeJoinTest, filterMissOnConstantColumn) {
+  auto left = makeRowVector(
+      {"t0", "t1"},
+      {makeFlatVector<int64_t>({1}), makeFlatVector<int64_t>({10})});
+  auto expected = makeRowVector(
+      {"t0", "t1", "u1"},
+      {makeFlatVector<int64_t>({1}),
+       makeFlatVector<int64_t>({10}),
+       makeNullableFlatVector<int64_t>({std::nullopt})});
+
+  auto run = [&](const VectorPtr& rightPayload) {
+    auto right = makeRowVector(
+        {"u0", "u1"}, {makeFlatVector<int64_t>({1}), rightPayload});
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    auto plan =
+        PlanBuilder(planNodeIdGenerator)
+            .values({left})
+            .mergeJoin(
+                {"t0"},
+                {"u0"},
+                PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
+                "t1 < u1",
+                {"t0", "t1", "u1"},
+                core::JoinType::kLeft)
+            .planNode();
+    AssertQueryBuilder(plan).assertResults(expected);
+  };
+
+  // A rejected key match must produce NULL regardless of the input encoding.
+  run(makeFlatVector<int64_t>({5}));
+  run(makeConstant<int64_t>(5, 1));
+}
+
+TEST_F(MergeJoinTest, filterMissOnConstantPayload) {
+  const auto test = [&](auto value) {
+    using T = decltype(value);
+    for (auto joinType :
+         {core::JoinType::kLeft,
+          core::JoinType::kRight,
+          core::JoinType::kFull}) {
+      SCOPED_TRACE(fmt::format("join type {}", static_cast<int>(joinType)));
+      auto leftPayload = makeConstant<T>(value, 3);
+      auto rightPayload = makeConstant<T>(value, 3);
+      auto left = makeRowVector(
+          {"t0", "t1", "t2"},
+          {makeFlatVector<int64_t>({1, 2, 3}),
+           makeFlatVector<int64_t>({1, 10, 1}),
+           leftPayload});
+      auto right = makeRowVector(
+          {"u0", "u1", "u2"},
+          {makeFlatVector<int64_t>({1, 2, 3}),
+           makeConstant<int64_t>(5, 3),
+           rightPayload});
+      PlanBuilder builder;
+      auto plan = builder.values({left})
+                      .mergeJoin(
+                          {"t0"},
+                          {"u0"},
+                          builder.newPlan().values({right}).planNode(),
+                          "t1 < u1",
+                          {"t0", "t2", "u0", "u2"},
+                          joinType)
+                      .planNode();
+      std::vector<std::optional<int64_t>> leftKeys{1, 2, 3};
+      std::vector<std::optional<int64_t>> rightKeys{1, 2, 3};
+      std::vector<std::optional<T>> leftValues{value, value, value};
+      std::vector<std::optional<T>> rightValues{value, value, value};
+      if (joinType == core::JoinType::kRight) {
+        leftKeys[1] = std::nullopt;
+        leftValues[1] = std::nullopt;
+      } else {
+        rightKeys[1] = std::nullopt;
+        rightValues[1] = std::nullopt;
+      }
+      if (joinType == core::JoinType::kFull) {
+        leftKeys.push_back(std::nullopt);
+        leftValues.push_back(std::nullopt);
+        rightKeys.push_back(2);
+        rightValues.push_back(value);
+      }
+      auto expected = makeRowVector(
+          {"t0", "t2", "u0", "u2"},
+          {makeNullableFlatVector<int64_t>(leftKeys),
+           makeNullableFlatVector<T>(leftValues),
+           makeNullableFlatVector<int64_t>(rightKeys),
+           makeNullableFlatVector<T>(rightValues)});
+      AssertQueryBuilder(plan).assertResults(expected);
+      // Output nulls must not mutate the reused input constants.
+      EXPECT_FALSE(leftPayload->mayHaveNulls());
+      EXPECT_FALSE(rightPayload->mayHaveNulls());
+      AssertQueryBuilder(plan).assertResults(expected);
+    }
+  };
+  test(int64_t{42});
+  const std::string text(256, 'x');
+  test(StringView(text));
+}
+
 TEST_F(MergeJoinTest, oneToOneAllMatch) {
   testJoin<int32_t>([](auto row) { return row; }, [](auto row) { return row; });
 }
