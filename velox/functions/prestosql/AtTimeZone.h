@@ -68,6 +68,9 @@ class AtTimeZoneCallToSpecialForm : public exec::FunctionCallToSpecialForm {
   /// form creates.
   exec::VectorFunctionMetadata metadata() const override;
 
+  /// Returns one signature per value type, with this form's result types.
+  const std::vector<exec::FunctionSignaturePtr>& signatures() const override;
+
  private:
   // Names the expression in stats and errors.
   const std::string name_;
@@ -75,6 +78,8 @@ class AtTimeZoneCallToSpecialForm : public exec::FunctionCallToSpecialForm {
   const bool ignoreTimeZoneLabel_;
   // Recorded in the expression's metadata for logging and listeners.
   const std::string_view owner_;
+  // Built once so that signatures() can return a reference.
+  const std::vector<exec::FunctionSignaturePtr> signatures_;
 };
 
 } // namespace facebook::velox::functions::prestosql

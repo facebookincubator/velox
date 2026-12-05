@@ -199,4 +199,24 @@ TypePtr IfCallToSpecialForm::resolveTypeWithCoercions(
 
   return resolveTypeInt(argTypes, true, coercions, coercer);
 }
+
+const std::vector<FunctionSignaturePtr>& IfCallToSpecialForm::signatures()
+    const {
+  static const std::vector<FunctionSignaturePtr> kSignatures{
+      FunctionSignatureBuilder()
+          .typeVariable("T")
+          .argumentType("boolean")
+          .argumentType("T")
+          .returnType("T")
+          .build(),
+      FunctionSignatureBuilder()
+          .typeVariable("T")
+          .argumentType("boolean")
+          .argumentType("T")
+          .argumentType("T")
+          .returnType("T")
+          .build(),
+  };
+  return kSignatures;
+}
 } // namespace facebook::velox::exec

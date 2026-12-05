@@ -19,13 +19,15 @@
 #include "velox/common/base/Exceptions.h"
 #include "velox/expression/Expr.h"
 #include "velox/expression/FunctionMetadata.h"
+#include "velox/expression/FunctionSignature.h"
 #include "velox/type/Type.h"
 #include "velox/type/TypeCoercer.h"
 
 namespace facebook::velox::exec {
 /// Compiles calls to a function name into a special form. The form resolves
 /// the result type, builds the expression and, through metadata(), describes
-/// the call to planners. Register one with registerFunctionCallToSpecialForm.
+/// the call to planners. Through signatures(), it lists the signatures it
+/// accepts. Register one with registerFunctionCallToSpecialForm.
 class FunctionCallToSpecialForm {
  public:
   virtual ~FunctionCallToSpecialForm() {}
@@ -68,6 +70,25 @@ class FunctionCallToSpecialForm {
 #else
   virtual VectorFunctionMetadata metadata() const = 0;
 #endif
+
+  /// Returns the signatures this form accepts without coercions, with result
+  /// types as this form resolves them. The list may be a subset of the calls
+  /// the form accepts. It is empty when no finite list of signatures covers the
+  /// calls, as for switch or cast. Valid for the lifetime of the form.
+#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
+  // Remove once Prestissimo's test AtTimezoneSpecialForm implements
+  // signatures().
+  virtual const std::vector<FunctionSignaturePtr>& signatures() const {
+    VELOX_FAIL("Special form does not implement signatures()");
+  }
+#else
+  virtual const std::vector<FunctionSignaturePtr>& signatures() const = 0;
+#endif
+
+ protected:
+  // Returns an empty list, for signatures() of forms that no finite list of
+  // signatures covers.
+  static const std::vector<FunctionSignaturePtr>& noSignatures();
 };
 
 /// Returns the output Type of the SpecialForm associated with the functionName

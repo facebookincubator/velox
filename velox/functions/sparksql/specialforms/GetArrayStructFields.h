@@ -37,6 +37,11 @@ class GetArrayStructFieldsCallToSpecialForm
     return exec::VectorFunctionMetadata{};
   }
 
+  /// The caller sets the result type.
+  const std::vector<exec::FunctionSignaturePtr>& signatures() const override {
+    return noSignatures();
+  }
+
   static constexpr const char* kGetArrayStructFields =
       "get_array_struct_fields";
 };

@@ -165,4 +165,16 @@ ExprPtr CoalesceCallToSpecialForm::constructSpecialForm(
   return std::make_shared<CoalesceExpr>(
       type, std::move(compiledChildren), inputsSupportFlatNoNullsFastPath);
 }
+
+const std::vector<FunctionSignaturePtr>& CoalesceCallToSpecialForm::signatures()
+    const {
+  static const std::vector<FunctionSignaturePtr> kSignatures{
+      FunctionSignatureBuilder()
+          .typeVariable("T")
+          .argumentType("T")
+          .variableArity("T")
+          .returnType("T")
+          .build()};
+  return kSignatures;
+}
 } // namespace facebook::velox::exec

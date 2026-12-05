@@ -29,9 +29,6 @@ class SparkSpecialFormSignatureGenerator
   const std::
       unordered_map<std::string, std::vector<exec::FunctionSignaturePtr>>&
       getSignatures() const override;
-
- private:
-  std::vector<exec::FunctionSignaturePtr> getSignaturesForConcatWs() const;
 };
 
 } // namespace facebook::velox::fuzzer

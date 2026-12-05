@@ -162,7 +162,7 @@ Expression Fuzzer supports a number of powerful command line arguments.
 
 * ``--enable_variadic_signatures``: Enable testing of function signatures with variadic arguments. Default is false.
 
-* ``--special_forms``: Enable testing of specified special forms, including `and`, `or`, `cast`, `coalesce`, `if`, and `switch`. Every fuzzer test specifies the enabled special forms of its own. velox_expression_fuzzer_test has all the aforementioned special forms enabled by default.
+* ``--special_forms``: Enable testing of specified special forms, including `and`, `or`, `cast`, `coalesce`, `if`, `switch`, `case`, and `at_timezone`. Every fuzzer test specifies the enabled special forms of its own. velox_expression_fuzzer_test has all the aforementioned special forms enabled by default.
 
 * ``--enable_dereference``: Enable testing of the field-reference from structs and row_constructor functions. Default is false.
 

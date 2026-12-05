@@ -78,25 +78,9 @@ SparkSpecialFormSignatureGenerator::getSignatures() const {
   const static std::
       unordered_map<std::string, std::vector<exec::FunctionSignaturePtr>>
           kSpecialForms{
-              {"and", getSignaturesForAnd()},
-              {"or", getSignaturesForOr()},
-              {"coalesce", getSignaturesForCoalesce()},
-              {"if", getSignaturesForIf()},
               {"switch", getSignaturesForSwitch()},
-              {"cast", getSignaturesForCast()},
-              {"concat_ws", getSignaturesForConcatWs()}};
+              {"cast", getSignaturesForCast()}};
   return kSpecialForms;
-}
-
-std::vector<exec::FunctionSignaturePtr>
-SparkSpecialFormSignatureGenerator::getSignaturesForConcatWs() const {
-  // Signature: concat_ws (separator, input, ...) -> output:
-  // varchar, varchar, varchar, ... -> varchar
-  return {facebook::velox::exec::FunctionSignatureBuilder()
-              .argumentType("varchar")
-              .variableArity("varchar")
-              .returnType("varchar")
-              .build()};
 }
 
 } // namespace facebook::velox::fuzzer

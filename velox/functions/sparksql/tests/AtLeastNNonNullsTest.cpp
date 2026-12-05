@@ -16,6 +16,7 @@
 #include "velox/functions/sparksql/specialforms/AtLeastNNonNulls.h"
 #include "velox/common/base/tests/FloatConstants.h"
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/expression/SpecialFormRegistry.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 using namespace facebook::velox::test;
@@ -92,6 +93,15 @@ TEST_F(AtLeastNNonNullsTest, basic) {
 
   expected = makeFlatVector<bool>({true, false, false, true, false});
   testAtLeastNNonNulls(4, {maps, arrays, consts, dicts}, expected);
+}
+
+TEST_F(AtLeastNNonNullsTest, signatures) {
+  const auto* form = exec::specialFormRegistry().getSpecialForm(
+      AtLeastNNonNullsCallToSpecialForm::kAtLeastNNonNulls);
+  ASSERT_NE(form, nullptr);
+  EXPECT_EQ(
+      exec::toString(form->signatures()),
+      "(constant integer,any,any...) -> boolean");
 }
 
 TEST_F(AtLeastNNonNullsTest, error) {

@@ -69,6 +69,9 @@ class TryCallToSpecialForm : public FunctionCallToSpecialForm {
   VectorFunctionMetadata metadata() const override {
     return VectorFunctionMetadata{};
   }
+
+  /// Returns the signature for one argument of any type, whose type it keeps.
+  const std::vector<FunctionSignaturePtr>& signatures() const override;
 };
 
 } // namespace facebook::velox::exec

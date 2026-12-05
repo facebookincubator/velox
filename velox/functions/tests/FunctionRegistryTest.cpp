@@ -734,6 +734,10 @@ class MetadataCallToSpecialForm : public exec::FunctionCallToSpecialForm {
     return metadata_;
   }
 
+  const std::vector<exec::FunctionSignaturePtr>& signatures() const override {
+    return noSignatures();
+  }
+
  private:
   const exec::VectorFunctionMetadata metadata_;
 };
