@@ -35,21 +35,17 @@
 
 #include <cudf/binaryop.hpp>
 #include <cudf/column/column_factories.hpp>
-#include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/utilities/stream_pool.hpp>
 #include <cudf/lists/count_elements.hpp>
 #include <cudf/lists/lists_column_view.hpp>
 #include <cudf/null_mask.hpp>
-#include <cudf/partitioning.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/structs/structs_column_view.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/traits.hpp>
-
-#include <cuda/std/numeric>
 
 #include <folly/ScopeGuard.h>
 
@@ -1791,8 +1787,10 @@ class CudfGroupby::GroupbyBufferedStateOps final : public BufferedStateOps {
     VELOX_CHECK(!right.empty());
 
     if (isFinalStep()) {
+      // The owner is null if the leaf's chunk is a slice of the table of a
+      // split.
       common::testutil::TestValue::adjust(
-          "CudfGroupby::computeFinalGroupbyIncrementally::beforeConcatenate",
+          "facebook::velox::cudf_velox::CudfGroupby::GroupbyBufferedStateOps::mergeChunks::beforeConcatenate",
           &left.owner);
     }
     auto stream = left.stream;
@@ -1812,7 +1810,7 @@ class CudfGroupby::GroupbyBufferedStateOps final : public BufferedStateOps {
     right = InputChunk{};
     if (isFinalStep()) {
       common::testutil::TestValue::adjust(
-          "CudfGroupby::computeFinalGroupbyIncrementally::beforeAggregate",
+          "facebook::velox::cudf_velox::CudfGroupby::GroupbyBufferedStateOps::mergeChunks::beforeAggregate",
           &left.owner);
     }
 
@@ -2436,7 +2434,7 @@ void CudfGroupby::computeFinalGroupbyStreaming(CudfVectorPtr input) {
   if (!streamingGroupbyUsed_ && inputRows > safeCapacity) {
     streamingGroupbyEnabled_ = false;
     streamingBufferedState_.reset();
-    computeFinalGroupbyIncrementally(std::move(input));
+    partitionedBufferedState_->addInput(std::move(input));
     return;
   }
   VELOX_USER_CHECK_LE(
@@ -2647,18 +2645,6 @@ void CudfGroupby::initialize() {
   aggregationNode_.reset();
 }
 
-void CudfGroupby::computePartialGroupbyIncrementally(CudfVectorPtr tbl) {
-  flushableBufferedState_->addInput(std::move(tbl));
-}
-
-void CudfGroupby::computeFinalGroupbyIncrementally(CudfVectorPtr tbl) {
-  partitionedBufferedState_->addInput(std::move(tbl));
-}
-
-void CudfGroupby::computeSingleGroupbyIncrementally(CudfVectorPtr tbl) {
-  partitionedBufferedState_->addInput(std::move(tbl));
-}
-
 void CudfGroupby::doAddInput(RowVectorPtr input) {
   if (input->size() == 0) {
     return;
@@ -2673,15 +2659,11 @@ void CudfGroupby::doAddInput(RowVectorPtr input) {
 
   if (incrementalAggregationEnabled_) {
     if (isPartialOutput_) {
-      computePartialGroupbyIncrementally(cudfInput);
-      return;
-    } else if (isSingleStep_) {
-      computeSingleGroupbyIncrementally(cudfInput);
-      return;
+      flushableBufferedState_->addInput(std::move(cudfInput));
     } else {
-      computeFinalGroupbyIncrementally(cudfInput);
-      return;
+      partitionedBufferedState_->addInput(std::move(cudfInput));
     }
+    return;
   }
 
   // Handle non-streaming cases.
@@ -2886,13 +2868,12 @@ void CudfGroupby::doClose() {
     // that an asynchronous aggregate or merge may still reference.
     streamingGroupbyStream_->sync();
   }
-  // The buffered state refers to the aggregators, so drop it first.
+  // Each buffered state refers to its aggregators, so drop the state first.
   streamingBufferedState_.reset();
   streamingGroupbyEvent_.reset();
   streamingGroupbyStream_.reset();
   streamingGroupbyAggregators_.clear();
   inputs_.clear();
-  // The buffered state refers to the aggregators, so drop it first.
   flushableBufferedState_.reset();
   partitionedBufferedState_.reset();
   aggregators_.clear();

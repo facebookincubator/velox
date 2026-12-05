@@ -234,8 +234,7 @@ class CudfDistinct::DistinctBufferedStateOps final : public BufferedStateOps {
     auto stream = state.chunks.front().stream;
     CudfVectorPtr keys;
     if (state.chunks.size() == 1) {
-      keys = owner_.getDistinctKeys(
-          state.chunks.front().view, owner_.groupingKeyOutputChannels_, stream);
+      keys = owner_.getDistinctKeys(state.chunks.front().view, stream);
       state.chunks.clear();
     } else {
       std::vector<cudf::table_view> views;
@@ -253,8 +252,7 @@ class CudfDistinct::DistinctBufferedStateOps final : public BufferedStateOps {
       // concatenateViews() made the chunks' streams wait for the
       // concatenation, so the frees cannot race the copy.
       state.chunks.clear();
-      keys = owner_.getDistinctKeys(
-          concatenatedTable->view(), owner_.groupingKeyOutputChannels_, stream);
+      keys = owner_.getDistinctKeys(concatenatedTable->view(), stream);
     }
 
     state.rows = 0;
@@ -287,8 +285,6 @@ CudfDistinct::CudfDistinct(
       isPartialOutput_(
           exec::isPartialOutput(aggregationNode->step()) &&
           !hasFinalAggs(aggregationNode->aggregates())),
-      isSingleStep_(
-          aggregationNode->step() == core::AggregationNode::Step::kSingle),
       maxPartialAggregationMemoryUsage_(
           driverCtx->queryConfig().maxPartialAggregationMemoryUsage()) {}
 
@@ -336,10 +332,9 @@ void CudfDistinct::doAddInput(RowVectorPtr input) {
 
 CudfVectorPtr CudfDistinct::getDistinctKeys(
     cudf::table_view tableView,
-    std::vector<column_index_t> const& groupByKeys,
     cuda::stream_ref stream) {
   auto result = cudf::distinct(
-      tableView.select(groupByKeys.begin(), groupByKeys.end()),
+      tableView,
       {groupingKeyOutputChannels_.begin(), groupingKeyOutputChannels_.end()},
       cudf::duplicate_keep_option::KEEP_FIRST,
       cudf::null_equality::EQUAL,

@@ -257,10 +257,6 @@ class CudfGroupby : public CudfOperatorBase {
 
   CudfVectorPtr finalizeStreamingGroupby();
 
-  void computePartialGroupbyIncrementally(CudfVectorPtr tbl);
-  void computeFinalGroupbyIncrementally(CudfVectorPtr tbl);
-  void computeSingleGroupbyIncrementally(CudfVectorPtr tbl);
-
   std::vector<column_index_t> groupingKeyInputChannels_;
   std::vector<column_index_t> groupingKeyOutputChannels_;
   std::vector<column_index_t> aggregationInputChannels_;

@@ -1310,14 +1310,14 @@ DEBUG_ONLY_TEST_F(
   size_t concatenations = 0;
   size_t replacements = 0;
   SCOPED_TESTVALUE_SET(
-      "CudfGroupby::computeFinalGroupbyIncrementally::beforeConcatenate",
+      "facebook::velox::cudf_velox::CudfGroupby::GroupbyBufferedStateOps::mergeChunks::beforeConcatenate",
       std::function<void(cudf_velox::CudfVectorPtr*)>([&](auto* result) {
         ASSERT_NE(*result, nullptr);
         previousResult = *result;
         ++concatenations;
       }));
   SCOPED_TESTVALUE_SET(
-      "CudfGroupby::computeFinalGroupbyIncrementally::beforeAggregate",
+      "facebook::velox::cudf_velox::CudfGroupby::GroupbyBufferedStateOps::mergeChunks::beforeAggregate",
       std::function<void(cudf_velox::CudfVectorPtr*)>([&](auto*) {
         EXPECT_TRUE(previousResult.expired())
             << "Old aggregation result must be released before allocating "

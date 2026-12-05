@@ -54,11 +54,10 @@ class CudfDistinct : public CudfOperatorBase {
   // CudfDistinct.cpp.
   class DistinctBufferedStateOps;
 
-  // Returns the distinct rows of the columns 'groupByKeys' of 'tableView', or
-  // nullptr if there are none.
+  // Returns the distinct rows of 'tableView', which holds the key columns in
+  // output order, or nullptr if there are none.
   CudfVectorPtr getDistinctKeys(
       cudf::table_view tableView,
-      std::vector<column_index_t> const& groupByKeys,
       cuda::stream_ref stream);
 
   std::vector<column_index_t> groupingKeyInputChannels_;
@@ -67,7 +66,6 @@ class CudfDistinct : public CudfOperatorBase {
   std::shared_ptr<const core::AggregationNode> aggregationNode_;
 
   const bool isPartialOutput_;
-  const bool isSingleStep_;
   const int64_t maxPartialAggregationMemoryUsage_;
 
   bool finished_ = false;
