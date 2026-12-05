@@ -1484,6 +1484,59 @@ DEBUG_ONLY_TEST_F(ArbitrationParticipantTest, reclaimLock) {
   ASSERT_EQ(scopedParticipant->stats().reclaimedBytes, 32 << 20);
 }
 
+#ifndef TSAN_BUILD
+// Verifies that a reclaim that times out on the reclaim lock returns without
+// aborting the participant, so that no abort runs while another reclaim holds
+// the lock. The reclaim lock blocks without a timeout in TSAN builds.
+DEBUG_ONLY_TEST_F(ArbitrationParticipantTest, reclaimLockTimeout) {
+  auto task = createTask(kMemoryCapacity);
+  const auto config = arbitrationConfig();
+  auto participant = ArbitrationParticipant::create(10, task->pool(), &config);
+  task->allocate(32 * MB);
+  auto scopedParticipant = participant->lock().value();
+
+  std::atomic_bool holderStarted{false};
+  folly::EventCount holderStartWait;
+  std::atomic_bool holderResumeFlag{false};
+  folly::EventCount holderResume;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::memory::ArbitrationParticipant::reclaim",
+      std::function<void(ArbitrationParticipant*)>(
+          ([&](ArbitrationParticipant* /*unused*/) {
+            if (holderStarted.exchange(true)) {
+              return;
+            }
+            holderStartWait.notifyAll();
+            holderResume.await([&]() { return holderResumeFlag.load(); });
+          })));
+  std::atomic_int numAborts{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::memory::ArbitrationParticipant::abortLocked",
+      std::function<void(ArbitrationParticipant*)>(
+          ([&](ArbitrationParticipant* /*unused*/) { ++numAborts; })));
+
+  std::thread holderThread([&]() {
+    memory::MemoryReclaimer::Stats stats;
+    scopedParticipant->reclaim(MB, 1'000'000'000'000, stats);
+  });
+  holderStartWait.await([&]() { return holderStarted.load(); });
+
+  memory::MemoryReclaimer::Stats stats;
+  ASSERT_EQ(scopedParticipant->reclaim(MB, 100'000'000, stats), 0);
+  ASSERT_EQ(numAborts, 0);
+  ASSERT_FALSE(scopedParticipant->aborted());
+  ASSERT_FALSE(task->pool()->aborted());
+
+  holderResumeFlag = true;
+  holderResume.notifyAll();
+  holderThread.join();
+  ASSERT_EQ(numAborts, 0);
+  ASSERT_FALSE(scopedParticipant->aborted());
+  ASSERT_FALSE(task->pool()->aborted());
+  ASSERT_EQ(scopedParticipant->stats().numReclaims, 1);
+}
+#endif
+
 // This test verifies the aborted returns true until the participant has been
 // aborted.
 DEBUG_ONLY_TEST_F(ArbitrationParticipantTest, abortedCheck) {
@@ -1534,18 +1587,15 @@ DEBUG_ONLY_TEST_F(ArbitrationParticipantTest, abortedCheck) {
   VELOX_ASSERT_THROW(task->allocate(MB), "test abort1");
 }
 
+// Verifies that a failed reclaim aborts the participant with the reclaim lock
+// held. A concurrent abort waits for that lock and then finds the participant
+// aborted.
 DEBUG_ONLY_TEST_F(ArbitrationParticipantTest, concurrentAbort) {
   auto task = createTask(kMemoryCapacity);
   const auto config = arbitrationConfig();
   auto participant = ArbitrationParticipant::create(10, task->pool(), &config);
   task->allocate(32 * MB);
   auto scopedParticipant = participant->lock().value();
-
-  std::atomic_bool firstAbortStarted{false};
-  std::atomic_bool secondAbortWaitFlag{true};
-  folly::EventCount secondAbortWait;
-  std::atomic_bool firstAbortWaitFlag{true};
-  folly::EventCount firstAbortWait;
 
   SCOPED_TESTVALUE_SET(
       "facebook::velox::memory::ArbitrationParticipant::reclaim",
@@ -1554,51 +1604,56 @@ DEBUG_ONLY_TEST_F(ArbitrationParticipantTest, concurrentAbort) {
             VELOX_FAIL("reclaim abort message");
           })));
 
+  std::atomic_int numAborts{0};
+  std::atomic_bool firstAbortStarted{false};
+  folly::EventCount firstAbortStartWait;
+  std::atomic_bool firstAbortResumeFlag{false};
+  folly::EventCount firstAbortResume;
   SCOPED_TESTVALUE_SET(
       "facebook::velox::memory::ArbitrationParticipant::abortLocked",
       std::function<void(ArbitrationParticipant*)>(
           ([&](ArbitrationParticipant* /*unused*/) {
-            if (!firstAbortStarted.exchange(true)) {
-              // First abort thread signals it started and waits for second
-              // abort to finish
-              secondAbortWaitFlag = false;
-              secondAbortWait.notifyAll();
-              firstAbortWait.await(
-                  [&]() { return !firstAbortWaitFlag.load(); });
+            ++numAborts;
+            if (firstAbortStarted.exchange(true)) {
+              return;
             }
+            firstAbortStartWait.notifyAll();
+            firstAbortResume.await(
+                [&]() { return firstAbortResumeFlag.load(); });
           })));
 
-  // First abort thread through reclaim - will wait at the test value
   std::thread reclaimAbortThread([&]() {
     memory::MemoryReclaimer::Stats stats;
-    scopedParticipant->reclaim(32 * MB, 1'000'000'000'000, stats);
+    ASSERT_EQ(
+        scopedParticipant->reclaim(32 * MB, 1'000'000'000'000, stats), 32 * MB);
+  });
+  firstAbortStartWait.await([&]() { return firstAbortStarted.load(); });
+
+  std::atomic_bool secondAbortCompleted{false};
+  std::thread abortThread([&]() {
+    try {
+      VELOX_FAIL("test abort 2");
+    } catch (const VeloxRuntimeError&) {
+      ASSERT_EQ(scopedParticipant->abort(std::current_exception()), 0);
+    }
+    secondAbortCompleted = true;
   });
 
-  // Wait for first abort to start
-  secondAbortWait.await([&]() { return !secondAbortWaitFlag.load(); });
+  std::this_thread::sleep_for(std::chrono::seconds(1)); // NOLINT
+  ASSERT_FALSE(secondAbortCompleted);
+  ASSERT_EQ(numAborts, 1);
 
-  // Second abort uses main thread.
-  try {
-    VELOX_FAIL("test abort 2");
-  } catch (const VeloxRuntimeError&) {
-    ASSERT_EQ(scopedParticipant->abort(std::current_exception()), 32 * MB);
-  }
-
-  // Signal first abort to continue
-  firstAbortWaitFlag = false;
-  firstAbortWait.notifyAll();
-
-  // Wait for first abort thread to complete
+  firstAbortResumeFlag = true;
+  firstAbortResume.notifyAll();
   reclaimAbortThread.join();
+  abortThread.join();
 
-  // Verify the pool is aborted
+  ASSERT_EQ(numAborts, 2);
   ASSERT_TRUE(task->pool()->aborted());
   ASSERT_TRUE(scopedParticipant->aborted());
   ASSERT_EQ(scopedParticipant->capacity(), 0);
-
-  // Verify the error message is from the second abort
   VELOX_ASSERT_THROW(
-      std::rethrow_exception(task->abortError()), "test abort 2");
+      std::rethrow_exception(task->abortError()), "reclaim abort message");
 }
 
 TEST_F(ArbitrationParticipantTest, capacityCheck) {

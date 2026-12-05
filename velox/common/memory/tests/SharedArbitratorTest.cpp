@@ -1008,6 +1008,139 @@ DEBUG_ONLY_TEST_P(
   TaskMonitor::waitForAllTasksDeleted();
 }
 
+#ifndef TSAN_BUILD
+// Verifies that a reclaim that times out on the reclaim lock of a query does
+// not abort the query while another reclaim holds the lock and spills its
+// operators. The query then completes. The reclaim lock blocks without a
+// timeout in TSAN builds.
+DEBUG_ONLY_TEST_P(
+    SharedArbitrationTestWithParallelExecutionModeOnly,
+    reclaimLockTimeoutDuringSpill) {
+  memory::MemoryManager::Options options;
+  options.arbitratorCapacity = kMemoryCapacity;
+  options.allocatorCapacity = kMemoryCapacity * 2;
+  options.arbitratorKind = "SHARED";
+  options.checkUsageLeak = true;
+  using ExtraConfig = SharedArbitrator::ExtraConfig;
+  // A 3s max arbitration time makes the wait for the reclaim lock time out
+  // fast. A 1MB min reclaim size makes the test query a spill candidate.
+  options.extraArbitratorConfigs = {
+      {std::string(ExtraConfig::kMemoryPoolInitialCapacity), "0B"},
+      {std::string(ExtraConfig::kMaxMemoryArbitrationTime), "3s"},
+      {std::string(ExtraConfig::kGlobalArbitrationEnabled), "true"},
+      {std::string(ExtraConfig::kMemoryPoolMinReclaimBytes), "1MB"},
+  };
+  memoryManager_ = std::make_unique<memory::MemoryManager>(options);
+  arbitrator_ = static_cast<SharedArbitrator*>(memoryManager_->arbitrator());
+
+  const int numVectors = 16;
+  std::vector<RowVectorPtr> vectors;
+  vectors.reserve(numVectors);
+  for (int i = 0; i < numVectors; ++i) {
+    vectors.push_back(makeRowVector(rowType_, fuzzerOpts_));
+  }
+  auto queryCtx =
+      newQueryCtx(memoryManager_.get(), executor_.get(), kMemoryCapacity);
+
+  // Stops the aggregation driver once the aggregation holds some input, until
+  // the task is paused, so that the first reclaim has memory to spill.
+  std::atomic_int numInputs{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::Driver::runInternal::addInput",
+      std::function<void(Operator*)>(([&](Operator* op) {
+        if (op->operatorType() == "Aggregation") {
+          ++numInputs;
+        }
+      })));
+  std::atomic_bool pauseRequested{false};
+  folly::EventCount pauseWait;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::Task::requestPauseLocked",
+      std::function<void(Task*)>(([&](Task* /*unused*/) {
+        pauseRequested = true;
+        pauseWait.notifyAll();
+      })));
+  std::atomic_bool aggregationReady{false};
+  folly::EventCount aggregationReadyWait;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::Driver::runInternal::isBlocked",
+      std::function<void(Operator*)>(([&](Operator* op) {
+        if (op->operatorType() != "Aggregation" || numInputs < 8 ||
+            aggregationReady.exchange(true)) {
+          return;
+        }
+        aggregationReadyWait.notifyAll();
+        pauseWait.await([&]() { return pauseRequested.load(); });
+      })));
+
+  // Holds the first reclaim inside the spill of the aggregation, with the
+  // reclaim lock of the query held.
+  std::atomic<std::thread::id> holderId{};
+  std::atomic_bool holderInSpill{false};
+  folly::EventCount holderInSpillWait;
+  std::atomic_bool holderResumeFlag{false};
+  folly::EventCount holderResume;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::serializer::SerializedPageFile::finish",
+      std::function<void(void*)>(([&](void* /*unused*/) {
+        if (std::this_thread::get_id() != holderId.load() ||
+            holderInSpill.exchange(true)) {
+          return;
+        }
+        holderInSpillWait.notifyAll();
+        holderResume.await([&]() { return holderResumeFlag.load(); });
+      })));
+  std::atomic_int numAborts{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::memory::ArbitrationParticipant::abortLocked",
+      std::function<void(ArbitrationParticipant*)>(
+          ([&](ArbitrationParticipant* /*unused*/) { ++numAborts; })));
+
+  std::string queryError;
+  std::thread queryThread([&]() {
+    const auto spillDirectory = TempDirectoryPath::create();
+    try {
+      newQueryBuilder()
+          .queryCtx(queryCtx)
+          .spillDirectory(spillDirectory->getPath())
+          .config(core::QueryConfig::kSpillEnabled, true)
+          .config(core::QueryConfig::kAggregationSpillEnabled, true)
+          .plan(
+              PlanBuilder()
+                  .values(vectors)
+                  .singleAggregation({"c0"}, {"count(1)", "sum(c1)"})
+                  .planNode())
+          .copyResults(pool());
+    } catch (const VeloxException& e) {
+      queryError = e.message();
+    }
+  });
+  aggregationReadyWait.await([&]() { return aggregationReady.load(); });
+
+  std::thread holderThread([&]() {
+    holderId = std::this_thread::get_id();
+    arbitrator_->shrinkCapacity(0, /*allowSpill=*/true, /*allowAbort=*/false);
+  });
+  holderInSpillWait.await([&]() { return holderInSpill.load(); });
+
+  const auto start = std::chrono::steady_clock::now();
+  arbitrator_->shrinkCapacity(0, /*allowSpill=*/true, /*allowAbort=*/false);
+  // The second reclaim waited for the reclaim lock until it timed out.
+  EXPECT_GE(
+      std::chrono::steady_clock::now() - start,
+      std::chrono::milliseconds(2'500));
+  EXPECT_EQ(numAborts, 0);
+
+  holderResumeFlag = true;
+  holderResume.notifyAll();
+  holderThread.join();
+  queryThread.join();
+  EXPECT_EQ(numAborts, 0);
+  EXPECT_EQ(queryError, "");
+  TaskMonitor::waitForAllTasksDeleted();
+}
+#endif
+
 DEBUG_ONLY_TEST_P(
     SharedArbitrationTestWithParallelExecutionModeOnly,
     asyncArbitratonFromNonDriverContext) {

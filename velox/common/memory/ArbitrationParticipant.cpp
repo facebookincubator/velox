@@ -16,6 +16,7 @@
 
 #include "velox/common/memory/ArbitrationParticipant.h"
 #include <mutex>
+#include <optional>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/RuntimeMetrics.h"
@@ -280,9 +281,18 @@ uint64_t ArbitrationParticipant::reclaim(
   if (targetBytes == 0) {
     return 0;
   }
+  // Holds the reclaim lock through the abort below too, so that the abort never
+  // closes an operator that another reclaim of this participant is spilling.
+  std::optional<ArbitrationTimedLock> reclaimLock;
+  try {
+    reclaimLock.emplace(reclaimMutex_, maxWaitTimeNs);
+  } catch (const std::exception& e) {
+    VELOX_MEM_LOG(WARNING) << "Skipped reclaim from memory pool "
+                           << pool_->name() << ": " << e.what();
+    return 0;
+  }
   uint64_t reclaimedCapacity{0};
   try {
-    ArbitrationTimedLock l(reclaimMutex_, maxWaitTimeNs);
     TestValue::adjust(
         "facebook::velox::memory::ArbitrationParticipant::reclaim", this);
     ++numReclaims_;

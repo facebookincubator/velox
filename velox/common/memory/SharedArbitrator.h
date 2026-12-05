@@ -281,7 +281,7 @@ class SharedArbitrator : public memory::MemoryArbitrator {
   uint64_t shrinkCapacity(
       uint64_t requestBytes,
       bool allowSpill = true,
-      bool force = false) override final;
+      bool allowAbort = false) override final;
 
   Stats stats() const final;
 
