@@ -21,6 +21,7 @@
 #include "velox/common/Casts.h"
 #include "velox/common/base/RandomUtil.h"
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/dwio/common/BufferedInput.h"
 #include "velox/dwio/common/Mutation.h"
 #include "velox/dwio/parquet/common/ParquetRuntimeStats.h"
 #include "velox/dwio/parquet/reader/ParquetColumnReader.h"
@@ -34,6 +35,8 @@
 #include "velox/dwio/parquet/writer/arrow/FileWriter.h"
 #include "velox/dwio/parquet/writer/arrow/Schema.h"
 #include "velox/expression/ExprToSubfieldFilter.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
+#include "velox/type/tz/TimeZoneMap.h"
 #include "velox/vector/tests/utils/VectorMaker.h"
 
 using namespace facebook::velox;
@@ -106,6 +109,90 @@ class ParquetReaderTest : public ParquetTestBase {
     parquetOptions->setFooterMemoryTrackingThreshold(1);
     readerOptions.setFormatSpecificOptions(std::move(parquetOptions));
     return readerOptions;
+  }
+
+  struct SurvivingRows {
+    RowVectorPtr rows;
+    int64_t skippedStrides;
+  };
+
+  // Reads the file at 'filePath' to exhaustion across ALL row groups with
+  // 'filter' (none if null) pushed down onto column 'ts' of 'schema', and
+  // returns the rows that survive and the number of row groups the statistics
+  // skipped. assertReadWithReaderAndExpected cannot be used for this: it stops
+  // as soon as it has seen as many rows as expected and then requires EOF,
+  // which only holds when the matches happen to live in the last row group.
+  SurvivingRows readSurviving(
+      const std::string& filePath,
+      const RowTypePtr& schema,
+      std::unique_ptr<common::Filter> filter) {
+    auto readerOptions = makeDefaultReaderOptions();
+    readerOptions.setFileSchema(schema);
+    auto input = std::make_unique<dwio::common::BufferedInput>(
+        std::make_shared<LocalReadFile>(filePath),
+        FileIoContext{.pool = leafPool_.get()});
+    auto reader =
+        std::make_unique<ParquetReader>(std::move(input), readerOptions);
+    auto scanSpec = makeScanSpec(schema);
+    scanSpec->getOrCreateChild(common::Subfield("ts"))
+        ->setFilter(std::move(filter));
+    auto rowReaderOpts = makeRowReaderOpts(schema);
+    rowReaderOpts.setScanSpec(scanSpec);
+    auto rowReader = reader->createRowReader(rowReaderOpts);
+
+    auto surviving = std::dynamic_pointer_cast<RowVector>(
+        BaseVector::create(schema, 0, leafPool_.get()));
+    VectorPtr batch = BaseVector::create(schema, 0, leafPool_.get());
+    while (rowReader->next(1'000, batch) > 0) {
+      // next() reports rows SCANNED, so a row group in which nothing survives
+      // still returns a positive count with an empty batch whose children are
+      // not allocated. Skip those rather than dereferencing them.
+      auto* row = batch->as<RowVector>();
+      if (row == nullptr || row->size() == 0) {
+        continue;
+      }
+      row->loadedVector();
+      const auto offset = surviving->size();
+      surviving->resize(offset + row->size());
+      surviving->copy(row, offset, 0, row->size());
+    }
+    dwio::common::RuntimeStats stats;
+    rowReader->updateRuntimeStats(stats);
+    return {std::move(surviving), stats.skippedStrides};
+  }
+
+  // Reads 'id' and 'ts' of timestamptz_micros.parquet with 'filter' pushed down
+  // onto 'ts' and checks that exactly the rows 'expectedIds' survive, in file
+  // order. The reader labels every value UTC, so the expected values are too.
+  void assertTimestamptzMicrosPushdown(
+      std::unique_ptr<common::Filter> filter,
+      const std::vector<int32_t>& expectedIds) {
+    const auto fileSchema = ROW(
+        {{"id", INTEGER()},
+         {"label", VARCHAR()},
+         {"ts", TIMESTAMP_WITH_TIME_ZONE()},
+         {"ts_ntz", TIMESTAMP()}});
+    const auto projection =
+        ROW({{"id", INTEGER()}, {"ts", TIMESTAMP_WITH_TIME_ZONE()}});
+    // Milliseconds of the non-null rows, ids 1 to 5.
+    const std::vector<int64_t> millisById{
+        0, 1'623'758'400'123, -499, 1'615'705'200'000, 9'223'372'036'854};
+    const auto utc = tz::getTimeZoneID("UTC");
+    std::vector<int64_t> expectedValues;
+    for (const auto id : expectedIds) {
+      expectedValues.push_back(pack(millisById.at(id - 1), utc));
+    }
+    auto readerOptions = makeDefaultReaderOptions();
+    readerOptions.setFileSchema(fileSchema);
+    auto reader = createReader("timestamptz_micros.parquet", readerOptions);
+    FilterMap filters;
+    filters.insert({"ts", std::move(filter)});
+    auto expected = makeRowVector({
+        makeFlatVector<int32_t>(expectedIds),
+        makeFlatVector<int64_t>(expectedValues, TIMESTAMP_WITH_TIME_ZONE()),
+    });
+    assertReadWithReaderAndFilters(
+        *reader, projection, std::move(filters), expected);
   }
 };
 
@@ -3240,6 +3327,945 @@ TEST_F(ParquetReaderTest, byteStreamSplitFloat) {
   for (const auto& [index, value] : expected) {
     EXPECT_FALSE(floatColumn->isNullAt(index));
     EXPECT_FLOAT_EQ(floatColumn->valueAt(index), value);
+  }
+}
+
+// timestamptz_micros.parquet was written by pyiceberg for an Iceberg table:
+//   id     int
+//   label  string
+//   ts     iceberg timestamptz -> INT64 Timestamp(isAdjustedToUTC=true, MICROS)
+//   ts_ntz iceberg timestamp   -> INT64 Timestamp(isAdjustedToUTC=false,
+//   MICROS)
+// 6 rows, including sub-millisecond micros, a pre-epoch instant, a far-future
+// instant and a NULL.
+//
+// Presto reports such a column as TIMESTAMP WITH TIME ZONE, so the scan asks
+// the reader for that type. Velox represents it as a packed BIGINT
+// ((millisUtc << 12) | zoneKey), which is why plain TimestampColumnReader
+// cannot serve it.
+TEST_F(ParquetReaderTest, icebergTimestamptzRequestedAsTimestampWithTimeZone) {
+  // fileSchema is matched to the file by POSITION and describes the whole
+  // table, exactly like HiveTableHandle::dataColumns, which is what prestissimo
+  // builds it from. The projection is passed separately.
+  const auto fileSchema = ROW(
+      {{"id", INTEGER()},
+       {"label", VARCHAR()},
+       {"ts", TIMESTAMP_WITH_TIME_ZONE()},
+       {"ts_ntz", TIMESTAMP()}});
+  const auto projection =
+      ROW({{"id", INTEGER()}, {"ts", TIMESTAMP_WITH_TIME_ZONE()}});
+
+  auto readerOptions = makeDefaultReaderOptions();
+  readerOptions.setFileSchema(fileSchema);
+  auto readerBundle = readerBuilder("timestamptz_micros.parquet", projection)
+                          .options(readerOptions)
+                          .build();
+  EXPECT_EQ(readerBundle.reader->numberOfRows(), 6ULL);
+  EXPECT_EQ(
+      readerBundle.reader->typeWithId()->childByName("ts")->type(),
+      TIMESTAMP_WITH_TIME_ZONE());
+
+  // Values are packed: (millisUtc << 12) | zoneKey, with zoneKey = UTC because
+  // that is the only zone the file carries. Micros narrow to millis by
+  // truncating toward zero, matching Presto's Java reader
+  // (LongTimestampMicrosColumnReader uses MICROSECONDS.toMillis), so -499'999us
+  // becomes -499ms. Velox's Timestamp would floor to -500ms; a native worker
+  // has to agree with a Java worker reading the same file.
+  const auto utc = tz::getTimeZoneID("UTC");
+  auto expected = makeRowVector({
+      makeFlatVector<int32_t>({1, 2, 3, 4, 5, 6}),
+      makeNullableFlatVector<int64_t>(
+          {pack(0, utc),
+           pack(1'623'758'400'123, utc),
+           pack(-499, utc),
+           pack(1'615'705'200'000, utc),
+           pack(9'223'372'036'854, utc),
+           std::nullopt},
+          TIMESTAMP_WITH_TIME_ZONE()),
+  });
+  assertReadWithReaderAndExpected(
+      projection, *readerBundle.rowReader, expected, *pool_);
+}
+
+// Backward compatibility: the same UTC-adjusted column requested as a plain
+// TIMESTAMP must keep reading exactly as it did before TIMESTAMP WITH TIME ZONE
+// was accepted here. Accepting the new requested type must not change the type
+// a file column reports when nobody asks for the new one -- otherwise every
+// existing Hive table over UTC-normalised parquet timestamps changes type.
+TEST_F(ParquetReaderTest, icebergTimestamptzRequestedAsPlainTimestamp) {
+  const auto fileSchema = ROW(
+      {{"id", INTEGER()},
+       {"label", VARCHAR()},
+       {"ts", TIMESTAMP()},
+       {"ts_ntz", TIMESTAMP()}});
+  const auto projection = ROW({{"id", INTEGER()}, {"ts", TIMESTAMP()}});
+  auto readerOptions = makeDefaultReaderOptions();
+  readerOptions.setFileSchema(fileSchema);
+  auto readerBundle = readerBuilder("timestamptz_micros.parquet", projection)
+                          .options(readerOptions)
+                          .build();
+  EXPECT_EQ(readerBundle.reader->numberOfRows(), 6ULL);
+  EXPECT_EQ(
+      readerBundle.reader->typeWithId()->childByName("ts")->type(),
+      TIMESTAMP());
+
+  // The NULL row must survive on this path too, as it does on the packed
+  // read above.
+  VectorPtr result = BaseVector::create(projection, 0, pool_.get());
+  readerBundle.rowReader->next(10, result);
+  auto* rowVector = result->as<RowVector>();
+  ASSERT_EQ(rowVector->size(), 6);
+  auto ts = rowVector->childAt(1);
+  EXPECT_FALSE(ts->isNullAt(0));
+  EXPECT_TRUE(ts->isNullAt(5)) << "plain TIMESTAMP path also loses the null";
+}
+
+// A column that is NOT adjusted to UTC has no instant to offer, so requesting
+// TIMESTAMP WITH TIME ZONE over it must fail with a clear error rather than
+// silently labelling local wall-clock readings as UTC.
+TEST_F(ParquetReaderTest, nonUtcAdjustedTimestampRejectsTimestampWithTimeZone) {
+  const auto fileSchema = ROW(
+      {{"id", INTEGER()},
+       {"label", VARCHAR()},
+       {"ts", TIMESTAMP_WITH_TIME_ZONE()},
+       {"ts_ntz", TIMESTAMP_WITH_TIME_ZONE()}});
+  const auto projection =
+      ROW({{"id", INTEGER()}, {"ts_ntz", TIMESTAMP_WITH_TIME_ZONE()}});
+  auto readerOptions = makeDefaultReaderOptions();
+  readerOptions.setFileSchema(fileSchema);
+  VELOX_ASSERT_THROW(
+      readerBuilder("timestamptz_micros.parquet", projection)
+          .options(readerOptions)
+          .build(),
+      "isAdjustedToUTC");
+}
+
+// A pushed-down predicate on a TIMESTAMP WITH TIME ZONE column arrives as a
+// BigintRange over PACKED values, while the reader sees raw Parquet micros.
+// Pushdown must select exactly the rows that the same predicate would select if
+// applied above the scan.
+TEST_F(ParquetReaderTest, icebergTimestamptzFilterPushdownIsExact) {
+  const auto fileSchema = ROW(
+      {{"id", INTEGER()},
+       {"label", VARCHAR()},
+       {"ts", TIMESTAMP_WITH_TIME_ZONE()},
+       {"ts_ntz", TIMESTAMP()}});
+  const auto projection =
+      ROW({{"id", INTEGER()}, {"ts", TIMESTAMP_WITH_TIME_ZONE()}});
+  const auto utc = tz::getTimeZoneID("UTC");
+
+  // ts > 2021-01-01T00:00:00Z keeps ids 2, 4 and 5.
+  const int64_t cutoff = 1'609'459'200'000;
+  auto readerOptions = makeDefaultReaderOptions();
+  readerOptions.setFileSchema(fileSchema);
+  auto reader = createReader("timestamptz_micros.parquet", readerOptions);
+  FilterMap filters;
+  filters.insert(
+      {"ts",
+       std::make_unique<common::BigintRange>(
+           pack(cutoff, utc) + 1, std::numeric_limits<int64_t>::max(), false)});
+  auto expected = makeRowVector({
+      makeFlatVector<int32_t>({2, 4, 5}),
+      makeFlatVector<int64_t>(
+          {pack(1'623'758'400'123, utc),
+           pack(1'615'705'200'000, utc),
+           pack(9'223'372'036'854, utc)},
+          TIMESTAMP_WITH_TIME_ZONE()),
+  });
+  assertReadWithReaderAndFilters(
+      *reader, projection, std::move(filters), expected);
+}
+
+// Equality must land on the exact millisecond: every file value inside that
+// millisecond narrows to the same packed value, and no value outside it does.
+TEST_F(ParquetReaderTest, icebergTimestamptzEqualityPushdownIsExact) {
+  const auto fileSchema = ROW(
+      {{"id", INTEGER()},
+       {"label", VARCHAR()},
+       {"ts", TIMESTAMP_WITH_TIME_ZONE()},
+       {"ts_ntz", TIMESTAMP()}});
+  const auto projection =
+      ROW({{"id", INTEGER()}, {"ts", TIMESTAMP_WITH_TIME_ZONE()}});
+  const auto utc = tz::getTimeZoneID("UTC");
+
+  // id 2 is 2021-06-15T12:00:00.123456Z, which narrows to ...123 ms. Selecting
+  // that packed value must return it, even though the stored micros are not a
+  // whole millisecond.
+  auto readerOptions = makeDefaultReaderOptions();
+  readerOptions.setFileSchema(fileSchema);
+  auto reader = createReader("timestamptz_micros.parquet", readerOptions);
+  FilterMap filters;
+  const auto target = pack(1'623'758'400'123, utc);
+  filters.insert(
+      {"ts", std::make_unique<common::BigintRange>(target, target, false)});
+  auto expected = makeRowVector({
+      makeFlatVector<int32_t>(std::vector<int32_t>{2}),
+      makeFlatVector<int64_t>(
+          std::vector<int64_t>{target}, TIMESTAMP_WITH_TIME_ZONE()),
+  });
+  assertReadWithReaderAndFilters(
+      *reader, projection, std::move(filters), expected);
+}
+
+// Pre-epoch instants are where the narrowing convention shows: -499'999us
+// truncates toward zero to -499ms. Pushdown must agree with that, including at
+// the millisecond-zero boundary, where both -999us and +999us truncate to 0ms.
+TEST_F(ParquetReaderTest, icebergTimestamptzPreEpochPushdown) {
+  const auto fileSchema = ROW(
+      {{"id", INTEGER()},
+       {"label", VARCHAR()},
+       {"ts", TIMESTAMP_WITH_TIME_ZONE()},
+       {"ts_ntz", TIMESTAMP()}});
+  const auto projection =
+      ROW({{"id", INTEGER()}, {"ts", TIMESTAMP_WITH_TIME_ZONE()}});
+  const auto utc = tz::getTimeZoneID("UTC");
+  auto readerOptions = makeDefaultReaderOptions();
+  readerOptions.setFileSchema(fileSchema);
+
+  // Everything strictly before the epoch: only id 3.
+  {
+    auto reader = createReader("timestamptz_micros.parquet", readerOptions);
+    FilterMap filters;
+    filters.insert(
+        {"ts",
+         std::make_unique<common::BigintRange>(
+             std::numeric_limits<int64_t>::min(), pack(0, utc) - 1, false)});
+    auto expected = makeRowVector({
+        makeFlatVector<int32_t>(std::vector<int32_t>{3}),
+        makeFlatVector<int64_t>(
+            std::vector<int64_t>{pack(-499, utc)}, TIMESTAMP_WITH_TIME_ZONE()),
+    });
+    assertReadWithReaderAndFilters(
+        *reader, projection, std::move(filters), expected);
+  }
+
+  // Selecting exactly -499ms must find the row stored as -499'999us.
+  {
+    auto reader = createReader("timestamptz_micros.parquet", readerOptions);
+    FilterMap filters;
+    const auto target = pack(-499, utc);
+    filters.insert(
+        {"ts", std::make_unique<common::BigintRange>(target, target, false)});
+    auto expected = makeRowVector({
+        makeFlatVector<int32_t>(std::vector<int32_t>{3}),
+        makeFlatVector<int64_t>(
+            std::vector<int64_t>{target}, TIMESTAMP_WITH_TIME_ZONE()),
+    });
+    assertReadWithReaderAndFilters(
+        *reader, projection, std::move(filters), expected);
+  }
+
+  // Millisecond zero: id 1 is stored as exactly 0us and must be selected.
+  {
+    auto reader = createReader("timestamptz_micros.parquet", readerOptions);
+    FilterMap filters;
+    const auto target = pack(0, utc);
+    filters.insert(
+        {"ts", std::make_unique<common::BigintRange>(target, target, false)});
+    auto expected = makeRowVector({
+        makeFlatVector<int32_t>(std::vector<int32_t>{1}),
+        makeFlatVector<int64_t>(
+            std::vector<int64_t>{target}, TIMESTAMP_WITH_TIME_ZONE()),
+    });
+    assertReadWithReaderAndFilters(
+        *reader, projection, std::move(filters), expected);
+  }
+}
+
+// Kinds with no same-kind rewrite go through MillisFilterAdapter. An IN list is
+// the important case: each millisecond corresponds to a whole tick window in
+// the file, so a values set cannot simply have its members rewritten.
+TEST_F(ParquetReaderTest, icebergTimestamptzInListPushdown) {
+  const auto fileSchema = ROW(
+      {{"id", INTEGER()},
+       {"label", VARCHAR()},
+       {"ts", TIMESTAMP_WITH_TIME_ZONE()},
+       {"ts_ntz", TIMESTAMP()}});
+  const auto projection =
+      ROW({{"id", INTEGER()}, {"ts", TIMESTAMP_WITH_TIME_ZONE()}});
+  const auto utc = tz::getTimeZoneID("UTC");
+  auto readerOptions = makeDefaultReaderOptions();
+  readerOptions.setFileSchema(fileSchema);
+
+  // IN (epoch, 2021-03-14T07:00Z, 2021-06-15T12:00:00.123Z) -> ids 1, 4, 2.
+  // The last one is stored as .123456us, so the adapter has to narrow before
+  // testing membership.
+  auto reader = createReader("timestamptz_micros.parquet", readerOptions);
+  FilterMap filters;
+  filters.insert(
+      {"ts",
+       common::createBigintValues(
+           {pack(0, utc),
+            pack(1'615'705'200'000, utc),
+            pack(1'623'758'400'123, utc)},
+           false)});
+  auto expected = makeRowVector({
+      makeFlatVector<int32_t>({1, 2, 4}),
+      makeFlatVector<int64_t>(
+          {pack(0, utc),
+           pack(1'623'758'400'123, utc),
+           pack(1'615'705'200'000, utc)},
+          TIMESTAMP_WITH_TIME_ZONE()),
+  });
+  assertReadWithReaderAndFilters(
+      *reader, projection, std::move(filters), expected);
+}
+
+// Presto packs a literal with the session's zone key, and TIMESTAMP WITH TIME
+// ZONE equality ignores the key. A literal keyed America/Los_Angeles must
+// therefore select the same rows as the UTC-keyed values the reader produces.
+TEST_F(ParquetReaderTest, icebergTimestamptzNonUtcEqualityPushdown) {
+  const auto la = tz::getTimeZoneID("America/Los_Angeles");
+  const auto target = pack(1'623'758'400'123, la);
+  assertTimestamptzMicrosPushdown(
+      std::make_unique<common::BigintRange>(target, target, false), {2});
+}
+
+TEST_F(ParquetReaderTest, icebergTimestamptzNonUtcInListPushdown) {
+  const auto la = tz::getTimeZoneID("America/Los_Angeles");
+  assertTimestamptzMicrosPushdown(
+      common::createBigintValues(
+          {pack(1'623'758'400'123, la), pack(-499, la)}, false),
+      {2, 3});
+}
+
+TEST_F(ParquetReaderTest, icebergTimestamptzNonUtcNotEqualPushdown) {
+  const auto la = tz::getTimeZoneID("America/Los_Angeles");
+  const auto target = pack(1'623'758'400'123, la);
+  assertTimestamptzMicrosPushdown(
+      std::make_unique<common::NegatedBigintRange>(target, target, false),
+      {1, 3, 4, 5});
+}
+
+TEST_F(ParquetReaderTest, icebergTimestamptzNonUtcNotInPushdown) {
+  const auto la = tz::getTimeZoneID("America/Los_Angeles");
+  assertTimestamptzMicrosPushdown(
+      common::createNegatedBigintValues(
+          {pack(1'623'758'400'123, la), pack(-499, la)}, false),
+      {1, 4, 5});
+}
+
+// ts = <non-UTC literal> OR ts >= 2021-03-14T07:00Z. The point must match by
+// instant like a standalone equality does.
+TEST_F(ParquetReaderTest, icebergTimestamptzMultiRangePushdown) {
+  const auto la = tz::getTimeZoneID("America/Los_Angeles");
+  std::vector<std::unique_ptr<common::BigintRange>> ranges;
+  ranges.push_back(
+      std::make_unique<common::BigintRange>(
+          pack(-499, la), pack(-499, la), false));
+  ranges.push_back(
+      std::make_unique<common::BigintRange>(
+          pack(1'615'705'200'000, 0),
+          std::numeric_limits<int64_t>::max(),
+          false));
+  assertTimestamptzMicrosPushdown(
+      std::make_unique<common::BigintMultiRange>(std::move(ranges), false),
+      {2, 3, 4, 5});
+}
+
+// A range over the whole int64 domain covers every packed value, so it must
+// keep every non-null row, including the far-future one.
+TEST_F(ParquetReaderTest, icebergTimestamptzUnboundedRangePushdown) {
+  assertTimestamptzMicrosPushdown(
+      std::make_unique<common::BigintRange>(
+          std::numeric_limits<int64_t>::min(),
+          std::numeric_limits<int64_t>::max(),
+          false),
+      {1, 2, 3, 4, 5});
+}
+
+// An IN list including a pre-epoch instant, where narrowing truncates toward
+// zero: the row stored as -499'999us is selectable only as -499ms.
+TEST_F(ParquetReaderTest, icebergTimestamptzInListPreEpoch) {
+  const auto fileSchema = ROW(
+      {{"id", INTEGER()},
+       {"label", VARCHAR()},
+       {"ts", TIMESTAMP_WITH_TIME_ZONE()},
+       {"ts_ntz", TIMESTAMP()}});
+  const auto projection =
+      ROW({{"id", INTEGER()}, {"ts", TIMESTAMP_WITH_TIME_ZONE()}});
+  const auto utc = tz::getTimeZoneID("UTC");
+  auto readerOptions = makeDefaultReaderOptions();
+  readerOptions.setFileSchema(fileSchema);
+
+  auto reader = createReader("timestamptz_micros.parquet", readerOptions);
+  FilterMap filters;
+  filters.insert(
+      {"ts",
+       common::createBigintValues({pack(-499, utc), pack(-500, utc)}, false)});
+  // Only -499 matches; -500 corresponds to no row.
+  auto expected = makeRowVector({
+      makeFlatVector<int32_t>(std::vector<int32_t>{3}),
+      makeFlatVector<int64_t>(
+          std::vector<int64_t>{pack(-499, utc)}, TIMESTAMP_WITH_TIME_ZONE()),
+  });
+  assertReadWithReaderAndFilters(
+      *reader, projection, std::move(filters), expected);
+}
+
+// A negated range (ts NOT BETWEEN ...) also has no same-kind rewrite here, so
+// it exercises the adapter's complement handling.
+TEST_F(ParquetReaderTest, icebergTimestamptzNegatedRangePushdown) {
+  const auto fileSchema = ROW(
+      {{"id", INTEGER()},
+       {"label", VARCHAR()},
+       {"ts", TIMESTAMP_WITH_TIME_ZONE()},
+       {"ts_ntz", TIMESTAMP()}});
+  const auto projection =
+      ROW({{"id", INTEGER()}, {"ts", TIMESTAMP_WITH_TIME_ZONE()}});
+  const auto utc = tz::getTimeZoneID("UTC");
+  auto readerOptions = makeDefaultReaderOptions();
+  readerOptions.setFileSchema(fileSchema);
+
+  // NOT BETWEEN epoch AND 2021-06-15T12:00:00.123Z removes ids 1, 2 and 4,
+  // leaving the pre-epoch row and the far-future row.
+  auto reader = createReader("timestamptz_micros.parquet", readerOptions);
+  FilterMap filters;
+  filters.insert(
+      {"ts",
+       std::make_unique<common::NegatedBigintRange>(
+           pack(0, utc), pack(1'623'758'400'123, utc), false)});
+  auto expected = makeRowVector({
+      makeFlatVector<int32_t>({3, 5}),
+      makeFlatVector<int64_t>(
+          {pack(-499, utc), pack(9'223'372'036'854, utc)},
+          TIMESTAMP_WITH_TIME_ZONE()),
+  });
+  assertReadWithReaderAndFilters(
+      *reader, projection, std::move(filters), expected);
+}
+
+// Row-group statistics are raw Parquet values, while a pushed-down filter on a
+// TIMESTAMP WITH TIME ZONE column carries PACKED bounds. Comparing the two
+// prunes row groups that do contain matching rows -- and it fails silently, by
+// returning fewer rows rather than an error, which is why this needs its own
+// test.
+//
+// timestamptz_micros_rowgroups.parquet has three row groups, one per year
+// (2019 / 2020 / 2021), with a NULL in the middle group. The packed bound for a
+// 2021 predicate is ~6.6e15 while every group's raw micros maximum is ~1.6e15,
+// so an untranslated comparison finds no overlap anywhere and drops all three
+// groups.
+TEST_F(ParquetReaderTest, icebergTimestamptzRowGroupPruning) {
+  const auto schema =
+      ROW({{"id", INTEGER()}, {"ts", TIMESTAMP_WITH_TIME_ZONE()}});
+  const auto utc = tz::getTimeZoneID("UTC");
+  const auto filePath =
+      getExampleFilePath("timestamptz_micros_rowgroups.parquet");
+
+  // ts >= 2021-01-01T00:00:00Z: only the last row group qualifies.
+  {
+    auto filter = std::make_unique<common::BigintRange>(
+        pack(1'609'459'200'000, utc),
+        std::numeric_limits<int64_t>::max(),
+        false);
+    auto surviving = readSurviving(filePath, schema, std::move(filter)).rows;
+    test::assertEqualVectors(
+        makeRowVector({
+            makeFlatVector<int32_t>({7, 8, 9}),
+            makeFlatVector<int64_t>(
+                {pack(1'609'459'200'000, utc),
+                 pack(1'623'758'400'123, utc),
+                 pack(1'640'995'199'999, utc)},
+                TIMESTAMP_WITH_TIME_ZONE()),
+        }),
+        surviving);
+  }
+
+  // ts < 2020-01-01T00:00:00Z: only the FIRST row group qualifies. Pruning in
+  // the other direction, so statistics pruning that only ever dropped the
+  // early groups would not satisfy both halves.
+  {
+    auto filter = std::make_unique<common::BigintRange>(
+        std::numeric_limits<int64_t>::min(),
+        pack(1'577'836'800'000, utc) - 1,
+        false);
+    auto surviving = readSurviving(filePath, schema, std::move(filter)).rows;
+    test::assertEqualVectors(
+        makeRowVector({
+            makeFlatVector<int32_t>({1, 2, 3}),
+            makeFlatVector<int64_t>(
+                {pack(1'546'300'800'000, utc),
+                 pack(1'560'600'000'000, utc),
+                 pack(1'577'836'799'999, utc)},
+                TIMESTAMP_WITH_TIME_ZONE()),
+        }),
+        surviving);
+  }
+
+  // A middle-group predicate: matches must come from row group 1 only, and the
+  // NULL that lives there must not survive a value predicate.
+  {
+    auto filter = std::make_unique<common::BigintRange>(
+        pack(1'577'836'800'000, utc), pack(1'609'459'199'999, utc), false);
+    auto surviving = readSurviving(filePath, schema, std::move(filter)).rows;
+    test::assertEqualVectors(
+        makeRowVector({
+            makeFlatVector<int32_t>({4, 6}),
+            makeFlatVector<int64_t>(
+                {pack(1'577'836'800'000, utc), pack(1'609'459'199'999, utc)},
+                TIMESTAMP_WITH_TIME_ZONE()),
+        }),
+        surviving);
+  }
+
+  // A predicate that genuinely matches nothing must still return nothing:
+  // statistics pruning must not turn an empty result into rows.
+  {
+    auto filter = std::make_unique<common::BigintRange>(
+        pack(1'893'456'000'000, utc), // 2030-01-01
+        std::numeric_limits<int64_t>::max(),
+        false);
+    auto surviving = readSurviving(filePath, schema, std::move(filter)).rows;
+    EXPECT_EQ(surviving->size(), 0);
+  }
+}
+
+// The statistics test must agree with the reader about which row groups can
+// hold a match, so a predicate that selects the last group skips the other two
+// instead of reading them and filtering every row.
+TEST_F(ParquetReaderTest, icebergTimestamptzRowGroupPruningSkipsGroups) {
+  const auto schema =
+      ROW({{"id", INTEGER()}, {"ts", TIMESTAMP_WITH_TIME_ZONE()}});
+  const auto utc = tz::getTimeZoneID("UTC");
+
+  auto [surviving, skippedStrides] = readSurviving(
+      getExampleFilePath("timestamptz_micros_rowgroups.parquet"),
+      schema,
+      std::make_unique<common::BigintRange>(
+          pack(1'609'459'200'000, utc),
+          std::numeric_limits<int64_t>::max(),
+          false));
+  test::assertEqualVectors(
+      makeRowVector({
+          makeFlatVector<int32_t>({7, 8, 9}),
+          makeFlatVector<int64_t>(
+              {pack(1'609'459'200'000, utc),
+               pack(1'623'758'400'123, utc),
+               pack(1'640'995'199'999, utc)},
+              TIMESTAMP_WITH_TIME_ZONE()),
+      }),
+      surviving);
+  EXPECT_EQ(skippedStrides, 2);
+}
+
+// A key that carries a non-UTC zone matches by instant, so the statistics test
+// must prune on the key's millisecond, not on its packed value.
+TEST_F(ParquetReaderTest, icebergTimestamptzNonUtcInListRowGroupPruning) {
+  const auto schema =
+      ROW({{"id", INTEGER()}, {"ts", TIMESTAMP_WITH_TIME_ZONE()}});
+  const auto utc = tz::getTimeZoneID("UTC");
+  const auto la = tz::getTimeZoneID("America/Los_Angeles");
+
+  // The 2020 key matches a row; the 2030 key lies outside every row group.
+  // Two keys that are not contiguous make a real values filter, whereas a
+  // single value would collapse to a BigintRange.
+  auto filter = common::createBigintValues(
+      {pack(1'577'836'800'000, la), pack(1'893'456'000'000, la)}, false);
+  ASSERT_TRUE(
+      filter->kind() == common::FilterKind::kBigintValuesUsingHashTable ||
+      filter->kind() == common::FilterKind::kBigintValuesUsingBitmask)
+      << filter->toString();
+
+  auto [surviving, skippedStrides] = readSurviving(
+      getExampleFilePath("timestamptz_micros_rowgroups.parquet"),
+      schema,
+      std::move(filter));
+  test::assertEqualVectors(
+      makeRowVector({
+          makeFlatVector<int32_t>({4}),
+          makeFlatVector<int64_t>(
+              {pack(1'577'836'800'000, utc)}, TIMESTAMP_WITH_TIME_ZONE()),
+      }),
+      surviving);
+  EXPECT_EQ(skippedStrides, 2);
+}
+
+// Only the middle row group holds a NULL, so IS NULL prunes the other two.
+TEST_F(ParquetReaderTest, icebergTimestamptzIsNullRowGroupPruning) {
+  const auto schema =
+      ROW({{"id", INTEGER()}, {"ts", TIMESTAMP_WITH_TIME_ZONE()}});
+
+  auto [surviving, skippedStrides] = readSurviving(
+      getExampleFilePath("timestamptz_micros_rowgroups.parquet"),
+      schema,
+      std::make_unique<common::IsNull>());
+  test::assertEqualVectors(
+      makeRowVector({
+          makeFlatVector<int32_t>({5}),
+          makeNullableFlatVector<int64_t>(
+              {std::nullopt}, TIMESTAMP_WITH_TIME_ZONE()),
+      }),
+      surviving);
+  EXPECT_EQ(skippedStrides, 2);
+}
+
+// File-level statistics are tested against the column's own type, so they must
+// be in the packed domain of the filter. Pruning a file on raw ticks would drop
+// a split whose every row matches.
+TEST_F(ParquetReaderTest, icebergTimestamptzFileStatisticsPruning) {
+  const auto schema =
+      ROW({{"id", INTEGER()}, {"ts", TIMESTAMP_WITH_TIME_ZONE()}});
+  const auto utc = tz::getTimeZoneID("UTC");
+  const auto la = tz::getTimeZoneID("America/Los_Angeles");
+
+  auto readerOptions = makeDefaultReaderOptions();
+  readerOptions.setFileSchema(schema);
+  auto input = std::make_unique<dwio::common::BufferedInput>(
+      std::make_shared<LocalReadFile>(
+          getExampleFilePath("timestamptz_micros_rowgroups.parquet")),
+      FileIoContext{.pool = leafPool_.get()});
+  ParquetReader reader(std::move(input), readerOptions);
+
+  const auto testFileFilter = [&](std::unique_ptr<common::Filter> filter) {
+    auto scanSpec = makeScanSpec(schema);
+    scanSpec->getOrCreateChild(common::Subfield("ts"))
+        ->setFilter(std::move(filter));
+    return common::testFilters(*scanSpec, reader);
+  };
+
+  {
+    SCOPED_TRACE("ts >= 2021-01-01T00:00:00Z matches the last row group");
+    EXPECT_TRUE(testFileFilter(
+        std::make_unique<common::BigintRange>(
+            pack(1'609'459'200'000, utc),
+            std::numeric_limits<int64_t>::max(),
+            false)));
+  }
+
+  {
+    SCOPED_TRACE("ts >= 2030-01-01T00:00:00Z is above every row");
+    EXPECT_FALSE(testFileFilter(
+        std::make_unique<common::BigintRange>(
+            pack(1'893'456'000'000, utc),
+            std::numeric_limits<int64_t>::max(),
+            false)));
+  }
+
+  {
+    SCOPED_TRACE("A non-UTC key for a 2020 instant and one for 2030");
+    auto filter = common::createBigintValues(
+        {pack(1'577'836'800'000, la), pack(1'893'456'000'000, la)}, false);
+    ASSERT_TRUE(
+        filter->kind() == common::FilterKind::kBigintValuesUsingHashTable ||
+        filter->kind() == common::FilterKind::kBigintValuesUsingBitmask)
+        << filter->toString();
+    EXPECT_TRUE(testFileFilter(std::move(filter)));
+  }
+}
+
+// A timestamptz inside a struct, and as an array element. This is where the
+// requested type has to survive the nested schema walk: visitSchemaElement
+// derives each childRequestedType from the parent (by name, by parquet field
+// id, or positionally), and only then does convertType see TIMESTAMP WITH TIME
+// ZONE for the leaf. If that propagation failed, the leaf would quietly read as
+// a plain TIMESTAMP while the plan expects packed values.
+//
+// timestamptz_nested.parquet: 4 rows of
+//   id int, ev struct<ts timestamptz, label string>, tags array<timestamptz>
+// with a NULL inner field (row 2), a NULL struct and NULL array (row 3), and a
+// pre-epoch value (row 4) so the truncate-toward-zero narrowing is visible at
+// depth too.
+TEST_F(ParquetReaderTest, icebergTimestamptzNested) {
+  const auto schema = ROW(
+      {{"id", INTEGER()},
+       {"ev", ROW({{"ts", TIMESTAMP_WITH_TIME_ZONE()}, {"label", VARCHAR()}})},
+       {"tags", ARRAY(TIMESTAMP_WITH_TIME_ZONE())}});
+  const auto utc = tz::getTimeZoneID("UTC");
+  auto readerOptions = makeDefaultReaderOptions();
+  readerOptions.setFileSchema(schema);
+  auto readerBundle = readerBuilder("timestamptz_nested.parquet", schema)
+                          .options(readerOptions)
+                          .build();
+  EXPECT_EQ(readerBundle.reader->numberOfRows(), 4ULL);
+
+  // The nested leaves, not just the root, must carry the type.
+  auto rootType = readerBundle.reader->typeWithId();
+  EXPECT_EQ(
+      rootType->childByName("ev")->childByName("ts")->type(),
+      TIMESTAMP_WITH_TIME_ZONE());
+  EXPECT_EQ(
+      rootType->childByName("tags")->childAt(0)->type(),
+      TIMESTAMP_WITH_TIME_ZONE());
+
+  VectorPtr result = BaseVector::create(schema, 0, leafPool_.get());
+  ASSERT_GT(readerBundle.rowReader->next(100, result), 0);
+  auto* row = result->as<RowVector>();
+  ASSERT_EQ(row->size(), 4);
+
+  // struct field
+  auto* ev = row->childAt(1)->loadedVector()->as<RowVector>();
+  ASSERT_TRUE(ev != nullptr);
+  auto* evTs = ev->childAt(0)->loadedVector()->as<SimpleVector<int64_t>>();
+  ASSERT_TRUE(evTs != nullptr);
+  EXPECT_FALSE(ev->isNullAt(0));
+  EXPECT_EQ(evTs->valueAt(0), pack(1'623'758'400'123, utc));
+  EXPECT_FALSE(ev->isNullAt(1)); // struct present, inner value null
+  EXPECT_TRUE(evTs->isNullAt(1));
+  EXPECT_TRUE(ev->isNullAt(2)); // whole struct null
+  EXPECT_FALSE(ev->isNullAt(3));
+  EXPECT_EQ(
+      evTs->valueAt(3), pack(-499, utc)); // -499'999us truncates to -499ms
+
+  // array elements
+  auto* tags = row->childAt(2)->loadedVector()->as<ArrayVector>();
+  ASSERT_TRUE(tags != nullptr);
+  auto* elements =
+      tags->elements()->loadedVector()->as<SimpleVector<int64_t>>();
+  ASSERT_TRUE(elements != nullptr);
+  ASSERT_EQ(tags->sizeAt(0), 2);
+  EXPECT_EQ(elements->valueAt(tags->offsetAt(0)), pack(0, utc));
+  EXPECT_EQ(
+      elements->valueAt(tags->offsetAt(0) + 1), pack(1'609'459'200'000, utc));
+  EXPECT_EQ(tags->sizeAt(1), 0); // empty array
+  EXPECT_TRUE(tags->isNullAt(2)); // null array
+  ASSERT_EQ(tags->sizeAt(3), 1);
+  EXPECT_EQ(elements->valueAt(tags->offsetAt(3)), pack(-499, utc));
+}
+
+namespace {
+
+namespace parquet_arrow = facebook::velox::parquet::arrow;
+
+// Writes a file with one INT64 column 'ts' annotated
+// TIMESTAMP(isAdjustedToUtc, unit) and one row group. 'definitionLevels' and
+// 'repetitionLevels' may be empty when the column's maximum level is 0.
+// 'values' holds the non-null values in the file's unit.
+void writeInt64TimestampColumn(
+    const std::string& filePath,
+    parquet_arrow::Repetition::type repetition,
+    bool isAdjustedToUtc,
+    parquet_arrow::LogicalType::TimeUnit::Unit unit,
+    const std::vector<int64_t>& values,
+    const std::vector<int16_t>& definitionLevels,
+    const std::vector<int16_t>& repetitionLevels) {
+  using parquet_arrow::schema::GroupNode;
+  using parquet_arrow::schema::PrimitiveNode;
+
+  auto schema = std::static_pointer_cast<GroupNode>(GroupNode::make(
+      "schema",
+      parquet_arrow::Repetition::kRequired,
+      {PrimitiveNode::make(
+          "ts",
+          repetition,
+          parquet_arrow::LogicalType::timestamp(isAdjustedToUtc, unit),
+          parquet_arrow::Type::kInt64)}));
+
+  auto sink = ::arrow::io::FileOutputStream::Open(filePath).ValueOrDie();
+  auto fileWriter = parquet_arrow::ParquetFileWriter::open(sink, schema);
+  auto* rowGroupWriter = fileWriter->appendRowGroup();
+  const auto numLevels =
+      definitionLevels.empty() ? values.size() : definitionLevels.size();
+  static_cast<parquet_arrow::Int64Writer*>(rowGroupWriter->nextColumn())
+      ->writeBatch(
+          numLevels,
+          definitionLevels.empty() ? nullptr : definitionLevels.data(),
+          repetitionLevels.empty() ? nullptr : repetitionLevels.data(),
+          values.data());
+  fileWriter->close();
+  VELOX_CHECK(sink->Close().ok());
+}
+
+} // namespace
+
+// A legacy repeated primitive, 'repeated int64 ts (TIMESTAMP(true, unit))', is
+// an array of timestamps with no LIST wrapper. Asking for ARRAY(TIMESTAMP WITH
+// TIME ZONE) must reach the element leaf as TIMESTAMP WITH TIME ZONE, whichever
+// of the converted-type or logical-type paths of convertType resolves it:
+// MICROS carries the TIMESTAMP_MICROS converted type, NANOS does not.
+TEST_F(ParquetReaderTest, legacyRepeatedTimestamptzAsArray) {
+  using TimeUnit = parquet_arrow::LogicalType::TimeUnit;
+
+  const auto schema = ROW("ts", ARRAY(TIMESTAMP_WITH_TIME_ZONE()));
+  const auto utc = tz::getTimeZoneID("UTC");
+
+  // Rows: [0, 1623758400123456us], [], [-499999us].
+  const std::vector<int16_t> repetitionLevels{0, 1, 0, 0};
+  const std::vector<int16_t> definitionLevels{1, 1, 0, 1};
+
+  const auto writeFile = [&](const std::string& name,
+                             bool isAdjustedToUtc,
+                             TimeUnit::Unit unit,
+                             const std::vector<int64_t>& values) {
+    const auto filePath = tempPath_->getPath() + "/" + name;
+    writeInt64TimestampColumn(
+        filePath,
+        parquet_arrow::Repetition::kRepeated,
+        isAdjustedToUtc,
+        unit,
+        values,
+        definitionLevels,
+        repetitionLevels);
+    return filePath;
+  };
+
+  const auto buildReader = [&](const std::string& filePath,
+                               const RowTypePtr& requestedSchema) {
+    auto readerOptions = makeDefaultReaderOptions();
+    readerOptions.setFileSchema(requestedSchema);
+    return ParquetReaderBuilder(
+               leafPool_.get(),
+               dataIoStats_,
+               metadataIoStats_,
+               filePath,
+               requestedSchema)
+        .options(readerOptions)
+        .build();
+  };
+
+  auto expected = makeRowVector({
+      makeArrayVector<int64_t>(
+          {{pack(0, utc), pack(1'623'758'400'123, utc)}, {}, {pack(-499, utc)}},
+          TIMESTAMP_WITH_TIME_ZONE()),
+  });
+
+  const auto assertReadAsArrayOfTimestampWithTimeZone =
+      [&](const std::string& name,
+          TimeUnit::Unit unit,
+          const std::vector<int64_t>& values) {
+        auto readerBundle = buildReader(
+            writeFile(name, /*isAdjustedToUtc=*/true, unit, values), schema);
+        ASSERT_EQ(
+            readerBundle.reader->typeWithId()
+                ->childByName("ts")
+                ->type()
+                ->toString(),
+            ARRAY(TIMESTAMP_WITH_TIME_ZONE())->toString());
+        assertReadWithReaderAndExpected(
+            schema, *readerBundle.rowReader, expected, *leafPool_);
+      };
+
+  {
+    SCOPED_TRACE("MICROS, read through the converted type");
+    assertReadAsArrayOfTimestampWithTimeZone(
+        "repeated_ts_micros.parquet",
+        TimeUnit::kMicros,
+        {0, 1'623'758'400'123'456, -499'999});
+  }
+
+  {
+    SCOPED_TRACE("NANOS, read through the logical type");
+    assertReadAsArrayOfTimestampWithTimeZone(
+        "repeated_ts_nanos.parquet",
+        TimeUnit::kNanos,
+        {0, 1'623'758'400'123'456'000, -499'999'000});
+  }
+
+  {
+    SCOPED_TRACE("UTC-adjusted MICROS requested as ARRAY(TIMESTAMP)");
+    const auto plainSchema = ROW("ts", ARRAY(TIMESTAMP()));
+    auto readerBundle = buildReader(
+        writeFile(
+            "repeated_ts_micros_plain.parquet",
+            /*isAdjustedToUtc=*/true,
+            TimeUnit::kMicros,
+            {0, 1'623'758'400'123'456, -499'999}),
+        plainSchema);
+    ASSERT_EQ(
+        readerBundle.reader->typeWithId()
+            ->childByName("ts")
+            ->type()
+            ->toString(),
+        ARRAY(TIMESTAMP())->toString());
+  }
+
+  {
+    SCOPED_TRACE("Not UTC-adjusted MICROS");
+    VELOX_ASSERT_THROW(
+        buildReader(
+            writeFile(
+                "repeated_ts_local.parquet",
+                /*isAdjustedToUtc=*/false,
+                TimeUnit::kMicros,
+                {0, 1'623'758'400'123'456, -499'999}),
+            schema),
+        "TIMESTAMP WITH TIME ZONE requires a Parquet column annotated "
+        "TIMESTAMP(isAdjustedToUTC=true): ts");
+  }
+
+  {
+    SCOPED_TRACE("Not UTC-adjusted NANOS");
+    VELOX_ASSERT_THROW(
+        buildReader(
+            writeFile(
+                "repeated_ts_local_nanos.parquet",
+                /*isAdjustedToUtc=*/false,
+                TimeUnit::kNanos,
+                {0, 1'623'758'400'123'456'000, -499'999'000}),
+            schema),
+        "TIMESTAMP WITH TIME ZONE requires a Parquet column annotated "
+        "TIMESTAMP(isAdjustedToUTC=true): ts");
+  }
+}
+
+// A NANOS file can hold ticks that no packed TIMESTAMP WITH TIME ZONE value
+// maps to: INT64_MAX ticks is 9'223'372'036'854ms, so a filter that starts
+// at 9'223'372'036'855ms matches nothing in the file. Clamping the translated
+// tick window to int64 must not turn such a disjoint range into one that keeps
+// the extreme rows.
+TEST_F(ParquetReaderTest, icebergTimestamptzNanosRangeOutsideInt64) {
+  using TimeUnit = parquet_arrow::LogicalType::TimeUnit;
+
+  const auto schema = ROW("ts", TIMESTAMP_WITH_TIME_ZONE());
+  const auto utc = tz::getTimeZoneID("UTC");
+  const auto filePath = tempPath_->getPath() + "/nanos_extremes.parquet";
+  writeInt64TimestampColumn(
+      filePath,
+      parquet_arrow::Repetition::kOptional,
+      /*isAdjustedToUtc=*/true,
+      TimeUnit::kNanos,
+      {std::numeric_limits<int64_t>::min(),
+       -1,
+       0,
+       std::numeric_limits<int64_t>::max()},
+      {1, 1, 1, 1},
+      {});
+
+  const auto makeExpected = [&](const std::vector<int64_t>& millis) {
+    std::vector<int64_t> packed;
+    for (const auto value : millis) {
+      packed.push_back(pack(value, utc));
+    }
+    return makeRowVector({
+        makeFlatVector<int64_t>(packed, TIMESTAMP_WITH_TIME_ZONE()),
+    });
+  };
+
+  {
+    SCOPED_TRACE("No filter");
+    auto surviving = readSurviving(filePath, schema, nullptr).rows;
+    test::assertEqualVectors(
+        makeExpected({-9'223'372'036'854, 0, 0, 9'223'372'036'854}), surviving);
+  }
+
+  {
+    SCOPED_TRACE("Range starts above every tick in the file");
+    auto filter = std::make_unique<common::BigintRange>(
+        pack(9'223'372'036'855, utc),
+        std::numeric_limits<int64_t>::max(),
+        false);
+    auto surviving = readSurviving(filePath, schema, std::move(filter)).rows;
+    test::assertEqualVectors(makeExpected({}), surviving);
+  }
+
+  {
+    SCOPED_TRACE("Range ends below every tick in the file");
+    auto filter = std::make_unique<common::BigintRange>(
+        std::numeric_limits<int64_t>::min(),
+        pack(-9'223'372'036'855, utc),
+        false);
+    auto surviving = readSurviving(filePath, schema, std::move(filter)).rows;
+    test::assertEqualVectors(makeExpected({}), surviving);
+  }
+
+  {
+    SCOPED_TRACE("Range starts at the last millisecond the file can hold");
+    auto filter = std::make_unique<common::BigintRange>(
+        pack(9'223'372'036'854, utc),
+        std::numeric_limits<int64_t>::max(),
+        false);
+    auto surviving = readSurviving(filePath, schema, std::move(filter)).rows;
+    test::assertEqualVectors(makeExpected({9'223'372'036'854}), surviving);
   }
 }
 

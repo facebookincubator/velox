@@ -26,6 +26,7 @@ velox_add_library(
   StructColumnReader.cpp
   StringColumnReader.cpp
   SemanticVersion.cpp
+  TimestampWithTimeZoneFilter.cpp
   HEADERS
   BooleanColumnReader.h
   BooleanDecoder.h
@@ -51,6 +52,8 @@ velox_add_library(
   StructColumnReader.h
   TimeColumnReader.h
   TimestampColumnReader.h
+  TimestampWithTimeZoneColumnReader.h
+  TimestampWithTimeZoneFilter.h
   UnknownColumnReader.h
 )
 
