@@ -1260,21 +1260,22 @@ TEST_F(PartitionedBufferedStateTest, flushableStateEmitsAtEnd) {
       std::move(ops), 10, std::numeric_limits<uint64_t>::max());
 
   EXPECT_TRUE(state.empty());
-  EXPECT_EQ(state.getOutput(false), nullptr);
+  EXPECT_EQ(state.getOutput(false).vector, nullptr);
 
   state.addInput(makeCudfVector({1, 2}));
 
   EXPECT_FALSE(state.empty());
-  EXPECT_EQ(state.getOutput(false), nullptr);
+  EXPECT_EQ(state.getOutput(false).vector, nullptr);
 
   auto output = state.getOutput(true);
-  ASSERT_NE(output, nullptr);
+  ASSERT_NE(output.vector, nullptr);
+  EXPECT_EQ(output.numInputRows, 2);
 
-  auto keys = toKeys(output);
+  auto keys = toKeys(output.vector);
   std::sort(keys.begin(), keys.end());
   EXPECT_EQ(keys, (std::vector<int64_t>{1, 2}));
   EXPECT_TRUE(state.empty());
-  EXPECT_EQ(state.getOutput(true), nullptr);
+  EXPECT_EQ(state.getOutput(true).vector, nullptr);
 }
 
 TEST_F(PartitionedBufferedStateTest, flushableStateFlushesBeforeRowLimitMerge) {
@@ -1283,24 +1284,28 @@ TEST_F(PartitionedBufferedStateTest, flushableStateFlushesBeforeRowLimitMerge) {
       std::move(ops), 3, std::numeric_limits<uint64_t>::max());
 
   state.addInput(makeCudfVector({1, 2}));
-  state.addInput(makeCudfVector({3, 4}));
+  state.addInput(makeCudfVector({3, 4, 5}));
 
   EXPECT_FALSE(state.empty());
 
+  // The first leaf left before the second input was added, so only the rows
+  // of the first input count as its input.
   auto firstOutput = state.getOutput(false);
-  ASSERT_NE(firstOutput, nullptr);
-  auto firstKeys = toKeys(firstOutput);
+  ASSERT_NE(firstOutput.vector, nullptr);
+  EXPECT_EQ(firstOutput.numInputRows, 2);
+  auto firstKeys = toKeys(firstOutput.vector);
   std::sort(firstKeys.begin(), firstKeys.end());
   EXPECT_EQ(firstKeys, (std::vector<int64_t>{1, 2}));
 
   EXPECT_FALSE(state.empty());
-  EXPECT_EQ(state.getOutput(false), nullptr);
+  EXPECT_EQ(state.getOutput(false).vector, nullptr);
 
   auto secondOutput = state.getOutput(true);
-  ASSERT_NE(secondOutput, nullptr);
-  auto secondKeys = toKeys(secondOutput);
+  ASSERT_NE(secondOutput.vector, nullptr);
+  EXPECT_EQ(secondOutput.numInputRows, 3);
+  auto secondKeys = toKeys(secondOutput.vector);
   std::sort(secondKeys.begin(), secondKeys.end());
-  EXPECT_EQ(secondKeys, (std::vector<int64_t>{3, 4}));
+  EXPECT_EQ(secondKeys, (std::vector<int64_t>{3, 4, 5}));
   EXPECT_TRUE(state.empty());
 }
 

@@ -61,8 +61,6 @@ class CudfDistinct : public CudfOperatorBase {
       std::vector<column_index_t> const& groupByKeys,
       cuda::stream_ref stream);
 
-  void recordPartialFlushStats(const CudfVector& output);
-
   std::vector<column_index_t> groupingKeyInputChannels_;
   std::vector<column_index_t> groupingKeyOutputChannels_;
 
@@ -71,7 +69,6 @@ class CudfDistinct : public CudfOperatorBase {
   const bool isPartialOutput_;
   const bool isSingleStep_;
   const int64_t maxPartialAggregationMemoryUsage_;
-  int64_t numInputRows_ = 0;
 
   bool finished_ = false;
   bool statePartitionsRecorded_ = false;

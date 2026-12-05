@@ -28,6 +28,10 @@
 #include <utility>
 #include <vector>
 
+namespace facebook::velox::exec {
+struct OperatorStats;
+}
+
 namespace facebook::velox::cudf_velox {
 
 // Number of hash partitions that the buffered state of a final or single
@@ -466,16 +470,26 @@ class FlushableBufferedState {
       size_t flushRowLimit,
       uint64_t flushByteLimit);
 
+  /// A flushed leaf.
+  struct Output {
+    /// The rows of the leaf. Null if there is nothing to flush.
+    CudfVectorPtr vector;
+    /// The number of input rows that the leaf was built from. A leaf that is
+    /// flushed to make room for an input does not include the rows of that
+    /// input.
+    int64_t numInputRows{0};
+  };
+
   void addInput(CudfVectorPtr rawInput);
 
-  CudfVectorPtr getOutput(bool noMoreInput);
+  Output getOutput(bool noMoreInput);
 
   bool empty() const;
 
  private:
   bool shouldFlushActiveLeaf() const;
 
-  CudfVectorPtr popPendingOutput();
+  Output popPendingOutput();
 
   void finalizeActiveLeaf();
 
@@ -483,8 +497,18 @@ class FlushableBufferedState {
   const size_t flushRowLimit_;
   const uint64_t flushByteLimit_;
   size_t currentLeafRows_{0};
+  // The number of input rows received since the last leaf that gave an output
+  // was finalized.
+  int64_t numInputRowsSinceFlush_{0};
   std::unique_ptr<BufferedState> currentLeaf_;
-  std::deque<CudfVectorPtr> pendingOutputs_;
+  std::deque<Output> pendingOutputs_;
 };
+
+/// Adds the runtime stats of one flush of a partial aggregation to 'stats':
+/// the flushed rows, the flush itself, and the flushed rows as a percentage of
+/// the input rows they were built from.
+void recordPartialFlushStats(
+    const FlushableBufferedState::Output& output,
+    exec::OperatorStats& stats);
 
 } // namespace facebook::velox::cudf_velox

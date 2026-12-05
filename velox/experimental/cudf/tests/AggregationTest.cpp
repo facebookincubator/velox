@@ -1212,6 +1212,55 @@ TEST_F(AggregationTest, partialAggregationMemoryLimit) {
           .customStats.count("flushRowCount"));
 }
 
+TEST_F(AggregationTest, partialAggregationRowLimitFlushStats) {
+  // Each batch holds 60 keys twice, and the batches have no key in common.
+  // With a limit of 100 rows the second batch makes the partial step flush the
+  // keys of the first batch, and its own keys are flushed at the end of the
+  // input. The memory limit keeps its default, so that only the row limit
+  // flushes.
+  setBatchSizeMaxThreshold(100);
+  std::vector<RowVectorPtr> vectors;
+  for (int64_t firstKey : {0, 60}) {
+    vectors.push_back(makeRowVector({makeFlatVector<int64_t>(
+        120, [&](auto row) { return firstKey + row % 60; })}));
+  }
+  createDuckDbTable(vectors);
+
+  struct {
+    std::vector<std::string> aggregates;
+    std::string duckDbSql;
+  } testSettings[] = {
+      {{}, "SELECT distinct c0 FROM tmp"},
+      {{"count(1)"}, "SELECT c0, count(1) FROM tmp GROUP BY 1"},
+  };
+  for (const auto& setting : testSettings) {
+    SCOPED_TRACE(setting.duckDbSql);
+    core::PlanNodeId partialAggId;
+    auto plan = PlanBuilder()
+                    .values(vectors)
+                    .partialAggregation({"c0"}, setting.aggregates)
+                    .capturePlanNodeId(partialAggId)
+                    .finalAggregation()
+                    .planNode();
+    auto task = AssertQueryBuilder(duckDbQueryRunner_)
+                    .maxDrivers(1)
+                    .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, 120)
+                    .plan(plan)
+                    .assertResults(setting.duckDbSql);
+
+    const auto stats =
+        PlanNodeStats::extract(task->taskStats(), partialAggId).customStats;
+    const auto& flushRowCount = stats.at("flushRowCount");
+    EXPECT_EQ(flushRowCount.count, 2);
+    EXPECT_EQ(flushRowCount.sum, 120);
+    // Each flush holds 60 keys that came from 120 input rows.
+    const auto& aggregationPct = stats.at("partialAggregationPct");
+    EXPECT_EQ(aggregationPct.count, 2);
+    EXPECT_EQ(aggregationPct.min, 50);
+    EXPECT_EQ(aggregationPct.max, 50);
+  }
+}
+
 TEST_F(AggregationTest, finalAggregationStreamsOnAddInput) {
   auto vectors = {
       makeRowVector({makeFlatVector<int32_t>(

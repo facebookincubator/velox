@@ -20,6 +20,8 @@
 #include "velox/experimental/cudf/exec/Utilities.h"
 
 #include "velox/common/base/XxHashInline.h"
+#include "velox/exec/HashAggregationStatNames.h"
+#include "velox/exec/OperatorStats.h"
 
 #include <cudf/copying.hpp>
 #include <cudf/utilities/traits.hpp>
@@ -580,37 +582,29 @@ void FlushableBufferedState::addInput(CudfVectorPtr rawInput) {
     return;
   }
 
+  const auto numInputRows = rawInput->size();
   auto chunk = ops_->prepareInput(std::move(rawInput));
   if (chunk.empty()) {
+    numInputRowsSinceFlush_ += numInputRows;
     return;
   }
 
-  if (!currentLeaf_) {
-    currentLeaf_ = ops_->createLeaf(std::move(chunk));
-    if (currentLeaf_) {
-      currentLeafRows_ = ops_->leafRowCount(*currentLeaf_);
-      if (currentLeafRows_ > flushRowLimit_) {
-        finalizeActiveLeaf();
-      }
-    }
-    return;
-  }
-
-  const auto projectedRows =
-      ops_->estimatedMergedRowUpperBound(*currentLeaf_, chunk);
-  if (projectedRows > flushRowLimit_) {
+  if (currentLeaf_ &&
+      ops_->estimatedMergedRowUpperBound(*currentLeaf_, chunk) >
+          flushRowLimit_) {
+    // The leaf leaves without the rows of this input.
     finalizeActiveLeaf();
-    currentLeaf_ = ops_->createLeaf(std::move(chunk));
-    if (currentLeaf_) {
-      currentLeafRows_ = ops_->leafRowCount(*currentLeaf_);
-      if (currentLeafRows_ > flushRowLimit_) {
-        finalizeActiveLeaf();
-      }
-    }
-    return;
   }
+  numInputRowsSinceFlush_ += numInputRows;
 
-  ops_->addInputToLeaf(*currentLeaf_, std::move(chunk));
+  if (currentLeaf_) {
+    ops_->addInputToLeaf(*currentLeaf_, std::move(chunk));
+  } else {
+    currentLeaf_ = ops_->createLeaf(std::move(chunk));
+    if (!currentLeaf_) {
+      return;
+    }
+  }
   currentLeafRows_ = ops_->leafRowCount(*currentLeaf_);
   if (currentLeafRows_ > flushRowLimit_) {
     finalizeActiveLeaf();
@@ -621,8 +615,9 @@ bool FlushableBufferedState::shouldFlushActiveLeaf() const {
   return currentLeaf_ && ops_->leafFlatSize(*currentLeaf_) > flushByteLimit_;
 }
 
-CudfVectorPtr FlushableBufferedState::getOutput(bool noMoreInput) {
-  if (auto output = popPendingOutput()) {
+FlushableBufferedState::Output FlushableBufferedState::getOutput(
+    bool noMoreInput) {
+  if (auto output = popPendingOutput(); output.vector) {
     return output;
   }
 
@@ -636,16 +631,16 @@ CudfVectorPtr FlushableBufferedState::getOutput(bool noMoreInput) {
     return popPendingOutput();
   }
 
-  return nullptr;
+  return {};
 }
 
 bool FlushableBufferedState::empty() const {
   return !currentLeaf_ && pendingOutputs_.empty();
 }
 
-CudfVectorPtr FlushableBufferedState::popPendingOutput() {
+FlushableBufferedState::Output FlushableBufferedState::popPendingOutput() {
   if (pendingOutputs_.empty()) {
-    return nullptr;
+    return {};
   }
 
   auto output = std::move(pendingOutputs_.front());
@@ -661,8 +656,26 @@ void FlushableBufferedState::finalizeActiveLeaf() {
   currentLeafRows_ = 0;
   auto output = ops_->finalizeLeaf(std::move(currentLeaf_));
   if (output) {
-    pendingOutputs_.push_back(std::move(output));
+    pendingOutputs_.push_back({std::move(output), numInputRowsSinceFlush_});
+    numInputRowsSinceFlush_ = 0;
   }
+}
+
+void recordPartialFlushStats(
+    const FlushableBufferedState::Output& output,
+    exec::OperatorStats& stats) {
+  const int64_t numOutputRows = output.vector->size();
+  const double aggregationPct = output.numInputRows == 0
+      ? 0
+      : (numOutputRows * 1.0) / output.numInputRows * 100;
+  stats.addRuntimeStat(
+      exec::HashAggregationStatNames::kFlushRowCount,
+      RuntimeCounter(numOutputRows));
+  stats.addRuntimeStat(
+      exec::HashAggregationStatNames::kFlushTimes, RuntimeCounter(1));
+  stats.addRuntimeStat(
+      exec::HashAggregationStatNames::kPartialAggregationPct,
+      RuntimeCounter(static_cast<int64_t>(aggregationPct)));
 }
 
 } // namespace facebook::velox::cudf_velox

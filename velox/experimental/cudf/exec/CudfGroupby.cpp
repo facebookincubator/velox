@@ -2663,8 +2663,6 @@ void CudfGroupby::doAddInput(RowVectorPtr input) {
   if (input->size() == 0) {
     return;
   }
-  numInputRows_ += input->size();
-
   auto cudfInput = std::dynamic_pointer_cast<cudf_velox::CudfVector>(input);
   VELOX_CHECK_NOT_NULL(cudfInput);
 
@@ -2791,26 +2789,6 @@ void CudfGroupby::recordStatePartitions(const PartitionedBufferedState& state) {
   }
 }
 
-void CudfGroupby::recordPartialFlushStats(const CudfVector& output) {
-  const auto numOutputRows = output.size();
-  const double aggregationPct =
-      numOutputRows == 0 ? 0 : (numOutputRows * 1.0) / numInputRows_ * 100;
-  {
-    auto lockedStats = stats_.wlock();
-    lockedStats->addRuntimeStat(
-        std::string(exec::HashAggregationStatNames::kFlushRowCount),
-        RuntimeCounter(numOutputRows));
-    lockedStats->addRuntimeStat(
-        std::string(exec::HashAggregationStatNames::kFlushTimes),
-        RuntimeCounter(1));
-    lockedStats->addRuntimeStat(
-        std::string(exec::HashAggregationStatNames::kPartialAggregationPct),
-        RuntimeCounter(aggregationPct));
-  }
-
-  numInputRows_ = 0;
-}
-
 RowVectorPtr CudfGroupby::doGetOutput() {
   // Handle partial streaming groupby.
   if (isPartialOutput_ && incrementalAggregationEnabled_) {
@@ -2818,9 +2796,10 @@ RowVectorPtr CudfGroupby::doGetOutput() {
       return nullptr;
     }
 
-    if (auto output = flushableBufferedState_->getOutput(noMoreInput_)) {
-      recordPartialFlushStats(*output);
-      return output;
+    if (auto output = flushableBufferedState_->getOutput(noMoreInput_);
+        output.vector) {
+      recordPartialFlushStats(output, *stats_.wlock());
+      return output.vector;
     }
 
     if (noMoreInput_) {

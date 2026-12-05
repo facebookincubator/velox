@@ -324,8 +324,6 @@ void CudfDistinct::doAddInput(RowVectorPtr input) {
   if (input->size() == 0) {
     return;
   }
-  numInputRows_ += input->size();
-
   auto cudfInput = std::dynamic_pointer_cast<cudf_velox::CudfVector>(input);
   VELOX_CHECK_NOT_NULL(cudfInput);
 
@@ -360,35 +358,16 @@ CudfVectorPtr CudfDistinct::getDistinctKeys(
       pool(), outputType_, numRows, std::move(result), stream);
 }
 
-void CudfDistinct::recordPartialFlushStats(const CudfVector& output) {
-  const auto numOutputRows = output.size();
-  const double aggregationPct =
-      numOutputRows == 0 ? 0 : (numOutputRows * 1.0) / numInputRows_ * 100;
-  {
-    auto lockedStats = stats_.wlock();
-    lockedStats->addRuntimeStat(
-        std::string(exec::HashAggregationStatNames::kFlushRowCount),
-        RuntimeCounter(numOutputRows));
-    lockedStats->addRuntimeStat(
-        std::string(exec::HashAggregationStatNames::kFlushTimes),
-        RuntimeCounter(1));
-    lockedStats->addRuntimeStat(
-        std::string(exec::HashAggregationStatNames::kPartialAggregationPct),
-        RuntimeCounter(aggregationPct));
-  }
-
-  numInputRows_ = 0;
-}
-
 RowVectorPtr CudfDistinct::doGetOutput() {
   if (finished_) {
     return nullptr;
   }
 
   if (isPartialOutput_) {
-    if (auto output = flushableBufferedState_->getOutput(noMoreInput_)) {
-      recordPartialFlushStats(*output);
-      return output;
+    if (auto output = flushableBufferedState_->getOutput(noMoreInput_);
+        output.vector) {
+      recordPartialFlushStats(output, *stats_.wlock());
+      return output.vector;
     }
     if (noMoreInput_) {
       finished_ = true;

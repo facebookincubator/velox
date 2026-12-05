@@ -237,8 +237,6 @@ class CudfGroupby : public CudfOperatorBase {
       CudfVectorPtr state,
       std::vector<std::unique_ptr<GroupbyAggregator>>& aggregators);
 
-  void recordPartialFlushStats(const CudfVector& output);
-
   // Records the number of partitions of 'state' once, when it is first
   // drained.
   void recordStatePartitions(const PartitionedBufferedState& state);
@@ -282,7 +280,6 @@ class CudfGroupby : public CudfOperatorBase {
   bool incrementalAggregationEnabled_{true};
   bool streamingGroupbyEnabled_{false};
   const int64_t maxPartialAggregationMemoryUsage_;
-  int64_t numInputRows_ = 0;
 
   bool finished_ = false;
   size_t numAggregates_;
