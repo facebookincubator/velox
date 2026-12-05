@@ -45,6 +45,7 @@ struct Date {
   int32_t month = 1;
   int32_t day = 1;
   bool isAd = true; // AD -> true, BC -> false.
+  bool hasEra = false; // Whether an era (G) was explicitly parsed.
 
   int32_t week = 1;
   int32_t dayOfWeek = 1;
@@ -272,13 +273,10 @@ int64_t numLiteralChars(
     } else {
       ++count;
       ++cur;
-      // No end literal single quote found
-      if (cur == end) {
-        return -1;
-      }
     }
   }
-  return count;
+  // Reaching the end leaves the literal unterminated.
+  return -1;
 }
 
 inline bool characterIsDigit(char c) {
@@ -816,6 +814,18 @@ int getMaxDigitConsume(
   }
 }
 
+// Rescales parsed fraction-of-second digits to truncated microseconds.
+int64_t scaleFractionToMicros(int64_t value, int digitCount) {
+  constexpr int kMicroDigits = 6;
+  for (int i = digitCount; i < kMicroDigits; ++i) {
+    value *= 10;
+  }
+  for (int i = kMicroDigits; i < digitCount; ++i) {
+    value /= 10;
+  }
+  return value;
+}
+
 // If failOnError is true, throws exception for parsing error. Otherwise,
 // returns -1. Returns 0 if no parsing error.
 int32_t parseFromPattern(
@@ -856,6 +866,7 @@ int32_t parseFromPattern(
       return -1;
     }
     cur += size;
+    date.hasEra = true;
   } else if (
       curPattern.specifier == DateTimeFormatSpecifier::MONTH_OF_YEAR_TEXT) {
     auto size = parseMonthText(cur, end, date);
@@ -863,7 +874,7 @@ int32_t parseFromPattern(
       return -1;
     }
     cur += size;
-    if (!date.hasYear) {
+    if (!date.hasYear && type != DateTimeFormatterType::SPARK_ISO) {
       date.hasYear = true;
       date.year = 2000;
     }
@@ -912,10 +923,15 @@ int32_t parseFromPattern(
         ++cur;
         ++count;
       }
+      if (type == DateTimeFormatterType::SPARK_ISO) {
+        // Spark truncates toward zero to microsecond precision.
+        number = scaleFractionToMicros(number, count);
+      }
       // If the number of digits is less than 3, a simple formatter interprets
       // it as the whole number; otherwise, it pads the number with zeros.
       if (type != DateTimeFormatterType::STRICT_SIMPLE &&
-          type != DateTimeFormatterType::LENIENT_SIMPLE) {
+          type != DateTimeFormatterType::LENIENT_SIMPLE &&
+          type != DateTimeFormatterType::SPARK_ISO) {
         number *= std::pow(10, 3 - count);
       }
     } else if (
@@ -937,7 +953,10 @@ int32_t parseFromPattern(
         ++count;
       }
       if (count == 2) {
-        if (number >= 70) {
+        if (type == DateTimeFormatterType::SPARK_ISO) {
+          // Spark always resolves a two-digit year as 2000 + value.
+          number += 2000;
+        } else if (number >= 70) {
           number += 1900;
         } else if (number >= 0 && number < 70) {
           number += 2000;
@@ -1011,8 +1030,8 @@ int32_t parseFromPattern(
         date.dayOfYearFormat = false;
         // Joda has this weird behavior where it returns 1970 as the year by
         // default (if no year is specified), but if either day or month are
-        // specified, it fallsback to 2000.
-        if (!date.hasYear) {
+        // specified, it fallsback to 2000. Spark always defaults to 1970.
+        if (!date.hasYear && type != DateTimeFormatterType::SPARK_ISO) {
           date.hasYear = true;
           date.year = 2000;
         }
@@ -1027,8 +1046,8 @@ int32_t parseFromPattern(
         date.weekOfMonthDateFormat = false;
         // Joda has this weird behavior where it returns 1970 as the year by
         // default (if no year is specified), but if either day or month are
-        // specified, it fallsback to 2000.
-        if (!date.hasYear) {
+        // specified, it fallsback to 2000. Spark always defaults to 1970.
+        if (!date.hasYear && type != DateTimeFormatterType::SPARK_ISO) {
           date.hasYear = true;
           date.year = 2000;
         }
@@ -1043,8 +1062,8 @@ int32_t parseFromPattern(
         date.weekOfMonthDateFormat = false;
         // Joda has this weird behavior where it returns 1970 as the year by
         // default (if no year is specified), but if either day or month are
-        // specified, it fallsback to 2000.
-        if (!date.hasYear) {
+        // specified, it fallsback to 2000. Spark always defaults to 1970.
+        if (!date.hasYear && type != DateTimeFormatterType::SPARK_ISO) {
           date.hasYear = true;
           date.year = 2000;
         }
@@ -1101,7 +1120,10 @@ int32_t parseFromPattern(
         break;
 
       case DateTimeFormatSpecifier::FRACTION_OF_SECOND:
-        date.microsecond = number * util::kMicrosPerMsec;
+        // For SPARK_ISO, `number` was already rescaled to microseconds above.
+        date.microsecond = type == DateTimeFormatterType::SPARK_ISO
+            ? number
+            : number * util::kMicrosPerMsec;
         break;
 
       case DateTimeFormatSpecifier::WEEK_YEAR:
@@ -1609,8 +1631,20 @@ Expected<DateTimeResult> DateTimeFormatter::parse(
     return parseFail(input, cur, end);
   }
 
-  // Era is BC and year of era is provided
-  if (date.isYearOfEra && !date.isAd) {
+  // For SPARK_ISO, a plain year (y) combined with an era is a year of era.
+  if (type_ == DateTimeFormatterType::SPARK_ISO && date.hasEra &&
+      date.hasYear && date.year <= 0) {
+    if (threadSkipErrorDetails()) {
+      return folly::makeUnexpected(Status::UserError());
+    }
+    return folly::makeUnexpected(
+        Status::UserError("Year of era must be positive: {}", date.year));
+  }
+
+  // Era is BC and year of era is provided.
+  if (date.hasYear && !date.isAd &&
+      (date.isYearOfEra ||
+       (type_ == DateTimeFormatterType::SPARK_ISO && date.hasEra))) {
     date.year = -1 * (date.year - 1);
   }
 
@@ -1830,8 +1864,10 @@ Expected<std::shared_ptr<DateTimeFormatter>> buildMysqlDateTimeFormatter(
   return builder.setType(DateTimeFormatterType::MYSQL).build();
 }
 
-Expected<std::shared_ptr<DateTimeFormatter>> buildJodaDateTimeFormatter(
-    const std::string_view& format) {
+namespace {
+Expected<std::shared_ptr<DateTimeFormatter>> buildJodaOrSparkIsoFormatter(
+    const std::string_view& format,
+    DateTimeFormatterType type) {
   if (format.empty()) {
     if (threadSkipErrorDetails()) {
       return folly::makeUnexpected(Status::UserError());
@@ -1843,6 +1879,13 @@ Expected<std::shared_ptr<DateTimeFormatter>> buildJodaDateTimeFormatter(
   DateTimeFormatterBuilder builder(format.size());
   const char* cur = format.data();
   const char* end = cur + format.size();
+
+  // C is not a Java pattern letter at all; Y, w, e, E are rejected by Spark
+  // when parsing. x is rejected here too: Velox would parse it as a
+  // week-year, while Spark treats it as a zone offset (not supported yet).
+  // [, ], {, } and # are rejected too: Spark uses [ ] for optional sections
+  // and reserves { } # for future use.
+  static constexpr std::string_view kSparkIsoRejectedChars = "CYxweE[]{}#";
 
   while (cur < end) {
     const char* startTokenPtr = cur;
@@ -1877,6 +1920,16 @@ Expected<std::shared_ptr<DateTimeFormatter>> buildJodaDateTimeFormatter(
       while (cur < end && *startTokenPtr == *cur) {
         ++count;
         ++cur;
+      }
+      if (type == DateTimeFormatterType::SPARK_ISO &&
+          kSparkIsoRejectedChars.find(*startTokenPtr) !=
+              std::string_view::npos) {
+        if (threadSkipErrorDetails()) {
+          return folly::makeUnexpected(Status::UserError());
+        }
+        return folly::makeUnexpected(
+            Status::UserError(
+                "Specifier {} is not supported.", *startTokenPtr));
       }
       switch (*startTokenPtr) {
         case 'G':
@@ -1938,6 +1991,15 @@ Expected<std::shared_ptr<DateTimeFormatter>> buildJodaDateTimeFormatter(
           builder.appendSecondOfMinute(count);
           break;
         case 'S':
+          if (type == DateTimeFormatterType::SPARK_ISO && count > 9) {
+            if (threadSkipErrorDetails()) {
+              return folly::makeUnexpected(Status::UserError());
+            }
+            return folly::makeUnexpected(
+                Status::UserError(
+                    "Specifier S supports at most 9 pattern letters, got: {}",
+                    count));
+          }
           builder.appendFractionOfSecond(count);
           break;
         case 'z':
@@ -1961,7 +2023,18 @@ Expected<std::shared_ptr<DateTimeFormatter>> buildJodaDateTimeFormatter(
       }
     }
   }
-  return builder.setType(DateTimeFormatterType::JODA).build();
+  return builder.setType(type).build();
+}
+} // namespace
+
+Expected<std::shared_ptr<DateTimeFormatter>> buildJodaDateTimeFormatter(
+    const std::string_view& format) {
+  return buildJodaOrSparkIsoFormatter(format, DateTimeFormatterType::JODA);
+}
+
+Expected<std::shared_ptr<DateTimeFormatter>> buildSparkIsoDateTimeFormatter(
+    const std::string_view& format) {
+  return buildJodaOrSparkIsoFormatter(format, DateTimeFormatterType::SPARK_ISO);
 }
 
 Expected<std::shared_ptr<DateTimeFormatter>> buildSimpleDateTimeFormatter(

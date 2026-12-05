@@ -102,6 +102,7 @@ velox_add_library(
   FormatNumber.h
   FormatString.h
   GetJsonObject.h
+  GetTimestamp.h
   Hash.h
   In.h
   InitcapFunction.h
