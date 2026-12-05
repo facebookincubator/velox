@@ -231,6 +231,40 @@ These functions support TIMESTAMP and DATE input types.
     ``day`` need to be from 1 to 31, and matches the number of days in each month.
     days of ``year-month-day - 1970-01-01`` need to be in the range of INTEGER type.
 
+.. spark:function:: make_interval([years[, months[, weeks[, days[, hours[, mins[, secs]]]]]]]) -> interval
+
+    Make a calendar interval from individual fields. Returns a
+    CalendarInterval (packed int128) with three components: months (int32),
+    days (int32), and microseconds (int64). Its logical type name is
+    ``INTERVAL``, distinct from ``INTERVAL YEAR TO MONTH`` and
+    ``INTERVAL DAY TO SECOND``. Calendar intervals are not orderable.
+
+    All arguments default to 0. The ``secs`` argument is DECIMAL(18, 6) where
+    the unscaled value represents microseconds.
+
+    Computation:
+      - totalMonths = years * 12 + months
+      - totalDays = weeks * 7 + days
+      - microseconds = hours * MICROS_PER_HOUR + mins * MICROS_PER_MINUTE + secs
+
+    Returns NULL on integer overflow when Spark ANSI mode is disabled.
+    Throws an error on overflow when ANSI mode is enabled. ::
+
+        SELECT make_interval(1, 2, 3, 4, 5, 6, 7.89); -- 1 years 2 months 25 days 5 hours 6 minutes 7.89 seconds
+        SELECT make_interval(1, 6); -- 1 years 6 months
+        SELECT make_interval(); -- 0 seconds
+
+    .. note::
+
+       Date/timestamp arithmetic expressions that consume CalendarInterval
+       (e.g., ``date + make_interval(...)``) are not yet supported natively
+       in Velox; callers must retain Spark execution for these expressions.
+
+       Arrow MonthDayNano conversion is explicitly enabled by calling
+       ``registerCalendarIntervalArrow()`` and linking ``velox_spark_arrow_types``.
+       Export rejects microsecond values that overflow nanoseconds, and import
+       rejects nanoseconds that are not exact multiples of 1,000.
+
 .. spark:function:: make_timestamp(year, month, day, hour, minute, second[, timezone]) -> timestamp
 
     *(ANSI compliant)*

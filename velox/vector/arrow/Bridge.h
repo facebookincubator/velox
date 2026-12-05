@@ -64,6 +64,23 @@ struct ArrowOptions {
 
 namespace facebook::velox {
 
+/// Converts a custom HUGEINT-backed type to the 16-byte Arrow MonthDayNano
+/// format ("tin"). Implementations must reject lossy conversions.
+class ArrowHugeintSerde {
+ public:
+  virtual ~ArrowHugeintSerde() = default;
+
+  virtual TypePtr type() const = 0;
+  virtual std::string_view format() const = 0;
+  virtual int128_t toArrow(int128_t value) const = 0;
+  virtual int128_t fromArrow(int128_t value) const = 0;
+};
+
+/// Explicitly enables an engine-specific Arrow mapping. Register before using
+/// the bridge. Repeated registration of the same equivalent mapping is allowed.
+/// Built-in Arrow import mappings cannot be overridden.
+void registerArrowHugeintSerde(std::shared_ptr<const ArrowHugeintSerde> serde);
+
 /// Export a generic Velox Vector to an ArrowArray, as defined by Arrow's C data
 /// interface:
 ///

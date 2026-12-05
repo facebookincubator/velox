@@ -20,6 +20,22 @@
 
 namespace facebook::velox::row {
 
+/// Encodes a logical HUGEINT value in UnsafeRow's variable-width region.
+class UnsafeRowHugeintSerde {
+ public:
+  virtual ~UnsafeRowHugeintSerde() = default;
+
+  virtual int32_t serializedSize(int128_t value) const = 0;
+  virtual int32_t serialize(int128_t value, char* buffer) const = 0;
+  virtual int128_t deserialize(const char* buffer, int32_t size) const = 0;
+};
+
+/// Registers an immutable codec before serializing values of a custom type.
+/// Repeated registration for the same equivalent type is allowed.
+void registerUnsafeRowHugeintSerde(
+    const TypePtr& type,
+    std::shared_ptr<const UnsafeRowHugeintSerde> serde);
+
 class UnsafeRowFast {
  public:
   explicit UnsafeRowFast(const RowVectorPtr& vector);
@@ -120,6 +136,8 @@ class UnsafeRowFast {
 
   const TypeKind typeKind_;
   DecodedVector decoded_;
+
+  std::shared_ptr<const UnsafeRowHugeintSerde> hugeintSerde_;
 
   /// True if values of 'typeKind_' have fixed width.
   bool fixedWidthTypeKind_{false};
