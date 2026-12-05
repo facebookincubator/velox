@@ -20,9 +20,11 @@
 #include <map>
 #include <mutex>
 #include <shared_mutex>
+#include <string_view>
 #include <unordered_map>
 
 #include "folly/Conv.h"
+#include "velox/common/EnumDeclare.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/config/IConfig.h"
 
@@ -37,13 +39,11 @@ enum class CapacityUnit {
   PETABYTE
 };
 
-double toBytesPerCapacityUnit(CapacityUnit unit);
+VELOX_DECLARE_ENUM_NAME(CapacityUnit);
 
-CapacityUnit valueOfCapacityUnit(const std::string& unitStr);
-
-/// Convert capacity string with unit to the capacity number in the specified
-/// units
-uint64_t toCapacity(const std::string& from, CapacityUnit to);
+/// Converts a capacity string to the specified unit, returning a user error
+/// status for malformed input, unknown units, or an out-of-range result.
+Expected<uint64_t> toCapacity(const std::string& from, CapacityUnit to);
 
 std::chrono::duration<double> toDuration(const std::string& str);
 
@@ -134,29 +134,35 @@ class ConfigBase : public IConfig {
 
   /// Returns the value for 'key' if present; otherwise checks 'fallback'.
   /// Fallback key is derived from 'key' by replacing '_' with '-'.
+  /// Applies the converter to the selected value through IConfig::get.
   template <typename T>
   std::optional<T> getWithFallback(
       std::string_view key,
-      const ConfigBase& fallback) const {
-    if (auto value = get<T>(std::string(key))) {
+      const ConfigBase& fallback,
+      const std::function<Expected<T>(std::string, std::string)>& toT =
+          DefaultConverter<T>{}) const {
+    if (auto value = get<T>(std::string(key), toT)) {
       return value;
     }
-    return fallback.get<T>(toConfigKey(key));
+    return fallback.get<T>(toConfigKey(key), toT);
   }
 
   /// Deprecated: Do not use in new code.
   /// Legacy helper for key pairs that don't follow the standard
   /// session-key('_') <-> config-key('-') naming convention.
   /// Prefer getWithFallback(key, fallback) instead.
+  /// Applies the converter to the selected value through IConfig::get.
   template <typename T>
   std::optional<T> getLegacyWithFallback(
       std::string_view key,
       const ConfigBase& fallback,
-      std::string_view fallbackKey) const {
-    if (auto value = get<T>(std::string(key))) {
+      std::string_view fallbackKey,
+      const std::function<Expected<T>(std::string, std::string)>& toT =
+          DefaultConverter<T>{}) const {
+    if (auto value = get<T>(std::string(key), toT)) {
       return value;
     }
-    return fallback.get<T>(std::string(fallbackKey));
+    return fallback.get<T>(std::string(fallbackKey), toT);
   }
 
  protected:

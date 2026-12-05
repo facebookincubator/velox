@@ -70,15 +70,15 @@ TestFlushPolicy::Options parseTestRandomConfig(const ConfigEntries& entries) {
     } else if (key == "max_stripe_physical_size") {
       // velox::config::toCapacity parses a binary byte size with an embedded,
       // case-insensitive KB/MB/GB suffix (e.g. "128MB").
-      try {
-        options.maxStripePhysicalSize = velox::config::toCapacity(
-            std::string(value), velox::config::CapacityUnit::BYTE);
-      } catch (const velox::VeloxUserError&) {
-        NIMBLE_USER_FAIL(
-            "Invalid byte size '{}' for flush policy config key '{}'.",
-            value,
-            key);
-      }
+      auto capacity = velox::config::toCapacity(
+          std::string(value), velox::config::CapacityUnit::BYTE);
+      NIMBLE_USER_CHECK(
+          capacity.hasValue(),
+          "Invalid value for config {}: {} - {}",
+          key,
+          value,
+          capacity.error().message());
+      options.maxStripePhysicalSize = capacity.value();
     } else if (key == "estimated_compression_factor") {
       options.estimatedCompressionFactor = parseValue<double>(key, value);
     } else {

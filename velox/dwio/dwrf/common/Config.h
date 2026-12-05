@@ -169,14 +169,21 @@ class Config : public config::ConfigBase {
   static int32_t maxCoalesceDistance(
       const config::ConfigBase& connectorConfig,
       const config::ConfigBase& session) {
-    const auto distance = config::toCapacity(
+    static const auto kDefaultDistance =
+        config::toCapacity(
+            kOrcMaxCoalesceDistanceSessionProperty::defaultValue,
+            config::CapacityUnit::BYTE)
+            .value();
+    const auto distance =
         session
-            .getLegacyWithFallback<std::string>(
+            .getLegacyWithFallback<uint64_t>(
                 kOrcMaxCoalesceDistanceSession,
                 connectorConfig,
-                kOrcMaxCoalesceDistance)
-            .value_or(kOrcMaxCoalesceDistanceSessionProperty::defaultValue),
-        config::CapacityUnit::BYTE);
+                kOrcMaxCoalesceDistance,
+                [](const auto&, const auto& value) {
+                  return config::toCapacity(value, config::CapacityUnit::BYTE);
+                })
+            .value_or(kDefaultDistance);
     VELOX_USER_CHECK_LE(
         distance,
         std::numeric_limits<int32_t>::max(),
