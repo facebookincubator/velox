@@ -7799,7 +7799,10 @@ TEST_P(HashJoinTest, semiProjectWithFilter) {
             fmt::format(
                 "SELECT t0, t1, t0 IN (SELECT u0 FROM u WHERE {}) FROM t",
                 filter))
-        .injectSpill(false)
+        .checkSpillStats(false)
+        .verifier([](const std::shared_ptr<Task>& task, bool /*unused*/) {
+          verifyNoSpill(*task);
+        })
         .run();
 
     plan = makePlan(false /*nullAware*/, filter);
@@ -7812,7 +7815,6 @@ TEST_P(HashJoinTest, semiProjectWithFilter) {
             fmt::format(
                 "SELECT t0, t1, EXISTS (SELECT * FROM u WHERE (u0 is not null OR t0 is not null) AND u0 = t0 AND {}) FROM t",
                 filter))
-        .injectSpill(false)
         .run();
   }
 }

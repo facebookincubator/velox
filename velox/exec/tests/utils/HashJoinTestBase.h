@@ -225,6 +225,21 @@ int32_t maxHashBuildSpillLevel(const exec::Task& task) {
   return maxSpillLevel;
 }
 
+// Verifies that hash build and probe operators did not spill.
+void verifyNoSpill(const exec::Task& task) {
+  const auto statsPair = taskSpilledStats(task);
+  ASSERT_EQ(statsPair.first.spilledRows, 0);
+  ASSERT_EQ(statsPair.first.spilledBytes, 0);
+  ASSERT_EQ(statsPair.first.spilledPartitions, 0);
+  ASSERT_EQ(statsPair.first.spilledFiles, 0);
+  ASSERT_EQ(statsPair.second.spilledRows, 0);
+  ASSERT_EQ(statsPair.second.spilledBytes, 0);
+  ASSERT_EQ(statsPair.second.spilledPartitions, 0);
+  ASSERT_EQ(statsPair.second.spilledFiles, 0);
+  verifyTaskSpilledRuntimeStats(task, false);
+  ASSERT_EQ(maxHashBuildSpillLevel(task), -1);
+}
+
 std::pair<int32_t, int32_t> numTaskSpillFiles(const exec::Task& task) {
   int32_t numBuildFiles = 0;
   int32_t numProbeFiles = 0;
