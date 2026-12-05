@@ -2194,13 +2194,27 @@ TEST_F(SparkCastExprTestAnsiOn, stringToDate) {
 }
 
 TEST_F(SparkCastExprTestAnsiOn, stringToTime) {
-  auto validInput = makeRowVector({makeFlatVector<std::string>(
-      {"12:03:17.123456", " 12:30:45 ", "12:30"})});
+  auto validInput = makeRowVector({makeFlatVector<std::string>({
+      "12:03:17.123456",
+      " 12:30:45 ",
+      "12:30",
+      // Digits beyond microseconds are truncated.
+      "12:30:45.1234567",
+      "12:30:45.12345678901234567890",
+      "23:59:59.9999999",
+  })});
   auto validResult = evaluateCast(VARCHAR(), TIME_MICRO_UTC(), validInput);
   ASSERT_TRUE(validResult->type()->equivalent(*TIME_MICRO_UTC()));
   assertEqualVectors(
       makeFlatVector<int64_t>(
-          {43'397'123'456LL, 45'045'000'000LL, 45'000'000'000LL},
+          {
+              43'397'123'456LL,
+              45'045'000'000LL,
+              45'000'000'000LL,
+              45'045'123'456LL,
+              45'045'123'456LL,
+              86'399'999'999LL,
+          },
           TIME_MICRO_UTC()),
       validResult);
 
@@ -2213,9 +2227,44 @@ TEST_F(SparkCastExprTestAnsiOn, stringToTime) {
   testInvalidString("24:00:00");
   testInvalidString("12:60:00");
   testInvalidString("12:30:60");
-  testInvalidString("12:30:45.1234567");
   testInvalidString("abc");
   testInvalidString("");
+
+  // Digits beyond microseconds are dropped, but characters after them are
+  // still invalid.
+  VELOX_ASSERT_THROW(
+      evaluateCast(
+          VARCHAR(),
+          TIME_MICRO_UTC(),
+          makeRowVector(
+              {makeFlatVector<std::string>({"12:30:45.1234567abc"})})),
+      "Invalid time format: unexpected trailing characters at position 16");
+
+  // A sign is invalid in every field.
+  VELOX_ASSERT_THROW(
+      evaluateCast(
+          VARCHAR(),
+          TIME_MICRO_UTC(),
+          makeRowVector({makeFlatVector<std::string>({"-0:30"})})),
+      "Invalid time format: failed to parse hour");
+  VELOX_ASSERT_THROW(
+      evaluateCast(
+          VARCHAR(),
+          TIME_MICRO_UTC(),
+          makeRowVector({makeFlatVector<std::string>({"12:-0"})})),
+      "Invalid time format: failed to parse minute");
+  VELOX_ASSERT_THROW(
+      evaluateCast(
+          VARCHAR(),
+          TIME_MICRO_UTC(),
+          makeRowVector({makeFlatVector<std::string>({"12:30:-0"})})),
+      "Invalid time format: failed to parse second");
+  VELOX_ASSERT_THROW(
+      evaluateCast(
+          VARCHAR(),
+          TIME_MICRO_UTC(),
+          makeRowVector({makeFlatVector<std::string>({"12:30:45.-0"})})),
+      "Invalid time format: failed to parse fractional seconds");
 }
 
 TEST_F(SparkCastExprTestAnsiOn, stringToRealDoubleInvalidThrows) {
@@ -2650,6 +2699,13 @@ TEST_F(SparkCastExprTestAnsiOff, stringToTime) {
        "12:30:60",
        "12:30",
        "12:30:45.1234567",
+       "12:30:45.12345678901234567890",
+       "23:59:59.9999999",
+       "12:30:45.1234567abc",
+       "12:30:45.-0",
+       "-0:30",
+       "12:-0",
+       "12:30:-0",
        "abc",
        ""},
       {0LL,
@@ -2661,6 +2717,13 @@ TEST_F(SparkCastExprTestAnsiOff, stringToTime) {
        std::nullopt,
        std::nullopt,
        45'000'000'000LL,
+       45'045'123'456LL,
+       45'045'123'456LL,
+       86'399'999'999LL,
+       std::nullopt,
+       std::nullopt,
+       std::nullopt,
+       std::nullopt,
        std::nullopt,
        std::nullopt,
        std::nullopt});

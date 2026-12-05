@@ -1585,7 +1585,12 @@ class TimeMicroPrecisionUtcType final
   /// since midnight.
   /// @param requireSeconds If true, the seconds component is mandatory and
   /// strings like "10:30" are rejected. Callers supply the parsing policy.
-  int64_t valueToTime(StringView timeStr, bool requireSeconds) const;
+  /// @param truncateExtraFractionalDigits If true, fractional digits beyond
+  /// microseconds are dropped. If false, strings that have them are rejected.
+  int64_t valueToTime(
+      StringView timeStr,
+      bool requireSeconds,
+      bool truncateExtraFractionalDigits) const;
 
  private:
   constexpr TimeMicroPrecisionUtcType() = default;
