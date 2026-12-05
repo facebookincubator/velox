@@ -16,9 +16,11 @@
 
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace facebook::velox::config {
 
@@ -31,12 +33,33 @@ namespace facebook::velox::filesystems {
 class AzureClientProvider;
 class AbfsPath;
 
+/// Returns the filesystem cache key for a configuration and file path.
+using AbfsCacheKeyFn = std::function<
+    std::string(std::shared_ptr<const config::ConfigBase>, std::string_view)>;
+
+/// Maximum number of filesystem instances kept by a cache that uses a custom
+/// key.
+inline constexpr std::size_t kAbfsCustomFileSystemCacheCapacity = 128;
+
 using AzureClientProviderFactory =
     std::function<std::unique_ptr<AzureClientProvider>(
         const std::string& account)>;
 
-// Register the ABFS filesystem.
+/// Register the ABFS filesystem.
+/// Registration must happen during initialization. The first registration wins.
 void registerAbfsFileSystem();
+
+/// Register ABFS with a caller-defined filesystem cache identity. The callback
+/// receives the configuration and path for both reads and writes. Equal keys
+/// must identify interchangeable configurations, including credentials. Use an
+/// opaque identity rather than embedding secrets in the key.
+/// The callback must be deterministic and safe for concurrent calls.
+/// The custom cache retains at most kAbfsCustomFileSystemCacheCapacity
+/// instances in least-recently-used order. Eviction does not invalidate active
+/// references. As with the default registration, the first registration wins;
+/// a callback passed after the filesystem is registered is ignored with a
+/// warning.
+void registerAbfsFileSystem(AbfsCacheKeyFn cacheKeyFunction);
 
 /// Register the AzureClientProvider implementation in `AzureClientProviders`
 /// based on the configuration.

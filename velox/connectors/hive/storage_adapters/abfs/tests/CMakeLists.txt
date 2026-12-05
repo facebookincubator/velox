@@ -34,6 +34,15 @@ target_link_libraries(
 
 target_compile_options(velox_abfs_test PRIVATE -Wno-deprecated-declarations)
 
+# Custom registration uses a separate process from the default-cache tests.
+add_executable(velox_abfs_cache_test AbfsFileSystemCacheTest.cpp MockDataLakeFileClient.cpp)
+add_test(velox_abfs_cache_test velox_abfs_cache_test)
+target_link_libraries(
+  velox_abfs_cache_test
+  PRIVATE velox_abfs velox_exec_test_lib GTest::gmock GTest::gtest GTest::gtest_main
+)
+target_compile_options(velox_abfs_cache_test PRIVATE -Wno-deprecated-declarations)
+
 add_executable(
   velox_abfs_registration_test
   AbfsFileSystemRegistrationTest.cpp
