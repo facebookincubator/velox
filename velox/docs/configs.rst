@@ -1740,8 +1740,16 @@ Note: These configurations are experimental and subject to change.
      - Register the function for a specific engine. The optional values are presto or spark.
    * - cudf.timestamp_unit
      - string
-     - ns
-     - Timestamp precision unit for cuDF timestamp types. Valid values are: "s" (seconds), "ms" (milliseconds), "us" (microseconds), "ns" (nanoseconds). This controls the precision of timestamp data when converting between Velox and cuDF formats.
+     - us
+     - Process-wide cuDF TIMESTAMP unit used by every cuDF TIMESTAMP producer (Parquet data reads, Iceberg equality-delete keys, Hive partition and Iceberg injected constants, Velox-to-cuDF conversion, literal scalars, and GPU function and aggregate outputs). Valid values are ``"s"`` (seconds), ``"ms"`` (milliseconds), ``"us"`` (microseconds, default), and ``"ns"`` (nanoseconds).
+
+       GPU scans apply the CPU reader precision configured by ``reader.timestamp-unit`` / session ``reader.timestamp_unit`` (default milliseconds) to physical file columns while storing values in ``cudf.timestamp_unit``; partition and Iceberg injected constants are not floored.
+
+       Statically detectable sources of unrepresentable TIMESTAMP values (reader precision finer than ``cudf.timestamp_unit``, unrepresentable constants or Values nodes, sub-microsecond range filter bounds other than strict ``>``/``<`` on microsecond-aligned bounds when not ``"ns"``, or Arrow stream TIMESTAMP sources) fall back to CPU execution at plan time when ``cudf.allow_cpu_fallback`` is true and fail otherwise. Value-dependent unrepresentable inputs that reach GPU conversion or scalar creation at runtime fail with a user error naming ``cudf.timestamp_unit`` instead of silently flooring or wrapping.
+
+       TIMESTAMP range filters pushed into a Parquet scan compare values at each column's file unit when the file has no INT96 columns. If a file has any INT96 column, read or not, libcudf decodes and compares all timestamp columns in that file at microseconds and drops sub-microsecond digits unless ``cudf.timestamp_unit`` is ``"ns"``.
+
+       When a GPU Parquet data scan converts an INT64 TIMESTAMP column to a finer ``cudf.timestamp_unit``, it fails with a user error (no CPU fallback) if a row group being read has a footer minimum or maximum outside the target range. This check does not cover INT96 columns, column chunks without min/max statistics, or Iceberg equality-delete files.
 
 Cudf Hive Connector Configuration (Experimental)
 ------------------------------------------------
@@ -1794,11 +1802,6 @@ Reader options map to `libcudf parquet_reader_options <https://docs.rapids.ai/ap
      - bool
      - false
      - Enable or disable reading matching projected and filter columns from mismatched Parquet sources. Maps to ``enable_allow_mismatched_pq_schemas`` in `libcudf parquet_reader_options <https://docs.rapids.ai/api/libcudf/stable/classcudf_1_1io_1_1parquet__reader__options>`_.
-   * - parquet.reader.timestamp-type
-     - parquet.reader.timestamp_type
-     - string
-     - TIMESTAMP_MILLISECONDS
-     - Output type for TIMESTAMP columns, as a ``cudf::type_id`` integer: 13 (TIMESTAMP_SECONDS), 14 (TIMESTAMP_MILLISECONDS), 15 (TIMESTAMP_MICROSECONDS) or 16 (TIMESTAMP_NANOSECONDS). 12 (TIMESTAMP_DAYS) is not supported as a TIMESTAMP reader unit; SQL DATE columns are unaffected. TIMESTAMP range filters pushed into the scan compare values at each column's file unit. If the file has any INT96 column, read or not, they compare at microseconds and drop sub-microsecond digits, unless this option is 16 (TIMESTAMP_NANOSECONDS). Maps to ``set_timestamp_type`` in `libcudf parquet_reader_options <https://docs.rapids.ai/api/libcudf/stable/classcudf_1_1io_1_1parquet__reader__options>`_.
    * - parquet.reader.chunk-read-limit
      - parquet.reader.chunk_read_limit
      - integer

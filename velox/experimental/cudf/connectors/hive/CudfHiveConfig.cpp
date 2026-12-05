@@ -16,28 +16,11 @@
 
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
 
-#include "velox/common/base/Exceptions.h"
 #include "velox/common/config/Config.h"
-
-#include <cudf/types.hpp>
 
 #include <optional>
 
 namespace facebook::velox::cudf_velox::connector::hive {
-namespace {
-
-void checkTimestampUnit(cudf::type_id unit) {
-  VELOX_USER_CHECK(
-      unit == cudf::type_id::TIMESTAMP_SECONDS ||
-          unit == cudf::type_id::TIMESTAMP_MILLISECONDS ||
-          unit == cudf::type_id::TIMESTAMP_MICROSECONDS ||
-          unit == cudf::type_id::TIMESTAMP_NANOSECONDS,
-      "Invalid Parquet TIMESTAMP reader unit, expected seconds, milliseconds, "
-      "microseconds or nanoseconds: {}",
-      static_cast<int32_t>(unit));
-}
-
-} // namespace
 
 std::size_t CudfHiveConfig::maxChunkReadLimit() const {
   // chunk read limit = 0 means no limit
@@ -105,23 +88,6 @@ bool CudfHiveConfig::isAllowMismatchedCudfHiveSchemasSession(
   return session->get<bool>(
       kAllowMismatchedCudfHiveSchemasSession,
       config_->get<bool>(kAllowMismatchedCudfHiveSchemas, false));
-}
-
-cudf::data_type CudfHiveConfig::timestampType() const {
-  const auto unit = config_->get<cudf::type_id>(
-      kTimestampType, cudf::type_id::TIMESTAMP_MILLISECONDS /*milli*/);
-  checkTimestampUnit(unit);
-  return cudf::data_type(cudf::type_id{unit});
-}
-
-cudf::data_type CudfHiveConfig::timestampTypeSession(
-    const config::ConfigBase* session) const {
-  const auto unit = session->get<cudf::type_id>(
-      kTimestampTypeSession,
-      config_->get<cudf::type_id>(
-          kTimestampType, cudf::type_id::TIMESTAMP_MILLISECONDS /*milli*/));
-  checkTimestampUnit(unit);
-  return cudf::data_type(cudf::type_id{unit});
 }
 
 bool CudfHiveConfig::useBufferedInput() const {

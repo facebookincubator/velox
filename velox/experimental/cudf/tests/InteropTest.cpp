@@ -14,8 +14,10 @@
  * limitations under the License.
  */
 
+#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/vector/arrow/Abi.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
@@ -25,6 +27,8 @@
 #include <cudf/types.hpp>
 
 #include <rmm/device_buffer.hpp>
+
+#include <folly/ScopeGuard.h>
 
 using namespace facebook::velox;
 using namespace facebook::velox::test;
@@ -244,11 +248,45 @@ TEST_F(InteropTest, timestamp) {
   auto input = makeNamedRowVector(
       "c0",
       makeFlatVector<Timestamp>(
-          {Timestamp(0, 0),
-           Timestamp(1, 500000000),
+          {Timestamp(-1, 999'999'000),
+           Timestamp(-86'400, 123'456'000),
+           Timestamp(0, 0),
+           Timestamp(1, 500'000'000),
            Timestamp(100, 0),
-           Timestamp(1000000, 999999999)}));
+           Timestamp(1'000'000, 999'999'000)}));
   roundTrip(input);
+}
+
+TEST_F(InteropTest, timestampRejectsUnrepresentable) {
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+
+  auto subMicroInput =
+      makeNamedRowVector("c0", makeFlatVector<Timestamp>({Timestamp(1, 1)}));
+  auto year300000Input = makeNamedRowVector(
+      "c0", makeFlatVector<Timestamp>({Timestamp(9'404'000'000'000LL, 0)}));
+
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+  VELOX_ASSERT_USER_THROW(
+      with_arrow::toCudfTable(
+          subMicroInput,
+          pool(),
+          cudf::get_default_stream(),
+          cudf::get_current_device_resource_ref()),
+      "cudf.timestamp_unit=us");
+  VELOX_ASSERT_USER_THROW(
+      with_arrow::toCudfTable(
+          year300000Input,
+          pool(),
+          cudf::get_default_stream(),
+          cudf::get_current_device_resource_ref()),
+      "cudf.timestamp_unit=us");
+
+  config.timestampUnit = cudf::type_id::TIMESTAMP_NANOSECONDS;
+  roundTrip(subMicroInput);
 }
 
 TEST_F(InteropTest, timestampWithNulls) {

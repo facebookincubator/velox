@@ -17,6 +17,7 @@
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/expression/AstExpression.h"
+#include "velox/experimental/cudf/expression/AstUtils.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 #include "velox/experimental/cudf/expression/JitExpression.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
@@ -766,6 +767,82 @@ TEST_F(CudfExpressionSelectionTest, compilerSimpleExpressionCompiles) {
   auto result = createCudfExpression(
       expr, rowType_, pool_.get(), queryCtx_->queryConfig());
   ASSERT_NE(result, nullptr);
+}
+
+TEST_F(CudfExpressionSelectionTest, timestampConstantNotRepresentable) {
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+
+  auto tsRowType = ROW({{"ts", TIMESTAMP()}});
+  auto makeEqExpr = [&](Timestamp val) {
+    auto field =
+        std::make_shared<core::FieldAccessTypedExpr>(TIMESTAMP(), "ts");
+    auto constant =
+        std::make_shared<core::ConstantTypedExpr>(TIMESTAMP(), variant(val));
+    return std::make_shared<core::CallTypedExpr>(
+        BOOLEAN(), std::vector<core::TypedExprPtr>{field, constant}, "eq");
+  };
+
+  const Timestamp subMicro(1'700'000'000, 1);
+  // Year 300000 fits in INT64 ms (~9.4e15 ms) but overflows INT64 us.
+  const Timestamp year300000(9'404'000'000'000LL, 0);
+
+  const auto subMicroExpr = makeEqExpr(subMicro);
+  const auto year300000Expr = makeEqExpr(year300000);
+
+  // At default us: both constants stay on CPU.
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+  EXPECT_FALSE(canExprRunOnGpu(subMicroExpr, queryCtx_.get(), pool_.get()));
+  EXPECT_FALSE(canExprRunOnGpu(year300000Expr, queryCtx_.get(), pool_.get()));
+
+  // At ns: sub-microsecond constant runs on GPU; year 300000 still stays on
+  // CPU.
+  config.timestampUnit = cudf::type_id::TIMESTAMP_NANOSECONDS;
+  EXPECT_TRUE(canExprRunOnGpu(subMicroExpr, queryCtx_.get(), pool_.get()));
+  EXPECT_FALSE(canExprRunOnGpu(year300000Expr, queryCtx_.get(), pool_.get()));
+
+  // At ms: year 300000 runs on GPU; sub-microsecond constant stays on CPU.
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MILLISECONDS;
+  EXPECT_FALSE(canExprRunOnGpu(subMicroExpr, queryCtx_.get(), pool_.get()));
+  EXPECT_TRUE(canExprRunOnGpu(year300000Expr, queryCtx_.get(), pool_.get()));
+}
+
+TEST_F(
+    CudfExpressionSelectionTest,
+    makeScalarFromValueRejectsSubUnitTimestamp) {
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+
+  const Timestamp subMicro(1, 1);
+  const Timestamp year300000(9'404'000'000'000LL, 0);
+
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+  VELOX_ASSERT_USER_THROW(
+      makeScalarFromValue<Timestamp>(TIMESTAMP(), subMicro, /*isNull=*/false),
+      "cudf.timestamp_unit=us");
+  VELOX_ASSERT_USER_THROW(
+      makeScalarFromValue<Timestamp>(TIMESTAMP(), year300000, /*isNull=*/false),
+      "cudf.timestamp_unit=us");
+
+  // Exact value and null succeed at us.
+  auto exactScalar = makeScalarFromValue<Timestamp>(
+      TIMESTAMP(), Timestamp(1, 500'000), /*isNull=*/false);
+  EXPECT_EQ(exactScalar->type().id(), cudf::type_id::TIMESTAMP_MICROSECONDS);
+  auto nullScalar =
+      makeScalarFromValue<Timestamp>(TIMESTAMP(), subMicro, /*isNull=*/true);
+  EXPECT_FALSE(nullScalar->is_valid(getDefaultStreamForCurrentThread()));
+
+  // Sub-microsecond value succeeds at ns.
+  config.timestampUnit = cudf::type_id::TIMESTAMP_NANOSECONDS;
+  auto nsScalar =
+      makeScalarFromValue<Timestamp>(TIMESTAMP(), subMicro, /*isNull=*/false);
+  EXPECT_EQ(nsScalar->type().id(), cudf::type_id::TIMESTAMP_NANOSECONDS);
 }
 
 } // namespace

@@ -202,11 +202,11 @@ struct CudfConfig {
   // Query config key for the TopN batch size in the cuDF TopN operator.
   int32_t topNBatchSize{5};
 
-  /// Timestamp unit for cuDF timestamp types.
+  /// Timestamp unit for cuDF timestamp types (default: microseconds).
   /// Can be configured via kCudfTimestampUnit with string values:
   /// "s" (seconds), "ms" (milliseconds), "us" (microseconds), "ns"
   /// (nanoseconds).
-  cudf::type_id timestampUnit = cudf::type_id::TIMESTAMP_NANOSECONDS;
+  cudf::type_id timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
 };
 
 } // namespace facebook::velox::cudf_velox

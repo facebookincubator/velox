@@ -359,16 +359,26 @@ TEST_F(CudfSparkExpressionSelectionTest, signatureVarargsHashWithSeed) {
       {.parseIntegerAsBigint = false, .functionPrefix = ""});
   ASSERT_TRUE(canExprRunOnGpu(multiCol, queryCtx_.get(), pool_.get()));
 
-  // cuDF's Spark hash rejects non-microsecond timestamps at any nesting depth
-  // and arrays of rows. The GPU evaluator receives no column for a constant
-  // data argument.
-  config.timestampUnit = cudf::type_id::TIMESTAMP_NANOSECONDS;
   auto inputType = ROW({
       {"a", BIGINT()},
       {"ts", TIMESTAMP()},
       {"row_ts", ROW({{"ts", TIMESTAMP()}})},
       {"arr_row", ARRAY(ROW({{"x", INTEGER()}}))},
   });
+
+  // Under the default microsecond unit, Spark hash on TIMESTAMP runs on GPU.
+  auto defaultMicrosTs = optimizeTypedExpr(
+      "hash_with_seed(42, ts)",
+      inputType,
+      queryCtx_.get(),
+      execCtx_.get(),
+      {.parseIntegerAsBigint = false, .functionPrefix = ""});
+  ASSERT_TRUE(canExprRunOnGpu(defaultMicrosTs, queryCtx_.get(), pool_.get()));
+
+  // cuDF's Spark hash rejects non-microsecond timestamps at any nesting depth
+  // and arrays of rows. The GPU evaluator receives no column for a constant
+  // data argument.
+  config.timestampUnit = cudf::type_id::TIMESTAMP_NANOSECONDS;
   for (const auto* sql : {
            "hash_with_seed(42, ts)",
            "hash_with_seed(42, row_ts)",

@@ -88,6 +88,15 @@ class CudfIcebergSplitReader : public CudfSplitReader {
   // Clear delete readers, column injection, and the base reader state.
   void resetSplit() override;
 
+  bool isInjectedOutputColumn(size_t columnIndex) const override {
+    return std::any_of(
+        injectedColumns_.begin(),
+        injectedColumns_.end(),
+        [columnIndex](const auto& col) {
+          return col.outputIndex == columnIndex;
+        });
+  }
+
  private:
   // Selects applicable positional delete, equality delete, and deletion vector
   // files that apply to the split without opening any files.
