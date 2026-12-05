@@ -39,6 +39,7 @@ TEST(ConfigTest, cudfConfig) {
       {CudfConfig::kCudfStreamingGroupbyEnabled, "true"},
       {CudfConfig::kCudfStreamingGroupbyCapacityMultiplier, "3.5"},
       {CudfConfig::kCudfStreamingGroupbyMaxPartitionKeys, "1000000"},
+      {CudfConfig::kCudfGroupbyMaxPartitionRows, "2000000"},
       {CudfConfig::kCudfGroupbyMaxPartitionBytes, "4294967296"},
       {CudfConfig::kCudfAllowCpuFallback, "false"},
       {CudfConfig::kCudfBatchSizeMinThreshold, "123456"},
@@ -48,6 +49,7 @@ TEST(ConfigTest, cudfConfig) {
   ASSERT_FALSE(config.streamingGroupbyEnabled);
   ASSERT_EQ(config.streamingGroupbyCapacityMultiplier, 2.0);
   ASSERT_FALSE(config.streamingGroupbyMaxPartitionKeys);
+  ASSERT_FALSE(config.groupbyMaxPartitionRows);
   ASSERT_FALSE(config.groupbyMaxPartitionBytes);
   config.initialize(std::move(options));
   ASSERT_EQ(config.enabled, false);
@@ -58,6 +60,7 @@ TEST(ConfigTest, cudfConfig) {
   ASSERT_EQ(config.streamingGroupbyEnabled, true);
   ASSERT_EQ(config.streamingGroupbyCapacityMultiplier, 3.5);
   ASSERT_EQ(config.streamingGroupbyMaxPartitionKeys.value(), 1'000'000);
+  ASSERT_EQ(config.groupbyMaxPartitionRows.value(), 2'000'000);
   ASSERT_EQ(config.groupbyMaxPartitionBytes.value(), 4'294'967'296);
   ASSERT_EQ(config.allowCpuFallback, false);
   ASSERT_EQ(config.batchSizeMinThreshold, 123'456);
@@ -78,6 +81,13 @@ TEST(ConfigTest, rejectsNonPositiveGroupbyPartitionLimits) {
       initialize(CudfConfig::kCudfStreamingGroupbyMaxPartitionKeys, "many"),
       "cuDF streaming groupby partition key limit must be a positive "
       "integer: many");
+  VELOX_ASSERT_USER_THROW(
+      initialize(CudfConfig::kCudfGroupbyMaxPartitionRows, "0"),
+      "cuDF groupby partition row limit must be a positive integer: 0");
+  VELOX_ASSERT_USER_THROW(
+      initialize(CudfConfig::kCudfGroupbyMaxPartitionRows, "3000000000"),
+      "cuDF groupby partition row limit must be a positive integer: "
+      "3000000000");
   VELOX_ASSERT_USER_THROW(
       initialize(CudfConfig::kCudfGroupbyMaxPartitionBytes, "0"),
       "cuDF groupby partition byte target must be a positive integer: 0");

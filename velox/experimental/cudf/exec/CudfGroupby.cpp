@@ -2588,7 +2588,7 @@ void CudfGroupby::initialize() {
     }
 
     auto const& cudfConfig = CudfConfig::getInstance();
-    const auto maxBufferedRows = cudfConfig.batchSizeMaxThreshold.value_or(
+    const auto maxBufferedRows = cudfConfig.groupbyMaxPartitionRows.value_or(
         std::numeric_limits<int32_t>::max());
     VELOX_CHECK_GT(maxBufferedRows, 0);
     if (isFinalOrSingle) {

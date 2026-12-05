@@ -58,6 +58,8 @@ class AggregationTest : public OperatorTestBase {
     filesystems::registerLocalFileSystem();
     savedBatchSizeMaxThreshold_ =
         cudf_velox::CudfConfig::getInstance().batchSizeMaxThreshold;
+    savedGroupbyMaxPartitionRows_ =
+        cudf_velox::CudfConfig::getInstance().groupbyMaxPartitionRows;
     savedGroupbyMaxPartitionBytes_ =
         cudf_velox::CudfConfig::getInstance().groupbyMaxPartitionBytes;
     savedStreamingGroupbyEnabled_ =
@@ -71,6 +73,8 @@ class AggregationTest : public OperatorTestBase {
   void TearDown() override {
     cudf_velox::CudfConfig::getInstance().batchSizeMaxThreshold =
         savedBatchSizeMaxThreshold_;
+    cudf_velox::CudfConfig::getInstance().groupbyMaxPartitionRows =
+        savedGroupbyMaxPartitionRows_;
     cudf_velox::CudfConfig::getInstance().groupbyMaxPartitionBytes =
         savedGroupbyMaxPartitionBytes_;
     cudf_velox::CudfConfig::getInstance().streamingGroupbyEnabled =
@@ -265,8 +269,8 @@ class AggregationTest : public OperatorTestBase {
     assertQuery(builder.planNode(), "SELECT count(*) FROM tmp WHERE c0 > 0");
   }
 
-  void setBatchSizeMaxThreshold(std::optional<int32_t> maxRows) {
-    cudf_velox::CudfConfig::getInstance().batchSizeMaxThreshold = maxRows;
+  void setGroupbyMaxPartitionRows(std::optional<int32_t> maxRows) {
+    cudf_velox::CudfConfig::getInstance().groupbyMaxPartitionRows = maxRows;
   }
 
   // Returns the 'numKeys' smallest BIGINT keys from zero up that the buffered
@@ -327,6 +331,7 @@ class AggregationTest : public OperatorTestBase {
            DOUBLE(),
            VARCHAR()})};
   std::optional<int32_t> savedBatchSizeMaxThreshold_;
+  std::optional<int32_t> savedGroupbyMaxPartitionRows_;
   std::optional<uint64_t> savedGroupbyMaxPartitionBytes_;
   bool savedStreamingGroupbyEnabled_{false};
 };
@@ -1218,7 +1223,7 @@ TEST_F(AggregationTest, partialAggregationRowLimitFlushStats) {
   // keys of the first batch, and its own keys are flushed at the end of the
   // input. The memory limit keeps its default, so that only the row limit
   // flushes.
-  setBatchSizeMaxThreshold(100);
+  setGroupbyMaxPartitionRows(100);
   std::vector<RowVectorPtr> vectors;
   for (int64_t firstKey : {0, 60}) {
     vectors.push_back(makeRowVector({makeFlatVector<int64_t>(
@@ -1426,7 +1431,7 @@ TEST_F(AggregationTest, finalAggregationStreamingMultiKey) {
 }
 
 TEST_F(AggregationTest, finalAggregationPartitionedBufferedState) {
-  setBatchSizeMaxThreshold(4);
+  setGroupbyMaxPartitionRows(4);
   auto vectors = {
       makeRowVector(
           {makeFlatVector<int64_t>({0, 1}), makeFlatVector<int64_t>({1, 1})}),
@@ -1459,7 +1464,7 @@ TEST_F(AggregationTest, finalAggregationPartitionedBufferedState) {
 }
 
 TEST_F(AggregationTest, singleAggregationPartitionedBufferedState) {
-  setBatchSizeMaxThreshold(4);
+  setGroupbyMaxPartitionRows(4);
   auto vectors = {
       makeRowVector(
           {makeFlatVector<int64_t>({0, 1}), makeFlatVector<int64_t>({1, 1})}),
@@ -1489,8 +1494,58 @@ TEST_F(AggregationTest, singleAggregationPartitionedBufferedState) {
       2);
 }
 
+// The cap on the rows of a concatenated batch is not a limit on the state of
+// an aggregation: the state is neither split nor flushed at it.
+TEST_F(AggregationTest, batchSizeCapDoesNotLimitAggregationState) {
+  cudf_velox::CudfConfig::getInstance().batchSizeMaxThreshold = 4;
+  auto vectors = {
+      makeRowVector({makeFlatVector<int64_t>({0, 1})}),
+      makeRowVector({makeFlatVector<int64_t>({2, 3})}),
+      makeRowVector({makeFlatVector<int64_t>({4, 5})}),
+  };
+  createDuckDbTable(vectors);
+
+  struct {
+    std::vector<std::string> aggregates;
+    std::string duckDbSql;
+  } testSettings[] = {
+      {{}, "SELECT distinct c0 FROM tmp"},
+      {{"count(1)"}, "SELECT c0, count(1) FROM tmp GROUP BY 1"},
+  };
+  for (const auto& setting : testSettings) {
+    SCOPED_TRACE(setting.duckDbSql);
+    core::PlanNodeId partialAggId;
+    core::PlanNodeId finalAggId;
+    auto plan = PlanBuilder()
+                    .values(vectors)
+                    .partialAggregation({"c0"}, setting.aggregates)
+                    .capturePlanNodeId(partialAggId)
+                    .finalAggregation()
+                    .capturePlanNodeId(finalAggId)
+                    .planNode();
+    auto task = AssertQueryBuilder(duckDbQueryRunner_)
+                    .maxDrivers(1)
+                    .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, 2)
+                    .plan(plan)
+                    .assertResults(setting.duckDbSql);
+
+    // The six keys stay in one partition.
+    EXPECT_EQ(
+        streamingGroupbyStatSum(
+            task, finalAggId, cudf_velox::kGroupbyStatePartitionsStat),
+        1);
+    // The partial step sends its six keys downstream once, at the end of its
+    // input.
+    const auto stats =
+        PlanNodeStats::extract(task->taskStats(), partialAggId).customStats;
+    const auto& flushRowCount = stats.at("flushRowCount");
+    EXPECT_EQ(flushRowCount.count, 1);
+    EXPECT_EQ(flushRowCount.sum, 6);
+  }
+}
+
 TEST_F(AggregationTest, finalAggregationRecursivePartitioning) {
-  setBatchSizeMaxThreshold(3);
+  setGroupbyMaxPartitionRows(3);
   std::vector<RowVectorPtr> vectors;
   for (int64_t key = 0; key < 6; ++key) {
     vectors.push_back(makeRowVector(
@@ -1538,7 +1593,7 @@ TEST_F(AggregationTest, partitionedBufferedStateDeepSplits) {
   } cases[] = {{"c0", false}, {"c3", false}, {"c0", true}};
 
   for (const auto& setting : settings) {
-    setBatchSizeMaxThreshold(setting.maxRowsPerLeaf);
+    setGroupbyMaxPartitionRows(setting.maxRowsPerLeaf);
     std::vector<RowVectorPtr> vectors;
     for (int32_t batch = 0; batch < setting.numBatches; ++batch) {
       auto keyAt = [&](auto row) {
@@ -1688,7 +1743,7 @@ TEST_F(AggregationTest, partitionedBufferedStateByteLimit) {
 // batch was routed in allocated.
 TEST_F(AggregationTest, partitionedBufferedStateReleasesSkewedBatch) {
   constexpr int32_t kBatchRows = 1'200;
-  setBatchSizeMaxThreshold(1'000);
+  setGroupbyMaxPartitionRows(1'000);
   // The plan node id of the aggregation, which sets the seed of its hash.
   const core::PlanNodeId expectedAggregationId{"1"};
   const auto firstQuarter = keysInBuckets(expectedAggregationId, 0, 256, 600);
@@ -1763,7 +1818,7 @@ TEST_F(AggregationTest, partitionedDistinctDeepSplits) {
             "maxRowsPerLeaf {} batchSize {}",
             setting.maxRowsPerLeaf,
             setting.batchSize));
-    setBatchSizeMaxThreshold(setting.maxRowsPerLeaf);
+    setGroupbyMaxPartitionRows(setting.maxRowsPerLeaf);
     std::vector<RowVectorPtr> vectors;
     for (int32_t batch = 0; batch < setting.numBatches; ++batch) {
       vectors.push_back(makeRowVector({
@@ -1872,7 +1927,7 @@ TEST_F(AggregationTest, partitionedNestedKeysNotSupported) {
         };
 
         {
-          setBatchSizeMaxThreshold(std::nullopt);
+          setGroupbyMaxPartitionRows(std::nullopt);
           AssertQueryBuilder query(plan);
           configure(query).assertResults(
               distinct ? makeRowVector({distinctKeys})
@@ -1880,7 +1935,7 @@ TEST_F(AggregationTest, partitionedNestedKeysNotSupported) {
         }
 
         {
-          setBatchSizeMaxThreshold(16);
+          setGroupbyMaxPartitionRows(16);
           AssertQueryBuilder query(plan);
           VELOX_ASSERT_THROW(
               configure(query).copyResults(pool()),
@@ -1945,7 +2000,7 @@ TEST_F(AggregationTest, partitionedDistinctByteLimit) {
 // their keys.
 TEST_F(AggregationTest, partitionedDistinctReleasesSkewedBatches) {
   constexpr int32_t kBatchRows = 150;
-  setBatchSizeMaxThreshold(1'000);
+  setGroupbyMaxPartitionRows(1'000);
   // The plan node id of the aggregation, which sets the seed of its hash.
   const core::PlanNodeId expectedAggregationId{"1"};
   const auto firstQuarter = keysInBuckets(expectedAggregationId, 0, 256, 300);
@@ -2010,7 +2065,7 @@ TEST_F(AggregationTest, partitionedDistinctReleasesSkewedBatches) {
 }
 
 TEST_F(AggregationTest, companionAggregatesStayOnNonStreamingPathWithRowCap) {
-  setBatchSizeMaxThreshold(1);
+  setGroupbyMaxPartitionRows(1);
 
   std::vector<int64_t> keys0{1, 1, 1, 2, 1, 1, 2, 2};
   std::vector<int64_t> keys1{1, 2, 1, 2, 1, 2, 1, 2};

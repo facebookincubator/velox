@@ -944,12 +944,12 @@ TEST_F(CudfDecimalTest, streamingDecimalSumAndAvg) {
 TEST_F(CudfDecimalTest, partitionedDecimalSumAndAvg) {
   auto& config = CudfConfig::getInstance();
   const auto savedEnabled = config.streamingGroupbyEnabled;
-  const auto savedBatchSizeMaxThreshold = config.batchSizeMaxThreshold;
+  const auto savedMaxPartitionRows = config.groupbyMaxPartitionRows;
   config.streamingGroupbyEnabled = false;
-  config.batchSizeMaxThreshold = 4;
+  config.groupbyMaxPartitionRows = 4;
   SCOPE_EXIT {
     config.streamingGroupbyEnabled = savedEnabled;
-    config.batchSizeMaxThreshold = savedBatchSizeMaxThreshold;
+    config.groupbyMaxPartitionRows = savedMaxPartitionRows;
   };
 
   constexpr int32_t kNumKeys = 40;

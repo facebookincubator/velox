@@ -58,6 +58,8 @@ struct CudfConfig {
       "cudf.streaming_groupby_capacity_multiplier"};
   static constexpr const char* kCudfStreamingGroupbyMaxPartitionKeys{
       "cudf.streaming_groupby_max_partition_keys"};
+  static constexpr const char* kCudfGroupbyMaxPartitionRows{
+      "cudf.groupby_max_partition_rows"};
   static constexpr const char* kCudfGroupbyMaxPartitionBytes{
       "cudf.groupby_max_partition_bytes"};
   static constexpr const char* kCudfTimestampUnit{"cudf.timestamp_unit"};
@@ -187,6 +189,26 @@ struct CudfConfig {
   /// batch, so keep the number of tables in the tens. When not set, a table is
   /// split only when it reaches the most keys that libcudf can hold in one.
   std::optional<int32_t> streamingGroupbyMaxPartitionKeys;
+
+  /// Most rows in one table of the state that a grouped aggregation buffers
+  /// on the regular groupby path, and that a distinct buffers: a table of
+  /// merged groups, or a table of keys. A final or single step splits a hash
+  /// partition that would hold more rows into partitions for parts of its
+  /// keys, chosen by a hash of the keys. A partial or intermediate step sends
+  /// its table downstream.
+  ///
+  /// The limit is compared with the rows of the table plus the rows of the
+  /// batch that is added to it, before the two are merged. A final step and a
+  /// distinct add a batch as it arrives, so a limit near the size of a batch
+  /// splits or sends on a table that holds few groups. Once the state of a
+  /// final or single step has split, every batch is hash partitioned once.
+  ///
+  /// When not set, the limit is the most rows that one cuDF table holds. The
+  /// streaming path has its own limit, streamingGroupbyMaxPartitionKeys. An
+  /// aggregation that takes all of its input at once, because it has
+  /// companion aggregates or an aggregate whose state grows with every input
+  /// row, has no row limit.
+  std::optional<int32_t> groupbyMaxPartitionRows;
 
   /// Target size in bytes of one hash partition of the state that a final or
   /// single grouped aggregation buffers: one table of merged groups on the

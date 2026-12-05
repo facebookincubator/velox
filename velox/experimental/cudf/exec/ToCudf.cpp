@@ -505,6 +505,15 @@ void CudfConfig::initialize(
         value);
     streamingGroupbyMaxPartitionKeys = maxKeys.value();
   }
+  if (config.find(kCudfGroupbyMaxPartitionRows) != config.end()) {
+    const auto& value = config[kCudfGroupbyMaxPartitionRows];
+    const auto maxRows = folly::tryTo<int32_t>(value);
+    VELOX_USER_CHECK(
+        maxRows.hasValue() && maxRows.value() > 0,
+        "cuDF groupby partition row limit must be a positive integer: {}",
+        value);
+    groupbyMaxPartitionRows = maxRows.value();
+  }
   if (config.find(kCudfGroupbyMaxPartitionBytes) != config.end()) {
     const auto& value = config[kCudfGroupbyMaxPartitionBytes];
     const auto maxBytes = folly::tryTo<uint64_t>(value);
