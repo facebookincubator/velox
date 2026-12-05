@@ -181,13 +181,19 @@ class TrackedColumnLoader : public velox::dwio::common::ColumnLoader {
         rowSizeTracker_->update(localTypeWithId.id(), 0, resultSize);
         auto rowVector = vector->as<velox::RowVector>();
 
-        // Deal with schema evolution..
-        const auto childrenCount = std::min(
-            rowVector->childrenSize(),
-            static_cast<uint64_t>(localTypeWithId.size()));
-        for (auto i = 0; i < childrenCount; i++) {
+        // Projection can remove or reorder fields relative to the file schema.
+        const auto& fileRowType = localTypeWithId.type()->asRow();
+        const auto& rowType = rowVector->type()->asRow();
+        for (auto i = 0; i < rowVector->childrenSize(); ++i) {
+          const auto fileIndex =
+              fileRowType.getChildIdxIfExists(rowType.nameOf(i));
+          if (!fileIndex.has_value()) {
+            continue;
+          }
           updateRowSize(
-              *localTypeWithId.childAt(i), resultSize, rowVector->childAt(i));
+              *localTypeWithId.childAt(*fileIndex),
+              resultSize,
+              rowVector->childAt(i));
         }
         break;
       }

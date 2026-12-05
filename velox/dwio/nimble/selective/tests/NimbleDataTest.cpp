@@ -59,7 +59,8 @@ class NimbleDataTest : public ::testing::Test,
   Readers makeReaders(
       const RowVectorPtr& expected,
       const std::string& file,
-      const std::shared_ptr<common::ScanSpec>& scanSpec) {
+      const std::shared_ptr<common::ScanSpec>& scanSpec,
+      bool trackRowSize = false) {
     auto readFile = std::make_shared<InMemoryReadFile>(file);
     auto factory =
         dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE);
@@ -76,6 +77,7 @@ class NimbleDataTest : public ::testing::Test,
     dwio::common::RowReaderOptions rowOptions;
     rowOptions.setScanSpec(scanSpec);
     rowOptions.setRequestedType(type);
+    rowOptions.setTrackRowSize(trackRowSize);
     readers.rowReader = readers.reader->createRowReader(rowOptions);
     return readers;
   }
@@ -425,6 +427,53 @@ TEST_F(NimbleDataTest, lazyArrayField) {
   auto result = BaseVector::create(input->type(), 0, pool());
   ASSERT_EQ(readers.rowReader->next(50, result), 50);
   result->validate();
+}
+
+TEST_F(NimbleDataTest, lazyPrunedAndReorderedFields) {
+  constexpr vector_size_t kSize = 50;
+  const auto tenure = makeFlatIdentityVector<int64_t>(kSize);
+  const auto users = makeMapVector<int32_t, int64_t>(
+      kSize,
+      [](auto row) { return row % 5; },
+      [](auto i) { return i; },
+      [](auto i) { return i * 10; });
+  const auto input = makeRowVector({makeRowVector(
+      {"tenure", "unused", "users"},
+      {tenure, makeFlatIdentityVector<int32_t>(kSize), users},
+      nullEvery(3))});
+  const auto expected = makeRowVector({makeRowVector(
+      {"users", "added", "tenure"},
+      {users, makeConstant<int64_t>(std::nullopt, kSize), tenure},
+      nullEvery(3))});
+  const auto file = test::createNimbleFile(*rootPool(), input);
+
+  for (const bool trackRowSize : {false, true}) {
+    SCOPED_TRACE(trackRowSize);
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*expected->type());
+    scanSpec->childByName("c0")->childByName("added")->setConstantValue(
+        makeConstant<int64_t>(std::nullopt, 1));
+    auto readers = makeReaders(expected, file, scanSpec, trackRowSize);
+    auto result = BaseVector::create(expected->type(), 0, pool());
+    vector_size_t offset = 0;
+    while (offset < kSize) {
+      const auto estimatedRowSize = readers.rowReader->estimatedRowSize();
+      ASSERT_TRUE(estimatedRowSize.has_value());
+      EXPECT_GT(*estimatedRowSize, 0);
+      const auto numScanned = readers.rowReader->next(11, result);
+      ASSERT_GT(numScanned, 0);
+      ASSERT_EQ(numScanned, result->size());
+      result->validate();
+      for (vector_size_t i = 0; i < result->size(); ++i) {
+        ASSERT_TRUE(result->equalValueAt(expected.get(), i, offset + i))
+            << "Mismatch at row " << offset + i;
+      }
+      offset += result->size();
+    }
+    EXPECT_EQ(offset, kSize);
+    EXPECT_EQ(0, readers.rowReader->next(1, result));
+    EXPECT_FALSE(readers.rowReader->estimatedRowSize().has_value());
+  }
 }
 
 // Verify estimatedRowSize() returns a value and that the full read pipeline
