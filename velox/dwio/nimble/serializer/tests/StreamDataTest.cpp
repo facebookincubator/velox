@@ -245,9 +245,9 @@ std::string_view encodeSharedDictionarySegment(
 }
 
 // `values`, a segment of `numRows` int32 rows, under a Nullable encoding whose
-// rows are all non-null. Unlike a SharedDictionary encoding, a Nullable one
-// rebinds, rebuilding a child that does not rebind with its own options, so
-// it shows which alphabet a rebound encoding decodes against.
+// rows are all non-null. A Nullable encoding rebinds its SharedDictionary
+// child, which keeps the alphabet of its construction options, so it shows
+// which alphabet a rebound encoding decodes against.
 std::string_view wrapInNullable(
     facebook::nimble::Buffer& buffer,
     std::string_view values,
@@ -342,8 +342,8 @@ TEST_F(StreamDataTest, sharedDictionaryAlphabetOfAnotherTypeThrows) {
 TEST_F(
     StreamDataTest,
     sharedDictionaryAlphabetChangeRebuildsRebindableEncoding) {
-  // A Nullable encoding would rebind to the next segment and rebuild its
-  // SharedDictionary child with the alphabet it was built with; a new
+  // A Nullable encoding would rebind to the next segment and rebind its
+  // SharedDictionary child, which keeps the alphabet it was built with; a new
   // alphabet must rebuild the whole encoding instead.
   facebook::nimble::Buffer buffer{*pool_};
   const auto segment = wrapInNullable(

@@ -338,43 +338,93 @@ class SharedDictionaryEncodingRandomizedTest : public ::testing::Test {
 
     {
       SCOPED_TRACE("rebind");
-      // The same encoding reads another stream of the dictionary: the first
-      // half of the values, with the misses they have.
-      const auto half = values.size() / 2;
-      std::vector<uint32_t> halfIndices;
-      std::vector<char> halfInDictionary;
-      for (size_t i = 0, index = 0; i < half; ++i) {
-        const bool inDict = !hasMisses || inDictionary[i];
-        halfInDictionary.push_back(inDict);
-        if (inDict) {
-          halfIndices.push_back(indices[index]);
-        }
-        if (!hasMisses || inDictionary[i]) {
-          ++index;
+      // The same encoding reads another stream of the dictionary, with its
+      // own row count, misses and child encodings, and then the first again.
+      const uint32_t otherRowShape = draw(0, 9);
+      const uint32_t otherRowCount =
+          otherRowShape == 0 ? 0 : (otherRowShape == 1 ? 1 : draw(2, 3'000));
+      const uint32_t otherMissMode = draw(0, 2);
+      const double otherMissProbability = otherMissMode == 0
+          ? 0.0
+          : (otherMissMode == 1
+                 ? 1.0
+                 : std::uniform_real_distribution<double>{0, 1}(rng));
+      const bool otherRandomChildEncodings = draw(0, 1) == 0;
+      SCOPED_TRACE(
+          fmt::format(
+              "otherRows={}, otherMissProbability={}, "
+              "otherRandomChildEncodings={}",
+              otherRowCount,
+              otherMissProbability,
+              otherRandomChildEncodings));
+      std::vector<T> otherValues;
+      std::vector<uint32_t> otherIndices;
+      std::vector<char> otherInDictionary;
+      std::bernoulli_distribution otherMissDistribution{otherMissProbability};
+      for (uint32_t row = 0; row < otherRowCount; ++row) {
+        if (otherMissDistribution(rng)) {
+          otherValues.push_back(misses[draw(0, misses.size() - 1)]);
+          otherInDictionary.push_back(false);
+        } else {
+          const auto index = draw(0, entries.size() - 1);
+          otherValues.push_back(entries[index]);
+          otherIndices.push_back(index);
+          otherInDictionary.push_back(true);
         }
       }
-      if (halfIndices.size() == half) {
-        halfInDictionary.clear();
+      // Flags are passed only with misses.
+      if (otherIndices.size() == otherValues.size()) {
+        otherInDictionary.clear();
       }
-      const std::string rebound{SharedDictionaryEncoding<T>::encode(
-          fixedPolicy(),
+      std::unique_ptr<EncodingSelectionPolicy<T>> otherPolicy;
+      if (otherRandomChildEncodings) {
+        otherPolicy = velox::checkedPointerCast<EncodingSelectionPolicy<T>>(
+            testing::RandomEncodingSelectionPolicyFactory{seed + 1}
+                .createPolicy(TypeTraits<T>::dataType));
+      } else {
+        otherPolicy = fixedPolicy();
+      }
+      const std::string otherEncoded{SharedDictionaryEncoding<T>::encode(
+          std::move(otherPolicy),
           SharedDictionaryEncodingInput{
-              .indices = halfIndices,
+              .indices = otherIndices,
               .inDictionary =
                   std::span<const bool>{
-                      reinterpret_cast<const bool*>(halfInDictionary.data()),
-                      halfInDictionary.size()}},
-          std::span<const T>{values.data(), half},
+                      reinterpret_cast<const bool*>(otherInDictionary.data()),
+                      otherInDictionary.size()}},
+          otherValues,
           *buffer_)};
-      if (!sharedDictionary->rebind(rebound, stringBufferFactory())) {
-        sharedDictionary = createEncoding(rebound, options);
-      }
-      ASSERT_EQ(sharedDictionary->rowCount(), half);
-      Vector<T> output{pool_.get(), half};
-      sharedDictionary->materialize(half, output.data());
-      EXPECT_EQ(
-          std::vector<T>(output.begin(), output.end()),
-          std::vector<T>(values.begin(), values.begin() + half));
+
+      // Reads every row, then skips and reads random runs.
+      const auto expectValues = [&](const std::vector<T>& expectedValues) {
+        const auto numRows = static_cast<uint32_t>(expectedValues.size());
+        ASSERT_EQ(sharedDictionary->rowCount(), numRows);
+        Vector<T> output{pool_.get(), numRows};
+        sharedDictionary->materialize(numRows, output.data());
+        EXPECT_EQ(std::vector<T>(output.begin(), output.end()), expectedValues);
+        sharedDictionary->reset();
+        uint32_t row = 0;
+        while (row < numRows) {
+          const auto count = std::min(draw(1, 300), numRows - row);
+          if (draw(0, 1) == 0) {
+            sharedDictionary->skip(count);
+          } else {
+            sharedDictionary->materialize(count, output.data());
+            EXPECT_EQ(
+                std::vector<T>(output.begin(), output.begin() + count),
+                std::vector<T>(
+                    expectedValues.begin() + row,
+                    expectedValues.begin() + row + count));
+          }
+          row += count;
+        }
+      };
+      ASSERT_TRUE(
+          sharedDictionary->rebind(otherEncoded, stringBufferFactory()));
+      expectValues(otherValues);
+      ASSERT_TRUE(sharedDictionary->rebind(
+          sharedDictionaryEncoded, stringBufferFactory()));
+      expectValues(values);
     }
   }
 
