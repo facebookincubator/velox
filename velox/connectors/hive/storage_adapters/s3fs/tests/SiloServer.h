@@ -21,6 +21,11 @@
 #include "velox/connectors/hive/storage_adapters/test_common/ServerStartup.h"
 #include "velox/exec/tests/utils/Ports.h"
 
+#include <chrono>
+#include <ostream>
+#include <string>
+
+#include "boost/asio/ip/tcp.hpp"
 #include "boost/process.hpp"
 
 using namespace facebook::velox;
@@ -117,7 +122,27 @@ void SiloServer::start() {
   }
   facebook::velox::test::ServerStartup::wait(
       fmt::format("SiloServer on port {}", port_),
-      [this] { return facebook::velox::exec::test::Ports::isListening(port_); },
+      [this] {
+        boost::asio::basic_socket_iostream<
+            boost::asio::ip::tcp,
+            std::chrono::steady_clock,
+            boost::asio::wait_traits<std::chrono::steady_clock>>
+            stream;
+        stream.expires_after(std::chrono::seconds(1));
+        stream.connect("127.0.0.1", std::to_string(port_));
+        if (!stream) {
+          return false;
+        }
+        // Unlike /ready, /cluster waits for Silo's object layer to initialize.
+        stream << "HEAD /minio/health/cluster HTTP/1.1\r\n"
+               << "Host: " << connectionString_ << "\r\n"
+               << "Connection: close\r\n\r\n"
+               << std::flush;
+        std::string version;
+        unsigned status = 0;
+        return (stream >> version >> status) && version == "HTTP/1.1" &&
+            status == 200;
+      },
       [this] { return serverProcess_->running(); });
 }
 
