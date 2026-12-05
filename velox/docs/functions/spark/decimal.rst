@@ -255,6 +255,7 @@ Decimal Functions
 .. spark:function:: in(x: decimal(p, s), array(decimal(p, s))) -> boolean
 
     Returns true if ``x`` matches at least one of the elements of the array.
+    The array must be constant.
 
 .. spark:function:: unaryminus(x: decimal(p, s)) -> r: decimal(p, s)
 

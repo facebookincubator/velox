@@ -319,12 +319,16 @@ ExprPtr compileCall(
         resultType,
         folly::join(", ", inputTypes));
 
+    const auto constantInputs = getConstantInputs(inputs);
+    checkConstantArguments(
+        call->name(),
+        simpleFunctionEntry->signature(),
+        inputTypes,
+        constantInputs);
+
     vectorFunction =
         simpleFunctionEntry->createFunction()->createVectorFunction(
-            inputTypes,
-            getConstantInputs(inputs),
-            ctx.queryCtx->queryConfig(),
-            ctx.pool);
+            inputTypes, constantInputs, ctx.queryCtx->queryConfig(), ctx.pool);
     metadata = simpleFunctionEntry->metadata();
   } else {
     const auto& functionName = call->name();

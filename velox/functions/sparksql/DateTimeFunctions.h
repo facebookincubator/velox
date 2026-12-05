@@ -1118,7 +1118,6 @@ struct TimestampDiffFunction {
       const arg_type<Varchar>* unitString,
       const arg_type<Timestamp>* /*timestamp1*/,
       const arg_type<Timestamp>* /*timestamp2*/) {
-    VELOX_USER_CHECK_NOT_NULL(unitString);
     unit_ = fromDateTimeUnitString(
         *unitString, /*throwIfInvalid=*/true, /*allowMicro=*/true);
     sessionTimeZone_ = getTimeZoneFromConfig(config);
@@ -1154,7 +1153,6 @@ struct TimestampAddFunction {
       const arg_type<Varchar>* unitString,
       const TInput* /*value*/,
       const arg_type<TTimestamp>* /*timestamp*/) {
-    VELOX_USER_CHECK_NOT_NULL(unitString);
     std::string unitStr(*unitString);
     folly::toLowerAscii(unitStr);
     if (unitStr == "dayofyear") {

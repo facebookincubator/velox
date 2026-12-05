@@ -235,6 +235,18 @@ getVectorFunctionWithMetadata(
     const std::vector<VectorPtr>& constantInputs,
     const core::QueryConfig& config);
 
+/// Throws a user error if a call of function 'name' passes a non-constant value
+/// for an argument that 'signature' declares constant. 'inputTypes' and
+/// 'constantInputs' describe the call as in getVectorFunction. The last flag of
+/// a variadic signature applies to every argument it repeats. Lambda arguments
+/// are exempt: a lambda is fixed in the expression, but it is not a constant
+/// expression.
+void checkConstantArguments(
+    std::string_view name,
+    const FunctionSignature& signature,
+    const std::vector<TypePtr>& inputTypes,
+    const std::vector<VectorPtr>& constantInputs);
+
 /// Registers stateless VectorFunction. The same instance will be used for all
 /// expressions.
 /// 'defaultOwner' is recorded only when 'metadata' does not already name an

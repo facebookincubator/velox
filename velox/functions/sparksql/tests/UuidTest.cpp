@@ -58,7 +58,7 @@ TEST_F(UuidTest, nonConstantSeed) {
 
   VELOX_ASSERT_THROW(
       evaluateOnce<std::string>("uuid(c0)", std::optional<int64_t>(123)),
-      "seed argument must be constant");
+      "Argument must be constant: uuid, position 1");
 }
 
 } // namespace

@@ -159,8 +159,11 @@ struct InFunctionOuter {
 
 template <typename T>
 void registerInFn(const std::string& prefix) {
-  registerFunction<InFunctionOuter<T>::template Inner, bool, T, Array<T>>(
-      {prefix + "in"});
+  registerFunction<
+      InFunctionOuter<T>::template Inner,
+      bool,
+      T,
+      Constant<Array<T>>>({prefix + "in"});
 }
 
 } // namespace

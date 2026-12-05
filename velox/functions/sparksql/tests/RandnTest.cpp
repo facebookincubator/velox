@@ -37,8 +37,8 @@ class RandnTest : public SparkFunctionBaseTest {
 
   std::optional<double> randnWithNullSeed(int32_t partitionIndex = 0) {
     setSparkPartitionId(partitionIndex);
-    std::optional<int32_t> seed = std::nullopt;
-    return evaluateOnce<double>("randn(c0)", seed);
+    return evaluateOnce<double>(
+        "randn(cast(null as integer))", makeRowVector(ROW({}), 1));
   }
 
   VectorPtr randnWithBatchInput(int32_t seed, int32_t partitionIndex = 0) {
