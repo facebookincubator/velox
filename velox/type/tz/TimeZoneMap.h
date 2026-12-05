@@ -131,8 +131,10 @@ class TimeZone {
   /// `to_sys()` will throw `tzdb::ambiguous_local_time` and
   /// `tzdb::nonexistent_local_time` in these cases.
   ///
-  /// You can overwrite the behavior in ambiguous conversions by setting the
-  /// TChoose flag, but it will still throws in case of nonexistent conversions.
+  /// kEarliest and kLatest pick the earlier or later instant of an ambiguous
+  /// local time. They also move a nonexistent local time forward by the length
+  /// of the gap: 02:30 on a day the clocks jump from 02:00 to 03:00 converts as
+  /// 03:30.
   enum class TChoose {
     kFail = 0,
     kEarliest = 1,
@@ -149,16 +151,6 @@ class TimeZone {
   /// susceptible to the error above.
   seconds to_local(seconds timestamp) const;
   milliseconds to_local(milliseconds timestamp) const;
-
-  /// If a local time is nonexistent, i.e. refers to a time that exists in the
-  /// gap during a time zone conversion, this returns the time adjusted by
-  /// the difference between the two time zones, so that it lies in the later
-  /// time zone.
-  ///
-  /// If the local time exists then the same time is returned.
-  ///
-  /// An out-of-range timestamp is a user error (see validateRange()).
-  seconds correct_nonexistent_time(seconds timestamp) const;
 
   /// Same conversion as to_local(). An out-of-range timestamp is a user error
   /// (see validateRange()). Timestamp::toTimezone() is built on it.

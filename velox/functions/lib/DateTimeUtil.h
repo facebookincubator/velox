@@ -116,11 +116,11 @@ VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE Timestamp addToTimestamp(
     } else {
       result = Timestamp(
           timeZone
-              ->correct_nonexistent_time(
-                  std::chrono::seconds(resultTimestamp.getSeconds()))
+              ->to_sys(
+                  std::chrono::seconds(resultTimestamp.getSeconds()),
+                  tz::TimeZone::TChoose::kEarliest)
               .count(),
           resultTimestamp.getNanos());
-      result.toGMT(*timeZone);
     }
   } else {
     result = addToTimestamp(timestamp, unit, value);

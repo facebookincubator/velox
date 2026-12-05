@@ -257,40 +257,64 @@ TEST(TimeZoneMapTest, timePointBoundary) {
       "Timepoint is outside of supported timestamp seconds since epoch range:");
 }
 
-TEST(TimeZoneMapTest, correctNonexistentTime) {
+TEST(TimeZoneMapTest, toSysNonexistentOrAmbiguous) {
   using namespace date;
 
   const auto* tz = locateZone("America/Los_Angeles");
-  EXPECT_NE(tz, nullptr);
+  ASSERT_NE(tz, nullptr);
 
-  // 2021-03-14 02:30 doesn't exist in Los Angeles: clocks go from 02:00 to
-  // 03:00. It moves to 03:30. A time that exists is returned as is.
-  const auto gapStart =
+  // 2021-03-14 02:30 doesn't exist in Los Angeles: clocks go from 02:00 PST to
+  // 03:00 PDT. With either choice it moves forward by the gap, to 03:30 PDT.
+  const auto springForward =
       seconds(sys_days{year(2021) / 3 / 14}.time_since_epoch());
+  const auto gapTime = springForward + hours(2) + minutes(30);
+  const auto gapTimeUtc = springForward + hours(10) + minutes(30);
+  EXPECT_EQ(gapTimeUtc, tz->to_sys(gapTime, TimeZone::TChoose::kEarliest));
+  EXPECT_EQ(gapTimeUtc, tz->to_sys(gapTime, TimeZone::TChoose::kLatest));
   EXPECT_EQ(
-      gapStart + hours(3) + minutes(30),
-      tz->correct_nonexistent_time(gapStart + hours(2) + minutes(30)));
-  EXPECT_EQ(
-      gapStart + hours(4), tz->correct_nonexistent_time(gapStart + hours(4)));
+      milliseconds(gapTimeUtc) + milliseconds(5),
+      tz->to_sys(
+          milliseconds(gapTime) + milliseconds(5),
+          TimeZone::TChoose::kEarliest));
 
-  // Time points just outside the supported range throw.
+  // 2021-11-07 01:30 happens twice: first in PDT, then an hour later in PST.
+  const auto fallBack =
+      seconds(sys_days{year(2021) / 11 / 7}.time_since_epoch());
+  const auto ambiguousTime = fallBack + hours(1) + minutes(30);
+  EXPECT_EQ(
+      fallBack + hours(8) + minutes(30),
+      tz->to_sys(ambiguousTime, TimeZone::TChoose::kEarliest));
+  EXPECT_EQ(
+      fallBack + hours(9) + minutes(30),
+      tz->to_sys(ambiguousTime, TimeZone::TChoose::kLatest));
+
+  // A time that exists once converts the same way with either choice.
+  const auto uniqueTime = springForward + hours(4);
+  EXPECT_EQ(
+      springForward + hours(11),
+      tz->to_sys(uniqueTime, TimeZone::TChoose::kEarliest));
+  EXPECT_EQ(
+      springForward + hours(11),
+      tz->to_sys(uniqueTime, TimeZone::TChoose::kLatest));
+
+  // Time points outside the supported range throw.
   VELOX_ASSERT_THROW(
-      tz->correct_nonexistent_time(
-          seconds{std::numeric_limits<int64_t>::max() / 1000 + 1}),
+      tz->to_sys(
+          seconds{std::numeric_limits<int64_t>::max() / 1000 + 1},
+          TimeZone::TChoose::kEarliest),
       "Timepoint is outside of supported timestamp seconds since epoch range:");
   VELOX_ASSERT_THROW(
-      tz->correct_nonexistent_time(
-          seconds{std::numeric_limits<int64_t>::min() / 1000 - 1}),
+      tz->to_sys(
+          seconds{std::numeric_limits<int64_t>::min() / 1000 - 1},
+          TimeZone::TChoose::kEarliest),
       "Timepoint is outside of supported timestamp seconds since epoch range:");
-
-  // Time points past year INT32_MAX, in both directions, throw too.
   const seconds pastMaxYear{
       int64_t{std::numeric_limits<int32_t>::max()} * 366 * 86400};
   VELOX_ASSERT_THROW(
-      tz->correct_nonexistent_time(pastMaxYear),
+      tz->to_sys(pastMaxYear, TimeZone::TChoose::kEarliest),
       "Timepoint is outside of supported timestamp seconds since epoch range:");
   VELOX_ASSERT_THROW(
-      tz->correct_nonexistent_time(-pastMaxYear),
+      tz->to_sys(-pastMaxYear, TimeZone::TChoose::kEarliest),
       "Timepoint is outside of supported timestamp seconds since epoch range:");
 }
 
