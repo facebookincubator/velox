@@ -209,6 +209,10 @@ std::unique_ptr<TypedEncodingView<T>> createTypedEncodingView(
       if constexpr (
           isNumericType<physicalType>() &&
           (sizeof(physicalType) == 4 || sizeof(physicalType) == 8)) {
+        if (subintsplit::isDeltaStream(body)) {
+          return std::make_unique<SubIntSplitDeltaEncodingView<T>>(
+              data, pool, options);
+        }
         return std::make_unique<SubIntSplitEncodingView<T>>(
             data, pool, options);
       }

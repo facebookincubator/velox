@@ -62,9 +62,9 @@ bool EncodingView::rebind(
     return true;
   }
 
-  // rebindImpl() returns false only for a view that does not support
-  // rebinding, before it reads 'data', so restoring the fields leaves the view
-  // bound to its encoding.
+  // rebindImpl() returns false before it replaces anything that the view
+  // derived from its encoding, so restoring the fields leaves the view bound
+  // to its encoding.
   data_ = prevData;
   options_ = std::move(prevOptions);
   rowCount_ = prevRowCount;
