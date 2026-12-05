@@ -10814,7 +10814,7 @@ TEST_F(WriterTest, hybridFlatMapRoundtrip) {
       reader.schema()->asRow().childAt(0)->asHybridFlatMap();
   ASSERT_EQ(hybridMap.groupCount(), 2);
   EXPECT_THAT(
-      hybridMap.groupAt(0).groupKeys, testing::ElementsAre("3", "7", "10"));
+      hybridMap.groupAt(0).groupKeys, testing::ElementsAre("3", "10", "7"));
   EXPECT_THAT(
       hybridMap.defaultGroup().groupKeys,
       testing::ElementsAre("20", "5", "40", "1"));
