@@ -36,6 +36,11 @@ class ConcatWsCallToSpecialForm : public exec::FunctionCallToSpecialForm {
         .build();
   }
 
+  /// Returns the signature for a varchar separator followed by any number of
+  /// varchar values. Array arguments, which the form also accepts, are left
+  /// out.
+  const std::vector<exec::FunctionSignaturePtr>& signatures() const override;
+
   static constexpr const char* kConcatWs = "concat_ws";
 };
 } // namespace facebook::velox::functions::sparksql

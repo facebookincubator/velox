@@ -24,8 +24,10 @@ class SpecialFormSignatureGenerator {
  public:
   virtual ~SpecialFormSignatureGenerator() {}
 
-  /// Generates valid signatures for the specified special forms and append them
-  /// to the signature map.
+  /// Appends the signatures of the specified special forms to the signature
+  /// map. Takes them from FunctionCallToSpecialForm::signatures() when the
+  /// registered form reports any, else from the fallback table. Logs and skips
+  /// a form found in neither.
   /// @param specialForms Specifies a list of special form names delimited by
   /// comma.
   void appendSpecialForms(
@@ -75,23 +77,11 @@ class SpecialFormSignatureGenerator {
       const std::string& toType,
       std::vector<exec::FunctionSignaturePtr>& signatures) const;
 
-  // Returns the map of special form names to their signatures.
+  // Returns the fallback table: signatures keyed by form name, for special
+  // forms that report none.
   virtual const std::
       unordered_map<std::string, std::vector<exec::FunctionSignaturePtr>>&
       getSignatures() const;
-
-  // Returns the signatures for the 'and' special form.
-  virtual std::vector<exec::FunctionSignaturePtr> getSignaturesForAnd() const;
-
-  // Returns the signatures for the 'or' special form.
-  virtual std::vector<exec::FunctionSignaturePtr> getSignaturesForOr() const;
-
-  // Returns the signatures for the 'coalesce' special form.
-  virtual std::vector<exec::FunctionSignaturePtr> getSignaturesForCoalesce()
-      const;
-
-  // Returns the signatures for the 'if' special form.
-  virtual std::vector<exec::FunctionSignaturePtr> getSignaturesForIf() const;
 
   // Returns the signatures for the 'switch' special form.
   virtual std::vector<exec::FunctionSignaturePtr> getSignaturesForSwitch()

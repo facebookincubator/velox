@@ -27,6 +27,7 @@ add_executable(
   ArgumentTypeFuzzerTest.cpp
   DecimalArgTypesGeneratorTest.cpp
   ExpressionFuzzerUnitTest.cpp
+  SpecialFormSignatureGeneratorTest.cpp
 )
 
 target_link_libraries(
@@ -37,6 +38,7 @@ target_link_libraries(
   velox_core
   velox_expression
   velox_expression_fuzzer_test_utility
+  GTest::gmock
   GTest::gtest
   GTest::gtest_main
 )

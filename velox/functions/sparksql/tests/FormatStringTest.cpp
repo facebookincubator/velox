@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 
+#include "velox/functions/sparksql/FormatString.h"
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/expression/SpecialFormRegistry.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 namespace facebook::velox::functions::sparksql::test {
@@ -241,6 +243,18 @@ TEST_F(FormatStringTest, printfAlias) {
       "printf('id=%04d', c0)", makeRowVector({integers}));
   auto expected = makeFlatVector<StringView>({"id=0001", "id=0042"});
   velox::test::assertEqualVectors(expected, result);
+}
+
+TEST_F(FormatStringTest, signatures) {
+  for (const auto* name :
+       {FormatStringCallToSpecialForm::kFormatString,
+        FormatStringCallToSpecialForm::kPrintf}) {
+    SCOPED_TRACE(name);
+    const auto* form = exec::specialFormRegistry().getSpecialForm(name);
+    ASSERT_NE(form, nullptr);
+    EXPECT_EQ(
+        exec::toString(form->signatures()), "(varchar,any...) -> varchar");
+  }
 }
 
 TEST_F(FormatStringTest, tryHandlesRowLocalErrors) {

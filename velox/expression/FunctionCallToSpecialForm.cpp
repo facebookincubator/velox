@@ -20,6 +20,12 @@
 
 namespace facebook::velox::exec {
 
+const std::vector<FunctionSignaturePtr>&
+FunctionCallToSpecialForm::noSignatures() {
+  static const std::vector<FunctionSignaturePtr> kNoSignatures;
+  return kNoSignatures;
+}
+
 TypePtr resolveTypeForSpecialForm(
     const std::string& functionName,
     const std::vector<TypePtr>& argTypes) {

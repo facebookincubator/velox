@@ -170,6 +170,28 @@ TEST_F(FunctionCallToSpecialFormTest, tryCall) {
   ASSERT_EQ(typeid(*specialForm), typeid(const TryExpr&));
 }
 
+TEST_F(FunctionCallToSpecialFormTest, signatures) {
+  const std::vector<std::pair<std::string, std::string>> expectedSignatures{
+      {"and", "(boolean,boolean...) -> boolean"},
+      {"or", "(boolean,boolean...) -> boolean"},
+      {"coalesce", "(T,T...) -> T"},
+      {"if", "(boolean,T) -> T, (boolean,T,T) -> T"},
+      {"try", "(T) -> T"},
+      // No finite list of signatures covers these forms.
+      {"case", ""},
+      {"cast", ""},
+      {"row_constructor", ""},
+      {"switch", ""},
+      {"try_cast", ""},
+  };
+  for (const auto& [name, signatures] : expectedSignatures) {
+    SCOPED_TRACE(name);
+    const auto* form = specialFormRegistry().getSpecialForm(name);
+    ASSERT_NE(form, nullptr);
+    EXPECT_EQ(exec::toString(form->signatures()), signatures);
+  }
+}
+
 TEST_F(FunctionCallToSpecialFormTest, notASpecialForm) {
   ASSERT_FALSE(isFunctionCallToSpecialFormRegistered("not_a_special_form"));
 

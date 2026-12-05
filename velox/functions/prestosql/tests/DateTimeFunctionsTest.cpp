@@ -25,6 +25,7 @@
 #include "velox/core/Expressions.h"
 #include "velox/expression/ConstantExpr.h"
 #include "velox/expression/FunctionCallToSpecialForm.h"
+#include "velox/expression/SpecialFormRegistry.h"
 #include "velox/external/tzdb/zoned_time.h"
 #include "velox/functions/FunctionRegistry.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
@@ -260,6 +261,25 @@ TEST_F(DateTimeFunctionsTest, atTimezoneResultTypes) {
         resolveCallableSpecialForm(
             testCase.name, {testCase.valueType, VARCHAR()}),
         testCase.resultType);
+  }
+}
+
+TEST_F(DateTimeFunctionsTest, atTimezoneSignatures) {
+  const std::vector<std::pair<std::string, std::string>> expectedSignatures{
+      {"at_timezone",
+       "(timestamp,varchar) -> timestamp with time zone, "
+       "(timestamp with time zone,varchar) -> timestamp with time zone, "
+       "(time with time zone,varchar) -> time with time zone"},
+      {"session_at_timezone",
+       "(timestamp,varchar) -> timestamp, "
+       "(timestamp with time zone,varchar) -> timestamp, "
+       "(time with time zone,varchar) -> time with time zone"},
+  };
+  for (const auto& [name, signatures] : expectedSignatures) {
+    SCOPED_TRACE(name);
+    const auto* form = exec::specialFormRegistry().getSpecialForm(name);
+    ASSERT_NE(form, nullptr);
+    EXPECT_EQ(exec::toString(form->signatures()), signatures);
   }
 }
 

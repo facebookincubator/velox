@@ -163,4 +163,16 @@ ExprPtr AtLeastNNonNullsCallToSpecialForm::constructSpecialForm(
   return std::make_shared<AtLeastNNonNullsExpr>(
       type, trackCpuUsage, std::move(compiledChildren), n);
 }
+
+const std::vector<exec::FunctionSignaturePtr>&
+AtLeastNNonNullsCallToSpecialForm::signatures() const {
+  static const std::vector<exec::FunctionSignaturePtr> kSignatures{
+      exec::FunctionSignatureBuilder()
+          .constantArgumentType("integer")
+          .argumentType("any")
+          .variableArity("any")
+          .returnType("boolean")
+          .build()};
+  return kSignatures;
+}
 } // namespace facebook::velox::functions::sparksql

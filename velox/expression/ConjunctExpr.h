@@ -130,6 +130,9 @@ class ConjunctCallToSpecialForm : public FunctionCallToSpecialForm {
     return VectorFunctionMetadataBuilder().defaultNullBehavior(false).build();
   }
 
+  /// Returns the signature for one or more booleans, for both 'and' and 'or'.
+  const std::vector<FunctionSignaturePtr>& signatures() const override;
+
  private:
   const bool isAnd_;
 };

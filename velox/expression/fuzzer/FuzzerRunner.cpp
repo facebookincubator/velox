@@ -100,9 +100,10 @@ DEFINE_string(
 
 DEFINE_string(
     special_forms,
-    "and,or,cast,coalesce,if,switch,case",
+    "and,or,cast,coalesce,if,switch,case,at_timezone",
     "Comma-separated list of special forms to use in generated expression. "
-    "Supported special forms: and, or, coalesce, if, switch, case, cast.");
+    "Accepts any registered special form that reports its signatures, plus "
+    "the forms in the generator's fallback table.");
 
 DEFINE_int32(
     velox_fuzzer_max_level_of_nesting,

@@ -15,6 +15,8 @@
  */
 #include "velox/functions/prestosql/AtTimeZone.h"
 
+#include <folly/String.h>
+
 #include "velox/expression/ConstantExpr.h"
 #include "velox/expression/FunctionSignature.h"
 #include "velox/expression/SimpleFunctionAdapter.h"
@@ -52,6 +54,33 @@ TypePtr resolveResultType(
     return TIMESTAMP();
   }
   return TIMESTAMP_WITH_TIME_ZONE();
+}
+
+// Returns the lower-case name signatures use for 'type'.
+std::string signatureTypeName(const TypePtr& type) {
+  auto name = type->toString();
+  folly::toLowerAscii(name);
+  return name;
+}
+
+// Returns one signature per value type, with the result type of the mode.
+std::vector<exec::FunctionSignaturePtr> makeSignatures(
+    bool ignoreTimeZoneLabel) {
+  const std::vector<TypePtr> valueTypes{
+      TIMESTAMP(), TIMESTAMP_WITH_TIME_ZONE(), TIME_WITH_TIME_ZONE()};
+  std::vector<exec::FunctionSignaturePtr> signatures;
+  signatures.reserve(valueTypes.size());
+  for (const auto& valueType : valueTypes) {
+    const auto resultType =
+        resolveResultType({valueType, VARCHAR()}, ignoreTimeZoneLabel);
+    signatures.push_back(
+        exec::FunctionSignatureBuilder()
+            .argumentType(signatureTypeName(valueType))
+            .argumentType("varchar")
+            .returnType(signatureTypeName(resultType))
+            .build());
+  }
+  return signatures;
 }
 
 // Creates the factory of the simple function that registerFunction would
@@ -112,7 +141,8 @@ AtTimeZoneCallToSpecialForm::AtTimeZoneCallToSpecialForm(
     std::string_view owner)
     : name_{std::move(name)},
       ignoreTimeZoneLabel_{ignoreTimeZoneLabel},
-      owner_{owner} {}
+      owner_{owner},
+      signatures_{makeSignatures(ignoreTimeZoneLabel)} {}
 
 TypePtr AtTimeZoneCallToSpecialForm::resolveType(
     const std::vector<TypePtr>& argTypes) {
@@ -186,6 +216,11 @@ exec::VectorFunctionMetadata AtTimeZoneCallToSpecialForm::metadata() const {
       .defaultNullBehavior(true)
       .owner(owner_)
       .build();
+}
+
+const std::vector<exec::FunctionSignaturePtr>&
+AtTimeZoneCallToSpecialForm::signatures() const {
+  return signatures_;
 }
 
 } // namespace facebook::velox::functions::prestosql

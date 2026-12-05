@@ -188,4 +188,15 @@ ExprPtr TryCallToSpecialForm::constructSpecialForm(
       compiledChildren.size());
   return std::make_shared<TryExpr>(type, std::move(compiledChildren[0]));
 }
+
+const std::vector<FunctionSignaturePtr>& TryCallToSpecialForm::signatures()
+    const {
+  static const std::vector<FunctionSignaturePtr> kSignatures{
+      FunctionSignatureBuilder()
+          .typeVariable("T")
+          .argumentType("T")
+          .returnType("T")
+          .build()};
+  return kSignatures;
+}
 } // namespace facebook::velox::exec

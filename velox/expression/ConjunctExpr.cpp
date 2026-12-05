@@ -460,4 +460,15 @@ ExprPtr ConjunctCallToSpecialForm::constructSpecialForm(
       isAnd_,
       inputsSupportFlatNoNullsFastPath);
 }
+
+const std::vector<FunctionSignaturePtr>& ConjunctCallToSpecialForm::signatures()
+    const {
+  static const std::vector<FunctionSignaturePtr> kSignatures{
+      FunctionSignatureBuilder()
+          .argumentType("boolean")
+          .variableArity("boolean")
+          .returnType("boolean")
+          .build()};
+  return kSignatures;
+}
 } // namespace facebook::velox::exec

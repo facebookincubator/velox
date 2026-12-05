@@ -56,6 +56,10 @@ class FormatStringCallToSpecialForm : public exec::FunctionCallToSpecialForm {
         .build();
   }
 
+  /// Returns the signature for a varchar format followed by any number of
+  /// values of any type.
+  const std::vector<exec::FunctionSignaturePtr>& signatures() const override;
+
   /// Canonical Spark function name.
   static constexpr const char* kFormatString = "format_string";
 

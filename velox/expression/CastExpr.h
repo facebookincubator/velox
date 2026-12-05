@@ -454,6 +454,11 @@ class CastCallToSpecialForm : public FunctionCallToSpecialForm {
   VectorFunctionMetadata metadata() const override {
     return VectorFunctionMetadata{};
   }
+
+  /// The result type is the cast target.
+  const std::vector<FunctionSignaturePtr>& signatures() const override {
+    return noSignatures();
+  }
 };
 
 class TryCastCallToSpecialForm : public FunctionCallToSpecialForm {
@@ -468,6 +473,11 @@ class TryCastCallToSpecialForm : public FunctionCallToSpecialForm {
 
   VectorFunctionMetadata metadata() const override {
     return VectorFunctionMetadata{};
+  }
+
+  /// The result type is the cast target.
+  const std::vector<FunctionSignaturePtr>& signatures() const override {
+    return noSignatures();
   }
 };
 } // namespace facebook::velox::exec
