@@ -20,6 +20,7 @@
 #include <arrow/testing/gtest_util.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <functional>
 
 #include "velox/common/base/Nulls.h"
 #include "velox/common/base/tests/GTestUtils.h"
@@ -61,8 +62,97 @@ class ArrowBridgeImportTest : public testing::TestWithParam<bool>,
                       : importFromArrowAsOwner(arrowSchema, arrowArray, pool);
   }
 
+  VectorPtr importFromArrow(
+      ArrowSchema& arrowSchema,
+      ArrowArray& arrowArray,
+      const SelectivityVector& rows,
+      memory::MemoryPool* pool) {
+    return isViewer()
+        ? importFromArrowAsViewer(arrowSchema, arrowArray, rows, pool)
+        : importFromArrowAsOwner(arrowSchema, arrowArray, rows, pool);
+  }
+
   bool isViewer() const {
     return GetParam();
+  }
+
+  // Checks that importing selected rows gives the values of importing all rows
+  // at the selected rows, in a vector that can be copied whole. 'makeArrow'
+  // fills a schema and an array of 'size' rows, once per import. Selects no
+  // rows, all rows, every other row, and the last row.
+  void testImportSelected(
+      vector_size_t size,
+      const std::function<void(ArrowSchema&, ArrowArray&)>& makeArrow) {
+    SelectivityVector noRows(size, false);
+    SelectivityVector allRows(size);
+    SelectivityVector everyOtherRow(size, false);
+    for (vector_size_t i = 0; i < size; i += 2) {
+      everyOtherRow.setValid(i, true);
+    }
+    everyOtherRow.updateBounds();
+    SelectivityVector lastRow(size, false);
+    lastRow.setValid(size - 1, true);
+    lastRow.updateBounds();
+
+    for (const auto* rows : {&noRows, &allRows, &everyOtherRow, &lastRow}) {
+      SCOPED_TRACE(*rows);
+      ArrowSchema schema;
+      ArrowArray array;
+      makeArrow(schema, array);
+      ArrowSchema selectedSchema;
+      ArrowArray selectedArray;
+      makeArrow(selectedSchema, selectedArray);
+
+      auto all = importFromArrow(schema, array, pool());
+      auto selected =
+          importFromArrow(selectedSchema, selectedArray, *rows, pool());
+      ASSERT_EQ(selected->size(), size);
+      assertEqualVectors(all, selected, *rows);
+      assertCopyableVector(selected);
+
+      if (isViewer()) {
+        schema.release(&schema);
+        array.release(&array);
+        selectedSchema.release(&selectedSchema);
+        selectedArray.release(&selectedArray);
+      }
+    }
+  }
+
+  // Calls testImportSelected() with 'vector' exported with 'options'.
+  void testImportSelected(
+      const VectorPtr& vector,
+      const ArrowOptions& options = ArrowOptions{}) {
+    testImportSelected(
+        vector->size(), [&](ArrowSchema& schema, ArrowArray& array) {
+          velox::exportToArrow(vector, schema, options);
+          velox::exportToArrow(vector, array, pool(), options);
+        });
+  }
+
+  // Calls testImportSelected() with 'values' in an Arrow array of 'format'.
+  // Without a null value, the array has a null count of zero, so it is
+  // imported without nulls.
+  template <typename T>
+  void testImportSelected(
+      const char* format,
+      const std::vector<std::optional<T>>& values) {
+    ArrowContextHolder holder;
+    ArrowArray filled = fillArrowArray(values, holder);
+    testImportSelected(
+        values.size(), [&](ArrowSchema& schema, ArrowArray& array) {
+          schema = makeArrowSchema(format);
+          array = filled;
+        });
+  }
+
+  // Calls testImportSelected() with 'array' exported by Arrow.
+  void testImportSelected(const arrow::Array& array) {
+    testImportSelected(
+        array.length(), [&](ArrowSchema& schema, ArrowArray& data) {
+          ASSERT_OK(arrow::ExportType(*array.type(), &schema));
+          ASSERT_OK(arrow::ExportArray(array, &data));
+        });
   }
 
   ArrowSchema makeArrowSchema(const char* format) {
@@ -1362,6 +1452,255 @@ TEST_P(ArrowBridgeImportTest, releaseAfterFailedChildImport) {
     EXPECT_THAT(numSchemaReleases, testing::ElementsAre(1, 1, 1));
     EXPECT_THAT(numArrayReleases, testing::ElementsAre(1, 1, 1));
   }
+}
+
+TEST_P(ArrowBridgeImportTest, importSelectedScalars) {
+  testImportSelected(makeNullableFlatVector<int64_t>({1, std::nullopt, 3, 4}));
+
+  {
+    ArrowArray filled = makeArrowArray(nullptr, 0, 4, 4);
+    testImportSelected(4, [&](ArrowSchema& schema, ArrowArray& array) {
+      schema = makeArrowSchema("n");
+      array = filled;
+    });
+  }
+
+  // Timestamps and times are converted by separate loops for arrays with and
+  // without nulls.
+  const auto timestampsWithNulls = makeNullableFlatVector<Timestamp>(
+      {Timestamp(1, 0), std::nullopt, Timestamp(-1, 0), Timestamp(100, 0)});
+  const auto timestamps = makeFlatVector<Timestamp>(
+      {Timestamp(1, 0), Timestamp(2, 0), Timestamp(-1, 0), Timestamp(100, 0)});
+  for (const auto unit :
+       {TimestampUnit::kSecond,
+        TimestampUnit::kMilli,
+        TimestampUnit::kMicro,
+        TimestampUnit::kNano}) {
+    ArrowOptions options;
+    options.timestampUnit = unit;
+    testImportSelected(timestampsWithNulls, options);
+    testImportSelected(timestamps, options);
+  }
+
+  for (const auto* format : {"tts", "ttm"}) {
+    testImportSelected<int32_t>(format, {1, std::nullopt, 86'399, 0});
+    testImportSelected<int32_t>(format, {1, 2, 86'399, 0});
+  }
+  for (const auto* format : {"ttu", "ttn"}) {
+    testImportSelected<int64_t>(
+        format, {1'000'000, std::nullopt, 86'399'000'000, 0});
+    testImportSelected<int64_t>(format, {1'000'000, 2, 86'399'000'000, 0});
+  }
+
+  // Short decimals exported as 128-bit and as 64-bit decimals.
+  const auto shortDecimals = makeNullableFlatVector<int64_t>(
+      {123, std::nullopt, -456, 7}, DECIMAL(10, 2));
+  testImportSelected(shortDecimals);
+  ArrowOptions decimalWidthOptions;
+  decimalWidthOptions.useDecimalTypeWidth = true;
+  testImportSelected(shortDecimals, decimalWidthOptions);
+
+  testImportSelected<int32_t>("d:9,2,32", {12'345, std::nullopt, -12'345, 0});
+  testImportSelected<int32_t>("d:9,2,32", {12'345, 1, -12'345, 0});
+
+  testImportSelected(
+      makeNullableFlatVector<int128_t>(
+          {HugeInt::build(1, 0), std::nullopt, -1, 0}, DECIMAL(38, 2)));
+
+  {
+    // Long decimals that are not 16-byte aligned are copied.
+    alignas(16) int64_t storage[2 * 3 + 1] = {};
+    const int128_t values[] = {HugeInt::build(1, 0), -1, 7};
+    std::memcpy(storage + 1, values, sizeof(values));
+    const void* buffers[] = {nullptr, storage + 1};
+    ArrowArray filled = makeArrowArray(buffers, 2, 3, 0);
+    testImportSelected(3, [&](ArrowSchema& schema, ArrowArray& array) {
+      schema = makeArrowSchema("d:38,2");
+      array = filled;
+    });
+  }
+}
+
+TEST_P(ArrowBridgeImportTest, importSelectedStrings) {
+  const auto strings = makeNullableFlatVector<std::string>(
+      {"short",
+       std::nullopt,
+       "a string longer than inline",
+       "",
+       "another string longer than inline"});
+  for (const auto layout :
+       {ArrowOptions::VarTypeLayout::kDefault,
+        ArrowOptions::VarTypeLayout::kStringView,
+        ArrowOptions::VarTypeLayout::kLarge}) {
+    ArrowOptions options;
+    options.varTypeLayout = layout;
+    testImportSelected(strings, options);
+  }
+
+  for (const int32_t width : {4, 16}) {
+    arrow::FixedSizeBinaryBuilder builder(arrow::fixed_size_binary(width));
+    ASSERT_OK(builder.Append(std::string(width, 'a')));
+    ASSERT_OK(builder.AppendNull());
+    ASSERT_OK(builder.Append(std::string(width, 'b')));
+    std::shared_ptr<arrow::Array> array;
+    ASSERT_OK(builder.Finish(&array));
+    testImportSelected(*array);
+  }
+}
+
+TEST_P(ArrowBridgeImportTest, importSelectedNested) {
+  testImportSelected(makeRowVector(
+      {makeNullableFlatVector<int64_t>({1, 2, std::nullopt, 4}),
+       makeNullableFlatVector<std::string>(
+           {"a", std::nullopt, "a string longer than inline", "d"})},
+      nullEvery(3)));
+
+  testImportSelected(
+      makeArrayVectorFromJson<int64_t>({"[1, 2]", "null", "[]", "[3, null]"}));
+
+  testImportSelected(
+      makeMapVectorFromJson<int64_t, int64_t>(
+          {"{1: 10, 2: 20}", "null", "{}", "{3: null}"}));
+}
+
+TEST_P(ArrowBridgeImportTest, importSelectedEncodings) {
+  testImportSelected(
+      BaseVector::wrapInDictionary(
+          makeNulls(4, nullEvery(2)),
+          makeIndices({2, 0, 1, 2}),
+          4,
+          makeNullableFlatVector<std::string>(
+              {"a", std::nullopt, "a string longer than inline"})));
+
+  auto pool = arrow::default_memory_pool();
+  for (const int numRuns : {1, 3}) {
+    arrow::RunEndEncodedBuilder builder(
+        pool,
+        std::make_shared<arrow::Int32Builder>(pool),
+        std::make_shared<arrow::Int32Builder>(pool),
+        run_end_encoded(arrow::int32(), arrow::int32()));
+    ASSERT_OK(builder.AppendScalar(*arrow::MakeScalar<int32_t>(123), 5));
+    if (numRuns == 3) {
+      ASSERT_OK(builder.AppendNulls(2));
+      ASSERT_OK(builder.AppendScalar(*arrow::MakeScalar<int32_t>(50), 3));
+    }
+    ASSERT_OK_AND_ASSIGN(auto array, builder.Finish());
+    testImportSelected(*array);
+  }
+}
+
+TEST_P(ArrowBridgeImportTest, importSelectedWithoutCopy) {
+  const auto vector = makeFlatVector<int64_t>({1, 2, 3, 4});
+  ArrowSchema schema;
+  ArrowArray array;
+  velox::exportToArrow(vector, schema, ArrowOptions{});
+  velox::exportToArrow(vector, array, pool(), ArrowOptions{});
+  const auto* arrowValues = array.buffers[1];
+  SelectivityVector rows(4, false);
+  rows.setValid(1, true);
+  rows.updateBounds();
+
+  auto selected = importFromArrow(schema, array, rows, pool());
+
+  // Bigints are imported without a copy, so every row references the Arrow
+  // values.
+  ASSERT_EQ(selected->encoding(), VectorEncoding::Simple::FLAT);
+  EXPECT_EQ(selected->asFlatVector<int64_t>()->rawValues(), arrowValues);
+  assertEqualVectors(vector, selected);
+
+  if (isViewer()) {
+    schema.release(&schema);
+    array.release(&array);
+  }
+}
+
+TEST_P(ArrowBridgeImportTest, importSelectedZeroesUnselectedRows) {
+  const auto vector = makeRowVector(
+      {makeFlatVector<std::string>(
+           {"a string longer than inline",
+            "b",
+            "another string longer than inline",
+            "d"}),
+       makeArrayVectorFromJson<int64_t>({"[1]", "[2, 3]", "[4]", "[5, 6]"})});
+  ArrowSchema schema;
+  ArrowArray array;
+  velox::exportToArrow(vector, schema, ArrowOptions{});
+  velox::exportToArrow(vector, array, pool(), ArrowOptions{});
+  // Selects rows 0 and 2 of 3, so row 3 is past the end of the selection.
+  SelectivityVector rows(3, false);
+  rows.setValid(0, true);
+  rows.setValid(2, true);
+  rows.updateBounds();
+
+  auto selected = importFromArrow(schema, array, rows, pool());
+
+  ASSERT_EQ(selected->size(), 4);
+  assertEqualVectors(vector, selected, rows);
+  const auto* strings =
+      selected->as<RowVector>()->childAt(0)->asFlatVector<StringView>();
+  for (const vector_size_t row : {1, 3}) {
+    SCOPED_TRACE(row);
+    EXPECT_EQ(strings->valueAt(row).size(), 0);
+  }
+
+  if (isViewer()) {
+    schema.release(&schema);
+    array.release(&array);
+  }
+}
+
+TEST_P(ArrowBridgeImportTest, importSelectedStructWithLongerChild) {
+  // Slicing a struct keeps its children whole, so a child can be longer than
+  // the struct.
+  arrow::StringBuilder builder;
+  for (const auto* value : {"a", "b", "c", "d", "e", "f"}) {
+    ASSERT_OK(builder.Append(value));
+  }
+  ASSERT_OK_AND_ASSIGN(auto child, builder.Finish());
+  ASSERT_OK_AND_ASSIGN(
+      auto structArray,
+      arrow::StructArray::Make({child}, std::vector<std::string>{"s"}));
+  const auto sliced = structArray->Slice(0, 4);
+  ArrowSchema schema;
+  ArrowArray array;
+  ASSERT_OK(arrow::ExportType(*sliced->type(), &schema));
+  ASSERT_OK(arrow::ExportArray(*sliced, &array));
+  ASSERT_EQ(array.length, 4);
+  ASSERT_EQ(array.children[0]->length, 6);
+
+  auto selected = importFromArrow(schema, array, SelectivityVector(4), pool());
+
+  // Selecting every row of the struct imports every row of the child, as
+  // without a selection.
+  assertEqualVectors(
+      makeFlatVector<std::string>({"a", "b", "c", "d", "e", "f"}),
+      selected->as<RowVector>()->childAt(0));
+
+  if (isViewer()) {
+    schema.release(&schema);
+    array.release(&array);
+  }
+}
+
+TEST_P(ArrowBridgeImportTest, importSelectedRowsBeyondArray) {
+  const int64_t values[] = {1, 2, 3, 4};
+  const void* buffers[] = {nullptr, values};
+  int numSchemaReleases{0};
+  int numArrayReleases{0};
+  ArrowSchema arrowSchema = makeArrowSchema("l");
+  arrowSchema.release = countSchemaRelease;
+  arrowSchema.private_data = &numSchemaReleases;
+  ArrowArray arrowArray = makeArrowArray(buffers, 2, 4, 0);
+  arrowArray.release = countArrayRelease;
+  arrowArray.private_data = &numArrayReleases;
+
+  VELOX_ASSERT_THROW(
+      importFromArrow(arrowSchema, arrowArray, SelectivityVector(5), pool()),
+      "Selected rows must be within the Arrow array.");
+
+  // The owner releases its inputs, as on any failed import.
+  EXPECT_EQ(numSchemaReleases, isViewer() ? 0 : 1);
+  EXPECT_EQ(numArrayReleases, isViewer() ? 0 : 1);
 }
 
 VELOX_INSTANTIATE_TEST_SUITE_P(

@@ -32,6 +32,16 @@ target_link_libraries(
   Folly::follybenchmark
 )
 
+add_executable(velox_vector_arrow_import_benchmark ArrowImportBenchmark.cpp)
+
+target_link_libraries(
+  velox_vector_arrow_import_benchmark
+  velox_arrow_bridge
+  velox_vector_test_lib
+  Folly::folly
+  Folly::follybenchmark
+)
+
 add_executable(copy_benchmark CopyBenchmark.cpp)
 
 target_link_libraries(copy_benchmark velox_vector_test_lib Folly::folly Folly::follybenchmark)
