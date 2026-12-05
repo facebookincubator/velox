@@ -1,0 +1,40 @@
+# Copyright (c) Facebook, Inc. and its affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# These runtime flags use Folly/GFlags.h, not a separate gflags variant.
+diff --git a/thrift/lib/cpp/CMakeLists.txt b/thrift/lib/cpp/CMakeLists.txt
+--- a/thrift/lib/cpp/CMakeLists.txt
++++ b/thrift/lib/cpp/CMakeLists.txt
+@@ -25,8 +25,7 @@
+   concurrency/InitThreadFactory.cpp concurrency/PosixThreadFactory.cpp
+   concurrency/ThreadManager.cpp)
+ thrift_configure_target(thrift_concurrency PUBLIC)
+-target_link_libraries(thrift_concurrency PUBLIC Folly::folly ${thrift_gflags}
+-                                                glog::glog)
++target_link_libraries(thrift_concurrency PUBLIC Folly::folly glog::glog)
+ target_link_libraries(thrift_concurrency PRIVATE Boost::headers)
+ 
+ add_library(thrift_runtime ../cpp2/runtime/Init.cpp)
+diff --git a/thrift/lib/cpp2/CMakeLists.txt b/thrift/lib/cpp2/CMakeLists.txt
+--- a/thrift/lib/cpp2/CMakeLists.txt
++++ b/thrift/lib/cpp2/CMakeLists.txt
+@@ -127,7 +127,6 @@
+ add_dependencies(thrift_frozen thrift_metadata)
+ target_link_libraries(
+-  thrift_frozen PUBLIC Folly::folly thrift_metadata thrift_protocol glog::glog
+-                       ${thrift_gflags})
++  thrift_frozen PUBLIC Folly::folly thrift_metadata thrift_protocol glog::glog)
+ 
+ add_library(thrift_type_rep)
+ thrift_generate(thrift_type_rep ../thrift/id.thrift LANGUAGE cpp2

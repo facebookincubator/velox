@@ -28,6 +28,7 @@ target_link_libraries(
     velox_abfs
     velox_exec_test_lib
     velox_hive_storage_adapters_server_startup
+    Boost::filesystem
     GTest::gtest
     GTest::gtest_main
 )

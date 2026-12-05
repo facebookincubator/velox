@@ -26,6 +26,7 @@ target_link_libraries(
   velox_hive_connector
   velox_dwio_common_exception
   velox_exec
+  Boost::filesystem
   GTest::gtest
   GTest::gtest_main
   GTest::gmock
@@ -65,6 +66,7 @@ target_link_libraries(
   velox_exec_test_lib
   velox_hive_storage_adapters_server_startup
   velox_exec
+  Boost::filesystem
   GTest::gtest
   GTest::gtest_main
   GTest::gmock

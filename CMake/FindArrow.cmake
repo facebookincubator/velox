@@ -28,6 +28,20 @@ find_package_handle_standard_args(
 
 # Only add the libraries once.
 if(Arrow_FOUND AND NOT TARGET arrow)
+  # install_arrow enables these codecs in the static archive.
+  if(NOT TARGET lz4::lz4)
+    find_package(lz4 MODULE REQUIRED)
+  endif()
+  if(NOT TARGET Snappy::snappy)
+    find_package(Snappy REQUIRED)
+  endif()
+  if(NOT TARGET ZLIB::ZLIB)
+    find_package(ZLIB REQUIRED)
+  endif()
+  if(NOT TARGET zstd::zstd)
+    find_package(zstd MODULE REQUIRED)
+  endif()
+
   add_library(arrow STATIC IMPORTED GLOBAL)
   add_library(arrow_testing STATIC IMPORTED GLOBAL)
 
@@ -70,4 +84,7 @@ if(Arrow_FOUND AND NOT TARGET arrow)
     arrow_testing
     PROPERTIES IMPORTED_LOCATION ${ARROW_TESTING_LIB} INTERFACE_LINK_LIBRARIES ${ARROW_LIB}
   )
+  foreach(arrow_target arrow arrow_testing)
+    target_link_libraries(${arrow_target} INTERFACE lz4::lz4 Snappy::snappy ZLIB::ZLIB zstd::zstd)
+  endforeach()
 endif()
