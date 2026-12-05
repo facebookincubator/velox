@@ -595,6 +595,13 @@ TEST(SubIntSplitEncodingTests, rejectsMalformedStreamHeader) {
         malformed,
         "SubIntSplit section payload sizes do not match the stream.");
   }
+  {
+    std::string malformed{encoded};
+    malformed.push_back('\0');
+    expectMalformed(
+        malformed,
+        "SubIntSplit section payload sizes do not match the stream.");
+  }
 }
 
 TEST(SubIntSplitEncodingTests, largeDecodeChunkSizePreservesCorrectness) {

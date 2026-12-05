@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -60,15 +61,15 @@ class SectionTable {
     return decodeChunkSize_;
   }
 
-  /// Parses `numSections` section headers at `pos` and builds a nested encoding
-  /// for each.
+  /// Builds a nested encoding for each of `headers`, whose payloads follow each
+  /// other in `data`.
   ///
   /// Separate from the constructor because the owning encoding only knows where
-  /// the section headers start once its base class has parsed the common
+  /// the section payloads start once its base class has parsed the common
   /// Encoding prefix, by which point the table already needs its memory pool.
   void load(
       std::string_view data,
-      uint8_t numSections,
+      std::span<const SectionHeader> headers,
       const std::function<void*(uint32_t)>& stringBufferFactory,
       const Encoding::Options& options);
 
@@ -148,40 +149,12 @@ class SectionTable {
 template <typename PhysicalType>
 void SectionTable<PhysicalType>::load(
     std::string_view data,
-    uint8_t numSections,
+    std::span<const SectionHeader> headers,
     const std::function<void*(uint32_t)>& stringBufferFactory,
     const Encoding::Options& options) {
-  const uint32_t sectionHeaderBytes =
-      static_cast<uint32_t>(numSections) * kSectionHeaderSize;
-  NIMBLE_CHECK_FILE(
-      data.size() >= sectionHeaderBytes,
-      "SubIntSplit section headers are truncated.");
-
   const char* pos = data.data();
-  std::vector<SectionHeader> headers;
-  headers.reserve(numSections);
-  uint32_t expectedBitStart{0};
-  uint64_t totalEncodedSize{0};
-  for (uint8_t i = 0; i < numSections; ++i) {
-    headers.push_back(readSectionHeader(pos));
-    const auto& header = headers.back();
-    NIMBLE_CHECK_FILE(
-        header.range.bitStart == expectedBitStart &&
-            header.range.bitEnd >= header.range.bitStart &&
-            header.range.bitEnd < sizeof(PhysicalType) * 8,
-        "SubIntSplit sections must cover the value bits once in order.");
-    expectedBitStart = header.range.bitEnd + 1;
-    totalEncodedSize += header.encodedSize;
-  }
-  NIMBLE_CHECK_FILE(
-      expectedBitStart == sizeof(PhysicalType) * 8,
-      "SubIntSplit sections must cover the value bits once in order.");
-  NIMBLE_CHECK_FILE(
-      totalEncodedSize == data.size() - sectionHeaderBytes,
-      "SubIntSplit section payload sizes do not match the stream.");
-
-  sections_.resize(numSections);
-  for (uint8_t i = 0; i < numSections; ++i) {
+  sections_.resize(headers.size());
+  for (size_t i = 0; i < headers.size(); ++i) {
     auto& section = sections_[i];
     section.range = headers[i].range;
     section.mask = section.range.mask();

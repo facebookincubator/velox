@@ -15,7 +15,9 @@
  */
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <string_view>
 
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
 #include "velox/dwio/nimble/encodings/subintsplit/BitSection.h"
@@ -33,7 +35,7 @@
 ///
 /// Persistence context:
 ///
-///   writeEncoding() -> [header helpers] -> bytes -> SectionTable::load()
+///   writeEncoding() -> [header helpers] -> bytes -> readHeaders()
 ///
 /// This boundary is persisted. Field order, widths, flag meanings, and section
 /// ordering must remain readable by older and newer decoders.
@@ -52,6 +54,9 @@ inline constexpr uint32_t kStreamHeaderSize = 2;
 
 /// Bytes per section header entry: bitStart + bitEnd + encodedSize.
 inline constexpr uint32_t kSectionHeaderSize = 6;
+
+/// Most sections a stream can have, one per bit of a 64-bit value.
+inline constexpr uint32_t kMaxSections = 64;
 
 /// Bytes the SubIntSplit-specific header occupies, excluding the section
 /// payloads and the standard Encoding prefix.
@@ -88,6 +93,16 @@ inline SectionHeader readSectionHeader(const char*& pos) {
   header.encodedSize = encoding::readUint32(pos);
   return header;
 }
+
+/// Reads and checks the headers of `data`, which starts at the stream header
+/// and ends with the last section payload. The sections must cover the
+/// `valueBits` bits of a value once in order, and their payloads the rest of
+/// `data`. Writes the section headers to `sectionHeaders` and moves `data` past
+/// them.
+StreamHeader readHeaders(
+    std::string_view& data,
+    int valueBits,
+    std::array<SectionHeader, kMaxSections>& sectionHeaders);
 
 /// Writes one section header entry, advancing `pos` past it.
 inline void
