@@ -26,6 +26,8 @@
 #include <fmt/format.h>
 #include <folly/Random.h>
 #include <folly/Range.h>
+#include <folly/ScopeGuard.h>
+#include <folly/memory/Malloc.h>
 #include <gflags/gflags.h>
 #include <gmock/gmock-matchers.h>
 #include <gtest/gtest.h>
@@ -33,6 +35,8 @@
 #include <sys/mman.h>
 
 DECLARE_bool(velox_memory_leak_check_enabled);
+DECLARE_bool(velox_enable_inplace_aligned_realloc);
+DECLARE_uint64(velox_inplace_aligned_realloc_min_bytes);
 
 using namespace facebook::velox::common::testutil;
 
@@ -1338,6 +1342,147 @@ TEST_P(MemoryAllocatorTest, reallocateBytesWithAlignment) {
   }
   instance_->freeBytes(newP, kNewSize);
   ASSERT_TRUE(instance_->checkConsistency());
+}
+
+TEST_P(MemoryAllocatorTest, alignedReallocateInvalidSize) {
+  if (useMmap_ || !folly::usingJEMalloc()) {
+    GTEST_SKIP() << "Requires MallocAllocator with jemalloc";
+  }
+  gflags::FlagSaver flagSaver;
+  FLAGS_velox_enable_inplace_aligned_realloc = true;
+  FLAGS_velox_inplace_aligned_realloc_min_bytes = 16 << 10;
+  constexpr uint64_t kOldSize = (16 << 10) + 64;
+  constexpr uint64_t kNewSize = kOldSize + 1;
+  constexpr uint16_t kAlignment = MemoryAllocator::kDefaultAlignment;
+  auto* buffer = instance_->allocateBytes(kOldSize, kAlignment);
+  ASSERT_NE(buffer, nullptr);
+  uint64_t allocatedSize = kOldSize;
+  SCOPE_EXIT {
+    instance_->freeBytes(buffer, allocatedSize);
+  };
+  VELOX_ASSERT_THROW(
+      ([&]() {
+        buffer =
+            instance_->reallocateBytes(buffer, kOldSize, kNewSize, kAlignment);
+        allocatedSize = kNewSize;
+      })(),
+      "must be a multiple of the alignment");
+  EXPECT_EQ(instance_->totalUsedBytes(), kOldSize);
+}
+
+TEST_P(MemoryAllocatorTest, alignedReallocateInPlace) {
+  if (useMmap_ || !folly::usingJEMalloc()) {
+    GTEST_SKIP() << "Requires MallocAllocator with jemalloc";
+  }
+  gflags::FlagSaver flagSaver;
+  FLAGS_velox_enable_inplace_aligned_realloc = true;
+  FLAGS_velox_inplace_aligned_realloc_min_bytes = 16 << 10;
+  constexpr uint64_t kOldSize = (16 << 10) + 64;
+  constexpr uint64_t kNewSize = kOldSize + 64;
+  constexpr uint16_t kAlignment = MemoryAllocator::kDefaultAlignment;
+  auto* buffer = instance_->allocateBytes(kOldSize, kAlignment);
+  ASSERT_NE(buffer, nullptr);
+  uint64_t allocatedSize = kOldSize;
+  SCOPE_EXIT {
+    instance_->freeBytes(buffer, allocatedSize);
+  };
+  const std::vector<uint8_t> expected(kOldSize, 0xAB);
+  ::memcpy(buffer, expected.data(), kOldSize);
+  auto* newBuffer =
+      instance_->reallocateBytes(buffer, kOldSize, kNewSize, kAlignment);
+  ASSERT_NE(newBuffer, nullptr);
+  EXPECT_EQ(newBuffer, buffer);
+  buffer = newBuffer;
+  allocatedSize = kNewSize;
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(buffer) % kAlignment, 0);
+  EXPECT_EQ(::memcmp(buffer, expected.data(), kOldSize), 0);
+  EXPECT_EQ(instance_->totalUsedBytes(), kNewSize);
+}
+
+TEST_P(MemoryAllocatorTest, alignedReallocateMisalignedPointer) {
+#ifdef NDEBUG
+  GTEST_SKIP() << "Checks a debug-only assertion";
+#endif
+  if (useMmap_ || !folly::usingJEMalloc()) {
+    GTEST_SKIP() << "Requires MallocAllocator with jemalloc";
+  }
+  gflags::FlagSaver flagSaver;
+  FLAGS_velox_enable_inplace_aligned_realloc = true;
+  FLAGS_velox_inplace_aligned_realloc_min_bytes = 16 << 10;
+  constexpr uint64_t kSize = 32 << 10;
+  constexpr uint16_t kAlignment = MemoryAllocator::kDefaultAlignment;
+  auto* buffer =
+      static_cast<char*>(instance_->allocateBytes(kSize, kAlignment));
+  ASSERT_NE(buffer, nullptr);
+  SCOPE_EXIT {
+    instance_->freeBytes(buffer, kSize);
+  };
+  VELOX_ASSERT_THROW(
+      instance_->reallocateBytes(
+          buffer + MemoryAllocator::kMinAlignment,
+          kSize - MemoryAllocator::kMinAlignment,
+          2 * kSize,
+          kAlignment),
+      "Pointer to reallocate must be aligned to the requested alignment");
+  EXPECT_EQ(instance_->totalUsedBytes(), kSize);
+}
+
+TEST_P(MemoryAllocatorTest, alignedReallocateFallback) {
+  if (useMmap_) {
+    GTEST_SKIP() << "Requires MallocAllocator";
+  }
+  gflags::FlagSaver flagSaver;
+  constexpr uint64_t kOldSize = 1 << 10;
+  constexpr uint64_t kNewSize = 2 << 10;
+  constexpr uint16_t kAlignment = MemoryAllocator::kDefaultAlignment;
+  for (const auto& [enabled, minBytes] :
+       {std::pair{false, uint64_t{0}},
+        std::pair{true, uint64_t{16 << 10}},
+        std::pair{true, uint64_t{0}}}) {
+    FLAGS_velox_enable_inplace_aligned_realloc = enabled;
+    FLAGS_velox_inplace_aligned_realloc_min_bytes = minBytes;
+    auto* buffer = instance_->allocateBytes(kOldSize, kAlignment);
+    ASSERT_NE(buffer, nullptr);
+    uint64_t allocatedSize = kOldSize;
+    SCOPE_EXIT {
+      instance_->freeBytes(buffer, allocatedSize);
+    };
+    const std::vector<uint8_t> expected(kOldSize, 0x42);
+    ::memcpy(buffer, expected.data(), kOldSize);
+    auto* newBuffer =
+        instance_->reallocateBytes(buffer, kOldSize, kNewSize, kAlignment);
+    ASSERT_NE(newBuffer, nullptr);
+    EXPECT_NE(newBuffer, buffer);
+    buffer = newBuffer;
+    allocatedSize = kNewSize;
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(buffer) % kAlignment, 0);
+    EXPECT_EQ(::memcmp(buffer, expected.data(), kOldSize), 0);
+    EXPECT_EQ(instance_->totalUsedBytes(), kNewSize);
+  }
+}
+
+TEST_P(MemoryAllocatorTest, alignedReallocateCapacityExceeded) {
+  if (useMmap_) {
+    GTEST_SKIP() << "Requires MallocAllocator";
+  }
+  gflags::FlagSaver flagSaver;
+  FLAGS_velox_enable_inplace_aligned_realloc = true;
+  FLAGS_velox_inplace_aligned_realloc_min_bytes = 16 << 10;
+  constexpr uint64_t kOldSize = 16 << 10;
+  constexpr uint64_t kNewSize = kCapacityBytes + 64;
+  constexpr uint16_t kAlignment = MemoryAllocator::kDefaultAlignment;
+  auto* buffer = instance_->allocateBytes(kOldSize, kAlignment);
+  ASSERT_NE(buffer, nullptr);
+  SCOPE_EXIT {
+    instance_->freeBytes(buffer, kOldSize);
+  };
+  const std::vector<uint8_t> expected(kOldSize, 0xCD);
+  ::memcpy(buffer, expected.data(), kOldSize);
+  EXPECT_EQ(
+      instance_->reallocateBytes(buffer, kOldSize, kNewSize, kAlignment),
+      nullptr);
+  EXPECT_EQ(instance_->totalUsedBytes(), kOldSize);
+  EXPECT_EQ(::memcmp(buffer, expected.data(), kOldSize), 0);
 }
 
 TEST_P(MemoryAllocatorTest, reallocateBytesCapacityExceeded) {

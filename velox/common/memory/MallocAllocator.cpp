@@ -15,10 +15,24 @@
  */
 
 #include "velox/common/memory/MallocAllocator.h"
+#include <folly/memory/Malloc.h>
 #include <folly/system/HardwareConcurrency.h>
 #include "velox/common/memory/Memory.h"
 
 #include <sys/mman.h>
+
+DEFINE_bool(
+    velox_enable_inplace_aligned_realloc,
+    false,
+    "If true, MallocAllocator grows allocations with alignment above 16 "
+    "bytes in place with jemalloc xallocx() when the old size is at least "
+    "--velox_inplace_aligned_realloc_min_bytes. Failed attempts fall back to "
+    "allocate, copy and free.");
+
+DEFINE_uint64(
+    velox_inplace_aligned_realloc_min_bytes,
+    16 << 10,
+    "Smallest old size for --velox_enable_inplace_aligned_realloc.");
 
 namespace facebook::velox::memory {
 MallocAllocator::MallocAllocator(const Options& options)
@@ -335,13 +349,15 @@ void* MallocAllocator::allocateZeroFilledWithoutRetry(uint64_t bytes) {
   return result;
 }
 
-void* MallocAllocator::reallocateBytesWithoutRetry(
+void* FOLLY_NULLABLE MallocAllocator::reallocateBytesWithoutRetry(
     void* p,
     uint64_t oldSize,
     uint64_t newSize,
     uint16_t alignment) {
-  if (p == nullptr || alignment > kMinAlignment ||
-      (reinterpret_cast<uintptr_t>(p) % alignment) != 0) {
+  if (alignment > kMinAlignment) {
+    return growAlignedInPlace(p, oldSize, newSize, alignment);
+  }
+  if (p == nullptr || (reinterpret_cast<uintptr_t>(p) % alignment) != 0) {
     return nullptr;
   }
   if (!isAlignmentValid(newSize, alignment)) {
@@ -353,14 +369,7 @@ void* MallocAllocator::reallocateBytesWithoutRetry(
   const auto delta =
       static_cast<int64_t>(newSize) - static_cast<int64_t>(oldSize);
   if (delta > 0 && !incrementUsage(delta)) {
-    auto errorMsg = fmt::format(
-        "Failed to reallocate: exceeded memory allocator limit of {}. "
-        "Old size: {}, new size: {}",
-        succinctBytes(capacity_),
-        succinctBytes(oldSize),
-        succinctBytes(newSize));
-    VELOX_MEM_LOG_EVERY_MS(WARNING, 1000) << errorMsg;
-    setAllocatorFailureMessage(errorMsg);
+    reportReallocateLimitExceeded(oldSize, newSize);
     return nullptr;
   }
   void* result = ::realloc(p, newSize); // NOLINT
@@ -388,6 +397,68 @@ void* MallocAllocator::reallocateBytesWithoutRetry(
     decrementUsage(-delta);
   }
   return result;
+}
+
+void MallocAllocator::reportReallocateLimitExceeded(
+    uint64_t oldSize,
+    uint64_t newSize) {
+  auto errorMsg = fmt::format(
+      "Failed to reallocate: exceeded memory allocator limit of {}. "
+      "Old size: {}, new size: {}",
+      succinctBytes(capacity_),
+      succinctBytes(oldSize),
+      succinctBytes(newSize));
+  VELOX_MEM_LOG_EVERY_MS(WARNING, 1000) << errorMsg;
+  setAllocatorFailureMessage(errorMsg);
+}
+
+void* FOLLY_NULLABLE MallocAllocator::growAlignedInPlace(
+    void* p,
+    uint64_t oldSize,
+    uint64_t newSize,
+    uint16_t alignment) {
+  if (p == nullptr) {
+    return nullptr;
+  }
+  // Rejects ineligible requests first so the default path costs no more than
+  // the fallback alone. The fallback allocation validates 'newSize' itself.
+  if (!FLAGS_velox_enable_inplace_aligned_realloc || newSize <= oldSize ||
+      oldSize < FLAGS_velox_inplace_aligned_realloc_min_bytes ||
+      !folly::usingJEMalloc()) {
+    return nullptr;
+  }
+  VELOX_CHECK(
+      isAlignmentValid(newSize, alignment),
+      "Aligned reallocation size must be a multiple of the alignment. "
+      "Size: {}, alignment: {}",
+      newSize,
+      alignment);
+  // isAlignmentValid() guarantees 'alignment' is a power of two.
+  const auto misalignment = reinterpret_cast<uintptr_t>(p) & (alignment - 1);
+  VELOX_DCHECK_EQ(
+      misalignment,
+      0,
+      "Pointer to reallocate must be aligned to the requested alignment: {}",
+      alignment);
+  // A misaligned pointer is a caller bug; release builds log it and take the
+  // fallback.
+  if (misalignment != 0) {
+    VELOX_MEM_LOG_EVERY_MS(ERROR, 1000)
+        << "Pointer to reallocate is not aligned to the requested alignment: "
+        << alignment;
+    return nullptr;
+  }
+  const auto delta = static_cast<int64_t>(newSize - oldSize);
+  if (!incrementUsage(delta)) {
+    reportReallocateLimitExceeded(oldSize, newSize);
+    return nullptr;
+  }
+  // xallocx() never moves the block, so the original alignment holds.
+  if (xallocx(p, newSize, 0, 0) >= newSize) {
+    return p;
+  }
+  decrementUsage(delta);
+  return nullptr;
 }
 
 void MallocAllocator::freeBytes(void* p, uint64_t bytes) noexcept {
