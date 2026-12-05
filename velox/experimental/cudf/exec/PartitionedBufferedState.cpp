@@ -384,14 +384,14 @@ void PartitionedBufferedState::splitLeafAndAddInput(
     // long as that keeps it within the hard limit.
     auto& leaf = leaves_[leafIndex];
     VELOX_CHECK(hasState);
-    VELOX_CHECK_LE(
+    // How many keys land in one bucket depends on the data, so going past the
+    // limit is not an internal error.
+    VELOX_USER_CHECK_LE(
         totalRows,
         options_.hardMaxRowsPerLeaf,
-        "Cannot partition buffered state any further: {} rows exceeded the "
-        "limit of {} rows in one of {} hash buckets. This can happen when "
-        "many rows have the same partition key.",
-        totalRows,
-        options_.hardMaxRowsPerLeaf,
+        "Cannot partition buffered state any further: the distinct keys of "
+        "one hash bucket and the rows being added exceed the row limit of a "
+        "partition. Number of hash buckets: {}",
         routing_.numBuckets);
     if (!bufferedInput.empty()) {
       ops_->addInputToLeaf(*leaf.state, std::move(bufferedInput));

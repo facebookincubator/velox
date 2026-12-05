@@ -25,9 +25,6 @@
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
 #include <cudf/copying.hpp>
-#include <cudf/filling.hpp>
-#include <cudf/partitioning.hpp>
-#include <cudf/scalar/scalar.hpp>
 
 #include <rmm/error.hpp>
 #include <rmm/mr/limiting_resource_adaptor.hpp>
@@ -38,7 +35,6 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
-#include <iostream>
 #include <limits>
 #include <numeric>
 #include <thread>
@@ -516,9 +512,11 @@ TEST_F(PartitionedBufferedStateTest, singleBucketGrowsUpToHardLimit) {
   EXPECT_EQ(state.numLeaves(), 4);
   state.addInput(makeCudfVector({4}));
 
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW(
       state.addInput(makeCudfVector({5})),
-      "Cannot partition buffered state any further");
+      "(5 vs. 4) Cannot partition buffered state any further: the distinct "
+      "keys of one hash bucket and the rows being added exceed the row limit "
+      "of a partition. Number of hash buckets: 8");
   EXPECT_EQ(state.numLeaves(), 4);
   EXPECT_EQ(drainAll(state), (std::vector<std::vector<int64_t>>{{1, 2, 3, 4}}));
 }
@@ -1147,111 +1145,6 @@ TEST_F(PartitionedBufferedStateTest, deviceRoutingKeepsKeysTogether) {
   EXPECT_EQ(outputOfKey.size(), 300);
   EXPECT_GE(numOutputs, numRows / kMaxRowsPerLeaf);
   EXPECT_TRUE(state.empty());
-}
-
-// Times how long it takes to bring one batch to its leaves as the number of
-// leaves grows. Not a correctness test: run it by name with
-// --gtest_also_run_disabled_tests.
-TEST_F(PartitionedBufferedStateTest, DISABLED_routingCostByLeafCount) {
-  constexpr cudf::size_type kNumRows = 20'000'000;
-  constexpr int kNumPayloadColumns = 3;
-  constexpr int kRepeats = 5;
-  constexpr uint32_t kMaxSplits = 10;
-
-  auto stream = cudfGlobalStreamPool().get_stream();
-  auto mr = get_output_mr();
-
-  std::vector<std::unique_ptr<cudf::column>> columns;
-  for (int i = 0; i <= kNumPayloadColumns; ++i) {
-    cudf::numeric_scalar<int64_t> init(i * 1'000, true, stream, tempMrs());
-    columns.push_back(cudf::sequence(kNumRows, init, stream, withTempMr(mr)));
-  }
-  cudf::table table(std::move(columns));
-  const auto input = table.view();
-  const std::vector<cudf::size_type> keyIndices{0};
-
-  // Best of kRepeats, in milliseconds.
-  auto time = [&](const std::function<void()>& fn) {
-    double best = std::numeric_limits<double>::max();
-    for (int i = 0; i < kRepeats; ++i) {
-      stream.sync();
-      const auto start = std::chrono::steady_clock::now();
-      fn();
-      stream.sync();
-      const std::chrono::duration<double, std::milli> elapsed =
-          std::chrono::steady_clock::now() - start;
-      best = std::min(best, elapsed.count());
-    }
-    return best;
-  };
-
-  // A tree with a hash seed per level: every level partitions the rows it
-  // receives in two and copies them.
-  std::function<void(cudf::table_view, uint32_t, uint32_t&)> routePerLevel =
-      [&](cudf::table_view rows, uint32_t levels, uint32_t& seed) {
-        if (levels == 0 || rows.num_rows() == 0) {
-          return;
-        }
-        auto [partitioned, offsets] = cudf::hash_partition(
-            rows,
-            keyIndices,
-            2,
-            cudf::hash_id::HASH_MURMUR3,
-            seed++,
-            stream,
-            withTempMr(mr));
-        auto halves = cudf::split(
-            partitioned->view(),
-            std::vector<cudf::size_type>{offsets[1]},
-            stream);
-        for (auto& half : halves) {
-          routePerLevel(half, levels - 1, seed);
-        }
-      };
-
-  std::cout
-      << "rows=" << kNumRows << " columns=" << input.num_columns()
-      << " (int64), times in ms, best of " << kRepeats << "\n"
-      << "splits leaves seedPerLevel bucketRanges hashPartitionToLeaves\n";
-  for (uint32_t splits = 1; splits <= kMaxSplits; ++splits) {
-    const auto numLeaves = int32_t{1} << splits;
-
-    const auto seedPerLevel = time([&] {
-      uint32_t seed = 0;
-      routePerLevel(input, splits, seed);
-    });
-
-    // Leaves are equal ranges of the default number of buckets.
-    HashRouting routing;
-    routing.keyIndices = keyIndices;
-    routing.seed = PartitionedBufferedState::kDefaultHashSeed;
-    routing.numBuckets = PartitionedBufferedState::kDefaultNumBuckets;
-    for (int32_t leaf = 0; leaf <= numLeaves; ++leaf) {
-      routing.bucketBounds.push_back(leaf * (routing.numBuckets / numLeaves));
-    }
-    const auto bucketRanges = time([&] {
-      auto [partitioned, offsets] =
-          partitionByHashRouting(input, routing, stream, mr);
-      offsets.erase(offsets.begin());
-      offsets.pop_back();
-      auto leaves = cudf::split(partitioned->view(), offsets, stream);
-    });
-
-    // cudf::hash_partition() with one partition per leaf.
-    const auto hashPartitionToLeaves = time([&] {
-      auto [partitioned, offsets] = cudf::hash_partition(
-          input,
-          keyIndices,
-          numLeaves,
-          cudf::hash_id::HASH_MURMUR3,
-          routing.seed,
-          stream,
-          withTempMr(mr));
-    });
-
-    std::cout << splits << " " << numLeaves << " " << seedPerLevel << " "
-              << bucketRanges << " " << hashPartitionToLeaves << "\n";
-  }
 }
 
 TEST_F(PartitionedBufferedStateTest, flushableStateEmitsAtEnd) {

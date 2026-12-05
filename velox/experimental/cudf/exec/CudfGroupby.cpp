@@ -1648,8 +1648,8 @@ class CudfGroupby::GroupbyBufferedStateOps final : public BufferedStateOps {
       // aggregation operator. Avoiding an additional groupby here is more
       // important for performance reasons
 
-      // TODO (dm): Investigate introspecting the batch data with lightweight
-      // functions like HLL to see if we can made a dynamic runtime decision on
+      // TODO: Investigate introspecting the batch data with lightweight
+      // functions like HLL to see if we can make a dynamic runtime decision on
       // pre-compacting the input.
       return makeBorrowedChunk(
           std::move(rawInput), owner_.bufferedResultType_, permutedInputView);
