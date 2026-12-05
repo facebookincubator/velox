@@ -66,6 +66,18 @@ class MaskTest : public SparkFunctionBaseTest {
   };
 };
 
+TEST_F(MaskTest, nulReplacement) {
+  const std::string nul(1, '\0');
+
+  EXPECT_EQ(maskWithTwoArg("A", nul), nul);
+  EXPECT_EQ(maskWithThreeArg("a", "X", nul), nul);
+  EXPECT_EQ(maskWithFourArg("1", "X", "x", nul), nul);
+  EXPECT_EQ(maskWithFiveArg("-", "X", "x", "n", nul), nul);
+
+  // SQL NULL means preserve the original character; it is distinct from U+0000.
+  EXPECT_EQ(maskWithTwoArg("A", std::nullopt), "A");
+}
+
 TEST_F(MaskTest, mask) {
   std::string upperChar = "Y";
   std::string lowerChar = "y";
