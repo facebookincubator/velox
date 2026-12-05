@@ -15,7 +15,9 @@
  */
 
 #include "velox/functions/sparksql/DecimalUtil.h"
+
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/type/DecimalUtil.h"
 
 namespace facebook::velox::functions::sparksql::test {
 namespace {
