@@ -313,6 +313,12 @@ void registerVeloxMetrics() {
   DEFINE_METRIC(
       kMetricArbitratorAbortedCount, facebook::velox::StatType::COUNT);
 
+  // The number of times the memory arbitrator skipped aborting a query memory
+  // pool because a running reclaim of it held its reclaim lock past the max
+  // wait time. The arbitrator then aborts another query memory pool.
+  DEFINE_METRIC(
+      kMetricArbitratorAbortSkippedCount, facebook::velox::StatType::COUNT);
+
   // The number of times a memory arbitration request failed. This may occur
   // either because the requester was terminated during the processing of its
   // request, the arbitration request would surpass the maximum allowed capacity

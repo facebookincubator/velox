@@ -110,6 +110,9 @@ constexpr std::string_view kMetricArbitratorGlobalArbitrationWaitTimeMs{
 constexpr std::string_view kMetricArbitratorAbortedCount{
     "velox.arbitrator_aborted_count"};
 
+constexpr std::string_view kMetricArbitratorAbortSkippedCount{
+    "velox.arbitrator_abort_skipped_count"};
+
 constexpr std::string_view kMetricArbitratorFailuresCount{
     "velox.arbitrator_failures_count"};
 

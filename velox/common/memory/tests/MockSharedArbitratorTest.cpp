@@ -453,6 +453,7 @@ class MockSharedArbitrationTest : public testing::Test {
     // Set the globalArbitrationAbortTimeRatio to be very small so that the
     // query can be aborted sooner and the test would not timeout.
     double globalArbitrationAbortTimeRatio{0.005};
+    uint64_t globalArbitrationAbortWaitTimeNs{1'000'000'000UL};
     bool checkUsageLeak{true};
   };
 
@@ -513,6 +514,10 @@ class MockSharedArbitrationTest : public testing::Test {
         {std::string(ExtraConfig::kGlobalArbitrationAbortTimeRatio),
          folly::to<std::string>(
              arbitratorOptions.globalArbitrationAbortTimeRatio)},
+        {std::string(ExtraConfig::kGlobalArbitrationAbortWaitTime),
+         folly::to<std::string>(
+             arbitratorOptions.globalArbitrationAbortWaitTimeNs) +
+             "ns"},
         {std::string(ExtraConfig::kCheckUsageLeak),
          folly::to<std::string>(arbitratorOptions.checkUsageLeak)}};
     options.arbitrationStateCheckCb =
@@ -692,6 +697,10 @@ TEST_F(MockSharedArbitrationTest, extraConfigs) {
       SharedArbitrator::ExtraConfig::globalArbitrationAbortTimeRatio(
           emptyConfigs),
       SharedArbitrator::ExtraConfig::kDefaultGlobalArbitrationAbortTimeRatio);
+  ASSERT_EQ(
+      SharedArbitrator::ExtraConfig::globalArbitrationAbortWaitTimeNs(
+          emptyConfigs),
+      150'000'000'000UL);
 
   // Testing custom values
   std::unordered_map<std::string, std::string> configs;
@@ -723,6 +732,8 @@ TEST_F(MockSharedArbitrationTest, extraConfigs) {
       SharedArbitrator::ExtraConfig::kGlobalArbitrationWithoutSpill)] = "true";
   configs[std::string(
       SharedArbitrator::ExtraConfig::kGlobalArbitrationAbortTimeRatio)] = "0.8";
+  configs[std::string(
+      SharedArbitrator::ExtraConfig::kGlobalArbitrationAbortWaitTime)] = "30s";
 
   ASSERT_EQ(SharedArbitrator::ExtraConfig::reservedCapacity(configs), 100);
   ASSERT_EQ(
@@ -755,6 +766,9 @@ TEST_F(MockSharedArbitrationTest, extraConfigs) {
   ASSERT_EQ(
       SharedArbitrator::ExtraConfig::globalArbitrationAbortTimeRatio(configs),
       0.8);
+  ASSERT_EQ(
+      SharedArbitrator::ExtraConfig::globalArbitrationAbortWaitTimeNs(configs),
+      30'000'000'000UL);
 
   // Testing invalid values
   configs[std::string(SharedArbitrator::ExtraConfig::kReservedCapacity)] =
@@ -3307,48 +3321,262 @@ DEBUG_ONLY_TEST_F(MockSharedArbitrationTest, localArbitrationTimeout) {
   ASSERT_EQ(task->capacity(), memoryCapacity / 2);
 }
 
+#ifndef TSAN_BUILD
+// Verifies that a local arbitration whose reclaim times out on the reclaim lock
+// fails with a timeout and does not abort the query. The reclaim lock blocks
+// without a timeout in TSAN builds.
 DEBUG_ONLY_TEST_F(MockSharedArbitrationTest, reclaimLockTimeout) {
   const uint64_t memoryCapacity = 256 * MB;
-  const uint64_t arbitrationTimeoutMs = 1'000;
   setupMemory(
       {.memoryCapacity = memoryCapacity,
        .memoryReclaimThreadsHwMultiplier = 1.0,
-       .globalArtbitrationEnabled = false,
-       .arbitrationTimeoutNs = arbitrationTimeoutMs});
-  std::shared_ptr<MockTask> task = addTask(memoryCapacity);
-  ASSERT_EQ(task->capacity(), 0);
+       .arbitrationTimeoutNs = 1'000'000'000UL});
+  std::shared_ptr<MockTask> task = addTask(memoryCapacity / 2);
   auto* op = task->addMemoryOp(true);
+  op->allocate(memoryCapacity / 2);
 
-  SCOPED_TESTVALUE_SET(
-      "facebook::velox::memory::ArbitrationParticipant::abort",
-      std::function<void(const ArbitrationParticipant*)>(
-          ([&](const ArbitrationParticipant* /*unused*/) {
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(2 * arbitrationTimeoutMs)); // NOLINT
-          })));
-
+  std::atomic_bool holderStarted{false};
+  folly::EventCount holderStartWait;
+  std::atomic_bool holderResumeFlag{false};
+  folly::EventCount holderResume;
   SCOPED_TESTVALUE_SET(
       "facebook::velox::memory::ArbitrationParticipant::reclaim",
       std::function<void(const ArbitrationParticipant*)>(
           ([&](const ArbitrationParticipant* /*unused*/) {
-            // Timeout shall be enforced at lock level. We don't expect code
-            // to execute pass the lock in reclaim method.
-            FAIL();
+            if (holderStarted.exchange(true)) {
+              return;
+            }
+            holderStartWait.notifyAll();
+            holderResume.await([&]() { return holderResumeFlag.load(); });
           })));
 
-  auto abortThread = std::thread(
-      [&]() { arbitrator_->shrinkCapacity(memoryCapacity, false, true); });
-  try {
-    op->allocate(memoryCapacity / 2);
-  } catch (const VeloxException& ex) {
-    ASSERT_EQ(ex.errorCode(), error_code::kMemArbitrationTimeout);
-    ASSERT_THAT(
-        ex.what(),
-        testing::HasSubstr("Memory arbitration timed out on memory pool"));
-  }
+  std::thread holderThread([&]() {
+    arbitrator_->shrinkCapacity(
+        memoryCapacity, /*allowSpill=*/true, /*allowAbort=*/false);
+  });
+  holderStartWait.await([&]() { return holderStarted.load(); });
 
-  abortThread.join();
+  VELOX_ASSERT_THROW_CODE(
+      op->allocate(MB),
+      error_code::kMemArbitrationTimeout,
+      "Memory arbitration timed out on memory pool");
+  ASSERT_FALSE(task->pool()->aborted());
+
+  holderResumeFlag = true;
+  holderResume.notifyAll();
+  holderThread.join();
+  ASSERT_FALSE(task->pool()->aborted());
 }
+#endif
+
+#ifndef TSAN_BUILD
+namespace {
+// Polls 'flag' until it is true or 'timeout' passes. Returns the last value.
+bool waitFor(const std::atomic_bool& flag, std::chrono::milliseconds timeout) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (!flag.load() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10)); // NOLINT
+  }
+  return flag.load();
+}
+} // namespace
+
+// Verifies that an external shrink does not wait to abort a query whose
+// reclaim lock is held by a running reclaim, and aborts the next victim
+// instead. The reclaim lock blocks without a timeout in TSAN builds.
+DEBUG_ONLY_TEST_F(
+    MockSharedArbitrationTest,
+    externalAbortSkipsParticipantUnderReclaim) {
+  const uint64_t memoryCapacity = 512 * MB;
+  setupMemory(
+      {.memoryCapacity = memoryCapacity,
+       .memoryPoolAbortCapacityLimit = 256 * MB,
+       .memoryReclaimThreadsHwMultiplier = 1.0});
+  std::shared_ptr<MockTask> busyTask = addTask(memoryCapacity);
+  auto* busyOp = busyTask->addMemoryOp(true);
+  busyOp->allocate(256 * MB);
+  std::shared_ptr<MockTask> victimTask = addTask(memoryCapacity);
+  auto* victimOp = victimTask->addMemoryOp(false);
+  victimOp->allocate(128 * MB);
+
+  std::atomic_bool holderStarted{false};
+  folly::EventCount holderStartWait;
+  std::atomic_bool holderResumeFlag{false};
+  folly::EventCount holderResume;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::memory::ArbitrationParticipant::reclaim",
+      std::function<void(const ArbitrationParticipant*)>(
+          ([&](const ArbitrationParticipant* /*unused*/) {
+            if (holderStarted.exchange(true)) {
+              return;
+            }
+            holderStartWait.notifyAll();
+            holderResume.await([&]() { return holderResumeFlag.load(); });
+          })));
+  std::thread holderThread([&]() {
+    arbitrator_->shrinkCapacity(
+        memoryCapacity, /*allowSpill=*/true, /*allowAbort=*/false);
+  });
+  holderStartWait.await([&]() { return holderStarted.load(); });
+
+  std::atomic_bool shrinkCompleted{false};
+  std::thread shrinkThread([&]() {
+    arbitrator_->shrinkCapacity(
+        128 * MB, /*allowSpill=*/false, /*allowAbort=*/true);
+    shrinkCompleted = true;
+  });
+  EXPECT_TRUE(waitFor(shrinkCompleted, std::chrono::seconds(10)));
+  EXPECT_FALSE(busyTask->pool()->aborted());
+  EXPECT_TRUE(victimTask->pool()->aborted());
+  EXPECT_EQ(arbitrator_->stats().numAborted, 1);
+
+  holderResumeFlag = true;
+  holderResume.notifyAll();
+  holderThread.join();
+  shrinkThread.join();
+}
+
+// Verifies that global arbitration waits a bounded time to abort a query whose
+// reclaim lock is held by a running reclaim, and then aborts the next victim.
+// The reclaim lock blocks without a timeout in TSAN builds.
+DEBUG_ONLY_TEST_F(
+    MockSharedArbitrationTest,
+    globalAbortSkipsParticipantUnderReclaim) {
+  const uint64_t memoryCapacity = 512 * MB;
+  setupMemory(
+      {.memoryCapacity = memoryCapacity,
+       .memoryPoolAbortCapacityLimit = 256 * MB,
+       .memoryReclaimThreadsHwMultiplier = 1.0,
+       .arbitrationTimeoutNs = 10'000'000'000UL,
+       .globalArbitrationWithoutSpill = true});
+  std::shared_ptr<MockTask> busyTask = addTask(memoryCapacity);
+  auto* busyOp = busyTask->addMemoryOp(true);
+  busyOp->allocate(320 * MB);
+  std::shared_ptr<MockTask> victimTask = addTask(memoryCapacity);
+  auto* victimOp = victimTask->addMemoryOp(false);
+  victimOp->allocate(192 * MB);
+  std::shared_ptr<MockTask> requestorTask = addTask(memoryCapacity);
+  auto* requestorOp = requestorTask->addMemoryOp(false);
+  ASSERT_EQ(arbitrator_->stats().freeCapacityBytes, 0);
+
+  std::atomic_bool holderStarted{false};
+  folly::EventCount holderStartWait;
+  std::atomic_bool holderResumeFlag{false};
+  folly::EventCount holderResume;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::memory::ArbitrationParticipant::reclaim",
+      std::function<void(const ArbitrationParticipant*)>(
+          ([&](const ArbitrationParticipant* /*unused*/) {
+            if (holderStarted.exchange(true)) {
+              return;
+            }
+            holderStartWait.notifyAll();
+            holderResume.await([&]() { return holderResumeFlag.load(); });
+          })));
+  std::thread holderThread([&]() {
+    arbitrator_->shrinkCapacity(
+        memoryCapacity, /*allowSpill=*/true, /*allowAbort=*/false);
+  });
+  holderStartWait.await([&]() { return holderStarted.load(); });
+
+  std::atomic_bool allocationCompleted{false};
+  std::string allocationError;
+  std::thread allocationThread([&]() {
+    try {
+      requestorOp->allocate(64 * MB);
+    } catch (const VeloxException& e) {
+      allocationError = e.message();
+    }
+    allocationCompleted = true;
+  });
+  EXPECT_TRUE(waitFor(allocationCompleted, std::chrono::seconds(5)));
+  EXPECT_FALSE(busyTask->pool()->aborted());
+  EXPECT_TRUE(victimTask->pool()->aborted());
+  EXPECT_EQ(arbitrator_->stats().numAborted, 1);
+
+  holderResumeFlag = true;
+  holderResume.notifyAll();
+  holderThread.join();
+  allocationThread.join();
+  EXPECT_EQ(allocationError, "");
+}
+
+// Verifies that one abort by global arbitration waits at most the abort wait
+// time in total for the reclaim locks of the victims it tries, and then tries
+// the next victims without waiting. The reclaim lock blocks without a timeout
+// in TSAN builds.
+DEBUG_ONLY_TEST_F(MockSharedArbitrationTest, globalAbortBoundsTotalWait) {
+  const uint64_t memoryCapacity = 512 * MB;
+  const uint64_t abortWaitTimeNs = 2'000'000'000UL;
+  setupMemory(
+      {.memoryCapacity = memoryCapacity,
+       .memoryPoolAbortCapacityLimit = 128 * MB,
+       .memoryReclaimThreadsHwMultiplier = 1.0,
+       .arbitrationTimeoutNs = 20'000'000'000UL,
+       .globalArbitrationWithoutSpill = true,
+       .globalArbitrationAbortWaitTimeNs = abortWaitTimeNs});
+  // All three queries are in the largest abort capacity bucket, where the
+  // youngest goes first, so global arbitration tries both busy queries before
+  // the victim.
+  std::shared_ptr<MockTask> victimTask = addTask(memoryCapacity);
+  victimTask->addMemoryOp(false)->allocate(128 * MB);
+  constexpr int kNumBusyTasks{2};
+  std::vector<std::shared_ptr<MockTask>> busyTasks;
+  for (int i = 0; i < kNumBusyTasks; ++i) {
+    busyTasks.push_back(addTask(memoryCapacity));
+    busyTasks.back()->addMemoryOp(true)->allocate(192 * MB);
+  }
+  std::shared_ptr<MockTask> requestorTask = addTask(memoryCapacity);
+  auto* requestorOp = requestorTask->addMemoryOp(false);
+  ASSERT_EQ(arbitrator_->stats().freeCapacityBytes, 0);
+
+  // Holds the reclaim locks of the busy queries, which the spill below
+  // reclaims in parallel.
+  std::atomic_int numHolders{0};
+  folly::EventCount holdersStartWait;
+  std::atomic_bool holderResumeFlag{false};
+  folly::EventCount holderResume;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::memory::ArbitrationParticipant::reclaim",
+      std::function<void(const ArbitrationParticipant*)>(
+          ([&](const ArbitrationParticipant* /*unused*/) {
+            if (numHolders.fetch_add(1) >= kNumBusyTasks) {
+              return;
+            }
+            holdersStartWait.notifyAll();
+            holderResume.await([&]() { return holderResumeFlag.load(); });
+          })));
+  std::thread holderThread([&]() {
+    arbitrator_->shrinkCapacity(
+        memoryCapacity, /*allowSpill=*/true, /*allowAbort=*/false);
+  });
+  holdersStartWait.await([&]() { return numHolders >= kNumBusyTasks; });
+
+  std::atomic_bool allocationCompleted{false};
+  std::string allocationError;
+  std::thread allocationThread([&]() {
+    try {
+      requestorOp->allocate(64 * MB);
+    } catch (const VeloxException& e) {
+      allocationError = e.message();
+    }
+    allocationCompleted = true;
+  });
+  // Waiting the full abort wait time for each busy query would take 4s.
+  EXPECT_TRUE(waitFor(allocationCompleted, std::chrono::milliseconds(3'000)));
+  for (const auto& busyTask : busyTasks) {
+    EXPECT_FALSE(busyTask->pool()->aborted());
+  }
+  EXPECT_TRUE(victimTask->pool()->aborted());
+  EXPECT_EQ(arbitrator_->stats().numAborted, 1);
+
+  holderResumeFlag = true;
+  holderResume.notifyAll();
+  holderThread.join();
+  allocationThread.join();
+  EXPECT_EQ(allocationError, "");
+}
+#endif
 
 DEBUG_ONLY_TEST_F(MockSharedArbitrationTest, localArbitrationQueueTimeout) {
   int64_t memoryCapacity = 256 * MB;
