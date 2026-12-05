@@ -13,6 +13,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/functions/lib/MapZipWith.h"
+
+#include <algorithm>
 #include <optional>
 #include "velox/expression/DecodedArgs.h"
 #include "velox/expression/VectorFunction.h"
@@ -76,8 +79,12 @@ struct MergeResults {
 
 // See documentation at
 // https://prestodb.io/docs/current/functions/map.html#map_zip_with
+// https://spark.apache.org/docs/4.3.0/api/sql/collection-functions/#map_zip_with
 class MapZipWithFunction : public exec::VectorFunction {
  public:
+  explicit MapZipWithFunction(bool keepKeyOrder)
+      : keepKeyOrder_{keepKeyOrder} {}
+
   void apply(
       const SelectivityVector& rows,
       std::vector<VectorPtr>& args,
@@ -119,6 +126,10 @@ class MapZipWithFunction : public exec::VectorFunction {
             return leftKeys->compare(rightKeys.get(), left, right);
           },
           mergeResults);
+    }
+
+    if (keepKeyOrder_) {
+      restoreKeyOrder(rows, decodedInputs, mergeResults);
     }
 
     auto mergedLeftValues = BaseVector::wrapInDictionary(
@@ -199,8 +210,8 @@ class MapZipWithFunction : public exec::VectorFunction {
         mergeResults.newSizes,
         mergedKeys,
         mergedValues,
-        std::nullopt, /* nullCount */
-        true /* sortedKeys */);
+        /*nullCount=*/std::nullopt,
+        /*sortedKeys=*/!keepKeyOrder_);
     context.moveOrCopyResult(localResult, rows, result);
   }
 
@@ -441,6 +452,68 @@ class MapZipWithFunction : public exec::VectorFunction {
     }
   }
 
+  // Places the keys of each merged map in the order of the input maps: a key
+  // of the left map goes to its position in that map, and the keys only in the
+  // right map follow in their order there.
+  static void restoreKeyOrder(
+      const SelectivityVector& rows,
+      const DecodedInputs& decodedInputs,
+      MergeResults& mergeResults) {
+    auto* rawLeftNulls = mergeResults.rawLeftKeyNulls;
+    auto* rawLeftIndices = mergeResults.rawLeftKeyIndices;
+    auto* rawRightNulls = mergeResults.rawRightKeyNulls;
+    auto* rawRightIndices = mergeResults.rawRightKeyIndices;
+
+    // For each key of the left map, the index of the matching key in
+    // 'baseRight->mapKeys()', or -1 if the right map does not have the key.
+    std::vector<vector_size_t> matchingRightIndices;
+    // Whether each key of the right map is absent from the left map.
+    std::vector<bool> rightOnly;
+    rows.applyToSelected([&](vector_size_t row) {
+      if (bits::isBitNull(mergeResults.rawNewNulls, row)) {
+        return;
+      }
+      const auto leftRow = decodedInputs.decodedLeft->index(row);
+      const auto leftOffset = decodedInputs.baseLeft->offsetAt(leftRow);
+      const auto numLeft = decodedInputs.baseLeft->sizeAt(leftRow);
+      const auto rightRow = decodedInputs.decodedRight->index(row);
+      const auto rightOffset = decodedInputs.baseRight->offsetAt(rightRow);
+      const auto numRight = decodedInputs.baseRight->sizeAt(rightRow);
+
+      const auto offset = mergeResults.rawNewOffsets[row];
+      const auto end = offset + mergeResults.rawNewSizes[row];
+      matchingRightIndices.assign(numLeft, -1);
+      rightOnly.assign(numRight, false);
+      for (auto i = offset; i < end; ++i) {
+        if (bits::isBitNull(rawLeftNulls, i)) {
+          rightOnly[rawRightIndices[i] - rightOffset] = true;
+        } else if (!bits::isBitNull(rawRightNulls, i)) {
+          matchingRightIndices[rawLeftIndices[i] - leftOffset] =
+              rawRightIndices[i];
+        }
+      }
+
+      auto index = offset;
+      for (vector_size_t i = 0; i < numLeft; ++i, ++index) {
+        bits::clearNull(rawLeftNulls, index);
+        rawLeftIndices[index] = leftOffset + i;
+        const auto rightIndex = matchingRightIndices[i];
+        bits::setNull(rawRightNulls, index, rightIndex < 0);
+        rawRightIndices[index] = std::max(rightIndex, 0);
+      }
+      for (vector_size_t i = 0; i < numRight; ++i) {
+        if (rightOnly[i]) {
+          bits::setNull(rawLeftNulls, index);
+          rawLeftIndices[index] = 0;
+          bits::clearNull(rawRightNulls, index);
+          rawRightIndices[index] = rightOffset + i;
+          ++index;
+        }
+      }
+      VELOX_DCHECK_EQ(index, end);
+    });
+  }
+
   static VectorPtr materializeMergedKeys(
       vector_size_t size,
       const VectorPtr& leftKeys,
@@ -480,18 +553,27 @@ class MapZipWithFunction : public exec::VectorFunction {
 
     return wrapCapture;
   }
+
+  // If true, the result lists the keys of the left map in their order, then the
+  // keys only in the right map in their order. Otherwise, the keys are sorted.
+  const bool keepKeyOrder_;
 };
 } // namespace
 
-/// map_zip_with is null preserving for the map, but since an
-/// expr tree with a lambda depends on all named fields, including
-/// captures, a null in a capture does not automatically make a
-/// null result.
-
-VELOX_DECLARE_VECTOR_FUNCTION_WITH_METADATA(
-    udf_map_zip_with,
-    MapZipWithFunction::signatures(),
-    exec::VectorFunctionMetadataBuilder().defaultNullBehavior(false).build(),
-    std::make_unique<MapZipWithFunction>());
+void registerMapZipWithFunction(
+    std::string_view name,
+    bool keepKeyOrder,
+    std::string_view defaultOwner) {
+  // map_zip_with is null preserving for the map, but since an expr tree with a
+  // lambda depends on all named fields, including captures, a null in a
+  // capture does not automatically make a null result.
+  exec::registerVectorFunction(
+      name,
+      MapZipWithFunction::signatures(),
+      std::make_unique<MapZipWithFunction>(keepKeyOrder),
+      exec::VectorFunctionMetadataBuilder().defaultNullBehavior(false).build(),
+      /*overwrite=*/true,
+      defaultOwner);
+}
 
 } // namespace facebook::velox::functions

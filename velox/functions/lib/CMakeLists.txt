@@ -50,6 +50,7 @@ velox_add_library(
   KllSketch.cpp
   MapConcat.cpp
   MapFromEntries.cpp
+  MapZipWith.cpp
   Re2Functions.cpp
   Repeat.cpp
   Sequence.cpp
@@ -80,6 +81,7 @@ velox_add_library(
   MakeRowFromMap.h
   MapConcat.h
   MapFromEntries.h
+  MapZipWith.h
   Re2Functions.h
   RegistrationHelpers.h
   Repeat.h
