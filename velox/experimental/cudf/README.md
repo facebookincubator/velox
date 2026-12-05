@@ -72,19 +72,30 @@ value where Spark returns NULL. Differences can exceed one unit in the last
 decimal place and can change filters, joins, or aggregates. Input NULLs remain
 NULL, and nonfinite inputs return NULL in both modes.
 
-Numeric mode is experimental and disabled by default. To enable it, pass
-`cudf.numeric_float_to_decimal_enabled=true` to `CudfConfig::initialize` before
-creating expressions. Integrations must forward this setting to Velox;
-changing it does not affect expressions that already exist.
+Numeric mode is experimental and disabled by default for each query. To enable
+it, pass `cudf.numeric_float_to_decimal_enabled=true` in that query's
+`core::QueryConfig` before creating expressions. Integrations must forward this
+setting in the per-query configuration. Each cast function captures its query's
+setting at construction, so other queries and existing expressions are unaffected.
 
 Floating-point-to-decimal and floating-point-to-integer casts of foldable
-constant expressions are rejected during GPU validation because the CPU
-optimizer can fold them with different rounding or overflow results. Columns
-that use constant encoding are supported.
+constant expressions are rejected during GPU validation, including in scan
+remaining filters, because the CPU optimizer can fold them with different
+rounding or overflow results. Validation checks the original expression before
+folding can hide the cast. Columns that use constant encoding are supported.
+
+CPU floating-to-decimal conversion still keeps only seven significant digits
+for REAL and fifteen for DOUBLE before final rounding. CPU fallback can therefore
+change column results as well as folded constants; see the
+[CPU parity tracking discussion](https://github.com/velox-foundation/velox/pull/19623#discussion_r4554459405).
+Saturation at rounded integer limits was fixed in
+[PR #20144](https://github.com/velox-foundation/velox/pull/20144).
+The constant numeric-cast guard remains conservative pending the agreed follow-up.
 
 The six `decimal_*` comparison functions support NULLs and operands with
-different scales. Validation rejects a comparison if aligning the scales could
-overflow the common decimal storage type.
+different scales. Decimal comparisons, including the generic comparison
+functions, use DECIMAL128 when scale alignment requires more than 18 digits.
+Validation rejects comparisons whose aligned precision exceeds 38 digits.
 
 ### Testing Velox with cuDF
 

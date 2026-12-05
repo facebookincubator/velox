@@ -19,6 +19,8 @@
 #include "velox/experimental/cudf/expression/sparksql/LegacyCastFunction.h"
 #include "velox/experimental/cudf/expression/sparksql/LegacyCastKernel.h"
 
+#include "velox/core/QueryConfig.h"
+
 #include <cudf/unary.hpp>
 
 namespace facebook::velox::cudf_velox::sparksql {
@@ -69,7 +71,9 @@ bool LegacyCastFunction::canEvaluate(const core::TypedExprPtr& expr) {
       veloxToCudfDataType(source), veloxToCudfDataType(target));
 }
 
-LegacyCastFunction::LegacyCastFunction(const core::TypedExprPtr& expr)
+LegacyCastFunction::LegacyCastFunction(
+    const core::TypedExprPtr& expr,
+    const core::QueryConfig& config)
     : targetType_(veloxToCudfDataType(expr->type())),
       targetPrecision_(
           expr->type()->isDecimal()
@@ -80,8 +84,9 @@ LegacyCastFunction::LegacyCastFunction(const core::TypedExprPtr& expr)
           (isFloatingPoint(expr->inputs()[0]->type()) &&
            (expr->type()->isTinyint() || expr->type()->isSmallint() ||
             expr->type()->isInteger() || expr->type()->isBigint()))),
-      numericFloatToDecimalEnabled_(
-          CudfConfig::getInstance().numericFloatToDecimalEnabled) {
+      numericFloatToDecimalEnabled_(config.get<bool>(
+          CudfConfig::kCudfNumericFloatToDecimalEnabled,
+          false)) {
   VELOX_CHECK(
       canEvaluate(expr), "Unsupported Spark legacy cast: {}", expr->toString());
 }

@@ -68,10 +68,64 @@ class DecimalComparisonTest : public CudfFunctionBaseTest {
       const RowVectorPtr& input,
       const VectorPtr& expected) {
     const auto typed = makeTypedExpr(expression, input->rowType());
-    ASSERT_TRUE(FunctionExpression::canEvaluate(typed));
+    ASSERT_TRUE(
+        FunctionExpression::canEvaluate(typed, queryCtx_->queryConfig()));
     ASSERT_FALSE(ASTExpression::canEvaluate(typed));
     facebook::velox::test::assertEqualVectors(expected, evaluate(typed, input));
   }
+
+  // Test typed aliases directly: SQL parsing can coerce generic comparisons
+  // to matching decimal types before the GPU evaluator sees them.
+  void assertComparisonAliases(
+      const core::TypedExprPtr& left,
+      const core::TypedExprPtr& right,
+      const RowVectorPtr& input,
+      const std::vector<std::optional<int32_t>>& ordering) {
+    for (const auto& comparison : comparisonAliases_) {
+      for (const auto& name : comparison.names) {
+        for (const auto reverse : {false, true}) {
+          SCOPED_TRACE(fmt::format("{}, reverse={}", name, reverse));
+          auto expression = std::make_shared<core::CallTypedExpr>(
+              BOOLEAN(),
+              reverse ? std::vector<core::TypedExprPtr>{right, left}
+                      : std::vector<core::TypedExprPtr>{left, right},
+              name);
+          ASSERT_TRUE(
+              FunctionExpression::canEvaluate(
+                  expression, queryCtx_->queryConfig()));
+          ASSERT_FALSE(ASTExpression::canEvaluate(expression));
+          std::vector<std::optional<bool>> expected;
+          for (const auto& order : ordering) {
+            expected.push_back(
+                order.has_value()
+                    ? std::make_optional(
+                          comparison.results[1 + (reverse ? -*order : *order)])
+                    : std::nullopt);
+          }
+          facebook::velox::test::assertEqualVectors(
+              makeNullableFlatVector<bool>(expected),
+              evaluate(expression, input));
+        }
+      }
+    }
+  }
+
+  struct ComparisonAliases {
+    std::array<std::string, 3> names;
+    // Expected results when the left operand is less than, equal to, or
+    // greater than the right operand, respectively.
+    std::array<bool, 3> results;
+  };
+
+  const std::vector<ComparisonAliases> comparisonAliases_{
+      {{"decimal_equalto", "equalto", "eq"}, {false, true, false}},
+      {{"decimal_notequalto", "notequalto", "neq"}, {true, false, true}},
+      {{"decimal_lessthan", "lessthan", "lt"}, {true, false, false}},
+      {{"decimal_lessthanorequal", "lessthanorequal", "lte"},
+       {true, true, false}},
+      {{"decimal_greaterthan", "greaterthan", "gt"}, {false, false, true}},
+      {{"decimal_greaterthanorequal", "greaterthanorequal", "gte"},
+       {false, true, true}}};
 
   struct CpuComparisonCase {
     std::string name;
@@ -104,7 +158,7 @@ class DecimalComparisonTest : public CudfFunctionBaseTest {
       "decimal_greaterthanorequal"};
 };
 
-TEST_F(DecimalComparisonTest, cpuInputEncodings) {
+TEST_F(DecimalComparisonTest, inputEncodings) {
   const auto left =
       makeFlatVector<int64_t>({1000, 2000, 3000, 400}, DECIMAL(6, 2));
   const auto right =
@@ -144,7 +198,7 @@ TEST_F(DecimalComparisonTest, cpuInputEncodings) {
   }
 }
 
-TEST_F(DecimalComparisonTest, cpuBatchInputs) {
+TEST_F(DecimalComparisonTest, batchInputs) {
   for (const vector_size_t size : {70, 140}) {
     SCOPED_TRACE(size);
     VectorPtr left;
@@ -179,7 +233,7 @@ TEST_F(DecimalComparisonTest, cpuBatchInputs) {
   }
 }
 
-TEST_F(DecimalComparisonTest, cpuSelectedRows) {
+TEST_F(DecimalComparisonTest, selectedRows) {
   // The CPU tests exclude the first 13 of 130 rows using SelectivityVector.
   // The GPU fixture evaluates whole batches, so select the same rows in a
   // query and retain row IDs to check each selected row's result.
@@ -218,7 +272,7 @@ TEST_F(DecimalComparisonTest, cpuSelectedRows) {
   }
 }
 
-TEST_F(DecimalComparisonTest, cpuWideScaleFallback) {
+TEST_F(DecimalComparisonTest, wideScaleFallback) {
   // These CPU cases need 39 digits when DECIMAL(6, 1) is aligned to scale 34.
   // Preserve the CPU types and expected results while checking GPU rejection.
   const auto left = makeFlatVector<int128_t>(
@@ -262,11 +316,14 @@ TEST_F(DecimalComparisonTest, cpuWideScaleFallback) {
     for (const auto& [encoding, input] : inputs) {
       SCOPED_TRACE(encoding);
       const auto typed = makeTypedExpr(expression, input->rowType());
-      ASSERT_FALSE(FunctionExpression::canEvaluate(typed));
+      ASSERT_FALSE(
+          FunctionExpression::canEvaluate(typed, queryCtx_->queryConfig()));
       ASSERT_FALSE(ASTExpression::canEvaluate(typed));
       ASSERT_FALSE(canExprRunOnGpu(typed, execCtx_.queryCtx(), pool_.get()));
       ASSERT_EQ(
-          createCudfFunction(comparison.name, typed, pool_.get()), nullptr);
+          createCudfFunction(
+              comparison.name, typed, pool_.get(), queryCtx_->queryConfig()),
+          nullptr);
       const auto plan = exec::test::PlanBuilder()
                             .values({input})
                             .project({expression})
@@ -283,6 +340,10 @@ TEST_F(DecimalComparisonTest, cpuWideScaleFallback) {
 TEST_F(DecimalComparisonTest, columns) {
   const std::vector<std::pair<TypePtr, TypePtr>> types{
       {DECIMAL(18, 0), DECIMAL(18, 0)},
+      {DECIMAL(10, 0), DECIMAL(10, 9)},
+      {DECIMAL(18, 0), DECIMAL(18, 10)},
+      {DECIMAL(18, 0), DECIMAL(18, 18)},
+      {DECIMAL(19, 0), DECIMAL(19, 19)},
       {DECIMAL(38, 0), DECIMAL(38, 0)},
       {DECIMAL(12, 2), DECIMAL(14, 4)},
       {DECIMAL(18, 2), DECIMAL(38, 4)},
@@ -329,12 +390,80 @@ TEST_F(DecimalComparisonTest, columns) {
         auto expression = fmt::format("{}({})", comparison, arguments);
         SCOPED_TRACE(expression);
         auto typed = makeTypedExpr(expression, input->rowType());
-        ASSERT_TRUE(FunctionExpression::canEvaluate(typed));
+        ASSERT_TRUE(
+            FunctionExpression::canEvaluate(typed, queryCtx_->queryConfig()));
         ASSERT_FALSE(ASTExpression::canEvaluate(typed));
         assertExpressionMatchesCpu(expression, input, input->rowType());
       }
     }
   }
+}
+
+TEST_F(DecimalComparisonTest, promotedColumns) {
+  // Rescaling 2^54 from scale 0 to scale 10 in DECIMAL64 wraps to zero.
+  constexpr int64_t kLarge = int64_t{1} << 54;
+  const auto input = makeRowVector({
+      makeNullableFlatVector<int64_t>(
+          {0, 1, -1, kLarge, -kLarge, std::nullopt, 0, std::nullopt},
+          DECIMAL(18, 0)),
+      makeNullableFlatVector<int64_t>(
+          {0,
+           10'000'000'000,
+           -10'000'000'000,
+           0,
+           0,
+           0,
+           std::nullopt,
+           std::nullopt},
+          DECIMAL(18, 10)),
+  });
+  assertComparisonAliases(
+      std::make_shared<core::FieldAccessTypedExpr>(DECIMAL(18, 0), "c0"),
+      std::make_shared<core::FieldAccessTypedExpr>(DECIMAL(18, 10), "c1"),
+      input,
+      {0, 0, 0, 1, -1, std::nullopt, std::nullopt, std::nullopt});
+}
+
+TEST_F(DecimalComparisonTest, promotedScalars) {
+  constexpr int64_t kLarge = int64_t{1} << 54;
+  const auto integralInput = makeRowVector({makeNullableFlatVector<int64_t>(
+      {kLarge, -kLarge, 0, std::nullopt}, DECIMAL(18, 0))});
+  auto integralColumn =
+      std::make_shared<core::FieldAccessTypedExpr>(DECIMAL(18, 0), "c0");
+  auto fractionalZero = std::make_shared<core::ConstantTypedExpr>(
+      makeFlatVector<int64_t>({0}, DECIMAL(18, 10)));
+  assertComparisonAliases(
+      integralColumn, fractionalZero, integralInput, {1, -1, 0, std::nullopt});
+  auto fractionalNull = std::make_shared<core::ConstantTypedExpr>(
+      makeNullableFlatVector<int64_t>({std::nullopt}, DECIMAL(18, 10)));
+  assertComparisonAliases(
+      integralColumn,
+      fractionalNull,
+      integralInput,
+      {std::nullopt, std::nullopt, std::nullopt, std::nullopt});
+
+  const auto fractionalInput = makeRowVector({makeNullableFlatVector<int64_t>(
+      {0, 10'000'000'000, -10'000'000'000, std::nullopt}, DECIMAL(18, 10))});
+  auto fractionalColumn =
+      std::make_shared<core::FieldAccessTypedExpr>(DECIMAL(18, 10), "c0");
+  for (const auto value : {kLarge, -kLarge}) {
+    SCOPED_TRACE(value);
+    auto integralLiteral = std::make_shared<core::ConstantTypedExpr>(
+        makeFlatVector<int64_t>({value}, DECIMAL(18, 0)));
+    const auto order = value > 0 ? -1 : 1;
+    assertComparisonAliases(
+        fractionalColumn,
+        integralLiteral,
+        fractionalInput,
+        {order, order, order, std::nullopt});
+  }
+  auto integralNull = std::make_shared<core::ConstantTypedExpr>(
+      makeNullableFlatVector<int64_t>({std::nullopt}, DECIMAL(18, 0)));
+  assertComparisonAliases(
+      fractionalColumn,
+      integralNull,
+      fractionalInput,
+      {std::nullopt, std::nullopt, std::nullopt, std::nullopt});
 }
 
 TEST_F(DecimalComparisonTest, constants) {
@@ -406,10 +535,133 @@ TEST_F(DecimalComparisonTest, hashJoinResidual) {
   exec::test::AssertQueryBuilder(plan).assertResults(expected);
 }
 
+TEST_F(DecimalComparisonTest, hashJoinPromotedResidual) {
+  constexpr int64_t kLarge = int64_t{1} << 54;
+  const auto probe = makeRowVector(
+      {"probe_key", "integral"},
+      {makeFlatVector<int64_t>({1, 1, 1}),
+       makeNullableFlatVector<int64_t>(
+           {kLarge, -kLarge, std::nullopt}, DECIMAL(18, 0))});
+  const auto build = makeRowVector(
+      {"build_key", "fractional"},
+      {makeFlatVector<int64_t>({1}),
+       makeFlatVector<int64_t>({0}, DECIMAL(18, 10))});
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  const auto plan = exec::test::PlanBuilder(planNodeIdGenerator)
+                        .values({probe})
+                        .hashJoin(
+                            {"probe_key"},
+                            {"build_key"},
+                            exec::test::PlanBuilder(planNodeIdGenerator)
+                                .values({build})
+                                .planNode(),
+                            "decimal_greaterthan(integral, fractional)",
+                            {"probe_key", "integral"},
+                            core::JoinType::kInner)
+                        .planNode();
+  const auto expected = makeRowVector({
+      makeFlatVector<int64_t>({1}),
+      makeFlatVector<int64_t>({kLarge}, DECIMAL(18, 0)),
+  });
+  exec::test::AssertQueryBuilder(plan).assertResults(expected);
+}
+
+TEST_F(DecimalComparisonTest, aliasesRejectExcessPrecision) {
+  const std::vector<std::pair<TypePtr, TypePtr>> types{
+      {DECIMAL(20, 0), DECIMAL(20, 19)},
+      {DECIMAL(38, 0), DECIMAL(18, 2)},
+      {DECIMAL(38, 0), DECIMAL(38, 38)}};
+  for (const auto& [leftType, rightType] : types) {
+    SCOPED_TRACE(leftType->toString() + ", " + rightType->toString());
+    auto left = std::make_shared<core::FieldAccessTypedExpr>(leftType, "left");
+    auto right =
+        std::make_shared<core::FieldAccessTypedExpr>(rightType, "right");
+    auto leftLiteral = std::make_shared<core::ConstantTypedExpr>(
+        makeDecimalVector(leftType, {0}));
+    auto rightLiteral = std::make_shared<core::ConstantTypedExpr>(
+        makeDecimalVector(rightType, {0}));
+    const std::vector<std::vector<core::TypedExprPtr>> arguments{
+        {left, right},
+        {right, left},
+        {leftLiteral, right},
+        {right, leftLiteral},
+        {left, rightLiteral},
+        {rightLiteral, left}};
+    for (const auto& comparison : comparisonAliases_) {
+      for (const auto& name : comparison.names) {
+        SCOPED_TRACE(name);
+        for (const auto& inputs : arguments) {
+          auto expression =
+              std::make_shared<core::CallTypedExpr>(BOOLEAN(), inputs, name);
+          ASSERT_FALSE(
+              FunctionExpression::canEvaluate(
+                  expression, queryCtx_->queryConfig()));
+          ASSERT_FALSE(ASTExpression::canEvaluate(expression));
+          ASSERT_FALSE(
+              canExprRunOnGpu(expression, execCtx_.queryCtx(), pool_.get()));
+          ASSERT_EQ(
+              createCudfFunction(
+                  name, expression, pool_.get(), queryCtx_->queryConfig()),
+              nullptr);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(DecimalComparisonTest, registrationScope) {
+  const std::string prefix = "comparison_scope_";
+  registerBuiltinFunctions(prefix);
+  auto left =
+      std::make_shared<core::FieldAccessTypedExpr>(DECIMAL(18, 0), "left");
+  auto right =
+      std::make_shared<core::FieldAccessTypedExpr>(DECIMAL(18, 10), "right");
+  auto expression = [&](const std::string& name) {
+    return std::make_shared<core::CallTypedExpr>(
+        BOOLEAN(), std::vector<core::TypedExprPtr>{left, right}, prefix + name);
+  };
+  for (const auto& comparison : comparisonAliases_) {
+    // Builtins retain generic decimal comparisons, including promotion.
+    for (size_t i = 1; i < comparison.names.size(); ++i) {
+      SCOPED_TRACE(comparison.names[i]);
+      const auto typed = expression(comparison.names[i]);
+      ASSERT_TRUE(
+          FunctionExpression::canEvaluate(typed, queryCtx_->queryConfig()));
+      ASSERT_NE(
+          createCudfFunction(
+              prefix + comparison.names[i],
+              typed,
+              pool_.get(),
+              queryCtx_->queryConfig()),
+          nullptr);
+    }
+    const auto& sparkName = comparison.names[0];
+    SCOPED_TRACE(sparkName);
+    const auto typed = expression(sparkName);
+    ASSERT_FALSE(
+        FunctionExpression::canEvaluate(typed, queryCtx_->queryConfig()));
+    ASSERT_EQ(
+        createCudfFunction(
+            prefix + sparkName, typed, pool_.get(), queryCtx_->queryConfig()),
+        nullptr);
+  }
+
+  registerSparkFunctions(prefix);
+  for (const auto& comparison : comparisons_) {
+    SCOPED_TRACE(comparison);
+    const auto typed = expression(comparison);
+    ASSERT_TRUE(
+        FunctionExpression::canEvaluate(typed, queryCtx_->queryConfig()));
+    ASSERT_NE(
+        createCudfFunction(
+            prefix + comparison, typed, pool_.get(), queryCtx_->queryConfig()),
+        nullptr);
+  }
+}
+
 TEST_F(DecimalComparisonTest, selection) {
-  // Aligning scales must not overflow the common decimal storage width.
+  // Aligning scales must not require more than 38 digits.
   const std::vector<std::pair<TypePtr, TypePtr>> unsupportedTypes{
-      {DECIMAL(18, 0), DECIMAL(18, 18)},
       {DECIMAL(38, 0), DECIMAL(38, 38)},
       {DECIMAL(38, 0), DECIMAL(18, 2)},
       {BIGINT(), BIGINT()},
@@ -425,13 +677,17 @@ TEST_F(DecimalComparisonTest, selection) {
               std::make_shared<core::FieldAccessTypedExpr>(leftType, "left"),
               std::make_shared<core::FieldAccessTypedExpr>(rightType, "right")},
           comparison);
-      ASSERT_FALSE(FunctionExpression::canEvaluate(expression));
+      ASSERT_FALSE(
+          FunctionExpression::canEvaluate(
+              expression, queryCtx_->queryConfig()));
       ASSERT_EQ(
-          createCudfFunction(comparison, expression, pool_.get()), nullptr);
+          createCudfFunction(
+              comparison, expression, pool_.get(), queryCtx_->queryConfig()),
+          nullptr);
     }
   }
 
-  registerBuiltinFunctions("spark_");
+  registerSparkFunctions("spark_");
   auto decimal =
       std::make_shared<core::FieldAccessTypedExpr>(DECIMAL(18, 2), "value");
   auto literal = std::make_shared<core::ConstantTypedExpr>(
@@ -442,7 +698,8 @@ TEST_F(DecimalComparisonTest, selection) {
         BOOLEAN(),
         std::vector<core::TypedExprPtr>{decimal, decimal},
         "spark_" + comparison);
-    ASSERT_TRUE(FunctionExpression::canEvaluate(prefixed));
+    ASSERT_TRUE(
+        FunctionExpression::canEvaluate(prefixed, queryCtx_->queryConfig()));
 
     for (const auto& resultType :
          std::vector<TypePtr>{BIGINT(), DECIMAL(18, 2)}) {
@@ -450,16 +707,22 @@ TEST_F(DecimalComparisonTest, selection) {
           resultType,
           std::vector<core::TypedExprPtr>{decimal, decimal},
           comparison);
-      ASSERT_FALSE(FunctionExpression::canEvaluate(invalidResult));
+      ASSERT_FALSE(
+          FunctionExpression::canEvaluate(
+              invalidResult, queryCtx_->queryConfig()));
     }
 
     for (const auto& arguments : std::vector<std::vector<core::TypedExprPtr>>{
              {decimal}, {decimal, decimal, decimal}, {literal, literal}}) {
       auto unsupported = std::make_shared<core::CallTypedExpr>(
           BOOLEAN(), arguments, comparison);
-      ASSERT_FALSE(FunctionExpression::canEvaluate(unsupported));
+      ASSERT_FALSE(
+          FunctionExpression::canEvaluate(
+              unsupported, queryCtx_->queryConfig()));
       ASSERT_EQ(
-          createCudfFunction(comparison, unsupported, pool_.get()), nullptr);
+          createCudfFunction(
+              comparison, unsupported, pool_.get(), queryCtx_->queryConfig()),
+          nullptr);
     }
   }
 }

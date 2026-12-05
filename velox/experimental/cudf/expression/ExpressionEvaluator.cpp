@@ -78,6 +78,7 @@
 
 #include <cuda/std/chrono>
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <limits>
@@ -1301,6 +1302,52 @@ std::unique_ptr<cudf::column> finalizeDecimalDivision(
   return cudf::cast(result->view(), resultType, stream, withTempMr(mr));
 }
 
+// Both operands must fit after aligning to the larger scale. Short-decimal
+// inputs may require DECIMAL128 even when neither input uses that storage.
+std::optional<cudf::data_type> decimalComparisonType(
+    const Type& leftType,
+    const Type& rightType) {
+  const auto [leftPrecision, leftScale] = getDecimalPrecisionScale(leftType);
+  const auto [rightPrecision, rightScale] = getDecimalPrecisionScale(rightType);
+  const auto commonScale = std::max(leftScale, rightScale);
+  const auto commonPrecision = std::max(
+      leftPrecision + commonScale - leftScale,
+      rightPrecision + commonScale - rightScale);
+  if (commonPrecision > LongDecimalType::kMaxPrecision) {
+    return std::nullopt;
+  }
+  return cudf::data_type{
+      commonPrecision > ShortDecimalType::kMaxPrecision
+          ? cudf::type_id::DECIMAL128
+          : cudf::type_id::DECIMAL64,
+      numeric::scale_type{-commonScale}};
+}
+
+exec::FunctionSignaturePtr decimalComparisonSignature() {
+  return exec::FunctionSignatureBuilder()
+      .integerVariable("a_precision")
+      .integerVariable("a_scale")
+      .integerVariable("b_precision")
+      .integerVariable("b_scale")
+      .returnType("boolean")
+      .argumentType("decimal(a_precision, a_scale)")
+      .argumentType("decimal(b_precision, b_scale)")
+      .build();
+}
+
+bool canCompareDecimals(
+    const core::TypedExprPtr& expr,
+    const core::QueryConfig&) {
+  if (expr->inputs().size() != 2 || expr->type()->kind() != TypeKind::BOOLEAN) {
+    return false;
+  }
+  const auto& left = expr->inputs()[0];
+  const auto& right = expr->inputs()[1];
+  return left->type()->isDecimal() && right->type()->isDecimal() &&
+      !(left->isConstantKind() && right->isConstantKind()) &&
+      decimalComparisonType(*left->type(), *right->type()).has_value();
+}
+
 class BinaryFunction : public CudfFunction {
  public:
   BinaryFunction(
@@ -1313,6 +1360,27 @@ class BinaryFunction : public CudfFunction {
     }
     VELOX_CHECK_EQ(
         expr->inputs().size(), 2, "binary function expects exactly 2 inputs");
+    auto isComparisonOp = [](cudf::binary_operator op) {
+      switch (op) {
+        case cudf::binary_operator::EQUAL:
+        case cudf::binary_operator::NOT_EQUAL:
+        case cudf::binary_operator::GREATER:
+        case cudf::binary_operator::GREATER_EQUAL:
+        case cudf::binary_operator::LESS:
+        case cudf::binary_operator::LESS_EQUAL:
+          return true;
+        default:
+          return false;
+      }
+    };
+    if (isComparisonOp(op_) && expr->inputs()[0]->type()->isDecimal() &&
+        expr->inputs()[1]->type()->isDecimal()) {
+      decimalComparisonType_ = decimalComparisonType(
+          *expr->inputs()[0]->type(), *expr->inputs()[1]->type());
+      VELOX_CHECK(
+          decimalComparisonType_.has_value(),
+          "Decimal comparison requires more than 38 digits");
+    }
     if (expr->inputs()[0]->isConstantKind()) {
       left_ = makeScalarFromConstantExpr(expr->inputs()[0], pool);
     } else if (expr->inputs()[1]->isConstantKind()) {
@@ -1328,19 +1396,6 @@ class BinaryFunction : public CudfFunction {
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) const override {
-    auto isComparisonOp = [](cudf::binary_operator op) {
-      switch (op) {
-        case cudf::binary_operator::EQUAL:
-        case cudf::binary_operator::NOT_EQUAL:
-        case cudf::binary_operator::GREATER:
-        case cudf::binary_operator::GREATER_EQUAL:
-        case cudf::binary_operator::LESS:
-        case cudf::binary_operator::LESS_EQUAL:
-          return true;
-        default:
-          return false;
-      }
-    };
     if (left_ == nullptr && right_ == nullptr) {
       if (op_ == cudf::binary_operator::DIV && cudf::is_fixed_point(type_)) {
         auto lhsView = asView(inputColumns[0]);
@@ -1373,17 +1428,8 @@ class BinaryFunction : public CudfFunction {
       }
       auto lhsView = asView(inputColumns[0]);
       auto rhsView = asView(inputColumns[1]);
-      if (isComparisonOp(op_) && cudf::is_fixed_point(lhsView.type()) &&
-          cudf::is_fixed_point(rhsView.type())) {
-        auto lhsScale = -lhsView.type().scale();
-        auto rhsScale = -rhsView.type().scale();
-        auto targetScale = lhsScale > rhsScale ? lhsScale : rhsScale;
-        auto targetTypeId = (lhsView.type().id() == cudf::type_id::DECIMAL128 ||
-                             rhsView.type().id() == cudf::type_id::DECIMAL128)
-            ? cudf::type_id::DECIMAL128
-            : cudf::type_id::DECIMAL64;
-        auto targetType =
-            cudf::data_type{targetTypeId, numeric::scale_type{-targetScale}};
+      if (decimalComparisonType_.has_value()) {
+        const auto targetType = *decimalComparisonType_;
         std::unique_ptr<cudf::column> lhsCast;
         std::unique_ptr<cudf::column> rhsCast;
         if (lhsView.type() != targetType) {
@@ -1442,17 +1488,8 @@ class BinaryFunction : public CudfFunction {
         return finalizeDecimalDivision(std::move(result), type_, stream, mr);
       }
       auto lhsView = asView(inputColumns[0]);
-      if (isComparisonOp(op_) && cudf::is_fixed_point(lhsView.type()) &&
-          cudf::is_fixed_point(right_->type())) {
-        auto lhsScale = -lhsView.type().scale();
-        auto rhsScale = -right_->type().scale();
-        auto targetScale = lhsScale > rhsScale ? lhsScale : rhsScale;
-        auto targetTypeId = (lhsView.type().id() == cudf::type_id::DECIMAL128 ||
-                             right_->type().id() == cudf::type_id::DECIMAL128)
-            ? cudf::type_id::DECIMAL128
-            : cudf::type_id::DECIMAL64;
-        auto targetType =
-            cudf::data_type{targetTypeId, numeric::scale_type{-targetScale}};
+      if (decimalComparisonType_.has_value()) {
+        const auto targetType = *decimalComparisonType_;
         std::unique_ptr<cudf::column> lhsCast;
         if (lhsView.type() != targetType) {
           lhsCast = cudf::cast(lhsView, targetType, stream, withTempMr(mr));
@@ -1502,17 +1539,8 @@ class BinaryFunction : public CudfFunction {
       return finalizeDecimalDivision(std::move(result), type_, stream, mr);
     }
     auto rhsView = asView(inputColumns[0]);
-    if (isComparisonOp(op_) && cudf::is_fixed_point(left_->type()) &&
-        cudf::is_fixed_point(rhsView.type())) {
-      auto lhsScale = -left_->type().scale();
-      auto rhsScale = -rhsView.type().scale();
-      auto targetScale = lhsScale > rhsScale ? lhsScale : rhsScale;
-      auto targetTypeId = (left_->type().id() == cudf::type_id::DECIMAL128 ||
-                           rhsView.type().id() == cudf::type_id::DECIMAL128)
-          ? cudf::type_id::DECIMAL128
-          : cudf::type_id::DECIMAL64;
-      auto targetType =
-          cudf::data_type{targetTypeId, numeric::scale_type{-targetScale}};
+    if (decimalComparisonType_.has_value()) {
+      const auto targetType = *decimalComparisonType_;
       std::unique_ptr<cudf::column> rhsCast;
       if (rhsView.type() != targetType) {
         rhsCast = cudf::cast(rhsView, targetType, stream, withTempMr(mr));
@@ -1544,6 +1572,7 @@ class BinaryFunction : public CudfFunction {
  private:
   const cudf::binary_operator op_;
   const cudf::data_type type_;
+  std::optional<cudf::data_type> decimalComparisonType_;
   int32_t decimalPrecision_{0};
   std::unique_ptr<cudf::scalar> left_;
   std::unique_ptr<cudf::scalar> right_;
@@ -2955,6 +2984,23 @@ std::shared_ptr<CudfFunction> createCudfFunction(
   return nullptr;
 }
 
+void registerDecimalComparisonFunction(
+    const std::string& name,
+    cudf::binary_operator op) {
+  registerCudfFunction(
+      name,
+      [op](
+          const std::string&,
+          const core::TypedExprPtr& expr,
+          memory::MemoryPool* pool,
+          const core::QueryConfig&) {
+        return std::make_shared<BinaryFunction>(expr, op, pool);
+      },
+      {decimalComparisonSignature()},
+      /*overwrite=*/true,
+      canCompareDecimals);
+}
+
 bool registerBuiltinFunctions(const std::string& prefix) {
   using exec::FunctionSignatureBuilder;
 
@@ -3455,17 +3501,6 @@ bool registerBuiltinFunctions(const std::string& prefix) {
   // regular comparison operators
   //
 
-  const auto decimalComparisonSignature =
-      FunctionSignatureBuilder()
-          .integerVariable("a_precision")
-          .integerVariable("a_scale")
-          .integerVariable("b_precision")
-          .integerVariable("b_scale")
-          .returnType("boolean")
-          .argumentType("decimal(a_precision, a_scale)")
-          .argumentType("decimal(b_precision, b_scale)")
-          .build();
-
   const std::vector<exec::FunctionSignaturePtr> comparisonSignatures{
       FunctionSignatureBuilder()
           .returnType("boolean")
@@ -3487,7 +3522,7 @@ bool registerBuiltinFunctions(const std::string& prefix) {
           .argumentType("date")
           .argumentType("date")
           .build(),
-      decimalComparisonSignature};
+      decimalComparisonSignature()};
 
   auto registerComparisonOp = [&](const std::vector<std::string>& aliases,
                                   cudf::binary_operator op) {
@@ -3500,7 +3535,15 @@ bool registerBuiltinFunctions(const std::string& prefix) {
             const core::QueryConfig&) {
           return std::make_shared<BinaryFunction>(expr, op, pool);
         },
-        comparisonSignatures);
+        comparisonSignatures,
+        /*overwrite=*/true,
+        [](const core::TypedExprPtr& expr, const core::QueryConfig& config) {
+          const auto hasDecimalInput = std::any_of(
+              expr->inputs().begin(),
+              expr->inputs().end(),
+              [](const auto& input) { return input->type()->isDecimal(); });
+          return !hasDecimalInput || canCompareDecimals(expr, config);
+        });
   };
 
   registerComparisonOp(
@@ -3518,54 +3561,6 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       {prefix + "greaterthan", prefix + "gt"}, cudf::binary_operator::GREATER);
   registerComparisonOp(
       {prefix + "lessthan", prefix + "lt"}, cudf::binary_operator::LESS);
-
-  auto canCompareDecimals = [](const core::TypedExprPtr& expr) {
-    if (expr->inputs().size() != 2 ||
-        expr->type()->kind() != TypeKind::BOOLEAN) {
-      return false;
-    }
-    const auto& left = expr->inputs()[0];
-    const auto& right = expr->inputs()[1];
-    if (!left->type()->isDecimal() || !right->type()->isDecimal() ||
-        (left->isConstantKind() && right->isConstantKind())) {
-      return false;
-    }
-
-    const auto [leftPrecision, leftScale] =
-        getDecimalPrecisionScale(*left->type());
-    const auto [rightPrecision, rightScale] =
-        getDecimalPrecisionScale(*right->type());
-    const auto commonScale = std::max(leftScale, rightScale);
-    const auto maxPrecision =
-        left->type()->isLongDecimal() || right->type()->isLongDecimal()
-        ? LongDecimalType::kMaxPrecision
-        : ShortDecimalType::kMaxPrecision;
-    // Comparisons align scales in the widest input storage type. Only accept
-    // types whose complete value ranges fit after that rescaling.
-    return leftPrecision + commonScale - leftScale <= maxPrecision &&
-        rightPrecision + commonScale - rightScale <= maxPrecision;
-  };
-  for (const auto& [name, op] :
-       std::vector<std::pair<std::string, cudf::binary_operator>>{
-           {"decimal_equalto", cudf::binary_operator::EQUAL},
-           {"decimal_notequalto", cudf::binary_operator::NOT_EQUAL},
-           {"decimal_lessthan", cudf::binary_operator::LESS},
-           {"decimal_lessthanorequal", cudf::binary_operator::LESS_EQUAL},
-           {"decimal_greaterthan", cudf::binary_operator::GREATER},
-           {"decimal_greaterthanorequal",
-            cudf::binary_operator::GREATER_EQUAL}}) {
-    registerCudfFunction(
-        prefix + name,
-        [op](
-            const std::string&,
-            const core::TypedExprPtr& expr,
-            memory::MemoryPool* pool) {
-          return std::make_shared<BinaryFunction>(expr, op, pool);
-        },
-        {decimalComparisonSignature},
-        /*overwrite=*/true,
-        canCompareDecimals);
-  }
 
   //
   // regular unary operators
@@ -4154,10 +4149,11 @@ std::unordered_set<std::string> referencedInputFields(
   return fields;
 }
 
-namespace {
-
-// Floating-to-integral and floating-to-decimal constant folding uses CPU casts
-// that differ from Spark at rounding and saturation boundaries.
+// CPU floating-to-decimal folding can differ from Spark. Keep the constant
+// numeric-cast fallback until Spark-side folding is supported.
+// TODO: Align CPU floating-to-decimal conversion with Spark. Tracking
+// discussion:
+// https://github.com/velox-foundation/velox/pull/19623#discussion_r4554459405
 bool containsConstantFloatingNumericCast(
     const core::TypedExprPtr& expr,
     core::QueryCtx* queryCtx,
@@ -4166,8 +4162,8 @@ bool containsConstantFloatingNumericCast(
       (expr->type()->isDecimal() || expr->type()->isTinyint() ||
        expr->type()->isSmallint() || expr->type()->isInteger() ||
        expr->type()->isBigint()) &&
-      expr->asUnchecked<core::CallTypedExpr>()->name().ends_with(
-          "spark_legacy_cast")) {
+      exprRegistryName(expr) ==
+          CudfConfig::getInstance().functionNamePrefix + "spark_legacy_cast") {
     const auto& input = expr->inputs()[0];
     if (input->type()->isReal() || input->type()->isDouble()) {
       const auto optimizedInput = queryCtx != nullptr && pool != nullptr
@@ -4188,6 +4184,8 @@ bool containsConstantFloatingNumericCast(
   }
   return false;
 }
+
+namespace {
 
 // True if the expression tree contains a timezone-sensitive date_trunc call.
 // date_trunc on a timestamp needs the session timezone when

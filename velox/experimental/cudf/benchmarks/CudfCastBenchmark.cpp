@@ -31,15 +31,17 @@
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/FlatVector.h"
 
+#include <cudf/utilities/error.hpp>
+
 #include <cuda_runtime_api.h>
 
 #include <folly/Benchmark.h>
-#include <folly/ScopeGuard.h>
 #include <folly/init/Init.h>
 
 #include <bit>
 #include <iostream>
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -77,6 +79,7 @@ struct CastCase {
   TypePtr source;
   TypePtr target;
   std::vector<DecimalFixture> fixtures;
+  bool randomCents{false};
 };
 
 int128_t parseUnscaled(const char* text) {
@@ -160,8 +163,14 @@ std::vector<CastCase> castCases() {
     for (const auto& target :
          {DECIMAL(15, 2), DECIMAL(18, 6), DECIMAL(38, 6)}) {
       cases.push_back(
-          {name + "_common_to_" + target->toString(), source, target, {}});
+          {name + "_eighths_to_" + target->toString(), source, target, {}});
     }
+    cases.push_back(
+        {name + "_random_cents_to_DECIMAL(15, 2)",
+         source,
+         DECIMAL(15, 2),
+         {},
+         true});
     cases.push_back(
         {name + "_rounding_and_nonfinite",
          source,
@@ -226,18 +235,33 @@ class CastBenchmark {
         stream_(cudfGlobalStreamPool().get_stream()),
         mr_(get_output_mr()) {
     auto values = BaseVector::create(spec_.source, size, pool_.get());
+    // Keep both source types and batch sizes on the same reproducible values.
+    // Integer cents provide an independent DECIMAL(15,2) reference.
+    std::mt19937 random{19623};
+    if (spec_.randomCents) {
+      cents_.reserve(size);
+    }
     for (vector_size_t row = 0; row < size; ++row) {
       const auto j = row % 1000;
+      const auto cents = spec_.randomCents
+          ? static_cast<int64_t>(random() % 2'000'001U) - 1'000'000
+          : 0;
+      if (spec_.randomCents) {
+        cents_.push_back(cents);
+      }
       if (spec_.source->isReal()) {
-        const float value = !spec_.fixtures.empty()
+        const float value = spec_.randomCents
+            ? static_cast<float>(cents) / 100.0F
+            : !spec_.fixtures.empty()
             ? std::bit_cast<float>(static_cast<uint32_t>(fixture(row).bits))
             : spec_.target->isDecimal() ? (row % 7 - 3) / 8.0F
                                         : static_cast<float>(1.2345678 * j);
         values->asFlatVector<float>()->set(row, value);
       } else if (spec_.source->isDouble()) {
-        const double value = !spec_.fixtures.empty()
-            ? std::bit_cast<double>(fixture(row).bits)
-            : (row % 7 - 3) / 8.0;
+        const double value = spec_.randomCents
+            ? static_cast<double>(cents) / 100.0
+            : !spec_.fixtures.empty() ? std::bit_cast<double>(fixture(row).bits)
+                                      : (row % 7 - 3) / 8.0;
         values->asFlatVector<double>()->set(row, value);
       } else if (spec_.source->isInteger()) {
         values->asFlatVector<int32_t>()->set(row, 12345 * j);
@@ -271,15 +295,13 @@ class CastBenchmark {
     evalCtx_ =
         std::make_unique<exec::EvalCtx>(&execCtx_, cpu_.get(), input_.get());
     VELOX_CHECK(canExprRunOnGpu(expr, queryCtx_.get(), pool_.get()));
-    auto& config = CudfConfig::getInstance();
-    const auto previousMode = config.numericFloatToDecimalEnabled;
-    SCOPE_EXIT {
-      config.numericFloatToDecimalEnabled = previousMode;
-    };
+    const core::QueryConfig configs[]{
+        core::QueryConfig{{}},
+        core::QueryConfig{
+            {{CudfConfig::kCudfNumericFloatToDecimalEnabled, "true"}}}};
     for (int mode = 0; mode < 2; ++mode) {
-      config.numericFloatToDecimalEnabled = mode != 0;
       gpu_[mode] = createCudfExpression(
-          expr, input_->rowType(), pool_.get(), queryCtx_->queryConfig());
+          expr, input_->rowType(), pool_.get(), configs[mode]);
       // Direct FunctionExpression selects the production registered CUDA cast;
       // the benchmark must never silently become a CPU expression evaluator.
       VELOX_CHECK(std::dynamic_pointer_cast<FunctionExpression>(gpu_[mode]));
@@ -305,7 +327,11 @@ class CastBenchmark {
     BaseVector::flattenVector(cpuResults[0]);
     auto expected = cpuResults[0];
     auto numericExpected = expected;
-    if (!spec_.fixtures.empty()) {
+    if (spec_.randomCents) {
+      expected = expectedCents();
+      numericExpected = expected;
+      differences(expected, cpuResults[0], true, "cpu_expected");
+    } else if (!spec_.fixtures.empty()) {
       expected = expectedFixtures(0);
       numericExpected = expectedFixtures(1);
       differences(expectedFixtures(2), cpuResults[0], true, "cpu_expected");
@@ -402,6 +428,18 @@ class CastBenchmark {
     return spec_.fixtures[row % spec_.fixtures.size()];
   }
 
+  VectorPtr expectedCents() const {
+    auto result = BaseVector::create(spec_.target, input_->size(), pool_.get());
+    for (vector_size_t row = 0; row < input_->size(); ++row) {
+      if (input_->childAt(0)->isNullAt(row)) {
+        result->setNull(row, true);
+      } else {
+        result->asFlatVector<int64_t>()->set(row, cents_[row]);
+      }
+    }
+    return result;
+  }
+
   VectorPtr expectedFixtures(int mode) const {
     auto result = BaseVector::create(spec_.target, input_->size(), pool_.get());
     for (vector_size_t row = 0; row < input_->size(); ++row) {
@@ -487,6 +525,7 @@ class CastBenchmark {
   cuda::stream_ref stream_;
   rmm::device_async_resource_ref mr_;
   RowVectorPtr input_;
+  std::vector<int64_t> cents_;
   std::unique_ptr<exec::ExprSet> cpu_;
   std::unique_ptr<exec::EvalCtx> evalCtx_;
   CudfExpressionPtr gpu_[2];
@@ -500,16 +539,15 @@ void runBenchmarks() {
   memory::MemoryManager::initialize(memory::MemoryManager::Options{});
   functions::sparksql::registerFunctions();
   auto& config = CudfConfig::getInstance();
-  VELOX_CHECK(!config.numericFloatToDecimalEnabled);
   config.allowCpuFallback = false;
   registerCudf();
   registerSparkFunctions("");
   int device = -1;
   cudaDeviceProp properties{};
-  VELOX_CHECK(cudaGetDevice(&device) == cudaSuccess);
-  VELOX_CHECK(cudaGetDeviceProperties(&properties, device) == cudaSuccess);
+  CUDF_CUDA_TRY(cudaGetDevice(&device));
+  CUDF_CUDA_TRY(cudaGetDeviceProperties(&properties, device));
   char pci[32]{};
-  VELOX_CHECK(cudaDeviceGetPCIBusId(pci, sizeof(pci), device) == cudaSuccess);
+  CUDF_CUDA_TRY(cudaDeviceGetPCIBusId(pci, sizeof(pci), device));
   std::cout << fmt::format(
       "GPU device={} name={} pci={} uuid=", device, properties.name, pci);
   for (const auto byte : properties.uuid.bytes) {

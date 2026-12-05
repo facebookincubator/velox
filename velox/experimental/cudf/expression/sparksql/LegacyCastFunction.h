@@ -23,9 +23,11 @@ namespace facebook::velox::cudf_velox::sparksql {
 /// Evaluates numeric spark_legacy_cast calls with non-ANSI overflow semantics.
 class LegacyCastFunction : public CudfFunction {
  public:
-  explicit LegacyCastFunction(const core::TypedExprPtr& expr);
+  LegacyCastFunction(
+      const core::TypedExprPtr& expr,
+      const core::QueryConfig& config);
 
-  /// Accepts supported numeric conversions under the configured cast policy.
+  /// Accepts supported numeric conversions.
   /// Literal inputs are unsupported; constant-encoded columns are supported.
   static bool canEvaluate(const core::TypedExprPtr& expr);
 
@@ -46,8 +48,8 @@ class LegacyCastFunction : public CudfFunction {
   // checks.
   bool needsSparkKernel_;
 
-  // Capture the process-wide conversion policy when constructing the function.
-  bool numericFloatToDecimalEnabled_;
+  // Capture this query's conversion policy when constructing the function.
+  const bool numericFloatToDecimalEnabled_;
 };
 
 } // namespace facebook::velox::cudf_velox::sparksql

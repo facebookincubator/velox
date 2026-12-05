@@ -317,6 +317,11 @@ velox_add_cudf_test(
     fmt::fmt
 )
 
+if(VELOX_ENABLE_SPARK_FUNCTIONS)
+  target_link_libraries(velox_cudf_table_scan_test velox_functions_spark_specialforms)
+  target_compile_definitions(velox_cudf_table_scan_test PRIVATE VELOX_ENABLE_SPARK_FUNCTIONS)
+endif()
+
 # Disabling writer tests until we re-add writing ability to CudfHiveConnector
 # velox_add_cudf_test(
 #   NAME velox_cudf_table_write_test

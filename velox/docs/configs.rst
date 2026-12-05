@@ -1725,7 +1725,8 @@ Note: These configurations are experimental and subject to change.
      - bool
      - false
      - Experimental numeric REAL/DOUBLE-to-DECIMAL conversion without exact Java decimal reconstruction.
-       May change rounded values and overflow NULLs relative to Spark. Set before constructing cast functions.
+       May change rounded values and overflow NULLs relative to Spark. Set in the query's ``QueryConfig``;
+       each cast function captures its query's value at construction. Other queries are unaffected.
        Other casts and input NULL propagation are unchanged. The default retains exact conversion with a guarded fast path.
    * - cudf.allow_cpu_fallback
      - bool

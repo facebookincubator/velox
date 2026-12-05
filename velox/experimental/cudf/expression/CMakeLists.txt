@@ -39,8 +39,6 @@ add_library(
   prestosql/UnixtimeFunctions.cpp
   SparkFunctions.cpp
   sparksql/DateAddFunction.cpp
-  sparksql/FloatingPointToDecimal.cuh
-  sparksql/NumericFloatingPointToDecimal.cuh
   sparksql/HashFunction.cpp
   sparksql/LegacyCastFunction.cpp
   sparksql/LegacyCastFunction.h

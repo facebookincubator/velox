@@ -16,18 +16,22 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
+#include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 #include "velox/experimental/cudf/expression/SparkFunctions.h"
 #include "velox/experimental/cudf/tests/CudfFunctionBaseTest.h"
+#include "velox/experimental/cudf/tests/sparksql/Java17CastCorpus.h"
 
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/registration/Register.h"
 #include "velox/type/DecimalUtil.h"
+#include "velox/type/HugeInt.h"
 
 #include <cudf/copying.hpp>
 
 #include <folly/ScopeGuard.h>
 
 #include <bit>
+#include <iterator>
 #include <limits>
 
 namespace facebook::velox::cudf_velox {
@@ -77,10 +81,45 @@ class LegacyCastTest : public CudfFunctionBaseTest {
         expected, evaluate(expr, makeRowVector({input})));
   }
 
-  void assertCastMatchesSpark(
-      const VectorPtr& input,
-      const VectorPtr& expected) {
-    assertCastEquals(input, expected);
+  template <typename T, typename Bits, size_t Size>
+  void assertJava17Corpus(const java17_cast::DecimalCase<Bits> (&cases)[Size]) {
+    const auto size = static_cast<vector_size_t>(Size);
+    auto input = makeFlatVector<T>(size + 1, [&](auto row) {
+      return row == size ? T{} : std::bit_cast<T>(cases[row].bits);
+    });
+    // Include an input NULL in every batch independently of nonfinite inputs.
+    input->setNull(size, true);
+    for (size_t i = 0; i < std::size(java17_cast::kTargets); ++i) {
+      const auto& [precision, scale] = java17_cast::kTargets[i];
+      const auto target = DECIMAL(precision, scale);
+      SCOPED_TRACE(input->type()->toString() + " -> " + target->toString());
+      std::vector<std::optional<int64_t>> shortExpected;
+      std::vector<std::optional<int128_t>> longExpected;
+      for (const auto& fixture : cases) {
+        // The generator already rounded and checked precision. Parse only the
+        // resulting integer, without invoking any CPU floating-point cast.
+        const auto* text = fixture.unscaled[i];
+        if (target->isShortDecimal()) {
+          shortExpected.push_back(
+              text ? std::optional<int64_t>(
+                         static_cast<int64_t>(HugeInt::parse(text)))
+                   : std::nullopt);
+        } else {
+          longExpected.push_back(
+              text ? std::optional<int128_t>(HugeInt::parse(text))
+                   : std::nullopt);
+        }
+      }
+      if (target->isShortDecimal()) {
+        shortExpected.push_back(std::nullopt);
+        assertCastEquals(
+            input, makeNullableFlatVector<int64_t>(shortExpected, target));
+      } else {
+        longExpected.push_back(std::nullopt);
+        assertCastEquals(
+            input, makeNullableFlatVector<int128_t>(longExpected, target));
+      }
+    }
   }
 };
 
@@ -185,7 +224,7 @@ TEST_F(LegacyCastTest, floatingPointToIntegral) {
                 INT64_MIN,
                 0,
                 std::nullopt})}) {
-    assertCastMatchesSpark(input, expected);
+    assertCastEquals(input, expected);
   }
   input = makeNullableFlatVector<float>(
       {0,
@@ -268,7 +307,7 @@ TEST_F(LegacyCastTest, floatingPointToIntegral) {
                 INT64_MIN,
                 0,
                 std::nullopt})}) {
-    assertCastMatchesSpark(input, expected);
+    assertCastEquals(input, expected);
   }
 }
 
@@ -449,7 +488,7 @@ TEST_F(LegacyCastTest, floatingPointToDecimal) {
       exec::ExprSet expressions({castExpr(VARCHAR(), target)}, &execCtx_);
       auto expected = functions::test::FunctionBaseTest::evaluate(
           expressions, makeRowVector({texts}));
-      assertCastMatchesSpark(values, expected);
+      assertCastEquals(values, expected);
     }
   };
   assertReference(input, reference);
@@ -470,17 +509,24 @@ TEST_F(LegacyCastTest, floatingPointToDecimal) {
           {"0.0",
            "-0.0",
            "0.0",
-           "NaN",
-           "Infinity",
-           "-Infinity",
-           "NaN",
+           std::nullopt,
+           std::nullopt,
+           std::nullopt,
+           std::nullopt,
            std::nullopt}));
+}
+
+TEST_F(LegacyCastTest, floatingPointToDecimalJava17Corpus) {
+  queryCtx_->testingOverrideConfigUnsafe(
+      {{CudfConfig::kCudfNumericFloatToDecimalEnabled, "false"}});
+  assertJava17Corpus<double>(java17_cast::kDoubleCases);
+  assertJava17Corpus<float>(java17_cast::kRealCases);
 }
 
 TEST_F(LegacyCastTest, floatingPointToDecimalFastPathBoundaries) {
   // Expected unscaled values come from Java 17 BigDecimal.valueOf(value)
   // followed by setScale(scale, HALF_UP), independently of either cast helper.
-  assertCastMatchesSpark(
+  assertCastEquals(
       makeFlatVector<double>({37.175, -37.175}),
       makeFlatVector<int64_t>({3'718, -3'718}, DECIMAL(15, 2)));
 
@@ -488,13 +534,13 @@ TEST_F(LegacyCastTest, floatingPointToDecimalFastPathBoundaries) {
   for (const auto scale : {18, 19}) {
     const int128_t unscaled =
         scale == 18 ? 100'000'000'000'000LL : 1'000'000'000'000'000LL;
-    assertCastMatchesSpark(
+    assertCastEquals(
         makeFlatVector<double>({0.0001, -0.0001}),
         makeFlatVector<int128_t>({unscaled, -unscaled}, DECIMAL(38, scale)));
   }
 
   // Adjacent input values straddle the scaled-magnitude guard at 2^52.
-  assertCastMatchesSpark(
+  assertCastEquals(
       makeFlatVector<double>(
           {std::bit_cast<double>(0x42c47ae147ae147aULL),
            std::bit_cast<double>(0x42c47ae147ae147bULL),
@@ -507,7 +553,7 @@ TEST_F(LegacyCastTest, floatingPointToDecimalFastPathBoundaries) {
            -4'503'599'627'370'496LL},
           DECIMAL(18, 2)));
 
-  assertCastMatchesSpark(
+  assertCastEquals(
       makeFlatVector<double>(
           {std::bit_cast<double>(0x47d2ced32a16a1b0ULL), 1e38}),
       makeNullableFlatVector<int128_t>(
@@ -517,12 +563,8 @@ TEST_F(LegacyCastTest, floatingPointToDecimalFastPathBoundaries) {
 }
 
 TEST_F(LegacyCastTest, numericFloatingPointToDecimalCommonValues) {
-  auto& config = CudfConfig::getInstance();
-  const auto previous = config.numericFloatToDecimalEnabled;
-  SCOPE_EXIT {
-    config.numericFloatToDecimalEnabled = previous;
-  };
-  config.numericFloatToDecimalEnabled = true;
+  queryCtx_->testingOverrideConfigUnsafe(
+      {{CudfConfig::kCudfNumericFloatToDecimalEnabled, "true"}});
 
   assertCastEquals(
       makeNullableFlatVector<double>(
@@ -541,14 +583,72 @@ TEST_F(LegacyCastTest, numericFloatingPointToDecimalCommonValues) {
       makeNullableFlatVector<double>({12.75, -12.75, std::nullopt}), BIGINT());
 }
 
-TEST_F(LegacyCastTest, numericFloatingPointToDecimalCompatibilityDifferences) {
-  EXPECT_FALSE(CudfConfig{}.numericFloatToDecimalEnabled);
-  auto& config = CudfConfig::getInstance();
-  const auto previous = config.numericFloatToDecimalEnabled;
-  SCOPE_EXIT {
-    config.numericFloatToDecimalEnabled = previous;
+TEST_F(LegacyCastTest, numericModeIsQueryScopedAndCaptured) {
+  auto numericQuery = core::QueryCtx::create();
+  numericQuery->testingOverrideConfigUnsafe(
+      {{CudfConfig::kCudfNumericFloatToDecimalEnabled, "true"}});
+  const auto target = DECIMAL(18, 18);
+  const auto expr = castExpr(REAL(), target);
+  // The fixture's query has no override and must retain exact conversion,
+  // even while another query has opted into numeric conversion.
+  auto exactFunction = createCudfFunction(
+      "spark_legacy_cast", expr, pool_.get(), queryCtx_->queryConfig());
+  auto numericFunction = createCudfFunction(
+      "spark_legacy_cast", expr, pool_.get(), numericQuery->queryConfig());
+  ASSERT_NE(exactFunction, nullptr);
+  ASSERT_NE(numericFunction, nullptr);
+
+  auto input = makeRowVector(
+      {makeNullableFlatVector<float>({0.1F, -0.1F, std::nullopt})});
+  auto stream = cudfGlobalStreamPool().get_stream();
+  auto resource = get_output_mr();
+  auto table = with_arrow::toCudfTable(input, pool_.get(), stream, resource);
+  std::vector<ColumnOrView> columns;
+  columns.emplace_back(table->view().column(0));
+  const auto outputType = ROW("c0", target);
+  auto check = [&](const std::shared_ptr<CudfFunction>& function,
+                   int64_t unscaled) {
+    ASSERT_NE(function, nullptr);
+    auto result = function->eval(columns, stream, resource);
+    auto actual = with_arrow::toVeloxColumn(
+        cudf::table_view({asView(result)}),
+        pool_.get(),
+        outputType,
+        "",
+        stream,
+        resource);
+    actual->setType(outputType);
+    velox::test::assertEqualVectors(
+        makeNullableFlatVector<int64_t>(
+            {unscaled, -unscaled, std::nullopt}, target),
+        actual->childAt(0));
   };
-  config.numericFloatToDecimalEnabled = true;
+  constexpr int64_t kExact = 100'000'001'490'116'120LL;
+  constexpr int64_t kNumeric = 100'000'001'490'116'119LL;
+  check(exactFunction, kExact);
+  check(numericFunction, kNumeric);
+
+  // Existing functions own their captured policy, even if the source query
+  // configs change. Newly created functions observe the updated values.
+  queryCtx_->testingOverrideConfigUnsafe(
+      {{CudfConfig::kCudfNumericFloatToDecimalEnabled, "true"}});
+  numericQuery->testingOverrideConfigUnsafe(
+      {{CudfConfig::kCudfNumericFloatToDecimalEnabled, "false"}});
+  check(numericFunction, kNumeric);
+  check(exactFunction, kExact);
+  check(
+      createCudfFunction(
+          "spark_legacy_cast", expr, pool_.get(), queryCtx_->queryConfig()),
+      kNumeric);
+  check(
+      createCudfFunction(
+          "spark_legacy_cast", expr, pool_.get(), numericQuery->queryConfig()),
+      kExact);
+}
+
+TEST_F(LegacyCastTest, numericFloatingPointToDecimalCompatibilityDifferences) {
+  queryCtx_->testingOverrideConfigUnsafe(
+      {{CudfConfig::kCudfNumericFloatToDecimalEnabled, "true"}});
 
   // These expected values are from the pinned numeric scaled_round algorithm,
   // not from Spark's Java 17 decimal-string conversion.
@@ -593,30 +693,27 @@ TEST_F(LegacyCastTest, numericFloatingPointToDecimalCompatibilityDifferences) {
       makeFlatVector<int128_t>(
           {numericBoundary, -numericBoundary}, DECIMAL(38, 0)));
 
-  // Construct new expressions with the default mode restored. The exact path
-  // retains Spark's values and overflow behavior.
-  config.numericFloatToDecimalEnabled = false;
-  assertCastMatchesSpark(
+  // New expressions read this query's updated policy. The exact path retains
+  // Spark's values and overflow behavior.
+  queryCtx_->testingOverrideConfigUnsafe(
+      {{CudfConfig::kCudfNumericFloatToDecimalEnabled, "false"}});
+  assertCastEquals(
       realInput,
       makeFlatVector<int64_t>(
           {100'000'001'490'116'120LL, -100'000'001'490'116'120LL},
           DECIMAL(18, 18)));
-  assertCastMatchesSpark(
+  assertCastEquals(
       doubleInput,
       makeFlatVector<int64_t>({-932'432'369'549'211LL}, DECIMAL(15, 4)));
-  assertCastMatchesSpark(
+  assertCastEquals(
       boundaryInput,
       makeNullableFlatVector<int128_t>(
           {std::nullopt, std::nullopt}, DECIMAL(38, 0)));
 }
 
 TEST_F(LegacyCastTest, numericFloatingPointToDecimalOverflowAndNulls) {
-  auto& config = CudfConfig::getInstance();
-  const auto previous = config.numericFloatToDecimalEnabled;
-  SCOPE_EXIT {
-    config.numericFloatToDecimalEnabled = previous;
-  };
-  config.numericFloatToDecimalEnabled = true;
+  queryCtx_->testingOverrideConfigUnsafe(
+      {{CudfConfig::kCudfNumericFloatToDecimalEnabled, "true"}});
 
   // Reject overflow before narrowing and check precision again after rounding.
   assertCastEquals(
@@ -765,9 +862,14 @@ TEST_F(LegacyCastTest, unsupportedCasts) {
        std::vector<std::vector<core::TypedExprPtr>>{{}, {ansi, ansi}}) {
     auto malformed = std::make_shared<core::CallTypedExpr>(
         INTEGER(), inputs, "spark_legacy_cast");
-    EXPECT_FALSE(FunctionExpression::canEvaluate(malformed));
+    EXPECT_FALSE(
+        FunctionExpression::canEvaluate(malformed, queryCtx_->queryConfig()));
     EXPECT_EQ(
-        createCudfFunction("spark_legacy_cast", malformed, pool_.get()),
+        createCudfFunction(
+            "spark_legacy_cast",
+            malformed,
+            pool_.get(),
+            queryCtx_->queryConfig()),
         nullptr);
   }
 
@@ -777,9 +879,14 @@ TEST_F(LegacyCastTest, unsupportedCasts) {
       std::vector<core::TypedExprPtr>{
           std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "c0")},
       "test_spark_legacy_cast");
-  EXPECT_TRUE(FunctionExpression::canEvaluate(prefixed));
+  EXPECT_TRUE(
+      FunctionExpression::canEvaluate(prefixed, queryCtx_->queryConfig()));
   EXPECT_NE(
-      createCudfFunction("test_spark_legacy_cast", prefixed, pool_.get()),
+      createCudfFunction(
+          "test_spark_legacy_cast",
+          prefixed,
+          pool_.get(),
+          queryCtx_->queryConfig()),
       nullptr);
 }
 
@@ -805,12 +912,51 @@ TEST_F(LegacyCastTest, constantFloatingDecimalCastFallback) {
             cast},
         "decimal_lessthan");
     EXPECT_FALSE(canExprRunOnGpu(comparison, execCtx_.queryCtx(), pool_.get()));
+    EXPECT_FALSE(
+        canJoinFilterRunOnGpu(comparison, execCtx_.queryCtx(), pool_.get()));
   }
   auto cast = std::make_shared<core::CallTypedExpr>(
       DECIMAL(15, 4),
       std::vector<core::TypedExprPtr>{constant},
       "spark_legacy_cast");
   EXPECT_FALSE(canExprRunOnGpu(cast, nullptr, nullptr));
+}
+
+TEST_F(LegacyCastTest, constantFloatingCastGuardUsesConfiguredPrefix) {
+  auto& config = CudfConfig::getInstance();
+  const auto oldPrefix = config.functionNamePrefix;
+  SCOPE_EXIT {
+    config.functionNamePrefix = oldPrefix;
+  };
+  auto constant = std::make_shared<core::ConstantTypedExpr>(
+      DOUBLE(), variant(1.2344499999999998));
+  auto zero = std::make_shared<core::ConstantTypedExpr>(DOUBLE(), variant(0.0));
+  auto foldedInput = std::make_shared<core::CallTypedExpr>(
+      DOUBLE(), std::vector<core::TypedExprPtr>{constant, zero}, "add");
+  for (const auto& prefix : {"", "test_"}) {
+    config.functionNamePrefix = prefix;
+    const auto name = config.functionNamePrefix + "spark_legacy_cast";
+    for (const auto& target : std::vector<TypePtr>{DECIMAL(15, 4), BIGINT()}) {
+      for (const auto& input :
+           std::vector<core::TypedExprPtr>{constant, foldedInput}) {
+        auto nestedCast = [&](const std::string& castName) {
+          auto cast = std::make_shared<core::CallTypedExpr>(
+              target, std::vector<core::TypedExprPtr>{input}, castName);
+          return std::make_shared<core::CallTypedExpr>(
+              BOOLEAN(), std::vector<core::TypedExprPtr>{cast}, "is_null");
+        };
+        EXPECT_TRUE(containsConstantFloatingNumericCast(
+            nestedCast(name), queryCtx_.get(), pool_.get()));
+        // A lookalike suffix must not reject an unrelated function.
+        EXPECT_FALSE(containsConstantFloatingNumericCast(
+            nestedCast("unrelated_" + name), queryCtx_.get(), pool_.get()));
+        if (!config.functionNamePrefix.empty()) {
+          EXPECT_FALSE(containsConstantFloatingNumericCast(
+              nestedCast("spark_legacy_cast"), queryCtx_.get(), pool_.get()));
+        }
+      }
+    }
+  }
 }
 
 TEST_F(LegacyCastTest, constantFloatingIntegralCastFallback) {
@@ -845,6 +991,8 @@ TEST_F(LegacyCastTest, constantFloatingIntegralCastFallback) {
             "lessthan");
         EXPECT_FALSE(
             canExprRunOnGpu(comparison, execCtx_.queryCtx(), pool_.get()));
+        EXPECT_FALSE(canJoinFilterRunOnGpu(
+            comparison, execCtx_.queryCtx(), pool_.get()));
       }
       auto cast = std::make_shared<core::CallTypedExpr>(
           target,
@@ -867,7 +1015,8 @@ TEST_F(LegacyCastTest, slicedInput) {
   std::vector<ColumnOrView> columns;
   columns.emplace_back(slices[0]);
   auto expr = castExpr(DOUBLE(), INTEGER());
-  auto function = createCudfFunction("spark_legacy_cast", expr, pool_.get());
+  auto function = createCudfFunction(
+      "spark_legacy_cast", expr, pool_.get(), queryCtx_->queryConfig());
   ASSERT_NE(function, nullptr);
   auto result = function->eval(columns, stream, resource);
   auto outputType = ROW("c0", INTEGER());

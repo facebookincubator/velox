@@ -53,6 +53,9 @@
 #include "velox/exec/tests/utils/LocalExchangeSource.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/expression/ExprToSubfieldFilter.h"
+#ifdef VELOX_ENABLE_SPARK_FUNCTIONS
+#include "velox/functions/sparksql/specialforms/SparkCastExpr.h"
+#endif
 #include "velox/type/TimestampConversion.h"
 #include "velox/type/Type.h"
 #include "velox/type/tests/SubfieldFiltersBuilder.h"
@@ -2691,6 +2694,86 @@ TEST_F(TableScanTest, remainingFilterEligibility) {
   testPreloadedSplits("c0 % 2 = 0", true);
   testPreloadedSplits("c0 not in (1, 3)", false);
 }
+
+#ifdef VELOX_ENABLE_SPARK_FUNCTIONS
+TEST_F(TableScanTest, remainingFilterConstantFloatingCastEligibility) {
+  functions::sparksql::registerSparkCastModeSpecialForms();
+  const auto decimalType = DECIMAL(15, 4);
+  const auto data = makeRowVector(
+      {"c0", "c1"},
+      {makeFlatVector<int64_t>({10'000, 12'344, 12'345, 20'000}, decimalType),
+       makeFlatVector<bool>({false, false, false, true})});
+  const auto rowType = data->rowType();
+
+  const auto testFilter = [&](const core::TypedExprPtr& input,
+                              int64_t expectedDecimal,
+                              bool expectCudfScan) {
+    const auto cast = std::make_shared<core::CallTypedExpr>(
+        decimalType,
+        std::vector<core::TypedExprPtr>{input},
+        "spark_legacy_cast");
+    const auto comparison = std::make_shared<core::CallTypedExpr>(
+        BOOLEAN(),
+        std::vector<core::TypedExprPtr>{
+            std::make_shared<core::FieldAccessTypedExpr>(decimalType, "c0"),
+            cast},
+        "eq");
+    // The OR across columns keeps the cast in the remaining filter, where
+    // scan optimization would otherwise fold it before GPU eligibility.
+    const auto filter = std::make_shared<core::CallTypedExpr>(
+        BOOLEAN(),
+        std::vector<core::TypedExprPtr>{
+            comparison,
+            std::make_shared<core::FieldAccessTypedExpr>(BOOLEAN(), "c1")},
+        "or");
+    SCOPED_TRACE(filter->toString());
+    const auto plan =
+        PlanBuilder(pool())
+            .startTableScan()
+            .outputType(rowType)
+            .tableHandle(makeTableHandle("parquet_table", rowType, {}, filter))
+            .endTableScan()
+            .planNode();
+    // A file no earlier scan read; see wasCudfScanUsed().
+    const auto filePath = TempFilePath::create();
+    writeToFile(filePath->getPath(), data);
+    std::shared_ptr<Task> task;
+    const auto actual = AssertQueryBuilder(plan)
+                            .config(CudfConfig::kCudfEnabled, true)
+                            .splits(makeCudfHiveConnectorSplits({filePath}))
+                            .copyResults(pool(), task);
+    assertEqualResults(
+        {makeRowVector(
+            {"c0", "c1"},
+            {makeFlatVector<int64_t>({expectedDecimal, 20'000}, decimalType),
+             makeFlatVector<bool>({false, true})})},
+        {actual});
+    EXPECT_EQ(wasCudfScanUsed(task, plan->id()), expectCudfScan);
+  };
+
+  // CPU folding rounds this to 1.2345; Spark rounds it to 1.2344. Keep the
+  // scan on CPU until the floating cast can be folded with Spark semantics.
+  const auto literal = std::make_shared<core::ConstantTypedExpr>(
+      DOUBLE(), variant(1.2344499999999998));
+  testFilter(literal, 12'345, false);
+  testFilter(
+      std::make_shared<core::CallTypedExpr>(
+          DOUBLE(),
+          std::vector<core::TypedExprPtr>{
+              literal,
+              std::make_shared<core::ConstantTypedExpr>(
+                  DOUBLE(), variant(0.0))},
+          "plus"),
+      12'345,
+      false);
+
+  // A safe integral literal cast still folds away and keeps the scan on GPU.
+  testFilter(
+      std::make_shared<core::ConstantTypedExpr>(BIGINT(), variant(int64_t{1})),
+      10'000,
+      true);
+}
+#endif
 
 TEST_F(TableScanTest, subfieldFilterEligibility) {
   auto rowType = ROW("c0", BIGINT());

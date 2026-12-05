@@ -70,8 +70,8 @@ void registerSparkFunctions(const std::string& prefix) {
       [](const std::string&,
          const core::TypedExprPtr& expr,
          memory::MemoryPool*,
-         const core::QueryConfig&) {
-        return std::make_shared<sparksql::LegacyCastFunction>(expr);
+         const core::QueryConfig& config) {
+        return std::make_shared<sparksql::LegacyCastFunction>(expr, config);
       },
       {},
       /*overwrite=*/true,
@@ -79,6 +79,17 @@ void registerSparkFunctions(const std::string& prefix) {
         return sparksql::LegacyCastFunction::canEvaluate(expr);
       });
 
+  for (const auto& [name, op] :
+       std::vector<std::pair<std::string, cudf::binary_operator>>{
+           {"decimal_equalto", cudf::binary_operator::EQUAL},
+           {"decimal_notequalto", cudf::binary_operator::NOT_EQUAL},
+           {"decimal_lessthan", cudf::binary_operator::LESS},
+           {"decimal_lessthanorequal", cudf::binary_operator::LESS_EQUAL},
+           {"decimal_greaterthan", cudf::binary_operator::GREATER},
+           {"decimal_greaterthanorequal",
+            cudf::binary_operator::GREATER_EQUAL}}) {
+    registerDecimalComparisonFunction(prefix + name, op);
+  }
 
   const std::vector<exec::FunctionSignaturePtr> subStringSignatures{
       FunctionSignatureBuilder()

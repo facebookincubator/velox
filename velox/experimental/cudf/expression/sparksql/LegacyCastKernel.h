@@ -40,6 +40,6 @@ std::unique_ptr<cudf::column> legacyCastNumeric(
     int32_t targetPrecision,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr,
-    bool numericFloatToDecimalEnabled = false);
+    bool numericFloatToDecimalEnabled);
 
 } // namespace facebook::velox::cudf_velox::sparksql

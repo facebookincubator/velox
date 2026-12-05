@@ -393,7 +393,18 @@ ScanFilters splitAndFoldFilters(
 // accepts.
 std::optional<std::string> unsupportedFiltersReason(
     const ScanFilters& filters,
-    core::QueryCtx* remainingFilterQueryCtx) {
+    const core::TypedExprPtr& unfoldedRemainingFilter,
+    core::QueryCtx* remainingFilterQueryCtx,
+    memory::MemoryPool* pool) {
+  // Extraction and folding can erase Spark floating-point casts whose CPU
+  // constant values differ from Spark. Check the original filter as well.
+  if (unfoldedRemainingFilter &&
+      containsConstantFloatingNumericCast(
+          unfoldedRemainingFilter, remainingFilterQueryCtx, pool)) {
+    return fmt::format(
+        "Remaining filter with a constant Spark floating-point cast requires Spark-side folding: {}",
+        unfoldedRemainingFilter->toString());
+  }
   // The cuDF data source does not sample rows.
   if (filters.sampleRate < 1) {
     return fmt::format("Sampling is not supported: {}", filters.sampleRate);
@@ -478,7 +489,11 @@ std::optional<std::string> CudfHiveDataSource::cannotReadReason(
       connectorQueryCtx.expressionEvaluator(),
       queryCtx.get(),
       connectorQueryCtx.memoryPool());
-  return unsupportedFiltersReason(filters, queryCtx.get());
+  return unsupportedFiltersReason(
+      filters,
+      hiveTableHandle->remainingFilter(),
+      queryCtx.get(),
+      connectorQueryCtx.memoryPool());
 }
 
 CudfHiveDataSource::CudfHiveDataSource(
@@ -599,8 +614,8 @@ CudfHiveDataSource::CudfHiveDataSource(
   optimizeQueryCtx_ = makeRemainingFilterQueryCtx(*connectorQueryCtx);
   auto filters = splitAndFoldFilters(
       *tableHandle_, expressionEvaluator_, optimizeQueryCtx_.get(), pool_);
-  const auto reason =
-      unsupportedFiltersReason(filters, optimizeQueryCtx_.get());
+  const auto reason = unsupportedFiltersReason(
+      filters, tableHandle_->remainingFilter(), optimizeQueryCtx_.get(), pool_);
   VELOX_CHECK(
       !reason.has_value(),
       "Table scan must run on the CPU data source: {}",
