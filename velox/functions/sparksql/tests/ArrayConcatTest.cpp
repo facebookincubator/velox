@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 using namespace facebook::velox::test;
@@ -156,6 +158,19 @@ TEST_F(ArrayConcatTest, unknown) {
   const auto expected =
       makeArrayVectorFromJson<UnknownValue>({"[null, null, null]"});
   testExpression("concat(c0, c1)", {array1, array2}, expected);
+}
+
+TEST_F(ArrayConcatTest, sizeLimit) {
+  // One array of 2^28 constant elements, concatenated 8 times, gives 2^31
+  // elements, above Spark's limit, without allocating them.
+  constexpr vector_size_t kSize = 1 << 28;
+  const auto array = makeArrayVector({0}, makeConstant<int64_t>(1, kSize));
+
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluate(
+          "concat(c0, c0, c0, c0, c0, c0, c0, c0)", makeRowVector({array})),
+      spark_error_code::kCollectionSizeLimitExceededFunction,
+      "(2147483648 vs. 2147483632) Unsuccessful try to concat arrays with 2147483648 elements due to exceeding the array size limit 2147483632.");
 }
 
 } // namespace

@@ -13,6 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 using namespace facebook::velox::test;
@@ -271,14 +273,73 @@ TEST_F(ArrayInsertTest, posGTArraySize) {
       "array_insert(c0, 3, null::INTEGER, false)", {arrays}, expected);
 
   // Insert into position INT_MAX.
-  EXPECT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       evaluateExpression("array_insert(c0, 2147483647, 0, false)", {arrays}),
-      VeloxUserError);
+      spark_error_code::kCollectionSizeLimitExceededFunction,
+      "(2147483647 vs. 10000) The size of result array must be less than or equal to 10000.");
   // Insert into position INT_MIN.
-  EXPECT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       evaluateExpression(
           "array_insert(c0, cast(-2147483648 as integer), 0, false)", {arrays}),
-      VeloxUserError);
+      spark_error_code::kCollectionSizeLimitExceededFunction,
+      "(2147483648 vs. 10000) The size of result array must be less than or equal to 10000.");
+  // Above the Velox limit but within Spark's limit.
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluateExpression("array_insert(c0, 10001, 0, false)", {arrays}),
+      error_code::kInvalidArgument.c_str(),
+      "(10001 vs. 10000) The size of result array must be less than or equal to 10000.");
+}
+
+// The Spark error code applies only above Spark's limit of 2147483632
+// elements.
+TEST_F(ArrayInsertTest, sparkSizeLimit) {
+  const auto arrays = makeArrayVectorFromJson<int64_t>({"[1]"});
+  const auto assertSize = [&](const std::string& expression,
+                              int64_t size,
+                              const char* errorCode) {
+    SCOPED_TRACE(expression);
+    VELOX_ASSERT_USER_THROW_CODE(
+        evaluateExpression(expression, {arrays}),
+        errorCode,
+        fmt::format(
+            "({} vs. 10000) The size of result array must be less than or equal to 10000.",
+            size));
+  };
+  const auto* sparkCode =
+      spark_error_code::kCollectionSizeLimitExceededFunction.data();
+  const auto* veloxCode = error_code::kInvalidArgument.c_str();
+
+  // Positive pos.
+  assertSize("array_insert(c0, 2147483632, 0, false)", 2147483632, veloxCode);
+  assertSize("array_insert(c0, 2147483633, 0, false)", 2147483633, sparkCode);
+
+  // Negative pos.
+  assertSize(
+      "array_insert(c0, cast(-2147483632 as integer), 0, false)",
+      2147483632,
+      veloxCode);
+  assertSize(
+      "array_insert(c0, cast(-2147483633 as integer), 0, false)",
+      2147483633,
+      sparkCode);
+
+  // Negative pos with legacyNegativeIndex, which adds 1 to the size.
+  assertSize(
+      "array_insert(c0, cast(-2147483631 as integer), 0, true)",
+      2147483632,
+      veloxCode);
+  assertSize(
+      "array_insert(c0, cast(-2147483632 as integer), 0, true)",
+      2147483633,
+      sparkCode);
+}
+
+TEST_F(ArrayInsertTest, zeroPos) {
+  const auto arrays = makeArrayVectorFromJson<int64_t>({"[1]"});
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluateExpression("array_insert(c0, 0, 0, false)", {arrays}),
+      spark_error_code::kInvalidIndexOfZero,
+      "Array insert position should not be 0.");
 }
 
 TEST_F(ArrayInsertTest, negativePos) {
