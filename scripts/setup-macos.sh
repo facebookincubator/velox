@@ -33,10 +33,10 @@ SCRIPT_DIR=$(dirname "${BASH_SOURCE[0]}")
 export INSTALL_PREFIX=${INSTALL_PREFIX:-"$(pwd)/deps-install"}
 source "$SCRIPT_DIR"/setup-common.sh
 PYTHON_VENV=${PYTHON_VENV:-"${SCRIPT_DIR}/../.venv"}
-# Allow installed package headers to be picked up before brew package headers
-# by tagging the brew packages to be system packages.
-# This is used during package builds.
-OS_CXXFLAGS=" -isystem $(brew --prefix)/include "
+# Search source-built dependency headers before Homebrew headers. Both paths
+# must be system includes: CMake may also mark INSTALL_PREFIX/include as system,
+# which makes an ordinary -I for the same directory ineffective.
+OS_CXXFLAGS=" -isystem \"${INSTALL_PREFIX}/include\" -isystem \"$(brew --prefix)/include\" "
 export OS_CXXFLAGS
 # Homebrew's unversioned openssl formula is OpenSSL 4 since 2026-09-25, and it
 # is no longer keg-only, so its headers and libraries are linked under
