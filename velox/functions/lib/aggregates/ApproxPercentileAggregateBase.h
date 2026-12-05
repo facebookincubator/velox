@@ -259,12 +259,16 @@ class ApproxPercentileAggregateBase : public exec::Aggregate {
             return;
           }
 
-          auto accumulator = initRawAccumulator(groups[row]);
+          auto group = groups[row];
+          auto tracker = trackRowSize(group);
+          auto accumulator = initRawAccumulator(group);
           accumulator->append(decodedValue_.valueAt<T>(row));
         });
       } else {
         rows.applyToSelected([&](auto row) {
-          auto accumulator = initRawAccumulator(groups[row]);
+          auto group = groups[row];
+          auto tracker = trackRowSize(group);
+          auto accumulator = initRawAccumulator(group);
           accumulator->append(decodedValue_.valueAt<T>(row));
         });
       }
@@ -530,6 +534,7 @@ class ApproxPercentileAggregateBase : public exec::Aggregate {
     exec::Aggregate::setAllNulls(groups, indices);
     for (auto i : indices) {
       auto group = groups[i];
+      auto tracker = trackRowSize(group);
       new (group + offset_)
           detail::KllSketchAccumulator<T>(allocator_, fixedRandomSeed_);
     }

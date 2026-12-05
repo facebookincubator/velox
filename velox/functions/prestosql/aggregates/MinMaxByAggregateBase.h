@@ -680,6 +680,10 @@ class MinMaxByNAggregate : public exec::Aggregate {
     return sizeof(AccumulatorType);
   }
 
+  bool isFixedSize() const override {
+    return false;
+  }
+
   void extractValues(char** groups, int32_t numGroups, VectorPtr* result)
       override {
     auto valuesArray = (*result)->as<ArrayVector>();
@@ -898,6 +902,7 @@ class MinMaxByNAggregate : public exec::Aggregate {
   }
 
   void addRawInput(char* group, vector_size_t index) {
+    auto tracker = trackRowSize(group);
     clearNull(group);
 
     auto* accumulator = value(group);
@@ -925,6 +930,7 @@ class MinMaxByNAggregate : public exec::Aggregate {
       char* group,
       vector_size_t index,
       IntermediateResult& result) {
+    auto tracker = trackRowSize(group);
     clearNull(group);
 
     auto* accumulator = value(group);

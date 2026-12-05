@@ -98,7 +98,9 @@ class TDigestAggregate : public exec::Aggregate {
       if (std::isnan(value)) {
         VELOX_USER_FAIL("Cannot add NaN to t-digest");
       }
-      auto* accumulator = getAccumulator(groups[row]);
+      auto* group = groups[row];
+      auto tracker = trackRowSize(group);
+      auto* accumulator = getAccumulator(group);
       if (hasCompression_) {
         checkAndSetCompression(accumulator, row);
       }
@@ -130,7 +132,6 @@ class TDigestAggregate : public exec::Aggregate {
       const SelectivityVector& rows,
       const std::vector<VectorPtr>& args) {
     DecodedVector decodedSerializedDigests;
-    TDigestAccumulator* accumulator = nullptr;
     decodedSerializedDigests.decode(*args[0], rows);
     std::vector<int16_t> positions;
     rows.applyToSelected([&](vector_size_t row) {
@@ -138,13 +139,14 @@ class TDigestAggregate : public exec::Aggregate {
       if (decodedSerializedDigests.isNullAt(row)) {
         return;
       }
+      char* targetGroup;
       if constexpr (kSingleGroup) {
-        if (!accumulator) {
-          accumulator = getAccumulator(group);
-        }
+        targetGroup = group;
       } else {
-        accumulator = getAccumulator(group[row]);
+        targetGroup = group[row];
       }
+      auto tracker = trackRowSize(targetGroup);
+      auto* accumulator = getAccumulator(targetGroup);
       auto serialized =
           decodedSerializedDigests.valueAt<facebook::velox::StringView>(row);
       accumulator->digest.mergeDeserialized(positions, serialized.data());
@@ -157,6 +159,7 @@ class TDigestAggregate : public exec::Aggregate {
       const std::vector<VectorPtr>& args,
       bool /*mayPushdown*/) override {
     decodeArguments(rows, args);
+    auto tracker = trackRowSize(group);
     auto* accumulator = getAccumulator(group);
     std::vector<int16_t> positions;
     rows.applyToSelected([&](vector_size_t row) {
