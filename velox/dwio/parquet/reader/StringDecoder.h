@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <string_view>
+#include <utility>
 
 #include <folly/lang/Bits.h>
 
@@ -64,6 +65,16 @@ class StringDecoder {
 
   template <bool hasNulls, typename Visitor>
   void readWithVisitor(const uint64_t* nulls, Visitor visitor) {
+    readWithVisitor<hasNulls>(
+        nulls, std::move(visitor), [](std::string_view value) {
+          return value;
+        });
+  }
+
+  /// Converts each decoded value before passing it to 'visitor'.
+  template <bool hasNulls, typename Visitor, typename Converter>
+  void
+  readWithVisitor(const uint64_t* nulls, Visitor visitor, Converter converter) {
     int32_t current = visitor.start();
     int32_t numValues = 0;
     skip<hasNulls>(current, 0, nulls);
@@ -90,7 +101,8 @@ class StringDecoder {
 
         // We are at a non-null value on a row to visit.
         toSkip = visitor.process(
-            fixedLength_ > 0 ? readFixedString() : readString(), atEnd);
+            converter(fixedLength_ > 0 ? readFixedString() : readString()),
+            atEnd);
       }
       ++current;
       ++numValues;

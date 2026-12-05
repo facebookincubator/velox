@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <string_view>
+
 #include <folly/lang/Bits.h>
 
 #include "velox/common/compression/Compression.h"
@@ -229,6 +231,9 @@ class PageReader {
   void prepareDictionary(const thrift::PageHeader& pageHeader);
   void makeDecoder();
 
+  // Converts the big-endian two's-complement bytes of a Parquet decimal.
+  static int128_t decodeByteArrayDecimal(std::string_view value);
+
   // For a non-top level leaf, reads the defs and sets 'leafNulls_' and
   // 'numRowsInPage_' accordingly. This is used for non-top level leaves when
   // 'hasChunkRepDefs_' is false.
@@ -325,6 +330,13 @@ class PageReader {
       } else if (encoding_ == thrift::Encoding::DELTA_BINARY_PACKED) {
         nullsFromFastPath = false;
         deltaBpDecoder_->readWithVisitor<true>(nulls, visitor);
+      } else if (
+          encoding_ == thrift::Encoding::PLAIN &&
+          type_->parquetType_ == thrift::Type::BYTE_ARRAY &&
+          type_->type()->isDecimal()) {
+        nullsFromFastPath = false;
+        stringDecoder_->readWithVisitor<true>(
+            nulls, visitor, decodeByteArrayDecimal);
       } else {
         directDecoder_->readWithVisitor<true>(
             nulls, visitor, nullsFromFastPath);
@@ -335,6 +347,12 @@ class PageReader {
         dictionaryIdDecoder_->readWithVisitor<false>(nullptr, dictVisitor);
       } else if (encoding_ == thrift::Encoding::DELTA_BINARY_PACKED) {
         deltaBpDecoder_->readWithVisitor<false>(nulls, visitor);
+      } else if (
+          encoding_ == thrift::Encoding::PLAIN &&
+          type_->parquetType_ == thrift::Type::BYTE_ARRAY &&
+          type_->type()->isDecimal()) {
+        stringDecoder_->readWithVisitor<false>(
+            nulls, visitor, decodeByteArrayDecimal);
       } else {
         directDecoder_->readWithVisitor<false>(
             nulls,
