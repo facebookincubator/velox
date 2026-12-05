@@ -5207,6 +5207,72 @@ TEST_P(BatchReaderChunkedTest, hybridFlatMapNullAndEmptyMaps) {
   verifyHybridFlatMapNullAndEmptyMaps();
 }
 
+// A Hybrid FlatMap group writes no streams in a stripe whose maps are all
+// null or empty or lack the group's keys. BatchReader gives each stream
+// missing from a stripe a null decoder.
+TEST_P(BatchReaderTest, hybridFlatMapGroupWithoutStreams) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  const auto makeStripe = [&](const std::vector<std::string>& maps) {
+    return vectorMaker.rowVector(
+        {"hybrid_map"},
+        {vectorMaker.mapVectorFromJson<int32_t, int64_t>(maps)});
+  };
+
+  // Group {1, 2} has no keys in stripes 1 and 2, and Default has none in
+  // stripes 2 and 3.
+  const std::vector<velox::VectorPtr> stripes{
+      makeStripe({"{1: 10, 7: 70}", "{2: 20}"}),
+      makeStripe({"{7: 71}", "null", "{}"}),
+      makeStripe({"null", "{}", "null"}),
+      makeStripe({"{1: 13}", "null"}),
+  };
+
+  for (const auto keyPresenceMode :
+       {nimble::HybridFlatMap::KeyPresenceMode::kBitmap,
+        nimble::HybridFlatMap::KeyPresenceMode::kKeyList}) {
+    SCOPED_TRACE(
+        keyPresenceMode == nimble::HybridFlatMap::KeyPresenceMode::kBitmap
+            ? "bitmap"
+            : "key list");
+    auto writerOptions = createFlatMapWriterOptions();
+    writerOptions.hybridFlatMapColumns.emplace(
+        "hybrid_map",
+        nimble::test::makeHybridFlatMap(
+            nimble::ScalarKind::Int32, {{"1", "2"}}, keyPresenceMode));
+    const auto file = nimble::test::createNimbleFile(
+        *rootPool_, stripes, std::move(writerOptions));
+
+    auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+    auto reader = createBatchReader(readFile, *leafPool_);
+    const auto& hybridMap =
+        reader->schema()->asRow().childAt(0)->asHybridFlatMap();
+    const auto groupValueOffset = [](const auto& group) {
+      return group.valueType->asScalar().scalarDescriptor().offset();
+    };
+    for (const uint32_t stripe : {1, 2}) {
+      EXPECT_FALSE(existingStreamOffsets(*leafPool_, readFile.get(), stripe)
+                       .contains(groupValueOffset(hybridMap.groupAt(0))))
+          << "stripe " << stripe;
+    }
+    for (const uint32_t stripe : {2, 3}) {
+      EXPECT_FALSE(existingStreamOffsets(*leafPool_, readFile.get(), stripe)
+                       .contains(groupValueOffset(hybridMap.defaultGroup())))
+          << "stripe " << stripe;
+    }
+
+    velox::VectorPtr result;
+    for (const auto& expected : stripes) {
+      ASSERT_TRUE(reader->next(expected->size(), result));
+      ASSERT_EQ(result->size(), expected->size());
+      for (velox::vector_size_t row = 0; row < expected->size(); ++row) {
+        EXPECT_TRUE(vectorEquals(expected, result, row))
+            << "Mismatch at row " << row;
+      }
+    }
+    EXPECT_FALSE(reader->next(1, result));
+  }
+}
+
 // Verify mixed in-map streams: some keys present in all rows (all-true,
 // skipped), some keys present in only some rows (not all-true, written).
 TEST_P(BatchReaderTest, flatMapSkipAllTrueInMapStreamMixed) {
