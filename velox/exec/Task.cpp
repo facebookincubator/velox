@@ -24,7 +24,9 @@
 #include <string>
 
 #include <folly/Conv.h>
+#include <folly/container/F14Map.h>
 
+#include "velox/common/EnumDefine.h"
 #include "velox/common/base/Counters.h"
 #include "velox/common/base/StatsReporter.h"
 #include "velox/common/file/FileSystems.h"
@@ -305,19 +307,21 @@ void noMoreSplitsForStore(
 
 } // namespace
 
-std::string executionModeString(Task::ExecutionMode mode) {
-  switch (mode) {
-    case Task::ExecutionMode::kSerial:
-      return "Serial";
-    case Task::ExecutionMode::kParallel:
-      return "Parallel";
-    default:
-      return fmt::format("Unknown {}", static_cast<int>(mode));
-  }
+namespace {
+const auto& executionModeNames() {
+  static const folly::F14FastMap<Task::ExecutionMode, std::string_view> kNames =
+      {
+          {Task::ExecutionMode::kSerial, "Serial"},
+          {Task::ExecutionMode::kParallel, "Parallel"},
+      };
+  return kNames;
 }
+} // namespace
+
+VELOX_DEFINE_EMBEDDED_ENUM_NAME(Task, ExecutionMode, executionModeNames)
 
 std::ostream& operator<<(std::ostream& out, Task::ExecutionMode mode) {
-  return out << executionModeString(mode);
+  return out << Task::toName(mode);
 }
 
 std::string taskStateString(TaskState state) {

@@ -39,11 +39,13 @@
 #include "velox/exec/Exchange.h"
 #include "velox/exec/FixedPointLoop.h"
 #include "velox/exec/FixedPointSplit.h"
+#include "velox/exec/FixedPointStatNames.h"
 #include "velox/exec/FixedPointVerdicts.h"
 #include "velox/exec/MemoryReclaimer.h"
 #include "velox/exec/Operator.h"
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/PartitionFunction.h"
+#include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/Split.h"
 #include "velox/exec/Task.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
@@ -3897,6 +3899,27 @@ TEST_F(FixedPointTest, taskReachesTerminalStateWhenLoopFinishes) {
   }
 }
 
+// The FixedPoint node's operator stats count the loop's iterations, once per
+// task.
+TEST_F(FixedPointTest, numIterations) {
+  for (auto mode :
+       {exec::Task::ExecutionMode::kSerial,
+        exec::Task::ExecutionMode::kParallel}) {
+    SCOPED_TRACE(exec::Task::toName(mode));
+    const auto plan = countingNode();
+    auto task = makeTask(plan, mode, "iterations");
+    runToEnd(*task);
+    ASSERT_EQ(task->error(), nullptr);
+
+    const auto fixedPointStats =
+        PlanNodeStats::extract(task->taskStats(), plan->id());
+    const auto& iterations =
+        fixedPointStats.customStat(FixedPointStatNames::kNumIterations);
+    EXPECT_EQ(iterations.count, 1);
+    EXPECT_EQ(iterations.sum, 3);
+  }
+}
+
 // The owning task reports what each phase of the loop ran: the initial plan,
 // one entry per iteration with its body and convergence chains, and the
 // verdicts.  Timings are not checked; they may be zero on a coarse clock.
@@ -3905,7 +3928,7 @@ TEST_F(FixedPointTest, reportsExecutionStats) {
   for (auto mode :
        {exec::Task::ExecutionMode::kSerial,
         exec::Task::ExecutionMode::kParallel}) {
-    SCOPED_TRACE(executionModeString(mode));
+    SCOPED_TRACE(exec::Task::toName(mode));
     auto task = makeTask(countingNode(), mode, "stats");
     runToEnd(*task);
     ASSERT_EQ(task->error(), nullptr);
@@ -4026,7 +4049,7 @@ TEST_F(FixedPointTest, executionStatsBoundDetailedIterations) {
   for (auto mode :
        {exec::Task::ExecutionMode::kSerial,
         exec::Task::ExecutionMode::kParallel}) {
-    SCOPED_TRACE(executionModeString(mode));
+    SCOPED_TRACE(exec::Task::toName(mode));
     auto reports = std::make_shared<IterationReports>();
     auto options = reportingOptions(reports);
     const exec::Task* reportingTask = nullptr;
@@ -4136,7 +4159,7 @@ TEST_F(FixedPointTest, onIterationStatsFromNestedLoop) {
   for (auto mode :
        {exec::Task::ExecutionMode::kSerial,
         exec::Task::ExecutionMode::kParallel}) {
-    SCOPED_TRACE(executionModeString(mode));
+    SCOPED_TRACE(exec::Task::toName(mode));
     auto reports = std::make_shared<IterationReports>();
     const auto options = reportingOptions(reports);
     auto task = makeTask(plan, mode, "report-nested", &options);

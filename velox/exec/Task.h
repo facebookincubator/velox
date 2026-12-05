@@ -18,6 +18,7 @@
 #include <folly/container/IntrusiveList.h>
 #include <folly/stop_watch.h>
 
+#include "velox/common/EnumDeclare.h"
 #include "velox/common/base/SkewedPartitionBalancer.h"
 #include "velox/core/PlanFragment.h"
 #include "velox/core/QueryCtx.h"
@@ -95,6 +96,8 @@ class Task : public std::enable_shared_from_this<Task> {
     /// multiple driver threads and manages their lifecycle.
     kParallel,
   };
+
+  VELOX_DECLARE_EMBEDDED_ENUM_NAME(ExecutionMode);
 
   /// Creates a task to execute a plan fragment, but doesn't start execution
   /// until Task::start() method is called.
@@ -1877,18 +1880,8 @@ bool registerSplitListenerFactory(
 bool unregisterSplitListenerFactory(
     const std::shared_ptr<SplitListenerFactory>& factory);
 
-std::string executionModeString(Task::ExecutionMode mode);
-
 std::ostream& operator<<(std::ostream& out, Task::ExecutionMode mode);
 
 } // namespace facebook::velox::exec
 
-template <>
-struct fmt::formatter<facebook::velox::exec::Task::ExecutionMode>
-    : formatter<std::string> {
-  auto format(facebook::velox::exec::Task::ExecutionMode m, format_context& ctx)
-      const {
-    return formatter<std::string>::format(
-        facebook::velox::exec::executionModeString(m), ctx);
-  }
-};
+VELOX_EMBEDDED_ENUM_FORMATTER(facebook::velox::exec::Task, ExecutionMode);
