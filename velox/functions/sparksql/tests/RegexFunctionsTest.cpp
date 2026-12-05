@@ -234,7 +234,127 @@ TEST_F(RegexFunctionsTest, regexMatchRegistration) {
       evaluateOnce<std::string>(
           "regexp_extract('a', c0)", std::optional<std::string>("a*")),
       VeloxUserError);
-  EXPECT_EQ(regexp_extract("abc", "a."), "ab");
+  EXPECT_EQ(regexp_extract("abc", "a(.)"), "b");
+}
+
+TEST_F(RegexFunctionsTest, regexpExtractDefaultGroupId) {
+  // The group id defaults to 1.
+  auto data = makeRowVector({
+      makeFlatVector<std::string>({"100-200, 300-400", "abcb", "xyz"}),
+  });
+
+  auto expected = makeFlatVector<std::string>({"100", "", ""});
+  assertEqualVectors(
+      expected, evaluate("regexp_extract(c0, '([0-9]+)-([0-9]+)')", data));
+
+  expected = makeNullableFlatVector<std::string>({"", std::nullopt, ""});
+  assertEqualVectors(expected, evaluate("try(regexp_extract(c0, 'b'))", data));
+  VELOX_ASSERT_USER_THROW(
+      evaluate("regexp_extract(c0, 'b')", data), "No group 1 in regex 'b'");
+}
+
+TEST_F(RegexFunctionsTest, regexpExtractGroupId) {
+  auto data = makeRowVector({
+      makeFlatVector<std::string>({"abcb", "xyz"}),
+      makeFlatVector<int32_t>({0, 5}),
+  });
+
+  // The group id is checked only if the pattern matches the string.
+  auto expected = makeFlatVector<std::string>({"", ""});
+  assertEqualVectors(expected, evaluate("regexp_extract(c0, 'q', 1)", data));
+  assertEqualVectors(expected, evaluate("regexp_extract(c0, 'q', -1)", data));
+  assertEqualVectors(
+      expected, evaluate("regexp_extract(c0, 'q', 2147483647)", data));
+
+  expected = makeFlatVector<std::string>({"b", ""});
+  assertEqualVectors(expected, evaluate("regexp_extract(c0, 'b', c1)", data));
+
+  expected = makeNullableFlatVector<std::string>({"", std::nullopt});
+  assertEqualVectors(
+      expected, evaluate("try(regexp_extract(c0, 'y', c1))", data));
+  VELOX_ASSERT_USER_THROW(
+      evaluate("regexp_extract(c0, 'y', c1)", data), "No group 5 in regex 'y'");
+
+  expected = makeNullableFlatVector<std::string>({std::nullopt, ""});
+  assertEqualVectors(
+      expected, evaluate("try(regexp_extract(c0, 'b', 1))", data));
+  VELOX_ASSERT_USER_THROW(
+      evaluate("regexp_extract(c0, 'b', 1)", data), "No group 1 in regex 'b'");
+}
+
+TEST_F(RegexFunctionsTest, regexpExtractAllGroupId) {
+  auto data = makeRowVector({
+      makeFlatVector<std::string>({"abcb", "xyz"}),
+      makeFlatVector<int32_t>({0, 5}),
+      makeFlatVector<std::string>({"b", "q"}),
+  });
+
+  // The group id is checked only if the pattern matches the string.
+  auto expected = makeArrayVectorFromJson<std::string>({"[]", "[]"});
+  assertEqualVectors(
+      expected, evaluate("regexp_extract_all(c0, 'q', 1)", data));
+  assertEqualVectors(
+      expected, evaluate("regexp_extract_all(c0, 'q', -1)", data));
+  assertEqualVectors(
+      expected, evaluate("regexp_extract_all(c0, 'q', 2147483647)", data));
+
+  expected = makeArrayVectorFromJson<std::string>({"[\"b\", \"b\"]", "[]"});
+  assertEqualVectors(
+      expected, evaluate("regexp_extract_all(c0, 'b', c1)", data));
+
+  expected = makeArrayVectorFromJson<std::string>({"[]", "null"});
+  assertEqualVectors(
+      expected, evaluate("try(regexp_extract_all(c0, 'y', c1))", data));
+  VELOX_ASSERT_USER_THROW(
+      evaluate("regexp_extract_all(c0, 'y', c1)", data),
+      "No group 5 in regex 'y'");
+
+  expected = makeArrayVectorFromJson<std::string>({"null", "[]"});
+  assertEqualVectors(
+      expected, evaluate("try(regexp_extract_all(c0, 'b', 1))", data));
+  assertEqualVectors(
+      expected, evaluate("try(regexp_extract_all(c0, c2, 1))", data));
+  VELOX_ASSERT_USER_THROW(
+      evaluate("regexp_extract_all(c0, 'b', 1)", data),
+      "No group 1 in regex 'b'");
+  VELOX_ASSERT_USER_THROW(
+      evaluate("regexp_extract_all(c0, c2, -1)", data),
+      "No group -1 in regex 'b'");
+}
+
+TEST_F(RegexFunctionsTest, regexpExtractAllDefaultGroupId) {
+  // The group id defaults to 1.
+  auto data = makeRowVector({
+      makeFlatVector<std::string>({"100-200, 300-400", "abcb", "xyz"}),
+      makeFlatVector<std::string>({"([0-9]+)-([0-9]+)", "(b)(c)?", "b"}),
+  });
+
+  auto expected =
+      makeArrayVectorFromJson<std::string>({"[\"100\", \"300\"]", "[]", "[]"});
+  assertEqualVectors(
+      expected, evaluate("regexp_extract_all(c0, '([0-9]+)-([0-9]+)')", data));
+
+  expected = makeArrayVectorFromJson<std::string>(
+      {"[\"100\", \"300\"]", "[\"b\", \"b\"]", "[]"});
+  assertEqualVectors(expected, evaluate("regexp_extract_all(c0, c1)", data));
+
+  expected = makeArrayVectorFromJson<std::string>({"[]", "null", "[]"});
+  assertEqualVectors(
+      expected, evaluate("try(regexp_extract_all(c0, 'b'))", data));
+  VELOX_ASSERT_USER_THROW(
+      evaluate("regexp_extract_all(c0, 'b')", data), "No group 1 in regex 'b'");
+}
+
+TEST_F(RegexFunctionsTest, regexpExtractAllUnmatchedGroup) {
+  // A group that does not participate in a match produces an empty string.
+  auto data = makeRowVector({
+      makeFlatVector<std::string>({"abcb"}),
+      makeFlatVector<std::string>({"(x)?b"}),
+  });
+  auto expected = makeArrayVectorFromJson<std::string>({"[\"\", \"\"]"});
+  assertEqualVectors(
+      expected, evaluate("regexp_extract_all(c0, '(x)?b', 1)", data));
+  assertEqualVectors(expected, evaluate("regexp_extract_all(c0, c1, 1)", data));
 }
 
 TEST_F(RegexFunctionsTest, regexpReplaceRegistration) {

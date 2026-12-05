@@ -50,14 +50,48 @@ std::shared_ptr<exec::VectorFunction> makeRegexExtract(
     const std::string& name,
     const std::vector<exec::VectorFunctionArg>& inputArgs,
     const core::QueryConfig& config) {
-  return makeRe2Extract(name, inputArgs, config, /*emptyNoMatch=*/false);
+  return makeRe2Extract(
+      name,
+      inputArgs,
+      config,
+      /*emptyNoMatch=*/false,
+      /*checkGroupIdOnMatch=*/false);
 }
 
 std::shared_ptr<exec::VectorFunction> makeRegexExtractEmptyNoMatch(
     const std::string& name,
     const std::vector<exec::VectorFunctionArg>& inputArgs,
     const core::QueryConfig& config) {
-  return makeRe2Extract(name, inputArgs, config, /*emptyNoMatch=*/true);
+  return makeRe2Extract(
+      name,
+      inputArgs,
+      config,
+      /*emptyNoMatch=*/true,
+      /*checkGroupIdOnMatch=*/false);
+}
+
+std::shared_ptr<exec::VectorFunction> makeRegexExtractCheckGroupIdOnMatch(
+    const std::string& name,
+    const std::vector<exec::VectorFunctionArg>& inputArgs,
+    const core::QueryConfig& config) {
+  return makeRe2Extract(
+      name,
+      inputArgs,
+      config,
+      /*emptyNoMatch=*/true,
+      /*checkGroupIdOnMatch=*/true);
+}
+
+std::shared_ptr<exec::VectorFunction> makeRegexExtractAll(
+    const std::string& name,
+    const std::vector<exec::VectorFunctionArg>& inputArgs,
+    const core::QueryConfig& config) {
+  return makeRe2ExtractAll(
+      name,
+      inputArgs,
+      config,
+      /*emptyNoMatch=*/false,
+      /*checkGroupIdOnMatch=*/false);
 }
 
 class Re2FunctionsTest : public test::FunctionBaseTest {
@@ -75,7 +109,11 @@ class Re2FunctionsTest : public test::FunctionBaseTest {
         re2ExtractSignatures(),
         makeRegexExtractEmptyNoMatch);
     exec::registerStatefulVectorFunction(
-        "re2_extract_all", re2ExtractAllSignatures(), makeRe2ExtractAll);
+        "re2_extract_check_group_id_on_match",
+        re2ExtractSignatures(),
+        makeRegexExtractCheckGroupIdOnMatch);
+    exec::registerStatefulVectorFunction(
+        "re2_extract_all", re2ExtractAllSignatures(), makeRegexExtractAll);
     exec::registerStatefulVectorFunction("like", likeSignatures(), makeLike);
   }
 
@@ -442,6 +480,22 @@ TEST_F(Re2FunctionsTest, regexExtractEmptyNoMatch) {
     return evaluateOnce<std::string>(
         "re2_extract_empty_no_match(c0, c1, c2)", str, pattern, group);
   });
+}
+
+TEST_F(Re2FunctionsTest, regexExtractCheckGroupIdOnMatch) {
+  // The group id is checked only if the pattern matches the string. The
+  // pattern is a column to cover the path for a non-constant pattern.
+  auto data = makeRowVector({
+      makeFlatVector<std::string>({"abc", "xyz"}),
+      makeFlatVector<std::string>({"b", "b"}),
+  });
+  auto expected = makeNullableFlatVector<std::string>({std::nullopt, ""});
+  assertEqualVectors(
+      expected,
+      evaluate("try(re2_extract_check_group_id_on_match(c0, c1, 5))", data));
+  VELOX_ASSERT_USER_THROW(
+      evaluate("re2_extract_check_group_id_on_match(c0, c1, 5)", data),
+      "No group 5 in regex 'b'");
 }
 
 TEST_F(Re2FunctionsTest, regexExtractBigintGroupId) {

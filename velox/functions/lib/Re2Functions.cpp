@@ -282,19 +282,52 @@ class Re2Match final : public exec::VectorFunction {
   mutable detail::ReCache cache_;
 };
 
+bool isBadGroupId(int64_t groupId, const RE2& re) {
+  return groupId < 0 || groupId > re.NumberOfCapturingGroups();
+}
+
 void checkForBadGroupId(int64_t groupId, const RE2& re) {
-  if (UNLIKELY(groupId < 0 || groupId > re.NumberOfCapturingGroups())) {
+  if (UNLIKELY(isBadGroupId(groupId, re))) {
     VELOX_USER_FAIL("No group {} in regex '{}'", groupId, re.pattern());
   }
+}
+
+// Returns true if 'groupId' is a group of 're'. Otherwise, throws if
+// 'checkGroupIdOnMatch' is false or 're' matches the string at 'row'. If not,
+// writes the result of no match for 'row' and returns false.
+bool checkGroupIdForExtract(
+    FlatVector<StringView>& result,
+    vector_size_t row,
+    const RE2& re,
+    const exec::LocalDecodedVector& strs,
+    int64_t groupId,
+    bool emptyNoMatch,
+    bool checkGroupIdOnMatch) {
+  if (LIKELY(!isBadGroupId(groupId, re))) {
+    return true;
+  }
+  if (!checkGroupIdOnMatch ||
+      RE2::PartialMatch(toStringPiece(strs->valueAt<StringView>(row)), re)) {
+    checkForBadGroupId(groupId, re);
+  }
+  if (emptyNoMatch) {
+    result.setNoCopy(row, StringView());
+  } else {
+    result.setNull(row, true);
+  }
+  return false;
 }
 
 template <typename T>
 class Re2SearchAndExtractConstantPattern final : public exec::VectorFunction {
  public:
-  explicit Re2SearchAndExtractConstantPattern(
+  Re2SearchAndExtractConstantPattern(
       StringView pattern,
-      bool emptyNoMatch)
-      : re_(toStringPiece(pattern), RE2::Quiet), emptyNoMatch_(emptyNoMatch) {}
+      bool emptyNoMatch,
+      bool checkGroupIdOnMatch)
+      : re_(toStringPiece(pattern), RE2::Quiet),
+        emptyNoMatch_(emptyNoMatch),
+        checkGroupIdOnMatch_(checkGroupIdOnMatch) {}
 
   void apply(
       const SelectivityVector& rows,
@@ -332,17 +365,28 @@ class Re2SearchAndExtractConstantPattern final : public exec::VectorFunction {
     }
 
     if (const auto groupId = getIfConstant<T>(*args[2])) {
-      try {
-        checkForBadGroupId(*groupId, re_);
-      } catch (const std::exception&) {
-        context.setErrors(rows, std::current_exception());
-        return;
+      if (!checkGroupIdOnMatch_) {
+        try {
+          checkForBadGroupId(*groupId, re_);
+        } catch (const std::exception&) {
+          context.setErrors(rows, std::current_exception());
+          return;
+        }
       }
 
-      groups.resize(*groupId + 1);
+      groups.resize(re_.NumberOfCapturingGroups() + 1);
       context.applyToSelectedNoThrow(rows, [&](vector_size_t i) {
-        mustRefSourceStrings |= re2Extract(
-            result, i, re_, toSearch, groups, *groupId, emptyNoMatch_);
+        if (checkGroupIdForExtract(
+                result,
+                i,
+                re_,
+                toSearch,
+                *groupId,
+                emptyNoMatch_,
+                checkGroupIdOnMatch_)) {
+          mustRefSourceStrings |= re2Extract(
+              result, i, re_, toSearch, groups, *groupId, emptyNoMatch_);
+        }
       });
       if (mustRefSourceStrings) {
         result.acquireSharedStringBuffers(toSearch->base());
@@ -357,9 +401,17 @@ class Re2SearchAndExtractConstantPattern final : public exec::VectorFunction {
     groups.resize(re_.NumberOfCapturingGroups() + 1);
     context.applyToSelectedNoThrow(rows, [&](vector_size_t i) {
       T group = groupIds->valueAt<T>(i);
-      checkForBadGroupId(group, re_);
-      mustRefSourceStrings |=
-          re2Extract(result, i, re_, toSearch, groups, group, emptyNoMatch_);
+      if (checkGroupIdForExtract(
+              result,
+              i,
+              re_,
+              toSearch,
+              group,
+              emptyNoMatch_,
+              checkGroupIdOnMatch_)) {
+        mustRefSourceStrings |=
+            re2Extract(result, i, re_, toSearch, groups, group, emptyNoMatch_);
+      }
     });
     if (mustRefSourceStrings) {
       result.acquireSharedStringBuffers(toSearch->base());
@@ -371,6 +423,10 @@ class Re2SearchAndExtractConstantPattern final : public exec::VectorFunction {
   // If true, returns empty string as result for no match case, which is Spark's
   // behavior. Otherwise, returns null as result, which is Presto's behavior.
   const bool emptyNoMatch_;
+  // If true, throws for an out-of-range group id only if the pattern matches,
+  // which is Spark's behavior. Otherwise, always throws, which is Presto's
+  // behavior.
+  const bool checkGroupIdOnMatch_;
 };
 
 // The factory function we provide returns a unique instance for each call, so
@@ -378,8 +434,13 @@ class Re2SearchAndExtractConstantPattern final : public exec::VectorFunction {
 template <typename T>
 class Re2SearchAndExtract final : public exec::VectorFunction {
  public:
-  explicit Re2SearchAndExtract(bool emptyNoMatch, int64_t maxCompiledRegexes)
-      : emptyNoMatch_(emptyNoMatch), cache_(maxCompiledRegexes) {}
+  Re2SearchAndExtract(
+      bool emptyNoMatch,
+      bool checkGroupIdOnMatch,
+      int64_t maxCompiledRegexes)
+      : emptyNoMatch_(emptyNoMatch),
+        checkGroupIdOnMatch_(checkGroupIdOnMatch),
+        cache_(maxCompiledRegexes) {}
   void apply(
       const SelectivityVector& rows,
       std::vector<VectorPtr>& args,
@@ -389,7 +450,8 @@ class Re2SearchAndExtract final : public exec::VectorFunction {
     VELOX_CHECK(args.size() == 2 || args.size() == 3);
     // Handle the common case of a constant pattern.
     if (auto pattern = getIfConstant<StringView>(*args[1])) {
-      Re2SearchAndExtractConstantPattern<T>(*pattern, emptyNoMatch_)
+      Re2SearchAndExtractConstantPattern<T>(
+          *pattern, emptyNoMatch_, checkGroupIdOnMatch_)
           .apply(rows, args, outputType, context, resultRef);
       return;
     }
@@ -426,10 +488,18 @@ class Re2SearchAndExtract final : public exec::VectorFunction {
         }
 
         const auto& re = *tryRe.value();
-        checkForBadGroupId(groupId, re);
-        groups.resize(groupId + 1);
-        mustRefSourceStrings |=
-            re2Extract(result, i, re, toSearch, groups, groupId, emptyNoMatch_);
+        if (checkGroupIdForExtract(
+                result,
+                i,
+                re,
+                toSearch,
+                groupId,
+                emptyNoMatch_,
+                checkGroupIdOnMatch_)) {
+          groups.resize(groupId + 1);
+          mustRefSourceStrings |= re2Extract(
+              result, i, re, toSearch, groups, groupId, emptyNoMatch_);
+        }
       });
     }
     if (mustRefSourceStrings) {
@@ -439,6 +509,7 @@ class Re2SearchAndExtract final : public exec::VectorFunction {
 
  private:
   const bool emptyNoMatch_;
+  const bool checkGroupIdOnMatch_;
   mutable detail::ReCache cache_;
 };
 
@@ -1076,13 +1147,37 @@ class LikeGeneric final : public exec::VectorFunction {
   int64_t maxCompiledRegexes_;
 };
 
+// Returns true if 'groupId' is a group of 're'. Otherwise, throws if
+// 'checkGroupIdOnMatch' is false or 're' matches the string at 'row'. If not,
+// writes an empty array for 'row' and returns false.
+bool checkGroupIdForExtractAll(
+    exec::VectorWriter<Array<Varchar>>& resultWriter,
+    const RE2& re,
+    const exec::LocalDecodedVector& inputStrs,
+    vector_size_t row,
+    int64_t groupId,
+    bool checkGroupIdOnMatch) {
+  if (LIKELY(!isBadGroupId(groupId, re))) {
+    return true;
+  }
+  if (!checkGroupIdOnMatch ||
+      RE2::PartialMatch(
+          toStringPiece(inputStrs->valueAt<StringView>(row)), re)) {
+    checkForBadGroupId(groupId, re);
+  }
+  resultWriter.setOffset(row);
+  resultWriter.commit();
+  return false;
+}
+
 void re2ExtractAll(
     exec::VectorWriter<Array<Varchar>>& resultWriter,
     const RE2& re,
     const exec::LocalDecodedVector& inputStrs,
     const int row,
     std::vector<re2::StringPiece>& groups,
-    int32_t groupId) {
+    int32_t groupId,
+    bool emptyNoMatch) {
   resultWriter.setOffset(row);
 
   auto& arrayWriter = resultWriter.current();
@@ -1102,6 +1197,8 @@ void re2ExtractAll(
     if (subMatch.data()) {
       arrayWriter.add_item().setNoCopy(
           StringView(subMatch.data(), subMatch.size()));
+    } else if (emptyNoMatch) {
+      arrayWriter.add_item().setNoCopy(StringView());
     } else {
       arrayWriter.add_null();
     }
@@ -1117,8 +1214,13 @@ void re2ExtractAll(
 template <typename T>
 class Re2ExtractAllConstantPattern final : public exec::VectorFunction {
  public:
-  explicit Re2ExtractAllConstantPattern(StringView pattern)
-      : re_(toStringPiece(pattern), RE2::Quiet) {}
+  Re2ExtractAllConstantPattern(
+      StringView pattern,
+      bool emptyNoMatch,
+      bool checkGroupIdOnMatch)
+      : re_(toStringPiece(pattern), RE2::Quiet),
+        emptyNoMatch_(emptyNoMatch),
+        checkGroupIdOnMatch_(checkGroupIdOnMatch) {}
 
   void apply(
       const SelectivityVector& rows,
@@ -1147,21 +1249,39 @@ class Re2ExtractAllConstantPattern final : public exec::VectorFunction {
       //
       groups.resize(1);
       context.applyToSelectedNoThrow(rows, [&](vector_size_t row) {
-        re2ExtractAll(resultWriter, re_, inputStrs, row, groups, 0);
+        re2ExtractAll(
+            resultWriter, re_, inputStrs, row, groups, 0, emptyNoMatch_);
       });
     } else if (const auto _groupId = getIfConstant<T>(*args[2])) {
       // Case 2: Constant groupId
       //
-      try {
-        checkForBadGroupId(*_groupId, re_);
-      } catch (const std::exception&) {
-        context.setErrors(rows, std::current_exception());
-        return;
+      if (!checkGroupIdOnMatch_) {
+        try {
+          checkForBadGroupId(*_groupId, re_);
+        } catch (const std::exception&) {
+          context.setErrors(rows, std::current_exception());
+          return;
+        }
       }
 
-      groups.resize(*_groupId + 1);
+      groups.resize(re_.NumberOfCapturingGroups() + 1);
       context.applyToSelectedNoThrow(rows, [&](vector_size_t row) {
-        re2ExtractAll(resultWriter, re_, inputStrs, row, groups, *_groupId);
+        if (checkGroupIdForExtractAll(
+                resultWriter,
+                re_,
+                inputStrs,
+                row,
+                *_groupId,
+                checkGroupIdOnMatch_)) {
+          re2ExtractAll(
+              resultWriter,
+              re_,
+              inputStrs,
+              row,
+              groups,
+              *_groupId,
+              emptyNoMatch_);
+        }
       });
     } else {
       // Case 3: Variable groupId, so resize the groups vector to accommodate
@@ -1171,8 +1291,22 @@ class Re2ExtractAllConstantPattern final : public exec::VectorFunction {
       groups.resize(re_.NumberOfCapturingGroups() + 1);
       context.applyToSelectedNoThrow(rows, [&](vector_size_t row) {
         const T groupId = groupIds->valueAt<T>(row);
-        checkForBadGroupId(groupId, re_);
-        re2ExtractAll(resultWriter, re_, inputStrs, row, groups, groupId);
+        if (checkGroupIdForExtractAll(
+                resultWriter,
+                re_,
+                inputStrs,
+                row,
+                groupId,
+                checkGroupIdOnMatch_)) {
+          re2ExtractAll(
+              resultWriter,
+              re_,
+              inputStrs,
+              row,
+              groups,
+              groupId,
+              emptyNoMatch_);
+        }
       });
     }
 
@@ -1186,13 +1320,26 @@ class Re2ExtractAllConstantPattern final : public exec::VectorFunction {
 
  private:
   RE2 re_;
+  // If true, returns an empty string for a match in which the group does not
+  // participate, which is Spark's behavior. Otherwise, returns null, which is
+  // Presto's behavior.
+  const bool emptyNoMatch_;
+  // If true, throws for an out-of-range group id only if the pattern matches,
+  // which is Spark's behavior. Otherwise, always throws, which is Presto's
+  // behavior.
+  const bool checkGroupIdOnMatch_;
 };
 
 template <typename T>
 class Re2ExtractAll final : public exec::VectorFunction {
  public:
-  explicit Re2ExtractAll(int64_t maxCompiledRegexes)
-      : cache_(maxCompiledRegexes) {}
+  Re2ExtractAll(
+      bool emptyNoMatch,
+      bool checkGroupIdOnMatch,
+      int64_t maxCompiledRegexes)
+      : emptyNoMatch_(emptyNoMatch),
+        checkGroupIdOnMatch_(checkGroupIdOnMatch),
+        cache_(maxCompiledRegexes) {}
 
   void apply(
       const SelectivityVector& rows,
@@ -1204,8 +1351,9 @@ class Re2ExtractAll final : public exec::VectorFunction {
     // Use Re2ExtractAllConstantPattern if it's constant regexp pattern.
     //
     if (auto pattern = getIfConstant<StringView>(*args[1])) {
-      Re2ExtractAllConstantPattern<T>(*pattern).apply(
-          rows, args, outputType, context, resultRef);
+      Re2ExtractAllConstantPattern<T>(
+          *pattern, emptyNoMatch_, checkGroupIdOnMatch_)
+          .apply(rows, args, outputType, context, resultRef);
       return;
     }
 
@@ -1229,7 +1377,8 @@ class Re2ExtractAll final : public exec::VectorFunction {
           return;
         }
         const auto& re = *tryRe.value();
-        re2ExtractAll(resultWriter, re, inputStrs, row, groups, 0);
+        re2ExtractAll(
+            resultWriter, re, inputStrs, row, groups, 0, emptyNoMatch_);
       });
     } else {
       // Case 2: Has groupId
@@ -1243,9 +1392,17 @@ class Re2ExtractAll final : public exec::VectorFunction {
           return;
         }
         const auto& re = *tryRe.value();
-        checkForBadGroupId(groupId, re);
-        groups.resize(groupId + 1);
-        re2ExtractAll(resultWriter, re, inputStrs, row, groups, groupId);
+        if (checkGroupIdForExtractAll(
+                resultWriter,
+                re,
+                inputStrs,
+                row,
+                groupId,
+                checkGroupIdOnMatch_)) {
+          groups.resize(groupId + 1);
+          re2ExtractAll(
+              resultWriter, re, inputStrs, row, groups, groupId, emptyNoMatch_);
+        }
       });
     }
 
@@ -1257,6 +1414,8 @@ class Re2ExtractAll final : public exec::VectorFunction {
   }
 
  private:
+  const bool emptyNoMatch_;
+  const bool checkGroupIdOnMatch_;
   mutable detail::ReCache cache_;
 };
 
@@ -1707,7 +1866,8 @@ std::shared_ptr<exec::VectorFunction> makeRe2Extract(
     const std::string& name,
     const std::vector<exec::VectorFunctionArg>& inputArgs,
     const core::QueryConfig& config,
-    const bool emptyNoMatch) {
+    const bool emptyNoMatch,
+    const bool checkGroupIdOnMatch) {
   auto numArgs = inputArgs.size();
   VELOX_USER_CHECK(
       numArgs == 2 || numArgs == 3,
@@ -1746,10 +1906,10 @@ std::shared_ptr<exec::VectorFunction> makeRe2Extract(
     switch (groupIdTypeKind) {
       case TypeKind::INTEGER:
         return std::make_shared<Re2SearchAndExtractConstantPattern<int32_t>>(
-            pattern, emptyNoMatch);
+            pattern, emptyNoMatch, checkGroupIdOnMatch);
       case TypeKind::BIGINT:
         return std::make_shared<Re2SearchAndExtractConstantPattern<int64_t>>(
-            pattern, emptyNoMatch);
+            pattern, emptyNoMatch, checkGroupIdOnMatch);
       default:
         VELOX_UNREACHABLE();
     }
@@ -1759,10 +1919,10 @@ std::shared_ptr<exec::VectorFunction> makeRe2Extract(
   switch (groupIdTypeKind) {
     case TypeKind::INTEGER:
       return std::make_shared<Re2SearchAndExtract<int32_t>>(
-          emptyNoMatch, maxCompiledRegexes);
+          emptyNoMatch, checkGroupIdOnMatch, maxCompiledRegexes);
     case TypeKind::BIGINT:
       return std::make_shared<Re2SearchAndExtract<int64_t>>(
-          emptyNoMatch, maxCompiledRegexes);
+          emptyNoMatch, checkGroupIdOnMatch, maxCompiledRegexes);
     default:
       VELOX_UNREACHABLE();
   }
@@ -2373,7 +2533,9 @@ std::vector<std::shared_ptr<exec::FunctionSignature>> likeSignatures() {
 std::shared_ptr<exec::VectorFunction> makeRe2ExtractAll(
     const std::string& name,
     const std::vector<exec::VectorFunctionArg>& inputArgs,
-    const core::QueryConfig& config) {
+    const core::QueryConfig& config,
+    bool emptyNoMatch,
+    bool checkGroupIdOnMatch) {
   auto numArgs = inputArgs.size();
   VELOX_USER_CHECK(
       numArgs == 2 || numArgs == 3,
@@ -2410,9 +2572,11 @@ std::shared_ptr<exec::VectorFunction> makeRe2ExtractAll(
         constantPattern->as<ConstantVector<StringView>>()->valueAt(0);
     switch (groupIdTypeKind) {
       case TypeKind::INTEGER:
-        return std::make_shared<Re2ExtractAllConstantPattern<int32_t>>(pattern);
+        return std::make_shared<Re2ExtractAllConstantPattern<int32_t>>(
+            pattern, emptyNoMatch, checkGroupIdOnMatch);
       case TypeKind::BIGINT:
-        return std::make_shared<Re2ExtractAllConstantPattern<int64_t>>(pattern);
+        return std::make_shared<Re2ExtractAllConstantPattern<int64_t>>(
+            pattern, emptyNoMatch, checkGroupIdOnMatch);
       default:
         VELOX_UNREACHABLE();
     }
@@ -2421,9 +2585,11 @@ std::shared_ptr<exec::VectorFunction> makeRe2ExtractAll(
   const auto maxCompiledRegexes = config.exprMaxCompiledRegexes();
   switch (groupIdTypeKind) {
     case TypeKind::INTEGER:
-      return std::make_shared<Re2ExtractAll<int32_t>>(maxCompiledRegexes);
+      return std::make_shared<Re2ExtractAll<int32_t>>(
+          emptyNoMatch, checkGroupIdOnMatch, maxCompiledRegexes);
     case TypeKind::BIGINT:
-      return std::make_shared<Re2ExtractAll<int64_t>>(maxCompiledRegexes);
+      return std::make_shared<Re2ExtractAll<int64_t>>(
+          emptyNoMatch, checkGroupIdOnMatch, maxCompiledRegexes);
     default:
       VELOX_UNREACHABLE();
   }
