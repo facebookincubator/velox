@@ -23,6 +23,7 @@ velox_add_library(
   ArbitrationParticipant.cpp
   ByteStream.cpp
   CustomMemoryResource.cpp
+  ExternalArbitrator.cpp
   HashStringAllocator.cpp
   MallocAllocator.cpp
   Memory.cpp
@@ -42,6 +43,7 @@ velox_add_library(
   ByteStream.h
   CompactDoubleList.h
   CustomMemoryResource.h
+  ExternalArbitrator.h
   HashStringAllocator.h
   MallocAllocator.h
   Memory.h
