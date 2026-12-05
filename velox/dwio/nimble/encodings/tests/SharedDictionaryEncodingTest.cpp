@@ -2140,6 +2140,185 @@ TEST_F(SharedDictionaryEncodingTest, indexOutsideAlphabetFails) {
   }
 }
 
+// Encodes 'values' against 'entries', with a miss for each value 'entries'
+// lacks. The children select 'childEncoding', or Trivial where it does not
+// apply.
+std::string encodeAgainstEntries(
+    const std::vector<int32_t>& entries,
+    const std::vector<int32_t>& values,
+    EncodingType childEncoding,
+    Buffer& buffer) {
+  std::vector<uint32_t> indices;
+  std::vector<char> inDictionary;
+  for (const auto value : values) {
+    const auto it = std::find(entries.begin(), entries.end(), value);
+    inDictionary.push_back(it != entries.end());
+    if (it != entries.end()) {
+      indices.push_back(static_cast<uint32_t>(it - entries.begin()));
+    }
+  }
+  // Flags are passed only with misses.
+  if (indices.size() == values.size()) {
+    inDictionary.clear();
+  }
+  ManualEncodingSelectionPolicyFactory factory{
+      {{childEncoding, 1.0}}, std::nullopt};
+  return std::string{SharedDictionaryEncoding<int32_t>::encode(
+      typedPolicy<int32_t>(factory.createPolicy(DataType::Int32)),
+      SharedDictionaryEncodingInput{
+          .indices = indices,
+          .inDictionary =
+              std::span<const bool>{
+                  reinterpret_cast<const bool*>(inDictionary.data()),
+                  inDictionary.size()}},
+      values,
+      buffer)};
+}
+
+TEST_F(SharedDictionaryEncodingTest, rebindAcrossMissShapes) {
+  // Streams without misses, with some, with only misses and without again,
+  // each of another row count, so the in-dictionary flags and the exceptions
+  // come and go between payloads.
+  const std::vector<int32_t> entries{7, 40};
+  std::vector<int32_t> many;
+  many.reserve(1'000);
+  for (int32_t i = 0; i < 1'000; ++i) {
+    many.push_back(entries[i % 2]);
+  }
+  const std::vector<std::vector<int32_t>> payloads{
+      {40, 7, 40},
+      {40, 5, 7, 40, 6},
+      {1, 2},
+      many,
+      {7},
+  };
+  std::vector<std::string> encoded;
+  for (const auto& values : payloads) {
+    encoded.push_back(encodeAgainstEntries(
+        entries, values, EncodingType::FixedBitWidth, *buffer_));
+  }
+  EXPECT_TRUE(splitChildren(encoded[0]).exceptions.empty());
+  EXPECT_FALSE(splitChildren(encoded[1]).exceptions.empty());
+  EXPECT_TRUE(splitChildren(encoded[2]).indices.empty());
+
+  auto encoding =
+      createEncoding(encoded[0], exceptionsOptions(entries, pool_.get()));
+  for (size_t i = 1; i < encoded.size() + 1; ++i) {
+    // Ends by rebinding back to the first payload.
+    const auto target = i % encoded.size();
+    SCOPED_TRACE(fmt::format("payload {}", target));
+    // A partial read, which the rebind rewinds.
+    Vector<int32_t> first{pool_.get(), 1};
+    encoding->materialize(1, first.data());
+
+    ASSERT_TRUE(encoding->rebind(encoded[target], stringBufferFactory()));
+    const auto& expected = payloads[target];
+    EXPECT_EQ(encoding->rowCount(), expected.size());
+    Vector<int32_t> output{pool_.get(), expected.size()};
+    encoding->materialize(expected.size(), output.data());
+    EXPECT_EQ(std::vector<int32_t>(output.begin(), output.end()), expected);
+
+    encoding->reset();
+    encoding->skip(expected.size() - 1);
+    encoding->materialize(1, output.data());
+    EXPECT_EQ(output[0], expected.back());
+    encoding->reset();
+  }
+}
+
+TEST_F(SharedDictionaryEncodingTest, rebindRebuildsChildOfOtherEncoding) {
+  // The children of the second payload use another encoding than those of
+  // the first, so each is rebuilt instead of rebound.
+  const std::vector<int32_t> entries{7, 40};
+  const std::vector<int32_t> values{40, 5, 7, 40, 6};
+  const auto fixedBitWidth = encodeAgainstEntries(
+      entries, values, EncodingType::FixedBitWidth, *buffer_);
+  const auto trivial =
+      encodeAgainstEntries(entries, values, EncodingType::Trivial, *buffer_);
+  EXPECT_EQ(
+      EncodingPrefix::encodingType(splitChildren(fixedBitWidth).indices),
+      EncodingType::FixedBitWidth);
+  EXPECT_EQ(
+      EncodingPrefix::encodingType(splitChildren(trivial).indices),
+      EncodingType::Trivial);
+  EXPECT_EQ(
+      EncodingPrefix::encodingType(splitChildren(fixedBitWidth).exceptions),
+      EncodingType::FixedBitWidth);
+  EXPECT_EQ(
+      EncodingPrefix::encodingType(splitChildren(trivial).exceptions),
+      EncodingType::Trivial);
+
+  auto encoding =
+      createEncoding(fixedBitWidth, exceptionsOptions(entries, pool_.get()));
+  for (const auto& data : {trivial, fixedBitWidth}) {
+    ASSERT_TRUE(encoding->rebind(data, stringBufferFactory()));
+    Vector<int32_t> output{pool_.get(), values.size()};
+    encoding->materialize(values.size(), output.data());
+    EXPECT_EQ(std::vector<int32_t>(output.begin(), output.end()), values);
+  }
+}
+
+TEST_F(SharedDictionaryEncodingTest, rebindRejectsCorruptPayload) {
+  // A rebind checks the children of the next payload as construction does.
+  const auto options = exceptionsOptions<int32_t>({7, 40}, pool_.get());
+  const std::array<uint32_t, 2> indices{0, 1};
+  const auto twoIndices = encodeTrivial<uint32_t>(indices, *buffer_);
+  const std::array<bool, 3> twoInDictionary{true, false, true};
+  const auto flags = encodeTrivial<bool>(twoInDictionary, *buffer_);
+  const std::array<uint32_t, 1> exception{5};
+  const auto oneException = encodeTrivial<uint32_t>(exception, *buffer_);
+  const auto wellFormed = assembleChildren(3, twoIndices, flags, oneException);
+  {
+    SCOPED_TRACE("flag rows differ from rows");
+    auto encoding = createEncoding(wellFormed, options);
+    NIMBLE_ASSERT_FILE_THROW(
+        encoding->rebind(
+            assembleChildren(4, twoIndices, flags, oneException),
+            stringBufferFactory()),
+        "Shared dictionary in-dictionary flag count differs from row count.");
+  }
+  {
+    SCOPED_TRACE("flags without exceptions");
+    auto encoding = createEncoding(wellFormed, options);
+    NIMBLE_ASSERT_FILE_THROW(
+        encoding->rebind(
+            assembleChildren(3, twoIndices, flags, ""), stringBufferFactory()),
+        "Shared dictionary stores in-dictionary flags exactly when it stores "
+        "exceptions.");
+  }
+  {
+    SCOPED_TRACE("indices of the wrong type");
+    // The Uint32 indices child does not rebind to Int32 indices, and the
+    // rebuilt child fails the type check.
+    const std::array<int32_t, 2> intIndices{0, 1};
+    auto encoding = createEncoding(wellFormed, options);
+    NIMBLE_ASSERT_FILE_THROW(
+        encoding->rebind(
+            assembleChildren(
+                3,
+                encodeTrivial<int32_t>(intIndices, *buffer_),
+                flags,
+                oneException),
+            stringBufferFactory()),
+        "Shared dictionary indices have unexpected type.");
+  }
+  {
+    SCOPED_TRACE("index outside alphabet");
+    const std::array<uint32_t, 2> outsideIndices{0, 2};
+    const auto encoded = assembleChildren(
+        3,
+        encodeTrivial<uint32_t>(outsideIndices, *buffer_),
+        flags,
+        oneException);
+    auto encoding = createEncoding(wellFormed, options);
+    ASSERT_TRUE(encoding->rebind(encoded, stringBufferFactory()));
+    Vector<int32_t> output{pool_.get(), 3};
+    NIMBLE_ASSERT_FILE_THROW(
+        encoding->materialize(3, output.data()),
+        "Shared dictionary index exceeds alphabet size.");
+  }
+}
+
 TEST_F(SharedDictionaryEncodingTest, exceptionsUnsupportedOperationsThrow) {
   const std::vector<int32_t> entries{7, 40};
   const std::vector<int32_t> values{40, 5, 7};
