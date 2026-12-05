@@ -174,6 +174,10 @@ class NonNumericArbitrary : public exec::Aggregate {
     return true;
   }
 
+  bool isFixedSize() const override {
+    return canRetainInput_;
+  }
+
   void extractValues(char** groups, int32_t numGroups, VectorPtr* result)
       override {
     VELOX_CHECK_NOT_NULL(result);
@@ -279,8 +283,10 @@ class NonNumericArbitrary : public exec::Aggregate {
       if (decoded_.isNullAt(i)) {
         return;
       }
-      auto* accumulator = value<SingleValueAccumulator>(groups[i]);
+      auto* group = groups[i];
+      auto* accumulator = value<SingleValueAccumulator>(group);
       if (!accumulator->hasValue()) {
+        auto tracker = trackRowSize(group);
         accumulator->write(baseVector, indices[i], allocator_);
       }
     });
@@ -360,6 +366,7 @@ class NonNumericArbitrary : public exec::Aggregate {
     // Find the first non-null value.
     rows.testSelected([&](vector_size_t i) {
       if (!decoded_.isNullAt(i)) {
+        auto tracker = trackRowSize(group);
         accumulator->write(baseVector, indices[i], allocator_);
         return false; // Stop
       }

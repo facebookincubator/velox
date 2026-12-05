@@ -72,7 +72,8 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
   /// The plans combine partial, final, single and intermediate aggregations,
   /// with and without local exchanges and spilling. The checks also add raw
   /// input after intermediate results (streaming), extract results twice from
-  /// the same accumulators (incremental), and read the input from files.
+  /// the same accumulators (incremental), verify accumulator row sizes, and read
+  /// the input from files.
   class AggregationTester {
    public:
     using AssertResults = std::function<std::shared_ptr<exec::Task>(
@@ -211,14 +212,15 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
       vector_size_t rawInput2Size,
       const std::unordered_map<std::string, std::string>& config = {});
 
-  // Test to ensure that when extractValues() or extractAccumulators() is called
-  // twice on the same accumulator, the extracted results are the same. This
-  // ensures that extractValues() and extractAccumulators() are free of side
-  // effects.
-  void testIncrementalAggregation(
+  // Check that each aggregate tracks its variable-width row size. When
+  // 'incremental' is true, also check that repeated extraction returns the same
+  // values and accumulators.
+  void testAccumulators(
       const std::function<void(exec::test::PlanBuilder&)>& makeSource,
+      const std::vector<std::string>& groupingKeys,
       const std::vector<std::string>& aggregates,
-      const std::unordered_map<std::string, std::string>& config = {});
+      const std::unordered_map<std::string, std::string>& config,
+      bool incremental);
 
   // Runs the plans and checks of AggregationTester over the input that
   // 'makeSource' builds. 'streaming' and 'incremental' enable the checks of
@@ -304,18 +306,5 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
           exec::test::AssertQueryBuilder&)> assertResults,
       const std::unordered_map<std::string, std::string>& config);
 };
-
-/// Runs 'name' over a single group of 'args' in a row of a RowContainer, and
-/// returns the variable-length size the aggregate tracked for that row. Zero
-/// means the aggregate never moved the row size counter, which for an
-/// accumulator holding out-of-line bytes is the bug this measures.
-/// When 'singleGroup' is true, invokes addSingleGroupRawInput instead of
-/// addRawInput.
-uint32_t aggregateAndReadRowSize(
-    memory::MemoryPool* pool,
-    const std::string& name,
-    const TypePtr& resultType,
-    const std::vector<VectorPtr>& args,
-    bool singleGroup);
 
 } // namespace facebook::velox::functions::aggregate::test
