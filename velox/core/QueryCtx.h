@@ -22,6 +22,7 @@
 #include <folly/container/F14Set.h>
 #include <deque>
 #include <functional>
+#include <optional>
 #include <string_view>
 #include <typeindex>
 #include "velox/common/base/Exceptions.h"
@@ -615,9 +616,14 @@ class QueryCtx : public std::enable_shared_from_this<QueryCtx> {
 // Represents the state of one thread of query execution.
 class ExecCtx {
  public:
-  ExecCtx(memory::MemoryPool* pool, QueryCtx* queryCtx)
+  /// @param driverUniqueId See driverUniqueId().
+  ExecCtx(
+      memory::MemoryPool* pool,
+      QueryCtx* queryCtx,
+      std::optional<int64_t> driverUniqueId = std::nullopt)
       : pool_(pool),
         queryCtx_(queryCtx),
+        driverUniqueId_(driverUniqueId),
         optimizationParams_(queryCtx),
         vectorPool_(
             optimizationParams_.exprEvalCacheEnabled
@@ -676,6 +682,13 @@ class ExecCtx {
 
   QueryCtx* queryCtx() const {
     return queryCtx_;
+  }
+
+  /// Returns an id of the driver evaluating these expressions, distinct across
+  /// the drivers that evaluate the same expressions in a query, or nullopt if
+  /// the creator has none. Operators set it in tasks with a unique id.
+  std::optional<int64_t> driverUniqueId() const {
+    return driverUniqueId_;
   }
 
   /// Returns an uninitialized  SelectivityVector from a pool. Allocates new one
@@ -781,6 +794,7 @@ class ExecCtx {
   // Pool for all Buffers for this thread.
   memory::MemoryPool* const pool_;
   QueryCtx* const queryCtx_;
+  const std::optional<int64_t> driverUniqueId_;
 
   const OptimizationParams optimizationParams_;
   // A pool of preallocated DecodedVectors for use by expressions and

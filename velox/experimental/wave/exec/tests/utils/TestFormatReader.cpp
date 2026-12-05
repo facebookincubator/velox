@@ -23,13 +23,47 @@ namespace facebook::velox::wave::test {
 
 using common::Subfield;
 
-std::unique_ptr<FormatData> TestFormatParams::toFormatData(
+std::unique_ptr<FormatSlot> TestFormatParams::makeSlot(
     const std::shared_ptr<const dwio::common::TypeWithId>& type,
-    const velox::common::ScanSpec& scanSpec,
+    const velox::common::ScanSpec& /*scanSpec*/,
     OperandId operand) {
-  auto* column = type->id() == 0 ? nullptr : stripe_->findColumn(*type);
-  return std::make_unique<TestFormatData>(
-      operand, stripe_->columns[0]->numValues, column);
+  auto slot = std::make_unique<TestFormatSlot>();
+  slot->type = type;
+  slot->operand = operand;
+  return slot;
+}
+
+void TestFormatParams::bindSlot(
+    const FormatSlot& slot,
+    std::vector<const FormatData*> levels,
+    const FormatData* /*nestedLengths*/,
+    std::unique_ptr<FormatData>& data) {
+  VELOX_CHECK_NOT_NULL(stripe_);
+  const auto& testSlot = static_cast<const TestFormatSlot&>(slot);
+  if (!data) {
+    data = std::make_unique<TestFormatData>(testSlot.operand);
+  }
+  auto* column =
+      testSlot.type->id() == 0 ? nullptr : stripe_->findColumn(*testSlot.type);
+  data->setStripeLevels(std::move(levels));
+  static_cast<TestFormatData&>(*data).bind(
+      stripe_->columns[0]->numValues, column);
+}
+
+void TestFormatData::bind(int32_t totalRows, const test::Column* column) {
+  totalRows_ = totalRows;
+  column_ = column;
+}
+
+void TestFormatData::clear() {
+  FormatData::clear();
+  totalRows_ = 0;
+  column_ = nullptr;
+  nullsStaged_ = false;
+  values_.clear();
+  rawAlphabet_ = nullptr;
+  decodedAlphabet_ = nullptr;
+  filterBitmap_ = nullptr;
 }
 
 BufferId TestFormatData::stageNulls(
@@ -262,7 +296,11 @@ std::unique_ptr<ColumnReader> buildIntegerReader(
     std::vector<std::unique_ptr<Subfield::PathElement>>& path,
     const DefinesMap& defines) {
   return std::make_unique<ColumnReader>(
-      requestedType, fileType, pathToOperand(defines, path), params, scanSpec);
+      requestedType,
+      fileType,
+      ColumnReader::scalarOperand(defines, path, params),
+      params,
+      scanSpec);
 }
 
 // static

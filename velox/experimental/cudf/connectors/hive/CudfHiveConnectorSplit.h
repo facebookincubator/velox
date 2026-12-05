@@ -36,10 +36,9 @@ namespace facebook::velox::cudf_velox::connector::hive {
 struct CudfHiveConnectorSplit
     : public facebook::velox::connector::ConnectorSplit {
   const std::string filePath;
+  const facebook::velox::dwio::common::FileFormat fileFormat;
   const uint64_t start;
   const uint64_t length;
-  const facebook::velox::dwio::common::FileFormat fileFormat{
-      facebook::velox::dwio::common::FileFormat::PARQUET};
   const std::unique_ptr<cudf::io::source_info> cudfSourceInfo;
 
   /// These represent columns like $file_size, $file_modified_time that are
@@ -61,6 +60,7 @@ struct CudfHiveConnectorSplit
   CudfHiveConnectorSplit(
       const std::string& connectorId,
       const std::string& _filePath,
+      facebook::velox::dwio::common::FileFormat _fileFormat,
       uint64_t _start = 0,
       uint64_t _length = std::numeric_limits<uint64_t>::max(),
       int64_t _splitWeight = 0,
@@ -92,6 +92,12 @@ class CudfHiveConnectorSplitBuilder {
  public:
   explicit CudfHiveConnectorSplitBuilder(std::string filePath)
       : filePath_{std::move(filePath)} {}
+
+  CudfHiveConnectorSplitBuilder& fileFormat(
+      facebook::velox::dwio::common::FileFormat fileFormat) {
+    fileFormat_ = fileFormat;
+    return *this;
+  }
 
   CudfHiveConnectorSplitBuilder& start(uint64_t start) {
     start_ = start;
@@ -136,6 +142,7 @@ class CudfHiveConnectorSplitBuilder {
     return std::make_shared<CudfHiveConnectorSplit>(
         connectorId_,
         filePath_,
+        fileFormat_,
         start_,
         length_,
         splitWeight_,
@@ -146,6 +153,8 @@ class CudfHiveConnectorSplitBuilder {
 
  private:
   const std::string filePath_;
+  facebook::velox::dwio::common::FileFormat fileFormat_{
+      facebook::velox::dwio::common::FileFormat::PARQUET};
   uint64_t start_{0};
   uint64_t length_{std::numeric_limits<uint64_t>::max()};
   std::string connectorId_;

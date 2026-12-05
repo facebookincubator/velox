@@ -228,13 +228,19 @@ void FieldReference::evalSpecialFormSimplified(
 }
 
 std::string FieldReference::toString(bool recursive) const {
-  std::stringstream out;
   if (!inputs_.empty() && recursive) {
-    appendInputs(out);
-    out << ".";
+    return toStringWithSharing();
   }
-  out << name();
-  return out.str();
+  return name();
+}
+
+void FieldReference::appendToString(std::string& out, ToStringContext& ctx)
+    const {
+  if (!inputs_.empty()) {
+    appendInputs(out, ctx);
+    out += ".";
+  }
+  out += name();
 }
 
 std::string FieldReference::toSql(

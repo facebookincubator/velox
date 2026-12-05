@@ -68,5 +68,42 @@ TEST_F(FunctionsTest, arrayPrepend) {
       expected, evaluate("axiom_array_prepend(c0, c1)", data));
 }
 
+TEST_F(FunctionsTest, arrayContains) {
+  auto data = makeRowVector({
+      makeArrayVectorFromJson<int64_t>(
+          {"[1, 2]", "[1, 2]", "[]", "null", "[null]", "[1]"}),
+      makeNullableFlatVector<int64_t>({2, 3, 1, 1, std::nullopt, std::nullopt}),
+  });
+  velox::test::assertEqualVectors(
+      makeNullableFlatVector<bool>(
+          {true, false, false, std::nullopt, true, false}),
+      evaluate("axiom_array_contains(c0, c1)", data));
+
+  // A ROW element, as an identity of several columns.
+  auto rows = makeRowVector({
+      makeArrayVector(
+          {0, 2},
+          makeRowVectorFromJson<int64_t, std::string>(
+              {R"([1, "a"])", R"([2, "b"])", R"([3, "c"])"})),
+      makeRowVectorFromJson<int64_t, std::string>(
+          {R"([2, "b"])", R"([2, "c"])"}),
+  });
+  velox::test::assertEqualVectors(
+      makeFlatVector<bool>({true, false}),
+      evaluate("axiom_array_contains(c0, c1)", rows));
+}
+
+TEST_F(FunctionsTest, arraysOverlap) {
+  auto data = makeRowVector({
+      makeArrayVectorFromJson<int64_t>(
+          {"[1, 2]", "[1, 2]", "[]", "null", "[null]"}),
+      makeArrayVectorFromJson<int64_t>(
+          {"[3, 2]", "[3]", "[1]", "[1]", "[null]"}),
+  });
+  velox::test::assertEqualVectors(
+      makeNullableFlatVector<bool>({true, false, false, std::nullopt, true}),
+      evaluate("axiom_arrays_overlap(c0, c1)", data));
+}
+
 } // namespace
 } // namespace facebook::velox::functions::axiom

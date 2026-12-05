@@ -31,6 +31,7 @@
 #include "velox/expression/CastExpr.h"
 
 #include "velox/common/EnumDefine.h"
+#include "velox/core/ExprDag.h"
 #include "velox/expression/ConstantExpr.h"
 #include "velox/expression/Expr.h"
 #include "velox/expression/ExprCompiler.h"
@@ -113,21 +114,6 @@ bool isMember(
     const std::vector<FieldReference*>& fields,
     FieldReference& field) {
   return std::find(fields.begin(), fields.end(), &field) != fields.end();
-}
-
-// Returns true if input expression or any sub-expression is an IF, AND or OR.
-bool hasConditionals(Expr* expr) {
-  if (expr->isConditional()) {
-    return true;
-  }
-
-  for (const auto& child : expr->inputs()) {
-    if (hasConditionals(child.get())) {
-      return true;
-    }
-  }
-
-  return false;
 }
 
 void checkOrSetEmptyResult(
@@ -232,19 +218,6 @@ bool Expr::allSupportFlatNoNullsFastPath(
   return true;
 }
 
-void Expr::clearMetaData() {
-  metaDataComputed_ = false;
-  for (auto& child : inputs_) {
-    child->clearMetaData();
-  }
-  propagatesNulls_ = false;
-  distinctFields_.clear();
-  multiplyReferencedFields_.clear();
-  hasConditionals_ = false;
-  deterministic_ = true;
-  sameAsParentDistinctFields_ = false;
-}
-
 void Expr::mergeFields(
     std::vector<FieldReference*>& distinctFields,
     std::unordered_set<FieldReference*>& multiplyReferencedFields,
@@ -345,8 +318,12 @@ void Expr::computeMetadata() {
     }
   }
 
-  // (5) Compute hasConditionals_.
-  hasConditionals_ = exec::hasConditionals(this);
+  // (5) Compute hasConditionals_: whether this expression or any input is an
+  // IF, AND or OR.
+  hasConditionals_ = isConditional() ||
+      std::any_of(inputs_.begin(), inputs_.end(), [](const auto& input) {
+                       return input->hasConditionals_;
+                     });
 
   metaDataComputed_ = true;
 }
@@ -1924,14 +1901,24 @@ void printExprTree(
 } // namespace
 
 std::string Expr::toString(bool recursive) const {
-  if (recursive) {
-    std::stringstream out;
-    out << name_;
-    appendInputs(out);
-    return out.str();
-  }
+  return recursive ? toStringWithSharing() : name_;
+}
 
-  return name_;
+void Expr::appendToString(std::string& out, ToStringContext& ctx) const {
+  out += name_;
+  appendInputs(out, ctx);
+}
+
+std::string Expr::toStringWithSharing() const {
+  ToStringContext ctx;
+  ctx.refCounts = core::ExprDag::countReferences(*this);
+  std::string out;
+  appendWithSharing(out, ctx);
+  return out;
+}
+
+void Expr::appendWithSharing(std::string& out, ToStringContext& ctx) const {
+  ctx.append(*this, out, [&] { appendToString(out, ctx); });
 }
 
 std::string Expr::toSql(std::vector<VectorPtr>* complexConstants) const {
@@ -1941,16 +1928,16 @@ std::string Expr::toSql(std::vector<VectorPtr>* complexConstants) const {
   return out.str();
 }
 
-void Expr::appendInputs(std::stringstream& stream) const {
+void Expr::appendInputs(std::string& out, ToStringContext& ctx) const {
   if (!inputs_.empty()) {
-    stream << "(";
+    out += "(";
     for (auto i = 0; i < inputs_.size(); ++i) {
       if (i > 0) {
-        stream << ", ";
+        out += ", ";
       }
-      stream << inputs_[i]->toString();
+      inputs_[i]->appendWithSharing(out, ctx);
     }
-    stream << ")";
+    out += ")";
   }
 }
 
@@ -2051,21 +2038,26 @@ common::Subfield extractSubfield(
 
 void Expr::extractSubfieldsImpl(
     folly::F14FastMap<std::string, int32_t>* shadowedNames,
+    folly::F14FastSet<const Expr*>* visited,
     std::vector<common::Subfield>* subfields) const {
+  if (!visited->insert(this).second) {
+    return;
+  }
   auto subfield = extractSubfield(this, *shadowedNames);
   if (subfield.valid()) {
     subfields->push_back(std::move(subfield));
     return;
   }
   for (auto& input : inputs_) {
-    input->extractSubfieldsImpl(shadowedNames, subfields);
+    input->extractSubfieldsImpl(shadowedNames, visited, subfields);
   }
 }
 
 std::vector<common::Subfield> Expr::extractSubfields() const {
   folly::F14FastMap<std::string, int32_t> shadowedNames;
+  folly::F14FastSet<const Expr*> visited;
   std::vector<common::Subfield> subfields;
-  extractSubfieldsImpl(&shadowedNames, &subfields);
+  extractSubfieldsImpl(&shadowedNames, &visited, &subfields);
   return subfields;
 }
 
@@ -2509,7 +2501,8 @@ void SimpleExpressionEvaluator::evaluate(
 
 core::ExecCtx* SimpleExpressionEvaluator::ensureExecCtx() {
   if (!execCtx_) {
-    execCtx_ = std::make_unique<core::ExecCtx>(pool_, queryCtx_);
+    execCtx_ =
+        std::make_unique<core::ExecCtx>(pool_, queryCtx_, driverUniqueId_);
   }
   return execCtx_.get();
 }

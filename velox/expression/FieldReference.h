@@ -83,6 +83,8 @@ class FieldReference : public SpecialForm {
       std::vector<VectorPtr>* complexConstants = nullptr) const override;
 
  protected:
+  void appendToString(std::string& out, ToStringContext& ctx) const override;
+
   void computeDistinctFields() override;
 
  private:

@@ -15,6 +15,8 @@
  */
 
 #include "velox/expression/ExprCompiler.h"
+#include "velox/core/ExprCompilationContext.h"
+#include "velox/core/ExprDag.h"
 #include "velox/expression/ConstantExpr.h"
 #include "velox/expression/ExprConstants.h"
 #include "velox/expression/ExprOptimizer.h"
@@ -146,7 +148,8 @@ ExprPtr getAlreadyCompiled(
   return config.exprDedupNonDeterministic() ? alreadyCompiled : nullptr;
 }
 
-ExprPtr compileExpression(
+// Compiles 'expr', which compileExpression() has optimized.
+ExprPtr compileRewrittenExpression(
     const TypedExprPtr& expr,
     Scope* scope,
     const CompilerCtx& ctx);
@@ -165,10 +168,11 @@ compileInputs(const TypedExprPtr& expr, Scope* scope, const CompilerCtx& ctx) {
         std::vector<TypedExprPtr> flat;
         expression::utils::flattenInput(input, flattenIf.value(), flat);
         for (auto& input_2 : flat) {
-          compiledInputs.push_back(compileExpression(input_2, scope, ctx));
+          compiledInputs.push_back(
+              compileRewrittenExpression(input_2, scope, ctx));
         }
       } else {
-        compiledInputs.push_back(compileExpression(input, scope, ctx));
+        compiledInputs.push_back(compileRewrittenExpression(input, scope, ctx));
       }
     }
   }
@@ -225,7 +229,7 @@ std::shared_ptr<Expr> compileLambda(
   auto signature = lambda->signature();
   auto parameterNames = signature->names();
   Scope lambdaScope(std::move(parameterNames), scope, scope->exprSet);
-  auto body = compileExpression(lambda->body(), &lambdaScope, ctx);
+  auto body = compileRewrittenExpression(lambda->body(), &lambdaScope, ctx);
 
   // The lambda depends on the captures. For a lambda caller to be
   // able to peel off encodings, the captures too must be peelable.
@@ -399,10 +403,6 @@ ExprPtr compileRewrittenExpression(
     if (!alreadyCompiled->isMultiplyReferenced()) {
       scope->exprSet->addToReset(alreadyCompiled);
       alreadyCompiled->setMultiplyReferenced();
-      // A property of this expression changed, namely isMultiplyReferenced_,
-      // that affects metadata, so we re-compute it.
-      alreadyCompiled->clearMetaData();
-      alreadyCompiled->computeMetadata();
     }
     return alreadyCompiled;
   }
@@ -497,27 +497,15 @@ ExprPtr compileExpression(
       rewritten == nullptr ? expr : rewritten, scope, ctx);
 }
 
-/// Walk expression tree and collect names of functions used in CallTypedExpr
-/// into provided 'names' set.
-void collectCallNames(
-    const TypedExprPtr& expr,
-    std::unordered_set<std::string>& names) {
-  if (expr->isCallKind()) {
-    names.insert(expr->asUnchecked<core::CallTypedExpr>()->name());
-  }
-
-  for (const auto& input : expr->inputs()) {
-    collectCallNames(input, names);
-  }
-}
-
-/// Walk expression trees and collection function calls that support flattening.
+// Returns the names of the functions called in 'exprs' that support flattening.
 std::unordered_set<std::string> collectFlatteningCandidates(
     const std::vector<TypedExprPtr>& exprs) {
   std::unordered_set<std::string> names;
-  for (const auto& expr : exprs) {
-    collectCallNames(expr, names);
-  }
+  core::ExprDag::forEachNode(exprs, [&](const ITypedExpr& expr) {
+    if (expr.isCallKind()) {
+      names.insert(expr.asUnchecked<core::CallTypedExpr>()->name());
+    }
+  });
 
   return vectorFunctionFactories().withRLock([&](auto& functionMap) {
     std::unordered_set<std::string> flatteningCandidates;
@@ -540,6 +528,8 @@ std::vector<std::shared_ptr<Expr>> compileExpressions(
     core::ExecCtx* execCtx,
     ExprSet* exprSet,
     bool enableConstantFolding) {
+  const core::ExprCompilationContext::Scope compilationContextScope(
+      {.driverUniqueId = execCtx->driverUniqueId()});
   Scope scope({}, nullptr, exprSet);
   std::vector<std::shared_ptr<Expr>> exprs;
   exprs.reserve(sources.size());

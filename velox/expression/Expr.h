@@ -20,8 +20,10 @@
 #include <vector>
 
 #include <folly/container/F14Map.h>
+#include <folly/container/F14Set.h>
 
 #include "velox/common/time/CpuWallTimer.h"
+#include "velox/core/ExprDag.h"
 #include "velox/core/ExpressionEvaluator.h"
 #include "velox/exec/trace/TraceWriter.h"
 #include "velox/expression/EvalCtx.h"
@@ -351,8 +353,12 @@ class Expr {
 
   std::vector<common::Subfield> extractSubfields() const;
 
+  // Appends the subfields this expression reads to 'subfields'. 'visited'
+  // holds the expressions already walked, so a shared subexpression adds its
+  // subfields once.
   virtual void extractSubfieldsImpl(
       folly::F14FastMap<std::string, int32_t>* shadowedNames,
+      folly::F14FastSet<const Expr*>* visited,
       std::vector<common::Subfield>* subfields) const;
 
   template <typename T>
@@ -404,7 +410,9 @@ class Expr {
   }
 
   /// @param recursive If true, the output includes input expressions and all
-  /// their inputs recursively.
+  /// their inputs recursively. A shared subexpression is written out once,
+  /// followed by an "as #N" label, and every later occurrence prints just
+  /// "#N".
   virtual std::string toString(bool recursive = true) const;
 
   /// Return the expression as SQL string.
@@ -466,8 +474,6 @@ class Expr {
       const SelectivityVector& rows,
       EvalCtx& context,
       VectorPtr& result) const;
-
-  void clearMetaData();
 
   // No need to peel encoding or remove sure nulls for default null propagating
   // expressions when the expression has single parent(the expression that
@@ -607,7 +613,26 @@ class Expr {
     return false;
   }
 
-  void appendInputs(std::stringstream& stream) const;
+  using ToStringContext = core::ExprDag::ToStringContext<Expr>;
+
+  // Appends this node's textual form to 'out', printing inputs with
+  // appendInputs() so that sharing is preserved. The default prints the name
+  // and the inputs.
+  //
+  // Invariant: a subclass that overrides toString() must also override this.
+  // One that prints inputs makes toString(true) return toStringWithSharing();
+  // one that does not, such as a constant, prints toString() here.
+  virtual void appendToString(std::string& out, ToStringContext& ctx) const;
+
+  // Prints this expression and its inputs, writing each shared subexpression
+  // once.
+  std::string toStringWithSharing() const;
+
+  // Appends this node's textual form, or "#N" for a shared node printed
+  // before.
+  void appendWithSharing(std::string& out, ToStringContext& ctx) const;
+
+  void appendInputs(std::string& out, ToStringContext& ctx) const;
 
   void appendInputsSql(
       std::stringstream& stream,
@@ -1080,8 +1105,13 @@ bool unregisterExprSetListener(
 
 class SimpleExpressionEvaluator : public core::ExpressionEvaluator {
  public:
-  SimpleExpressionEvaluator(core::QueryCtx* queryCtx, memory::MemoryPool* pool)
-      : queryCtx_(queryCtx), pool_(pool) {}
+  /// @param driverUniqueId Driver unique id of the ExecCtx the evaluator
+  /// compiles with. See core::ExecCtx::driverUniqueId().
+  SimpleExpressionEvaluator(
+      core::QueryCtx* queryCtx,
+      memory::MemoryPool* pool,
+      std::optional<int64_t> driverUniqueId = std::nullopt)
+      : queryCtx_(queryCtx), pool_(pool), driverUniqueId_(driverUniqueId) {}
 
   std::unique_ptr<ExprSet> compile(
       const core::TypedExprPtr& expression) override {
@@ -1115,6 +1145,7 @@ class SimpleExpressionEvaluator : public core::ExpressionEvaluator {
 
   core::QueryCtx* const queryCtx_;
   memory::MemoryPool* const pool_;
+  const std::optional<int64_t> driverUniqueId_;
   std::unique_ptr<core::ExecCtx> execCtx_;
 };
 

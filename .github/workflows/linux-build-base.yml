@@ -578,6 +578,93 @@ jobs:
           cd "$UCX_EXCHANGE_DIR/tests"
           ctest --output-on-failure
 
+  faiss-gpu:
+    # Builds FAISS GPU with cuVS, which the adapters build leaves out.
+    name: Linux release with FAISS GPU
+    if: ${{ inputs.is-full-mode && ! inputs.use-clang && !github.event.repository.fork }}
+    runs-on: 32-core-ubuntu
+    container: ghcr.io/facebookincubator/velox-dev:adapters
+    defaults:
+      run:
+        shell: bash
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/ccache
+      VELOX_DEPENDENCY_SOURCE: SYSTEM
+      cudf_SOURCE: BUNDLED
+      CUDA_VERSION: '12.9'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fix git permissions
+        run: git config --global --add safe.directory ${GITHUB_WORKSPACE}
+
+      - name: Check FAISS GPU Changes
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: changes
+        with:
+          filters: |
+            faiss-gpu:
+              - '.github/workflows/linux-build-base.yml'
+              - 'CMake/resolve_dependency_modules/cudf.cmake'
+              - 'CMake/resolve_dependency_modules/cuvs.cmake'
+              - 'CMake/resolve_dependency_modules/faiss.cmake'
+              - 'velox/common/vectorindex/**'
+              - 'velox/dwio/nimble/index/**'
+              - 'velox/exec/VectorSearch*'
+              - 'velox/exec/tests/VectorSearch*'
+              - 'velox/experimental/cudf/exec/ToCudf.*'
+              - 'velox/functions/prestosql/aggregates/VectorIndex*'
+
+      - name: Install cuVS Build Dependencies
+        # The bundled cuVS needs Python 3.10 or later, and the image has 3.9.
+        if: steps.changes.outputs.faiss-gpu == 'true'
+        run: |
+          cuda_pkg_version="${CUDA_VERSION//./-}"
+          dnf install -y \
+            python3.12 \
+            "libcublas-devel-${cuda_pkg_version}" \
+            "libcurand-devel-${cuda_pkg_version}" \
+            "libcusolver-devel-${cuda_pkg_version}" \
+            "libcusparse-devel-${cuda_pkg_version}"
+
+      - uses: apache/infrastructure-actions/stash/restore@3354c1565d4b0e335b78a76aedd82153a9e144d4
+        # Reuses the cuDF objects of the adapters build. This job does not
+        # save the stash, which the adapters job owns.
+        if: steps.changes.outputs.faiss-gpu == 'true'
+        continue-on-error: true
+        timeout-minutes: 30
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-linux-adapters-gcc
+
+      - name: Build FAISS GPU
+        if: steps.changes.outputs.faiss-gpu == 'true'
+        env:
+          MAKEFLAGS: NUM_THREADS=32 MAX_HIGH_MEM_JOBS=12 MAX_LINK_JOBS=12
+          CUDA_ARCHITECTURES: 70
+          CUDA_COMPILER: /usr/local/cuda-${CUDA_VERSION}/bin/nvcc
+          CUDA_FLAGS: -ccbin /opt/rh/gcc-toolset-14/root/usr/bin
+        run: |
+          BUILD_PROFILE=adapters source .github/scripts/cmake-flags.sh
+          # The image's OpenZL package references zstd and LZ4 targets that it
+          # does not define, so Nimble bundles OpenZL.
+          EXTRA_CMAKE_FLAGS=(
+            "${CMAKE_FLAGS[@]}"
+            -DVELOX_ENABLE_FAISS_GPU=ON
+            -DVELOX_ENABLE_NIMBLE=ON
+            -Dopenzl_SOURCE=BUNDLED
+            -DPython_EXECUTABLE=/usr/bin/python3.12
+          )
+          source /opt/rh/gcc-toolset-14/enable
+          export CC=gcc CXX=g++
+          ccache -sz
+          make release \
+            EXTRA_CMAKE_FLAGS="${EXTRA_CMAKE_FLAGS[*]}" \
+            TARGETS="faiss"
+          ccache -s
+
   ubuntu-debug:
     runs-on: 32-core-ubuntu
     container: ghcr.io/facebookincubator/velox-dev:ubuntu-22.04

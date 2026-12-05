@@ -17,6 +17,7 @@ endif()
 
 velox_add_library(
   velox_core
+  ExprCompilationContext.cpp
   Expressions.cpp
   FixedPointPlanNodes.cpp
   ITypedExpr.cpp
@@ -30,6 +31,8 @@ velox_add_library(
   TableWriteTraits.cpp
   HEADERS
   CoreTypeSystem.h
+  ExprCompilationContext.h
+  ExprDag.h
   Expressions.h
   FixedPointPlanNodes.h
   ITypedExpr.h

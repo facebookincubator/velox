@@ -53,9 +53,20 @@ General Aggregate Functions
     When all inputs are nulls, the intermediate result is ROW(0, 0),
     and the final result is null.
 
-.. spark:function:: bit_xor(x) -> bigint
+.. spark:function:: bit_and(x) -> [same as x]
+
+    Returns the bitwise AND of all non-null input values, or null if none.
+    Supported types are TINYINT, SMALLINT, INTEGER and BIGINT.
+
+.. spark:function:: bit_or(x) -> [same as x]
+
+    Returns the bitwise OR of all non-null input values, or null if none.
+    Supported types are TINYINT, SMALLINT, INTEGER and BIGINT.
+
+.. spark:function:: bit_xor(x) -> [same as x]
 
     Returns the bitwise XOR of all non-null input values, or null if none.
+    Supported types are TINYINT, SMALLINT, INTEGER and BIGINT.
 
 .. spark:function:: bitmap_construct_agg(position) -> varbinary
 
