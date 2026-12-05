@@ -168,18 +168,14 @@ VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE int64_t addToTimestampWithTimezone(
   auto updatedTimestamp = addToTimestamp(originalTimestamp, unit, value);
   updatedTimestamp = Timestamp(
       renderZone
-          .correct_nonexistent_time(
-              std::chrono::seconds(updatedTimestamp.getSeconds()))
+          .to_sys(
+              std::chrono::seconds(updatedTimestamp.getSeconds()),
+              tz::TimeZone::TChoose::kEarliest)
           .count(),
       updatedTimestamp.getNanos());
-  const auto finalSystemMillis =
-      renderZone
-          .to_sys(
-              std::chrono::milliseconds(updatedTimestamp.toMillis()),
-              tz::TimeZone::TChoose::kEarliest)
-          .count();
 
-  return pack(finalSystemMillis, unpackZoneKeyId(timestampWithTimezone));
+  return pack(
+      updatedTimestamp.toMillis(), unpackZoneKeyId(timestampWithTimezone));
 }
 
 /// Returns the difference in a calendar `unit`, interpreting both values in

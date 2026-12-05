@@ -19,10 +19,11 @@ namespace facebook::velox::functions::sparksql {
 
 void toGMTWithGapCorrection(Timestamp& time, const tz::TimeZone& zone) {
   time = Timestamp(
-      zone.correct_nonexistent_time(std::chrono::seconds(time.getSeconds()))
+      zone.to_sys(
+              std::chrono::seconds(time.getSeconds()),
+              tz::TimeZone::TChoose::kEarliest)
           .count(),
       time.getNanos());
-  time.toGMT(zone);
 }
 
 } // namespace facebook::velox::functions::sparksql
