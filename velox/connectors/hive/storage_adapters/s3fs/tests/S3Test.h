@@ -25,8 +25,7 @@
 
 #include "gtest/gtest.h"
 
-using namespace facebook::velox;
-using TempFilePath = common::testutil::TempFilePath;
+using TempFilePath = facebook::velox::common::testutil::TempFilePath;
 
 constexpr int kOneMB = 1 << 20;
 
@@ -52,7 +51,7 @@ class S3Test : public testing::Test {
     return siloServer_->path() + "/" + directory;
   }
 
-  void writeData(WriteFile* writeFile) {
+  void writeData(facebook::velox::WriteFile* writeFile) {
     writeFile->append("aaaaa");
     writeFile->append("bbbbb");
     writeFile->append(std::string(kOneMB, 'c'));
@@ -60,7 +59,7 @@ class S3Test : public testing::Test {
     ASSERT_EQ(writeFile->size(), 15 + kOneMB);
   }
 
-  void readData(ReadFile* readFile) {
+  void readData(facebook::velox::ReadFile* readFile) {
     ASSERT_EQ(readFile->size(), 15 + kOneMB);
     char buffer1[5];
     ASSERT_EQ(readFile->pread(10 + kOneMB, 5, &buffer1), "ddddd");

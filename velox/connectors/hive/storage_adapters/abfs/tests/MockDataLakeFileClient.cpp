@@ -22,6 +22,8 @@
 
 namespace facebook::velox::filesystems {
 
+using Azure::Storage::Files::DataLake::Models::PathProperties;
+
 void MockDataLakeFileClient::create() {
   fileStream_ = std::ofstream(
       filePath_,
