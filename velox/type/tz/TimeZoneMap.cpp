@@ -504,28 +504,6 @@ TimeZone::milliseconds TimeZone::to_local(
   return toLocalImpl(timestamp, tz_, offset_);
 }
 
-TimeZone::seconds TimeZone::correct_nonexistent_time(
-    TimeZone::seconds timestamp) const {
-  // For a time point outside the supported range, evaluating the DST rules of
-  // the zone can run without end.
-  validateRange(date::sys_time<seconds>{timestamp});
-
-  // If this is an offset time zone.
-  if (tz_ == nullptr) {
-    return timestamp;
-  }
-
-  const auto localInfo = tz_->get_info(date::local_time<seconds>{timestamp});
-
-  if (localInfo.result != tzdb::local_info::nonexistent) {
-    return timestamp;
-  }
-
-  const auto adjustment = localInfo.second.offset - localInfo.first.offset;
-
-  return timestamp + adjustment;
-}
-
 TimeZone::seconds TimeZone::toLocalChecked(TimeZone::seconds timestamp) const {
   try {
     return to_local(timestamp);

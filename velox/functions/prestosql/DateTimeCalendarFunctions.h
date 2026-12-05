@@ -1509,12 +1509,12 @@ FOLLY_ALWAYS_INLINE Timestamp renderTimestampInTimeZone(
   if (sessionTimeZone != nullptr) {
     instant = Timestamp{
         sessionTimeZone
-            ->correct_nonexistent_time(
-                std::chrono::seconds(instant.getSeconds()))
+            ->to_sys(
+                std::chrono::seconds(instant.getSeconds()),
+                tz::TimeZone::TChoose::kEarliest)
             .count(),
         instant.getNanos(),
     };
-    instant.toGMT(*sessionTimeZone);
   }
   return instant;
 }
