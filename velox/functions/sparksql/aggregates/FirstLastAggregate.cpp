@@ -51,6 +51,10 @@ class FirstLastAggregateBase
     return sizeof(TAccumulator);
   }
 
+  bool isFixedSize() const override {
+    return numeric;
+  }
+
   int32_t accumulatorAlignmentSize() const override {
     return 1;
   }
@@ -277,6 +281,7 @@ class FirstAggregate : public FirstLastAggregateBase<numeric, TData> {
     auto accumulator = Aggregate::value<TAccumulator>(group);
 
     if (!decodedVector.isNullAt(index)) {
+      auto tracker = Aggregate::trackRowSize(group);
       Aggregate::clearNull(group);
       *accumulator = SingleValueAccumulator();
       accumulator->value().write(
@@ -320,16 +325,8 @@ class LastAggregate : public FirstLastAggregateBase<numeric, TData> {
       bool /* mayPushdown */) override {
     this->decodeIntermediateRows(rows, args);
 
-    rows.applyToSelected([&](vector_size_t i) {
-      if (!this->decodedIntermediates_.isNullAt(i)) {
-        updateValue(
-            this->decodedIntermediates_.index(i),
-            groups[i],
-            this->decodedValue_);
-      } else {
-        updateNull(groups[i]);
-      }
-    });
+    rows.applyToSelected(
+        [&](vector_size_t i) { updateIntermediate(i, groups[i]); });
   }
 
   void addSingleGroupRawInput(
@@ -350,19 +347,25 @@ class LastAggregate : public FirstLastAggregateBase<numeric, TData> {
       bool /* mayPushdown */) override {
     this->decodeIntermediateRows(rows, args);
 
-    rows.applyToSelected([&](vector_size_t i) {
-      if (!this->decodedIntermediates_.isNullAt(i)) {
-        updateValue(
-            this->decodedIntermediates_.index(i), group, this->decodedValue_);
-      } else {
-        updateNull(group);
-      }
-    });
+    rows.applyToSelected(
+        [&](vector_size_t i) { updateIntermediate(i, group); });
   }
 
  private:
   using TAccumulator =
       typename FirstLastAggregateBase<numeric, TData>::TAccumulator;
+
+  void updateIntermediate(vector_size_t index, char* group) {
+    if (!this->decodedIntermediates_.isNullAt(index)) {
+      updateValue(
+          this->decodedIntermediates_.index(index), group, this->decodedValue_);
+    } else if constexpr (!numeric && !ignoreNull) {
+      auto tracker = Aggregate::trackRowSize(group);
+      updateNull(group);
+    } else {
+      updateNull(group);
+    }
+  }
 
   void updateNull(char* group) {
     auto accumulator = Aggregate::value<TAccumulator>(group);
@@ -406,6 +409,7 @@ class LastAggregate : public FirstLastAggregateBase<numeric, TData> {
     auto accumulator = Aggregate::value<TAccumulator>(group);
 
     if (!decodedVector.isNullAt(index)) {
+      auto tracker = Aggregate::trackRowSize(group);
       Aggregate::clearNull(group);
       if (accumulator->has_value()) {
         accumulator->value().destroy(Aggregate::allocator_);
@@ -419,6 +423,7 @@ class LastAggregate : public FirstLastAggregateBase<numeric, TData> {
     }
 
     if constexpr (!ignoreNull) {
+      auto tracker = Aggregate::trackRowSize(group);
       if (accumulator->has_value()) {
         accumulator->value().destroy(Aggregate::allocator_);
       }

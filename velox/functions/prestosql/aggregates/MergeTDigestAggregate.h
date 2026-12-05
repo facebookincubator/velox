@@ -120,7 +120,6 @@ class MergeTDigestAggregate : public exec::Aggregate {
       const SelectivityVector& rows,
       const std::vector<VectorPtr>& args,
       bool /*mayPushdown*/) override {
-    auto tracker = trackRowSize(group);
     addSingleGroupIntermediateResults(group, rows, args, false /*unused*/);
   }
 

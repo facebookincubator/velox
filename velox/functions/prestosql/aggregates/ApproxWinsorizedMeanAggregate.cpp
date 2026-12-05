@@ -166,7 +166,9 @@ class ApproxWinsorizedMeanAggregate : public exec::Aggregate {
         VELOX_USER_FAIL("Cannot add NaN to approx_winsorized_mean");
       }
       checkAndSetQuantileBounds(row);
-      auto* accumulator = getAccumulator(groups[row]);
+      auto* group = groups[row];
+      auto tracker = trackRowSize(group);
+      auto* accumulator = getAccumulator(group);
       if (hasCompression_) {
         checkAndSetCompression(accumulator, row);
       }
@@ -180,6 +182,7 @@ class ApproxWinsorizedMeanAggregate : public exec::Aggregate {
       const std::vector<VectorPtr>& args,
       bool /*mayPushdown*/) override {
     decodeArguments(rows, args);
+    auto tracker = trackRowSize(group);
     auto* accumulator = getAccumulator(group);
     std::vector<int16_t> positions;
     rows.applyToSelected([&](vector_size_t row) {
@@ -226,13 +229,6 @@ class ApproxWinsorizedMeanAggregate : public exec::Aggregate {
         return;
       }
 
-      TDigestAccumulator* accumulator;
-      if constexpr (kSingleGroup) {
-        accumulator = getAccumulator(group);
-      } else {
-        accumulator = getAccumulator(group[row]);
-      }
-
       auto serialized = decodedIntermediate_.valueAt<StringView>(row);
       VELOX_CHECK_GE(
           serialized.size(),
@@ -248,6 +244,14 @@ class ApproxWinsorizedMeanAggregate : public exec::Aggregate {
       }
 
       // Merge the TDigest bytes after the header.
+      char* targetGroup;
+      if constexpr (kSingleGroup) {
+        targetGroup = group;
+      } else {
+        targetGroup = group[row];
+      }
+      auto tracker = trackRowSize(targetGroup);
+      auto* accumulator = getAccumulator(targetGroup);
       accumulator->digest.mergeDeserialized(
           positions, data + kQuantileBoundsHeaderSize);
     });

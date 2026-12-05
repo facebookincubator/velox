@@ -171,6 +171,7 @@ class MapAggregateBase : public exec::Aggregate {
     auto accumulator = value<AccumulatorType>(group);
 
     VELOX_CHECK_NOT_NULL(mapVector);
+    auto tracker = trackRowSize(group);
     rows.applyToSelected([&](vector_size_t row) {
       if (!decodedMaps_.isNullAt(row)) {
         clearNull(group);

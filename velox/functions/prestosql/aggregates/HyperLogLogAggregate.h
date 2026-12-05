@@ -229,10 +229,10 @@ class HyperLogLogAggregate : public exec::Aggregate {
       const SelectivityVector& rows,
       const std::vector<VectorPtr>& args,
       bool /*mayPushdown*/) override {
-    auto tracker = trackRowSize(group);
     if (hllAsRawInput_) {
       addSingleGroupIntermediateResults(group, rows, args, false /*unused*/);
     } else {
+      auto tracker = trackRowSize(group);
       decodeArguments(rows, args);
 
       rows.applyToSelected([&](auto row) {
