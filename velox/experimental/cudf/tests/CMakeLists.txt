@@ -140,25 +140,32 @@ velox_add_cudf_test(
   TIMEOUT 3000
 )
 
-# Decimal arithmetic on the device. gpu_shadows/ must precede the Velox root,
-# and --diag-error=20011 fails the build on host-only calls from device code.
+# Decimal arithmetic on the device, compiled against the GPU shadows.
 velox_add_cudf_test(
   NAME velox_cudf_decimal_arithmetic_device_test
   SOURCES DecimalArithmeticDeviceTest.cu
   LIBS cudf::cudf Folly::folly
 )
-set_target_properties(velox_cudf_decimal_arithmetic_device_test PROPERTIES CUDA_STANDARD 20)
-target_include_directories(
-  velox_cudf_decimal_arithmetic_device_test
-  BEFORE
-  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../functions/gpu_shadows
+velox_cudf_use_gpu_shadows(velox_cudf_decimal_arithmetic_device_test)
+
+# Host-only checks of the GpuExec type resolver and GpuTimestamp.
+velox_add_cudf_test(
+  NAME velox_cudf_gpu_types_test
+  SOURCES GpuTypesTest.cpp
+  LIBS Folly::folly fmt::fmt
 )
-target_compile_options(
-  velox_cudf_decimal_arithmetic_device_test
-  PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
-    $<$<COMPILE_LANGUAGE:CUDA>:--diag-error=20011>
-)
+
+# Compile-only test that nvcc, with gpu_shadows/ ahead of the Velox source
+# root, accepts each mechanism a Velox simple function needs on the device: the
+# gpu_shadows/ headers and the VELOX_GPU_COMPATIBLE annotations. It does not
+# check results.
+add_library(velox_cudf_gpu_shadow_compile_test OBJECT GpuShadowCompileTest.cu)
+# Whole-program device compilation, so that a call to a __device__ function
+# declared but defined nowhere fails to compile. Separable compilation would
+# defer it to a device link, which an object library never gets.
+set_target_properties(velox_cudf_gpu_shadow_compile_test PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
+velox_cudf_use_gpu_shadows(velox_cudf_gpu_shadow_compile_test)
+target_link_libraries(velox_cudf_gpu_shadow_compile_test PRIVATE Folly::folly fmt::fmt)
 
 velox_add_cudf_test(
   NAME velox_cudf_enforce_single_row_test
