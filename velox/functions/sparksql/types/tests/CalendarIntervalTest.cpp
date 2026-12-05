@@ -54,6 +54,9 @@ TEST_F(CalendarIntervalTest, packUnpack) {
     EXPECT_EQ(CalendarInterval::unpack(interval.pack()), interval);
   }
   EXPECT_EQ(CalendarInterval(0, 0, 0).pack(), 0);
+  EXPECT_EQ(
+      CalendarInterval(-1, -2, -3).pack(),
+      HugeInt::build(0xffff'ffff'ffff'fffd, 0xffff'fffe'ffff'ffff));
 }
 
 TEST_F(CalendarIntervalTest, toString) {

@@ -30,7 +30,7 @@ class CalendarIntervalCastOperator final : public exec::CastOperator {
       const SelectivityVector& /*rows*/,
       const TypePtr& /*resultType*/,
       VectorPtr& /*result*/) const override {
-    VELOX_UNSUPPORTED(
+    VELOX_FAIL(
         "Cast from {} to INTERVAL is not supported", input.type()->toString());
   }
 
@@ -40,7 +40,7 @@ class CalendarIntervalCastOperator final : public exec::CastOperator {
       const SelectivityVector& rows,
       const TypePtr& resultType,
       VectorPtr& result) const override {
-    VELOX_USER_CHECK(
+    VELOX_CHECK(
         resultType->isVarchar(),
         "Cast from INTERVAL to {} is not supported",
         resultType->toString());

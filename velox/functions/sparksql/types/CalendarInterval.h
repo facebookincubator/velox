@@ -19,7 +19,7 @@
 #include <cstdint>
 #include <string>
 
-#include "velox/type/SimpleFunctionTags.h"
+#include "velox/type/HugeInt.h"
 #include "velox/type/Type.h"
 
 namespace facebook::velox {
@@ -43,26 +43,17 @@ struct CalendarInterval {
 
   /// Pack into int128_t for storage in FlatVector<int128_t>.
   int128_t pack() const {
-    static_assert(
-        sizeof(int128_t) == 16,
-        "int128_t must be 16 bytes for CalendarInterval packing");
-    // Use unsigned arithmetic to avoid undefined behavior from
-    // left-shifting negative signed values.
-    const uint64_t low = static_cast<uint64_t>(static_cast<uint32_t>(months)) |
-        (static_cast<uint64_t>(static_cast<uint32_t>(days)) << 32);
-    using u128 = unsigned __int128;
-    const u128 packed = static_cast<u128>(low) |
-        (static_cast<u128>(static_cast<uint64_t>(microseconds)) << 64);
-    return static_cast<int128_t>(packed);
+    return HugeInt::build(
+        microseconds,
+        (static_cast<uint64_t>(days) << 32) | static_cast<uint32_t>(months));
   }
 
   /// Unpack from int128_t stored in FlatVector<int128_t>.
   static CalendarInterval unpack(int128_t packed) {
-    int64_t low = static_cast<int64_t>(packed);
-    int32_t months = static_cast<int32_t>(low);
-    int32_t days = static_cast<int32_t>(static_cast<uint64_t>(low) >> 32);
-    int64_t microseconds = static_cast<int64_t>(packed >> 64);
-    return CalendarInterval(months, days, microseconds);
+    return CalendarInterval(
+        static_cast<int32_t>(HugeInt::lower(packed)),
+        static_cast<int32_t>(HugeInt::lower(packed) >> 32),
+        static_cast<int64_t>(HugeInt::upper(packed)));
   }
 
   bool operator==(const CalendarInterval& other) const {
@@ -74,7 +65,11 @@ struct CalendarInterval {
     return !(*this == other);
   }
 
-  /// Format matching Spark's CalendarInterval.toString().
+  /// Formats space-separated "<value> <unit>" pairs in years, months, days,
+  /// hours, minutes and seconds order. Splits months into years and months,
+  /// and microseconds into hours, minutes and seconds, preserving each sign.
+  /// Omits zero components, except that a zero interval is "0 seconds".
+  /// Seconds have up to six fractional digits, without trailing zeros.
   /// Examples:
   ///   {0, 0, 0} -> "0 seconds"
   ///   {14, 0, 0} -> "1 years 2 months"
@@ -97,6 +92,8 @@ class CalendarIntervalType final : public HugeintType {
   CalendarIntervalType() = default;
 
  public:
+  static std::shared_ptr<const CalendarIntervalType> create() = delete;
+
   static std::shared_ptr<const CalendarIntervalType> get() {
     VELOX_CONSTEXPR_SINGLETON CalendarIntervalType kInstance;
     return {std::shared_ptr<const CalendarIntervalType>{}, &kInstance};
@@ -126,14 +123,6 @@ class CalendarIntervalType final : public HugeintType {
     return obj;
   }
 };
-
-/// Identifies the INTERVAL custom type to simple functions.
-struct CalendarIntervalT {
-  using type = int128_t;
-  static constexpr const char* typeName = "interval";
-};
-
-using CalendarIntervalValue = CustomType<CalendarIntervalT>;
 
 FOLLY_ALWAYS_INLINE std::shared_ptr<const CalendarIntervalType>
 CALENDAR_INTERVAL() {

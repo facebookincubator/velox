@@ -55,10 +55,10 @@ TEST_F(CalendarIntervalInteropTest, customCast) {
           "-1 years -2 months -1.5 seconds",
       }),
       result);
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_RUNTIME_THROW(
       cast->castFrom(*values, context, rows, BIGINT(), result),
       "Cast from INTERVAL to BIGINT is not supported");
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_RUNTIME_THROW(
       cast->castTo(*result, context, rows, CALENDAR_INTERVAL(), result),
       "to INTERVAL is not supported");
 }
