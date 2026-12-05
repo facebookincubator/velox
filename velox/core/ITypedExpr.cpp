@@ -36,12 +36,12 @@ const auto& exprKindNames() {
 }
 } // namespace
 
+VELOX_DEFINE_ENUM_NAME(ExprKind, exprKindNames);
+
 TypedExprPtr ITypedExpr::withInputs(std::vector<TypedExprPtr> inputs) const {
   VELOX_CHECK_EQ(inputs.size(), inputs_.size());
   return withInputsImpl(std::move(inputs));
 }
-
-VELOX_DEFINE_ENUM_NAME(ExprKind, exprKindNames);
 
 void ITypedExpr::appendToString(std::string& out, ExprToStringContext& /*ctx*/)
     const {
@@ -71,17 +71,53 @@ bool ITypedExprComparer::operator()(
   return lhs == rhs || *lhs == *rhs;
 }
 
-// static
-bool ITypedExpr::equal(const TypedExprPtr& lhs, const TypedExprPtr& rhs) {
-  return lhs == rhs || *lhs == *rhs;
+bool ITypedExpr::operator==(const ITypedExpr& other) const {
+  if (this == &other) {
+    return true;
+  }
+  EqualityContext ctx;
+  return equals(other, ctx);
 }
 
-bool ITypedExpr::equalInputs(const ITypedExpr& other) const {
+bool ITypedExpr::equals(const ITypedExpr& other, EqualityContext& /*ctx*/)
+    const {
+  return *this == other;
+}
+
+// static
+bool ITypedExpr::equal(
+    const TypedExprPtr& lhs,
+    const TypedExprPtr& rhs,
+    EqualityContext& ctx) {
+  if (lhs == rhs || ctx.contains({lhs.get(), rhs.get()})) {
+    return true;
+  }
+  if (!lhs->equals(*rhs, ctx)) {
+    return false;
+  }
+  ctx.emplace(lhs.get(), rhs.get());
+  return true;
+}
+
+bool ITypedExpr::equalInputs(const ITypedExpr& other, EqualityContext& ctx)
+    const {
   return std::equal(
       inputs_.begin(),
       inputs_.end(),
       other.inputs_.begin(),
       other.inputs_.end(),
-      &ITypedExpr::equal);
+      [&](const TypedExprPtr& lhs, const TypedExprPtr& rhs) {
+        return equal(lhs, rhs, ctx);
+      });
+}
+
+folly::dynamic ITypedExpr::serialize() const {
+  SerializeContext ctx;
+  ctx.refCounts = ExprDag::countReferences(*this);
+  return serializeNode(ctx);
+}
+
+folly::dynamic ITypedExpr::serializeNode(SerializeContext& /*ctx*/) const {
+  return serialize();
 }
 } // namespace facebook::velox::core

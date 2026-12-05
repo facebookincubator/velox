@@ -19,8 +19,13 @@
 #include "velox/core/ExprDag.h"
 
 #include <folly/container/F14Map.h>
+#include <folly/container/F14Set.h>
 
 #include "velox/type/Type.h"
+
+namespace facebook::velox::memory {
+class MemoryPool;
+} // namespace facebook::velox::memory
 
 namespace facebook::velox::core {
 
@@ -202,7 +207,31 @@ class ITypedExpr : public ISerializable {
     return hash;
   }
 
-  virtual bool operator==(const ITypedExpr& other) const = 0;
+  /// Returns true if this expression and 'other' are equal. Compares a pair
+  /// of nodes once, however many paths reach it, so two equal expressions
+  /// that share subexpressions in the same way, such as an expression and its
+  /// deserialized copy, compare in time linear in their size.
+  virtual bool operator==(const ITypedExpr& other) const;
+
+  /// Serializes this expression. A subexpression shared by several parents
+  /// is written in full once, with "id": N added, and as
+  /// {"name": "TypedExprReference", "id": N} everywhere else. An expression
+  /// without shared subexpressions has no ids and no references.
+  folly::dynamic serialize() const override;
+
+  /// State of reading one expression: the memory pool for constants, and the
+  /// shared subexpressions read so far, by id.
+  struct DeserializeContext {
+    memory::MemoryPool* pool;
+    folly::F14FastMap<int64_t, TypedExprPtr> shared;
+  };
+
+  /// Reads an expression written by serialize(). Resolves a reference to the
+  /// node it refers to, records a node that carries an "id", and creates
+  /// every other node by name.
+  static TypedExprPtr deserialize(
+      const folly::dynamic& obj,
+      DeserializeContext& ctx);
 
   static void registerSerDe();
 
@@ -230,16 +259,44 @@ class ITypedExpr : public ISerializable {
   // appendToString().
   std::string toStringWithSharing() const;
 
-  folly::dynamic serializeBase(std::string_view name) const;
+  // Labels of the shared subexpressions of the expression being serialized.
+  using SerializeContext = ExprDag::Labels<ITypedExpr>;
+
+  // Serializes this node, writing its inputs through serializeBase(name, ctx)
+  // so that sharing is preserved. The default calls serialize(), for
+  // subclasses that serialize themselves without sharing.
+  //
+  // Invariant: a subclass overrides EITHER this OR serialize(). Overriding
+  // neither loops forever (serialize() calls this, which calls serialize()).
+  virtual folly::dynamic serializeNode(SerializeContext& ctx) const;
+
+  // Writes 'name', the type and the inputs. An input written before is
+  // written as a reference to it, and a shared input written for the first
+  // time gets an "id".
+  folly::dynamic serializeBase(std::string_view name, SerializeContext& ctx)
+      const;
+
+  // Pairs of nodes, one from each side, already found equal.
+  using EqualityContext =
+      folly::F14FastSet<std::pair<const ITypedExpr*, const ITypedExpr*>>;
+
+  // Compares this node's own fields with 'other', and its inputs through
+  // equalInputs(other, ctx). The default calls operator==, for subclasses
+  // that compare themselves without the context.
+  //
+  // Invariant: a subclass overrides EITHER this OR operator==. Overriding
+  // neither loops forever (operator== calls this, which calls operator==).
+  virtual bool equals(const ITypedExpr& other, EqualityContext& ctx) const;
 
   // Returns true if 'lhs' and 'rhs' are equal. Returns true right away for the
-  // same node, so a subexpression shared by both sides is compared once, not
-  // once per path to it.
-  static bool equal(const TypedExprPtr& lhs, const TypedExprPtr& rhs);
+  // same node or a pair already in 'ctx', so a pair of subexpressions is
+  // compared once, not once per path to it. Records the pair if equal.
+  static bool
+  equal(const TypedExprPtr& lhs, const TypedExprPtr& rhs, EqualityContext& ctx);
 
   // Returns true if the inputs of this expression and 'other' are pairwise
   // equal, compared with equal().
-  bool equalInputs(const ITypedExpr& other) const;
+  bool equalInputs(const ITypedExpr& other, EqualityContext& ctx) const;
 
   std::vector<TypedExprPtr> rewriteInputsRecursive(
       const std::unordered_map<std::string, TypedExprPtr>& mapping) const {
