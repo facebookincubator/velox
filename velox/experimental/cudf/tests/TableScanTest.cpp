@@ -54,6 +54,8 @@
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/expression/ExprToSubfieldFilter.h"
 #ifdef VELOX_ENABLE_SPARK_FUNCTIONS
+#include "velox/experimental/cudf/expression/SparkFunctions.h"
+
 #include "velox/functions/sparksql/specialforms/SparkCastExpr.h"
 #endif
 #include "velox/type/TimestampConversion.h"
@@ -2696,6 +2698,108 @@ TEST_F(TableScanTest, remainingFilterEligibility) {
 }
 
 #ifdef VELOX_ENABLE_SPARK_FUNCTIONS
+TEST_F(TableScanTest, remainingFilterNumericCastQueryConfig) {
+  functions::sparksql::registerSparkCastModeSpecialForms();
+  SCOPE_EXIT {
+    unregisterFunctions();
+    const auto& prefix = CudfConfig::getInstance().functionNamePrefix;
+    registerBuiltinFunctions(prefix);
+    registerPrestoFunctions(prefix);
+  };
+  registerSparkFunctions("");
+
+  const auto decimalType = DECIMAL(18, 18);
+  // Java 17 decimal-string conversion and direct numeric conversion differ
+  // for the same REAL input. Each policy must select its own matching row.
+  constexpr int64_t kExact = 100'000'001'490'116'120LL;
+  constexpr int64_t kNumeric = 100'000'001'490'116'119LL;
+  const auto data = makeRowVector(
+      {"c0", "c1"},
+      {makeNullableFlatVector<float>({0.1F, 0.1F, std::nullopt}),
+       makeNullableFlatVector<int64_t>(
+           {kExact, kNumeric, std::nullopt}, decimalType)});
+  const auto rowType = data->rowType();
+  const auto cast = std::make_shared<core::CallTypedExpr>(
+      decimalType,
+      std::vector<core::TypedExprPtr>{
+          std::make_shared<core::FieldAccessTypedExpr>(REAL(), "c0")},
+      "spark_legacy_cast");
+  const auto expectedField =
+      std::make_shared<core::FieldAccessTypedExpr>(decimalType, "c1");
+  const auto filter = std::make_shared<core::CallTypedExpr>(
+      BOOLEAN(), std::vector<core::TypedExprPtr>{cast, expectedField}, "eq");
+
+  for (const auto preload : {0, 2}) {
+    // Run disabled and unset queries after enabled ones to detect policy
+    // leaking between queries, in foreground and preloaded scan paths.
+    for (const auto numericMode :
+         {std::optional<bool>{true},
+          std::optional<bool>{false},
+          std::optional<bool>{true},
+          std::optional<bool>{}}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "numeric mode: {}, preload: {}",
+              optionalToString(numericMode),
+              preload));
+      core::PlanNodeId scanId;
+      const auto plan =
+          PlanBuilder(pool())
+              .startTableScan()
+              .outputType(rowType)
+              .tableHandle(
+                  makeTableHandle("parquet_table", rowType, {}, filter))
+              .endTableScan()
+              .capturePlanNodeId(scanId)
+              .projectExpressions(
+                  std::vector<core::TypedExprPtr>{expectedField, cast})
+              .planNode();
+      const auto filePaths = makeFilePaths(preload == 0 ? 1 : 3);
+      for (const auto& filePath : filePaths) {
+        writeToFile(filePath->getPath(), data);
+      }
+      AssertQueryBuilder builder(plan);
+      builder.maxDrivers(1)
+          .config(CudfConfig::kCudfEnabled, true)
+          .config(core::QueryConfig::kMaxSplitPreloadPerDriver, preload)
+          // Catalog properties are distinct from the query's cast policy.
+          .connectorSessionProperty(
+              kCudfHiveConnectorId,
+              CudfConfig::kCudfNumericFloatToDecimalEnabled,
+              numericMode.value_or(false) ? "false" : "true");
+      if (numericMode.has_value()) {
+        builder.config(
+            CudfConfig::kCudfNumericFloatToDecimalEnabled, *numericMode);
+      }
+      std::shared_ptr<Task> task;
+      const auto actual = builder.splits(makeCudfHiveConnectorSplits(filePaths))
+                              .copyResults(pool(), task);
+      const std::vector<int64_t> expected(
+          filePaths.size(), numericMode.value_or(false) ? kNumeric : kExact);
+      assertEqualResults(
+          {makeRowVector(
+              {"c1", "p1"},
+              {makeFlatVector<int64_t>(expected, decimalType),
+               makeFlatVector<int64_t>(expected, decimalType)})},
+          {actual});
+      EXPECT_TRUE(wasCudfDataSourceUsed(task, scanId));
+      const auto operatorStats = task->taskStats().operatorStats();
+      EXPECT_EQ(operatorStats.count("CudfFilterProject"), 1);
+      EXPECT_EQ(operatorStats.count("CudfFromVelox"), 0);
+      if (preload > 0) {
+        const auto planStats =
+            PlanNodeStats::extract(task->taskStats(), scanId);
+        ASSERT_TRUE(
+            planStats.hasCustomStat(TableScanStatNames::kPreloadedSplits));
+        EXPECT_GT(
+            planStats.customSum(
+                std::string(TableScanStatNames::kPreloadedSplits)),
+            0);
+      }
+    }
+  }
+}
+
 TEST_F(TableScanTest, remainingFilterConstantFloatingCastEligibility) {
   functions::sparksql::registerSparkCastModeSpecialForms();
   const auto decimalType = DECIMAL(15, 4);

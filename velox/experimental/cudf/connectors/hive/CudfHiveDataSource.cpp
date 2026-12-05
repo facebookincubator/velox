@@ -298,13 +298,11 @@ bool testPartitionKeyFilter(
                     kIsoString));
 }
 
-// A connector sees the session time zone settings but not the session
-// QueryConfig. As a workaround, the remaining filter is folded and compiled
-// against a local QueryCtx with only those settings, and a filter that depends
-// on another setting runs on the CPU data source.
-// TODO: Remove the workaround once ConnectorQueryCtx exposes the session
-// QueryConfig (facebookincubator/velox#19476) and expression::optimize can fold
-// through the session's evaluator (facebookincubator/velox#17898).
+// Fold and compile the remaining filter against a local QueryCtx with only
+// settings supported by GPU scan compilation. Filters that depend on another
+// setting still run on the CPU data source.
+// TODO: Fold through the session's evaluator instead of constructing a local
+// QueryCtx (facebookincubator/velox#17898).
 // NOTE: A setting left at its default can still change a fold, such as how
 // TIMESTAMP WITH TIME ZONE renders as VARCHAR.
 std::shared_ptr<core::QueryCtx> makeRemainingFilterQueryCtx(
@@ -317,6 +315,14 @@ std::shared_ptr<core::QueryCtx> makeRemainingFilterQueryCtx(
     sessionSettings.emplace(
         core::QueryConfig::kSessionTimezone,
         connectorQueryCtx.sessionTimezone());
+  }
+  if (const auto* queryConfig = connectorQueryCtx.queryConfig()) {
+    sessionSettings.emplace(
+        CudfConfig::kCudfNumericFloatToDecimalEnabled,
+        queryConfig->get<bool>(
+            CudfConfig::kCudfNumericFloatToDecimalEnabled, false)
+            ? "true"
+            : "false");
   }
   return core::QueryCtx::create(
       nullptr, core::QueryConfig{std::move(sessionSettings)});
