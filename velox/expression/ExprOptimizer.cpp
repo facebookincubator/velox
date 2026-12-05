@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "velox/expression/ExprOptimizer.h"
+#include "velox/core/ExprDag.h"
 #include "velox/core/Expressions.h"
 #include "velox/expression/Expr.h"
 #include "velox/expression/ExprRewriteRegistry.h"
@@ -54,19 +55,19 @@ core::TypedExprPtr tryConstantFold(
   return expr;
 }
 
+using OptimizeMemo =
+    core::ExprDag::Memo<core::TypedExprPtr, core::TypedExprPtr>;
+
 // Optimizes all inputs to expr. Returns expr itself when no input changed, and
 // otherwise the same expression over the optimized inputs.
 core::TypedExprPtr optimizeInputs(
     const core::TypedExprPtr& expr,
-    core::QueryCtx* queryCtx,
-    memory::MemoryPool* pool,
-    const MakeFailExpr& makeFailExpr) {
+    OptimizeMemo& optimize) {
   // A lambda's body is not one of its inputs: rebuild the lambda only if the
   // body changed.
   if (expr->isLambdaKind()) {
     const auto* lambdaExpr = expr->asUnchecked<core::LambdaTypedExpr>();
-    auto foldedBody =
-        optimize(lambdaExpr->body(), queryCtx, pool, makeFailExpr);
+    auto foldedBody = optimize(lambdaExpr->body());
     if (foldedBody.get() == lambdaExpr->body().get()) {
       return expr;
     }
@@ -78,7 +79,7 @@ core::TypedExprPtr optimizeInputs(
   std::vector<core::TypedExprPtr> optimizedInputs;
   optimizedInputs.reserve(expr->inputs().size());
   for (const auto& input : expr->inputs()) {
-    optimizedInputs.push_back(optimize(input, queryCtx, pool, makeFailExpr));
+    optimizedInputs.push_back(optimize(input));
   }
 
   // Rebuild the node only if an input changed.
@@ -87,10 +88,11 @@ core::TypedExprPtr optimizeInputs(
   }
   return expr->withInputs(std::move(optimizedInputs));
 }
-} // namespace
 
-core::TypedExprPtr optimize(
+// Optimizes 'expr', optimizing its inputs through 'optimize'.
+core::TypedExprPtr optimizeNode(
     const core::TypedExprPtr& expr,
+    OptimizeMemo& optimize,
     core::QueryCtx* queryCtx,
     memory::MemoryPool* pool,
     const MakeFailExpr& makeFailExpr) {
@@ -109,7 +111,7 @@ core::TypedExprPtr optimize(
     return result;
   }
 
-  result = optimizeInputs(result, queryCtx, pool, makeFailExpr);
+  result = optimizeInputs(result, optimize);
   bool allInputsConstant = true;
   for (const auto& input : result->inputs()) {
     if (!input->isConstantKind()) {
@@ -122,6 +124,20 @@ core::TypedExprPtr optimize(
     return tryConstantFold(result, queryCtx, pool, makeFailExpr);
   }
   return ExprRewriteRegistry::instance().rewrite(result);
+}
+} // namespace
+
+core::TypedExprPtr optimize(
+    const core::TypedExprPtr& expr,
+    core::QueryCtx* queryCtx,
+    memory::MemoryPool* pool,
+    const MakeFailExpr& makeFailExpr) {
+  // Each shared subexpression is optimized once and stays shared.
+  OptimizeMemo memo(
+      [&](const core::TypedExprPtr& node, OptimizeMemo& optimize) {
+        return optimizeNode(node, optimize, queryCtx, pool, makeFailExpr);
+      });
+  return memo(expr);
 }
 
 } // namespace facebook::velox::expression

@@ -216,6 +216,12 @@ std::string LambdaExpr::toString(bool recursive) const {
   return fmt::format("({}) -> {}", inputs, body_->toString());
 }
 
+void LambdaExpr::appendToString(std::string& out, ToStringContext& /*ctx*/)
+    const {
+  // The body is not an input: it prints with sharing of its own.
+  out += toString();
+}
+
 std::string LambdaExpr::toSql(std::vector<VectorPtr>* complexConstants) const {
   std::ostringstream out;
   out << "(";
@@ -290,11 +296,15 @@ void LambdaExpr::makeTypeWithCapture(EvalCtx& context) {
 
 void LambdaExpr::extractSubfieldsImpl(
     folly::F14FastMap<std::string, int32_t>* shadowedNames,
+    folly::F14FastSet<const Expr*>* visited,
     std::vector<common::Subfield>* subfields) const {
+  if (!visited->insert(this).second) {
+    return;
+  }
   for (auto& name : signature_->names()) {
     (*shadowedNames)[name]++;
   }
-  body_->extractSubfieldsImpl(shadowedNames, subfields);
+  body_->extractSubfieldsImpl(shadowedNames, visited, subfields);
   for (auto& name : signature_->names()) {
     auto it = shadowedNames->find(name);
     if (--it->second == 0) {

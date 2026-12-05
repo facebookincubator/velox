@@ -43,22 +43,6 @@ TypedExprPtr ITypedExpr::withInputs(std::vector<TypedExprPtr> inputs) const {
 
 VELOX_DEFINE_ENUM_NAME(ExprKind, exprKindNames);
 
-namespace {
-void countReferences(
-    const ITypedExpr& expr,
-    folly::F14FastMap<const ITypedExpr*, uint32_t>& refCounts) {
-  auto [it, inserted] = refCounts.emplace(&expr, 1);
-  if (!inserted) {
-    // Already visited this node's subtree; just record the extra reference.
-    ++it->second;
-    return;
-  }
-  for (const auto& input : expr.inputs()) {
-    countReferences(*input, refCounts);
-  }
-}
-} // namespace
-
 void ITypedExpr::appendToString(std::string& out, ExprToStringContext& /*ctx*/)
     const {
   out += toString();
@@ -66,31 +50,12 @@ void ITypedExpr::appendToString(std::string& out, ExprToStringContext& /*ctx*/)
 
 void ITypedExpr::appendWithSharing(std::string& out, ExprToStringContext& ctx)
     const {
-  if (auto it = ctx.labels.find(this); it != ctx.labels.end()) {
-    out += '#';
-    out += std::to_string(it->second);
-    return;
-  }
-
-  appendToString(out, ctx);
-
-  // Label a shared non-leaf node the first time it is printed, so later
-  // occurrences reference it by "#N" instead of re-expanding it. Leaves are
-  // cheap to reprint, so they are left unlabeled to avoid noise.
-  if (!inputs().empty()) {
-    if (auto it = ctx.refCounts.find(this);
-        it != ctx.refCounts.end() && it->second > 1) {
-      const uint32_t id = ctx.nextLabel++;
-      ctx.labels.emplace(this, id);
-      out += " as #";
-      out += std::to_string(id);
-    }
-  }
+  ctx.append(*this, out, [&] { appendToString(out, ctx); });
 }
 
 std::string ITypedExpr::toStringWithSharing() const {
   ExprToStringContext ctx;
-  countReferences(*this, ctx.refCounts);
+  ctx.refCounts = ExprDag::countReferences(*this);
   std::string out;
   appendWithSharing(out, ctx);
   return out;
@@ -103,6 +68,20 @@ size_t ITypedExprHasher::operator()(const ITypedExpr* expr) const {
 bool ITypedExprComparer::operator()(
     const ITypedExpr* lhs,
     const ITypedExpr* rhs) const {
-  return *lhs == *rhs;
+  return lhs == rhs || *lhs == *rhs;
+}
+
+// static
+bool ITypedExpr::equal(const TypedExprPtr& lhs, const TypedExprPtr& rhs) {
+  return lhs == rhs || *lhs == *rhs;
+}
+
+bool ITypedExpr::equalInputs(const ITypedExpr& other) const {
+  return std::equal(
+      inputs_.begin(),
+      inputs_.end(),
+      other.inputs_.begin(),
+      other.inputs_.end(),
+      &ITypedExpr::equal);
 }
 } // namespace facebook::velox::core

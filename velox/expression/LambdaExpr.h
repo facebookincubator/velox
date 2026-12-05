@@ -54,6 +54,8 @@ class LambdaExpr : public SpecialForm {
   }
 
  protected:
+  void appendToString(std::string& out, ToStringContext& ctx) const override;
+
   void computeDistinctFields() override;
 
  private:
@@ -67,6 +69,7 @@ class LambdaExpr : public SpecialForm {
 
   void extractSubfieldsImpl(
       folly::F14FastMap<std::string, int32_t>* shadowedNames,
+      folly::F14FastSet<const Expr*>* visited,
       std::vector<common::Subfield>* subfields) const override;
 
   RowTypePtr signature_;
