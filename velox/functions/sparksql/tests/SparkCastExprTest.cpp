@@ -286,91 +286,38 @@ class SparkCastExprTest : public functions::test::CastBaseTest {
     testDecimalToIntegralCasts<int8_t>();
   }
 
-  void testDecimalToString() {
-    testCast(
-        makeFlatVector<int64_t>(
-            {100, 1230, 12345, 0, -100, -1230, -12345}, DECIMAL(10, 2)),
-        makeFlatVector<std::string>(
-            {"1.00", "12.30", "123.45", "0.00", "-1.00", "-12.30", "-123.45"}));
+  // Casts 'input' to VARCHAR in every Spark cast mode. Legacy casts, which are
+  // 'cast' with ANSI off and 'spark_legacy_cast', must return 'scientific'.
+  // ANSI casts, which are 'cast' with ANSI on and 'spark_ansi_cast', and
+  // 'try_cast' must return 'plain'. To show that 'try_cast',
+  // 'spark_ansi_cast' and 'spark_legacy_cast' ignore the session ANSI value,
+  // each runs under the value where 'cast' returns the other result.
+  void testDecimalToString(
+      const VectorPtr& input,
+      const VectorPtr& plain,
+      const VectorPtr& scientific) {
+    {
+      SCOPED_TRACE("ANSI off");
+      setAnsiSupport(false);
+      testCast(input, scientific, /*isTryCast=*/false);
+      testCast(input, plain, /*isTryCast=*/true);
+      assertEqualVectors(
+          plain, evaluateCastModeSpecialForm(kSparkAnsiCast, VARCHAR(), input));
+    }
+    {
+      SCOPED_TRACE("ANSI on");
+      setAnsiSupport(true);
+      testCast(input, plain, /*isTryCast=*/false);
+      assertEqualVectors(
+          scientific,
+          evaluateCastModeSpecialForm(kSparkLegacyCast, VARCHAR(), input));
+    }
+  }
 
-    testCast(
-        makeFlatVector<int64_t>(
-            {100000, 123000, 123450, 0, -100000, -123000, -123450},
-            DECIMAL(10, 3)),
-        makeFlatVector<std::string>(
-            {"100.000",
-             "123.000",
-             "123.450",
-             "0.000",
-             "-100.000",
-             "-123.000",
-             "-123.450"}));
-
-    testCast(
-        makeFlatVector<int128_t>(
-            {HugeInt::build(0, 10000000000),
-             HugeInt::build(0, 12300000000),
-             HugeInt::build(0, 12345000000),
-             HugeInt::build(0, 0),
-             HugeInt::build(0, 55),
-             HugeInt::build(0, 1),
-             -HugeInt::build(0, 3),
-             -HugeInt::build(0, 10000000000),
-             -HugeInt::build(0, 12300000000),
-             -HugeInt::build(0, 12345000000)},
-            DECIMAL(20, 10)),
-        makeFlatVector<std::string>(
-            {"1.0000000000",
-             "1.2300000000",
-             "1.2345000000",
-             "0E-10",
-             "5.5E-9",
-             "1E-10",
-             "-3E-10",
-             "-1.0000000000",
-             "-1.2300000000",
-             "-1.2345000000"}));
-
-    testCast(
-        makeFlatVector<int64_t>({100, 200, 300}, DECIMAL(10, 0)),
-        makeFlatVector<std::string>({"100", "200", "300"}));
-
-    testCast(
-        makeFlatVector<int64_t>(
-            {0, 12, 55, 120, 1200, -3, -12, -120}, DECIMAL(10, 8)),
-        makeFlatVector<std::string>(
-            {"0E-8",
-             "1.2E-7",
-             "5.5E-7",
-             "0.00000120",
-             "0.00001200",
-             "-3E-8",
-             "-1.2E-7",
-             "-0.00000120"}));
-
-    testCast(
-        makeNullableFlatVector<int64_t>(
-            {100, std::nullopt, 1230, std::nullopt}, DECIMAL(10, 2)),
-        makeNullableFlatVector<std::string>(
-            {"1.00", std::nullopt, "12.30", std::nullopt}));
-
-    // Keep one non-scientific long-decimal baseline for larger magnitudes.
-    testCast(
-        makeNullableFlatVector<int128_t>(
-            {DecimalUtil::kLongDecimalMin,
-             0,
-             DecimalUtil::kLongDecimalMax,
-             HugeInt::build(0xFFFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull),
-             HugeInt::build(0xffff, 0xffffffffffffffff),
-             std::nullopt},
-            DECIMAL(38, 5)),
-        makeNullableFlatVector<std::string>(
-            {"-999999999999999999999999999999999.99999",
-             "0.00000",
-             "999999999999999999999999999999999.99999",
-             "-0.00001",
-             "12089258196146291747.06175",
-             std::nullopt}));
+  // Casts 'input' to VARCHAR in every Spark cast mode, all of which must return
+  // 'expected'.
+  void testDecimalToString(const VectorPtr& input, const VectorPtr& expected) {
+    testDecimalToString(input, expected, expected);
   }
 
   template <typename T>
@@ -1877,6 +1824,113 @@ TEST_F(SparkCastExprTest, legacyCastModeIgnoresSessionAnsiOn) {
   assertEqualVectors(expected, result);
 }
 
+TEST_F(SparkCastExprTest, decimalToString) {
+  testDecimalToString(
+      makeFlatVector<int64_t>(
+          {100, 1230, 12345, 0, -100, -1230, -12345}, DECIMAL(10, 2)),
+      makeFlatVector<std::string>(
+          {"1.00", "12.30", "123.45", "0.00", "-1.00", "-12.30", "-123.45"}));
+
+  testDecimalToString(
+      makeFlatVector<int64_t>(
+          {100000, 123000, 123450, 0, -100000, -123000, -123450},
+          DECIMAL(10, 3)),
+      makeFlatVector<std::string>(
+          {"100.000",
+           "123.000",
+           "123.450",
+           "0.000",
+           "-100.000",
+           "-123.000",
+           "-123.450"}));
+
+  testDecimalToString(
+      makeFlatVector<int128_t>(
+          {HugeInt::build(0, 10000000000),
+           HugeInt::build(0, 12300000000),
+           HugeInt::build(0, 12345000000),
+           HugeInt::build(0, 0),
+           HugeInt::build(0, 55),
+           HugeInt::build(0, 1),
+           -HugeInt::build(0, 3),
+           -HugeInt::build(0, 10000000000),
+           -HugeInt::build(0, 12300000000),
+           -HugeInt::build(0, 12345000000)},
+          DECIMAL(20, 10)),
+      makeFlatVector<std::string>(
+          {"1.0000000000",
+           "1.2300000000",
+           "1.2345000000",
+           "0.0000000000",
+           "0.0000000055",
+           "0.0000000001",
+           "-0.0000000003",
+           "-1.0000000000",
+           "-1.2300000000",
+           "-1.2345000000"}),
+      makeFlatVector<std::string>(
+          {"1.0000000000",
+           "1.2300000000",
+           "1.2345000000",
+           "0E-10",
+           "5.5E-9",
+           "1E-10",
+           "-3E-10",
+           "-1.0000000000",
+           "-1.2300000000",
+           "-1.2345000000"}));
+
+  testDecimalToString(
+      makeFlatVector<int64_t>({100, 200, 300}, DECIMAL(10, 0)),
+      makeFlatVector<std::string>({"100", "200", "300"}));
+
+  testDecimalToString(
+      makeFlatVector<int64_t>(
+          {0, 12, 55, 120, 1200, -3, -12, -120}, DECIMAL(10, 8)),
+      makeFlatVector<std::string>(
+          {"0.00000000",
+           "0.00000012",
+           "0.00000055",
+           "0.00000120",
+           "0.00001200",
+           "-0.00000003",
+           "-0.00000012",
+           "-0.00000120"}),
+      makeFlatVector<std::string>(
+          {"0E-8",
+           "1.2E-7",
+           "5.5E-7",
+           "0.00000120",
+           "0.00001200",
+           "-3E-8",
+           "-1.2E-7",
+           "-0.00000120"}));
+
+  testDecimalToString(
+      makeNullableFlatVector<int64_t>(
+          {100, std::nullopt, 1230, std::nullopt}, DECIMAL(10, 2)),
+      makeNullableFlatVector<std::string>(
+          {"1.00", std::nullopt, "12.30", std::nullopt}));
+
+  // Keep one non-scientific long-decimal baseline for larger magnitudes.
+  testDecimalToString(
+      makeNullableFlatVector<int128_t>(
+          {DecimalUtil::kLongDecimalMin,
+           0,
+           DecimalUtil::kLongDecimalMax,
+           HugeInt::build(0xFFFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull),
+           HugeInt::build(0xffff, 0xffffffffffffffff),
+           std::nullopt},
+          DECIMAL(38, 5)),
+      makeNullableFlatVector<std::string>(
+          {"-999999999999999999999999999999999.99999",
+           "0.00000",
+           "999999999999999999999999999999999.99999",
+           "-0.00001",
+           "12089258196146291747.06175",
+           std::nullopt}));
+}
+
 // ============================================================================
 // ANSI ON Tests
 // ============================================================================
@@ -1903,10 +1957,6 @@ TEST_F(SparkCastExprTestAnsiOn, integerToBinary) {
 
 TEST_F(SparkCastExprTestAnsiOn, bigIntToBinary) {
   testBigIntToBinary();
-}
-
-TEST_F(SparkCastExprTestAnsiOn, decimalToString) {
-  testDecimalToString();
 }
 
 TEST_F(SparkCastExprTestAnsiOn, decimalToIntegral) {
@@ -2449,10 +2499,6 @@ TEST_F(SparkCastExprTestAnsiOff, decimalToFloat) {
 
   testDecimalToFloatCasts<float>();
   testDecimalToFloatCasts<double>();
-}
-
-TEST_F(SparkCastExprTestAnsiOff, decimalToString) {
-  testDecimalToString();
 }
 
 TEST_F(SparkCastExprTestAnsiOff, floatToTimestamp) {
