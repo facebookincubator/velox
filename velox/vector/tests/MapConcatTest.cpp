@@ -264,6 +264,13 @@ TEST_F(MapConcatTest, multipleInputsDuplicateKeys) {
       {{1, 1000}, {2, 20}, {3, 30}, {4, 40}},
   });
   test::assertEqualVectors(expected, result);
+
+  // Key 1 keeps the position of its first occurrence. assertEqualVectors
+  // ignores the entry order of maps, so check the keys and values directly.
+  test::assertEqualVectors(
+      makeFlatVector<int64_t>({1, 2, 3, 4}), result->mapKeys());
+  test::assertEqualVectors(
+      makeFlatVector<int64_t>({1000, 20, 30, 40}), result->mapValues());
 }
 
 TEST_F(MapConcatTest, varcharKeys) {
@@ -281,6 +288,12 @@ TEST_F(MapConcatTest, varcharKeys) {
       {{StringView("a"), 1}, {StringView("b"), 20}, {StringView("c"), 3}},
   });
   test::assertEqualVectors(expected, result);
+
+  // Check the entry order, which assertEqualVectors ignores.
+  test::assertEqualVectors(
+      makeFlatVector<StringView>({"a", "b", "c"}), result->mapKeys());
+  test::assertEqualVectors(
+      makeFlatVector<int64_t>({1, 20, 3}), result->mapValues());
 }
 
 TEST_F(MapConcatTest, emptyMaps) {

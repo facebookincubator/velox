@@ -29,92 +29,100 @@ struct UpdateSource {
   int8_t sourceIndex;
 };
 
+// Defines how UpdateMapRow stores and hashes map keys of native type T. 'Key'
+// holds the value of a primitive key, and 'at' reads it from a decoded vector.
 template <typename T>
-class UpdateMapRow {
- public:
-  // Returns true if the key was newly inserted, false if it overwrote an
-  // existing entry.
-  bool insert(
-      const DecodedVector* decoded,
-      vector_size_t entryIndex,
-      int8_t sourceIndex) {
-    auto [iter, inserted] = values_.insert_or_assign(
-        decoded->valueAt<T>(entryIndex), UpdateSource{entryIndex, sourceIndex});
-    return inserted;
-  }
+struct UpdateMapKey {
+  using Key = T;
+  using Hasher = folly::f14::DefaultHasher<T>;
 
-  template <typename F>
-  void forEachEntry(F&& func) const {
-    for (auto& [_, source] : values_) {
-      func(source);
-    }
+  static Key at(const DecodedVector* decoded, vector_size_t index) {
+    return decoded->valueAt<T>(index);
   }
-
-  size_t size() const {
-    return values_.size();
-  }
-
-  void reserve(size_t capacity) {
-    values_.reserve(capacity);
-  }
-
-  void clear() {
-    values_.clear();
-  }
-
- private:
-  folly::F14FastMap<T, UpdateSource> values_;
 };
 
+// Defines how UpdateMapRow stores and hashes complex keys and keys whose type
+// provides custom comparison. 'Key' refers to a key in the base vector, and
+// 'Hasher' and 'Key::operator==' hash and compare it by value.
 template <>
-class UpdateMapRow<void> {
- public:
-  bool insert(
-      const DecodedVector* decoded,
-      vector_size_t entryIndex,
-      int8_t sourceIndex) {
-    auto [iter, inserted] = references_.insert_or_assign(
-        Reference{decoded->base(), decoded->index(entryIndex)},
-        UpdateSource{entryIndex, sourceIndex});
-    return inserted;
-  }
-
-  template <typename F>
-  void forEachEntry(F&& func) const {
-    for (auto& [_, source] : references_) {
-      func(source);
-    }
-  }
-
-  size_t size() const {
-    return references_.size();
-  }
-
-  void reserve(size_t capacity) {
-    references_.reserve(capacity);
-  }
-
-  void clear() {
-    references_.clear();
-  }
-
- private:
-  struct Reference {
+struct UpdateMapKey<void> {
+  struct Key {
     const BaseVector* base;
     vector_size_t index;
 
-    bool operator==(const Reference& other) const {
+    bool operator==(const Key& other) const {
       return base->equalValueAt(other.base, index, other.index);
     }
   };
 
-  struct ReferenceHasher {
-    uint64_t operator()(const Reference& key) const {
+  struct Hasher {
+    uint64_t operator()(const Key& key) const {
       return key.base->hashValueAt(key.index);
     }
   };
 
-  folly::F14FastMap<Reference, UpdateSource, ReferenceHasher> references_;
+  static Key at(const DecodedVector* decoded, vector_size_t index) {
+    return Key{decoded->base(), decoded->index(index)};
+  }
+};
+
+// Merges the entries of one map row. Visits the distinct keys in the order of
+// their first occurrence, each with the source of its last occurrence.
+template <typename T>
+class UpdateMapRow {
+ public:
+  // Returns true if the key was newly inserted, false if it overwrote an
+  // existing entry. Requires a prior reserve() for every entry of the row.
+  bool insert(
+      const DecodedVector* decoded,
+      vector_size_t entryIndex,
+      int8_t sourceIndex) {
+    // A new key's position is the number of distinct keys inserted before it.
+    auto [iter, inserted] = positions_.try_emplace(
+        UpdateMapKey<T>::at(decoded, entryIndex),
+        static_cast<vector_size_t>(positions_.size()));
+    VELOX_DCHECK_LT(static_cast<size_t>(iter->second), sources_.size());
+    sources_[iter->second] = UpdateSource{entryIndex, sourceIndex};
+    return inserted;
+  }
+
+  template <typename F>
+  void forEachEntry(F&& func) const {
+    const auto numKeys = positions_.size();
+    for (size_t i = 0; i < numKeys; ++i) {
+      func(sources_[i]);
+    }
+  }
+
+  size_t size() const {
+    return positions_.size();
+  }
+
+  void reserve(size_t capacity) {
+    positions_.reserve(capacity);
+    if (sources_.size() < capacity) {
+      sources_.resize(capacity);
+    }
+  }
+
+  void clear() {
+    positions_.clear();
+  }
+
+ private:
+  // Maps each distinct key to its position among the distinct keys in the order
+  // of their first occurrence.
+  folly::F14FastMap<
+      typename UpdateMapKey<T>::Key,
+      vector_size_t,
+      typename UpdateMapKey<T>::Hasher>
+      positions_;
+
+  // Source of the last occurrence of each distinct key, indexed by its
+  // position. Only the first size() elements belong to the current row.
+  // reserve() sizes it for the whole row so that insert() writes by index:
+  // push_back is not always inlined, and a call per entry slows down every row.
+  std::vector<UpdateSource> sources_;
 };
 
 // Returns the error message string for a duplicate key.
