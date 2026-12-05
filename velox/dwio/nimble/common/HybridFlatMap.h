@@ -386,13 +386,13 @@ bool sameLogicalType(const TypeLike& lhs, const TypeLike& rhs) {
           sameLogicalType(
                  dereferenceType(lhs.asMap().values()),
                  dereferenceType(rhs.asMap().values()));
-    case Kind::SlidingWindowMap:
+    case Kind::MapWithOffsets:
       return sameLogicalType(
-                 dereferenceType(lhs.asSlidingWindowMap().keys()),
-                 dereferenceType(rhs.asSlidingWindowMap().keys())) &&
+                 dereferenceType(lhs.asMapWithOffsets().keys()),
+                 dereferenceType(rhs.asMapWithOffsets().keys())) &&
           sameLogicalType(
-                 dereferenceType(lhs.asSlidingWindowMap().values()),
-                 dereferenceType(rhs.asSlidingWindowMap().values()));
+                 dereferenceType(lhs.asMapWithOffsets().values()),
+                 dereferenceType(rhs.asMapWithOffsets().values()));
     case Kind::Row: {
       const auto& lhsRow = lhs.asRow();
       const auto& rhsRow = rhs.asRow();

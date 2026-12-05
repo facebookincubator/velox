@@ -71,8 +71,8 @@ serialization::Kind nodeToSerializationKind(const SchemaNode* node) {
       return serialization::Kind_Row;
     case Kind::Map:
       return serialization::Kind_Map;
-    case Kind::SlidingWindowMap:
-      return serialization::Kind_SlidingWindowMap;
+    case Kind::MapWithOffsets:
+      return serialization::Kind_MapWithOffsets;
     case Kind::SlidingWindowArray:
       return serialization::Kind_SlidingWindowArray;
     case Kind::FlatMap: {
@@ -186,8 +186,8 @@ std::pair<Kind, ScalarKind> serializationNodeToKind(
       return {Kind::ArrayWithOffsets, ScalarKind::Undefined};
     case nimble::serialization::Kind_Map:
       return {Kind::Map, ScalarKind::Undefined};
-    case nimble::serialization::Kind_SlidingWindowMap:
-      return {Kind::SlidingWindowMap, ScalarKind::Undefined};
+    case nimble::serialization::Kind_MapWithOffsets:
+      return {Kind::MapWithOffsets, ScalarKind::Undefined};
     case nimble::serialization::Kind_SlidingWindowArray:
       return {Kind::SlidingWindowArray, ScalarKind::Undefined};
     case nimble::serialization::Kind_FlatMapInt8:

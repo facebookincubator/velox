@@ -354,7 +354,7 @@ void Serializer::initEncodingLayouts(
       break;
     }
     default:
-      // Other types (ArrayWithOffsets, SlidingWindowMap, etc.) - skip for now.
+      // Other types (ArrayWithOffsets, MapWithOffsets, etc.) - skip for now.
       break;
   }
 }

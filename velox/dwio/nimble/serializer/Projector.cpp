@@ -280,19 +280,19 @@ std::shared_ptr<const Type> updateHybridFlatMapColumnNames(
       hybridMap.attributes());
 }
 
-// Updates column names within Map/SlidingWindowMap key and value types.
+// Updates column names within Map/MapWithOffsets key and value types.
 std::shared_ptr<const Type> updateMapColumnNames(
     const std::shared_ptr<const Type>& inputType,
     const velox::MapType& veloxMap) {
   switch (inputType->kind()) {
-    case Kind::SlidingWindowMap: {
-      const auto& map = inputType->asSlidingWindowMap();
+    case Kind::MapWithOffsets: {
+      const auto& map = inputType->asMapWithOffsets();
       auto newKeys = updateColumnNames(map.keys(), *veloxMap.keyType());
       auto newValues = updateColumnNames(map.values(), *veloxMap.valueType());
       if (newKeys == map.keys() && newValues == map.values()) {
         return inputType;
       }
-      return std::make_shared<SlidingWindowMapType>(
+      return std::make_shared<MapWithOffsetsType>(
           map.offsetsDescriptor(),
           map.lengthsDescriptor(),
           std::move(newKeys),

@@ -183,12 +183,12 @@ uint32_t maxStreamOffset(const Type& type) {
           {maxStreamOffset(type.asSlidingWindowArray().offsetsDescriptor()),
            maxStreamOffset(type.asSlidingWindowArray().lengthsDescriptor()),
            maxStreamOffset(*type.asSlidingWindowArray().elements())});
-    case Kind::SlidingWindowMap:
+    case Kind::MapWithOffsets:
       return std::max(
-          {maxStreamOffset(type.asSlidingWindowMap().offsetsDescriptor()),
-           maxStreamOffset(type.asSlidingWindowMap().lengthsDescriptor()),
-           maxStreamOffset(*type.asSlidingWindowMap().keys()),
-           maxStreamOffset(*type.asSlidingWindowMap().values())});
+          {maxStreamOffset(type.asMapWithOffsets().offsetsDescriptor()),
+           maxStreamOffset(type.asMapWithOffsets().lengthsDescriptor()),
+           maxStreamOffset(*type.asMapWithOffsets().keys()),
+           maxStreamOffset(*type.asMapWithOffsets().values())});
   }
   NIMBLE_UNREACHABLE("Unsupported type kind: {}.", toString(type.kind()));
 }

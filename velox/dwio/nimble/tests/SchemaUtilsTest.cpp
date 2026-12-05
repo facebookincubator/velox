@@ -79,7 +79,7 @@ std::shared_ptr<TypeBuilder> makeAllKindValueType(SchemaBuilder& builder) {
   auto map = test::map(builder, std::move(mapKeys), std::move(mapValues));
   auto slidingKeys = builder.createScalarTypeBuilder(ScalarKind::Int8);
   auto slidingValues = builder.createScalarTypeBuilder(ScalarKind::Bool);
-  auto slidingMap = test::slidingWindowMap(
+  auto slidingMap = test::mapWithOffsets(
       builder, std::move(slidingKeys), std::move(slidingValues));
   auto row = test::row(
       builder,
@@ -140,14 +140,14 @@ void expectSameType(const Type& a, const Type& b, const std::string& path) {
       expectSameType(
           *a.asMap().values(), *b.asMap().values(), path + ".values");
       break;
-    case Kind::SlidingWindowMap:
+    case Kind::MapWithOffsets:
       expectSameType(
-          *a.asSlidingWindowMap().keys(),
-          *b.asSlidingWindowMap().keys(),
+          *a.asMapWithOffsets().keys(),
+          *b.asMapWithOffsets().keys(),
           path + ".keys");
       expectSameType(
-          *a.asSlidingWindowMap().values(),
-          *b.asSlidingWindowMap().values(),
+          *a.asMapWithOffsets().values(),
+          *b.asMapWithOffsets().values(),
           path + ".values");
       break;
     case Kind::FlatMap: {
@@ -477,7 +477,7 @@ TEST(SchemaUtilsTest, projectNestedEncodedTypeFails) {
   // encodes only the column itself or the values of a FlatMap column.
   constexpr std::string_view kError{
       "Projection of a nested ArrayWithOffsets, SlidingWindowArray or "
-      "SlidingWindowMap is not supported"};
+      "MapWithOffsets is not supported"};
   {
     // An ArrayWithOffsets in a Row field fails the column, even when the
     // projected subfield leaves it out.
@@ -517,7 +517,7 @@ TEST(SchemaUtilsTest, projectNestedEncodedTypeFails) {
         kError);
   }
   {
-    // A SlidingWindowMap in a Row field.
+    // A MapWithOffsets in a Row field.
     SchemaBuilder schemaBuilder;
     NIMBLE_SCHEMA(
         schemaBuilder,
@@ -560,7 +560,7 @@ TEST(SchemaUtilsTest, projectNestedEncodedTypeFails) {
         kError);
   }
   {
-    // An ArrayWithOffsets in the values of a SlidingWindowMap column.
+    // An ArrayWithOffsets in the values of a MapWithOffsets column.
     SchemaBuilder schemaBuilder;
     NIMBLE_SCHEMA(
         schemaBuilder,
@@ -611,7 +611,7 @@ TEST(SchemaUtilsTest, convertMapToVelox) {
   EXPECT_EQ(velox::TypeKind::INTEGER, veloxType->asMap().valueType()->kind());
 }
 
-TEST(SchemaUtilsTest, convertSlidingWindowMapToVelox) {
+TEST(SchemaUtilsTest, convertMapWithOffsetsToVelox) {
   SchemaBuilder schemaBuilder;
   NIMBLE_SCHEMA(
       schemaBuilder,
@@ -852,7 +852,7 @@ TEST(SchemaUtilsTest, projectionStreamOffsets) {
   const auto& items = root.childAt(2)->asArray();
   const auto& tags = root.childAt(3)->asArrayWithOffsets();
   const auto& attributes = root.childAt(4)->asMap();
-  const auto& properties = root.childAt(5)->asSlidingWindowMap();
+  const auto& properties = root.childAt(5)->asMapWithOffsets();
   const auto& features = root.childAt(6)->asFlatMap();
 
   // Of these streams, only the elements of 'tags' and the keys of 'attributes'
@@ -1011,7 +1011,7 @@ TEST(SchemaUtilsTest, remapsEveryHybridValueTypeStream) {
   EXPECT_EQ(map.lengthsDescriptor().offset(), 11);
   EXPECT_EQ(map.keys()->asScalar().scalarDescriptor().offset(), 12);
   EXPECT_EQ(map.values()->asScalar().scalarDescriptor().offset(), 13);
-  const auto& slidingMap = row.childAt(5)->asSlidingWindowMap();
+  const auto& slidingMap = row.childAt(5)->asMapWithOffsets();
   EXPECT_EQ(slidingMap.offsetsDescriptor().offset(), 14);
   EXPECT_EQ(slidingMap.lengthsDescriptor().offset(), 15);
   EXPECT_EQ(slidingMap.keys()->asScalar().scalarDescriptor().offset(), 16);
@@ -1038,7 +1038,7 @@ TEST(SchemaUtilsTest, remapsEveryHybridValueTypeStream) {
   const auto& sourceArray = sourceValue.childAt(2)->asArray();
   const auto& sourceOffsetArray = sourceValue.childAt(3)->asArrayWithOffsets();
   const auto& sourceNestedMap = sourceValue.childAt(4)->asMap();
-  const auto& sourceSlidingMap = sourceValue.childAt(5)->asSlidingWindowMap();
+  const auto& sourceSlidingMap = sourceValue.childAt(5)->asMapWithOffsets();
   std::vector<uint32_t> expectedStreamOffsets{
       sourceRoot.nullsDescriptor().offset(),
       sourceMap.nullsDescriptor().offset(),
@@ -1747,7 +1747,7 @@ TEST(SchemaUtilsTest, projectionSlidingWindowArrayFails) {
 }
 
 TEST(SchemaUtilsTest, projectionDeduplicatedMap) {
-  // deduplicatedMapColumns: MAP columns become SlidingWindowMap.
+  // deduplicatedMapColumns: MAP columns become MapWithOffsets.
   auto veloxType = velox::ROW(
       {"id", "dedup_map", "regular_map"},
       {velox::BIGINT(),
@@ -1772,10 +1772,10 @@ TEST(SchemaUtilsTest, projectionDeduplicatedMap) {
   EXPECT_EQ("id", row.nameAt(0));
   EXPECT_EQ(Kind::Scalar, row.childAt(0)->kind());
 
-  // dedup_map: SlidingWindowMap (deduplicatedMap encoding).
+  // dedup_map: MapWithOffsets (deduplicatedMap encoding).
   EXPECT_EQ("dedup_map", row.nameAt(1));
-  ASSERT_EQ(Kind::SlidingWindowMap, row.childAt(1)->kind());
-  const auto& dedupMap = row.childAt(1)->asSlidingWindowMap();
+  ASSERT_EQ(Kind::MapWithOffsets, row.childAt(1)->kind());
+  const auto& dedupMap = row.childAt(1)->asMapWithOffsets();
   EXPECT_EQ(Kind::Scalar, dedupMap.keys()->kind());
   EXPECT_EQ(
       ScalarKind::String,
@@ -1832,9 +1832,9 @@ TEST(SchemaUtilsTest, projectionMixedEncodings) {
   EXPECT_EQ("dict_arr", row.nameAt(1));
   ASSERT_EQ(Kind::ArrayWithOffsets, row.childAt(1)->kind());
 
-  // dedup_map: SlidingWindowMap.
+  // dedup_map: MapWithOffsets.
   EXPECT_EQ("dedup_map", row.nameAt(2));
-  ASSERT_EQ(Kind::SlidingWindowMap, row.childAt(2)->kind());
+  ASSERT_EQ(Kind::MapWithOffsets, row.childAt(2)->kind());
 
   // flat_map: FlatMap with 2 keys.
   EXPECT_EQ("flat_map", row.nameAt(3));
@@ -2647,11 +2647,11 @@ TEST(SchemaUtilsTest, hybridFlatMapConvertsToVeloxMap) {
       velox::TypeKind::VARCHAR);
 }
 
-TEST(SchemaUtilsTest, projectionEncodingHintsSlidingWindowMap) {
-  // Exercise `deriveColumnEncodings` + `emitOffsets` SlidingWindowMap branch
+TEST(SchemaUtilsTest, projectionEncodingHintsMapWithOffsets) {
+  // Exercise `deriveColumnEncodings` + `emitOffsets` MapWithOffsets branch
   // at the buildProjectedNimbleType(const Type*) level. No Projector test
   // serializes a
-  // SlidingWindowMap top-level column, so this is the only test that locks
+  // MapWithOffsets top-level column, so this is the only test that locks
   // the encoding-hint-driven schema shape + per-descriptor offset order.
   //
   // Source schema (offsets assigned by SchemaBuilder in construction order):
@@ -2676,20 +2676,20 @@ TEST(SchemaUtilsTest, projectionEncodingHintsSlidingWindowMap) {
 
   auto projection = buildProjectedNimbleType(sourceNimbleType.get(), subfields);
 
-  // Verify the SlidingWindowMap encoding is preserved (this is the path
+  // Verify the MapWithOffsets encoding is preserved (this is the path
   // through getColumnEncodings → deduplicatedMapColumns → velox-source
-  // builder's SlidingWindowMap branch).
+  // builder's MapWithOffsets branch).
   ASSERT_EQ(projection.nimbleType->kind(), Kind::Row);
   const auto& root = projection.nimbleType->asRow();
   ASSERT_EQ(root.childrenCount(), 2);
   EXPECT_EQ(root.nameAt(0), "id");
   EXPECT_EQ(root.childAt(0)->kind(), Kind::Scalar);
   EXPECT_EQ(root.nameAt(1), "dedup_map");
-  EXPECT_EQ(root.childAt(1)->kind(), Kind::SlidingWindowMap);
+  EXPECT_EQ(root.childAt(1)->kind(), Kind::MapWithOffsets);
 
   // Walker visits: outer-Row.nulls (5), id Scalar (0), dedup_map offsets (3),
   // lengths (4), keys (1), values (2). The offsets and lengths of the
-  // SlidingWindowMap are barrier streams.
+  // MapWithOffsets are barrier streams.
   EXPECT_EQ(
       projection.streamOffsets, std::vector<uint32_t>({5, 0, 3, 4, 1, 2}));
   EXPECT_EQ(
@@ -2699,7 +2699,7 @@ TEST(SchemaUtilsTest, projectionEncodingHintsSlidingWindowMap) {
 
 TEST(SchemaUtilsTest, projectionEncodingHintsMixed) {
   // Combine all three encoding-bearing top-level Kinds (ArrayWithOffsets,
-  // SlidingWindowMap, FlatMap) plus a plain Scalar, with one missing FlatMap
+  // MapWithOffsets, FlatMap) plus a plain Scalar, with one missing FlatMap
   // key to exercise the UINT32_MAX placeholder path of `emitOffsets`
   // (via `emitPlaceholderOffsets` on a Scalar value template).
   //
@@ -2744,7 +2744,7 @@ TEST(SchemaUtilsTest, projectionEncodingHintsMixed) {
   ASSERT_EQ(root.childrenCount(), 4);
   EXPECT_EQ(root.childAt(0)->kind(), Kind::Scalar);
   EXPECT_EQ(root.childAt(1)->kind(), Kind::ArrayWithOffsets);
-  EXPECT_EQ(root.childAt(2)->kind(), Kind::SlidingWindowMap);
+  EXPECT_EQ(root.childAt(2)->kind(), Kind::MapWithOffsets);
   ASSERT_EQ(root.childAt(3)->kind(), Kind::FlatMap);
 
   // FlatMap children are alphabetical: real "a" then synthetic "missing".
@@ -2766,7 +2766,7 @@ TEST(SchemaUtilsTest, projectionEncodingHintsMixed) {
       std::vector<uint32_t>(
           {9, 0, 2, 3, 1, 6, 7, 4, 5, 8, 10, 11, UINT32_MAX, UINT32_MAX}));
   // Barrier streams: the Row and FlatMap nulls, and the offsets and lengths of
-  // the ArrayWithOffsets and the SlidingWindowMap.
+  // the ArrayWithOffsets and the MapWithOffsets.
   EXPECT_EQ(
       projection.barrierStreams,
       std::vector<bool>(
@@ -2789,7 +2789,7 @@ TEST(SchemaUtilsTest, projectionEncodingHintsMixed) {
 TEST(SchemaUtilsTest, projectionEncodingHintsFlatMapValues) {
   // A writer column in flatMapColumns and dictionaryArrayColumns stores the
   // array of every key as ArrayWithOffsets, and one in flatMapColumns and
-  // deduplicatedMapColumns stores the map of every key as SlidingWindowMap.
+  // deduplicatedMapColumns stores the map of every key as MapWithOffsets.
   // The projection keeps these value kinds for present and missing keys, so
   // its schema has one stream for every projected source stream.
   SchemaBuilder schemaBuilder;
@@ -2825,13 +2825,13 @@ TEST(SchemaUtilsTest, projectionEncodingHintsFlatMapValues) {
   EXPECT_EQ(idLists.childAt(1)->kind(), Kind::ArrayWithOffsets);
   const auto& scoreMaps = root.childAt(1)->asFlatMap();
   ASSERT_EQ(scoreMaps.childrenCount(), 1);
-  EXPECT_EQ(scoreMaps.childAt(0)->kind(), Kind::SlidingWindowMap);
+  EXPECT_EQ(scoreMaps.childAt(0)->kind(), Kind::MapWithOffsets);
 
   const auto& sourceRoot = source->asRow();
   const auto& sourceIdLists = sourceRoot.childAt(0)->asFlatMap();
   const auto& sourceIdList = sourceIdLists.childAt(0)->asArrayWithOffsets();
   const auto& sourceScoreMaps = sourceRoot.childAt(1)->asFlatMap();
-  const auto& sourceScoreMap = sourceScoreMaps.childAt(0)->asSlidingWindowMap();
+  const auto& sourceScoreMap = sourceScoreMaps.childAt(0)->asMapWithOffsets();
   EXPECT_THAT(
       projection.streamOffsets,
       ElementsAre(

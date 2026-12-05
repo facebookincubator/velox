@@ -1125,8 +1125,8 @@ void collectStreamOffsets(
       }
       break;
     }
-    case nimble::Kind::SlidingWindowMap: {
-      const auto& map = type.asSlidingWindowMap();
+    case nimble::Kind::MapWithOffsets: {
+      const auto& map = type.asMapWithOffsets();
       offsets.insert(map.offsetsDescriptor().offset());
       offsets.insert(map.lengthsDescriptor().offset());
       collectStreamOffsets(*map.keys(), offsets);

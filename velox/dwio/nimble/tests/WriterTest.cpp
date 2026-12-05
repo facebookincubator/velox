@@ -11170,12 +11170,9 @@ TEST_F(WriterTest, hybridFlatMapValuesUseColumnEncodings) {
     verify(
         mapInput,
         std::move(options),
-        nimble::Kind::SlidingWindowMap,
+        nimble::Kind::MapWithOffsets,
         [](const nimble::Type& type) -> const nimble::StreamDescriptor& {
-          return type.asSlidingWindowMap()
-              .keys()
-              ->asScalar()
-              .scalarDescriptor();
+          return type.asMapWithOffsets().keys()->asScalar().scalarDescriptor();
         },
         /*numDedupedValues=*/1);
   }

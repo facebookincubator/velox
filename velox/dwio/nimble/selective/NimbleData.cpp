@@ -53,8 +53,8 @@ const StreamDescriptor* nullsDescriptor(const Type& type) {
       return &type.asMap().lengthsDescriptor();
     case Kind::ArrayWithOffsets:
       return &type.asArrayWithOffsets().offsetsDescriptor();
-    case Kind::SlidingWindowMap:
-      return &type.asSlidingWindowMap().offsetsDescriptor();
+    case Kind::MapWithOffsets:
+      return &type.asMapWithOffsets().offsetsDescriptor();
     case Kind::SlidingWindowArray:
       return &type.asSlidingWindowArray().offsetsDescriptor();
     case Kind::FlatMap:
@@ -299,9 +299,9 @@ std::unique_ptr<ChunkedDecoder> NimbleData::makeLengthDecoder() {
       return makeDecoder(
           nimbleType_->asSlidingWindowArray().lengthsDescriptor(),
           /*decodeValuesWithNulls=*/false);
-    case Kind::SlidingWindowMap:
+    case Kind::MapWithOffsets:
       return makeDecoder(
-          nimbleType_->asSlidingWindowMap().lengthsDescriptor(),
+          nimbleType_->asMapWithOffsets().lengthsDescriptor(),
           /*decodeValuesWithNulls=*/false);
     case Kind::Scalar:
     case Kind::TimestampMicroNano:

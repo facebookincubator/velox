@@ -68,7 +68,7 @@ inline uint32_t getTypeStorageWidth(const Type& type) {
     case Kind::ArrayWithOffsets:
     case Kind::SlidingWindowArray:
     case Kind::Map:
-    case Kind::SlidingWindowMap:
+    case Kind::MapWithOffsets:
       return 4;
   }
   NIMBLE_UNREACHABLE("Unsupported type kind: {}.", type.kind());

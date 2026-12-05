@@ -44,8 +44,8 @@ MapTypeBuilder& TypeBuilder::asMap() {
   return dynamic_cast<MapTypeBuilder&>(*this);
 }
 
-SlidingWindowMapTypeBuilder& TypeBuilder::asSlidingWindowMap() {
-  return dynamic_cast<SlidingWindowMapTypeBuilder&>(*this);
+MapWithOffsetsTypeBuilder& TypeBuilder::asMapWithOffsets() {
+  return dynamic_cast<MapWithOffsetsTypeBuilder&>(*this);
 }
 
 RowTypeBuilder& TypeBuilder::asRow() {
@@ -84,8 +84,8 @@ const MapTypeBuilder& TypeBuilder::asMap() const {
   return dynamic_cast<const MapTypeBuilder&>(*this);
 }
 
-const SlidingWindowMapTypeBuilder& TypeBuilder::asSlidingWindowMap() const {
-  return dynamic_cast<const SlidingWindowMapTypeBuilder&>(*this);
+const MapWithOffsetsTypeBuilder& TypeBuilder::asMapWithOffsets() const {
+  return dynamic_cast<const MapWithOffsetsTypeBuilder&>(*this);
 }
 
 const RowTypeBuilder& TypeBuilder::asRow() const {
@@ -302,9 +302,9 @@ void RowTypeBuilder::addChild(
   children_.push_back(std::move(child));
 }
 
-SlidingWindowMapTypeBuilder::SlidingWindowMapTypeBuilder(
+MapWithOffsetsTypeBuilder::MapWithOffsetsTypeBuilder(
     SchemaBuilder& schemaBuilder)
-    : TypeBuilder{schemaBuilder, Kind::SlidingWindowMap},
+    : TypeBuilder{schemaBuilder, Kind::MapWithOffsets},
       offsetsDescriptor_{
           schemaBuilder_.allocateStreamOffset(),
           ScalarKind::UInt32},
@@ -312,31 +312,31 @@ SlidingWindowMapTypeBuilder::SlidingWindowMapTypeBuilder(
           schemaBuilder_.allocateStreamOffset(),
           ScalarKind::UInt32} {}
 
-const StreamDescriptorBuilder& SlidingWindowMapTypeBuilder::offsetsDescriptor()
+const StreamDescriptorBuilder& MapWithOffsetsTypeBuilder::offsetsDescriptor()
     const {
   return offsetsDescriptor_;
 }
 
-const StreamDescriptorBuilder& SlidingWindowMapTypeBuilder::lengthsDescriptor()
+const StreamDescriptorBuilder& MapWithOffsetsTypeBuilder::lengthsDescriptor()
     const {
   return lengthsDescriptor_;
 }
 
-const TypeBuilder& SlidingWindowMapTypeBuilder::keys() const {
+const TypeBuilder& MapWithOffsetsTypeBuilder::keys() const {
   return *keys_;
 }
 
-const TypeBuilder& SlidingWindowMapTypeBuilder::values() const {
+const TypeBuilder& MapWithOffsetsTypeBuilder::values() const {
   return *values_;
 }
 
-void SlidingWindowMapTypeBuilder::setChildren(
+void MapWithOffsetsTypeBuilder::setChildren(
     std::shared_ptr<TypeBuilder> keys,
     std::shared_ptr<TypeBuilder> values) {
   NIMBLE_CHECK_NULL(
-      keys_, "SlidingWindowMapTypeBuilder keys already initialized.");
+      keys_, "MapWithOffsetsTypeBuilder keys already initialized.");
   NIMBLE_CHECK_NULL(
-      values_, "SlidingWindowMapTypeBuilder values already initialized.");
+      values_, "MapWithOffsetsTypeBuilder values already initialized.");
   schemaBuilder_.registerChild(keys);
   schemaBuilder_.registerChild(values);
   keys_ = std::move(keys);
@@ -611,11 +611,11 @@ std::shared_ptr<MapTypeBuilder> SchemaBuilder::createMapTypeBuilder() {
   return type;
 }
 
-std::shared_ptr<SlidingWindowMapTypeBuilder>
-SchemaBuilder::createSlidingWindowMapTypeBuilder() {
-  struct MakeSharedEnabler : public SlidingWindowMapTypeBuilder {
+std::shared_ptr<MapWithOffsetsTypeBuilder>
+SchemaBuilder::createMapWithOffsetsTypeBuilder() {
+  struct MakeSharedEnabler : public MapWithOffsetsTypeBuilder {
     explicit MakeSharedEnabler(SchemaBuilder& schemaBuilder)
-        : SlidingWindowMapTypeBuilder{schemaBuilder} {}
+        : MapWithOffsetsTypeBuilder{schemaBuilder} {}
   };
   auto type = std::make_shared<MakeSharedEnabler>(*this);
 
@@ -876,7 +876,7 @@ void addSchemaNode(
   // Attributes are owned by the logical type and are emitted onto the first
   // (primary) SchemaNode for that type. Synthetic child stream
   // descriptor nodes (e.g. nanos for TimestampMicroNano, offsets for
-  // ArrayWithOffsets, lengths for SlidingWindowMap, in-map nodes for
+  // ArrayWithOffsets, lengths for MapWithOffsets, in-map nodes for
   // FlatMap) do not carry attributes.
   switch (type.kind()) {
     case Kind::Scalar: {
@@ -985,8 +985,8 @@ void addSchemaNode(
           nodes, schemaChild(map.values()), /*name=*/std::nullopt, pool);
       break;
     }
-    case Kind::SlidingWindowMap: {
-      const auto& map = type.asSlidingWindowMap();
+    case Kind::MapWithOffsets: {
+      const auto& map = type.asMapWithOffsets();
       nodes.emplace_back(
           type.kind(),
           map.offsetsDescriptor().offset(),
@@ -1123,8 +1123,8 @@ void printType(
       out << "\n";
       break;
     }
-    case Kind::SlidingWindowMap: {
-      const auto& map = builder.asSlidingWindowMap();
+    case Kind::MapWithOffsets: {
+      const auto& map = builder.asMapWithOffsets();
       out << "[o:" << map.offsetsDescriptor().offset()
           << ",l:" << map.lengthsDescriptor().offset() << "]SLIDINGWINDOWMAP\n";
       printType(out, map.keys(), indentation + 2, "keys");

@@ -1113,14 +1113,14 @@ class BatchReaderTest : public ::testing::TestWithParam<TestParam> {
         std::move(readParams));
   }
 
-  void verifySlidingWindowMap(
+  void verifyMapWithOffsets(
       int deduplicatedMapCount,
       const std::vector<int32_t>& keys,
       const std::vector<float>& values,
       const std::vector<int32_t>& offsets,
       const std::vector<int32_t>& nulls = {}) {
     auto type = velox::ROW({
-        {"slidingWindowMap", velox::MAP(velox::INTEGER(), velox::REAL())},
+        {"mapWithOffsets", velox::MAP(velox::INTEGER(), velox::REAL())},
     });
 
     auto rowType = std::dynamic_pointer_cast<const velox::RowType>(type);
@@ -1128,7 +1128,7 @@ class BatchReaderTest : public ::testing::TestWithParam<TestParam> {
     LOG(INFO) << "seed: " << seed;
 
     nimble::WriterOptions writerOptions;
-    writerOptions.deduplicatedMapColumns.insert("slidingWindowMap");
+    writerOptions.deduplicatedMapColumns.insert("mapWithOffsets");
     velox::test::VectorMaker vectorMaker{leafPool_.get()};
 
     auto iterations = 20;
@@ -1158,7 +1158,7 @@ class BatchReaderTest : public ::testing::TestWithParam<TestParam> {
           rowType,
           [&](auto& /*type*/) {
             return vectorMaker.rowVector(
-                {"slidingWindowMap"},
+                {"mapWithOffsets"},
                 {
                     vectorMaker.mapVector(
                         offsets, keysVector, valuesVector, nulls),
@@ -2401,15 +2401,15 @@ TEST_P(BatchReaderTest, nullVectors) {
   ASSERT_FALSE(reader.next(1, result));
 }
 
-TEST_P(BatchReaderTest, slidingWindowMapSizeOne) {
-  verifySlidingWindowMap(
+TEST_P(BatchReaderTest, mapWithOffsetsSizeOne) {
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {1, 2},
       /* values */ {0.1, 0.2},
       /* offsets */ {0});
 
   // Nullable cases
-  verifySlidingWindowMap(
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {1, 2},
       /* values */ {0.1, 0.2},
@@ -2417,15 +2417,15 @@ TEST_P(BatchReaderTest, slidingWindowMapSizeOne) {
       /* nulls */ {1});
 }
 
-TEST_P(BatchReaderTest, slidingWindowMapSizeTwo) {
-  verifySlidingWindowMap(
+TEST_P(BatchReaderTest, mapWithOffsetsSizeTwo) {
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {1, 2, 1, 2},
       /* values */ {0.1, 0.2, 0.1, 0.2},
       /* offsets */ {0, 2});
 
   // Nullable cases
-  verifySlidingWindowMap(
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {1, 2, 1, 2},
       /* values */ {0.1, 0.2, 0.1, 0.2},
@@ -2433,21 +2433,21 @@ TEST_P(BatchReaderTest, slidingWindowMapSizeTwo) {
       /* nulls */ {1});
 }
 
-TEST_P(BatchReaderTest, slidingWindowMapEmpty) {
-  verifySlidingWindowMap(
+TEST_P(BatchReaderTest, mapWithOffsetsEmpty) {
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {},
       /* values */ {},
       /* offsets */ {0});
 
-  verifySlidingWindowMap(
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {},
       /* values */ {},
       /* offsets */ {0, 0, 0});
 
   // Nullable cases
-  verifySlidingWindowMap(
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {},
       /* values */ {},
@@ -2455,15 +2455,15 @@ TEST_P(BatchReaderTest, slidingWindowMapEmpty) {
       /* nulls */ {1});
 }
 
-TEST_P(BatchReaderTest, slidingWindowMapMixedEmptyLength) {
-  verifySlidingWindowMap(
+TEST_P(BatchReaderTest, mapWithOffsetsMixedEmptyLength) {
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 5,
       /* keys */ {1, 2, 2, 1, 1, 2, 4, 4},
       /* values */ {0.1, 0.2, 0.2, 0.1, 0.1, 0.3, 0.4, 0.4},
       /* offsets */ {0, 2, 4, 4, 4, 6, 6, 6, 6, 7});
 
   // Nullable cases
-  verifySlidingWindowMap(
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 5,
       /* keys */ {1, 2, 2, 1, 1, 2, 4, 4},
       /* values */ {0.1, 0.2, 0.2, 0.1, 0.1, 0.3, 0.4, 0.4},
@@ -5511,7 +5511,7 @@ TEST_P(BatchReaderTest, flatMapSkipAllTrueInMapStreamWithNulls) {
   }
 }
 
-TEST_P(BatchReaderTest, slidingWindowMapNestedInFlatMap) {
+TEST_P(BatchReaderTest, mapWithOffsetsNestedInFlatMap) {
   auto type = velox::ROW({
       {"nested_map",
        velox::MAP(

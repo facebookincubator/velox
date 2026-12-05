@@ -525,12 +525,12 @@ void collectPhysicalStreamRoles(const Type& type, PhysicalStreamRoles& roles) {
       collectPhysicalStreamRoles(*map.values(), roles);
       return;
     }
-    case Kind::SlidingWindowMap: {
-      const auto& map = type.asSlidingWindowMap();
+    case Kind::MapWithOffsets: {
+      const auto& map = type.asMapWithOffsets();
       roles.kinds.emplace(
-          map.offsetsDescriptor().offset(), "SlidingWindowMap.offsets");
+          map.offsetsDescriptor().offset(), "MapWithOffsets.offsets");
       roles.kinds.emplace(
-          map.lengthsDescriptor().offset(), "SlidingWindowMap.lengths");
+          map.lengthsDescriptor().offset(), "MapWithOffsets.lengths");
       collectPhysicalStreamRoles(*map.keys(), roles);
       collectPhysicalStreamRoles(*map.values(), roles);
       return;

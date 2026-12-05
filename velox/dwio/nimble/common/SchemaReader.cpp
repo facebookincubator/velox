@@ -77,8 +77,8 @@ bool Type::isHybridFlatMap() const {
   return kind_ == Kind::HybridFlatMap;
 }
 
-bool Type::isSlidingWindowMap() const {
-  return kind_ == Kind::SlidingWindowMap;
+bool Type::isMapWithOffsets() const {
+  return kind_ == Kind::MapWithOffsets;
 }
 
 const ScalarType& Type::asScalar() const {
@@ -147,12 +147,12 @@ const HybridFlatMapType& Type::asHybridFlatMap() const {
   return dynamic_cast<const HybridFlatMapType&>(*this);
 }
 
-const SlidingWindowMapType& Type::asSlidingWindowMap() const {
+const MapWithOffsetsType& Type::asMapWithOffsets() const {
   NIMBLE_CHECK(
-      isSlidingWindowMap(),
-      "Cannot cast to SlidingWindowMap. Current type is {}.",
+      isMapWithOffsets(),
+      "Cannot cast to MapWithOffsets. Current type is {}.",
       toString(kind_));
-  return dynamic_cast<const SlidingWindowMapType&>(*this);
+  return dynamic_cast<const MapWithOffsetsType&>(*this);
 }
 
 ScalarType::ScalarType(
@@ -219,32 +219,32 @@ const std::shared_ptr<const Type>& MapType::values() const {
   return values_;
 }
 
-SlidingWindowMapType::SlidingWindowMapType(
+MapWithOffsetsType::MapWithOffsetsType(
     StreamDescriptor offsetsDescriptor,
     StreamDescriptor lengthsDescriptor,
     std::shared_ptr<const Type> keys,
     std::shared_ptr<const Type> values,
     std::vector<std::pair<std::string, std::string>> attributes)
-    : Type(Kind::SlidingWindowMap, std::move(attributes)),
+    : Type(Kind::MapWithOffsets, std::move(attributes)),
       offsetsDescriptor_{std::move(offsetsDescriptor)},
       lengthsDescriptor_{std::move(lengthsDescriptor)},
 
       keys_{std::move(keys)},
       values_{std::move(values)} {}
 
-const StreamDescriptor& SlidingWindowMapType::offsetsDescriptor() const {
+const StreamDescriptor& MapWithOffsetsType::offsetsDescriptor() const {
   return offsetsDescriptor_;
 }
 
-const StreamDescriptor& SlidingWindowMapType::lengthsDescriptor() const {
+const StreamDescriptor& MapWithOffsetsType::lengthsDescriptor() const {
   return lengthsDescriptor_;
 }
 
-const std::shared_ptr<const Type>& SlidingWindowMapType::keys() const {
+const std::shared_ptr<const Type>& MapWithOffsetsType::keys() const {
   return keys_;
 }
 
-const std::shared_ptr<const Type>& SlidingWindowMapType::values() const {
+const std::shared_ptr<const Type>& MapWithOffsetsType::values() const {
   return values_;
 }
 
@@ -544,7 +544,7 @@ NamedType getType(
   // Attributes are sourced from the primary SchemaNode of each TypeBuilder
   // (the first node emitted in addNode). Synthetic intermediate nodes such
   // as the nanos descriptor of TimestampMicroNano, the offsets descriptor
-  // of ArrayWithOffsets, the lengths descriptor of SlidingWindowMap, and
+  // of ArrayWithOffsets, the lengths descriptor of MapWithOffsets, and
   // the in-map descriptors of FlatMap do not carry attributes.
   auto attributes = node.attributes();
   switch (kind) {
@@ -588,16 +588,16 @@ NamedType getType(
               std::move(attributes)),
           .name = node.name()};
     }
-    case Kind::SlidingWindowMap: {
+    case Kind::MapWithOffsets: {
       const auto& lengthsNode = nodes[index++];
       NIMBLE_CHECK(
           lengthsNode.kind() == Kind::Scalar &&
               lengthsNode.scalarKind() == ScalarKind::UInt32,
-          "SlidingWindowMap field must have a uint32 scalar type.");
+          "MapWithOffsets field must have a uint32 scalar type.");
       auto keys = getType(index, nodes, pool).type;
       auto values = getType(index, nodes, pool).type;
       return {
-          .type = std::make_shared<SlidingWindowMapType>(
+          .type = std::make_shared<MapWithOffsetsType>(
               StreamDescriptor{offset, ScalarKind::UInt32},
               StreamDescriptor{lengthsNode.offset(), lengthsNode.scalarKind()},
               std::move(keys),
@@ -872,8 +872,8 @@ void traverseSchema(
       }
       break;
     }
-    case Kind::SlidingWindowMap: {
-      auto& map = type->asSlidingWindowMap();
+    case Kind::MapWithOffsets: {
+      auto& map = type->asMapWithOffsets();
       traverseSchema(
           index,
           level + 1,
@@ -939,8 +939,8 @@ std::ostream& operator<<(
         } else if (type.isMap()) {
           out << "[" << type.asMap().lengthsDescriptor().offset() << "]"
               << "MAP\n";
-        } else if (type.isSlidingWindowMap()) {
-          const auto& map = type.asSlidingWindowMap();
+        } else if (type.isMapWithOffsets()) {
+          const auto& map = type.asMapWithOffsets();
           out << "[o:" << map.offsetsDescriptor().offset()
               << ",l:" << map.lengthsDescriptor().offset() << "]"
               << "SLIDINGWINDOWMAP\n";
