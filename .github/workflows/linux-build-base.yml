@@ -610,6 +610,8 @@ jobs:
               - 'CMake/resolve_dependency_modules/cudf.cmake'
               - 'CMake/resolve_dependency_modules/cuvs.cmake'
               - 'CMake/resolve_dependency_modules/faiss.cmake'
+              - 'CMake/resolve_dependency_modules/rapids-cmake-source.cmake'
+              - 'CMake/resolve_dependency_modules/rmm-kvikio-source.cmake'
               - 'velox/common/vectorindex/**'
               - 'velox/dwio/nimble/index/**'
               - 'velox/exec/VectorSearch*'

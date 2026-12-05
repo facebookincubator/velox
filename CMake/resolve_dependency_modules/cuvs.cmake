@@ -15,9 +15,18 @@ include_guard(GLOBAL)
 
 include("${CMAKE_CURRENT_LIST_DIR}/rapids-cmake-source.cmake")
 
-# cuVS must be resolved after cuDF so it reuses cuDF's rapids-cmake, rmm,
-# kvikio, CCCL and cuco targets. Keep the commit on the same RAPIDS release as
-# cudf.cmake.
+if(NOT VELOX_ENABLE_CUDF)
+  # Without cuDF nothing else provides rapids-cmake, rmm or kvikio, so cuVS
+  # brings them in with the pins that cuDF would use.
+  include("${CMAKE_CURRENT_LIST_DIR}/rmm-kvikio-source.cmake")
+  FetchContent_MakeAvailable(rapids-cmake)
+  FetchContent_GetProperties(rapids-cmake SOURCE_DIR VELOX_RAPIDS_CMAKE_SOURCE_DIR)
+  include("${VELOX_RAPIDS_CMAKE_SOURCE_DIR}/RAPIDS.cmake")
+endif()
+
+# With cuDF, cuVS must be resolved after it so it reuses cuDF's rapids-cmake,
+# rmm, kvikio, CCCL and cuco targets. Keep the commit on the same RAPIDS release
+# as cudf.cmake.
 
 # cuvs commit facd61d from 2026-10-15 (main branch)
 set(VELOX_cuvs_VERSION 26.12)
@@ -40,7 +49,7 @@ set(
 set(VELOX_raft_SOURCE_URL "https://github.com/NVIDIA/raft/archive/${VELOX_raft_COMMIT}.tar.gz")
 velox_resolve_dependency_url(raft)
 
-if(NOT TARGET rmm::rmm)
+if(VELOX_ENABLE_CUDF AND NOT TARGET rmm::rmm)
   message(FATAL_ERROR "cuVS must be resolved after cuDF.")
 endif()
 
@@ -57,6 +66,14 @@ block(SCOPE_FOR VARIABLES)
   set(CUVS_COMPILE_DYNAMIC_ONLY ON)
   set(CUVS_STATIC_RAPIDS_LIBRARIES OFF)
   set(DETECT_CONDA_ENV OFF)
+  if(NOT VELOX_ENABLE_CUDF)
+    # cuVS does not read remote files through kvikio, whose remote IO would
+    # fetch and build curl 8.23 unless the system has it.
+    set(KvikIO_REMOTE_SUPPORT OFF)
+    set(KvikIO_BUILD_TESTS OFF)
+    set(KvikIO_BUILD_EXAMPLES OFF)
+    set(KvikIO_BUILD_NSYS_PLUGIN OFF)
+  endif()
 
   # Download only: cuVS adds RAFT itself through CPM_raft_SOURCE.
   FetchContent_Declare(
@@ -77,6 +94,13 @@ block(SCOPE_FOR VARIABLES)
     include(${VELOX_RTCX_SOURCE_DIR}/cmake/modules/generate_jit_lto_kernels.cmake)
   endif()
 
+  # Without cuDF, cuVS's headers, including the CCCL it brings in, are not
+  # system headers. A system CCCL would sit behind the CUDA toolkit's older
+  # copy, which RMM rejects.
+  set(VELOX_cuvs_DECLARE_OPTIONS "")
+  if(VELOX_ENABLE_CUDF)
+    set(VELOX_cuvs_DECLARE_OPTIONS SYSTEM)
+  endif()
   FetchContent_Declare(
     cuvs
     URL ${VELOX_cuvs_SOURCE_URL}
@@ -84,7 +108,7 @@ block(SCOPE_FOR VARIABLES)
     SOURCE_SUBDIR
     cpp
     UPDATE_DISCONNECTED 1
-    SYSTEM
+    ${VELOX_cuvs_DECLARE_OPTIONS}
   )
   FetchContent_MakeAvailable(cuvs)
   unset(BUILD_TESTING CACHE)
