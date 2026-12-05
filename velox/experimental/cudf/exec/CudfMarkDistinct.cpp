@@ -26,6 +26,11 @@
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/type_checks.hpp>
+
+#include <cuda_runtime_api.h>
+
+#include <folly/ScopeGuard.h>
 
 #include <functional>
 
@@ -126,9 +131,25 @@ RowVectorPtr CudfMarkDistinct::doGetOutput() {
 
   } else {
     VELOX_CHECK(seenStateStream_.has_value());
+    // cuDF compares raw values, so a key whose cuDF type differs from the
+    // state's, such as a TIMESTAMP in another unit, would match wrong keys.
+    VELOX_CHECK(
+        cudf::have_same_types(seenKeys_->view(), batchKeys),
+        "Distinct keys have different cuDF types than in earlier batches, "
+        "such as TIMESTAMP columns in different units");
     const auto stateStream = seenStateStream_.value();
     const std::vector<cuda::stream_ref> stateStreams{stateStream};
     cudf::detail::join_streams(stateStreams, stream);
+    // Finish pending reads of the old state on 'stream' before unwinding, so
+    // doClose() does not free state buffers on their own stream while in use.
+    SCOPE_FAIL {
+      const auto err = cudaStreamSynchronize(stream.get());
+      if (err != cudaSuccess) {
+        LOG(ERROR) << "Failed to synchronize stream while unwinding "
+                      "CudfMarkDistinct: "
+                   << cudaGetErrorString(err);
+      }
+    };
 
     // Subsequent batch: probe the persistent filter — no hash table rebuild.
 
