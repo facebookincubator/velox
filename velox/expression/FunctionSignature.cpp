@@ -326,6 +326,20 @@ FunctionSignatureBuilder& FunctionSignatureBuilder::orderableTypeVariable(
   return *this;
 }
 
+FunctionSignatureBuilder& FunctionSignatureBuilder::knownOrderableTypeVariable(
+    const std::string& name) {
+  addVariable(
+      variables_,
+      SignatureVariable(
+          name,
+          "",
+          ParameterType::kTypeParameter,
+          /*knownTypesOnly=*/true,
+          /*orderableTypesOnly=*/true,
+          /*comparableTypesOnly=*/true));
+  return *this;
+}
+
 FunctionSignatureBuilder& FunctionSignatureBuilder::comparableTypeVariable(
     const std::string& name) {
   addVariable(
