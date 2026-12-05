@@ -391,4 +391,15 @@ exec::ExprPtr ConcatWsCallToSpecialForm::constructSpecialForm(
       trackCpuUsage);
 }
 
+const std::vector<exec::FunctionSignaturePtr>&
+ConcatWsCallToSpecialForm::signatures() const {
+  static const std::vector<exec::FunctionSignaturePtr> kSignatures{
+      exec::FunctionSignatureBuilder()
+          .argumentType("varchar")
+          .variableArity("varchar")
+          .returnType("varchar")
+          .build()};
+  return kSignatures;
+}
+
 } // namespace facebook::velox::functions::sparksql

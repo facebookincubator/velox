@@ -127,6 +127,11 @@ class CaseCallToSpecialForm : public FunctionCallToSpecialForm {
   VectorFunctionMetadata metadata() const override {
     return VectorFunctionMetadataBuilder().defaultNullBehavior(false).build();
   }
+
+  /// A signature cannot repeat WHEN/THEN pairs.
+  const std::vector<FunctionSignaturePtr>& signatures() const override {
+    return noSignatures();
+  }
 };
 
 } // namespace facebook::velox::exec

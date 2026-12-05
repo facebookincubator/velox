@@ -36,6 +36,10 @@ class AtLeastNNonNullsCallToSpecialForm
         .build();
   }
 
+  /// Returns the signature for a constant integer 'n' followed by one or more
+  /// arguments of any type.
+  const std::vector<exec::FunctionSignaturePtr>& signatures() const override;
+
   static constexpr const char* kAtLeastNNonNulls = "at_least_n_non_nulls";
 };
 } // namespace facebook::velox::functions::sparksql

@@ -30,5 +30,10 @@ class RowConstructorCallToSpecialForm : public FunctionCallToSpecialForm {
       const core::QueryConfig& config) override;
 
   VectorFunctionMetadata metadata() const override;
+
+  /// A signature cannot return a ROW shaped by its input.
+  const std::vector<FunctionSignaturePtr>& signatures() const override {
+    return noSignatures();
+  }
 };
 } // namespace facebook::velox::exec
