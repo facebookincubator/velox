@@ -53,4 +53,11 @@ void unregisterCudf();
 /// Returns true if cuDF is registered.
 bool cudfIsRegistered();
 
+/// Sets the GPU accelerator of local vector indexes on 'queryCtx' (see
+/// LocalVectorIndexAccelerator::kRegistryKey) if registerCudf() made one, with
+/// CudfConfig::vectorSearchEnabled, and the query enables cuDF. Call it before
+/// the query runs. All GPU vector indexes must be released before
+/// unregisterCudf().
+void addVectorSearchAccelerator(core::QueryCtx& queryCtx);
+
 } // namespace facebook::velox::cudf_velox

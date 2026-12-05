@@ -20,6 +20,7 @@
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/vectorindex/FaissLocalVectorIndex.h"
 #include "velox/exec/PlanNodeStats.h"
+#include "velox/exec/tests/VectorSearchTestAccelerator.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
@@ -33,6 +34,7 @@ using namespace facebook::velox::exec::test;
 using common::vectorindex::Embeddings;
 using common::vectorindex::FaissLocalVectorIndex;
 using common::vectorindex::LocalVectorIndex;
+using common::vectorindex::LocalVectorIndexAccelerator;
 using common::vectorindex::LocalVectorIndexFormat;
 using common::vectorindex::LocalVectorIndexFormats;
 using common::vectorindex::LocalVectorIndexOptions;
@@ -50,6 +52,7 @@ class VectorSearchJoinTest : public HiveConnectorTestBase {
         FaissLocalVectorIndex::format());
     queryCtx_ = core::QueryCtx::create(driverExecutor_.get());
     queryCtx_->setRegistry(LocalVectorIndexFormat::kRegistryKey, formats);
+    addVectorSearchTestAccelerator(*queryCtx_);
   }
 
   void TearDown() override {
@@ -800,9 +803,12 @@ TEST_F(VectorSearchJoinTest, format) {
    public:
     std::unique_ptr<LocalVectorIndexReader> makeReader(
         VectorIndexMetric metric,
-        const LocalVectorIndex::SearchOptions& searchOptions) const override {
+        const LocalVectorIndex::SearchOptions& searchOptions,
+        std::shared_ptr<const LocalVectorIndexAccelerator> accelerator)
+        const override {
       return std::make_unique<CountingReader>(
-          FaissLocalVectorIndex::format()->makeReader(metric, searchOptions),
+          FaissLocalVectorIndex::format()->makeReader(
+              metric, searchOptions, std::move(accelerator)),
           numOpened);
     }
 

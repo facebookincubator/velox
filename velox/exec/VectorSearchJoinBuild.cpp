@@ -16,6 +16,7 @@
 
 #include "velox/exec/VectorSearchJoinBuild.h"
 
+#include "velox/common/vectorindex/LocalVectorIndexAccelerator.h"
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/Task.h"
 #include "velox/exec/VectorSearchJoinBridge.h"
@@ -269,13 +270,17 @@ VectorSearchJoinIndexBuild::VectorSearchJoinIndexBuild(
           joinNode,
           joinNode->index(),
           /*keepUnmatchableRows=*/false) {
+  const auto& queryCtx = driverCtx->task->queryCtx();
   const auto formats =
-      driverCtx->task->queryCtx()
-          ->registry<common::vectorindex::LocalVectorIndexFormats>(
-              common::vectorindex::LocalVectorIndexFormat::kRegistryKey);
+      queryCtx->registry<common::vectorindex::LocalVectorIndexFormats>(
+          common::vectorindex::LocalVectorIndexFormat::kRegistryKey);
   VELOX_CHECK_NOT_NULL(formats, "QueryCtx has no local vector index formats");
   reader_ = formats->makeReader(
-      joinNode->format(), joinNode->metric(), joinNode->searchOptions());
+      joinNode->format(),
+      joinNode->metric(),
+      joinNode->searchOptions(),
+      queryCtx->registry<common::vectorindex::LocalVectorIndexAccelerator>(
+          common::vectorindex::LocalVectorIndexAccelerator::kRegistryKey));
 }
 
 void VectorSearchJoinIndexBuild::addBatch(const VectorPtr& values) {

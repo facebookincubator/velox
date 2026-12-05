@@ -31,6 +31,10 @@
 #ifdef VELOX_ENABLE_UCX_EXCHANGE
 #include "velox/experimental/ucx-exchange/UcxExchangeRegistration.h"
 #endif
+#ifdef VELOX_ENABLE_FAISS_GPU
+#include "velox/common/vectorindex/GpuFaissDevice.h"
+#include "velox/common/vectorindex/GpuLocalVectorIndex.h"
+#endif
 
 #include "folly/Conv.h"
 #include "velox/common/base/Exceptions.h"
@@ -431,8 +435,36 @@ struct CudfDriverAdapter {
 
 static bool isCudfRegistered = false;
 
+#ifdef VELOX_ENABLE_FAISS_GPU
+namespace {
+// Leaked, because the accelerator holds CUDA resources that must not be
+// destroyed after the CUDA runtime at exit. unregisterCudf() releases it.
+std::shared_ptr<common::vectorindex::LocalVectorIndexAccelerator>&
+vectorSearchAccelerator() {
+  static auto* const accelerator =
+      new std::shared_ptr<common::vectorindex::LocalVectorIndexAccelerator>();
+  return *accelerator;
+}
+} // namespace
+#endif
+
 bool cudfIsRegistered() {
   return isCudfRegistered;
+}
+
+void addVectorSearchAccelerator(core::QueryCtx& queryCtx) {
+#ifdef VELOX_ENABLE_FAISS_GPU
+  const auto& accelerator = vectorSearchAccelerator();
+  if (accelerator == nullptr ||
+      !queryCtx.queryConfig().get<bool>(
+          CudfConfig::kCudfEnabled, CudfConfig::getInstance().enabled)) {
+    return;
+  }
+  queryCtx.setRegistry(
+      common::vectorindex::LocalVectorIndexAccelerator::kRegistryKey,
+      accelerator,
+      /*overwrite=*/true);
+#endif
 }
 
 void registerCudf() {
@@ -497,6 +529,18 @@ void registerCudf() {
     registerJitEvaluator(CudfConfig::getInstance().jitExpressionPriority);
   }
 
+#ifdef VELOX_ENABLE_FAISS_GPU
+  if (CudfConfig::getInstance().vectorSearchEnabled) {
+    vectorSearchAccelerator() =
+        common::vectorindex::makeGpuLocalVectorIndexAccelerator({
+            .device = contextDevice,
+            .minSearchSize = CudfConfig::getInstance().vectorSearchMinIndexSize,
+            .build = CudfConfig::getInstance().vectorIndexBuildEnabled,
+            .minBuildSize = 0,
+        });
+  }
+#endif
+
 #ifdef VELOX_ENABLE_UCX_EXCHANGE
   // Registered last, after the memory resources and driver adapter it relies
   // on, so a registerCudf() that fails part way leaves no kUcx behind.
@@ -513,6 +557,12 @@ void unregisterCudf() {
   // Unconditionally unregister the UCX transports, whether or not
   // CudfConfig::exchange was set when registerCudf() ran.
   ucx_exchange::unregisterUcxTransports();
+#endif
+#ifdef VELOX_ENABLE_FAISS_GPU
+  // FAISS frees device memory through the RMM resource it allocated from, so
+  // its GPU resources go before cuDF's memory resources.
+  vectorSearchAccelerator().reset();
+  common::vectorindex::GpuFaissDevice::releaseAll();
 #endif
   // Reset the any_resource copies before the adaptors they were copied from,
   // so that the wrapped upstream resources are released here.
@@ -630,6 +680,17 @@ void CudfConfig::initialize(
   }
   if (config.find(kCudfTopNBatchSize) != config.end()) {
     topNBatchSize = folly::to<int32_t>(config[kCudfTopNBatchSize]);
+  }
+  if (config.find(kCudfVectorSearchEnabled) != config.end()) {
+    vectorSearchEnabled = folly::to<bool>(config[kCudfVectorSearchEnabled]);
+  }
+  if (config.find(kCudfVectorSearchMinIndexSize) != config.end()) {
+    vectorSearchMinIndexSize =
+        folly::to<int64_t>(config[kCudfVectorSearchMinIndexSize]);
+  }
+  if (config.find(kCudfVectorIndexBuildEnabled) != config.end()) {
+    vectorIndexBuildEnabled =
+        folly::to<bool>(config[kCudfVectorIndexBuildEnabled]);
   }
   if (config.find(kCudfTimestampUnit) != config.end()) {
     const auto& unit = config[kCudfTimestampUnit];
