@@ -26,6 +26,7 @@
 #include "velox/dwio/nimble/encodings/ALPRDEncoding.h"
 #include "velox/dwio/nimble/encodings/BlockBitPackingV2Encoding.h"
 #include "velox/dwio/nimble/encodings/ConstantEncoding.h"
+#include "velox/dwio/nimble/encodings/DeltaBlockEncoding.h"
 #include "velox/dwio/nimble/encodings/DictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/EliasFanoEncoding.h"
 #include "velox/dwio/nimble/encodings/FixedBitWidthEncoding.h"
@@ -140,6 +141,19 @@ std::string_view sliceByMaterializing(
       dataType,
       T,
       sliceByMaterializing<T>(encoded, offset, length, buffer, options));
+}
+
+std::string_view sliceDeltaBlock(
+    std::string_view encoded,
+    DataType dataType,
+    uint32_t offset,
+    uint32_t length,
+    Buffer& buffer,
+    const Encoding::Options& options) {
+  NIMBLE_RETURN_BY_INTEGER_DATA_TYPE(
+      dataType,
+      T,
+      DeltaBlockEncoding<T>::slice(encoded, offset, length, buffer, options));
 }
 
 std::string_view sliceNullable(
@@ -530,6 +544,9 @@ std::string_view EncodingSliceFactory::slice(
           encoded, dataType, offset, length, buffer, options);
     case EncodingType::Varint:
       return sliceVarint(encoded, dataType, offset, length, buffer, options);
+    case EncodingType::DeltaBlock:
+      return sliceDeltaBlock(
+          encoded, dataType, offset, length, buffer, options);
     case EncodingType::EliasFano:
       return sliceEliasFano(encoded, dataType, offset, length, buffer, options);
     case EncodingType::PartitionedEliasFano:
