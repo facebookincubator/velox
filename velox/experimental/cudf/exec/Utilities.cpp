@@ -136,10 +136,18 @@ std::unique_ptr<cudf::table> concatenateViews(
   VELOX_CHECK_GT(tableViews.size(), 0);
 
   cudf::detail::join_streams(inputStreams, stream);
-  auto output = cudf::concatenate(tableViews, stream, withTempMr(mr));
+  std::unique_ptr<cudf::table> output;
+  try {
+    output = cudf::concatenate(tableViews, stream, withTempMr(mr));
 
-  CudaEvent event(cudaEventDisableTiming);
-  streamsWaitForStream(event, inputStreams, stream);
+    CudaEvent event(cudaEventDisableTiming);
+    streamsWaitForStream(event, inputStreams, stream);
+  } catch (...) {
+    // The copies that were queued before the failure still read the inputs,
+    // and the input streams were not made to wait for them.
+    stream.sync();
+    throw;
+  }
   return output;
 }
 

@@ -29,14 +29,19 @@
 #include <cudf/partitioning.hpp>
 #include <cudf/scalar/scalar.hpp>
 
+#include <rmm/error.hpp>
+#include <rmm/mr/limiting_resource_adaptor.hpp>
+
 #include <gmock/gmock.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <thread>
 #include <unordered_map>
 
 using namespace facebook::velox;
@@ -983,6 +988,38 @@ TEST_F(PartitionedBufferedStateTest, copyingChunksReleasesTheirTable) {
   // The copy takes less than three quarters of what the table took, so at
   // least a quarter of the table's 8'000 bytes is free again.
   EXPECT_LE(cudfAllocatedBytes(), bytesWithTable - 2'000);
+}
+
+// A caller releases the tables it passed in as soon as a concatenation
+// throws, so by then nothing on the stream of the concatenation may still
+// read them.
+TEST_F(PartitionedBufferedStateTest, failedConcatenationWaitsForItsStream) {
+  auto left = makeChunk({1, 2});
+  auto right = makeChunk({3, 4});
+  const std::vector<cudf::table_view> views{left.view, right.view};
+  const std::vector<cuda::stream_ref> inputStreams{left.stream, right.stream};
+  const auto stream = left.stream;
+
+  // Fails every allocation.
+  rmm::mr::limiting_resource_adaptor outOfMemory{get_output_mr(), 0};
+
+  // Stands for a copy that the concatenation queued before it failed.
+  std::atomic_bool streamIdle{false};
+  ASSERT_EQ(
+      cudaLaunchHostFunc(
+          stream.get(),
+          [](void* idle) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            static_cast<std::atomic_bool*>(idle)->store(true);
+          },
+          &streamIdle),
+      cudaSuccess);
+  EXPECT_THROW(
+      concatenateViews(views, inputStreams, stream, outOfMemory),
+      rmm::out_of_memory);
+  EXPECT_TRUE(streamIdle);
+  // 'streamIdle' must outlive the queued function.
+  stream.sync();
 }
 
 // A leaf that gets one row of a batch must not keep the routed table of the

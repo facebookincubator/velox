@@ -223,16 +223,9 @@ InputChunk copyChunks(std::vector<InputChunk> chunks) {
       views.push_back(chunk.view);
       inputStreams.push_back(chunk.stream);
     }
-    try {
-      // Makes the chunks' streams wait for the copy, so that releasing the
-      // chunks cannot race it.
-      copy = concatenateViews(views, inputStreams, stream, get_output_mr());
-    } catch (...) {
-      // A copy that failed part way may still read the chunks on 'stream'.
-      // Wait for it before unwinding releases them.
-      stream.sync();
-      throw;
-    }
+    // Makes the chunks' streams wait for the copy, so that releasing the
+    // chunks cannot race it.
+    copy = concatenateViews(views, inputStreams, stream, get_output_mr());
   }
   chunks.clear();
 

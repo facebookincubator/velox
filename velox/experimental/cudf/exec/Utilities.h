@@ -59,6 +59,11 @@ namespace facebook::velox::cudf_velox {
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr);
 
+/// Concatenates 'tableViews' on 'stream'. 'inputStreams' are the streams
+/// that the buffers of the views are released on. They are made to wait for
+/// the copy, and a concatenation that fails waits for 'stream' before it
+/// throws, so the caller can release the buffers as soon as this returns or
+/// throws.
 [[nodiscard]] std::unique_ptr<cudf::table> concatenateViews(
     const std::vector<cudf::table_view>& tableViews,
     const std::vector<cuda::stream_ref>& inputStreams,
