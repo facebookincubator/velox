@@ -163,6 +163,24 @@ TEST_F(TypedExprHashConsistencyTest, equivalentExpressions) {
   EXPECT_EQ(tryCast1->hash(), tryCast2->hash());
 }
 
+// Two expressions built from separate nodes have no node in common to stop
+// at. Comparing them still compares each pair of nodes once, not once per
+// path.
+TEST_F(TypedExprHashConsistencyTest, equalDeepDags) {
+  // Returns plus(x, x) of plus(x, x) ... of 'column', 30 levels deep: 31
+  // nodes with 2^30 paths to 'column'.
+  auto makeDeepDag = [](const std::string& column) {
+    TypedExprPtr sum = makeFieldExpr(BIGINT(), column);
+    for (auto i = 0; i < 30; ++i) {
+      sum = std::make_shared<CallTypedExpr>(BIGINT(), "plus", sum, sum);
+    }
+    return sum;
+  };
+
+  EXPECT_TRUE(*makeDeepDag("c0") == *makeDeepDag("c0"));
+  EXPECT_FALSE(*makeDeepDag("c0") == *makeDeepDag("c1"));
+}
+
 // Test that hash survives serialization roundtrip
 TEST_F(TypedExprHashConsistencyTest, serializationRoundtrip) {
   auto testRoundtrip = [this](const TypedExprPtr& expr) {

@@ -3161,10 +3161,10 @@ TEST_F(ExprTest, constantEqualsNullConsistency) {
   auto nonNullBaseVectorToExpr = std::make_shared<core::ConstantTypedExpr>(
       BaseVector::createConstant(VARCHAR(), Variant{"test"}, 1, pool()));
 
-  EXPECT_FALSE(nonNullVariantToExpr->equals(*nullBaseVectorToExpr));
-  EXPECT_FALSE(nullVariantToExpr->equals(*nonNullBaseVectorToExpr));
-  EXPECT_TRUE(nonNullVariantToExpr->equals(*nonNullBaseVectorToExpr));
-  EXPECT_TRUE(nullVariantToExpr->equals(*nullBaseVectorToExpr));
+  EXPECT_FALSE(*nonNullVariantToExpr == *nullBaseVectorToExpr);
+  EXPECT_FALSE(*nullVariantToExpr == *nonNullBaseVectorToExpr);
+  EXPECT_TRUE(*nonNullVariantToExpr == *nonNullBaseVectorToExpr);
+  EXPECT_TRUE(*nullVariantToExpr == *nullBaseVectorToExpr);
 }
 
 // Verify consistency of ConstantTypeExpr::toString/hash/equals APIs. The
@@ -3183,8 +3183,8 @@ TEST_F(ExprTest, constantToStringEqualsHashConsistency) {
 
     EXPECT_EQ(a->toString(), b->toString());
 
-    EXPECT_TRUE(a->equals(*b));
-    EXPECT_TRUE(b->equals(*a));
+    EXPECT_TRUE(*a == *b);
+    EXPECT_TRUE(*b == *a);
 
     EXPECT_EQ(a->hash(), b->hash());
 
@@ -3197,8 +3197,8 @@ TEST_F(ExprTest, constantToStringEqualsHashConsistency) {
 
     EXPECT_EQ(a->toString(), c->toString());
 
-    EXPECT_TRUE(a->equals(*c));
-    EXPECT_TRUE(c->equals(*a));
+    EXPECT_TRUE(*a == *c);
+    EXPECT_TRUE(*c == *a);
 
     EXPECT_EQ(a->hash(), c->hash());
   };
