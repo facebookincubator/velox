@@ -22,7 +22,9 @@
 
 #include <gtest/gtest.h>
 
+#include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/DeltaBlockEncoding.h"
+#include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 
 using namespace facebook;
 
@@ -88,6 +90,26 @@ TEST_P(DeltaBlockEncodingViewTest, rebindReadsNewValuesAtTheSameAddress) {
   EXPECT_EQ(value, 22);
   view->readAt(3, &value);
   EXPECT_EQ(value, 23);
+}
+
+TEST_P(DeltaBlockEncodingViewTest, rejectsTruncatedData) {
+  nimble::Encoding::Options options;
+  options.cacheEncodingView = cacheEncodingView();
+  options.deltaBlockSize = 3;
+  const auto values = makeVector<uint32_t>({0, 3, 6, 9, 12});
+  const auto encoded =
+      nimble::test::Encoder<nimble::DeltaBlockEncoding<uint32_t>>::encode(
+          *buffer_, values, nimble::CompressionType::Uncompressed, options);
+  // Keeps the prefix, the block size, the block count and the two one-byte
+  // block bases, and drops the bit widths.
+  const auto bitWidthsIndex = nimble::EncodingPrefix::serializedSize(
+                                  static_cast<uint32_t>(values.size()),
+                                  /*useVarint=*/false) +
+      4;
+  const std::string truncated{encoded.substr(0, bitWidthsIndex)};
+  NIMBLE_ASSERT_FILE_THROW(
+      nimble::createEncodingView(truncated, pool_.get(), options),
+      "Truncated DeltaBlock bit widths.");
 }
 
 INSTANTIATE_ENCODING_VIEW_TEST_SUITE(DeltaBlockEncodingViewTest);

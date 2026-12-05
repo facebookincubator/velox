@@ -31,11 +31,13 @@
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Buffer.h"
+#include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/ALPEncoding.h"
 #include "velox/dwio/nimble/encodings/BlockBitPackingV2Encoding.h"
 #include "velox/dwio/nimble/encodings/ConstantEncoding.h"
+#include "velox/dwio/nimble/encodings/DeltaBlockEncoding.h"
 #include "velox/dwio/nimble/encodings/DeltaEncoding.h"
 #include "velox/dwio/nimble/encodings/DictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/FixedBitWidthEncoding.h"
@@ -857,6 +859,179 @@ TEST_F(EncodingSliceTest, rejectsVarintSliceOfTruncatedData) {
         nimble::VarintEncoding<uint64_t>::slice(
             truncatedView, /*offset=*/0, /*length=*/8, *buffer_, {}),
         "Varint skip runs past the end of the encoding.");
+  }
+}
+
+TEST_F(EncodingSliceTest, slicesDeltaBlockByCopyingBlocks) {
+  constexpr uint16_t kBlockSize{8};
+  // 37 rows give four full blocks and a partial last block. The deltas grow so
+  // the blocks have different bit widths, and the first block is constant.
+  nimble::Vector<int64_t> values{pool_.get()};
+  for (int64_t i = 0; i < 37; ++i) {
+    values.push_back(i < kBlockSize ? -50 : -50 + i * i * 1'000);
+  }
+  const auto numRows = static_cast<uint32_t>(values.size());
+
+  for (const bool useVarintRowCount : {false, true}) {
+    SCOPED_TRACE(
+        testing::Message() << "useVarintRowCount=" << useVarintRowCount);
+    const nimble::Encoding::Options options{
+        .useVarintRowCount = useVarintRowCount,
+        .deltaBlockSize = kBlockSize,
+    };
+    const auto encoded =
+        nimble::test::Encoder<nimble::DeltaBlockEncoding<int64_t>>::encode(
+            *buffer_, values, nimble::CompressionType::Uncompressed, options);
+    ASSERT_EQ(
+        nimble::EncodingPrefix::encodingType(encoded),
+        nimble::EncodingType::DeltaBlock);
+
+    for (uint32_t offset = 0; offset < numRows; ++offset) {
+      for (uint32_t length = 1; offset + length <= numRows; ++length) {
+        SCOPED_TRACE(
+            testing::Message() << "offset=" << offset << ", length=" << length);
+        const auto sliced = nimble::EncodingFactory::slice(
+            encoded, offset, length, *buffer_, options);
+
+        // The slice holds the blocks that cover the range, the same bytes as
+        // encoding their rows again, and is wrapped when the range starts or
+        // ends inside a block.
+        const uint32_t end = offset + length;
+        const uint32_t startRow = offset / kBlockSize * kBlockSize;
+        const uint32_t endRow = std::min(
+            velox::bits::divRoundUp(end, kBlockSize) * kBlockSize, numRows);
+        const auto encodedBlocks =
+            nimble::test::Encoder<nimble::DeltaBlockEncoding<int64_t>>::encode(
+                *buffer_,
+                nimble::Vector<int64_t>{
+                    pool_.get(),
+                    values.begin() + startRow,
+                    values.begin() + endRow},
+                nimble::CompressionType::Uncompressed,
+                options);
+        const auto expected = startRow == offset && endRow == end
+            ? encodedBlocks
+            : nimble::SliceEncoding<int64_t>::wrap(
+                  encodedBlocks,
+                  offset - startRow,
+                  length,
+                  *buffer_,
+                  /*valueDelta=*/0,
+                  options);
+        EXPECT_EQ(sliced, expected);
+
+        auto encoding = nimble::EncodingFactory{options}.create(
+            *pool_, sliced, /*stringBufferFactory=*/nullptr);
+        ASSERT_EQ(encoding->rowCount(), length);
+        nimble::Vector<int64_t> output{pool_.get(), length};
+        encoding->materialize(length, output.data());
+        EXPECT_EQ(
+            std::vector<int64_t>(output.begin(), output.end()),
+            stdVector(values, offset, length));
+      }
+    }
+  }
+}
+
+TEST_F(EncodingSliceTest, rejectsDeltaBlockSliceOfCorruptData) {
+  constexpr uint16_t kBlockSize{8};
+  constexpr uint32_t kNumBlocks{4};
+  const nimble::Encoding::Options options{.deltaBlockSize = kBlockSize};
+  nimble::Vector<int64_t> values{pool_.get()};
+  for (int64_t i = 0; i < kNumBlocks * kBlockSize; ++i) {
+    values.push_back(i * i * 1'000);
+  }
+  const auto encoded =
+      nimble::test::Encoder<nimble::DeltaBlockEncoding<int64_t>>::encode(
+          *buffer_, values, nimble::CompressionType::Uncompressed, options);
+
+  // Locates the fields after the prefix: the block size, the block count, a
+  // varint base per block, a bit width byte per block, a varint offset per
+  // block, and the packed deltas.
+  const auto blockSizeIndex = nimble::EncodingPrefix::serializedSize(
+      static_cast<uint32_t>(values.size()), /*useVarint=*/false);
+  const auto numBlocksIndex = blockSizeIndex + 1;
+  const auto blockBasesIndex = numBlocksIndex + 1;
+  const auto bitWidthsIndex = static_cast<size_t>(
+      nimble::varint::bulkVarintSkip(
+          kNumBlocks, encoded.data() + blockBasesIndex) -
+      encoded.data());
+  const auto blockOffsetsIndex = bitWidthsIndex + kNumBlocks;
+  const auto packedDataIndex = static_cast<size_t>(
+      nimble::varint::bulkVarintSkip(
+          kNumBlocks, encoded.data() + blockOffsetsIndex) -
+      encoded.data());
+
+  // Copies the encoding, so that a slice of a truncated copy cannot read past
+  // its end into the rest of the encoding.
+  const auto copy = [&](size_t size) {
+    return std::vector<char>(encoded.begin(), encoded.begin() + size);
+  };
+  const auto slice =
+      [&](const std::vector<char>& data, uint32_t offset, uint32_t length) {
+        return nimble::DeltaBlockEncoding<int64_t>::slice(
+            {data.data(), data.size()}, offset, length, *buffer_, options);
+      };
+
+  {
+    NIMBLE_ASSERT_FILE_THROW(
+        slice(copy(blockSizeIndex), /*offset=*/0, /*length=*/1),
+        "Truncated uint32 varint.");
+  }
+  {
+    auto corrupt = copy(encoded.size());
+    corrupt[blockSizeIndex] = 0;
+    NIMBLE_ASSERT_FILE_THROW(
+        slice(corrupt, /*offset=*/0, /*length=*/1),
+        "Invalid DeltaBlock block size.");
+  }
+  {
+    auto corrupt = copy(encoded.size());
+    corrupt[numBlocksIndex] = kNumBlocks + 1;
+    NIMBLE_ASSERT_FILE_THROW(
+        slice(corrupt, /*offset=*/0, /*length=*/1),
+        "Invalid DeltaBlock block count.");
+  }
+  {
+    NIMBLE_ASSERT_FILE_THROW(
+        slice(copy(blockBasesIndex + 1), /*offset=*/0, /*length=*/1),
+        "Varint skip runs past the end of the encoding.");
+  }
+  {
+    NIMBLE_ASSERT_FILE_THROW(
+        slice(copy(bitWidthsIndex), /*offset=*/0, /*length=*/1),
+        "Truncated DeltaBlock bit widths.");
+  }
+  {
+    NIMBLE_ASSERT_FILE_THROW(
+        slice(copy(blockOffsetsIndex), /*offset=*/0, /*length=*/1),
+        "Varint skip runs past the end of the encoding.");
+  }
+  {
+    // Moves the deltas of block 1 past the deltas of block 2.
+    auto corrupt = copy(encoded.size());
+    corrupt[blockOffsetsIndex + 1] = 0x7F;
+    NIMBLE_ASSERT_FILE_THROW(
+        slice(corrupt, /*offset=*/kBlockSize, /*length=*/kBlockSize),
+        "Invalid DeltaBlock block offsets.");
+  }
+  {
+    // Moves the deltas of block 1 to those of block 3, within the packed
+    // deltas but past the end of the deltas that a slice of blocks 0 and 1
+    // copies.
+    auto corrupt = copy(encoded.size());
+    corrupt[blockOffsetsIndex + 1] = corrupt[blockOffsetsIndex + 3];
+    NIMBLE_ASSERT_FILE_THROW(
+        slice(corrupt, /*offset=*/0, /*length=*/2 * kBlockSize),
+        "Invalid DeltaBlock block offsets.");
+  }
+  {
+    NIMBLE_ASSERT_FILE_THROW(
+        slice(
+            copy(packedDataIndex),
+            /*offset=*/kBlockSize,
+            /*length=*/kBlockSize),
+        "Truncated DeltaBlock packed data.");
   }
 }
 
