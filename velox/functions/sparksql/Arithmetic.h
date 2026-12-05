@@ -320,18 +320,26 @@ inline int64_t safeDoubleToInt64(const int64_t& arg) {
 
 namespace detail {
 
+// Returns true if Spark's ceil and floor on DOUBLE input report an error for a
+// result outside the BIGINT range: ANSI mode is enabled and the Spark 3.5 to
+// 4.2 saturating behavior is not requested.
+inline bool ceilFloorFailOnOverflow(const core::QueryConfig& config) {
+  const SparkQueryConfig sparkConfig{config};
+  return sparkConfig.ansiEnabled() && !sparkConfig.legacyCeilFloorSaturation();
+}
+
 // Converts the rounded double 'value' to BIGINT like Spark's ceil and floor
 // on DOUBLE input: NaN maps to 0 and a value outside the BIGINT range
-// saturates to the BIGINT limits, or is an error when Spark ANSI mode is
-// enabled. 'functionName' names the function in the error message. A double
+// saturates to the BIGINT limits, or is an error when 'failOnOverflow' is
+// true. 'functionName' names the function in the error message. A double
 // outside the BIGINT range is already an integer, so 'value' equals the input
 // of the function whenever the error is raised.
 FOLLY_ALWAYS_INLINE Status doubleToInt64(
     const char* functionName,
     const double value,
-    const bool ansiEnabled,
+    const bool failOnOverflow,
     int64_t& result) {
-  if (ansiEnabled && !std::isnan(value) &&
+  if (failOnOverflow && !std::isnan(value) &&
       (value >= kMinDoubleAboveInt64Max ||
        value < static_cast<double>(std::numeric_limits<int64_t>::min()))) {
     if (threadSkipErrorDetails()) {
@@ -353,7 +361,7 @@ struct CeilFunction {
       const std::vector<TypePtr>& /*inputTypes*/,
       const core::QueryConfig& config,
       const TInput* /*value*/) {
-    ansiEnabled_ = SparkQueryConfig{config}.ansiEnabled();
+    failOnOverflow_ = detail::ceilFloorFailOnOverflow(config);
   }
 
   template <typename TInput>
@@ -363,12 +371,12 @@ struct CeilFunction {
       return Status::OK();
     } else {
       return detail::doubleToInt64(
-          "ceil", std::ceil(value), ansiEnabled_, result);
+          "ceil", std::ceil(value), failOnOverflow_, result);
     }
   }
 
  private:
-  bool ansiEnabled_ = false;
+  bool failOnOverflow_ = false;
 };
 
 template <typename T>
@@ -378,7 +386,7 @@ struct FloorFunction {
       const std::vector<TypePtr>& /*inputTypes*/,
       const core::QueryConfig& config,
       const TInput* /*value*/) {
-    ansiEnabled_ = SparkQueryConfig{config}.ansiEnabled();
+    failOnOverflow_ = detail::ceilFloorFailOnOverflow(config);
   }
 
   template <typename TInput>
@@ -388,12 +396,12 @@ struct FloorFunction {
       return Status::OK();
     } else {
       return detail::doubleToInt64(
-          "floor", std::floor(value), ansiEnabled_, result);
+          "floor", std::floor(value), failOnOverflow_, result);
     }
   }
 
  private:
-  bool ansiEnabled_ = false;
+  bool failOnOverflow_ = false;
 };
 
 template <typename T>

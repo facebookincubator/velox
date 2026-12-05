@@ -39,6 +39,7 @@ SparkQueryConfig::registeredProperties() {
     VELOX_REGISTER_SPARK_CONFIG(kLegacyStatisticalAggregate);
     VELOX_REGISTER_SPARK_CONFIG(kLegacyCodingErrorAction);
     VELOX_REGISTER_SPARK_CONFIG(kLegacyJavaCharsets);
+    VELOX_REGISTER_SPARK_CONFIG(kLegacyCeilFloorSaturation);
     VELOX_REGISTER_SPARK_CONFIG(kJsonIgnoreNullFields);
     VELOX_REGISTER_SPARK_CONFIG(kCollectListIgnoreNulls);
     VELOX_REGISTER_SPARK_CONFIG(kDecimalToFloatHighPrecisionCastEnabled);

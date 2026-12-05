@@ -83,6 +83,7 @@ Mathematical Functions
     BIGINT range saturates to the BIGINT limits, or is an error when Spark ANSI mode
     is enabled (``spark.ansi_enabled``).
     The error matches Spark 4.3 and later; Spark 3.5 to 4.2 saturate in both modes.
+    Set ``spark.legacy_ceil_floor_saturation`` to true to saturate in ANSI mode too.
 
 .. spark:function:: checked_add(x, y) -> [same as x]
    :noindex:
@@ -297,6 +298,7 @@ Mathematical Functions
     BIGINT range saturates to the BIGINT limits, or is an error when Spark ANSI mode
     is enabled (``spark.ansi_enabled``).
     The error matches Spark 4.3 and later; Spark 3.5 to 4.2 saturate in both modes.
+    Set ``spark.legacy_ceil_floor_saturation`` to true to saturate in ANSI mode too.
 
 .. spark:function:: hex(x) -> varchar
 

@@ -169,6 +169,16 @@ class SparkQueryConfig {
       false,
       "Enable the verified subset of Java charset names in Spark encode.")
 
+  /// If true, Spark ceil and floor of DOUBLE saturate to the BIGINT limits on
+  /// overflow even when ANSI mode is enabled, like Spark 3.5 to 4.2.
+  VELOX_SPARK_CONFIG(
+      kLegacyCeilFloorSaturation,
+      legacyCeilFloorSaturation,
+      "legacy_ceil_floor_saturation",
+      bool,
+      false,
+      "Saturate Spark ceil and floor of DOUBLE on BIGINT overflow in ANSI mode.")
+
   /// If true, ignore null fields when generating JSON string.
   VELOX_SPARK_CONFIG(
       kJsonIgnoreNullFields,
