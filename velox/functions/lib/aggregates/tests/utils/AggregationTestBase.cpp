@@ -1724,8 +1724,8 @@ void AggregationTestBase::testAccumulators(
   const auto& aggregationNode = static_cast<const core::AggregationNode&>(
       *builder.singleAggregation(groupingKeys, aggregates).planNode());
   auto queryCtx = core::QueryCtx::create(nullptr, core::QueryConfig(config));
-  auto expressionEvaluator = std::make_shared<exec::SimpleExpressionEvaluator>(
-      queryCtx.get(), pool());
+  auto expressionEvaluator =
+      std::make_shared<exec::SimpleExpressionEvaluator>(queryCtx.get(), pool());
   std::vector<VectorPtr> keys;
   for (const auto& key : groupingKeys) {
     keys.push_back(data->childAt(key));
@@ -1801,8 +1801,10 @@ void AggregationTestBase::testAccumulators(
       }
 
       // Extract twice from the same accumulator to detect side effects.
-      auto intermediateResult1 = BaseVector::create(intermediateType, 1, pool());
-      auto intermediateResult2 = BaseVector::create(intermediateType, 1, pool());
+      auto intermediateResult1 =
+          BaseVector::create(intermediateType, 1, pool());
+      auto intermediateResult2 =
+          BaseVector::create(intermediateType, 1, pool());
       func->extractAccumulators(&group, 1, &intermediateResult1);
       func->extractAccumulators(&group, 1, &intermediateResult2);
       velox::test::assertEqualVectors(intermediateResult1, intermediateResult2);

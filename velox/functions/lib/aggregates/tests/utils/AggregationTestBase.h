@@ -72,8 +72,8 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
   /// The plans combine partial, final, single and intermediate aggregations,
   /// with and without local exchanges and spilling. The checks also add raw
   /// input after intermediate results (streaming), extract results twice from
-  /// the same accumulators (incremental), verify accumulator row sizes, and read
-  /// the input from files.
+  /// the same accumulators (incremental), verify accumulator row sizes, and
+  /// read the input from files.
   class AggregationTester {
    public:
     using AssertResults = std::function<std::shared_ptr<exec::Task>(
