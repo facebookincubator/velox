@@ -54,8 +54,8 @@ FOLLY_ALWAYS_INLINE bool upper(TOutString& output, const TInString& input) {
     upperAscii(output.data(), input.data(), input.size());
   } else {
     output.resize(input.size() * 4);
-    auto size =
-        upperUnicode(output.data(), output.size(), input.data(), input.size());
+    auto size = upperOrTitleUnicode<CaseMapping::kSimple>(
+        output.data(), output.size(), input.data(), input.size());
     output.resize(size);
   }
   return true;
@@ -72,11 +72,13 @@ upperAscii(char* output, const char* input, size_t length) {
   }
 }
 
-FOLLY_ALWAYS_INLINE size_t upperUnicode(
+template <CaseMapping mapping>
+FOLLY_ALWAYS_INLINE size_t upperOrTitleUnicode(
     char* output,
     size_t outputLength,
     const char* input,
     size_t inputLength) {
+  // Full case mappings are left out of this example.
   auto inputIdx = 0;
   auto outputIdx = 0;
 
