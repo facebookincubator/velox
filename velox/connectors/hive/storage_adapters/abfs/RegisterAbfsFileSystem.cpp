@@ -17,6 +17,8 @@
 #include "velox/connectors/hive/storage_adapters/abfs/RegisterAbfsFileSystem.h" // @manual
 
 #ifdef VELOX_ENABLE_ABFS
+#include <folly/container/EvictingCacheMap.h>
+#include <mutex>
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/config/Config.h"
 #include "velox/connectors/hive/storage_adapters/abfs/AbfsFileSystem.h" // @manual
@@ -72,10 +74,53 @@ std::unique_ptr<velox::dwio::common::FileSink> abfsWriteFileSinkGenerator(
 #endif
 
 void registerAbfsFileSystem() {
+  registerAbfsFileSystem(nullptr);
+}
+
+void registerAbfsFileSystem(AbfsCacheKeyFn cacheKeyFunction) {
 #ifdef VELOX_ENABLE_ABFS
-  registerFileSystem(isAbfsFile, std::function(abfsFileSystemGenerator));
-  dwio::common::FileSink::registerFactory(
-      std::function(abfsWriteFileSinkGenerator));
+  static std::once_flag registration;
+  const bool hasCacheKeyFunction{cacheKeyFunction != nullptr};
+  bool registered{false};
+  std::call_once(registration, [&]() {
+    registered = true;
+    if (cacheKeyFunction) {
+      using Cache = folly::Synchronized<
+          folly::EvictingCacheMap<std::string, std::shared_ptr<FileSystem>>>;
+      auto cache = std::make_shared<Cache>(
+          folly::EvictingCacheMap<std::string, std::shared_ptr<FileSystem>>(
+              kAbfsCustomFileSystemCacheCapacity));
+      registerFileSystem(
+          isAbfsFile,
+          [cache, cacheKeyFunction = std::move(cacheKeyFunction)](
+              std::shared_ptr<const config::ConfigBase> properties,
+              std::string_view filePath) {
+            VELOX_CHECK_NOT_NULL(
+                properties, "ABFS filesystem configuration must not be null.");
+            auto key = cacheKeyFunction(properties, filePath);
+            return cache->withWLock(
+                [&](auto& entries) -> std::shared_ptr<FileSystem> {
+                  auto entry = entries.find(key);
+                  if (entry != entries.end()) {
+                    return entry->second;
+                  }
+                  auto filesystem =
+                      std::make_shared<AbfsFileSystem>(std::move(properties));
+                  entries.set(std::move(key), filesystem);
+                  return filesystem;
+                });
+          });
+    } else {
+      registerFileSystem(isAbfsFile, std::function(abfsFileSystemGenerator));
+    }
+    dwio::common::FileSink::registerFactory(
+        std::function(abfsWriteFileSinkGenerator));
+  });
+  // A caller passing a callback relies on it to separate credentials, so an
+  // ignored callback must not go unnoticed.
+  LOG_IF(WARNING, hasCacheKeyFunction && !registered)
+      << "ABFS cache key function is ignored because the ABFS filesystem is "
+         "already registered.";
 #endif
 }
 
