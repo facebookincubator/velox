@@ -106,10 +106,18 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   /// @param taskId The unique taskId.
   /// @param destination The destination.
   /// @param notify The callback function.
-  void getData(
+  /// Returns the queue retained for this fetch. Null means the task was
+  /// removed.
+  std::shared_ptr<UcxOutputQueue> getData(
       std::string_view taskId,
       int destination,
       UcxDataAvailableCallback notify);
+
+  /// Resolves an exchange's queue identity before callback construction or
+  /// submission can fail. Creates a placeholder for a not-yet-initialized task;
+  /// returns null for a removed task. Retain the result across later fetches.
+  std::shared_ptr<UcxOutputQueue> getOrCreateQueueForExchange(
+      std::string_view taskId);
 
   /// Returns true if the given task can use intra-node transfer.
   /// Returns false if the task is not yet initialized (placeholder queue
@@ -140,6 +148,10 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   // Retrieves the queue for a task if it exists.
   // Returns NULL if task not found.
   std::shared_ptr<UcxOutputQueue> getQueueIfExists(std::string_view taskId);
+
+  // Returns null only for a task known to have been removed; unknown IDs are
+  // programming errors.
+  std::shared_ptr<UcxOutputQueue> getQueueIfActive(std::string_view taskId);
 
   // Throws an exception if queue doesn't exist.
   std::shared_ptr<UcxOutputQueue> getQueue(std::string_view taskId);

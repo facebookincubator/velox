@@ -80,6 +80,8 @@ class UcxExchangeClient : public exec::ExchangeClient {
   next(int consumerId, bool* atEnd, ContinueFuture* future);
 
  private:
+  friend class UcxExchangeSourceTestPeer;
+
   // Handy for ad-hoc logging.
   const std::string taskId_;
   const int32_t maxQueuedColumns_;

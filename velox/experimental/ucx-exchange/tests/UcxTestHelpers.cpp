@@ -33,7 +33,8 @@ std::shared_ptr<Task> createSourceTask(
     std::string_view taskId,
     std::shared_ptr<memory::MemoryPool> pool,
     RowTypePtr rowType,
-    uint64_t kMaxOutputBufferSize) {
+    uint64_t kMaxOutputBufferSize,
+    std::function<void(std::exception_ptr)> onError) {
   VLOG(3) << "Testing SourceTask";
   const size_t vectorSize = 10;
 
@@ -65,13 +66,20 @@ std::shared_ptr<Task> createSourceTask(
 
   auto queryCtx = core::QueryCtx::create(
       executor.get(), core::QueryConfig(std::move(configSettings)));
+  // Deferred UCXX cleanup can outlive this fixture. Retain the Values pool
+  // and the executor borrowed by QueryCtx until the task is released.
+  queryCtx->addReleaseCallback([pool, executor]() {});
 
   auto task = Task::create(
       std::string{taskId},
       std::move(planFragment),
       0, // partition number, irrelevant here; will be set by the test.
       std::move(queryCtx),
-      Task::ExecutionMode::kParallel);
+      Task::ExecutionMode::kParallel,
+      Consumer{},
+      0,
+      std::nullopt,
+      std::move(onError));
 
   return task;
 }
@@ -144,6 +152,9 @@ std::shared_ptr<Task> createPartitionedOutputTask(
 
   auto queryCtx = core::QueryCtx::create(
       executor.get(), core::QueryConfig(std::move(configSettings)));
+  // Deferred UCXX cleanup can outlive this fixture. Retain the Values pool
+  // and the executor borrowed by QueryCtx until the task is released.
+  queryCtx->addReleaseCallback([pool, executor]() {});
 
   auto task = Task::create(
       std::string{taskId},

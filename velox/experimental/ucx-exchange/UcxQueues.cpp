@@ -554,7 +554,7 @@ void UcxOutputQueue::updateOutputBuffers(int numBuffers, bool noMoreBuffers) {
         taskId = task_ ? task_->taskId() : "n/a";
       }
     }
-    if (isFinishedLocked()) {
+    if (!error_ && isFinishedLocked()) {
       finishedTask = task_;
     }
   }
@@ -571,7 +571,7 @@ void UcxOutputQueue::updateOutputBuffers(int numBuffers, bool noMoreBuffers) {
 }
 
 void UcxOutputQueue::deleteResults(int destination) {
-  bool isFinished;
+  std::shared_ptr<exec::Task> finishedTask;
   UcxDataAvailable dataAvailable;
   std::vector<ContinuePromise> promises;
   {
@@ -614,7 +614,9 @@ void UcxOutputQueue::deleteResults(int destination) {
     dataAvailable = queue->getAndClearNotify();
     queue->finish();
     queues_[destination] = nullptr;
-    isFinished = isFinishedLocked();
+    if (!error_ && isFinishedLocked()) {
+      finishedTask = task_;
+    }
     // update UcxOutputQueue stats
     updateStatsWithFreedLocked(bytes, packedCols, promises);
   }
@@ -626,8 +628,35 @@ void UcxOutputQueue::deleteResults(int destination) {
     promise.setValue();
   }
 
-  if (isFinished && task_) {
-    task_->setAllOutputConsumed();
+  if (finishedTask) {
+    finishedTask->setAllOutputConsumed();
+  }
+}
+
+void UcxOutputQueue::setError(std::exception_ptr error) {
+  VELOX_CHECK(error != nullptr, "A transport failure must have an exception");
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!error_) {
+      error_ = std::move(error);
+    }
+  }
+  propagateError();
+}
+
+void UcxOutputQueue::propagateError() {
+  std::shared_ptr<exec::Task> task;
+  std::exception_ptr error;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    task = task_;
+    error = error_;
+  }
+  if (task && error) {
+    // Failure must be observable before cleanup can report successful output
+    // consumption. Task termination can synchronously remove this queue and
+    // invoke its pending callbacks, so neither queue nor manager may be locked.
+    task->setError(error);
   }
 }
 

@@ -32,6 +32,8 @@ UcxExchangeClient::UcxExchangeClient(
 }
 
 void UcxExchangeClient::addRemoteTaskId(std::string_view remoteTaskId) {
+  std::shared_ptr<UcxExchangeSource> source;
+  std::shared_ptr<UcxExchangeSource> toStart;
   std::shared_ptr<UcxExchangeSource> toClose;
   {
     std::lock_guard<std::mutex> l(queue_->mutex());
@@ -44,15 +46,33 @@ void UcxExchangeClient::addRemoteTaskId(std::string_view remoteTaskId) {
       return;
     }
 
-    std::shared_ptr<UcxExchangeSource> source;
-    source = UcxExchangeSource::create(taskId_, *remoteTaskIdIt, queue_);
+    try {
+      // create() constructs a dormant source; start() below is the publication
+      // point and is intentionally outside this queue critical section.
+      source = UcxExchangeSource::create(taskId_, *remoteTaskIdIt, queue_);
+    } catch (...) {
+      remoteTaskIds_.erase(remoteTaskIdIt);
+      throw;
+    }
 
     if (closed_) {
       toClose = std::move(source);
     } else {
-      sources_.push_back(source);
-      queue_->addSourceLocked();
-      source->setRegistered();
+      try {
+        // Retain and account for the source before publishing it. A fast
+        // Communicator thread may complete the handshake immediately after
+        // start(), so setRegistered() must already be visible at that point.
+        sources_.push_back(source);
+        queue_->addSourceLocked();
+        source->setRegistered();
+        toStart = source;
+      } catch (...) {
+        if (!sources_.empty() && sources_.back() == source) {
+          sources_.pop_back();
+        }
+        remoteTaskIds_.erase(remoteTaskIdIt);
+        throw;
+      }
       VLOG(3) << "@" << taskId_
               << " Added remote split for task: " << remoteTaskId;
     }
@@ -61,6 +81,25 @@ void UcxExchangeClient::addRemoteTaskId(std::string_view remoteTaskId) {
   // Outside of lock.
   if (toClose) {
     toClose->close();
+    return;
+  }
+
+  try {
+    toStart->start();
+  } catch (...) {
+    // The source was already counted in the queue. close() delivers its end
+    // marker even if Communicator registration failed partway through.
+    try {
+      toStart->close();
+    } catch (...) {
+      try {
+        queue_->setError("Failed to start or close UCX exchange source");
+      } catch (...) {
+        LOG(ERROR) << "Failed to start or close UCX exchange source and to "
+                      "record the queue error";
+      }
+    }
+    throw;
   }
 }
 
@@ -70,18 +109,16 @@ void UcxExchangeClient::noMoreRemoteTasks() {
 }
 
 void UcxExchangeClient::close() {
-  std::vector<std::shared_ptr<UcxExchangeSource>> sources;
   {
     std::lock_guard<std::mutex> l(queue_->mutex());
-    if (closed_) {
-      return;
-    }
     closed_ = true;
-    sources = std::move(sources_);
   }
 
-  // Outside of mutex.
-  for (auto& source : sources) {
+  // Outside of mutex. Keep the stable source list until client destruction so
+  // a repeated close (including the destructor after Task shutdown) retries a
+  // cleanup handoff that may have failed under transient host allocation
+  // pressure. addRemoteTaskId() cannot mutate sources_ after closed_ is set.
+  for (auto& source : sources_) {
     source->close();
   }
   queue_->close();
@@ -150,13 +187,14 @@ UcxExchangeClient::next(int consumerId, bool* atEnd, ContinueFuture* future) {
       }
     }
 
+    // Pair this decision with the source publishing its dormant flag under
+    // the same mutex. Retry even on an empty dequeue.
     // Collect sources that need resuming while holding the lock.
     // We call resumeFromBackpressure() outside the lock to avoid a
     // lock-ordering hazard: it acquires WorkQueue::mutex_ via
     // addToWorkQueue(), and holding queue_->mutex_ here would impose
     // queue_->mutex_ → WorkQueue::mutex_ ordering.
-    if (data != nullptr &&
-        queue_->size() <= UcxExchangeSource::kBackpressureLowWaterMark) {
+    if (queue_->size() <= UcxExchangeSource::kBackpressureLowWaterMark) {
       sourcesToResume.assign(sources_.begin(), sources_.end());
     }
   }

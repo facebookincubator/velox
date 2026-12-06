@@ -19,6 +19,7 @@
 #include <folly/stop_watch.h>
 #include <atomic>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -248,6 +249,15 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   /// has an error or is cancelled.
   void terminate();
 
+  /// Records the first transport failure and fails this queue's producer task.
+  /// If task initialization has not arrived yet, retains the error for it.
+  /// Task callbacks run outside the queue lock and may reenter this queue.
+  void setError(std::exception_ptr error);
+
+  /// Applies a retained error after initialization. The caller must not hold
+  /// the queue or output-manager locks: Task::setError can remove this queue.
+  void propagateError();
+
   std::string toString();
 
   /// @brief The stats of this output queue are shoe-horned into the stats
@@ -327,6 +337,9 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
 
   // Reference to the task that owns this UcxQueue.
   std::shared_ptr<exec::Task> task_{nullptr};
+
+  // First transport failure, retained across placeholder initialization.
+  std::exception_ptr error_;
 
   // The output mode (partitioned, broadcast, etc.)
   core::PartitionedOutputNode::Kind kind_{

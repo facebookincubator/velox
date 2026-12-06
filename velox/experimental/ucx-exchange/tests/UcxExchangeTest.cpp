@@ -28,17 +28,20 @@
 #include <gtest/gtest-param-test.h>
 #include <gtest/gtest.h>
 #include <rmm/device_buffer.hpp>
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <memory>
 #include <sstream>
 #include <vector>
 #include "velox/common/memory/MemoryPool.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/core/QueryConfig.h"
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
+#include "velox/experimental/ucx-exchange/UcxExchangeServer.h"
 #include "velox/experimental/ucx-exchange/UcxOutputQueueManager.h"
 #include "velox/experimental/ucx-exchange/tests/SinkDriverMock.h"
 #include "velox/experimental/ucx-exchange/tests/SourceDriverMock.h"
@@ -142,6 +145,142 @@ class UcxExchangeTest : public UcxExchangeTestBase,
 // Fixture for focused behavioral tests that should run once per process rather
 // than once for every ExchangeTestParams value.
 class UcxExchangeFocusedTest : public UcxExchangeTestBase {};
+
+#ifndef NDEBUG
+class UcxExchangeSendFailureTest : public UcxExchangeTestBase {
+ protected:
+  void assertSendFailure(
+      const std::string& hook,
+      bool completionFailure,
+      bool emptyOutput = false) {
+    using common::testutil::ScopedTestValue;
+    using common::testutil::TestValue;
+    using namespace std::chrono_literals;
+
+    auto& config = cudf_velox::CudfConfig::getInstance();
+    const bool originalIntraNode = config.intraNodeExchange;
+    config.intraNodeExchange = false;
+    SCOPE_EXIT {
+      config.intraNodeExchange = originalIntraNode;
+    };
+    const bool testValuesWereEnabled = TestValue::enabled();
+    TestValue::enable();
+    SCOPE_EXIT {
+      if (!testValuesWereEnabled) {
+        TestValue::disable();
+      }
+    };
+
+    const auto prefix = getUniqueTaskPrefix();
+    const auto sourceTaskId = prefix + "failedSendSource";
+    auto sourceTask =
+        createSourceTask(sourceTaskId, pool_, UcxTestData::kTestRowType);
+    queueManager()->initializeTask(
+        sourceTask,
+        core::PartitionedOutputNode::Kind::kPartitioned,
+        /*numDestinations=*/1,
+        /*numDrivers=*/1);
+    SCOPE_EXIT {
+      sourceTask->requestAbort();
+      queueManager()->removeTask(sourceTaskId);
+    };
+
+    // Finish publishing before starting the exchange. The failure therefore
+    // cannot be attributed to a racing publisher or task cancellation.
+    if (emptyOutput) {
+      queueManager()->noMoreData(sourceTaskId);
+    } else {
+      UcxPartitionedOutputMock publisher(
+          sourceTaskId,
+          /*numDrivers=*/1,
+          /*numPartitions=*/1,
+          /*numDataChunks=*/1,
+          /*numRowsPerChunk=*/1000);
+      publisher.run();
+      publisher.joinThreads();
+    }
+
+    struct Injection {
+      std::atomic<int> count{0};
+      std::promise<void> reached;
+    };
+    auto injection = std::make_shared<Injection>();
+    auto reached = injection->reached.get_future();
+    const auto point =
+        "facebook::velox::ucx_exchange::UcxExchangeServer::" + hook;
+    std::unique_ptr<ScopedTestValue> fault;
+    if (completionFailure) {
+      using Completion = std::pair<UcxExchangeServer*, ucs_status_t>;
+      fault = std::make_unique<ScopedTestValue>(
+          point,
+          std::function<void(Completion*)>([injection, sourceTaskId](
+                                               Completion* completion) {
+            if (completion->first->getPartitionKey().taskId == sourceTaskId &&
+                injection->count.fetch_add(1) == 0) {
+              completion->second = UCS_ERR_IO_ERROR;
+              injection->reached.set_value();
+            }
+          }));
+    } else {
+      fault = std::make_unique<ScopedTestValue>(
+          point,
+          std::function<void(UcxExchangeServer*)>(
+              [injection, sourceTaskId](UcxExchangeServer* server) {
+                if (server->getPartitionKey().taskId == sourceTaskId &&
+                    injection->count.fetch_add(1) == 0) {
+                  injection->reached.set_value();
+                  throw std::bad_alloc{};
+                }
+              }));
+    }
+
+    // Presto observes this task-state notification and error to cancel the
+    // query. A standalone exchange client has no coordinator cancellation.
+    auto taskChanged = sourceTask->stateChangeFuture(/*maxWaitMicros=*/0);
+    ASSERT_TRUE(taskChanged.valid());
+    auto client = std::make_shared<UcxExchangeClient>(
+        prefix + "failedSendSink", /*destination=*/0, /*numConsumers=*/1);
+    SCOPE_EXIT {
+      client->close();
+    };
+    const auto split = remoteSplit(sourceTaskId, 0);
+    const auto remote = std::dynamic_pointer_cast<exec::RemoteConnectorSplit>(
+        split.connectorSplit);
+    ASSERT_NE(remote, nullptr);
+    client->addRemoteTaskId(remote->taskId);
+    client->noMoreRemoteTasks();
+
+    ASSERT_EQ(reached.wait_for(5s), std::future_status::ready);
+    ASSERT_TRUE(std::move(taskChanged).wait(5s))
+        << "Send failure did not notify the producer task's status waiter";
+    // These checks precede the explicit client close/abort in scope cleanup.
+    // Normal EOS must not win the race and conceal a late completion error.
+    EXPECT_EQ(sourceTask->state(), exec::TaskState::kFailed);
+    ASSERT_NE(sourceTask->error(), nullptr);
+    EXPECT_EQ(injection->count.load(), 1);
+    if (!completionFailure) {
+      EXPECT_THROW(std::rethrow_exception(sourceTask->error()), std::bad_alloc);
+    }
+  }
+};
+
+TEST_F(UcxExchangeSendFailureTest, metadataSubmissionFailsProducerTask) {
+  assertSendFailure("beforeMetadataSend", /*completionFailure=*/false);
+}
+
+TEST_F(UcxExchangeSendFailureTest, dataSubmissionFailsProducerTask) {
+  assertSendFailure("beforeDataSend", /*completionFailure=*/false);
+}
+
+TEST_F(UcxExchangeSendFailureTest, metadataCompletionFailsBeforeSuccessfulEos) {
+  assertSendFailure(
+      "metadataSendComplete", /*completionFailure=*/true, /*emptyOutput=*/true);
+}
+
+TEST_F(UcxExchangeSendFailureTest, dataCompletionFailsProducerTask) {
+  assertSendFailure("sendComplete", /*completionFailure=*/true);
+}
+#endif
 
 INSTANTIATE_TEST_SUITE_P(
     UcxExchangeTest,
@@ -1421,6 +1560,58 @@ TEST_F(UcxExchangeFocusedTest, batchAccumulationTest) {
 
     queueManager()->removeTask(srcTaskId);
   }
+}
+
+// A polling intra-node transfer must leave opportunities for endpoint and
+// request cleanup even while it keeps the communicator work queue nonempty.
+TEST_P(UcxExchangeTest, pollingDoesNotStarveDeferredCleanup) {
+  if (GetParam() != generateTestParams().front()) {
+    GTEST_SKIP() << "Communicator regression runs once";
+  }
+
+  class PollingElement : public CommElement,
+                         public std::enable_shared_from_this<PollingElement> {
+   public:
+    explicit PollingElement(std::shared_ptr<Communicator> communicator)
+        : CommElement(std::move(communicator)) {}
+
+    void process() override {
+      if (!cleanupRequested_) {
+        auto endpoint = std::make_shared<EndpointRef>(nullptr);
+        endpoint->addCommElem(shared_from_this());
+        communicator_->deferEndpointCleanup(std::move(endpoint));
+        cleanupRequested_ = true;
+      }
+      if (stopPolling.load()) {
+        communicator_->unregister(shared_from_this());
+      } else {
+        communicator_->addToWorkQueue(shared_from_this());
+      }
+    }
+
+    void close() override {
+      stopPolling.store(true);
+      communicator_->unregister(shared_from_this());
+      closed.set_value();
+    }
+
+    std::atomic<bool> stopPolling{false};
+    std::promise<void> closed;
+
+   private:
+    bool cleanupRequested_{false};
+  };
+
+  auto communicator = Communicator::getInstance();
+  ASSERT_NE(communicator, nullptr);
+  auto element = std::make_shared<PollingElement>(communicator);
+  auto closed = element->closed.get_future();
+  communicator->registerCommElement(element);
+  const auto status = closed.wait_for(std::chrono::seconds(5));
+  // Let an implementation that starves cleanup drain naturally after the
+  // deadline, so a failed assertion does not strand the communicator thread.
+  element->stopPolling.store(true);
+  EXPECT_EQ(status, std::future_status::ready);
 }
 
 // Smoke test: aborting a source task after starting a UCX exchange must not
