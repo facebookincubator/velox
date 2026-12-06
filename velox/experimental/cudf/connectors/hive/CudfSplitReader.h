@@ -61,9 +61,8 @@ std::unique_ptr<cudf::table> castDecimalColumnsToVeloxTypes(
 
 /// Returns the type a TIMESTAMP constant takes to match the split reader's
 /// timestamp columns: the session's timestamp type setting, or the connector's
-/// when the session sets none. Returns nullopt when that setting is
-/// TIMESTAMP_DAYS, a unit no TIMESTAMP scalar can take.
-std::optional<cudf::type_id> constantTimestampType(
+/// when the session sets none. Unsupported units are rejected by the config.
+cudf::type_id constantTimestampType(
     const CudfHiveConfig& config,
     const config::ConfigBase* session);
 
@@ -93,6 +92,15 @@ class CudfSplitReader : public NvtxHelper {
   /// Sets the split-specific pushdown filter. The expression must remain alive
   /// while the split is being read.
   void setPushdownFilter(const cudf::ast::expression* filter);
+
+  /// Replaces the logical subfield filter with 'filter', built against the
+  /// types the file's timestamps are read as, and makes the reader read them
+  /// as 'timestampType', or at their native units if it is EMPTY, and cast
+  /// them to the session unit after filtering. 'filter' must remain alive
+  /// while the split is being read.
+  void setNativeTimestampFilter(
+      const cudf::ast::expression* filter,
+      cudf::data_type timestampType);
 
   /// Opens the cuDF reader and sets up its options. Returns early without
   /// updating runtime statistics when the split is empty.
@@ -224,6 +232,13 @@ class CudfSplitReader : public NvtxHelper {
   // Whether the split reads no columns, so no cuDF reader exists and the row
   // count comes from the Parquet footer.
   bool noColumnsToRead_{false};
+
+  // Set by setNativeTimestampFilter(): the type timestamps are read as before
+  // filtering, EMPTY for their native units.
+  std::optional<cudf::data_type> nativeTimestampType_;
+
+  // The session's timestamp type, which callers see timestamps as.
+  const cudf::data_type sessionTimestampType_;
 
  private:
   // Stores row group indices for one Parquet source.

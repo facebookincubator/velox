@@ -16,6 +16,7 @@
 
 #include "velox/dwio/nimble/encodings/tests/EncodingViewTestUtils.h"
 
+#include <array>
 #include <span>
 #include <string>
 #include <vector>
@@ -109,6 +110,29 @@ TEST_P(DictionaryEncodingViewTest, readsAlpAlphabetOverVarint) {
       nimble::EncodingType::ALP,
       randomAlpData<float>(/*seed=*/13),
       randomizedPositions(/*seed=*/14));
+}
+
+TEST_P(DictionaryEncodingViewTest, readsSignedEliasFanoAlphabet) {
+  // The alphabet holds physical values, in which -3 follows 7, so it ascends
+  // and Elias-Fano encodes it.
+  constexpr std::array<int32_t, 4> kAlphabet{0, 5, 7, -3};
+  nimble::Vector<int32_t> values{pool_.get()};
+  values.reserve(kConcurrentRows);
+  for (uint32_t i = 0; i < kConcurrentRows; ++i) {
+    values.push_back(kAlphabet[i < kAlphabet.size() ? i : i * 7 % 4]);
+  }
+  expectLayoutReads(
+      nimble::DictionaryEnc{
+          .alphabet =
+              nimble::EncodingLayout{
+                  nimble::EncodingType::EliasFano,
+                  {},
+                  nimble::CompressionType::Uncompressed},
+          .indices = nimble::FixedBitWidthEnc{},
+      },
+      nimble::EncodingType::EliasFano,
+      values,
+      randomizedPositions(/*seed=*/15));
 }
 
 TEST_P(DictionaryEncodingViewTest, concurrent) {

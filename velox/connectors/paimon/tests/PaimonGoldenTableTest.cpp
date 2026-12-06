@@ -21,6 +21,7 @@
 #include <fstream>
 #include <sstream>
 
+#include <folly/init/Init.h>
 #include <folly/json.h>
 #include <gtest/gtest.h>
 
@@ -396,3 +397,9 @@ TEST_F(PaimonGoldenTableTest, javaTables) {
 
 } // namespace
 } // namespace facebook::velox::connector::paimon
+
+int main(int argc, char** argv) {
+  testing::InitGoogleTest(&argc, argv);
+  folly::Init init(&argc, &argv, false);
+  return RUN_ALL_TESTS();
+}

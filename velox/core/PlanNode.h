@@ -191,6 +191,9 @@ struct PlanSummaryOptions {
   AggregateOptions aggregate = {};
 };
 
+class PlanNode;
+using PlanNodePtr = std::shared_ptr<const PlanNode>;
+
 class PlanNode : public ISerializable {
  public:
   explicit PlanNode(PlanNodeId id) : id_{std::move(id)} {}
@@ -207,8 +210,7 @@ class PlanNode : public ISerializable {
 
   virtual const RowTypePtr& outputType() const = 0;
 
-  virtual const std::vector<std::shared_ptr<const PlanNode>>& sources()
-      const = 0;
+  virtual const std::vector<PlanNodePtr>& sources() const = 0;
 
   /// Accepts a visitor to visit this plan node.
   /// Implementations of this class should implement it as
@@ -347,6 +349,20 @@ class PlanNode : public ISerializable {
         root, [&](const auto* node) { return node->id() == id; });
   }
 
+ protected:
+  // A plan the node runs itself, besides its sources, with a label that names
+  // its role, such as "Body" for a fixed point's body.
+  struct LabeledNestedPlan {
+    std::string label;
+    PlanNodePtr plan;
+  };
+
+  // The plans the node runs itself, which toString() prints after the sources,
+  // each under its label. Empty for most nodes.
+  virtual std::vector<LabeledNestedPlan> labeledNestedPlans() const {
+    return {};
+  }
+
  private:
   // The details of the plan node in textual format.
   virtual void addDetails(std::stringstream& stream) const = 0;
@@ -384,8 +400,6 @@ class PlanNode : public ISerializable {
 
   const PlanNodeId id_;
 };
-
-using PlanNodePtr = std::shared_ptr<const PlanNode>;
 
 class ValuesNode : public PlanNode {
  public:
@@ -6365,6 +6379,68 @@ class MarkSortedNode : public PlanNode {
 
 using MarkSortedNodePtr = std::shared_ptr<const MarkSortedNode>;
 
+/// Passes input columns through and computes global aggregates over its input
+/// on the side, for the task's caller. Each operator instance computes the
+/// aggregates' partial (intermediate) state over the rows it sees and hands
+/// that one row to the task's onObserved callback, keyed by this node's id. The
+/// caller merges the partial rows of all drivers and tasks with a final
+/// aggregation.
+///
+/// Aggregate inputs and masks are input columns, and inputs may also be
+/// constants; the aggregates take no DISTINCT or ordering. Each aggregate's
+/// call type is its intermediate type, as for a partial AggregationNode.
+class ObserveNode : public PlanNode {
+ public:
+  /// @param outputType The input columns the node passes through, a subset of
+  /// its input in any order. Columns only the aggregates read can be left out.
+  ObserveNode(
+      PlanNodeId id,
+      std::vector<std::string> aggregateNames,
+      std::vector<AggregationNode::Aggregate> aggregates,
+      RowTypePtr outputType,
+      PlanNodePtr source);
+
+  const std::vector<PlanNodePtr>& sources() const override {
+    return sources_;
+  }
+
+  void accept(const PlanNodeVisitor& visitor, PlanNodeVisitorContext& context)
+      const override;
+
+  const RowTypePtr& outputType() const override {
+    return outputType_;
+  }
+
+  std::string_view name() const override {
+    return "Observe";
+  }
+
+  const std::vector<std::string>& aggregateNames() const {
+    return aggregateNames_;
+  }
+
+  const std::vector<AggregationNode::Aggregate>& aggregates() const {
+    return aggregates_;
+  }
+
+  folly::dynamic serialize() const override;
+
+  static PlanNodePtr create(const folly::dynamic& obj, void* context);
+
+ private:
+  void addDetails(std::stringstream& stream) const override;
+
+  const std::vector<std::string> aggregateNames_;
+
+  const std::vector<AggregationNode::Aggregate> aggregates_;
+
+  const RowTypePtr outputType_;
+
+  const std::vector<PlanNodePtr> sources_;
+};
+
+using ObserveNodePtr = std::shared_ptr<const ObserveNode>;
+
 /// Optimized version of a WindowNode for a single row_number, rank or
 /// dense_rank function with a limit over sorted partitions. The output of this
 /// node contains all input columns followed by an optional
@@ -6797,6 +6873,9 @@ class PlanNodeVisitor {
       PlanNodeVisitorContext& ctx) const = 0;
 
   virtual void visit(const MarkSortedNode& node, PlanNodeVisitorContext& ctx)
+      const = 0;
+
+  virtual void visit(const ObserveNode& node, PlanNodeVisitorContext& ctx)
       const = 0;
 
   virtual void visit(const MergeExchangeNode& node, PlanNodeVisitorContext& ctx)

@@ -68,42 +68,6 @@ std::string canonicalIntegerKey(std::string_view key) {
   return std::string(key);
 }
 
-// Returns whether key `lhs` sorts before key `rhs` in a group of keys of
-// `keyKind`: by value for canonical integer keys, so "9" before "10", and as
-// strings otherwise.
-bool groupKeyPrecedes(
-    ScalarKind keyKind,
-    std::string_view lhs,
-    std::string_view rhs) {
-  if (keyKind == ScalarKind::String || keyKind == ScalarKind::Binary ||
-      lhs.empty() || rhs.empty()) {
-    return lhs < rhs;
-  }
-  // Canonical integers have no leading zeros, so the longer of two
-  // non-negative keys is larger, and the longer of two negative keys smaller.
-  const bool lhsNegative = lhs.front() == '-';
-  const bool rhsNegative = rhs.front() == '-';
-  if (lhsNegative != rhsNegative) {
-    return lhsNegative;
-  }
-  if (lhs.size() != rhs.size()) {
-    return lhsNegative ? lhs.size() > rhs.size() : lhs.size() < rhs.size();
-  }
-  return lhsNegative ? rhs < lhs : lhs < rhs;
-}
-
-// Sorts `keys`, the keys of one group of `keyKind`, in key-presence bitmap
-// order (groupKeyPrecedes()). Grouped keys usually arrive sorted, so a sorted
-// group costs one comparison per key.
-void sortGroupKeys(ScalarKind keyKind, std::vector<std::string>& keys) {
-  const auto less = [keyKind](const std::string& lhs, const std::string& rhs) {
-    return groupKeyPrecedes(keyKind, lhs, rhs);
-  };
-  if (!std::is_sorted(keys.begin(), keys.end(), less)) {
-    std::sort(keys.begin(), keys.end(), less);
-  }
-}
-
 } // namespace
 
 std::string HybridFlatMap::canonicalKey(
@@ -181,7 +145,7 @@ HybridFlatMap::HybridFlatMap(
 
   // Reserves room for every grouped key, which can number in the thousands,
   // so the duplicate check never rehashes the set as it grows. The set views
-  // the keys of `groups`, so they are sorted only after every check.
+  // the keys of `groups`.
   folly::F14FastSet<std::string_view> keys;
   keys.reserve(totalNumKeys(groups));
   bool foundDefault{false};
@@ -221,9 +185,6 @@ HybridFlatMap::HybridFlatMap(
   NIMBLE_USER_CHECK(
       foundDefault, "Hybrid FlatMap must have exactly one Default group.");
 
-  for (auto& group : groups) {
-    sortGroupKeys(keyKind, group.groupKeys);
-  }
   groups_ = std::make_shared<const std::vector<Group>>(std::move(groups));
   groupedKeyIndex_ =
       std::make_shared<const folly::F14FastMap<std::string_view, size_t>>(

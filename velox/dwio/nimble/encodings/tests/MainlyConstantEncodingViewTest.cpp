@@ -19,10 +19,12 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <numeric>
 #include <vector>
 
 #include "velox/dwio/nimble/encodings/MainlyConstantEncoding.h"
+#include "velox/dwio/nimble/encodings/tests/EncodingLayoutTestHelper.h"
 
 using namespace facebook;
 
@@ -96,6 +98,39 @@ TEST_P(MainlyConstantEncodingViewTest, readsAcrossWordBoundaries) {
       std::reverse(positions.begin(), positions.end());
       expectIndexedRead(*view, values, positions);
     }
+  }
+}
+
+TEST_P(MainlyConstantEncodingViewTest, readsSignedEliasFanoOtherValues) {
+  // The other values hold physical values, in which -8 follows 9, so they
+  // ascend and Elias-Fano encodes them.
+  constexpr std::array<int32_t, 4> kOtherValues{2, 9, -8, -1};
+  nimble::Vector<int32_t> values{pool_.get()};
+  values.reserve(kConcurrentRows);
+  for (uint32_t i = 0; i < kConcurrentRows; ++i) {
+    values.push_back(
+        i % 5 == 0 ? kOtherValues[i * kOtherValues.size() / kConcurrentRows]
+                   : 1);
+  }
+  const auto positions = randomizedPositions(/*seed=*/16);
+  for (const auto useVarint : {false, true}) {
+    SCOPED_TRACE(fmt::format("useVarint={}", useVarint));
+    const nimble::Encoding::Options options{
+        .useVarintRowCount = useVarint,
+        .cacheEncodingView = cacheEncodingView(),
+    };
+    const auto encoded = nimble::encodeFromCustomLayout<int32_t>(
+        nimble::MainlyConstantEnc{
+            .otherValues =
+                nimble::EncodingLayout{
+                    nimble::EncodingType::EliasFano,
+                    {},
+                    nimble::CompressionType::Uncompressed},
+        },
+        std::span<const int32_t>{values.data(), values.size()},
+        *buffer_,
+        options);
+    expectEncodedReads(encoded, values, positions, options);
   }
 }
 

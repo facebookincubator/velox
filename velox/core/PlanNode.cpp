@@ -2859,6 +2859,113 @@ PlanNodePtr MarkSortedNode::create(const folly::dynamic& obj, void* context) {
       source);
 }
 
+ObserveNode::ObserveNode(
+    PlanNodeId id,
+    std::vector<std::string> aggregateNames,
+    std::vector<AggregationNode::Aggregate> aggregates,
+    RowTypePtr outputType,
+    PlanNodePtr source)
+    : PlanNode(std::move(id)),
+      aggregateNames_(std::move(aggregateNames)),
+      aggregates_(std::move(aggregates)),
+      outputType_(std::move(outputType)),
+      sources_{std::move(source)} {
+  VELOX_USER_CHECK_GT(
+      aggregates_.size(), 0, "ObserveNode must have aggregates");
+  VELOX_USER_CHECK_EQ(
+      aggregateNames_.size(),
+      aggregates_.size(),
+      "Number of aggregate names and aggregates must be the same");
+  const auto& inputType = sources_[0]->outputType();
+  for (auto i = 0; i < outputType_->size(); ++i) {
+    const auto& name = outputType_->nameOf(i);
+    const auto index = inputType->getChildIdxIfExists(name);
+    VELOX_USER_CHECK(
+        index.has_value(),
+        "ObserveNode output column must be an input column: {}",
+        name);
+    VELOX_USER_CHECK(
+        outputType_->childAt(i)->equivalent(*inputType->childAt(*index)),
+        "ObserveNode output column type must match its input type: {} {} vs. {}",
+        name,
+        outputType_->childAt(i)->toString(),
+        inputType->childAt(*index)->toString());
+  }
+  for (const auto& aggregate : aggregates_) {
+    for (const auto& input : aggregate.call->inputs()) {
+      if (input->isConstantKind()) {
+        continue;
+      }
+      VELOX_USER_CHECK(
+          input->isFieldAccessKind(),
+          "ObserveNode aggregate input must be a field or a constant: {}",
+          input->toString());
+      const auto* field = input->asUnchecked<FieldAccessTypedExpr>();
+      VELOX_USER_CHECK(
+          inputType->containsChild(field->name()),
+          "ObserveNode aggregate input must be an input column: {}",
+          field->name());
+    }
+    VELOX_USER_CHECK(
+        !aggregate.distinct,
+        "DISTINCT is not supported in ObserveNode aggregates: {}",
+        aggregate.call->toString());
+    if (aggregate.mask != nullptr) {
+      VELOX_USER_CHECK(
+          inputType->containsChild(aggregate.mask->name()),
+          "ObserveNode aggregate mask must be an input column: {}",
+          aggregate.mask->name());
+    }
+    VELOX_USER_CHECK(
+        aggregate.sortingKeys.empty(),
+        "Ordering is not supported in ObserveNode aggregates: {}",
+        aggregate.call->toString());
+  }
+}
+
+void ObserveNode::addDetails(std::stringstream& stream) const {
+  for (auto i = 0; i < aggregates_.size(); ++i) {
+    if (i > 0) {
+      stream << ", ";
+    }
+    stream << aggregateNames_[i] << " := " << aggregates_[i].call->toString();
+  }
+}
+
+folly::dynamic ObserveNode::serialize() const {
+  auto obj = PlanNode::serialize();
+  obj["aggregateNames"] = ISerializable::serialize(aggregateNames_);
+  obj["aggregates"] = folly::dynamic::array;
+  for (const auto& aggregate : aggregates_) {
+    obj["aggregates"].push_back(aggregate.serialize());
+  }
+  obj["outputType"] = outputType_->serialize();
+  return obj;
+}
+
+void ObserveNode::accept(
+    const PlanNodeVisitor& visitor,
+    PlanNodeVisitorContext& context) const {
+  visitor.visit(*this, context);
+}
+
+// static
+PlanNodePtr ObserveNode::create(const folly::dynamic& obj, void* context) {
+  std::vector<AggregationNode::Aggregate> aggregates;
+  aggregates.reserve(obj["aggregates"].size());
+  for (const auto& aggregate : obj["aggregates"]) {
+    aggregates.push_back(
+        AggregationNode::Aggregate::deserialize(aggregate, context));
+  }
+  return std::make_shared<ObserveNode>(
+      deserializePlanNodeId(obj),
+      ISerializable::deserialize<std::vector<std::string>>(
+          obj["aggregateNames"]),
+      std::move(aggregates),
+      deserializeRowType(obj["outputType"]),
+      deserializeSingleSource(obj, context));
+}
+
 namespace {
 RowTypePtr getRowNumberOutputType(
     const RowTypePtr& inputType,
@@ -4284,6 +4391,10 @@ void PlanNode::toString(
     for (auto& source : sources()) {
       source->toString(stream, detailed, true, indentationSize + 2, addContext);
     }
+    for (const auto& [label, plan] : labeledNestedPlans()) {
+      stream << indentation << "  " << label << ":" << std::endl;
+      plan->toString(stream, detailed, true, indentationSize + 2, addContext);
+    }
   }
 }
 
@@ -4447,6 +4558,7 @@ void PlanNode::registerSerDe() {
   registry.Register("LocalPartitionNode", LocalPartitionNode::create);
   registry.Register("MarkDistinctNode", MarkDistinctNode::create);
   registry.Register("MarkSortedNode", MarkSortedNode::create);
+  registry.Register("ObserveNode", ObserveNode::create);
   registry.Register("OrderByNode", OrderByNode::create);
   registry.Register("PartitionedOutputNode", PartitionedOutputNode::create);
   registry.Register("ProjectNode", ProjectNode::create);

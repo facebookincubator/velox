@@ -13,6 +13,14 @@
 # limitations under the License.
 
 velox_add_library(
+  velox_spark_java_floating_decimal
+  JavaFloatingDecimal.cpp
+  HEADERS
+  JavaFloatingDecimal.h
+)
+velox_link_libraries(velox_spark_java_floating_decimal velox_exception fmt::fmt)
+
+velox_add_library(
   velox_spark_query_config
   OBJECT
   SparkConfigProvider.cpp
@@ -117,6 +125,8 @@ velox_add_library(
   RegexFunctions.h
   SimpleComparisonMatcher.h
   Size.h
+  SparkErrorCodes.h
+  SparkErrors.h
   SparkPartitionId.h
   Split.h
   String.h
@@ -139,6 +149,7 @@ velox_link_libraries(
   velox_functions_prestosql_impl
   velox_functions_spark_specialforms
   velox_functions_util
+  velox_spark_java_floating_decimal
   Folly::folly
   simdjson::simdjson
 )

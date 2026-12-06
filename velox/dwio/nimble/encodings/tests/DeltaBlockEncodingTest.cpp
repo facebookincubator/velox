@@ -28,6 +28,7 @@
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/Types.h"
+#include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/common/Encoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/tests/TestUtils.h"
@@ -339,6 +340,30 @@ TEST_F(DeltaBlockEncodingTest, encodeUsesConfiguredPrefixSize) {
           input.size());
     }
   }
+}
+
+TEST_F(DeltaBlockEncodingTest, rejectsTruncatedData) {
+  const auto values = toVector<uint32_t>({0, 3, 6, 9, 12});
+  const auto encoded =
+      nimble::test::Encoder<nimble::DeltaBlockEncoding<uint32_t>>::encode(
+          *buffer_,
+          values,
+          nimble::CompressionType::Uncompressed,
+          {.deltaBlockSize = 3});
+  // Keeps the prefix, the block size, the block count and the two one-byte
+  // block bases, and drops the bit widths.
+  const auto bitWidthsIndex = nimble::EncodingPrefix::serializedSize(
+                                  static_cast<uint32_t>(values.size()),
+                                  /*useVarint=*/false) +
+      4;
+  const std::vector<char> truncated{
+      encoded.begin(), encoded.begin() + bitWidthsIndex};
+  NIMBLE_ASSERT_FILE_THROW(
+      nimble::DeltaBlockEncoding<uint32_t>(
+          *pool_,
+          std::string_view{truncated.data(), truncated.size()},
+          /*stringBufferFactory=*/nullptr),
+      "Truncated DeltaBlock bit widths.");
 }
 
 TEST_F(DeltaBlockEncodingTest, encodeRejectsUnsortedValues) {

@@ -17,7 +17,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <numeric>
 #include <span>
 #include <utility>
 #include <vector>
@@ -576,9 +575,11 @@ class FusedDictionaryIndicesHook : public velox::ValueHook {
 
   // Filter-only process() and processNull() add output rows without advancing
   // numValues(). Sync before anything that reads it, such as processBulk().
+  // numRows() is the recorded output rows, which is 0 without a row filter
+  // (e.g., AlwaysTrue).
   void syncFilterOnlyNumValues() {
     if constexpr (DictionaryVisitor::kFilterOnly) {
-      visitor_.reader().setNumValues(visitor_.reader().outputRows().size());
+      visitor_.reader().setNumValues(visitor_.reader().numRows());
     }
   }
 
@@ -896,20 +897,33 @@ std::string_view DictionaryEncoding<T>::encode(
   // in ascending physical order. Only integers are sorted: a floating-point
   // alphabet would sort by bit pattern rather than by value.
   if constexpr (isIntegralType<T>() && !std::is_same_v<T, bool>) {
-    if (options.sortDictionaryAlphabet && alphabetCount > 1) {
-      ScopedVector<uint32_t> order{alphabetCount, pool, options.bufferPool};
-      std::iota(order.begin(), order.end(), 0);
-      std::sort(order.begin(), order.end(), [&](uint32_t lhs, uint32_t rhs) {
-        return alphabet[lhs] < alphabet[rhs];
-      });
-      ScopedVector<uint32_t> rank{alphabetCount, pool, options.bufferPool};
-      ScopedVector<physicalType> sorted{
+    // An alphabet in first-occurrence order is often sorted already, such as
+    // one of timestamps, and then keeps its indices.
+    if (options.sortDictionaryAlphabet && alphabetCount > 1 &&
+        !std::is_sorted(alphabet.begin(), alphabet.end())) {
+      // Sorts each value together with its index from before the sort. rank
+      // then maps each index to the sorted position of its value. Values are
+      // distinct, so no two compare equal and the order is deterministic.
+      struct IndexedValue {
+        physicalType value;
+        uint32_t index;
+      };
+      ScopedVector<IndexedValue> indexedValues{
           alphabetCount, pool, options.bufferPool};
       for (uint32_t i = 0; i < alphabetCount; ++i) {
-        rank[order[i]] = i;
-        sorted[i] = alphabet[order[i]];
+        indexedValues[i] = {.value = alphabet[i], .index = i};
       }
-      std::copy(sorted.begin(), sorted.end(), alphabet.begin());
+      std::sort(
+          indexedValues.begin(),
+          indexedValues.end(),
+          [](const IndexedValue& lhs, const IndexedValue& rhs) {
+            return lhs.value < rhs.value;
+          });
+      ScopedVector<uint32_t> rank{alphabetCount, pool, options.bufferPool};
+      for (uint32_t i = 0; i < alphabetCount; ++i) {
+        alphabet[i] = indexedValues[i].value;
+        rank[indexedValues[i].index] = i;
+      }
       for (auto& index : indices) {
         index = rank[index];
       }

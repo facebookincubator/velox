@@ -359,6 +359,42 @@ TEST_F(FixedPointPlanNodesTest, validation) {
 // These are the ways a caller can hand over something that is not that, each
 // of which would otherwise wire exchanges to peers that do not match, or run a
 // fragment on workers that hold the wrong part of the state.
+TEST_F(FixedPointPlanNodesTest, observeInBody) {
+  AggregationNode::Aggregate count;
+  count.call = std::make_shared<CallTypedExpr>(
+      BIGINT(),
+      std::vector<TypedExprPtr>{
+          std::make_shared<FieldAccessTypedExpr>(BIGINT(), "x")},
+      "count");
+  count.rawInputTypes = {BIGINT()};
+  const auto observe = std::make_shared<ObserveNode>(
+      "observe",
+      std::vector<std::string>{"rows"},
+      std::vector<AggregationNode::Aggregate>{count},
+      schema_,
+      stateSource());
+
+  VELOX_ASSERT_USER_THROW(
+      std::make_shared<FixedPointNode>(
+          "fp",
+          std::vector<StateDeclarationPtr>{declaration()},
+          std::vector<PlanNodePtr>{observe},
+          ConvergenceConfig::withMaxIterations(3),
+          "n"),
+      "FixedPointNode: an ObserveNode in the body is not supported: observe");
+
+  VELOX_ASSERT_USER_THROW(
+      std::make_shared<FixedPointNode>(
+          "fp",
+          std::vector<StateDeclarationPtr>{
+              std::make_shared<VectorStateDeclaration>(
+                  "n", schema_, observe, /*append=*/true)},
+          std::vector<PlanNodePtr>{stateSource()},
+          ConvergenceConfig::withMaxIterations(3),
+          "n"),
+      "FixedPointNode: an ObserveNode in the initial plan for state n is not supported: observe");
+}
+
 TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
   auto schema = schema_;
   auto verdict = [&](const std::string& id, const PlanNodePtr& source) {

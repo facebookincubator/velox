@@ -13,19 +13,16 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
 #pragma once
 
-#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
-#include "velox/exec/tests/utils/Ports.h"
+#include <string_view>
 
-namespace facebook::velox::exec::test {
+/// Error codes for Spark error conditions, as defined in Spark's
+/// common/utils/src/main/resources/error/error-conditions.json. Each code is
+/// "SPARK:<condition>". The "SPARK:" prefix tells them apart from the error
+/// codes of other engines. See SparkErrors.h for how to use and add them.
+namespace facebook::velox::functions::sparksql::spark_error_code {
 
-/// Legacy API. Prefer Ports::findFreePort(). Removed once Prestissimo
-/// migrates.
-inline int getFreePort() {
-  return Ports::findFreePort();
-}
+inline constexpr std::string_view kDivideByZero = "SPARK:DIVIDE_BY_ZERO";
 
-} // namespace facebook::velox::exec::test
-#endif // VELOX_ENABLE_BACKWARD_COMPATIBILITY
+} // namespace facebook::velox::functions::sparksql::spark_error_code

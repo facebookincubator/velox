@@ -15,6 +15,7 @@
  */
 
 #include "SortBuffer.h"
+#include "velox/common/base/RuntimeMetrics.h"
 #include "velox/exec/MemoryReclaimer.h"
 #include "velox/exec/Spiller.h"
 
@@ -115,6 +116,37 @@ void SortBuffer::addInput(const VectorPtr& input) {
   numInputRows_ += allRows.size();
 }
 
+namespace {
+// Returns true if 'rows' are in the order of 'compareFlags'. Ties may be in any
+// order.
+bool isSorted(
+    const RowContainer& data,
+    const std::vector<CompareFlags>& compareFlags,
+    std::span<char* const> rows) {
+  // Compares rows spread across 'rows' before comparing every neighbor, so
+  // that most input that is not in order is rejected after a few comparisons.
+  // Any small number works. 10 costs 9 comparisons, which is little next to a
+  // sort or a full scan.
+  constexpr size_t kNumSamples{10};
+  if (rows.size() > kNumSamples) {
+    for (size_t i = 1; i < kNumSamples; ++i) {
+      if (data.compareRows(
+              rows[rows.size() * (i - 1) / kNumSamples],
+              rows[rows.size() * i / kNumSamples],
+              compareFlags) > 0) {
+        return false;
+      }
+    }
+  }
+  for (size_t i = 1; i < rows.size(); ++i) {
+    if (data.compareRows(rows[i - 1], rows[i], compareFlags) > 0) {
+      return false;
+    }
+  }
+  return true;
+}
+} // namespace
+
 void SortBuffer::noMoreInput() {
   velox::common::testutil::TestValue::adjust(
       "facebook::velox::exec::SortBuffer::noMoreInput", this);
@@ -139,9 +171,20 @@ void SortBuffer::noMoreInput() {
     // TODO: Reuse 'RowContainer::rowPointers_'.
     sortedRows_.resize(numInputRows_);
     RowContainerIterator iter;
+    // Rows are listed in input order, since none were erased.
     data_->listRows(&iter, std::span(sortedRows_.data(), numInputRows_));
-    PrefixSort::sort(
-        data_.get(), sortCompareFlags_, prefixSortConfig_, pool_, sortedRows_);
+    if (isSorted(*data_, sortCompareFlags_, sortedRows_)) {
+      addThreadLocalRuntimeStat(
+          kNumPresortedRows,
+          RuntimeCounter(numInputRows_, RuntimeCounter::Unit::kNone));
+    } else {
+      PrefixSort::sort(
+          data_.get(),
+          sortCompareFlags_,
+          prefixSortConfig_,
+          pool_,
+          sortedRows_);
+    }
   } else {
     // Spill the remaining in-memory state to disk if spilling has been
     // triggered on this sort buffer. This is to simplify query OOM prevention

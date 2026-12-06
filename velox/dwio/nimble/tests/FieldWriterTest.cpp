@@ -301,14 +301,14 @@ TEST_F(FieldWriterTest, writesStringKeysInGroupOrder) {
   ASSERT_NE(configuredHybridMap, nullptr);
   EXPECT_EQ(
       configuredHybridMap->groups()[0].groupKeys,
-      (std::vector<std::string>{"a", "b"}));
+      (std::vector<std::string>{"b", "a"}));
   writer->write(map, OrderedRanges::of(0, map->size()));
 
   const auto schema = SchemaReader::getSchema(
       context.schemaBuilder().schemaNodes(), pool_.get());
   const auto& hybridMap = schema->asHybridFlatMap();
   EXPECT_EQ(
-      hybridMap.groupAt(0).groupKeys, (std::vector<std::string>{"a", "b"}));
+      hybridMap.groupAt(0).groupKeys, (std::vector<std::string>{"b", "a"}));
 
   EXPECT_EQ(
       hybridMap.defaultGroup().groupKeys, (std::vector<std::string>{"x"}));

@@ -15,6 +15,7 @@
  */
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
 #include <gtest/gtest.h>
+#include "velox/common/Casts.h"
 #include "velox/dwio/nimble/common/Buffer.h"
 
 #include <fmt/format.h>
@@ -27,7 +28,6 @@
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/encodings/tests/EncodingLayoutTestHelper.h"
-#include "velox/dwio/nimble/encodings/tests/SharedDictionaryEncodingTestUtils.h"
 #include "velox/dwio/nimble/tools/EncodingUtilities.h"
 
 #include <optional>
@@ -569,7 +569,16 @@ TEST(EncodingLayoutTests, sharedDictionary) {
   auto defaultPool = velox::memory::deprecatedAddDefaultLeafMemoryPool();
   nimble::Buffer buffer{*defaultPool};
   const std::vector<uint32_t> indices{0, 1, 0, 2, 1, 2};
-  const auto encoded = nimble::test::encodeSharedDictionary(buffer, indices);
+  // Every row is in the dictionary, so the encoding stores none of the values.
+  const std::vector<int32_t> values(indices.size());
+  const nimble::ManualEncodingSelectionPolicyFactory factory{
+      {{nimble::EncodingType::FixedBitWidth, 1.0}}, std::nullopt};
+  const auto encoded = nimble::SharedDictionaryEncoding<int32_t>::encode(
+      velox::checkedPointerCast<nimble::EncodingSelectionPolicy<int32_t>>(
+          factory.createPolicy(nimble::DataType::Int32)),
+      nimble::SharedDictionaryEncodingInput{.indices = indices},
+      values,
+      buffer);
 
   verifyEncodingLayout(
       expected,

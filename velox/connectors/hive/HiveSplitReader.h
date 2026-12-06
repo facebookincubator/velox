@@ -77,7 +77,9 @@ class HiveSplitReader : public connector::FileSplitReader {
       VectorPtr& output,
       const std::vector<BaseVector::CopyRange>& ranges);
 
-  void validateSynthesizedColumnFilters() const;
+  // Returns false when an array info column fails a null filter. Validates
+  // coordinator pruning for scalar info columns.
+  bool validateSynthesizedColumnFilters() const;
 
   const std::shared_ptr<const HiveConnectorSplit> hiveSplit_;
 

@@ -18,6 +18,7 @@
 #include <folly/hash/Hash.h>
 
 #include "velox/common/Casts.h"
+#include "velox/common/base/ClassName.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/core/ITypedExpr.h"
 #include "velox/vector/BaseVector.h"
@@ -26,12 +27,10 @@ namespace facebook::velox::core {
 
 class InputTypedExpr : public ITypedExpr {
  public:
+  VELOX_DEFINE_CLASS_NAME(InputTypedExpr)
+
   explicit InputTypedExpr(TypePtr type)
       : ITypedExpr{ExprKind::kInput, std::move(type)} {}
-
-  bool operator==(const ITypedExpr& other) const final {
-    return other.isInputKind();
-  }
 
   std::string toString() const override {
     return "ROW";
@@ -39,7 +38,7 @@ class InputTypedExpr : public ITypedExpr {
 
   size_t localHash() const override {
     static const size_t kBaseHash =
-        folly::hasher<std::string_view>()("InputTypedExpr");
+        folly::hasher<std::string_view>()(getClassName());
     return kBaseHash;
   }
 
@@ -53,11 +52,18 @@ class InputTypedExpr : public ITypedExpr {
       const ITypedExprVisitor& visitor,
       ITypedExprVisitorContext& context) const override;
 
-  folly::dynamic serialize() const override;
-
-  static TypedExprPtr create(const folly::dynamic& obj, void* context);
+  static TypedExprPtr create(
+      const folly::dynamic& obj,
+      DeserializeContext& ctx);
 
  private:
+  bool equals(const ITypedExpr& other, EqualityContext& /*ctx*/)
+      const override {
+    return other.isInputKind();
+  }
+
+  folly::dynamic serializeNode(SerializeContext& ctx) const override;
+
   TypedExprPtr withInputsImpl(
       std::vector<TypedExprPtr> /*inputs*/) const override {
     return std::make_shared<InputTypedExpr>(*this);
@@ -66,6 +72,8 @@ class InputTypedExpr : public ITypedExpr {
 
 class ConstantTypedExpr : public ITypedExpr {
  public:
+  VELOX_DEFINE_CLASS_NAME(ConstantTypedExpr)
+
   // Creates constant expression. For complex types, only
   // Variant::null() value is supported.
   ConstantTypedExpr(TypePtr type, Variant value)
@@ -146,24 +154,18 @@ class ConstantTypedExpr : public ITypedExpr {
       const ITypedExprVisitor& visitor,
       ITypedExprVisitorContext& context) const override;
 
-  bool equals(const ITypedExpr& other) const;
-
-  bool operator==(const ITypedExpr& other) const final {
-    return this->equals(other);
-  }
-
-  bool operator==(const ConstantTypedExpr& other) const {
-    return this->equals(other);
-  }
-
-  folly::dynamic serialize() const override;
-
-  static TypedExprPtr create(const folly::dynamic& obj, void* context);
+  static TypedExprPtr create(
+      const folly::dynamic& obj,
+      DeserializeContext& ctx);
 
   /// Returns a NULL constant expression of given type.
   static TypedExprPtr makeNull(const TypePtr& type);
 
  private:
+  bool equals(const ITypedExpr& other, EqualityContext& ctx) const override;
+
+  folly::dynamic serializeNode(SerializeContext& ctx) const override;
+
   TypedExprPtr withInputsImpl(
       std::vector<TypedExprPtr> /*inputs*/) const override {
     return std::make_shared<ConstantTypedExpr>(*this);
@@ -206,6 +208,8 @@ using ConstantTypedExprPtr = std::shared_ptr<const ConstantTypedExpr>;
 /// received while evaluating the input.
 class CallTypedExpr : public ITypedExpr {
  public:
+  VELOX_DEFINE_CLASS_NAME(CallTypedExpr)
+
   /// @param type Return type.
   /// @param inputs List of input expressions. May be empty.
   /// @param name Name of the function or special form.
@@ -244,7 +248,7 @@ class CallTypedExpr : public ITypedExpr {
 
   size_t localHash() const override {
     static const size_t kBaseHash =
-        folly::hasher<std::string_view>()("CallTypedExpr");
+        folly::hasher<std::string_view>()(getClassName());
     return bits::hashMix(kBaseHash, folly::hasher<std::string_view>()(name_));
   }
 
@@ -252,34 +256,27 @@ class CallTypedExpr : public ITypedExpr {
       const ITypedExprVisitor& visitor,
       ITypedExprVisitorContext& context) const override;
 
-  bool operator==(const ITypedExpr& other) const override {
+  static TypedExprPtr create(
+      const folly::dynamic& obj,
+      DeserializeContext& ctx);
+
+ private:
+  bool equals(const ITypedExpr& other, EqualityContext& ctx) const override {
     const auto* casted = dynamic_cast<const CallTypedExpr*>(&other);
     if (!casted) {
       return false;
     }
-    return operator==(*casted);
-  }
-
-  bool operator==(const CallTypedExpr& other) const {
-    if (other.name() != this->name()) {
+    if (casted->name() != name()) {
       return false;
     }
-    if (*other.type() != *this->type()) {
+    if (*casted->type() != *type()) {
       return false;
     }
-    return std::equal(
-        this->inputs().cbegin(),
-        this->inputs().cend(),
-        other.inputs().cbegin(),
-        other.inputs().cend(),
-        [](const auto& p1, const auto& p2) { return *p1 == *p2; });
+    return equalInputs(*casted, ctx);
   }
 
-  folly::dynamic serialize() const override;
+  folly::dynamic serializeNode(SerializeContext& ctx) const override;
 
-  static TypedExprPtr create(const folly::dynamic& obj, void* context);
-
- private:
   TypedExprPtr withInputsImpl(std::vector<TypedExprPtr> inputs) const override {
     return std::make_shared<CallTypedExpr>(type(), std::move(inputs), name_);
   }
@@ -292,6 +289,8 @@ using CallTypedExprPtr = std::shared_ptr<const CallTypedExpr>;
 /// Represents a leaf in an expression tree specifying input column by name.
 class FieldAccessTypedExpr : public ITypedExpr {
  public:
+  VELOX_DEFINE_CLASS_NAME(FieldAccessTypedExpr)
+
   /// Used as a leaf in an expression tree specifying input column by name.
   FieldAccessTypedExpr(TypePtr type, std::string name)
       : ITypedExpr{ExprKind::kFieldAccess, std::move(type)},
@@ -320,7 +319,7 @@ class FieldAccessTypedExpr : public ITypedExpr {
 
   size_t localHash() const override {
     static const size_t kBaseHash =
-        folly::hasher<std::string_view>()("FieldAccessTypedExpr");
+        folly::hasher<std::string_view>()(getClassName());
     return bits::hashMix(kBaseHash, folly::hasher<std::string_view>()(name_));
   }
 
@@ -328,39 +327,32 @@ class FieldAccessTypedExpr : public ITypedExpr {
       const ITypedExprVisitor& visitor,
       ITypedExprVisitorContext& context) const override;
 
-  bool operator==(const ITypedExpr& other) const final {
-    const auto* casted = dynamic_cast<const FieldAccessTypedExpr*>(&other);
-    if (!casted) {
-      return false;
-    }
-    return operator==(*casted);
-  }
-
-  bool operator==(const FieldAccessTypedExpr& other) const {
-    if (other.name_ != this->name_) {
-      return false;
-    }
-    if (*other.type() != *this->type()) {
-      return false;
-    }
-    return std::equal(
-        this->inputs().cbegin(),
-        this->inputs().cend(),
-        other.inputs().cbegin(),
-        other.inputs().cend(),
-        [](const auto& p1, const auto& p2) { return *p1 == *p2; });
-  }
-
   /// Is this FieldAccess accessing an input column or a field in a struct.
   bool isInputColumn() const {
     return isInputColumn_;
   }
 
-  folly::dynamic serialize() const override;
-
-  static TypedExprPtr create(const folly::dynamic& obj, void* context);
+  static TypedExprPtr create(
+      const folly::dynamic& obj,
+      DeserializeContext& ctx);
 
  private:
+  bool equals(const ITypedExpr& other, EqualityContext& ctx) const override {
+    const auto* casted = dynamic_cast<const FieldAccessTypedExpr*>(&other);
+    if (!casted) {
+      return false;
+    }
+    if (casted->name_ != name_) {
+      return false;
+    }
+    if (*casted->type() != *type()) {
+      return false;
+    }
+    return equalInputs(*casted, ctx);
+  }
+
+  folly::dynamic serializeNode(SerializeContext& ctx) const override;
+
   TypedExprPtr withInputsImpl(std::vector<TypedExprPtr> inputs) const override;
 
   const std::string name_;
@@ -373,6 +365,8 @@ using FieldAccessTypedExprPtr = std::shared_ptr<const FieldAccessTypedExpr>;
 /// by name.
 class DereferenceTypedExpr : public ITypedExpr {
  public:
+  VELOX_DEFINE_CLASS_NAME(DereferenceTypedExpr)
+
   DereferenceTypedExpr(TypePtr type, TypedExprPtr input, uint32_t index)
       : ITypedExpr{ExprKind::kDereference, std::move(type), {std::move(input)}},
         index_(index) {
@@ -416,7 +410,7 @@ class DereferenceTypedExpr : public ITypedExpr {
 
   size_t localHash() const override {
     static const size_t kBaseHash =
-        folly::hasher<std::string_view>()("DereferenceTypedExpr");
+        folly::hasher<std::string_view>()(getClassName());
     return bits::hashMix(kBaseHash, index_);
   }
 
@@ -424,31 +418,24 @@ class DereferenceTypedExpr : public ITypedExpr {
       const ITypedExprVisitor& visitor,
       ITypedExprVisitorContext& context) const override;
 
-  bool operator==(const ITypedExpr& other) const final {
+  static TypedExprPtr create(
+      const folly::dynamic& obj,
+      DeserializeContext& ctx);
+
+ private:
+  bool equals(const ITypedExpr& other, EqualityContext& ctx) const override {
     const auto* casted = dynamic_cast<const DereferenceTypedExpr*>(&other);
     if (!casted) {
       return false;
     }
-    return operator==(*casted);
-  }
-
-  bool operator==(const DereferenceTypedExpr& other) const {
-    if (other.index_ != this->index_) {
+    if (casted->index_ != index_) {
       return false;
     }
-    return std::equal(
-        this->inputs().cbegin(),
-        this->inputs().cend(),
-        other.inputs().cbegin(),
-        other.inputs().cend(),
-        [](const auto& p1, const auto& p2) { return *p1 == *p2; });
+    return equalInputs(*casted, ctx);
   }
 
-  folly::dynamic serialize() const override;
+  folly::dynamic serializeNode(SerializeContext& ctx) const override;
 
-  static TypedExprPtr create(const folly::dynamic& obj, void* context);
-
- private:
   TypedExprPtr withInputsImpl(std::vector<TypedExprPtr> inputs) const override {
     return std::make_shared<DereferenceTypedExpr>(
         type(), std::move(inputs[0]), index_);
@@ -462,6 +449,8 @@ using DereferenceTypedExprPtr = std::shared_ptr<const DereferenceTypedExpr>;
 /// Evaluates a list of expressions to produce a row.
 class ConcatTypedExpr : public ITypedExpr {
  public:
+  VELOX_DEFINE_CLASS_NAME(ConcatTypedExpr)
+
   ConcatTypedExpr(
       const std::vector<std::string>& names,
       const std::vector<TypedExprPtr>& inputs);
@@ -480,7 +469,7 @@ class ConcatTypedExpr : public ITypedExpr {
 
   size_t localHash() const override {
     static const size_t kBaseHash =
-        folly::hasher<std::string_view>()("ConcatTypedExpr");
+        folly::hasher<std::string_view>()(getClassName());
     return kBaseHash;
   }
 
@@ -488,31 +477,24 @@ class ConcatTypedExpr : public ITypedExpr {
       const ITypedExprVisitor& visitor,
       ITypedExprVisitorContext& context) const override;
 
-  bool operator==(const ITypedExpr& other) const override {
+  static TypedExprPtr create(
+      const folly::dynamic& obj,
+      DeserializeContext& ctx);
+
+ private:
+  bool equals(const ITypedExpr& other, EqualityContext& ctx) const override {
     const auto* casted = dynamic_cast<const ConcatTypedExpr*>(&other);
     if (!casted) {
       return false;
     }
-    return operator==(*casted);
-  }
-
-  bool operator==(const ConcatTypedExpr& other) const {
-    if (*other.type() != *this->type()) {
+    if (*casted->type() != *type()) {
       return false;
     }
-    return std::equal(
-        this->inputs().cbegin(),
-        this->inputs().cend(),
-        other.inputs().cbegin(),
-        other.inputs().cend(),
-        [](const auto& p1, const auto& p2) { return *p1 == *p2; });
+    return equalInputs(*casted, ctx);
   }
 
-  folly::dynamic serialize() const override;
+  folly::dynamic serializeNode(SerializeContext& ctx) const override;
 
-  static TypedExprPtr create(const folly::dynamic& obj, void* context);
-
- private:
   TypedExprPtr withInputsImpl(std::vector<TypedExprPtr> inputs) const override {
     return std::make_shared<ConcatTypedExpr>(
         type()->asRow().names(), std::move(inputs));
@@ -523,6 +505,8 @@ using ConcatTypedExprPtr = std::shared_ptr<const ConcatTypedExpr>;
 
 class LambdaTypedExpr : public ITypedExpr {
  public:
+  VELOX_DEFINE_CLASS_NAME(LambdaTypedExpr)
+
   LambdaTypedExpr(RowTypePtr signature, TypedExprPtr body)
       : ITypedExpr(
             ExprKind::kLambda,
@@ -556,7 +540,7 @@ class LambdaTypedExpr : public ITypedExpr {
 
   size_t localHash() const override {
     static const size_t kBaseHash =
-        folly::hasher<std::string_view>()("LambdaTypedExpr");
+        folly::hasher<std::string_view>()(getClassName());
     return bits::hashMix(kBaseHash, body_->hash());
   }
 
@@ -564,26 +548,25 @@ class LambdaTypedExpr : public ITypedExpr {
       const ITypedExprVisitor& visitor,
       ITypedExprVisitorContext& context) const override;
 
-  bool operator==(const ITypedExpr& other) const override {
+  static TypedExprPtr create(
+      const folly::dynamic& obj,
+      DeserializeContext& ctx);
+
+ private:
+  bool equals(const ITypedExpr& other, EqualityContext& ctx) const override {
     const auto* casted = dynamic_cast<const LambdaTypedExpr*>(&other);
     if (!casted) {
       return false;
     }
-    return operator==(*casted);
-  }
-
-  bool operator==(const LambdaTypedExpr& other) const {
-    if (*type() != *other.type()) {
+    if (*type() != *casted->type()) {
       return false;
     }
-    return *signature_ == *other.signature_ && *body_ == *other.body_;
+    return *signature_ == *casted->signature_ &&
+        equal(body_, casted->body_, ctx);
   }
 
-  folly::dynamic serialize() const override;
+  folly::dynamic serializeNode(SerializeContext& ctx) const override;
 
-  static TypedExprPtr create(const folly::dynamic& obj, void* context);
-
- private:
   TypedExprPtr withInputsImpl(
       std::vector<TypedExprPtr> /*inputs*/) const override {
     // The body is not an input, so a lambda has no inputs to replace.
@@ -599,6 +582,8 @@ using LambdaTypedExprPtr = std::shared_ptr<const LambdaTypedExpr>;
 /// Converts input values to specified type.
 class CastTypedExpr : public ITypedExpr {
  public:
+  VELOX_DEFINE_CLASS_NAME(CastTypedExpr)
+
   /// @param type Type to convert to. This is the return type of the CAST
   /// expression.
   /// @param input Single input. The type of input is referred to as from-type
@@ -630,7 +615,7 @@ class CastTypedExpr : public ITypedExpr {
 
   size_t localHash() const override {
     static const size_t kBaseHash =
-        folly::hasher<std::string_view>()("CastTypedExpr");
+        folly::hasher<std::string_view>()(getClassName());
     return bits::hashMix(kBaseHash, std::hash<bool>()(isTryCast_));
   }
 
@@ -638,29 +623,26 @@ class CastTypedExpr : public ITypedExpr {
       const ITypedExprVisitor& visitor,
       ITypedExprVisitorContext& context) const override;
 
-  bool operator==(const ITypedExpr& other) const override {
-    const auto* otherCast = dynamic_cast<const CastTypedExpr*>(&other);
-    if (!otherCast) {
-      return false;
-    }
-    if (inputs().empty()) {
-      return type() == otherCast->type() && otherCast->inputs().empty() &&
-          isTryCast_ == otherCast->isTryCast();
-    }
-    return *type() == *otherCast->type() &&
-        *inputs()[0] == *otherCast->inputs()[0] &&
-        isTryCast_ == otherCast->isTryCast();
-  }
-
   bool isTryCast() const {
     return isTryCast_;
   }
 
-  folly::dynamic serialize() const override;
-
-  static TypedExprPtr create(const folly::dynamic& obj, void* context);
+  static TypedExprPtr create(
+      const folly::dynamic& obj,
+      DeserializeContext& ctx);
 
  private:
+  bool equals(const ITypedExpr& other, EqualityContext& ctx) const override {
+    const auto* otherCast = dynamic_cast<const CastTypedExpr*>(&other);
+    if (!otherCast) {
+      return false;
+    }
+    return *type() == *otherCast->type() &&
+        isTryCast_ == otherCast->isTryCast() && equalInputs(*otherCast, ctx);
+  }
+
+  folly::dynamic serializeNode(SerializeContext& ctx) const override;
+
   TypedExprPtr withInputsImpl(std::vector<TypedExprPtr> inputs) const override {
     return std::make_shared<CastTypedExpr>(
         type(), std::move(inputs), isTryCast_);
@@ -680,6 +662,8 @@ using CastTypedExprPtr = std::shared_ptr<const CastTypedExpr>;
 /// to cast both inputs for comparison only.
 class NullIfTypedExpr : public ITypedExpr {
  public:
+  VELOX_DEFINE_CLASS_NAME(NullIfTypedExpr)
+
   /// @param value The first argument. Its type determines the return type.
   /// @param comparand The second argument to compare against.
   /// @param commonType The common supertype used to cast both inputs for
@@ -709,13 +693,15 @@ class NullIfTypedExpr : public ITypedExpr {
       const ITypedExprVisitor& visitor,
       ITypedExprVisitorContext& context) const override;
 
-  bool operator==(const ITypedExpr& other) const override;
-
-  folly::dynamic serialize() const override;
-
-  static TypedExprPtr create(const folly::dynamic& obj, void* context);
+  static TypedExprPtr create(
+      const folly::dynamic& obj,
+      DeserializeContext& ctx);
 
  private:
+  bool equals(const ITypedExpr& other, EqualityContext& ctx) const override;
+
+  folly::dynamic serializeNode(SerializeContext& ctx) const override;
+
   TypedExprPtr withInputsImpl(std::vector<TypedExprPtr> inputs) const override {
     return std::make_shared<NullIfTypedExpr>(
         std::move(inputs[0]), std::move(inputs[1]), commonType_);

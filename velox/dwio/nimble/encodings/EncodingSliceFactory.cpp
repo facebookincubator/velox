@@ -26,6 +26,7 @@
 #include "velox/dwio/nimble/encodings/ALPRDEncoding.h"
 #include "velox/dwio/nimble/encodings/BlockBitPackingV2Encoding.h"
 #include "velox/dwio/nimble/encodings/ConstantEncoding.h"
+#include "velox/dwio/nimble/encodings/DeltaBlockEncoding.h"
 #include "velox/dwio/nimble/encodings/DictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/EliasFanoEncoding.h"
 #include "velox/dwio/nimble/encodings/FixedBitWidthEncoding.h"
@@ -40,6 +41,7 @@
 #include "velox/dwio/nimble/encodings/SequenceEncoding.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/SimdForBitpackEncoding.h"
+#include "velox/dwio/nimble/encodings/SliceEncoding.h"
 #include "velox/dwio/nimble/encodings/SparseBoolEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/VarintEncoding.h"
@@ -54,19 +56,43 @@
 namespace facebook::nimble {
 namespace {
 
+// Encodes 'values' with the root encoding of 'encodingLayout' and selects the
+// encodings of the child streams. 'values' are a range: a non-empty run of rows
+// of the stream that 'encodingLayout' was captured from. A range still fits the
+// root encoding: a run of a constant, arithmetic or non-decreasing stream is
+// one too. The child streams of a range are computed from its values, so they
+// can break what the child encodings in 'encodingLayout' need. For example, a
+// dictionary alphabet {1, 2, 3, 4, 5} fits Sequence, but the alphabet of a
+// range that holds only 1, 3 and 4 does not. The range also cuts runs of an RLE
+// child, and adds its first row to the restatements of a Delta child.
 template <typename T>
-std::string_view encodeValuesWithLayout(
-    EncodingLayout encodingLayout,
+std::string_view encodeWithRootLayout(
+    const EncodingLayout& encodingLayout,
     std::span<const T> values,
     Buffer& buffer,
     const Encoding::Options& options) {
+  EncodingLayout rootLayout{
+      encodingLayout.encodingType(),
+      encodingLayout.config(),
+      encodingLayout.compressionType(),
+      std::vector<std::optional<const EncodingLayout>>(
+          encodingLayout.childrenCount(), std::nullopt)};
   auto policy = std::make_unique<ReplayedEncodingSelectionPolicy<T>>(
-      std::move(encodingLayout),
+      std::move(rootLayout),
       CompressionOptions{},
+      // Selects the encodings of the child streams, which 'rootLayout' leaves
+      // out, from the default encodings and leaves them uncompressed. The slice
+      // API takes neither read factors nor compression options, and trying
+      // compression on each candidate costs several times the rest of the
+      // slice.
+      // TODO: Take an encoding selection policy factory from the caller, so the
+      // child streams use the read factors and compression options of the
+      // caller.
       [](DataType dataType) -> std::unique_ptr<EncodingSelectionPolicyBase> {
-        NIMBLE_FAIL(
-            "Captured encoding layout is missing nested child for {}.",
-            dataType);
+        return ManualEncodingSelectionPolicyFactory{
+            ManualEncodingSelectionPolicyFactory::defaultEncodingReadFactors(),
+            /*compressionOptions=*/std::nullopt}
+            .createPolicy(dataType);
       });
   return EncodingFactory::encode<T>(std::move(policy), values, buffer, options);
 }
@@ -90,7 +116,7 @@ std::string_view sliceByMaterializing(
   encoding->skip(offset);
   encoding->materialize(length, physicalValues->data());
 
-  return encodeValuesWithLayout<T>(
+  return encodeWithRootLayout<T>(
       EncodingLayoutCapture::capture(encoded, options),
       {reinterpret_cast<const T*>(physicalValues->data()),
        physicalValues->size()},
@@ -115,6 +141,19 @@ std::string_view sliceByMaterializing(
       dataType,
       T,
       sliceByMaterializing<T>(encoded, offset, length, buffer, options));
+}
+
+std::string_view sliceDeltaBlock(
+    std::string_view encoded,
+    DataType dataType,
+    uint32_t offset,
+    uint32_t length,
+    Buffer& buffer,
+    const Encoding::Options& options) {
+  NIMBLE_RETURN_BY_INTEGER_DATA_TYPE(
+      dataType,
+      T,
+      DeltaBlockEncoding<T>::slice(encoded, offset, length, buffer, options));
 }
 
 std::string_view sliceNullable(
@@ -142,6 +181,19 @@ std::string_view sliceMainlyConstant(
       T,
       MainlyConstantEncoding<T>::slice(
           encoded, offset, length, buffer, options));
+}
+
+std::string_view sliceSlice(
+    std::string_view encoded,
+    DataType dataType,
+    uint32_t offset,
+    uint32_t length,
+    Buffer& buffer,
+    const Encoding::Options& options) {
+  NIMBLE_RETURN_BY_DATA_TYPE(
+      dataType,
+      T,
+      SliceEncoding<T>::slice(encoded, offset, length, buffer, options));
 }
 
 std::string_view sliceTrivial(
@@ -492,6 +544,9 @@ std::string_view EncodingSliceFactory::slice(
           encoded, dataType, offset, length, buffer, options);
     case EncodingType::Varint:
       return sliceVarint(encoded, dataType, offset, length, buffer, options);
+    case EncodingType::DeltaBlock:
+      return sliceDeltaBlock(
+          encoded, dataType, offset, length, buffer, options);
     case EncodingType::EliasFano:
       return sliceEliasFano(encoded, dataType, offset, length, buffer, options);
     case EncodingType::PartitionedEliasFano:
@@ -522,6 +577,8 @@ std::string_view EncodingSliceFactory::slice(
     case EncodingType::MainlyConstant:
       return sliceMainlyConstant(
           encoded, dataType, offset, length, buffer, options);
+    case EncodingType::Slice:
+      return sliceSlice(encoded, dataType, offset, length, buffer, options);
     default:
       return sliceByMaterializing(
           encoded, encodingType, dataType, offset, length, buffer, options);

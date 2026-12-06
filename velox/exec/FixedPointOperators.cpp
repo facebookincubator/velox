@@ -17,6 +17,7 @@
 
 #include "velox/core/FixedPointPlanNodes.h"
 #include "velox/exec/FixedPointLoop.h"
+#include "velox/exec/FixedPointStatNames.h"
 #include "velox/exec/HashTable.h"
 #include "velox/exec/Operator.h"
 #include "velox/exec/OperatorType.h"
