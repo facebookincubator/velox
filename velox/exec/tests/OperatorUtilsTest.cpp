@@ -746,6 +746,22 @@ TEST_F(OperatorUtilsTest, projectDuplicateChildren) {
   }
 }
 
+TEST_F(OperatorUtilsTest, connectorQueryConfig) {
+  const auto& queryCtx = task_->queryCtx();
+  queryCtx->testingOverrideConfigUnsafe(
+      {{core::QueryConfig::kLegacyCast, "true"}});
+  queryCtx->setConnectorSessionOverridesUnsafe(
+      "test", {{core::QueryConfig::kLegacyCast, "false"}});
+  OperatorCtx operatorCtx(driverCtx_.get(), "0", 0, "TestOperator");
+  const auto connectorCtx =
+      operatorCtx.createConnectorQueryCtx("test", "0", queryCtx->pool());
+
+  ASSERT_EQ(connectorCtx->queryConfig(), &queryCtx->queryConfig());
+  EXPECT_TRUE(connectorCtx->queryConfig()->isLegacyCast());
+  EXPECT_FALSE(connectorCtx->sessionProperties()->get<bool>(
+      core::QueryConfig::kLegacyCast, true));
+}
+
 TEST_F(OperatorUtilsTest, reclaimableSectionGuard) {
   RowTypePtr rowType = ROW({"c0"}, {INTEGER()});
 

@@ -20,6 +20,7 @@
 #include "velox/experimental/cudf/expression/SparkFunctions.h"
 #include "velox/experimental/cudf/expression/sparksql/DateAddFunction.h"
 #include "velox/experimental/cudf/expression/sparksql/HashFunction.h"
+#include "velox/experimental/cudf/expression/sparksql/LegacyCastFunction.h"
 #include "velox/experimental/cudf/expression/sparksql/SubStringFunction.h"
 
 #include "velox/expression/FunctionSignature.h"
@@ -63,6 +64,32 @@ void registerSparkFunctions(const std::string& prefix) {
   // CastFunction's cast from VARCHAR and cast from TIMESTAMP to VARCHAR follow
   // Presto's rules, not Spark's.
   setPrestoCastEnabled(false);
+
+  registerCudfFunction(
+      prefix + "spark_legacy_cast",
+      [](const std::string&,
+         const core::TypedExprPtr& expr,
+         memory::MemoryPool*,
+         const core::QueryConfig& config) {
+        return std::make_shared<sparksql::LegacyCastFunction>(expr, config);
+      },
+      {},
+      /*overwrite=*/true,
+      [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
+        return sparksql::LegacyCastFunction::canEvaluate(expr);
+      });
+
+  for (const auto& [name, op] :
+       std::vector<std::pair<std::string, cudf::binary_operator>>{
+           {"decimal_equalto", cudf::binary_operator::EQUAL},
+           {"decimal_notequalto", cudf::binary_operator::NOT_EQUAL},
+           {"decimal_lessthan", cudf::binary_operator::LESS},
+           {"decimal_lessthanorequal", cudf::binary_operator::LESS_EQUAL},
+           {"decimal_greaterthan", cudf::binary_operator::GREATER},
+           {"decimal_greaterthanorequal",
+            cudf::binary_operator::GREATER_EQUAL}}) {
+    registerDecimalComparisonFunction(prefix + name, op);
+  }
 
   const std::vector<exec::FunctionSignaturePtr> subStringSignatures{
       FunctionSignatureBuilder()

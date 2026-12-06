@@ -589,6 +589,11 @@ class ConnectorQueryCtx {
       return *this;
     }
 
+    Builder& queryConfig(const core::QueryConfig* queryConfig) {
+      queryConfig_ = queryConfig;
+      return *this;
+    }
+
     Builder& spillConfig(const common::SpillConfig* spillConfig) {
       spillConfig_ = spillConfig;
       return *this;
@@ -667,6 +672,7 @@ class ConnectorQueryCtx {
     memory::MemoryPool* operatorPool_{nullptr};
     memory::MemoryPool* connectorPool_{nullptr};
     const config::ConfigBase* sessionProperties_{nullptr};
+    const core::QueryConfig* queryConfig_{nullptr};
     const common::SpillConfig* spillConfig_{nullptr};
     common::PrefixSortConfig prefixSortConfig_;
     std::unique_ptr<core::ExpressionEvaluator> expressionEvaluator_;
@@ -702,7 +708,8 @@ class ConnectorQueryCtx {
       bool adjustTimestampToTimezone = false,
       folly::CancellationToken cancellationToken = {},
       std::shared_ptr<filesystems::TokenProvider> tokenProvider = {},
-      std::unordered_map<std::string, memory::MemoryPool*> customPools = {});
+      std::unordered_map<std::string, memory::MemoryPool*> customPools = {},
+      const core::QueryConfig* queryConfig = nullptr);
 
   /// Returns the associated operator's memory pool which is a leaf kind of
   /// memory pool, used for direct memory allocation use.
@@ -719,6 +726,12 @@ class ConnectorQueryCtx {
 
   const config::ConfigBase* sessionProperties() const {
     return sessionProperties_;
+  }
+
+  /// Query-wide settings, distinct from connector-specific session properties.
+  /// Returns nullptr when not supplied. Borrowed; must outlive this context.
+  const core::QueryConfig* queryConfig() const {
+    return queryConfig_;
   }
 
   const common::SpillConfig* spillConfig() const {
@@ -814,6 +827,7 @@ class ConnectorQueryCtx {
   memory::MemoryPool* const operatorPool_;
   memory::MemoryPool* const connectorPool_;
   const config::ConfigBase* const sessionProperties_;
+  const core::QueryConfig* const queryConfig_;
   const common::SpillConfig* const spillConfig_;
   const common::PrefixSortConfig prefixSortConfig_;
   const std::unique_ptr<core::ExpressionEvaluator> expressionEvaluator_;

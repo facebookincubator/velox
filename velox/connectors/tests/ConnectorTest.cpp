@@ -148,6 +148,7 @@ TEST(ConnectorTest, positionalQueryCtxConstructorRemainsPublic) {
       "UTC");
 
   EXPECT_EQ(context.sessionProperties(), &sessionProperties);
+  EXPECT_EQ(context.queryConfig(), nullptr);
   EXPECT_EQ(context.scanId(), "task.scan");
   EXPECT_EQ(context.driverId(), 3);
   EXPECT_EQ(context.customMemoryPool("gpu"), nullptr);
@@ -173,6 +174,7 @@ TEST(ConnectorTest, builderPreservesConfiguredFields) {
                                .operatorPool(operatorPool.get())
                                .connectorPool(connectorPool.get())
                                .sessionProperties(&sessionProperties)
+                               .queryConfig(&queryCtx->queryConfig())
                                .spillConfig(&spillConfig)
                                .prefixSortConfig(prefixSortConfig)
                                .expressionEvaluator(std::move(evaluator))
@@ -190,6 +192,7 @@ TEST(ConnectorTest, builderPreservesConfiguredFields) {
   EXPECT_EQ(connectorQueryCtx->memoryPool(), operatorPool.get());
   EXPECT_EQ(connectorQueryCtx->connectorMemoryPool(), connectorPool.get());
   EXPECT_EQ(connectorQueryCtx->sessionProperties(), &sessionProperties);
+  EXPECT_EQ(connectorQueryCtx->queryConfig(), &queryCtx->queryConfig());
   EXPECT_EQ(connectorQueryCtx->spillConfig(), &spillConfig);
   EXPECT_EQ(connectorQueryCtx->prefixSortConfig().maxNormalizedKeyBytes, 64);
   EXPECT_EQ(connectorQueryCtx->prefixSortConfig().minNumRows, 16);
@@ -217,6 +220,7 @@ TEST(ConnectorTest, builderRejectsSecondBuild) {
 
   auto context = builder.build();
   EXPECT_NE(context, nullptr);
+  EXPECT_EQ(context->queryConfig(), nullptr);
   EXPECT_THROW(builder.build(), VeloxRuntimeError);
 }
 

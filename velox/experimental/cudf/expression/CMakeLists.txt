@@ -40,6 +40,10 @@ add_library(
   SparkFunctions.cpp
   sparksql/DateAddFunction.cpp
   sparksql/HashFunction.cpp
+  sparksql/LegacyCastFunction.cpp
+  sparksql/LegacyCastFunction.h
+  sparksql/LegacyCastKernel.cu
+  sparksql/LegacyCastKernel.h
   sparksql/SubStringFunction.cpp
   SubfieldFiltersToAst.cpp
 )

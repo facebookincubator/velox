@@ -47,6 +47,56 @@ before configuring.
 
 Velox-cuDF provides several configuration properties to control GPU execution behavior, memory management, and debugging. These configurations are available when compiled with cuDF support and can be set via Velox's configuration system. For a complete list of cuDF-specific configuration properties and their descriptions, see the [Cudf-specific Configuration section](https://velox-lib.io/docs/configs.html#cudf-specific-configuration-experimental) in the Velox configuration documentation.
 
+## Limitations and compatibility
+
+### Spark numeric casts and decimal comparisons
+
+`spark_legacy_cast` supports conversions between Boolean, integer, REAL, and
+DOUBLE types, numeric-to-DECIMAL casts, and decimal rescaling. String, date/time,
+complex-type, DECIMAL-to-non-DECIMAL, and `spark_ansi_cast` conversions are not
+supported by this path. Unsupported casts use the CPU only when fallback is
+enabled; otherwise GPU validation rejects them.
+
+Floating-point-to-decimal casts follow Spark 3.5 on Java 17 by default, including
+HALF_UP rounding and NULL on precision overflow. This path uses the decimal
+representation from Java 8/11/17; newer Java rendering rules are not implemented.
+It uses a fast path when the result is unambiguous and an exact fallback for
+other values.
+
+The optional `cudf.numeric_float_to_decimal_enabled` mode converts REAL/DOUBLE
+values directly, without reconstructing their Java decimal representation.
+It can produce different values or NULL results. For example,
+REAL `0.1f` cast to `DECIMAL(18,18)` becomes `0.100000001490116119` instead of
+`0.100000001490116120`, and DOUBLE `1e38` cast to `DECIMAL(38,0)` produces a
+value where Spark returns NULL. Differences can exceed one unit in the last
+decimal place and can change filters, joins, or aggregates. Input NULLs remain
+NULL, and nonfinite inputs return NULL in both modes.
+
+Numeric mode is experimental and disabled by default for each query. To enable
+it, pass `cudf.numeric_float_to_decimal_enabled=true` in that query's
+`core::QueryConfig` before creating expressions. Integrations must forward this
+setting in the per-query configuration. Each cast function captures its query's
+setting at construction, so other queries and existing expressions are unaffected.
+
+Floating-point-to-decimal and floating-point-to-integer casts of foldable
+constant expressions are rejected during GPU validation, including in scan
+remaining filters, because the CPU optimizer can fold them with different
+rounding or overflow results. Validation checks the original expression before
+folding can hide the cast. Columns that use constant encoding are supported.
+
+CPU floating-to-decimal conversion still keeps only seven significant digits
+for REAL and fifteen for DOUBLE before final rounding. CPU fallback can therefore
+change column results as well as folded constants; see the
+[CPU parity tracking discussion](https://github.com/velox-foundation/velox/pull/19623#discussion_r4554459405).
+Saturation at rounded integer limits was fixed in
+[PR #20144](https://github.com/velox-foundation/velox/pull/20144).
+The constant numeric-cast guard remains conservative pending the agreed follow-up.
+
+The six `decimal_*` comparison functions support NULLs and operands with
+different scales. Decimal comparisons, including the generic comparison
+functions, use DECIMAL128 when scale alignment requires more than 18 digits.
+Validation rejects comparisons whose aligned precision exceeds 38 digits.
+
 ### Testing Velox with cuDF
 
 Tests with Velox-cuDF can only be run on GPU-enabled hardware. The Velox-cuDF tests in [experimental/cudf/tests](https://github.com/facebookincubator/velox/blob/main/velox/experimental/cudf/tests) include several types of tests:
