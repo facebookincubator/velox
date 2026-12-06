@@ -758,6 +758,10 @@ class SparkCastExprTest : public functions::test::CastBaseTest {
         "2015-03-18T12:03:17.123",
         "2015-03-18T12:03:17.456",
         "2015-03-18 12:03:17.456",
+        std::string(
+            "\0"
+            "2015-03-18 12:03:17\x01",
+            21),
     };
     std::vector<std::optional<Timestamp>> expected{
         Timestamp(0, 0),
@@ -775,6 +779,7 @@ class SparkCastExprTest : public functions::test::CastBaseTest {
         Timestamp(1426680197, 123000000),
         Timestamp(1426680197, 456000000),
         Timestamp(1426680197, 456000000),
+        Timestamp(1426680197, 0),
     };
     testCast<std::string, Timestamp>("timestamp", input, expected);
 
@@ -837,9 +842,15 @@ class SparkCastExprTest : public functions::test::CastBaseTest {
     // Leading and trailing whitespace is stripped before parsing.
     testCast(
         makeNullableFlatVector<std::string>(
-            {"\n\f\r\t\n\x1f 2000-01-01 12:21:56\v\x1c\x1d\x1e"}, VARCHAR()),
+            {"\n\f\r\t\n\x1f 2000-01-01 12:21:56\v\x1c\x1d\x1e",
+             std::string(
+                 "\0"
+                 "2000-01-01 12:21:56\x01",
+                 21)},
+            VARCHAR()),
         makeNullableFlatVector<Timestamp>(
-            {Timestamp(946'729'316, 0)}, TIMESTAMP_UTC()));
+            {Timestamp(946'729'316, 0), Timestamp(946'729'316, 0)},
+            TIMESTAMP_UTC()));
 
     // Outer whitespace trimming: trailing/leading spaces, tabs, and newlines
     // around a date-only string are trimmed by CastExpr before the parser
@@ -915,14 +926,39 @@ class SparkCastExprTest : public functions::test::CastBaseTest {
         {16512},
         VARCHAR(),
         DATE());
+    testCast<std::string, int32_t>(
+        "date",
+        {std::string(
+            "\0"
+            "2015-03-18\x01",
+            12)},
+        {16512},
+        VARCHAR(),
+        DATE());
     testCast<std::string, float>(
         "real", {"\n\f\r\t\n\u001F 123.0\u000B\u001C\u001D\u001E"}, {123.0});
+    testCast<std::string, float>(
+        "real",
+        {std::string(
+            "\0"
+            "123.0\0",
+            7)},
+        {123.0});
     testCast<std::string, double>(
         "double", {"\n\f\r\t\n\u001F 123.0\u000B\u001C\u001D\u001E"}, {123.0});
+    testCast<std::string, double>(
+        "double",
+        {std::string(
+            "\0"
+            "123.0\0",
+            7)},
+        {123.0});
     testCast<std::string, Timestamp>(
         "timestamp",
         {"\n\f\r\t\n\u001F 2000-01-01 12:21:56\u000B\u001C\u001D\u001E"},
         {Timestamp(946729316, 0)});
+    testCast<std::string, bool>(
+        "boolean", {std::string("\0true\x01", 6)}, {true});
     testCast(
         makeFlatVector<StringView>(
             {" 9999999999.99",
@@ -939,6 +975,12 @@ class SparkCastExprTest : public functions::test::CastBaseTest {
              -30000,
              -30000},
             DECIMAL(12, 2)));
+    testCast<std::string, int64_t>(
+        "decimal(12, 2)",
+        {std::string("\0-3E+2\0", 7)},
+        {-30000},
+        VARCHAR(),
+        DECIMAL(12, 2));
   }
 
   void testPrimitiveValidCornerCases() {
@@ -947,6 +989,12 @@ class SparkCastExprTest : public functions::test::CastBaseTest {
       // Valid strings.
       testCast<std::string, int8_t>("tinyint", {"+1"}, {1});
       testCast<std::string, int8_t>("tinyint", {"-1"}, {-1});
+      testCast<std::string, int32_t>(
+          "integer",
+          {std::string("123\0", 4),
+           std::string("\0-456\0", 6),
+           std::string("789\x01", 4)},
+          {123, -456, 789});
 
       testCast<double, int8_t>("tinyint", {127.1}, {127});
 
@@ -1751,6 +1799,33 @@ class SparkCastExprTest : public functions::test::CastBaseTest {
     return {"abc", "1.2a", "1.2.3", "xyz123"};
   }
 
+  // Verifies that casts of each of 'values' to 'toType' throw in ANSI mode, and
+  // return NULL in non-ANSI mode and in try_cast.
+  void testStringCastNoTrimInvalidAcrossModes(
+      const TypePtr& toType,
+      const std::vector<std::string>& values) {
+    SCOPED_TRACE(toType->toString());
+    setAnsiSupport(true);
+    for (const auto& value : values) {
+      SCOPED_TRACE(value);
+      auto input = makeRowVector({makeFlatVector<std::string>({value})});
+      VELOX_ASSERT_THROW(evaluateCast(VARCHAR(), toType, input), "Cannot cast");
+    }
+
+    auto input = makeRowVector({makeFlatVector<std::string>(values)});
+    auto expected =
+        BaseVector::createNullConstant(toType, values.size(), pool());
+
+    setAnsiSupport(false);
+    assertEqualVectors(expected, evaluateCast(VARCHAR(), toType, input));
+
+    for (const auto ansiEnabled : {false, true}) {
+      setAnsiSupport(ansiEnabled);
+      assertEqualVectors(
+          expected, evaluateCast(VARCHAR(), toType, input, /*isTryCast=*/true));
+    }
+  }
+
   template <typename T>
   void testDecimalToFloatCasts() {
     // short to short, scale up.
@@ -1875,6 +1950,42 @@ TEST_F(SparkCastExprTest, legacyCastModeIgnoresSessionAnsiOn) {
   auto expected =
       makeNullableFlatVector<int32_t>({std::nullopt, 123}, INTEGER());
   assertEqualVectors(expected, result);
+}
+
+TEST_F(SparkCastExprTest, stringCastNoTrimInvalidAcrossModes) {
+  // Casts from strings trim only the bytes 0x00 through 0x20, so DEL and
+  // Unicode spaces such as EN QUAD at either end make the string invalid.
+  const auto withUntrimmedBoundary = [](const std::string& value) {
+    std::vector<std::string> values;
+    for (const auto* boundary : {"\x7F", "\xE2\x80\x80"}) {
+      values.push_back(boundary + value);
+      values.push_back(value + boundary);
+    }
+    return values;
+  };
+
+  testStringCastNoTrimInvalidAcrossModes(
+      INTEGER(), withUntrimmedBoundary("123"));
+  testStringCastNoTrimInvalidAcrossModes(
+      BOOLEAN(), withUntrimmedBoundary("true"));
+  // These strings have the length of 'no' or 'true', so the parser compares
+  // their boundary bytes with letters.
+  testStringCastNoTrimInvalidAcrossModes(BOOLEAN(), withUntrimmedBoundary("t"));
+  testStringCastNoTrimInvalidAcrossModes(REAL(), withUntrimmedBoundary("1.5"));
+  testStringCastNoTrimInvalidAcrossModes(
+      DOUBLE(), withUntrimmedBoundary("1.5"));
+  testStringCastNoTrimInvalidAcrossModes(
+      DECIMAL(12, 2), withUntrimmedBoundary("1.23"));
+  testStringCastNoTrimInvalidAcrossModes(
+      DECIMAL(38, 0), withUntrimmedBoundary("1.23"));
+  testStringCastNoTrimInvalidAcrossModes(
+      DATE(), withUntrimmedBoundary("2015-03-18"));
+  testStringCastNoTrimInvalidAcrossModes(
+      TIMESTAMP(), withUntrimmedBoundary("2015-03-18 12:03:17"));
+  testStringCastNoTrimInvalidAcrossModes(
+      TIMESTAMP_UTC(), withUntrimmedBoundary("2015-03-18 12:03:17"));
+  testStringCastNoTrimInvalidAcrossModes(
+      TIME_MICRO_UTC(), withUntrimmedBoundary("12:30:45"));
 }
 
 // ============================================================================
@@ -2195,12 +2306,21 @@ TEST_F(SparkCastExprTestAnsiOn, stringToDate) {
 
 TEST_F(SparkCastExprTestAnsiOn, stringToTime) {
   auto validInput = makeRowVector({makeFlatVector<std::string>(
-      {"12:03:17.123456", " 12:30:45 ", "12:30"})});
+      {"12:03:17.123456",
+       " 12:30:45 ",
+       std::string(
+           "\0"
+           "12:30:45\x01",
+           10),
+       "12:30"})});
   auto validResult = evaluateCast(VARCHAR(), TIME_MICRO_UTC(), validInput);
   ASSERT_TRUE(validResult->type()->equivalent(*TIME_MICRO_UTC()));
   assertEqualVectors(
       makeFlatVector<int64_t>(
-          {43'397'123'456LL, 45'045'000'000LL, 45'000'000'000LL},
+          {43'397'123'456LL,
+           45'045'000'000LL,
+           45'045'000'000LL,
+           45'000'000'000LL},
           TIME_MICRO_UTC()),
       validResult);
 
@@ -2645,6 +2765,10 @@ TEST_F(SparkCastExprTestAnsiOff, stringToTime) {
        "12:03:17.123",
        "12:03:17.123456",
        " 12:30:45 ",
+       std::string(
+           "\0"
+           "12:30:45\x01",
+           10),
        "24:00:00",
        "12:60:00",
        "12:30:60",
@@ -2656,6 +2780,7 @@ TEST_F(SparkCastExprTestAnsiOff, stringToTime) {
        5'400'000'000LL,
        43'397'123'000LL,
        43'397'123'456LL,
+       45'045'000'000LL,
        45'045'000'000LL,
        std::nullopt,
        std::nullopt,

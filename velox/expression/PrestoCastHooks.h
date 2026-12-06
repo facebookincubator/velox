@@ -62,6 +62,11 @@ class PrestoCastHooks : public CastHooks {
   // Returns the input as is.
   StringView removeWhiteSpaces(const StringView& view) const override;
 
+  // Removes the leading and trailing bytes 0x01 through 0x20 and Unicode white
+  // spaces.
+  StringView removeWhiteSpacesForIntegral(
+      const StringView& view) const override;
+
   // Returns cast options following 'isLegacyCast' and session timezone.
   const TimestampToStringOptions& timestampToStringOptions() const override;
 

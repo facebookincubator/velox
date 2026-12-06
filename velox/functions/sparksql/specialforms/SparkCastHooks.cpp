@@ -17,10 +17,10 @@
 #include "velox/functions/sparksql/specialforms/SparkCastHooks.h"
 
 #include <cmath>
+#include <cstdint>
 #include <exception>
 
 #include "velox/common/base/VeloxException.h"
-#include "velox/functions/lib/string/StringImpl.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/TimestampUtils.h"
 #include "velox/type/TimestampConversion.h"
@@ -34,6 +34,12 @@ namespace {
 // Max DATE magnitude before TIMESTAMP_NTZ's microseconds-since-epoch range
 // overflows. Spark throws here unconditionally, ANSI or not.
 constexpr int64_t kMaxTimestampUtcDays = 106'751'991;
+
+// Returns whether casts from strings remove 'value' from the ends of the
+// string. Bytes 0x00 through 0x20 are the C0 control characters and the space.
+bool isTrimmedByte(char value) {
+  return static_cast<uint8_t>(value) <= 0x20;
+}
 
 } // namespace
 
@@ -193,10 +199,21 @@ Expected<double> SparkCastHooks::castStringToDouble(
 }
 
 StringView SparkCastHooks::removeWhiteSpaces(const StringView& view) const {
-  StringView output;
-  stringImpl::trimUnicodeWhiteSpace<true, true, StringView, StringView>(
-      output, view);
-  return output;
+  const auto* data = view.data();
+  size_t start{0};
+  size_t end{view.size()};
+  while (start < end && isTrimmedByte(data[start])) {
+    ++start;
+  }
+  while (end > start && isTrimmedByte(data[end - 1])) {
+    --end;
+  }
+  return StringView(data + start, end - start);
+}
+
+StringView SparkCastHooks::removeWhiteSpacesForIntegral(
+    const StringView& view) const {
+  return view;
 }
 
 void SparkCastHooks::castDateTimestampToGMT(
