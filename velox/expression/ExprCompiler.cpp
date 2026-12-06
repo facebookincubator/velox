@@ -28,6 +28,7 @@
 #include "velox/expression/RowConstructor.h"
 #include "velox/expression/SimpleFunctionRegistry.h"
 #include "velox/expression/SpecialFormRegistry.h"
+#include "velox/vector/ComplexVector.h"
 
 namespace facebook::velox::exec {
 
@@ -393,6 +394,31 @@ ExprPtr compileCast(
       trackCpuUsage);
 }
 
+// Returns true if 'vector' and all of its children are flat, so a flat copy
+// has the same structure.
+bool isFlatRecursive(const BaseVector& vector) {
+  switch (vector.encoding()) {
+    case VectorEncoding::Simple::FLAT:
+      return true;
+    case VectorEncoding::Simple::ARRAY:
+      return isFlatRecursive(*vector.asUnchecked<ArrayVector>()->elements());
+    case VectorEncoding::Simple::MAP: {
+      const auto* map = vector.asUnchecked<MapVector>();
+      return isFlatRecursive(*map->mapKeys()) &&
+          isFlatRecursive(*map->mapValues());
+    }
+    case VectorEncoding::Simple::ROW:
+      for (const auto& child : vector.asUnchecked<RowVector>()->children()) {
+        if (child == nullptr || !isFlatRecursive(*child)) {
+          return false;
+        }
+      }
+      return true;
+    default:
+      return false;
+  }
+}
+
 ExprPtr compileRewrittenExpression(
     const TypedExprPtr& expr,
     Scope* scope,
@@ -464,8 +490,27 @@ ExprPtr compileRewrittenExpression(
     }
     case core::ExprKind::kConstant: {
       const auto* constant = expr->asUnchecked<core::ConstantTypedExpr>();
-      result =
-          std::make_shared<ConstantExpr>(constant->toConstantVector(ctx.pool));
+      auto value = constant->toConstantVector(ctx.pool);
+      // A complex constant from the plan is shared by every ExprSet compiled
+      // from it, so drivers on different threads contend on the reference
+      // count of its base vector. Copy small ones; the limit bounds the
+      // memory cost. The copy is flat, so only flat constants are copied, to
+      // keep the encoding of the others.
+      const auto maxBytes =
+          ctx.queryCtx->queryConfig().exprMaxPrivateConstantBytes();
+      if (maxBytes > 0 && constant->hasValueVector() &&
+          value->valueVector() != nullptr &&
+          value->retainedSize() <= maxBytes &&
+          isFlatRecursive(*value->valueVector())) {
+        auto copy = BaseVector::create(value->type(), 1, ctx.pool);
+        copy->copy(value.get(), 0, 0, 1);
+        // The copy can retain more than the original, e.g. a new string
+        // buffer for a non-inlined string, so the limit applies to it too.
+        if (copy->retainedSize() <= maxBytes) {
+          value = BaseVector::wrapInConstant(1, 0, std::move(copy));
+        }
+      }
+      result = std::make_shared<ConstantExpr>(std::move(value));
       break;
     }
     case core::ExprKind::kLambda: {

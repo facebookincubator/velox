@@ -298,6 +298,21 @@ class QueryConfig {
       100,
       "Maximum compiled regex patterns per function instance per thread.")
 
+  /// Complex-type constants from the plan whose retained size is at most this
+  /// many bytes are copied into each ExprSet instead of being shared by all
+  /// ExprSets compiled from the plan, e.g. one per driver. Sharing makes every
+  /// evaluation update the reference count of the same vector from many
+  /// threads. Only constants that are flat at every level are copied, so the
+  /// copy keeps their encoding. The copy itself must also fit the limit. 0
+  /// disables the copy.
+  VELOX_QUERY_CONFIG(
+      kExprMaxPrivateConstantBytes,
+      exprMaxPrivateConstantBytes,
+      "expression.max_private_constant_bytes",
+      uint64_t,
+      1'024,
+      "Maximum retained size of a complex constant to copy into each ExprSet.")
+
   /// Used for backpressure to block local exchange producers when the local
   /// exchange buffer reaches or exceeds this size.
   VELOX_QUERY_CONFIG(

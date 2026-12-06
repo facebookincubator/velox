@@ -412,6 +412,14 @@ Expression Evaluation Configuration
      - integer
      - 100
      - Controls maximum number of compiled regular expression patterns per batch.
+   * - expression.max_private_constant_bytes
+     - integer
+     - 1024
+     - Complex-type (ARRAY, MAP, ROW) constants from the plan whose retained size is at most this many bytes are copied
+       into each compiled expression set instead of being shared by all drivers running the plan. Sharing makes every
+       evaluation update the reference count of the same vector from many threads. Only constants that are flat at every
+       level are copied, so the copy keeps their encoding. The copy itself must also fit the limit; a copy that allocates a
+       new string buffer does not. Set to 0 to disable the copy.
    * - expression.min_rows_for_peeling
      - integer
      - 0
