@@ -42,6 +42,12 @@ struct PrestoCastPolicy {
   static constexpr bool throwOnUnicode = true;
 };
 
+struct FlinkCastPolicy {
+  static constexpr bool truncate = false;
+  static constexpr bool legacyCast = false;
+  static constexpr bool throwOnUnicode = true;
+};
+
 struct SparkCastPolicy {
   static constexpr bool truncate = true;
   static constexpr bool legacyCast = false;
@@ -335,8 +341,13 @@ struct Converter<
     return result;
   }
 
+  // Spark and Flink read the string as a decimal number and cut its fraction
+  // ('2.5' is 2); Presto accepts digits only.
+  static constexpr bool kParseStringAsDecimal =
+      TPolicy::truncate || std::is_same_v<TPolicy, FlinkCastPolicy>;
+
   static Expected<T> tryCast(std::string_view v) {
-    if constexpr (TPolicy::truncate) {
+    if constexpr (kParseStringAsDecimal) {
       return convertStringToInt(v);
     } else {
       auto trimmed = trimWhiteSpace(v.data(), v.size());
@@ -345,7 +356,7 @@ struct Converter<
   }
 
   static Expected<T> tryCast(const StringView& v) {
-    if constexpr (TPolicy::truncate) {
+    if constexpr (kParseStringAsDecimal) {
       return convertStringToInt(std::string_view(v));
     } else {
       auto trimmed = trimWhiteSpace(v.data(), v.size());
@@ -354,7 +365,7 @@ struct Converter<
   }
 
   static Expected<T> tryCast(const std::string& v) {
-    if constexpr (TPolicy::truncate) {
+    if constexpr (kParseStringAsDecimal) {
       return convertStringToInt(v);
     } else {
       auto trimmed = trimWhiteSpace(v.data(), v.length());
@@ -461,7 +472,8 @@ struct Converter<
   //   beyond the double-rounded limit error.
   template <typename FP>
   static Expected<T> tryCastFloatingToIntegral(FP v) {
-    if constexpr (TPolicy::truncate) {
+    if constexpr (
+        TPolicy::truncate || std::is_same_v<TPolicy, FlinkCastPolicy>) {
       if (std::isnan(v)) {
         return 0;
       }
