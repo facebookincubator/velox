@@ -154,6 +154,47 @@ TEST_F(ForEncodingTest, sliceRandomRanges) {
   }
 }
 
+// A slice that starts inside a 1-bit frame packs the next 64-bit frame from the
+// middle of a byte.
+TEST_F(ForEncodingTest, sliceWideFrameStartingMidByte) {
+  constexpr uint32_t kFrameSize{128};
+  std::mt19937_64 rng{0x5eed};
+  nimble::Vector<uint64_t> data(pool_.get());
+  for (uint32_t row = 0; row < 4 * kFrameSize; ++row) {
+    const auto wide = (row / kFrameSize) % 2 == 1;
+    data.push_back(wide ? rng() : 5 + row % 2);
+  }
+  const auto encoded =
+      nimble::test::Encoder<nimble::ForEncoding<uint64_t>>::encode(
+          *buffer_, data);
+
+  for (const uint32_t offset : {1, 4, 7}) {
+    SCOPED_TRACE(testing::Message() << "offset=" << offset);
+    const auto length = static_cast<uint32_t>(data.size()) - offset;
+    nimble::Buffer sliceBuffer{*pool_};
+    const auto sliced = nimble::ForEncoding<uint64_t>::slice(
+        encoded, offset, length, sliceBuffer, nimble::Encoding::Options{});
+
+    nimble::ForEncoding<uint64_t> encoding{
+        *pool_, sliced, [](uint32_t /*totalLength*/) -> void* {
+          return nullptr;
+        }};
+    nimble::Vector<uint64_t> output(pool_.get(), length);
+    encoding.materialize(length, output.data());
+
+    auto view = nimble::detail::createTypedEncodingView<uint64_t>(
+        sliced, pool_.get(), nimble::Encoding::Options{});
+    ASSERT_NE(view, nullptr);
+    nimble::Vector<uint64_t> viewOutput(pool_.get(), length);
+    view->read(/*offset=*/0, length, viewOutput.data());
+
+    const std::vector<uint64_t> expected(data.begin() + offset, data.end());
+    EXPECT_EQ(std::vector<uint64_t>(output.begin(), output.end()), expected);
+    EXPECT_EQ(
+        std::vector<uint64_t>(viewOutput.begin(), viewOutput.end()), expected);
+  }
+}
+
 TEST_F(ForEncodingTest, slicePreservesMetadataLayout) {
   nimble::Vector<uint32_t> data(pool_.get());
   data.reserve(4096);

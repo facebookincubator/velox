@@ -511,8 +511,19 @@ void ForEncoding<T>::decodeRange(
                 byteCursor, 0, frame.bitWidth, rowsToDecode, decodeException);
             break;
         }
+      } else if (frame.bitWidth == 64) {
+        // An unaligned 64-bit value spans nine bytes, more than the bit buffer
+        // of decodeBitStream holds.
+        for (uint32_t i = 0; i < rowsToDecode; ++i) {
+          decodeException(
+              i,
+              velox::bits::detail::loadBits<uint64_t>(
+                  reinterpret_cast<const uint64_t*>(packedData_),
+                  bitPosition + static_cast<uint64_t>(i) * 64,
+                  64));
+        }
       } else {
-        // Unaligned: always use the bit-streaming path
+        // Unaligned: use the bit-streaming path
         decodeBitStream(
             byteCursor,
             bitOffsetInByte,
