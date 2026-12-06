@@ -67,6 +67,7 @@ add_executable(
   LuhnCheckTest.cpp
   Main.cpp
   MakeDecimalTest.cpp
+  MakeIntervalTest.cpp
   MakeTimestampTest.cpp
   MapConcatTest.cpp
   MapFromArraysTest.cpp
