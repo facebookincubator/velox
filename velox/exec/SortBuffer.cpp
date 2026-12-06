@@ -221,13 +221,14 @@ RowVectorPtr SortBuffer::getOutput(vector_size_t maxOutputRows) {
   } else {
     getOutputWithoutSpill();
   }
-  return std::move(output_);
+  return output_;
 }
 
 void SortBuffer::releaseRows() {
   data_->clear();
   sortedRows_.clear();
   sortedRows_.shrink_to_fit();
+  output_ = nullptr;
 }
 
 bool SortBuffer::hasSpilled() const {
@@ -449,6 +450,11 @@ void SortBuffer::prepareOutput(vector_size_t batchSize) {
   } else {
     output_ = std::static_pointer_cast<RowVector>(
         BaseVector::create(input_, batchSize, pool_));
+  }
+  for (const auto& columnProjection : columnMap_) {
+    data_->ensureFlatMapResult(
+        columnProjection.inputChannel,
+        output_->childAt(columnProjection.outputChannel));
   }
 
   if (hasSpilled()) {

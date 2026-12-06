@@ -406,24 +406,24 @@ void FlatMapVector::resize(vector_size_t newSize, bool setNotNull) {
       // If we are just reducing the size of the vector, its safe
       // to skip uniqueness check since effectively we are just changing
       // the length.
-      if (newSize > oldSize) {
+      if (newSize > oldSize && values->size() < newSize) {
         VELOX_CHECK_EQ(
             values.use_count(), 1, "Resizing shared map values vector");
         values->resize(newSize, setNotNull);
-
-        if (i < inMaps_.size() && inMaps_[i] != nullptr) {
-          VELOX_CHECK(inMaps_[i]->unique(), "Resizing shared in map vector");
-          if (!inMaps_[i]->isMutable()) {
-            // Can't reallocate an immutable buffer, must create new buffer.
-            auto newInMap = AlignedBuffer::allocate<bool>(newSize, pool_, 0);
-            memcpy(
-                newInMap->asMutable<uint64_t>(),
-                inMaps_[i]->as<uint64_t>(),
-                bits::nbytes(oldSize));
-            inMaps_[i] = std::move(newInMap);
-          } else {
-            AlignedBuffer::reallocate<bool>(&inMaps_[i], newSize, 0);
-          }
+      }
+      if (newSize > oldSize && i < inMaps_.size() && inMaps_[i] != nullptr &&
+          inMaps_[i]->size() < bits::nbytes(newSize)) {
+        VELOX_CHECK(inMaps_[i]->unique(), "Resizing shared in map vector");
+        if (!inMaps_[i]->isMutable()) {
+          // Can't reallocate an immutable buffer, must create new buffer.
+          auto newInMap = AlignedBuffer::allocate<bool>(newSize, pool_, 0);
+          memcpy(
+              newInMap->asMutable<uint64_t>(),
+              inMaps_[i]->as<uint64_t>(),
+              bits::nbytes(oldSize));
+          inMaps_[i] = std::move(newInMap);
+        } else {
+          AlignedBuffer::reallocate<bool>(&inMaps_[i], newSize, 0);
         }
       }
     }

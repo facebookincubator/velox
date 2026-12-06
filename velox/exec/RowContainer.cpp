@@ -21,6 +21,7 @@
 #include "velox/exec/ContainerRowSerde.h"
 #include "velox/exec/Operator.h"
 #include "velox/type/FloatingPointUtil.h"
+#include "velox/vector/FlatMapVector.h"
 
 namespace facebook::velox::exec {
 namespace {
@@ -535,6 +536,7 @@ void RowContainer::store(
     char* row,
     column_index_t columnIndex) {
   VELOX_DCHECK_LT(columnIndex, layout_.types.size());
+  recordFlatMaps(decoded, columnIndex);
   const bool isKey = columnIndex < keyTypes_.size();
   if (isKey && !nullableKeys_) {
     VELOX_DYNAMIC_TYPE_DISPATCH(
@@ -568,6 +570,7 @@ void RowContainer::store(
     column_index_t columnIndex) {
   VELOX_DCHECK_LT(columnIndex, layout_.types.size());
   VELOX_CHECK_GE(decoded.size(), rows.size());
+  recordFlatMaps(decoded, columnIndex);
   const bool isKey = columnIndex < keyTypes_.size();
   if ((isKey && !nullableKeys_) || !decoded.mayHaveNulls()) {
     VELOX_DYNAMIC_TYPE_DISPATCH(
@@ -590,6 +593,63 @@ void RowContainer::store(
         rowColumn.nullByte(),
         rowColumn.nullMask(),
         columnIndex);
+  }
+}
+
+void RowContainer::recordFlatMaps(
+    const DecodedVector& decoded,
+    int32_t columnIndex) {
+  if (layout_.typeKinds[columnIndex] != TypeKind::MAP ||
+      decoded.base()->encoding() != VectorEncoding::Simple::FLAT_MAP) {
+    return;
+  }
+  if (flatMapColumns_.empty()) {
+    flatMapColumns_.resize(layout_.types.size());
+  }
+  flatMapColumns_[columnIndex] = true;
+}
+
+void RowContainer::ensureFlatMapResult(int32_t columnIndex, VectorPtr& result)
+    const {
+  VELOX_CHECK_NOT_NULL(result);
+  if (!hasFlatMaps(columnIndex) ||
+      (result->encoding() == VectorEncoding::Simple::FLAT_MAP &&
+       result.use_count() == 1)) {
+    return;
+  }
+  result = std::make_shared<FlatMapVector>(
+      result->pool(),
+      result->type(),
+      nullptr,
+      result->size(),
+      BaseVector::create(result->type()->asMap().keyType(), 0, result->pool()),
+      std::vector<VectorPtr>{},
+      std::vector<BufferPtr>{});
+}
+
+// static
+void RowContainer::prepareFlatMapRows(
+    int32_t resultOffset,
+    int32_t numRows,
+    BaseVector& result) {
+  auto* flatMap = result.asUnchecked<FlatMapVector>();
+  if (resultOffset == 0) {
+    flatMap->prepareForReuse();
+    for (const auto& values : flatMap->mapValues()) {
+      if (values != nullptr) {
+        bits::fillBits(
+            values->mutableRawNulls(), 0, values->size(), bits::kNull);
+      }
+    }
+    return;
+  }
+  for (column_index_t channel = 0; channel < flatMap->numDistinctKeys();
+       ++channel) {
+    bits::fillBits(
+        flatMap->ensureInMapAt(channel),
+        resultOffset,
+        resultOffset + numRows,
+        false);
   }
 }
 
