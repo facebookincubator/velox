@@ -20,6 +20,7 @@
 
 #include "velox/expression/DecodedArgs.h"
 #include "velox/functions/lib/Murmur3Hash32Base.h"
+#include "velox/functions/sparksql/JavaFloatingPoint.h"
 #include "velox/functions/sparksql/XxHash64.h"
 #include "velox/type/DecimalUtil.h"
 #include "velox/vector/FlatVector.h"
@@ -358,16 +359,13 @@ class Murmur3Hash final : public Murmur3Hash32Base {
     return Murmur3Hash32Base::hashInt64(input, seed);
   }
 
-  // Floating point numbers are hashed as if they are integers, with
-  // -0f defined to have the same output as +0f.
+  // Spark hashes both signed zeros as zero and uses Java's canonical NaN bits.
   static uint32_t hashFloat(float input, uint32_t seed) {
-    return hashInt32(
-        input == -0.f ? 0 : *reinterpret_cast<uint32_t*>(&input), seed);
+    return hashInt32(input == 0.0f ? 0 : JavaFloatingPoint::bits(input), seed);
   }
 
   static uint32_t hashDouble(double input, uint32_t seed) {
-    return hashInt64(
-        input == -0. ? 0 : *reinterpret_cast<uint64_t*>(&input), seed);
+    return hashInt64(input == 0.0 ? 0 : JavaFloatingPoint::bits(input), seed);
   }
 
   // Spark also has an hashUnsafeBytes2 function, but it was not used at the
