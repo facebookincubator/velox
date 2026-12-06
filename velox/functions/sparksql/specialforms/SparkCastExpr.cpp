@@ -39,15 +39,17 @@ exec::ExprPtr makeSparkCastExpr(
     const TypePtr& type,
     exec::ExprPtr&& input,
     bool trackCpuUsage,
-    bool isTryCast,
-    bool allowOverflow,
+    SparkCastMode mode,
     const core::QueryConfig& config) {
+  // Legacy casts return NULL on failures, like Velox's try_cast. Only ANSI
+  // casts throw.
+  const bool isTryCast = mode != SparkCastMode::kAnsi;
   return std::make_shared<SparkCastExpr>(
       type,
       std::move(input),
       trackCpuUsage,
       isTryCast,
-      std::make_shared<SparkCastHooks>(config, allowOverflow));
+      std::make_shared<SparkCastHooks>(config, mode));
 }
 
 // Per-expression ANSI cast special form. Spark cast support has four special
@@ -71,15 +73,12 @@ class SparkAnsiCastCallToSpecialForm : public exec::CastCallToSpecialForm {
         compiledChildren.size());
 
     const auto& fromType = compiledChildren[0]->type();
-    const bool isTryCast =
-        !SparkCastCallToSpecialForm::isAnsiSupported(fromType, type);
+    const auto mode =
+        SparkCastCallToSpecialForm::isAnsiSupported(fromType, type)
+        ? SparkCastMode::kAnsi
+        : SparkCastMode::kLegacy;
     return makeSparkCastExpr(
-        type,
-        std::move(compiledChildren[0]),
-        trackCpuUsage,
-        isTryCast,
-        isTryCast,
-        config);
+        type, std::move(compiledChildren[0]), trackCpuUsage, mode, config);
   }
 };
 
@@ -104,8 +103,7 @@ class SparkLegacyCastCallToSpecialForm : public exec::CastCallToSpecialForm {
         type,
         std::move(compiledChildren[0]),
         trackCpuUsage,
-        true,
-        true,
+        SparkCastMode::kLegacy,
         config);
   }
 };
@@ -130,6 +128,12 @@ bool SparkCastCallToSpecialForm::isAnsiSupported(
     }
   }
   if (fromType->isTimestamp() && isIntegralType(toType)) {
+    return true;
+  }
+
+  // Decimal-to-string casts never fail. ANSI mode differs from legacy mode by
+  // producing plain strings instead of scientific notation.
+  if (fromType->isDecimal() && toType->isVarchar()) {
     return true;
   }
 
@@ -172,19 +176,15 @@ exec::ExprPtr SparkCastCallToSpecialForm::constructSpecialForm(
       compiledChildren.size());
 
   const auto& fromType = compiledChildren[0]->type();
-  // In Spark SQL (with ANSI mode off), both CAST and TRY_CAST behave like
-  // Velox's try_cast, so we set 'isTryCast' to true when ANSI is disabled or
-  // the specific cast operation doesn't support ANSI mode.
-  const bool isTryCast = !SparkQueryConfig{config}.ansiEnabled() ||
-      !isAnsiSupported(fromType, type);
+  // Spark SQL with ANSI mode off runs legacy casts. Cast pairs without ANSI
+  // support fall back to legacy casts too.
+  const auto mode =
+      SparkQueryConfig{config}.ansiEnabled() && isAnsiSupported(fromType, type)
+      ? SparkCastMode::kAnsi
+      : SparkCastMode::kLegacy;
 
   return makeSparkCastExpr(
-      type,
-      std::move(compiledChildren[0]),
-      trackCpuUsage,
-      isTryCast,
-      isTryCast,
-      config);
+      type, std::move(compiledChildren[0]), trackCpuUsage, mode, config);
 }
 
 exec::ExprPtr SparkTryCastCallToSpecialForm::constructSpecialForm(
@@ -198,9 +198,12 @@ exec::ExprPtr SparkTryCastCallToSpecialForm::constructSpecialForm(
       "TRY_CAST statements expect exactly 1 argument, received {}.",
       compiledChildren.size());
 
-  // TRY_CAST always uses allowOverflow=false to return NULL on cast failures.
   return makeSparkCastExpr(
-      type, std::move(compiledChildren[0]), trackCpuUsage, true, false, config);
+      type,
+      std::move(compiledChildren[0]),
+      trackCpuUsage,
+      SparkCastMode::kTry,
+      config);
 }
 
 void registerSparkCastModeSpecialForms() {

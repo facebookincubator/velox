@@ -21,12 +21,30 @@
 
 namespace facebook::velox::functions::sparksql {
 
+/// Selects how a Spark cast handles failures and out-of-range values, and how
+/// it formats decimals as strings.
+enum class SparkCastMode {
+  /// Returns NULL on failures, truncates out-of-range values where Spark
+  /// allows it, and formats small decimals in scientific notation. Used by
+  /// 'cast' with ANSI mode off and by 'spark_legacy_cast', and for cast pairs
+  /// without ANSI support.
+  kLegacy,
+
+  /// Throws on failures, including out-of-range values. Used by 'cast' with
+  /// ANSI mode on and by 'spark_ansi_cast'.
+  kAnsi,
+
+  /// Returns NULL on failures, including out-of-range values. Used by
+  /// 'try_cast'.
+  kTry,
+};
+
 // This class provides cast hooks following Spark semantics.
 class SparkCastHooks : public exec::CastHooks {
  public:
   explicit SparkCastHooks(
       const velox::core::QueryConfig& config,
-      bool allowOverflow);
+      SparkCastMode mode);
 
   // TODO: Spark hook allows more string patterns than Presto.
   Expected<Timestamp> castStringToTimestamp(
@@ -85,7 +103,7 @@ class SparkCastHooks : public exec::CastHooks {
   TimestampToStringOptions timestampUtcToStringOptions() const override;
 
   bool truncate() const override {
-    return allowOverflow_;
+    return mode_ == SparkCastMode::kLegacy;
   }
 
   bool applyTryCastRecursively() const override {
@@ -107,8 +125,10 @@ class SparkCastHooks : public exec::CastHooks {
 
   bool isDateOverflowForTimestampUtc(int64_t days) const override;
 
+  /// Spark formats small decimals in scientific notation only in legacy mode.
+  /// ANSI and try casts return plain strings.
   bool isScientific() const override {
-    return true;
+    return mode_ == SparkCastMode::kLegacy;
   }
 
  private:
@@ -120,8 +140,9 @@ class SparkCastHooks : public exec::CastHooks {
 
   const core::QueryConfig& config_;
 
-  // If true, the cast will truncate the overflow value to fit the target type.
-  const bool allowOverflow_;
+  // Legacy casts truncate out-of-range values and format small decimals in
+  // scientific notation. ANSI and try casts do neither.
+  const SparkCastMode mode_;
 
   /// 1) Does not follow 'isLegacyCast'. 2) The conversion precision is
   /// microsecond. 3) Does not append trailing zeros. 4) Adds a positive

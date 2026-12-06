@@ -39,8 +39,8 @@ constexpr int64_t kMaxTimestampUtcDays = 106'751'991;
 
 SparkCastHooks::SparkCastHooks(
     const velox::core::QueryConfig& config,
-    bool allowOverflow)
-    : config_(config), allowOverflow_(allowOverflow) {
+    SparkCastMode mode)
+    : config_(config), mode_(mode) {
   const auto sessionTzName = config.sessionTimezone();
   if (!sessionTzName.empty()) {
     timestampToStringOptions_.timeZone = tz::locateZone(sessionTzName);
@@ -122,12 +122,12 @@ Expected<int64_t> SparkCastHooks::castTimestampToBigint(
 
 Expected<std::optional<Timestamp>> SparkCastHooks::castDoubleToTimestamp(
     double value) const {
-  if (allowOverflow_) {
+  if (mode_ == SparkCastMode::kLegacy) {
     if (std::isnan(value) || std::isinf(value)) [[unlikely]] {
       return std::nullopt;
     }
 
-    auto result = castNumberToTimestamp(value, allowOverflow_);
+    auto result = castNumberToTimestamp(value, /*allowOverflow=*/true);
     VELOX_DCHECK(!result.hasError());
     return result.value();
   }
@@ -138,7 +138,7 @@ Expected<std::optional<Timestamp>> SparkCastHooks::castDoubleToTimestamp(
             "The value cannot be cast to TIMESTAMP because it is malformed."));
   }
 
-  auto result = castNumberToTimestamp(value, allowOverflow_);
+  auto result = castNumberToTimestamp(value, /*allowOverflow=*/false);
   if (result.hasError()) {
     return folly::makeUnexpected(result.error());
   }
@@ -210,9 +210,9 @@ bool SparkCastHooks::isDateOverflowForTimestampUtc(int64_t days) const {
 }
 
 exec::PolicyType SparkCastHooks::getPolicy() const {
-  if (!allowOverflow_) {
-    return exec::PolicyType::SparkTryCastPolicy;
+  if (mode_ == SparkCastMode::kLegacy) {
+    return exec::PolicyType::SparkCastPolicy;
   }
-  return exec::PolicyType::SparkCastPolicy;
+  return exec::PolicyType::SparkTryCastPolicy;
 }
 } // namespace facebook::velox::functions::sparksql
