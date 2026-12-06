@@ -23,9 +23,7 @@
 
 #include "boost/process.hpp"
 
-using namespace facebook::velox;
-
-using TempDirectoryPath = common::testutil::TempDirectoryPath;
+using TempDirectoryPath = facebook::velox::common::testutil::TempDirectoryPath;
 
 namespace {
 constexpr char const* kSiloExecutableName{"silo"};
@@ -58,7 +56,7 @@ class SiloServer {
     return tempPath_->getPath();
   }
 
-  std::shared_ptr<const config::ConfigBase> s3Config(
+  std::shared_ptr<const facebook::velox::config::ConfigBase> s3Config(
       const std::unordered_map<std::string, std::string> configOverride = {})
       const {
     std::unordered_map<std::string, std::string> config({
@@ -74,7 +72,8 @@ class SiloServer {
       config[configName] = configValue;
     }
 
-    return std::make_shared<const config::ConfigBase>(std::move(config));
+    return std::make_shared<const facebook::velox::config::ConfigBase>(
+        std::move(config));
   }
 
  private:
