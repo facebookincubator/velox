@@ -51,7 +51,7 @@ RUN tar -xzf presto-server.tar.gz
 #########################
 # Stage: Java Base      #
 #########################
-FROM ghcr.io/facebookincubator/velox-dev:centos9 AS java-base
+FROM ghcr.io/velox-foundation/velox-dev:centos9 AS java-base
 
 ARG CENTOS_TZDATA_VERSION
 # Pin tzdata-java to the same version as the OS tzdata pinned in the
