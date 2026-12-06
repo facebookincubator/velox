@@ -15,6 +15,7 @@
  */
 
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/exec/CudfNestedLoopJoin.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 
 #include "velox/core/Expressions.h"
@@ -1751,20 +1752,8 @@ TEST_F(CudfNestedLoopJoinTest, leftSemiProjectLikeConditionSpanningBothSides) {
   ASSERT_TRUE(sawCudfNestedLoopJoinProbe);
 }
 
-// Regression test for a race in CudfNestedLoopJoinProbe::waitForBuildReady:
-// joinWithBuildBatch() grabs a fresh stream from cudfGlobalStreamPool() on
-// every call (once per probe batch), but this used to only wait on the
-// *first* such stream before discarding the build-ready event, leaving
-// later batches free to read build-side data before it was actually visible
-// on their stream. (The build-ready event is now created and recorded by
-// CudfNestedLoopJoinBuild itself, immediately when the build table is
-// materialized, rather than lazily by the probe - matching
-// CudfHashJoinProbe's waitForBuildReady()/buildReadyEvent_ pattern - so this
-// also guards against the event capturing a stale/recycled build stream.)
-// Uses many probe batches against a build side large enough to take
-// measurable GPU time, repeated several times, to exercise that ordering.
-// Every probe value has exactly one match in the build side, so any row
-// lost to the race shows up as a row-count mismatch.
+// Checks that every probe batch waits for the build table before reading it;
+// each probe value matches one build row, so an early read loses rows.
 TEST_F(CudfNestedLoopJoinTest, buildStreamVisibleToAllProbeBatches) {
   constexpr int32_t kNumBuildRows = 50'000;
   constexpr int32_t kNumProbeBatches = 20;
@@ -2009,4 +1998,29 @@ TEST_F(CudfNestedLoopJoinTest, crossJoinZeroColumnBuildAndOutput) {
           .planNode();
 
   AssertQueryBuilder(plan).assertResults(makeRowVector(ROW({}), 6));
+}
+
+TEST_F(CudfNestedLoopJoinTest, joinBridgeOnlyForNestedLoopJoinNodes) {
+  auto probe = makeNamedRowVector("p0", makeFlatVector<int64_t>({1, 2}));
+  auto build = makeNamedRowVector("b0", makeFlatVector<int64_t>({1, 3}));
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto valuesNode = PlanBuilder(planNodeIdGenerator).values({build}).planNode();
+  auto nestedLoopJoinNode = PlanBuilder(planNodeIdGenerator)
+                                .values({probe})
+                                .nestedLoopJoin(valuesNode, {"p0", "b0"})
+                                .planNode();
+  auto hashJoinNode =
+      PlanBuilder(planNodeIdGenerator)
+          .values({probe})
+          .hashJoin({"p0"}, {"b0"}, valuesNode, "", {"p0", "b0"})
+          .planNode();
+
+  cudf_velox::CudfNestedLoopJoinBridgeTranslator translator;
+  auto nestedLoopJoinBridge = translator.toJoinBridge(nestedLoopJoinNode);
+  EXPECT_NE(
+      dynamic_cast<cudf_velox::CudfNestedLoopJoinBridge*>(
+          nestedLoopJoinBridge.get()),
+      nullptr);
+  EXPECT_EQ(translator.toJoinBridge(hashJoinNode), nullptr);
+  EXPECT_EQ(translator.toJoinBridge(valuesNode), nullptr);
 }

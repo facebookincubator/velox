@@ -23,6 +23,8 @@
 #include "velox/type/Type.h"
 
 #include <cudf/column/column.hpp>
+#include <cudf/copying.hpp>
+#include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
@@ -69,6 +71,18 @@ struct CudfJoinOutputLayout {
       std::vector<std::unique_ptr<cudf::column>>& inputCols,
       std::size_t srcOffset) const;
 
+  /// Gathers this layout's probe and build input columns at probeIndices and
+  /// buildIndices and returns them at their positions in numOutputColumns
+  /// output columns.
+  std::vector<std::unique_ptr<cudf::column>> gatherOutputColumns(
+      cudf::table_view probeView,
+      cudf::column_view probeIndices,
+      cudf::table_view buildView,
+      cudf::column_view buildIndices,
+      std::size_t numOutputColumns,
+      cudf::out_of_bounds_policy oobPolicy,
+      cuda::stream_ref stream) const;
+
   /// Fills this side's output positions with all-null columns of numRows
   /// rows, with dtypes taken from the input type. Used to emit unmatched rows
   /// of the opposite side for outer joins.
@@ -80,6 +94,15 @@ struct CudfJoinOutputLayout {
       std::vector<std::unique_ptr<cudf::column>>& outCols,
       cudf::size_type numRows,
       cuda::stream_ref stream) const;
+
+  /// Wraps a join output table of size rows in a CudfVector. Returns nullptr if
+  /// size is 0.
+  static RowVectorPtr makeOutput(
+      memory::MemoryPool* pool,
+      const RowTypePtr& outputType,
+      vector_size_t size,
+      std::unique_ptr<cudf::table> table,
+      cuda::stream_ref stream);
 
   /// Read-only access to the probe-side projections, for call sites that
   /// copy from column_views instead of moving gathered columns.
