@@ -16,7 +16,9 @@
 #pragma once
 
 #include <cstdint>
+#include <string_view>
 
+#include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
 #include "velox/dwio/nimble/encodings/subintsplit/BitSection.h"
 
@@ -72,6 +74,17 @@ inline StreamHeader readStreamHeader(const char*& pos) {
   header.numSections = encoding::read<uint8_t>(pos);
   header.flags = encoding::read<uint8_t>(pos);
   return header;
+}
+
+/// Returns whether `body`, the stream after the Encoding prefix, stores zigzag
+/// deltas, which only decode from row zero.
+inline bool isDeltaStream(std::string_view body) {
+  NIMBLE_CHECK_FILE_GE(
+      body.size(),
+      kStreamHeaderSize,
+      "SubIntSplit stream header is truncated.");
+  const char* pos = body.data();
+  return (readStreamHeader(pos).flags & kFlagDelta) != 0;
 }
 
 /// One section header entry as stored on disk.

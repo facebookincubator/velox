@@ -60,7 +60,7 @@ state and exposes different performance costs.
 | Configured replay | `SubIntSplitEncoding::planSections()` | `subintsplit.mode=preserve` plus serialized boundaries, exclusions, and optional child encodings | Encoding skips the split search and reproduces the supplied layout |
 | Full decode | `EncodingFactory` → `SubIntSplitEncoding::materialize()` | Section headers and nested child payloads from the encoded stream | Contiguous values reconstructed in caller-owned output |
 | Selective scan | `SubIntSplitEncoding::readWithVisitor()` | Reader selection, filter, null, and hook state | A contiguous span is bulk-decoded when eligible; the fallback refills bounded blocks |
-| Random access | `EncodingViewFactory` → `SubIntSplitEncodingView` | View-capable nested child encodings | One logical value reconstructed at a requested row |
+| Random access | `EncodingViewFactory` → `SubIntSplitEncodingView` | View-capable nested child encodings | One logical value reconstructed at a requested row; a delta stream decodes fully in `SubIntSplitDeltaEncodingView` |
 | Legacy visitor decode | `legacy/EncodingFactory.cpp` | The same serialized type and physical-width checks as the normal factory | Existing visitor callers receive the same SubIntSplit decoder behavior |
 
 ### One value through the format
@@ -257,7 +257,8 @@ the smaller one.
 
 Delta reconstruction requires all preceding values. A delta SubIntSplit stream
 therefore supports sequential `materialize()` from row zero, while `skip()` and
-`readWithVisitor()` reject it. Keep this option disabled for production until
+`readWithVisitor()` reject it. `createEncodingView()` decodes the whole stream
+at construction, and a view of a plain stream does not rebind to one. Keep this option disabled for production until
 the format has restart points.
 
 ## Selection and configuration
