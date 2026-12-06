@@ -53,6 +53,16 @@ class LambdaExpr : public SpecialForm {
     return body_;
   }
 
+  /// Names and types of the parameters.
+  const RowTypePtr& signature() const {
+    return signature_;
+  }
+
+  /// References to the columns of the input row that 'body_' uses.
+  const std::vector<std::shared_ptr<FieldReference>>& captures() const {
+    return capture_;
+  }
+
  protected:
   void appendToString(std::string& out, ToStringContext& ctx) const override;
 

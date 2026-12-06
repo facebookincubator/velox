@@ -113,6 +113,7 @@ Device* setDriverDevice(int32_t deviceId) {
   device->minor = prop.minor;
   device->globalMB = prop.totalGlobalMem >> 20;
   device->numSM = prop.multiProcessorCount;
+  device->maxThreadsPerSM = prop.maxThreadsPerMultiProcessor;
   device->sharedMemPerSM = prop.sharedMemPerMultiprocessor;
   device->L2Size = prop.l2CacheSize;
   device->persistingL2MaxSize = prop.persistingL2CacheMaxSize;
@@ -300,6 +301,17 @@ void* allocateHostMapped(size_t size, void** deviceAddress) {
 
 void freeHostMapped(void* hostAddress) {
   cuMemFreeHost(hostAddress);
+}
+
+const char* deviceAllocationEnd(const void* address) {
+  CUdeviceptr base;
+  size_t size;
+  if (cuMemGetAddressRange(
+          &base, &size, reinterpret_cast<CUdeviceptr>(address)) !=
+      CUDA_SUCCESS) {
+    return nullptr;
+  }
+  return reinterpret_cast<const char*>(base) + size;
 }
 
 void Stream::hostToDeviceAsync(

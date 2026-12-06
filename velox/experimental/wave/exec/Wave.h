@@ -1128,6 +1128,18 @@ class WaveStream {
   /// Integrity check for Executables in 'this'.
   void checkExecutables() const;
 
+  /// Returns the stream's flag that a variable length call ran out of space
+  /// or gave up, see KernelParams::retryPending. In unified memory.
+  int32_t* retryPending();
+
+  /// Clears the flag of retryPending() and restarts the launch sequence.
+  /// Called before launching a wave.
+  void clearRetryPending();
+
+  /// Returns the indices array for 'wrap' allocated by another installed
+  /// Executable, or nullptr if there is none.
+  int32_t** sharedWrapArray(const Executable& exe, int32_t wrap);
+
   /// Integrity check for error codes and row counts in host/device side
   /// statuses.
   void checkBlockStatuses() const;
@@ -1257,6 +1269,22 @@ class WaveStream {
   // Host side copy of BlockStatus.
   WaveBufferPtr hostBlockStatus_;
 
+  // True while filling the operands of a launch that retries lanes of the
+  // previous launch. Variable length results then keep their state.
+  bool isRetryLaunch_{false};
+
+  // Unified memory for retryPending().
+  WaveBufferPtr retryPending_;
+
+  // Sequence number of the last launch in the current wave.
+  int32_t launchSeq_{0};
+
+  // The indices array for each wrap, by the Executable that allocated it.
+  // Executables with an output or local wrapped at the same wrap and no input
+  // with it share the array, so that a filter in a later kernel wraps
+  // operands of earlier kernels too.
+  folly::F14FastMap<int32_t, std::pair<Executable*, int32_t**>> wrapArrays_;
+
   // Time when host side activity last started on 'this'.
   WaveTime start_;
 
@@ -1312,6 +1340,13 @@ struct LaunchControl {
         reinterpret_cast<char*>(hostAddress) + deviceOffset());
   }
 
+  /// Returns the address in 'hostData' for 'deviceAddress' in 'deviceData'.
+  template <typename T>
+  T* toHost(T* deviceAddress) const {
+    return reinterpret_cast<T*>(
+        reinterpret_cast<char*>(deviceAddress) - deviceOffset());
+  }
+
   /// Difference of the start of 'deviceData' and the start of 'hostData'.
   int64_t deviceOffset() const {
     return reinterpret_cast<int64_t>(deviceData->as<char>()) -
@@ -1347,6 +1382,11 @@ struct LaunchControl {
 
   /// Continue info for each Program in the launch.
   std::vector<ProgramLaunch> programInfo;
+
+  /// For a retry of variable length calls in a multibox kernel, true for
+  /// each box (branch) that has rows to retry. Boxes without return at once.
+  /// Empty if all boxes run.
+  std::vector<bool> retryBranches;
 };
 
 } // namespace facebook::velox::wave

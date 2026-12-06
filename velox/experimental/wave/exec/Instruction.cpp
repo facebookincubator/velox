@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include <folly/Synchronized.h>
+#include <folly/container/F14Map.h>
 #include <iostream>
 #include "velox/exec/HashJoinBridge.h"
 #include "velox/experimental/wave/exec/Wave.h"
@@ -22,6 +24,13 @@ DEFINE_int32(
     wave_max_reader_batch_rows,
     80 * 1024,
     "Max batch for Wave table scan");
+
+DEFINE_int32(
+    wave_block_per_row_elements,
+    2048,
+    "A row given up on by a variable length function gets a thread block if "
+    "its work (elements times the cost of an element) is at least this, else "
+    "a warp unless few rows gave up");
 
 namespace facebook::velox::wave {
 
@@ -523,6 +532,196 @@ void resupplyJoinTable(
   state->headerToDevice(*deviceStream);
   deviceStream->wait();
   WaveStream::releaseStream(std::move(deviceStream));
+}
+
+namespace {
+folly::Synchronized<folly::F14FastMap<int32_t, std::string>>& kernelMessages() {
+  static folly::Synchronized<folly::F14FastMap<int32_t, std::string>> messages;
+  return messages;
+}
+} // namespace
+
+void registerKernelMessage(int32_t key, std::string message) {
+  auto messages = kernelMessages().wlock();
+  auto it = messages->find(key);
+  VELOX_CHECK(
+      it == messages->end() || it->second == message,
+      "Duplicate message registration for key {}",
+      key);
+  (*messages)[key] = std::move(message);
+}
+
+std::string kernelMessage(int32_t key) {
+  auto messages = kernelMessages().rlock();
+  auto it = messages->find(key);
+  if (it == messages->end()) {
+    return fmt::format("No message for code {}", key);
+  }
+  return it->second;
+}
+
+namespace {
+std::atomic<int64_t> varlenRetryCounter{0};
+std::atomic<int64_t> varlenGiveUpCounter{0};
+std::atomic<int64_t> varlenBlockPerRowCounter{0};
+std::atomic<int64_t> varlenWarpPerRowCounter{0};
+} // namespace
+
+int64_t numVarlenBlockPerRowRows() {
+  return varlenBlockPerRowCounter;
+}
+
+int64_t numVarlenWarpPerRowRows() {
+  return varlenWarpPerRowCounter;
+}
+
+int64_t numVarlenRetries() {
+  return varlenRetryCounter;
+}
+
+int64_t numVarlenGiveUpKernels() {
+  return varlenGiveUpCounter;
+}
+
+int64_t numVarlenUnitsAllocated() {
+  return WaveVector::numVarlenUnitsAllocated();
+}
+
+int64_t numVarlenInstallments() {
+  return WaveVector::numVarlenInstallments();
+}
+
+namespace {
+// Returns true if a row given up on with 'work' gets a thread block, false
+// for a warp. 'fewRows' is true if the rows given up on in the launch would
+// leave most of the GPU idle with a warp each.
+bool isBlockPerRow(int64_t work, bool fewRows) {
+  constexpr int64_t kMinBlockWork = 4 * 32;
+  return work >= FLAGS_wave_block_per_row_elements ||
+      (fewRows && work >= kMinBlockWork);
+}
+
+// Runs the parallel kernel of 'inst' for the rows given up on in
+// 'allocator'. Each row gets a thread block or a warp by its work, see
+// isBlockPerRow(). Returns after the kernel is complete. Throws if the kernel
+// raised an error.
+void runGiveUps(
+    const AbstractVarlen& inst,
+    WaveStream& stream,
+    Executable& exe,
+    LaunchControl* control,
+    VarlenAllocator& allocator) {
+  VELOX_CHECK_GE(
+      inst.parallelEntryPoint,
+      0,
+      "Rows given up on but no parallel kernel: {}",
+      inst.toString());
+  VELOX_CHECK_NOT_NULL(control);
+  const int32_t numRows = allocator.numGiveUp;
+  auto* device = currentDevice();
+  const int64_t residentThreads =
+      static_cast<int64_t>(device->numSM) * device->maxThreadsPerSM;
+  const bool fewRows = static_cast<int64_t>(numRows) * 32 < residentThreads / 2;
+  std::vector<int32_t> blockRows;
+  std::vector<int32_t> warpRows;
+  for (auto i = 0; i < numRows; ++i) {
+    (isBlockPerRow(allocator.giveUpWork[i], fewRows) ? blockRows : warpRows)
+        .push_back(allocator.giveUpRows[i]);
+  }
+  varlenBlockPerRowCounter += static_cast<int64_t>(blockRows.size());
+  varlenWarpPerRowCounter += static_cast<int64_t>(warpRows.size());
+  constexpr int32_t kWarpsPerBlock = kBlockSize / 32;
+  const auto numWarpBlocks =
+      static_cast<int32_t>(bits::roundUp(warpRows.size(), kWarpsPerBlock)) /
+      kWarpsPerBlock;
+  const auto numBlocks = static_cast<int32_t>(blockRows.size()) + numWarpBlocks;
+  auto buffer = stream.arena().allocate<char>(
+      sizeof(int32_t) * numRows + sizeof(VarlenDispatch) * numBlocks + 8);
+  auto* rows = buffer->as<int32_t>();
+  std::copy(blockRows.begin(), blockRows.end(), rows);
+  std::copy(warpRows.begin(), warpRows.end(), rows + blockRows.size());
+  auto* dispatch = reinterpret_cast<VarlenDispatch*>(
+      buffer->as<char>() + bits::roundUp(sizeof(int32_t) * numRows, 8));
+  for (auto i = 0; i < blockRows.size(); ++i) {
+    dispatch[i] = {.first = i, .count = 1, .blockPerRow = 1, .pad = 0};
+  }
+  for (auto i = 0; i < numWarpBlocks; ++i) {
+    const auto first =
+        static_cast<int32_t>(blockRows.size()) + i * kWarpsPerBlock;
+    dispatch[blockRows.size() + i] = {
+        .first = first,
+        .count = std::min(kWarpsPerBlock, numRows - first),
+        .blockPerRow = 0,
+        .pad = 0};
+  }
+  VarlenParallelParams params{
+      *control->toHost(control->params.operands), rows, dispatch};
+  void* args[] = {&params};
+  auto deviceStream = WaveStream::streamFromReserve();
+  VELOX_CHECK_NOT_NULL(exe.programShared);
+  exe.programShared->kernel()->launch(
+      inst.parallelEntryPoint,
+      numBlocks,
+      kBlockSize,
+      0,
+      deviceStream.get(),
+      args);
+  deviceStream->wait();
+  WaveStream::releaseStream(std::move(deviceStream));
+  stream.stats().numKernels++;
+  if (allocator.giveUpError != 0) {
+    VELOX_USER_FAIL(kernelMessage(
+        static_cast<int32_t>(allocator.giveUpError & 0xffffffff)));
+  }
+}
+} // namespace
+
+bool AbstractVarlen::needsRetry(WaveStream& stream) const {
+  auto* exe = stream.executableByInstruction(this);
+  if (!exe) {
+    return false;
+  }
+  auto* vector = exe->operandVector(result->id);
+  return vector && vector->varlenNeedsRetry();
+}
+
+AdvanceResult AbstractVarlen::canAdvance(
+    WaveStream& stream,
+    LaunchControl* control,
+    OperatorState* /*state*/,
+    int32_t /*instructionIdx*/) const {
+  auto* exe = stream.executableByInstruction(this);
+  if (!exe) {
+    return {};
+  }
+  auto* vector = exe->operandVector(result->id);
+  if (!vector || !vector->varlen()) {
+    return {};
+  }
+  auto& allocator = *vector->varlen();
+  vector->countVarlenUnits();
+  if (!vector->varlenNeedsRetry()) {
+    return {};
+  }
+  ++varlenRetryCounter;
+  if (allocator.numGiveUp > 0) {
+    ++varlenGiveUpCounter;
+    runGiveUps(*this, stream, *exe, control, allocator);
+    allocator.numGiveUp = 0;
+    allocator.giveUpElements = 0;
+    vector->countVarlenUnits();
+  }
+  vector->growVarlen();
+  vector->clearVarlenOutcome();
+  return {
+      .numRows = stream.numRows(),
+      .continueLabel = continueLabel,
+      .isRetry = true};
+}
+
+std::string AbstractVarlen::toString() const {
+  return fmt::format(
+      "AbstractVarlen result={} label={}", result->toString(), continueLabel);
 }
 
 AdvanceResult AbstractHashBuild::canAdvance(

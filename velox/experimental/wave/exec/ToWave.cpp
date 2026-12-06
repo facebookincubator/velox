@@ -205,6 +205,15 @@ bool CompileState::compile() {
   if (!reserveMemory()) {
     VELOX_FAIL("Failed to reserve unified memory for Wave");
   }
+  // Values of the result columns that are constants. Kept as Variants, which
+  // do not hold memory from the Task's pools.
+  std::vector<std::pair<int32_t, Variant>> constantResults;
+  for (auto i = 0; i < resultOrder.size(); ++i) {
+    auto* op = operandById(resultOrder[i]);
+    if (op->constant) {
+      constantResults.emplace_back(i, op->constant->variantAt(0));
+    }
+  }
   auto waveOpUnique = std::make_unique<WaveDriver>(
       driver_.driverCtx(),
       outputType,
@@ -213,6 +222,7 @@ bool CompileState::compile() {
       std::move(arena_),
       std::move(operators_),
       std::move(resultOrder),
+      std::move(constantResults),
       runtime_);
   auto waveOp = waveOpUnique.get();
   waveOp->initialize();
@@ -220,6 +230,20 @@ bool CompileState::compile() {
   added.push_back(std::move(waveOpUnique));
   auto replaced = driverFactory_.replaceOperators(
       driver_, first, operatorIndex, std::move(added));
+  // The expressions of a replaced FilterProject hold memory from the Task's
+  // pools, e.g. string constants. Generated code and operands no longer
+  // reference them.
+  // Literals are inlined in the generated code.
+  for (auto& operand : operands_) {
+    operand->constant = nullptr;
+  }
+  for (auto& op : replaced) {
+    if (op->operatorType() == "FilterProject") {
+      op->close();
+      op.reset();
+    }
+  }
+  std::erase(replaced, nullptr);
   waveOp->setReplaced(std::move(replaced));
   return true;
 }
