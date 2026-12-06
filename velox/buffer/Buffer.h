@@ -25,6 +25,7 @@
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/base/CheckedArithmetic.h"
 #include "velox/common/base/Exceptions.h"
+#include "velox/common/base/Padded.h"
 #include "velox/common/base/Range.h"
 #include "velox/common/base/SimdUtil.h"
 #include "velox/common/memory/Memory.h"
@@ -796,6 +797,23 @@ class NonPODAlignedBuffer : public Buffer {
   // Needs to use this class from static methods of AlignedBuffer
   friend class AlignedBuffer;
 };
+
+/// Returns the data of 'buffer' as Padded. 'buffer' must not be a BufferView:
+/// the other buffers, AlignedBuffer and NonPODAlignedBuffer, keep
+/// simd::kPadding bytes past capacity().
+template <typename T>
+Padded<const T> paddedData(const Buffer& buffer) {
+  VELOX_CHECK(!buffer.isView(), "Padded data must not come from a BufferView.");
+  return Padded<const T>::assumePadded(buffer.as<T>());
+}
+
+/// Same as paddedData() for writing. 'buffer' must be mutable. A function that
+/// stores new values past the data needs room inside capacity() (see Padded).
+template <typename T>
+Padded<T> paddedMutableData(Buffer& buffer) {
+  VELOX_CHECK(!buffer.isView(), "Padded data must not come from a BufferView.");
+  return Padded<T>::assumePadded(buffer.asMutable<T>());
+}
 
 /// Releaser for a BufferView over memory that its creator keeps alive.
 struct NoopReleaser {
