@@ -55,6 +55,13 @@ class ArbitrationTimedLock {
   ArbitrationTimedLock(std::timed_mutex& mutex, uint64_t timeoutNs);
   ~ArbitrationTimedLock();
 
+  /// Tries to acquire 'mutex' within 'timeoutNs' without throwing. Returns a
+  /// lock that does not own 'mutex' if the wait times out. In TSAN build, waits
+  /// until 'mutex' is acquired.
+  static std::unique_lock<std::timed_mutex> tryLock(
+      std::timed_mutex& mutex,
+      uint64_t timeoutNs);
+
  private:
   std::timed_mutex& mutex_;
 };
@@ -231,15 +238,23 @@ class ArbitrationParticipant
   uint64_t shrink(bool reclaimAll = false);
 
   /// Invoked to reclaim used memory from this memory pool with specified
-  /// 'targetBytes'. The function returns the actually freed capacity.
+  /// 'targetBytes'. The function returns the actually freed capacity. If the
+  /// reclaim lock is not acquired within 'maxWaitTimeNs', returns 0 without
+  /// reclaiming, as another reclaim or abort of this participant is running.
+  /// If the reclaim fails, aborts the memory pool with the reclaim lock held.
   uint64_t reclaim(
       uint64_t targetBytes,
       uint64_t maxWaitTimeNs,
       MemoryReclaimer::Stats& stats) noexcept;
 
-  /// Invoked to abort the query memory pool and returns the reclaimed bytes
-  /// after abort.
-  uint64_t abort(const std::exception_ptr& error) noexcept;
+  /// Invoked to abort the query memory pool with the error returned by
+  /// 'makeErrorFn', and returns the reclaimed bytes after abort. If the reclaim
+  /// lock is not acquired within 'maxWaitTimeNs', as a reclaim of this
+  /// participant is running, returns std::nullopt without calling 'makeErrorFn'
+  /// or aborting.
+  std::optional<uint64_t> abort(
+      const std::function<std::exception_ptr()>& makeErrorFn,
+      uint64_t maxWaitTimeNs) noexcept;
 
   /// Returns true if the query memory pool has been aborted.
   bool aborted() const {
@@ -328,6 +343,8 @@ class ArbitrationParticipant
   uint64_t minGrowCapacity() const;
 
   // Aborts the query memory pool and returns the reclaimed bytes after abort.
+  // The caller must hold 'reclaimMutex_', so that the abort never closes an
+  // operator that a reclaim of this participant is spilling.
   uint64_t abortLocked(const std::exception_ptr& error) noexcept;
 
   uint64_t shrinkLocked(bool reclaimAll);
