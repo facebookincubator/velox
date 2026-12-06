@@ -19,6 +19,7 @@
 #include "velox/core/PlanNode.h"
 #include "velox/expression/FunctionSignature.h"
 
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -45,6 +46,19 @@ StepAwareAggregationRegistry& getReduceAggregationRegistry();
 /// themselves, per physical registry: an aggregator that honors a mask on one
 /// path says nothing about an aggregator for the same function on the other.
 std::unordered_set<std::string>& maskSupportedAggregations(
+    const StepAwareAggregationRegistry& registry);
+
+/// Decides from the raw input types of an aggregate whether its cuDF
+/// aggregator takes them.
+using RawInputTypeCheck = std::function<bool(const std::vector<TypePtr>&)>;
+
+/// The raw input type checks of the aggregation functions of 'registry', by
+/// name (already prefixed). 'registry' is getGroupbyAggregationRegistry() or
+/// getReduceAggregationRegistry(); any other registry fails. A function whose
+/// signatures bind more raw input types than its aggregator takes registers
+/// one, next to those signatures. The check holds at every step, so that the
+/// steps of one aggregation run all on the GPU or all on the CPU.
+std::unordered_map<std::string, RawInputTypeCheck>& rawInputTypeChecks(
     const StepAwareAggregationRegistry& registry);
 
 /// Shared registration helpers used to populate a target physical registry.

@@ -12,6 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Kept apart from velox_cudf_exec so that only this file sees the
+# datasketches-cuda, cudax and datasketches-cpp include directories.
+add_library(velox_cudf_theta_sketch ThetaSketchDevice.cu)
+target_link_libraries(velox_cudf_theta_sketch PUBLIC cudf::cudf PRIVATE datasketches::cuda)
+
 add_library(
   velox_cudf_exec
   AggregationRegistry.cpp
@@ -61,6 +66,7 @@ target_link_libraries(
     velox_cudf_expression
     velox_cudf_hive_connector
     velox_cudf_iceberg_connector
+    velox_cudf_theta_sketch
     velox_cudf_vector
     velox_exception
     velox_exec

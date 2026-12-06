@@ -16,10 +16,37 @@
 
 #include "velox/experimental/cudf/exec/AggregationRegistry.h"
 #include "velox/experimental/cudf/exec/PrestoAggregateFunctions.h"
+#include "velox/experimental/cudf/exec/ThetaSketchDevice.h"
+#include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
+#include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 
 #include "velox/expression/FunctionSignature.h"
 
 namespace facebook::velox::cudf_velox {
+namespace {
+
+bool isThetaSketchRawInputSupported(const std::vector<TypePtr>& rawInputTypes) {
+  if (rawInputTypes.size() != 1) {
+    return false;
+  }
+  // The CPU function has no signature for VARBINARY or for a logical type
+  // other than DATE and DECIMAL, though cuDF holds them as types it supports.
+  const auto& type = rawInputTypes[0];
+  if (type->isVarbinary() ||
+      !(type->isDate() || type->isDecimal() || isPlainType(type))) {
+    return false;
+  }
+  return isTypeSupportedByCudf(type) &&
+      detail::isThetaSketchInputSupported(veloxToCudfDataType(type).id());
+}
+
+bool isSumDataSizeForStatsRawInputSupported(
+    const std::vector<TypePtr>& rawInputTypes) {
+  return rawInputTypes.size() == 1 &&
+      (rawInputTypes[0]->isVarchar() || rawInputTypes[0]->isVarbinary());
+}
+
+} // namespace
 
 void registerPrestoAggregateFunctions(const std::string& prefix) {
   using exec::FunctionSignatureBuilder;
@@ -118,6 +145,50 @@ void registerPrestoAggregateFunctions(const std::string& prefix) {
           .returnType("real")
           .argumentType("row(double,bigint)")
           .build());
+
+  // sketch_theta and sum_data_size_for_stats are global only. Their raw-input
+  // steps bind any type, which their raw input type check narrows, and their
+  // merge steps bind their intermediate type. Both honor a FILTER mask: their
+  // masked rows are null-injected, and nulls are neither sketched nor counted.
+  auto registerReduceOnly = [&](const std::string& name,
+                                const std::string& intermediateType,
+                                RawInputTypeCheck rawInputTypeCheck) {
+    for (auto step :
+         {core::AggregationNode::Step::kSingle,
+          core::AggregationNode::Step::kPartial}) {
+      appendReduceAggregationFunctionForStep(
+          prefix + name,
+          step,
+          FunctionSignatureBuilder()
+              .typeVariable("T")
+              .returnType(intermediateType)
+              .argumentType("T")
+              .build());
+    }
+    for (auto step :
+         {core::AggregationNode::Step::kIntermediate,
+          core::AggregationNode::Step::kFinal}) {
+      appendReduceAggregationFunctionForStep(
+          prefix + name,
+          step,
+          FunctionSignatureBuilder()
+              .returnType(intermediateType)
+              .argumentType(intermediateType)
+              .build());
+    }
+    maskSupportedAggregations(getReduceAggregationRegistry())
+        .insert(prefix + name);
+    rawInputTypeChecks(getReduceAggregationRegistry())[prefix + name] =
+        std::move(rawInputTypeCheck);
+  };
+  // Every step returns the serialized sketch the CPU function returns.
+  registerReduceOnly(
+      "sketch_theta", "varbinary", isThetaSketchRawInputSupported);
+  // The merge steps sum the sizes of the partial results.
+  registerReduceOnly(
+      "sum_data_size_for_stats",
+      "bigint",
+      isSumDataSizeForStatsRawInputSupported);
 
   // array_agg takes any element type the GPU operators convert; the result
   // type check of the registry validation keeps the other types on the CPU.

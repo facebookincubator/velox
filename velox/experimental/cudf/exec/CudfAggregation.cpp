@@ -427,6 +427,17 @@ bool canAggregationBeEvaluatedByRegistry(
     return false;
   }
 
+  // A function may register a raw input type check. A companion function can
+  // carry its intermediate type as its raw input type, which the check cannot
+  // judge, so its companion functions stay on the CPU.
+  const auto& checks = rawInputTypeChecks(registry);
+  if (auto checkIt = checks.find(originalName); checkIt != checks.end()) {
+    if (isCompanionAggregateName(call.name()) ||
+        !checkIt->second(rawInputTypes)) {
+      return false;
+    }
+  }
+
   if (isCountFunctionName(call.name())) {
     return true;
   }
