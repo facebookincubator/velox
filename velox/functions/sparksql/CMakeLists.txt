@@ -64,6 +64,7 @@ velox_add_library(
   String.cpp
   SubfieldFilterParser.cpp
   TimestampUtils.cpp
+  ToPrettyString.cpp
   Transform.cpp
   TransformKeys.cpp
   UnscaledValueFunction.cpp
