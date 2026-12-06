@@ -99,7 +99,8 @@ bool SortingWriter::finish() {
 
 folly::F14FastMap<std::string, RuntimeMetric> SortingWriter::runtimeStats()
     const {
-  auto stats = outputWriter_->runtimeStats();
+  auto stats = outputWriter_ == nullptr ? outputWriterStats_
+                                        : outputWriter_->runtimeStats();
   if (!dedupeKeyChannels_.empty()) {
     stats[kSortingWriterDedupedRows] = RuntimeMetric(
         static_cast<int64_t>(dedupedRows_), RuntimeCounter::Unit::kNone);
@@ -171,7 +172,10 @@ std::unique_ptr<dwio::common::FileMetadata> SortingWriter::close() {
   VELOX_CHECK(isFinishing());
   setState(State::kClosed);
   VELOX_CHECK_NULL(sortBuffer_);
-  return outputWriter_->close();
+  auto metadata = outputWriter_->close();
+  outputWriterStats_ = outputWriter_->runtimeStats();
+  outputWriter_.reset();
+  return metadata;
 }
 
 void SortingWriter::abort() {

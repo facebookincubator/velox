@@ -386,6 +386,9 @@ IcebergDataSink::IcebergDataSink(
       "Iceberg writer does not convert Velox's internal geometry encoding to "
       "ISO WKB. Geospatial support in the Iceberg connector is currently "
       "read-only.");
+  VELOX_USER_CHECK(
+      !insertTableHandle->inputSortedOnPartitionAndBucketKeys(),
+      "Eagerly closing files is not supported for Iceberg writes");
 
   commitPartitionValue_.resize(maxOpenWriters_);
 

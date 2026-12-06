@@ -160,6 +160,9 @@ class HiveInsertTableHandle : public ConnectorInsertTableHandle {
   /// no rows. Not supported for a bucketed or partitioned write. An engine
   /// that assigns each task one bucket uses it, without a bucket property, so
   /// that every bucket has a file.
+  /// @param inputSortedOnPartitionAndBucketKeys Whether the engine guarantees
+  /// the input is ordered on the partition and bucket keys, so the data sink
+  /// closes a writer once the input moves past its partition and bucket.
   HiveInsertTableHandle(
       std::vector<HiveColumnHandlePtr> inputColumns,
       std::shared_ptr<const LocationHandle> locationHandle,
@@ -173,7 +176,8 @@ class HiveInsertTableHandle : public ConnectorInsertTableHandle {
       FileNameGeneratorPtr fileNameGenerator =
           std::make_shared<const HiveInsertFileNameGenerator>(),
       const std::unordered_map<std::string, std::string>& storageParameters =
-          {});
+          {},
+      bool inputSortedOnPartitionAndBucketKeys = false);
 
 #ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
   /// Leaves the behavior for existing partitions unset: the writers read it
@@ -203,7 +207,8 @@ class HiveInsertTableHandle : public ConnectorInsertTableHandle {
             serdeParameters,
             ensureFiles,
             std::move(fileNameGenerator),
-            storageParameters) {
+            storageParameters,
+            /*inputSortedOnPartitionAndBucketKeys=*/false) {
     VELOX_CHECK_NULL(writerOptions);
   }
 #endif
@@ -250,6 +255,10 @@ class HiveInsertTableHandle : public ConnectorInsertTableHandle {
   std::optional<HiveConfig::InsertExistingPartitionsBehavior>
   insertExistingPartitionsBehavior() const {
     return insertExistingPartitionsBehavior_;
+  }
+
+  bool inputSortedOnPartitionAndBucketKeys() const {
+    return inputSortedOnPartitionAndBucketKeys_;
   }
 
   const FileNameGeneratorPtr& fileNameGenerator() const {
@@ -302,7 +311,8 @@ class HiveInsertTableHandle : public ConnectorInsertTableHandle {
       const std::unordered_map<std::string, std::string>& serdeParameters,
       bool writeEmptyFile,
       FileNameGeneratorPtr fileNameGenerator,
-      const std::unordered_map<std::string, std::string>& storageParameters);
+      const std::unordered_map<std::string, std::string>& storageParameters,
+      bool inputSortedOnPartitionAndBucketKeys);
 
   const std::optional<HiveConfig::InsertExistingPartitionsBehavior>
       insertExistingPartitionsBehavior_;
@@ -315,6 +325,7 @@ class HiveInsertTableHandle : public ConnectorInsertTableHandle {
   const std::unordered_map<std::string, std::string> storageParameters_;
   const std::vector<column_index_t> partitionChannels_;
   const std::vector<column_index_t> nonPartitionChannels_;
+  const bool inputSortedOnPartitionAndBucketKeys_;
 };
 
 } // namespace facebook::velox::connector::hive
