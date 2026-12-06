@@ -119,6 +119,17 @@ annotation, definition level, repetition level, and compression when useful.
   reading file decimals with larger requested precision. Data is
   `a = 100.01..100.20` and `b = 100000000000000.00001..00020`.
 
+### `decimal_byte_array_plain.parquet`
+
+- Metadata (checked from the Parquet footer and page headers):
+  `created_by=parquet-cpp-velox version 0.0.0`, 1 row, 1 row group, required
+  `tag_id: BYTE_ARRAY Decimal(20,0)` and optional
+  `update_time: BYTE_ARRAY Decimal(20,0)`, uncompressed. Both data pages use
+  PLAIN encoding, without dictionary pages or statistics.
+- Purpose: Tests filtering and projecting long decimals stored as variable-length
+  byte arrays. The row contains `tag_id = 64` and
+  `update_time = 10000000000000000000`.
+
 ### `decimal_dict.parquet`
 
 - Metadata: `created_by=parquet-mr version 1.12.2`, 6 rows, 1 row group,
