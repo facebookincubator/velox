@@ -29,8 +29,10 @@
 #include "velox/dwio/parquet/reader/ParquetColumnReader.h"
 #include "velox/dwio/parquet/reader/ParquetStatsContext.h"
 #include "velox/dwio/parquet/reader/StructColumnReader.h"
+#include "velox/dwio/parquet/reader/TimestampWithTimeZoneFilter.h"
 #include "velox/dwio/parquet/thrift/ParquetThrift.h"
 #include "velox/functions/lib/string/StringImpl.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 
 namespace facebook::velox::parquet {
 
@@ -166,6 +168,53 @@ bool shouldUnwrapArrayOfRow(
       (parent.converted_type() &&
        *parent.converted_type() == thrift::ConvertedType::LIST);
   return parentIsList && isLegacyListElementGroup(parent, child);
+}
+
+// True when the column is a TIMESTAMP logical type whose values are stored as a
+// UTC instant. Iceberg writes `timestamptz` as TIMESTAMP(isAdjustedToUTC=true),
+// which is the only shape that carries the instant contract TIMESTAMP WITH TIME
+// ZONE needs. The legacy ConvertedType spellings do not record the flag at all,
+// so a column annotated only that way is deliberately not accepted: labelling
+// an unflagged column UTC would be a guess, not a conversion.
+bool isUtcAdjustedTimestamp(const thrift::SchemaElement& schemaElement) {
+  // Taken by value: a thrift field_ref must not be const-qualified, and binding
+  // it to a const reference makes operator-> the deprecated const overload.
+  auto logicalType = schemaElement.logicalType();
+  if (!logicalType ||
+      logicalType->getType() != thrift::LogicalType::Type::TIMESTAMP) {
+    return false;
+  }
+  return *logicalType->get_TIMESTAMP().isAdjustedToUTC();
+}
+
+// A Parquet timestamp column may be read either as a wall-clock TIMESTAMP or,
+// if it is a UTC instant, as TIMESTAMP WITH TIME ZONE. Which one you get is
+// decided by the REQUESTED type, never by the file alone: flipping the file
+// type whenever isAdjustedToUTC is set would silently change the type of every
+// existing Hive table over UTC-normalised parquet timestamps. A legacy repeated
+// primitive is read as an ARRAY of its element, so the request is for the
+// array's element type.
+bool requestsTimestampWithTimeZone(
+    const TypePtr& requestedType,
+    bool isRepeated) {
+  if (requestedType == nullptr) {
+    return false;
+  }
+  if (requestedType->isArray() && isRepeated) {
+    return isTimestampWithTimeZoneType(requestedType->asArray().elementType());
+  }
+  return isTimestampWithTimeZoneType(requestedType);
+}
+
+// Returns TIMESTAMP WITH TIME ZONE for a column annotated
+// TIMESTAMP(isAdjustedToUTC=true) and fails for any other column.
+TypePtr timestampWithTimeZoneType(const thrift::SchemaElement& schemaElement) {
+  VELOX_USER_CHECK(
+      isUtcAdjustedTimestamp(schemaElement),
+      "TIMESTAMP WITH TIME ZONE requires a Parquet column annotated "
+      "TIMESTAMP(isAdjustedToUTC=true): {}",
+      *schemaElement.name());
+  return TIMESTAMP_WITH_TIME_ZONE();
 }
 
 // An unannotated array in Parquet is a repeated field that is not explicitly
@@ -1292,12 +1341,16 @@ TypePtr ReaderBase::convertType(
                     requestedType,
                     isRepeated,
                     [](const TypePtr& type) {
-                      return type->kind() == TypeKind::TIMESTAMP;
+                      return type->kind() == TypeKind::TIMESTAMP ||
+                          isTimestampWithTimeZoneType(type);
                     }),
             kTypeMappingErrorFmtStr,
             "TIMESTAMP",
             requestedType->toString(),
             *schemaElement.name());
+        if (requestsTimestampWithTimeZone(requestedType, isRepeated)) {
+          return timestampWithTimeZoneType(schemaElement);
+        }
         return TIMESTAMP();
 
       case thrift::ConvertedType::DECIMAL: {
@@ -1469,12 +1522,16 @@ TypePtr ReaderBase::convertType(
                       requestedType,
                       isRepeated,
                       [](const TypePtr& type) {
-                        return type->kind() == TypeKind::TIMESTAMP;
+                        return type->kind() == TypeKind::TIMESTAMP ||
+                            isTimestampWithTimeZoneType(type);
                       }),
               kTypeMappingErrorFmtStr,
               "TIMESTAMP",
               requestedType->toString(),
               *schemaElement.name());
+          if (requestsTimestampWithTimeZone(requestedType, isRepeated)) {
+            return timestampWithTimeZoneType(schemaElement);
+          }
           return TIMESTAMP();
         }
         VELOX_CHECK(
@@ -2047,6 +2104,18 @@ std::unique_ptr<dwio::common::ColumnStatistics> ParquetReader::columnStatistics(
     builder->merge(*rowGroupStats);
   }
 
+  if (isTimestampWithTimeZoneType(parquetNode.type())) {
+    // File-level filters are tested over the column type, so report packed
+    // values rather than the file's raw ticks.
+    VELOX_CHECK(
+        parquetNode.logicalType_.has_value(),
+        "A TIMESTAMP WITH TIME ZONE column must have a Parquet logical type: {}",
+        parquetNode.name_);
+    return TimestampWithTimeZoneFilter::toPackedStatistics(
+        *builder->build(),
+        TimestampWithTimeZoneFilter::filePrecision(
+            parquetNode.logicalType_.value()));
+  }
   return builder->build();
 }
 

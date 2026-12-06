@@ -18,6 +18,7 @@
 #include "velox/dwio/common/Reader.h"
 #include "velox/dwio/common/SelectiveStructColumnReader.h"
 #include "velox/dwio/common/Statistics.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
 #include <gmock/gmock.h>
@@ -322,6 +323,27 @@ TEST_F(ScanSpecTest, testFilters) {
         std::make_shared<BigintRange>(100, 200, false));
     EXPECT_TRUE(testFilters(scanSpec, reader));
   }
+}
+
+// Statistics over packed TIMESTAMP WITH TIME ZONE values prune like those of
+// any other BIGINT column. A format whose statistics hold something else, such
+// as Parquet, converts them before calling testFilter.
+TEST_F(ScanSpecTest, testFilterPrunesTimestampWithTimeZone) {
+  dwio::common::IntegerColumnStatistics stats(
+      /*valueCount=*/100,
+      /*hasNull=*/false,
+      /*rawSize=*/std::nullopt,
+      /*size=*/std::nullopt,
+      /*min=*/pack(100, 0),
+      /*max=*/pack(200, 0),
+      /*sum=*/std::nullopt);
+
+  constexpr auto kMax = std::numeric_limits<int64_t>::max();
+  const BigintRange above(pack(300, 0), kMax, false);
+  const BigintRange overlapping(pack(150, 0), kMax, false);
+  EXPECT_FALSE(testFilter(&above, &stats, 100, TIMESTAMP_WITH_TIME_ZONE()));
+  EXPECT_TRUE(
+      testFilter(&overlapping, &stats, 100, TIMESTAMP_WITH_TIME_ZONE()));
 }
 
 // A child added after a snapshot was taken appears at the end of the next one.

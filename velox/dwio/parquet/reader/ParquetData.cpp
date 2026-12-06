@@ -18,6 +18,8 @@
 
 #include "velox/dwio/common/BufferedInput.h"
 #include "velox/dwio/parquet/reader/ParquetStatsContext.h"
+#include "velox/dwio/parquet/reader/TimestampWithTimeZoneFilter.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 
 namespace facebook::velox::parquet {
 
@@ -101,6 +103,27 @@ bool ParquetData::rowGroupMatches(
         rowGroup.numRows(),
         type_->convertedType_,
         type_->logicalType_);
+    if (isTimestampWithTimeZoneType(type)) {
+      // Statistics hold the file's raw ticks while the filter holds packed
+      // values, so compare both in UTC milliseconds.
+      VELOX_CHECK(
+          type_->logicalType_.has_value(),
+          "A TIMESTAMP WITH TIME ZONE column must have a Parquet logical type: "
+          "{}",
+          type_->name_);
+      const auto millisFilter =
+          TimestampWithTimeZoneFilter::toMillisFilter(*filter);
+      const auto millisStatistics =
+          TimestampWithTimeZoneFilter::toMillisStatistics(
+              *columnStats,
+              TimestampWithTimeZoneFilter::filePrecision(
+                  type_->logicalType_.value()));
+      return testFilter(
+          millisFilter.get(),
+          millisStatistics.get(),
+          rowGroup.numRows(),
+          BIGINT());
+    }
     return testFilter(filter, columnStats.get(), rowGroup.numRows(), type);
   }
   return true;
