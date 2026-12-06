@@ -23,6 +23,13 @@
 /// codes of other engines. See SparkErrors.h for how to use and add them.
 namespace facebook::velox::functions::sparksql::spark_error_code {
 
+inline constexpr std::string_view kArithmeticOverflow =
+    "SPARK:ARITHMETIC_OVERFLOW";
 inline constexpr std::string_view kDivideByZero = "SPARK:DIVIDE_BY_ZERO";
+/// WITHOUT_SUGGESTION is a sub-condition of INTERVAL_ARITHMETIC_OVERFLOW. Spark
+/// uses it when no try_* function can be suggested, e.g. negating an interval.
+inline constexpr std::string_view kIntervalArithmeticOverflowWithoutSuggestion =
+    "SPARK:INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION";
+inline constexpr std::string_view kRemainderByZero = "SPARK:REMAINDER_BY_ZERO";
 
 } // namespace facebook::velox::functions::sparksql::spark_error_code
