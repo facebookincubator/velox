@@ -366,30 +366,31 @@ constexpr uint32_t kDefault = HybridFlatMap::kDefaultGroupId;
 constexpr auto kBitmap = HybridFlatMap::KeyPresenceMode::kBitmap;
 constexpr auto kKeyList = HybridFlatMap::KeyPresenceMode::kKeyList;
 
-// Keys come back canonical and sorted, by value for integer keys: 9 before 10.
-TEST(HybridFlatMapTest, constructorSortsKeys) {
+// Keys come back canonical and in the order given, sorted neither by value
+// nor as strings: 9, 10, -3 stay in that order.
+TEST(HybridFlatMapTest, constructorKeepsKeyOrder) {
   EXPECT_EQ(
       HybridFlatMap(
           ScalarKind::Int64,
           config({{0, {"9", "10", "-3"}}, {4, {"2"}}, {kDefault, {}}}),
           kBitmap)
           .groups(),
-      config({{0, {"-3", "9", "10"}}, {4, {"2"}}, {kDefault, {}}}));
+      config({{0, {"9", "10", "-3"}}, {4, {"2"}}, {kDefault, {}}}));
   EXPECT_EQ(
       HybridFlatMap(
           ScalarKind::String,
           config({{0, {"b", "a"}}, {kDefault, {}}}),
           kBitmap)
           .groups(),
-      config({{0, {"a", "b"}}, {kDefault, {}}}));
-  // Only the last key is out of order, so the whole group must be checked.
+      config({{0, {"b", "a"}}, {kDefault, {}}}));
+  // Only the last key is out of order, and it stays last.
   EXPECT_EQ(
       HybridFlatMap(
           ScalarKind::String,
           config({{0, {"b", "c", "d", "a"}}, {kDefault, {}}}),
           kBitmap)
           .groups(),
-      config({{0, {"a", "b", "c", "d"}}, {kDefault, {}}}));
+      config({{0, {"b", "c", "d", "a"}}, {kDefault, {}}}));
   // A Default-only configuration is valid: Default holds every key.
   EXPECT_EQ(
       HybridFlatMap(ScalarKind::Int32, config({{kDefault, {}}}), kBitmap)

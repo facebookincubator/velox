@@ -2724,6 +2724,10 @@ void NimbleWriterFuzzer::readAndVerify(
 
     velox::dwio::common::RowReaderOptions rowOptions;
     rowOptions.setRequestedType(schema);
+
+    // Covers the reads that nimble_scan_fast_path turns on, such as Constant
+    // chunks read in bulk.
+    rowOptions.setNimbleScanFastPath(true);
     auto rowReader = reader->createRowReader(rowOptions);
 
     auto result = velox::BaseVector::create(schema, 0, leafPool_.get());
@@ -3483,6 +3487,10 @@ void NimbleWriterFuzzer::verifyPointLookup(
       options_.seed);
   velox::dwio::common::RowReaderOptions rowOptions;
   rowOptions.setRequestedType(schema);
+
+  // Covers the reads that nimble_scan_fast_path turns on: a Constant chunk's
+  // filter is tested once, and an IS NULL filter reads only the null bits.
+  rowOptions.setNimbleScanFastPath(true);
   auto rowReader = reader->createRowReader(rowOptions);
 
   size_t numRowsRead{0};

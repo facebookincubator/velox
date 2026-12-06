@@ -18,6 +18,7 @@
 #include <folly/container/IntrusiveList.h>
 #include <folly/stop_watch.h>
 
+#include "velox/common/EnumDeclare.h"
 #include "velox/common/base/SkewedPartitionBalancer.h"
 #include "velox/core/PlanFragment.h"
 #include "velox/core/QueryCtx.h"
@@ -45,7 +46,6 @@ class VectorSearchJoinBridge;
 class SplitListener;
 
 class FixedPointLoop;
-struct FixedPointExecutionStats;
 struct FixedPointOptions;
 struct NestedFixedPoint;
 class PersistentState;
@@ -78,6 +78,13 @@ struct TaskDeletionLatch {
 
 class Task : public std::enable_shared_from_this<Task> {
  public:
+  /// Receives 'partial', the partial aggregates an Observe operator computed
+  /// over the rows of one driver, keyed by the ObserveNode's id. Drivers call
+  /// it concurrently, so it must be thread-safe. 'partial' is allocated from
+  /// the operator's pool: copy it to keep it past the call.
+  using ObservedCallback = std::function<
+      void(const core::PlanNodeId& planNodeId, const RowVector& partial)>;
+
   /// Threading mode the task is executed.
   enum class ExecutionMode {
     /// Mode that executes the query serially (single-threaded) on the calling
@@ -88,6 +95,8 @@ class Task : public std::enable_shared_from_this<Task> {
     /// multiple driver threads and manages their lifecycle.
     kParallel,
   };
+
+  VELOX_DECLARE_EMBEDDED_ENUM_NAME(ExecutionMode);
 
   /// Creates a task to execute a plan fragment, but doesn't start execution
   /// until Task::start() method is called.
@@ -115,6 +124,8 @@ class Task : public std::enable_shared_from_this<Task> {
   /// and callback options. Default is std::nullopt (no spilling).
   /// @param onError Optional callback to receive an exception if task
   /// execution fails.
+  /// @param onObserved Receives the partial aggregates of each ObserveNode in
+  /// the plan. Required for a plan with an ObserveNode.
   /// @param fixedPointOptions Coordinator-supplied hooks for a plan containing
   /// a FixedPointNode, or nullptr for none.  Ignored for any other plan.
   /// @param nested Set only by a FixedPointLoop on a sub-task it creates, to
@@ -130,6 +141,7 @@ class Task : public std::enable_shared_from_this<Task> {
       int32_t memoryArbitrationPriority = 0,
       std::optional<common::SpillDiskOptions> spillDiskOpts = std::nullopt,
       std::function<void(std::exception_ptr)> onError = nullptr,
+      ObservedCallback onObserved = nullptr,
       const FixedPointOptions* fixedPointOptions = nullptr,
       const NestedFixedPoint* nested = nullptr);
 
@@ -143,6 +155,7 @@ class Task : public std::enable_shared_from_this<Task> {
       int32_t memoryArbitrationPriority = 0,
       std::optional<common::SpillDiskOptions> spillDiskOpts = std::nullopt,
       std::function<void(std::exception_ptr)> onError = nullptr,
+      ObservedCallback onObserved = nullptr,
       const FixedPointOptions* fixedPointOptions = nullptr,
       const NestedFixedPoint* nested = nullptr);
 
@@ -413,13 +426,6 @@ class Task : public std::enable_shared_from_this<Task> {
   /// structure.
   TaskStats taskStats() const;
 
-  /// Experimental: the returned struct may change without notice, so projects
-  /// outside Velox should not depend on it yet.  Returns a snapshot of the
-  /// execution statistics of the fixed point this task runs, or std::nullopt
-  /// when it runs none.  Callable at any time, including while the fixed point
-  /// runs and after it fails.
-  std::optional<FixedPointExecutionStats> fixedPointExecutionStats() const;
-
   /// Information about an operator call that helps debugging stuck calls.
   struct OpCallInfo {
     size_t durationMs;
@@ -657,6 +663,13 @@ class Task : public std::enable_shared_from_this<Task> {
 
   void setError(const std::string& message);
 
+  /// Hands 'partial', the partial aggregates the Observe operator of
+  /// 'planNodeId' computed over the rows of one driver, to the onObserved
+  /// callback.
+  void publishObserved(
+      const core::PlanNodeId& planNodeId,
+      const RowVector& partial) const;
+
   /// Returns all the peer operators of the 'caller' operator from a given
   /// 'pipelineId' in this task.
   std::vector<Operator*> findPeerOperators(int pipelineId, Operator* caller);
@@ -769,9 +782,9 @@ class Task : public std::enable_shared_from_this<Task> {
   /// will transition the state.
   void setAllOutputConsumed();
 
-  /// Adds 'stats' to the cumulative total stats for the operator in the Task
-  /// stats. Called from Drivers upon their closure.
-  void addOperatorStats(OperatorStats& stats);
+  /// Moves the stats of 'op' into the cumulative total stats for the operator
+  /// in the Task stats. Called from Drivers upon their closure.
+  void addOperatorStats(Operator& op);
 
   /// Adds per driver statistics.  Called from Drivers upon their closure.
   void addDriverStats(int pipelineId, DriverStats stats);
@@ -1010,6 +1023,7 @@ class Task : public std::enable_shared_from_this<Task> {
       ConsumerSupplier consumerSupplier,
       int32_t memoryArbitrationPriority = 0,
       std::function<void(std::exception_ptr)> onError = nullptr,
+      ObservedCallback onObserved = nullptr,
       std::weak_ptr<PersistentState> fixedPointState = {},
       std::shared_ptr<memory::MemoryPool> fixedPointStatePool = nullptr,
       std::shared_ptr<TaskDeletionLatch> ownerDeletionLatch = nullptr,
@@ -1517,6 +1531,9 @@ class Task : public std::enable_shared_from_this<Task> {
   // that is, setError() is called for the first time.
   std::function<void(std::exception_ptr)> onError_;
 
+  // Receives the partial aggregates of the plan's ObserveNodes.
+  const ObservedCallback onObserved_;
+
   std::vector<std::unique_ptr<DriverFactory>> driverFactories_;
   // A slot holds its driver until the driver has closed. A terminated driver
   // cannot run but may still be closing, so getDriver() returns null for it.
@@ -1855,18 +1872,8 @@ bool registerSplitListenerFactory(
 bool unregisterSplitListenerFactory(
     const std::shared_ptr<SplitListenerFactory>& factory);
 
-std::string executionModeString(Task::ExecutionMode mode);
-
 std::ostream& operator<<(std::ostream& out, Task::ExecutionMode mode);
 
 } // namespace facebook::velox::exec
 
-template <>
-struct fmt::formatter<facebook::velox::exec::Task::ExecutionMode>
-    : formatter<std::string> {
-  auto format(facebook::velox::exec::Task::ExecutionMode m, format_context& ctx)
-      const {
-    return formatter<std::string>::format(
-        facebook::velox::exec::executionModeString(m), ctx);
-  }
-};
+VELOX_EMBEDDED_ENUM_FORMATTER(facebook::velox::exec::Task, ExecutionMode);

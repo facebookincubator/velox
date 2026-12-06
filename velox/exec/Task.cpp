@@ -24,7 +24,9 @@
 #include <string>
 
 #include <folly/Conv.h>
+#include <folly/container/F14Map.h>
 
+#include "velox/common/EnumDefine.h"
 #include "velox/common/base/Counters.h"
 #include "velox/common/base/StatsReporter.h"
 #include "velox/common/file/FileSystems.h"
@@ -305,19 +307,21 @@ void noMoreSplitsForStore(
 
 } // namespace
 
-std::string executionModeString(Task::ExecutionMode mode) {
-  switch (mode) {
-    case Task::ExecutionMode::kSerial:
-      return "Serial";
-    case Task::ExecutionMode::kParallel:
-      return "Parallel";
-    default:
-      return fmt::format("Unknown {}", static_cast<int>(mode));
-  }
+namespace {
+const auto& executionModeNames() {
+  static const folly::F14FastMap<Task::ExecutionMode, std::string_view> kNames =
+      {
+          {Task::ExecutionMode::kSerial, "Serial"},
+          {Task::ExecutionMode::kParallel, "Parallel"},
+      };
+  return kNames;
 }
+} // namespace
+
+VELOX_DEFINE_EMBEDDED_ENUM_NAME(Task, ExecutionMode, executionModeNames)
 
 std::ostream& operator<<(std::ostream& out, Task::ExecutionMode mode) {
-  return out << executionModeString(mode);
+  return out << Task::toName(mode);
 }
 
 std::string taskStateString(TaskState state) {
@@ -403,6 +407,7 @@ std::shared_ptr<Task> Task::create(
     int32_t memoryArbitrationPriority,
     std::optional<common::SpillDiskOptions> spillDiskOpts,
     std::function<void(std::exception_ptr)> onError,
+    ObservedCallback onObserved,
     const FixedPointOptions* fixedPointOptions,
     const NestedFixedPoint* nested) {
   return Task::create(
@@ -416,6 +421,7 @@ std::shared_ptr<Task> Task::create(
       memoryArbitrationPriority,
       std::move(spillDiskOpts),
       std::move(onError),
+      std::move(onObserved),
       fixedPointOptions,
       nested);
 }
@@ -431,6 +437,7 @@ std::shared_ptr<Task> Task::create(
     int32_t memoryArbitrationPriority,
     std::optional<common::SpillDiskOptions> spillDiskOpts,
     std::function<void(std::exception_ptr)> onError,
+    ObservedCallback onObserved,
     const FixedPointOptions* fixedPointOptions,
     const NestedFixedPoint* nested) {
   VELOX_CHECK_NOT_NULL(planFragment.planNode);
@@ -454,6 +461,12 @@ std::shared_ptr<Task> Task::create(
         }
         return false;
       });
+  if (onObserved == nullptr) {
+    VELOX_USER_CHECK_NULL(
+        core::PlanNode::findFirstNode<core::ObserveNode>(
+            planFragment.planNode.get()),
+        "A plan with an ObserveNode must be given an onObserved callback");
+  }
 
   auto task = std::shared_ptr<Task>(new Task(
       taskId,
@@ -464,6 +477,7 @@ std::shared_ptr<Task> Task::create(
       std::move(consumerSupplier),
       memoryArbitrationPriority,
       std::move(onError),
+      std::move(onObserved),
       nested != nullptr ? nested->state : std::weak_ptr<PersistentState>{},
       nested != nullptr ? nested->statePool : nullptr,
       nested != nullptr ? nested->ownerDeletionLatch : nullptr,
@@ -490,6 +504,7 @@ Task::Task(
     ConsumerSupplier consumerSupplier,
     int32_t memoryArbitrationPriority,
     std::function<void(std::exception_ptr)> onError,
+    ObservedCallback onObserved,
     std::weak_ptr<PersistentState> fixedPointState,
     std::shared_ptr<memory::MemoryPool> fixedPointStatePool,
     std::shared_ptr<TaskDeletionLatch> ownerDeletionLatch,
@@ -514,6 +529,7 @@ Task::Task(
       deletionLatch_(
           std::make_shared<TaskDeletionLatch>(std::move(ownerDeletionLatch))),
       onError_(std::move(onError)),
+      onObserved_(std::move(onObserved)),
       splitsStates_(buildSplitStates(planFragment_.planNode)) {
   ++numCreatedTasks_;
   // NOTE: the executor must not be folly::InlineLikeExecutor for parallel
@@ -3321,8 +3337,23 @@ ContinueFuture Task::makeFinishFutureLocked(const char* comment) {
   return std::move(future);
 }
 
-void Task::addOperatorStats(OperatorStats& stats) {
+void Task::addOperatorStats(Operator& op) {
+  // Takes the operator's stats under 'mutex_' so that taskStats() counts them
+  // exactly once: in the operator or in 'taskStats_'.
   std::lock_guard<std::timed_mutex> l(mutex_);
+  auto stats = op.stats(true);
+  stats.numDrivers = 1;
+
+  // This driver's CPU time for the operator. Aggregated across drivers, the
+  // max is the CPU time of the longest running driver.
+  const uint64_t operatorCpuNanos = stats.addInputTiming.cpuNanos +
+      stats.getOutputTiming.cpuNanos + stats.finishTiming.cpuNanos +
+      stats.isBlockedTiming.cpuNanos;
+  if (operatorCpuNanos > 0) {
+    stats.runtimeStats[std::string(OperatorStats::kDriverCpuTime)] =
+        RuntimeMetric(operatorCpuNanos, RuntimeCounter::Unit::kNanos);
+  }
+
   VELOX_CHECK(
       stats.pipelineId >= 0 &&
       stats.pipelineId < taskStats_.pipelineStats.size());
@@ -3473,14 +3504,10 @@ TaskStats Task::taskStats() const {
       taskStats.outputBufferStats = manager->stats(taskId_);
     }
   }
-  return taskStats;
-}
-
-std::optional<FixedPointExecutionStats> Task::fixedPointExecutionStats() const {
-  if (fixedPoint_ == nullptr) {
-    return std::nullopt;
+  if (fixedPoint_ != nullptr) {
+    fixedPoint_->addStats(taskStats);
   }
-  return fixedPoint_->executionStats();
+  return taskStats;
 }
 
 bool Task::getLongRunningOpCalls(
@@ -3646,7 +3673,7 @@ ContinueFuture Task::allDriversClosedFuture() {
 
 std::string Task::printPlanWithStats(bool includeCustomStats) const {
   return exec::printPlanWithStats(
-      *planFragment_.planNode, taskStats_, includeCustomStats);
+      *planFragment_.planNode, taskStats(), includeCustomStats);
 }
 
 std::string Task::toString() const {
@@ -3940,6 +3967,16 @@ void Task::setError(const std::exception_ptr& exception) {
   if (onError_) {
     onError_(exception_);
   }
+}
+
+void Task::publishObserved(
+    const core::PlanNodeId& planNodeId,
+    const RowVector& partial) const {
+  VELOX_CHECK_NOT_NULL(
+      onObserved_,
+      "Task has no onObserved callback for ObserveNode: {}",
+      planNodeId);
+  onObserved_(planNodeId, partial);
 }
 
 void Task::setError(const std::string& message) {

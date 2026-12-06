@@ -417,6 +417,23 @@ TEST_F(ExprCompilerTest, exprDeduplication) {
       "Non-deterministic expressions should NOT be deduplicated when config is false");
 }
 
+// An expression that shares subexpressions compiles each of them once, and the
+// compiled expression shares them too.
+TEST_F(ExprCompilerTest, sharedSubexpressions) {
+  // Each level refers to the level below three times: 30 levels make about 60
+  // nodes, but 3^30 paths from the top.
+  core::TypedExprPtr expr = makeField(ROW("c0", BIGINT()))("c0");
+  for (auto i = 0; i < 30; ++i) {
+    expr = call("plus", {call("plus", {expr, expr}), expr});
+  }
+
+  const auto exprSet = compile(expr);
+  ASSERT_EQ(exprSet->size(), 1);
+  const auto& compiled = exprSet->expr(0);
+  EXPECT_EQ(
+      compiled->inputs()[0]->inputs()[1].get(), compiled->inputs()[1].get());
+}
+
 TEST_F(ExprCompilerTest, simpleFunctionMemoryPool) {
   // Test that MemoryPool is correctly passed through ExprCompiler to
   // SimpleFunctions that have initialize() with memoryPool parameter.

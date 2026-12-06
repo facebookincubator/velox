@@ -45,6 +45,8 @@
 #include "velox/exec/rpc/RpcErrorClassification.h"
 #include "velox/expression/rpc/AsyncRPCFunction.h"
 
+#include <folly/Function.h>
+#include <folly/Try.h>
 #include <folly/futures/Promise.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -1440,122 +1442,132 @@ TEST_F(RPCStateTest, completedBatchOverloadBacksOffBeforeDriverOutput) {
   EXPECT_TRUE(readyBatch->admissionEpoch.has_value());
 }
 
-TEST_F(RPCStateTest, closeReleasesQueuedPayloadAndIgnoresLateCompletion) {
-  auto root = memory::memoryManager()->addRootPool("rpcCloseAccounting");
-  auto pool = root->addLeafChild("leaf");
-  const auto baseline = pool->usedBytes();
+constexpr RPCStreamingMode kStreamingModes[] = {
+    RPCStreamingMode::kPerRow,
+    RPCStreamingMode::kBatch};
 
-  auto state = std::make_shared<RPCState>(pool);
-  state->setStreamingMode(RPCStreamingMode::kPerRow);
-  auto [readyPromise, readyFuture] = folly::makePromiseContract<RPCResponse>();
-  state->addPendingRow(
-      state, 1, RPCState::RowLocation{0, 0}, std::move(readyFuture));
-  RPCResponse readyResponse;
-  readyResponse.setPayload(makeTextPayload(std::string(4096, 'x')));
-  readyPromise.setValue(std::move(readyResponse));
-  waitFor([&]() { return state->numInFlight() == 0; });
-  EXPECT_GT(pool->usedBytes(), baseline);
+// Registers one request and returns a callable that completes its future.
+folly::Function<void(folly::Try<RPCResponse>)> addPendingRequest(
+    const std::shared_ptr<RPCState>& state,
+    RPCStreamingMode mode,
+    std::shared_ptr<RPCRateLimiter::AdmissionLease> admissionLease = nullptr) {
+  state->setStreamingMode(mode);
+  const RPCState::RowLocation location{0, 0};
+  if (mode == RPCStreamingMode::kPerRow) {
+    auto [promise, future] = folly::makePromiseContract<RPCResponse>();
+    state->addPendingRow(
+        state, 0, location, std::move(future), std::move(admissionLease));
+    return
+        [promise = std::move(promise)](folly::Try<RPCResponse> result) mutable {
+          promise.setTry(std::move(result));
+        };
+  }
 
-  state->close();
-  EXPECT_EQ(pool->usedBytes(), baseline);
-  state->close();
-
-  auto lateState = std::make_shared<RPCState>(pool);
-  lateState->setStreamingMode(RPCStreamingMode::kPerRow);
-  auto [latePromise, lateFuture] = folly::makePromiseContract<RPCResponse>();
-  lateState->addPendingRow(
-      lateState, 2, RPCState::RowLocation{0, 0}, std::move(lateFuture));
-  lateState->close();
-  RPCResponse lateResponse;
-  lateResponse.setPayload(makeTextPayload(std::string(4096, 'y')));
-  latePromise.setValue(std::move(lateResponse));
-  waitFor([&]() { return lateState->numInFlight() == 0; });
-  EXPECT_EQ(pool->usedBytes(), baseline);
-}
-
-TEST_F(RPCStateTest, closeReleasesPerRowAndBatchAdmission) {
-  auto rowLimiter = std::make_shared<RPCRateLimiter>("test.close.row");
-  rowLimiter->configure(RPCRateLimiter::Config{.ceiling = 1});
-  auto rowTokens = rowLimiter->tryAcquireUpTo(1);
-  ASSERT_EQ(rowTokens.size(), 1);
-  auto rowLease = rowLimiter->makeLease(std::move(rowTokens.front()));
-
-  auto rowState = std::make_shared<RPCState>(testPool());
-  rowState->setStreamingMode(RPCStreamingMode::kPerRow);
-  auto [rowPromise, rowFuture] = folly::makePromiseContract<RPCResponse>();
-  rowState->addPendingRow(
-      rowState,
-      1,
-      RPCState::RowLocation{0, 0},
-      std::move(rowFuture),
-      std::move(rowLease));
-  ASSERT_EQ(rowLimiter->stats().pending, 1);
-
-  rowState->close();
-  EXPECT_EQ(rowLimiter->stats().pending, 0);
-  rowPromise.setValue(RPCResponse{});
-  waitFor([&]() { return rowState->numInFlight() == 0; });
-  EXPECT_EQ(rowLimiter->stats().pending, 0);
-
-  auto batchLimiter = std::make_shared<RPCRateLimiter>("test.close.batch");
-  batchLimiter->configure(RPCRateLimiter::Config{.ceiling = 1});
-  auto batchTokens = batchLimiter->tryAcquireUpTo(1);
-  ASSERT_EQ(batchTokens.size(), 1);
-  auto admissionLease = batchLimiter->makeLease(std::move(batchTokens));
-
-  auto batchState = std::make_shared<RPCState>(testPool());
-  batchState->setStreamingMode(RPCStreamingMode::kBatch);
-  auto [batchPromise, batchFuture] =
-      folly::makePromiseContract<std::vector<RPCResponse>>();
-  batchState->addPendingBatch(
-      batchState,
-      std::move(batchFuture),
-      {},
-      /*admissionUnits=*/1,
-      std::move(admissionLease));
-  ASSERT_EQ(batchLimiter->stats().pending, 1);
-
-  batchState->close();
-  EXPECT_EQ(batchLimiter->stats().pending, 0);
-  batchPromise.setValue(std::vector<RPCResponse>(1));
-  EXPECT_EQ(batchLimiter->stats().pending, 0);
-}
-
-TEST_F(RPCStateTest, closeReleasesReadyBatchAndIgnoresLateBatch) {
-  auto root = memory::memoryManager()->addRootPool("rpcBatchCloseAccounting");
-  auto pool = root->addLeafChild("leaf");
-  const auto baseline = pool->usedBytes();
-
-  auto state = std::make_shared<RPCState>(pool);
-  state->setStreamingMode(RPCStreamingMode::kBatch);
-  auto [readyPromise, readyFuture] =
+  auto [promise, future] =
       folly::makePromiseContract<std::vector<RPCResponse>>();
   state->addPendingBatch(
-      state, std::move(readyFuture), {}, /*admissionUnits=*/1);
-  std::vector<RPCResponse> readyResponses(1);
-  readyResponses[0].setPayload(makeTextPayload(std::string(4096, 'x')));
-  readyPromise.setValue(std::move(readyResponses));
-  waitFor(
-      [&]() { return state->operatorSnapshot().numCompletionsSignaled == 1; });
-  EXPECT_GT(pool->usedBytes(), baseline);
+      state,
+      std::move(future),
+      {location},
+      /*admissionUnits=*/1,
+      std::move(admissionLease));
+  return
+      [promise = std::move(promise)](folly::Try<RPCResponse> result) mutable {
+        if (result.hasException()) {
+          promise.setException(std::move(result).exception());
+          return;
+        }
+        std::vector<RPCResponse> responses;
+        responses.push_back(std::move(result).value());
+        promise.setValue(std::move(responses));
+      };
+}
 
-  state->close();
-  EXPECT_EQ(pool->usedBytes(), baseline);
+folly::Try<RPCResponse> makeCompletion(bool fail) {
+  if (fail) {
+    return folly::Try<RPCResponse>{
+        folly::make_exception_wrapper<std::runtime_error>("RPC failed")};
+  }
+  return folly::Try{
+      RPCResponse::ok(/*rowId=*/0, makeTextPayload(std::string(4'096, 'x')))};
+}
 
-  auto lateState = std::make_shared<RPCState>(pool);
-  lateState->setStreamingMode(RPCStreamingMode::kBatch);
-  auto [latePromise, lateFuture] =
-      folly::makePromiseContract<std::vector<RPCResponse>>();
-  lateState->addPendingBatch(
-      lateState, std::move(lateFuture), {}, /*admissionUnits=*/1);
-  lateState->close();
-  std::vector<RPCResponse> lateResponses(1);
-  lateResponses[0].setPayload(makeTextPayload(std::string(4096, 'y')));
-  latePromise.setValue(std::move(lateResponses));
-  waitFor([&]() {
-    return lateState->operatorSnapshot().numCompletionsSignaled == 1;
-  });
-  EXPECT_EQ(pool->usedBytes(), baseline);
+TEST_F(RPCStateTest, closeReleasesQueuedPayloadAndIgnoresLateCompletion) {
+  for (const auto mode : kStreamingModes) {
+    SCOPED_TRACE(mode == RPCStreamingMode::kPerRow ? "per-row" : "batch");
+    auto root = memory::memoryManager()->addRootPool("rpcCloseAccounting");
+    auto pool = root->addLeafChild("leaf");
+    const auto baseline = pool->usedBytes();
+
+    auto state = std::make_shared<RPCState>(pool);
+    auto complete = addPendingRequest(state, mode);
+    complete(makeCompletion(/*fail=*/false));
+    waitFor([&]() {
+      return state->operatorSnapshot().numCompletionsSignaled == 1;
+    });
+    EXPECT_GT(pool->usedBytes(), baseline);
+
+    state->close();
+    EXPECT_EQ(pool->usedBytes(), baseline);
+    state->close();
+
+    for (const bool fail : {false, true}) {
+      SCOPED_TRACE(fail);
+      auto lateState = std::make_shared<RPCState>(pool);
+      auto completeLate = addPendingRequest(lateState, mode);
+      lateState->close();
+      EXPECT_EQ(lateState->numInFlight(), 0);
+      completeLate(makeCompletion(fail));
+      EXPECT_EQ(lateState->operatorSnapshot().numCompletionsSignaled, 0);
+      EXPECT_EQ(pool->usedBytes(), baseline);
+    }
+  }
+}
+
+TEST_F(RPCStateTest, closeReleasesState) {
+  for (const auto mode : kStreamingModes) {
+    SCOPED_TRACE(mode == RPCStreamingMode::kPerRow ? "per-row" : "batch");
+    for (const bool fail : {false, true}) {
+      SCOPED_TRACE(fail);
+      auto root = memory::memoryManager()->addRootPool();
+      auto pool = root->addLeafChild("rpc");
+      std::weak_ptr<memory::MemoryPool> weakPool = root;
+
+      auto state = std::make_shared<RPCState>(pool);
+      auto complete = addPendingRequest(state, mode);
+      std::weak_ptr<RPCState> weakState = state;
+
+      state->close();
+      state.reset();
+      pool.reset();
+      root.reset();
+      EXPECT_TRUE(weakState.expired());
+      EXPECT_TRUE(weakPool.expired());
+
+      complete(makeCompletion(fail));
+    }
+  }
+}
+
+TEST_F(RPCStateTest, closeReleasesAdmission) {
+  for (const auto mode : kStreamingModes) {
+    SCOPED_TRACE(mode == RPCStreamingMode::kPerRow ? "per-row" : "batch");
+    auto limiter = std::make_shared<RPCRateLimiter>("test.close");
+    limiter->configure(RPCRateLimiter::Config{.ceiling = 1});
+    auto tokens = limiter->tryAcquireUpTo(1);
+    ASSERT_EQ(tokens.size(), 1);
+
+    auto state = std::make_shared<RPCState>(testPool());
+    auto complete =
+        addPendingRequest(state, mode, limiter->makeLease(std::move(tokens)));
+    ASSERT_EQ(limiter->stats().pending, 1);
+
+    state->close();
+    EXPECT_EQ(limiter->stats().pending, 0);
+    complete(makeCompletion(/*fail=*/false));
+    EXPECT_EQ(state->numInFlight(), 0);
+    EXPECT_EQ(limiter->stats().pending, 0);
+  }
 }
 
 TEST_F(RPCStateTest, payloadAccountingFailureFailsTheQuery) {
@@ -1643,66 +1655,35 @@ TEST_F(RPCStateTest, claimedChargeOutlivesStateCloseWithoutDoubleFree) {
   EXPECT_EQ(pool->usedBytes(), 0);
 }
 
-TEST_F(RPCStateTest, closeRacingRowCompletionLeavesNoCharge) {
+TEST_F(RPCStateTest, closeRacingCompletionLeavesNoCharge) {
   auto root = memory::memoryManager()->addRootPool("rpcCloseRaceAccounting");
   auto pool = root->addLeafChild("leaf");
   const auto baseline = pool->usedBytes();
 
-  for (int32_t i = 0; i < 100; ++i) {
-    auto state = std::make_shared<RPCState>(pool);
-    state->setStreamingMode(RPCStreamingMode::kPerRow);
-    auto [promise, future] = folly::makePromiseContract<RPCResponse>();
-    state->addPendingRow(
-        state, i, RPCState::RowLocation{0, i}, std::move(future));
+  for (const auto mode : kStreamingModes) {
+    SCOPED_TRACE(mode == RPCStreamingMode::kPerRow ? "per-row" : "batch");
+    for (int32_t i = 0; i < 100; ++i) {
+      SCOPED_TRACE(i);
+      auto state = std::make_shared<RPCState>(pool);
+      auto complete = addPendingRequest(state, mode);
 
-    std::atomic<bool> start{false};
-    // Moved into an init-capture rather than captured by reference: a
-    // structured binding cannot be captured before Clang 16.
-    std::thread completer([&start, p = std::move(promise)]() mutable {
-      while (!start.load(std::memory_order_acquire)) {
-      }
-      RPCResponse response;
-      response.setPayload(makeTextPayload(std::string(4096, 'x')));
-      p.setValue(std::move(response));
-    });
-    start.store(true, std::memory_order_release);
-    state->close();
-    completer.join();
-    waitFor([&]() { return state->numInFlight() == 0; });
-    EXPECT_EQ(pool->usedBytes(), baseline) << "iteration " << i;
-  }
-}
-
-TEST_F(RPCStateTest, closeRacingBatchCompletionLeavesNoCharge) {
-  auto root =
-      memory::memoryManager()->addRootPool("rpcBatchCloseRaceAccounting");
-  auto pool = root->addLeafChild("leaf");
-  const auto baseline = pool->usedBytes();
-
-  for (int32_t i = 0; i < 100; ++i) {
-    auto state = std::make_shared<RPCState>(pool);
-    state->setStreamingMode(RPCStreamingMode::kBatch);
-    auto [promise, future] =
-        folly::makePromiseContract<std::vector<RPCResponse>>();
-    state->addPendingBatch(state, std::move(future), {}, /*admissionUnits=*/1);
-
-    std::atomic<bool> start{false};
-    // Moved into an init-capture rather than captured by reference: a
-    // structured binding cannot be captured before Clang 16.
-    std::thread completer([&start, p = std::move(promise)]() mutable {
-      while (!start.load(std::memory_order_acquire)) {
-      }
-      std::vector<RPCResponse> responses(1);
-      responses[0].setPayload(makeTextPayload(std::string(4096, 'x')));
-      p.setValue(std::move(responses));
-    });
-    start.store(true, std::memory_order_release);
-    state->close();
-    completer.join();
-    waitFor([&]() {
-      return state->operatorSnapshot().numCompletionsSignaled == 1;
-    });
-    EXPECT_EQ(pool->usedBytes(), baseline) << "iteration " << i;
+      std::atomic<bool> start{false};
+      std::thread completer([&start, &complete]() {
+        while (!start.load(std::memory_order_acquire)) {
+        }
+        complete(makeCompletion(/*fail=*/false));
+      });
+      start.store(true, std::memory_order_release);
+      state->close();
+      const auto afterClose = state->operatorSnapshot();
+      completer.join();
+      const auto afterCompletion = state->operatorSnapshot();
+      EXPECT_EQ(afterCompletion.inFlight, 0);
+      EXPECT_EQ(
+          afterCompletion.numCompletionsSignaled,
+          afterClose.numCompletionsSignaled);
+      EXPECT_EQ(pool->usedBytes(), baseline);
+    }
   }
 }
 

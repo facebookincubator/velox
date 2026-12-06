@@ -75,29 +75,25 @@ class ConstantTypedExprTest : public ::testing::Test,
   }
 
   // Helper functions
-  std::shared_ptr<ConstantTypedExpr> createVariantExpr(
+  std::shared_ptr<ConstantTypedExpr> makeConstantExpr(
       const TypePtr& type,
       const Variant& value) {
     return std::make_shared<ConstantTypedExpr>(type, value);
   }
 
-  std::shared_ptr<ConstantTypedExpr> createNullVariantExpr(
-      const TypePtr& type) {
+  std::shared_ptr<ConstantTypedExpr> makeConstantNullExpr(const TypePtr& type) {
     return std::make_shared<ConstantTypedExpr>(
         type, variant::null(type->kind()));
   }
 
-  std::shared_ptr<ConstantTypedExpr> createVectorExpr(const VectorPtr& vector) {
+  std::shared_ptr<ConstantTypedExpr> makeConstantExpr(const VectorPtr& vector) {
     return std::make_shared<ConstantTypedExpr>(vector);
   }
 
-  template <typename T>
-  VectorPtr createConstantVector(const TypePtr& type, const T& value) {
-    return BaseVector::createConstant(type, variant(value), 1, pool_.get());
-  }
-
-  VectorPtr createNullConstantVector(const TypePtr& type) {
-    return BaseVector::createNullConstant(type, 1, pool_.get());
+  std::shared_ptr<ConstantTypedExpr> makeConstantNullVectorExpr(
+      const TypePtr& type) {
+    return makeConstantExpr(
+        BaseVector::createNullConstant(type, 1, pool_.get()));
   }
 
   // Test Data
@@ -172,6 +168,12 @@ class ConstantTypedExprTest : public ::testing::Test,
     return values;
   }
 
+  // Returns a copy of 'expr' made by serializing and deserializing it.
+  TypedExprPtr roundTrip(const ITypedExpr& expr) {
+    return ISerializable::deserialize<ITypedExpr>(
+        expr.serialize(), pool_.get());
+  }
+
   std::shared_ptr<memory::MemoryPool> pool_;
   const std::vector<TypeKind> scalarTypes_ = {
       TypeKind::BOOLEAN,
@@ -188,47 +190,70 @@ class ConstantTypedExprTest : public ::testing::Test,
 };
 
 TEST_F(ConstantTypedExprTest, null) {
-  auto makeNull = [](const TypePtr& type) {
-    return std::make_shared<ConstantTypedExpr>(
-        type, variant::null(type->kind()));
-  };
-
-  EXPECT_FALSE(*makeNull(BIGINT()) == *makeNull(DOUBLE()));
-  EXPECT_FALSE(*makeNull(ARRAY(BIGINT())) == *makeNull(ARRAY(DOUBLE())));
   EXPECT_FALSE(
-      *makeNull(MAP(BIGINT(), INTEGER())) ==
-      *makeNull(MAP(BIGINT(), DOUBLE())));
-
-  EXPECT_FALSE(*makeNull(JSON()) == *makeNull(VARCHAR()));
-  EXPECT_FALSE(*makeNull(VARCHAR()) == *makeNull(JSON()));
-
-  EXPECT_FALSE(*makeNull(ARRAY(JSON())) == *makeNull(ARRAY(VARCHAR())));
-  EXPECT_FALSE(*makeNull(ARRAY(VARCHAR())) == *makeNull(ARRAY(JSON())));
+      *makeConstantNullExpr(BIGINT()) == *makeConstantNullExpr(DOUBLE()));
   EXPECT_FALSE(
-      *makeNull(MAP(BIGINT(), JSON())) == *makeNull(MAP(BIGINT(), VARCHAR())));
+      *makeConstantNullExpr(ARRAY(BIGINT())) ==
+      *makeConstantNullExpr(ARRAY(DOUBLE())));
   EXPECT_FALSE(
-      *makeNull(MAP(BIGINT(), VARCHAR())) == *makeNull(MAP(BIGINT(), JSON())));
+      *makeConstantNullExpr(MAP(BIGINT(), INTEGER())) ==
+      *makeConstantNullExpr(MAP(BIGINT(), DOUBLE())));
 
-  EXPECT_FALSE(*makeNull(HYPERLOGLOG()) == *makeNull(VARBINARY()));
-  EXPECT_FALSE(*makeNull(VARBINARY()) == *makeNull(HYPERLOGLOG()));
+  EXPECT_FALSE(
+      *makeConstantNullExpr(JSON()) == *makeConstantNullExpr(VARCHAR()));
+  EXPECT_FALSE(
+      *makeConstantNullExpr(VARCHAR()) == *makeConstantNullExpr(JSON()));
 
-  EXPECT_FALSE(*makeNull(TDIGEST(DOUBLE())) == *makeNull(VARBINARY()));
-  EXPECT_FALSE(*makeNull(VARBINARY()) == *makeNull(TDIGEST(DOUBLE())));
+  EXPECT_FALSE(
+      *makeConstantNullExpr(ARRAY(JSON())) ==
+      *makeConstantNullExpr(ARRAY(VARCHAR())));
+  EXPECT_FALSE(
+      *makeConstantNullExpr(ARRAY(VARCHAR())) ==
+      *makeConstantNullExpr(ARRAY(JSON())));
+  EXPECT_FALSE(
+      *makeConstantNullExpr(MAP(BIGINT(), JSON())) ==
+      *makeConstantNullExpr(MAP(BIGINT(), VARCHAR())));
+  EXPECT_FALSE(
+      *makeConstantNullExpr(MAP(BIGINT(), VARCHAR())) ==
+      *makeConstantNullExpr(MAP(BIGINT(), JSON())));
 
-  EXPECT_FALSE(*makeNull(TIMESTAMP_WITH_TIME_ZONE()) == *makeNull(BIGINT()));
-  EXPECT_FALSE(*makeNull(BIGINT()) == *makeNull(TIMESTAMP_WITH_TIME_ZONE()));
+  EXPECT_FALSE(
+      *makeConstantNullExpr(HYPERLOGLOG()) ==
+      *makeConstantNullExpr(VARBINARY()));
+  EXPECT_FALSE(
+      *makeConstantNullExpr(VARBINARY()) ==
+      *makeConstantNullExpr(HYPERLOGLOG()));
 
-  EXPECT_TRUE(*makeNull(DOUBLE()) == *makeNull(DOUBLE()));
-  EXPECT_TRUE(*makeNull(ARRAY(DOUBLE())) == *makeNull(ARRAY(DOUBLE())));
+  EXPECT_FALSE(
+      *makeConstantNullExpr(TDIGEST(DOUBLE())) ==
+      *makeConstantNullExpr(VARBINARY()));
+  EXPECT_FALSE(
+      *makeConstantNullExpr(VARBINARY()) ==
+      *makeConstantNullExpr(TDIGEST(DOUBLE())));
 
-  EXPECT_TRUE(*makeNull(JSON()) == *makeNull(JSON()));
+  EXPECT_FALSE(
+      *makeConstantNullExpr(TIMESTAMP_WITH_TIME_ZONE()) ==
+      *makeConstantNullExpr(BIGINT()));
+  EXPECT_FALSE(
+      *makeConstantNullExpr(BIGINT()) ==
+      *makeConstantNullExpr(TIMESTAMP_WITH_TIME_ZONE()));
+
   EXPECT_TRUE(
-      *makeNull(MAP(VARCHAR(), JSON())) == *makeNull(MAP(VARCHAR(), JSON())));
+      *makeConstantNullExpr(DOUBLE()) == *makeConstantNullExpr(DOUBLE()));
+  EXPECT_TRUE(
+      *makeConstantNullExpr(ARRAY(DOUBLE())) ==
+      *makeConstantNullExpr(ARRAY(DOUBLE())));
 
-  EXPECT_FALSE(*makeNull(JSON()) == *makeNull(VARCHAR()));
+  EXPECT_TRUE(*makeConstantNullExpr(JSON()) == *makeConstantNullExpr(JSON()));
+  EXPECT_TRUE(
+      *makeConstantNullExpr(MAP(VARCHAR(), JSON())) ==
+      *makeConstantNullExpr(MAP(VARCHAR(), JSON())));
+
   EXPECT_FALSE(
-      *makeNull(ROW({"a", "b"}, {INTEGER(), REAL()})) ==
-      *makeNull(ROW({"x", "y"}, {INTEGER(), REAL()})));
+      *makeConstantNullExpr(JSON()) == *makeConstantNullExpr(VARCHAR()));
+  EXPECT_FALSE(
+      *makeConstantNullExpr(ROW({"a", "b"}, {INTEGER(), REAL()})) ==
+      *makeConstantNullExpr(ROW({"x", "y"}, {INTEGER(), REAL()})));
 }
 
 TEST_F(ConstantTypedExprTest, hashScalarTypes) {
@@ -239,15 +264,15 @@ TEST_F(ConstantTypedExprTest, hashScalarTypes) {
     auto testValues = getTestValues(kind);
 
     // null values
-    auto nullVariantExpr = createNullVariantExpr(type);
-    auto nullVectorExpr = createVectorExpr(createNullConstantVector(type));
+    auto nullVariantExpr = makeConstantNullExpr(type);
+    auto nullVectorExpr = makeConstantNullVectorExpr(type);
     EXPECT_EQ(nullVariantExpr->hash(), nullVectorExpr->hash())
         << "Hash mismatch for null " << TypeKindName::toName(kind);
 
     // non-null values
     for (const auto& value : testValues.nonNullValues) {
-      auto variantExpr = std::make_shared<ConstantTypedExpr>(type, value);
-      auto vectorExpr = createVectorExpr(
+      auto variantExpr = makeConstantExpr(type, value);
+      auto vectorExpr = makeConstantExpr(
           BaseVector::createConstant(type, value, 1, pool_.get()));
       EXPECT_EQ(variantExpr->hash(), vectorExpr->hash())
           << "Hash mismatch for non-null " << TypeKindName::toName(kind)
@@ -261,18 +286,16 @@ TEST_F(ConstantTypedExprTest, hashComplexTypes) {
   auto arrayType = ARRAY(INTEGER());
 
   // null values
-  auto nullArrayVariantExpr = createNullVariantExpr(arrayType);
-  auto nullArrayVectorExpr =
-      createVectorExpr(createNullConstantVector(arrayType));
+  auto nullArrayVariantExpr = makeConstantNullExpr(arrayType);
+  auto nullArrayVectorExpr = makeConstantNullVectorExpr(arrayType);
   EXPECT_EQ(nullArrayVariantExpr->hash(), nullArrayVectorExpr->hash())
       << "Hash mismatch for null ARRAY variant vs vector";
 
   // non-null values
   auto arrayVariant = Variant::array({1, 2, 3});
-  auto arrayVariantExpr =
-      std::make_shared<ConstantTypedExpr>(arrayType, arrayVariant);
+  auto arrayVariantExpr = makeConstantExpr(arrayType, arrayVariant);
   auto arrayVector = makeArrayVector<int32_t>({{1, 2, 3}});
-  auto arrayVectorExpr = createVectorExpr(arrayVector);
+  auto arrayVectorExpr = makeConstantExpr(arrayVector);
   EXPECT_EQ(arrayVariantExpr->hash(), arrayVectorExpr->hash())
       << "Hash mismatch for non-null ARRAY variant vs vector";
 
@@ -280,19 +303,18 @@ TEST_F(ConstantTypedExprTest, hashComplexTypes) {
   auto mapType = MAP(VARCHAR(), INTEGER());
 
   // null values
-  auto nullMapVariantExpr = createNullVariantExpr(mapType);
-  auto nullMapVectorExpr = createVectorExpr(createNullConstantVector(mapType));
+  auto nullMapVariantExpr = makeConstantNullExpr(mapType);
+  auto nullMapVectorExpr = makeConstantNullVectorExpr(mapType);
   EXPECT_EQ(nullMapVariantExpr->hash(), nullMapVectorExpr->hash())
       << "Hash mismatch for null MAP variant vs vector";
 
   // non-null values
   std::map<Variant, Variant> mapData = {{"key1", 1}, {"key2", 2}};
   auto mapVariant = Variant::map(mapData);
-  auto mapVariantExpr =
-      std::make_shared<ConstantTypedExpr>(mapType, mapVariant);
+  auto mapVariantExpr = makeConstantExpr(mapType, mapVariant);
   auto mapVector =
       makeMapVector<std::string, int32_t>({{{"key1", 1}, {"key2", 2}}});
-  auto mapVectorExpr = createVectorExpr(mapVector);
+  auto mapVectorExpr = makeConstantExpr(mapVector);
   EXPECT_EQ(mapVariantExpr->hash(), mapVectorExpr->hash())
       << "Hash mismatch for non-null MAP variant vs vector";
 
@@ -300,18 +322,17 @@ TEST_F(ConstantTypedExprTest, hashComplexTypes) {
   auto rowType = ROW({{"a", INTEGER()}, {"b", VARCHAR()}});
 
   // null values
-  auto nullRowVariantExpr = createNullVariantExpr(rowType);
-  auto nullRowVectorExpr = createVectorExpr(createNullConstantVector(rowType));
+  auto nullRowVariantExpr = makeConstantNullExpr(rowType);
+  auto nullRowVectorExpr = makeConstantNullVectorExpr(rowType);
   EXPECT_EQ(nullRowVariantExpr->hash(), nullRowVectorExpr->hash())
       << "Hash mismatch for null ROW variant vs vector";
 
   // non-null values
   auto rowVariant = Variant::row({42, "hello"});
-  auto rowVariantExpr =
-      std::make_shared<ConstantTypedExpr>(rowType, rowVariant);
+  auto rowVariantExpr = makeConstantExpr(rowType, rowVariant);
   auto rowVector = makeRowVector(
       {makeFlatVector<int32_t>({42}), makeFlatVector<std::string>({"hello"})});
-  auto rowVectorExpr = createVectorExpr(rowVector);
+  auto rowVectorExpr = makeConstantExpr(rowVector);
   EXPECT_EQ(rowVariantExpr->hash(), rowVectorExpr->hash())
       << "Hash mismatch for non-null ROW variant vs vector";
 
@@ -320,17 +341,15 @@ TEST_F(ConstantTypedExprTest, hashComplexTypes) {
   auto opaqueType = OPAQUE<TestOpaqueStruct>();
 
   // null values
-  auto nullOpaqueVariantExpr = createNullVariantExpr(opaqueType);
-  auto nullOpaqueVectorExpr =
-      createVectorExpr(createNullConstantVector(opaqueType));
+  auto nullOpaqueVariantExpr = makeConstantNullExpr(opaqueType);
+  auto nullOpaqueVectorExpr = makeConstantNullVectorExpr(opaqueType);
   EXPECT_EQ(nullOpaqueVariantExpr->hash(), nullOpaqueVectorExpr->hash())
       << "Hash mismatch for null OPAQUE";
 
   // non-null values
   auto opaqueVariant = Variant::opaque(testObj);
-  auto opaqueVariantExpr =
-      std::make_shared<ConstantTypedExpr>(opaqueType, opaqueVariant);
-  auto opaqueVectorExpr = createVectorExpr(
+  auto opaqueVariantExpr = makeConstantExpr(opaqueType, opaqueVariant);
+  auto opaqueVectorExpr = makeConstantExpr(
       BaseVector::createConstant(opaqueType, opaqueVariant, 1, pool_.get()));
   EXPECT_EQ(opaqueVariantExpr->hash(), opaqueVectorExpr->hash())
       << "Hash mismatch for non-null OPAQUE";
@@ -344,33 +363,25 @@ TEST_F(ConstantTypedExprTest, serdeScalarTypes) {
     auto testValues = getTestValues(kind);
 
     // null values
-    auto nullVariantExpr = createNullVariantExpr(type);
-    auto serialized = nullVariantExpr->serialize();
-    auto deserialized = ConstantTypedExpr::create(serialized, pool_.get());
-    EXPECT_TRUE(*nullVariantExpr == *deserialized)
+    auto nullVariantExpr = makeConstantNullExpr(type);
+    EXPECT_TRUE(*nullVariantExpr == *roundTrip(*nullVariantExpr))
         << "Serialize/deserialize mismatch for null variant "
         << TypeKindName::toName(kind);
-    auto nullVectorExpr = createVectorExpr(createNullConstantVector(type));
-    serialized = nullVectorExpr->serialize();
-    deserialized = ConstantTypedExpr::create(serialized, pool_.get());
-    EXPECT_TRUE(*nullVectorExpr == *deserialized)
+    auto nullVectorExpr = makeConstantNullVectorExpr(type);
+    EXPECT_TRUE(*nullVectorExpr == *roundTrip(*nullVectorExpr))
         << "Serialize/deserialize mismatch for null vector "
         << TypeKindName::toName(kind);
 
     // non-null values
     for (const auto& value : testValues.nonNullValues) {
-      auto variantExpr = std::make_shared<ConstantTypedExpr>(type, value);
-      serialized = variantExpr->serialize();
-      deserialized = ConstantTypedExpr::create(serialized, pool_.get());
-      EXPECT_TRUE(*variantExpr == *deserialized)
+      auto variantExpr = makeConstantExpr(type, value);
+      EXPECT_TRUE(*variantExpr == *roundTrip(*variantExpr))
           << "Serialize/deserialize mismatch for variant "
           << TypeKindName::toName(kind);
 
-      auto vectorExpr = createVectorExpr(
+      auto vectorExpr = makeConstantExpr(
           BaseVector::createConstant(type, value, 1, pool_.get()));
-      serialized = vectorExpr->serialize();
-      deserialized = ConstantTypedExpr::create(serialized, pool_.get());
-      EXPECT_TRUE(*vectorExpr == *deserialized)
+      EXPECT_TRUE(*vectorExpr == *roundTrip(*vectorExpr))
           << "Serialize/deserialize mismatch for vector "
           << TypeKindName::toName(kind) << " with value " << value.toJson(type);
     }
@@ -382,93 +393,64 @@ TEST_F(ConstantTypedExprTest, serdeComplexTypes) {
   auto arrayType = ARRAY(INTEGER());
 
   // null values
-  auto nullArrayVariantExpr = createNullVariantExpr(arrayType);
-  auto serialized = nullArrayVariantExpr->serialize();
-  auto deserialized = ConstantTypedExpr::create(serialized, nullptr);
-  EXPECT_TRUE(*nullArrayVariantExpr == *deserialized)
+  auto nullArrayVariantExpr = makeConstantNullExpr(arrayType);
+  EXPECT_TRUE(*nullArrayVariantExpr == *roundTrip(*nullArrayVariantExpr))
       << "Serialize/deserialize mismatch for null ARRAY variant";
-  auto nullArrayVectorExpr =
-      createVectorExpr(createNullConstantVector(arrayType));
-  serialized = nullArrayVectorExpr->serialize();
-  deserialized = ConstantTypedExpr::create(serialized, pool_.get());
-  EXPECT_TRUE(*nullArrayVectorExpr == *deserialized)
+  auto nullArrayVectorExpr = makeConstantNullVectorExpr(arrayType);
+  EXPECT_TRUE(*nullArrayVectorExpr == *roundTrip(*nullArrayVectorExpr))
       << "Serialize/deserialize mismatch for null ARRAY vector";
 
   // non-null values
-  auto arrayVariant = Variant::array({1, 2, 3});
   auto arrayVariantExpr =
-      std::make_shared<ConstantTypedExpr>(arrayType, arrayVariant);
-  serialized = arrayVariantExpr->serialize();
-  deserialized = ConstantTypedExpr::create(serialized, nullptr);
-  EXPECT_TRUE(*arrayVariantExpr == *deserialized)
+      makeConstantExpr(arrayType, Variant::array({1, 2, 3}));
+  EXPECT_TRUE(*arrayVariantExpr == *roundTrip(*arrayVariantExpr))
       << "Serialize/deserialize mismatch for ARRAY variant with data";
   auto arrayVector = makeArrayVector<int32_t>({{1, 2, 3}});
-  auto arrayVectorExpr = createVectorExpr(arrayVector);
-  serialized = arrayVectorExpr->serialize();
-  deserialized = ConstantTypedExpr::create(serialized, pool_.get());
-  EXPECT_TRUE(*arrayVectorExpr == *deserialized)
+  auto arrayVectorExpr = makeConstantExpr(arrayVector);
+  EXPECT_TRUE(*arrayVectorExpr == *roundTrip(*arrayVectorExpr))
       << "Serialize/deserialize mismatch for ARRAY vector with data";
 
   // MAP
   auto mapType = MAP(VARCHAR(), INTEGER());
   // null values
-  auto nullMapVariantExpr = createNullVariantExpr(mapType);
-  serialized = nullMapVariantExpr->serialize();
-  deserialized = ConstantTypedExpr::create(serialized, nullptr);
-  EXPECT_TRUE(*nullMapVariantExpr == *deserialized)
+  auto nullMapVariantExpr = makeConstantNullExpr(mapType);
+  EXPECT_TRUE(*nullMapVariantExpr == *roundTrip(*nullMapVariantExpr))
       << "Serialize/deserialize mismatch for null MAP variant";
 
   // non-null values
-  std::map<Variant, Variant> mapData = {{"key1", 1}, {"key2", 2}};
-  auto mapVariant = Variant::map(mapData);
   auto mapVariantExpr =
-      std::make_shared<ConstantTypedExpr>(mapType, mapVariant);
-  serialized = mapVariantExpr->serialize();
-  deserialized = ConstantTypedExpr::create(serialized, nullptr);
-  EXPECT_TRUE(*mapVariantExpr == *deserialized)
+      makeConstantExpr(mapType, Variant::map({{"key1", 1}, {"key2", 2}}));
+  EXPECT_TRUE(*mapVariantExpr == *roundTrip(*mapVariantExpr))
       << "Serialize/deserialize mismatch for MAP variant with data";
 
   // ROW
   auto rowType = ROW({{"a", INTEGER()}, {"b", VARCHAR()}});
   // null values
-  auto nullRowVariantExpr = createNullVariantExpr(rowType);
-  serialized = nullRowVariantExpr->serialize();
-  deserialized = ConstantTypedExpr::create(serialized, nullptr);
-  EXPECT_TRUE(*nullRowVariantExpr == *deserialized)
+  auto nullRowVariantExpr = makeConstantNullExpr(rowType);
+  EXPECT_TRUE(*nullRowVariantExpr == *roundTrip(*nullRowVariantExpr))
       << "Serialize/deserialize mismatch for null ROW variant";
 
   // non-null values
-  auto rowVariant = Variant::row({42, "hello"});
-  auto rowVariantExpr =
-      std::make_shared<ConstantTypedExpr>(rowType, rowVariant);
-  serialized = rowVariantExpr->serialize();
-  deserialized = ConstantTypedExpr::create(serialized, nullptr);
-  EXPECT_TRUE(*rowVariantExpr == *deserialized)
+  auto rowVariantExpr = makeConstantExpr(rowType, Variant::row({42, "hello"}));
+  EXPECT_TRUE(*rowVariantExpr == *roundTrip(*rowVariantExpr))
       << "Serialize/deserialize mismatch for ROW variant with data";
 
   // OPAQUE
   auto opaqueType = OPAQUE<TestOpaqueStruct>();
 
   // null values
-  auto nullOpaqueVariantExpr = createNullVariantExpr(opaqueType);
-  serialized = nullOpaqueVariantExpr->serialize();
-  deserialized = ConstantTypedExpr::create(serialized, nullptr);
-  EXPECT_TRUE(*nullOpaqueVariantExpr == *deserialized)
+  auto nullOpaqueVariantExpr = makeConstantNullExpr(opaqueType);
+  EXPECT_TRUE(*nullOpaqueVariantExpr == *roundTrip(*nullOpaqueVariantExpr))
       << "Serialize/deserialize mismatch for null OPAQUE variant";
-  auto nullOpaqueVectorExpr =
-      createVectorExpr(createNullConstantVector(opaqueType));
-  serialized = nullOpaqueVectorExpr->serialize();
-  deserialized = ConstantTypedExpr::create(serialized, pool_.get());
-  EXPECT_TRUE(*nullOpaqueVectorExpr == *deserialized)
+  auto nullOpaqueVectorExpr = makeConstantNullVectorExpr(opaqueType);
+  EXPECT_TRUE(*nullOpaqueVectorExpr == *roundTrip(*nullOpaqueVectorExpr))
       << "Serialize/deserialize mismatch for null OPAQUE vector";
 
   // non-null values
   auto testObj = std::make_shared<TestOpaqueStruct>(42, "test_data");
-  auto opaqueVariant = Variant::opaque(testObj);
   auto opaqueVariantExpr =
-      std::make_shared<ConstantTypedExpr>(opaqueType, opaqueVariant);
-  serialized = opaqueVariantExpr->serialize();
-  deserialized = ConstantTypedExpr::create(serialized, nullptr);
+      makeConstantExpr(opaqueType, Variant::opaque(testObj));
+  auto deserialized = roundTrip(*opaqueVariantExpr);
   auto actualObj = static_pointer_cast<const ConstantTypedExpr>(deserialized)
                        ->value()
                        .value<TypeKind::OPAQUE>()
@@ -482,15 +464,15 @@ TEST_F(ConstantTypedExprTest, toStringScalarTypes) {
     auto testValues = getTestValues(kind);
 
     // null values
-    auto nullVariantExpr = createNullVariantExpr(type);
-    auto nullVectorExpr = createVectorExpr(createNullConstantVector(type));
+    auto nullVariantExpr = makeConstantNullExpr(type);
+    auto nullVectorExpr = makeConstantNullVectorExpr(type);
     EXPECT_EQ(nullVariantExpr->toString(), nullVectorExpr->toString())
         << "toString mismatch for null " << TypeKindName::toName(kind);
 
     // non-null values
     for (const auto& value : testValues.nonNullValues) {
-      auto variantExpr = std::make_shared<ConstantTypedExpr>(type, value);
-      auto vectorExpr = createVectorExpr(
+      auto variantExpr = makeConstantExpr(type, value);
+      auto vectorExpr = makeConstantExpr(
           BaseVector::createConstant(type, value, 1, pool_.get()));
       EXPECT_EQ(variantExpr->toString(), vectorExpr->toString())
           << "toString mismatch for " << TypeKindName::toName(kind)
@@ -504,18 +486,16 @@ TEST_F(ConstantTypedExprTest, toStringComplexTypes) {
   auto arrayType = ARRAY(INTEGER());
 
   // null values
-  auto nullArrayVariantExpr = createNullVariantExpr(arrayType);
-  auto nullArrayVectorExpr =
-      createVectorExpr(createNullConstantVector(arrayType));
+  auto nullArrayVariantExpr = makeConstantNullExpr(arrayType);
+  auto nullArrayVectorExpr = makeConstantNullVectorExpr(arrayType);
   EXPECT_EQ(nullArrayVariantExpr->toString(), nullArrayVectorExpr->toString())
       << "toString mismatch for null ARRAY";
 
   // non-null values
   auto arrayVariant = Variant::array({1, 2, 3});
-  auto arrayVariantExpr =
-      std::make_shared<ConstantTypedExpr>(arrayType, arrayVariant);
+  auto arrayVariantExpr = makeConstantExpr(arrayType, arrayVariant);
   auto arrayVector = makeArrayVector<int32_t>({{1, 2, 3}});
-  auto arrayVectorExpr = createVectorExpr(arrayVector);
+  auto arrayVectorExpr = makeConstantExpr(arrayVector);
   EXPECT_EQ(arrayVariantExpr->toString(), arrayVectorExpr->toString())
       << "toString mismatch for ARRAY variant vs vector";
 
@@ -523,19 +503,18 @@ TEST_F(ConstantTypedExprTest, toStringComplexTypes) {
   auto mapType = MAP(VARCHAR(), INTEGER());
 
   // null values
-  auto nullMapVariantExpr = createNullVariantExpr(mapType);
-  auto nullMapVectorExpr = createVectorExpr(createNullConstantVector(mapType));
+  auto nullMapVariantExpr = makeConstantNullExpr(mapType);
+  auto nullMapVectorExpr = makeConstantNullVectorExpr(mapType);
   EXPECT_EQ(nullMapVariantExpr->toString(), nullMapVectorExpr->toString())
       << "toString mismatch for null MAP";
 
   // non-null values
   std::map<Variant, Variant> mapData = {{"key1", 1}, {"key2", 2}};
   auto mapVariant = Variant::map(mapData);
-  auto mapVariantExpr =
-      std::make_shared<ConstantTypedExpr>(mapType, mapVariant);
+  auto mapVariantExpr = makeConstantExpr(mapType, mapVariant);
   auto mapVector =
       makeMapVector<std::string, int32_t>({{{"key1", 1}, {"key2", 2}}});
-  auto mapVectorExpr = createVectorExpr(mapVector);
+  auto mapVectorExpr = makeConstantExpr(mapVector);
   EXPECT_EQ(mapVariantExpr->toString(), mapVectorExpr->toString())
       << "toString mismatch for MAP variant vs vector";
 
@@ -543,18 +522,17 @@ TEST_F(ConstantTypedExprTest, toStringComplexTypes) {
   auto rowType = ROW({{"a", INTEGER()}, {"b", VARCHAR()}});
 
   // null values
-  auto nullRowVariantExpr = createNullVariantExpr(rowType);
-  auto nullRowVectorExpr = createVectorExpr(createNullConstantVector(rowType));
+  auto nullRowVariantExpr = makeConstantNullExpr(rowType);
+  auto nullRowVectorExpr = makeConstantNullVectorExpr(rowType);
   EXPECT_EQ(nullRowVariantExpr->toString(), nullRowVectorExpr->toString())
       << "toString mismatch for null ROW";
 
   // non-null values
   auto rowVariant = Variant::row({42, "hello"});
-  auto rowVariantExpr =
-      std::make_shared<ConstantTypedExpr>(rowType, rowVariant);
+  auto rowVariantExpr = makeConstantExpr(rowType, rowVariant);
   auto rowVector = makeRowVector(
       {makeFlatVector<int32_t>({42}), makeFlatVector<std::string>({"hello"})});
-  auto rowVectorExpr = createVectorExpr(rowVector);
+  auto rowVectorExpr = makeConstantExpr(rowVector);
   EXPECT_EQ(rowVariantExpr->toString(), rowVectorExpr->toString())
       << "toString mismatch for ROW variant vs vector";
 
@@ -562,18 +540,16 @@ TEST_F(ConstantTypedExprTest, toStringComplexTypes) {
   auto opaqueType = OPAQUE<TestOpaqueStruct>();
 
   // null values
-  auto nullOpaqueVariantExpr = createNullVariantExpr(opaqueType);
-  auto nullOpaqueVectorExpr =
-      createVectorExpr(createNullConstantVector(opaqueType));
+  auto nullOpaqueVariantExpr = makeConstantNullExpr(opaqueType);
+  auto nullOpaqueVectorExpr = makeConstantNullVectorExpr(opaqueType);
   EXPECT_EQ(nullOpaqueVariantExpr->toString(), nullOpaqueVectorExpr->toString())
       << "toString mismatch for null OPAQUE";
 
   // non-null values
   auto testObj = std::make_shared<TestOpaqueStruct>(42, "test_data");
   auto opaqueVariant = Variant::opaque(testObj);
-  auto opaqueVariantExpr =
-      std::make_shared<ConstantTypedExpr>(opaqueType, opaqueVariant);
-  auto opaqueVectorExpr = createVectorExpr(
+  auto opaqueVariantExpr = makeConstantExpr(opaqueType, opaqueVariant);
+  auto opaqueVectorExpr = makeConstantExpr(
       BaseVector::createConstant(opaqueType, opaqueVariant, 1, pool_.get()));
   EXPECT_EQ(opaqueVariantExpr->toString(), opaqueVectorExpr->toString())
       << "toString mismatch for OPAQUE variant vs vector";
@@ -584,21 +560,21 @@ TEST_F(ConstantTypedExprTest, variantTypeCheck) {
                              const TypePtr& type,
                              const TypePtr& expectedType) {
     VELOX_ASSERT_THROW(
-        createVariantExpr(type, value),
+        makeConstantExpr(type, value),
         fmt::format(
             "Expression type {} does not match variant type {}",
             type->toString(),
             expectedType->toString()));
     if (type->isPrimitiveType()) {
       VELOX_ASSERT_THROW(
-          createVariantExpr(type, Variant::null(expectedType->kind())),
+          makeConstantExpr(type, Variant::null(expectedType->kind())),
           fmt::format(
               "Expression type {} does not match variant type {}",
               type->toString(),
               expectedType->toString()));
     } else {
       ASSERT_NO_THROW(
-          createVariantExpr(type, Variant::null(expectedType->kind())));
+          makeConstantExpr(type, Variant::null(expectedType->kind())));
     }
   };
 

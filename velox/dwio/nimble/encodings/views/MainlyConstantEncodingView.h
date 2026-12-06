@@ -108,7 +108,7 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
     const char* pos = data.data() + this->dataOffset_;
     const auto isCommon =
         this->readSizedBytes(pos, "MainlyConstant common flags");
-    otherValues_ = detail::rebindTypedEncodingView<T>(
+    otherValues_ = detail::rebindTypedEncodingView<otherValueType>(
         std::move(otherValues_),
         this->readSizedBytes(pos, "MainlyConstant other values"),
         this->pool_,
@@ -214,12 +214,14 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
       if (isCommon(index)) {
         return detail::castFromPhysicalType<T>(commonValue_);
       }
-      return otherValues_->readAt(otherValueIndex(index));
+      return detail::castFromPhysicalType<T>(
+          otherValues_->readAt(otherValueIndex(index)));
     }
     if (isCommonView_->readAt(index)) {
       return detail::castFromPhysicalType<T>(commonValue_);
     }
-    return otherValues_->readAt(isCommonView_->count(index, /*value=*/false));
+    return detail::castFromPhysicalType<T>(
+        otherValues_->readAt(isCommonView_->count(index, /*value=*/false)));
   }
 
   void readPhysical(uint32_t offset, uint32_t length, physicalType* output)
@@ -415,6 +417,11 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
     return *commonValue;
   }
 
+  // MainlyConstant serializes floating other values with their logical type
+  // and all other values with their physical type.
+  using otherValueType =
+      std::conditional_t<isFloatingPointType<T>(), T, physicalType>;
+
   // Holds one bit per row, set for rows that equal the common value. The tail
   // bits of the last word are set so that popcounts of the cleared bits only
   // count real rows. Empty without cacheEncodingView.
@@ -427,7 +434,7 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
   // Answers the flag and the number of non-common rows of single reads. Set
   // only without cacheEncodingView.
   std::unique_ptr<TypedEncodingView<bool>> isCommonView_;
-  std::unique_ptr<TypedEncodingView<T>> otherValues_;
+  std::unique_ptr<TypedEncodingView<otherValueType>> otherValues_;
   physicalType commonValue_{};
 };
 

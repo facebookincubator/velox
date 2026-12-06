@@ -1042,6 +1042,10 @@ class PlanBuilder {
   /// after partial or intermediate aggregation.
   PlanBuilder& finalAggregation();
 
+  /// Adds a final aggregation that merges the partial rows of 'observe', as
+  /// its onObserved callback receives them, into the aggregates' final values.
+  PlanBuilder& finalAggregation(const core::ObserveNode& observe);
+
   /// Add final aggregation plan node using specified grouping keys, aggregate
   /// expressions and their types.
   ///
@@ -1871,6 +1875,14 @@ class PlanBuilder {
       const std::vector<std::string>& sortingKeys,
       const std::vector<core::SortOrder>& sortingOrders);
 
+  /// Adds an ObserveNode that computes 'aggregates' over its input for the
+  /// task's onObserved callback, e.g. {"count(a)", "max(b)"}, and passes
+  /// 'outputColumns' through, by default all input columns. Aggregate inputs
+  /// must be input columns or constants, e.g. {"count(a) FILTER (WHERE m)"}.
+  PlanBuilder& observe(
+      const std::vector<std::string>& aggregates,
+      const std::vector<std::string>& outputColumns = {});
+
   /// Stores the latest plan node ID into the specified variable. Useful for
   /// capturing IDs of the leaf plan nodes (table scans, exchanges, etc.) to use
   /// when adding splits at runtime.
@@ -2029,6 +2041,12 @@ class PlanBuilder {
   static std::shared_ptr<const core::FieldAccessTypedExpr> field(
       const RowTypePtr& inputType,
       const std::string& name);
+
+  std::vector<core::AggregationNode::Aggregate>
+  createIntermediateOrFinalAggregates(
+      core::AggregationNode::Step step,
+      const std::vector<core::AggregationNode::Aggregate>& partialAggregates,
+      size_t numGroupingKeys);
 
   core::PlanNodePtr createIntermediateOrFinalAggregation(
       core::AggregationNode::Step step,

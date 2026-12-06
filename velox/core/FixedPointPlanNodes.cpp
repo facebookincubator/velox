@@ -410,6 +410,38 @@ std::vector<PlanNodePtr> FixedPointNode::nestedPlans() const {
   return result;
 }
 
+std::vector<PlanNode::LabeledNestedPlan> FixedPointNode::labeledNestedPlans()
+    const {
+  std::vector<LabeledNestedPlan> labeled;
+  auto addStageLabels = [&](const MultiStagePlan& plan, std::string_view name) {
+    for (const auto& stage : plan.stages()) {
+      if (plan.stages().size() == 1) {
+        labeled.push_back({std::string(name), stage.plan});
+      } else {
+        labeled.push_back(
+            {fmt::format(
+                 "{} stage {}{}",
+                 name,
+                 stage.id,
+                 stage.id == plan.root().id ? ", root" : ""),
+             stage.plan});
+      }
+    }
+  };
+  for (const auto& declaration : stateDeclarations_) {
+    if (declaration->initialPlan() != nullptr) {
+      labeled.push_back(
+          {fmt::format("Initial plan of \"{}\"", declaration->name()),
+           declaration->initialPlan()});
+    }
+  }
+  addStageLabels(body_, "Body");
+  if (convergenceConfig_.plan.has_value()) {
+    addStageLabels(*convergenceConfig_.plan, "Convergence");
+  }
+  return labeled;
+}
+
 bool FixedPointNode::requiresSingleWorker() const {
   if (body_.root().type == StageType::kSingle) {
     return true;
@@ -623,6 +655,29 @@ void validateStages(
 void FixedPointNode::validatePlans() const {
   validateStages(
       body_, "plan", "the rows written back to the output state entry");
+  // A loop runs its plans in sub-tasks that hand observations to no one.
+  const auto checkNoObserve = [](const PlanNode* plan, std::string_view what) {
+    const auto* observe =
+        plan == nullptr ? nullptr : PlanNode::findFirstNode<ObserveNode>(plan);
+    VELOX_USER_CHECK_NULL(
+        observe,
+        "FixedPointNode: an ObserveNode in {} is not supported: {}",
+        what,
+        observe == nullptr ? "" : observe->id());
+  };
+  for (const auto& stage : body_.stages()) {
+    checkNoObserve(stage.plan.get(), "the body");
+  }
+  if (convergenceConfig_.plan.has_value()) {
+    for (const auto& stage : convergenceConfig_.plan->stages()) {
+      checkNoObserve(stage.plan.get(), "the convergence plan");
+    }
+  }
+  for (const auto& declaration : stateDeclarations_) {
+    checkNoObserve(
+        declaration->initialPlan().get(),
+        fmt::format("the initial plan for state {}", declaration->name()));
+  }
 }
 
 void FixedPointNode::validateWorkerCounts() const {
