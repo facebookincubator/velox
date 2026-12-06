@@ -119,6 +119,14 @@ class ReaderOptions {
     return *this;
   }
 
+  /// Modifies whether reads may keep the IOBufs a file returns instead of
+  /// copying them into pool memory. Takes effect only for files whose IOBuf
+  /// reads are zero-copy; see ReadFile::hasZeroCopyIOBufReads().
+  ReaderOptions& setZeroCopyIOBufReads(bool enabled) {
+    zeroCopyIOBufReads_ = enabled;
+    return *this;
+  }
+
   /// Modifies the number of row groups to prefetch.
   ReaderOptions& setPrefetchRowGroups(int32_t numPrefetch) {
     prefetchRowGroups_ = numPrefetch;
@@ -148,6 +156,10 @@ class ReaderOptions {
 
   int64_t maxCoalesceBytes() const {
     return maxCoalesceBytes_;
+  }
+
+  bool zeroCopyIOBufReads() const {
+    return zeroCopyIOBufReads_;
   }
 
   int64_t prefetchRowGroups() const {
@@ -201,5 +213,6 @@ class ReaderOptions {
   int64_t maxCoalesceBytes_{kDefaultCoalesceBytes};
   int32_t prefetchRowGroups_{kDefaultPrefetchRowGroups};
   bool cacheable_{true};
+  bool zeroCopyIOBufReads_{false};
 };
 } // namespace facebook::velox::io

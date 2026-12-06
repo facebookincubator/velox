@@ -112,6 +112,12 @@ class IoStatistics {
     return readGap_;
   }
 
+  /// IOBuf segments that zero-copy reads kept instead of copying: 'sum' is
+  /// the bytes, 'count' the segments.
+  IoCounter& zeroCopySegmentBytes() {
+    return zeroCopySegmentBytes_;
+  }
+
   void incOperationCounters(
       const std::string& operation,
       const uint64_t resourceThrottleCount,
@@ -180,6 +186,9 @@ class IoStatistics {
 
   // Gap between consecutive read regions before coalescing.
   IoCounter readGap_;
+
+  // IOBuf segments kept by zero-copy reads.
+  IoCounter zeroCopySegmentBytes_;
 
   std::unordered_map<std::string, OperationCounters> operationStats_;
   mutable std::mutex operationStatsMutex_;
