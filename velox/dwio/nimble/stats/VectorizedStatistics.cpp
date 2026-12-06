@@ -676,12 +676,20 @@ VectorizedFileStats::deserializeVectorizedStatistic(
 
 struct SchemaInfo {
   std::vector<uint32_t> flatmapNodeIds;
+  std::vector<uint32_t> hybridFlatMapNodeIds;
   std::vector<uint32_t> slidingWindowMapNodeIds;
   std::vector<uint32_t> arrayWithOffsetsNodeIds;
 
   bool isFlatmapNode(uint32_t nodeId) const {
     return std::find(flatmapNodeIds.begin(), flatmapNodeIds.end(), nodeId) !=
         flatmapNodeIds.end();
+  }
+
+  bool isHybridFlatMapNode(uint32_t nodeId) const {
+    return std::find(
+               hybridFlatMapNodeIds.begin(),
+               hybridFlatMapNodeIds.end(),
+               nodeId) != hybridFlatMapNodeIds.end();
   }
 
   bool isSlidingWindowMapNode(uint32_t nodeId) const {
@@ -760,6 +768,8 @@ void populateSchemaInfo(
     case velox::TypeKind::MAP: {
       if (nimbleType->isFlatMap()) {
         schemaInfo.flatmapNodeIds.push_back(currentNodeId);
+      } else if (nimbleType->isHybridFlatMap()) {
+        schemaInfo.hybridFlatMapNodeIds.push_back(currentNodeId);
       } else if (nimbleType->isSlidingWindowMap()) {
         schemaInfo.slidingWindowMapNodeIds.push_back(currentNodeId);
         const auto& slidingWindowMap = nimbleType->asSlidingWindowMap();

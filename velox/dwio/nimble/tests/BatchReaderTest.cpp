@@ -5135,9 +5135,18 @@ void BatchReaderTest::verifyHybridFlatMapNullAndEmptyMaps() {
   }
   manyMaps[1] = "{1: null}";
   manyMaps[2] = "{1: 2, 7: 72}";
-  // Key 7 is in Default. Both groups have keys in every stripe.
+  // Key 7 is in Default, which also gains 9 and 11 in later stripes. Stripes 1
+  // and 2 have no keys, so only their nulls streams are written. Stripe 3 has
+  // only Default keys, so the explicit group has no streams there. Stripe 5
+  // holds only null values in the explicit group, so the group has no value
+  // stream there.
   const std::vector<velox::VectorPtr> stripes{
       makeStripe({"{1: 10, 7: 70}", "null", "{}", "{2: null}"}),
+      makeStripe({"null", "null"}),
+      makeStripe({"{}", "{}"}),
+      makeStripe({"{7: 71}", "{9: 90}"}),
+      makeStripe({"{11: 110}", "{1: 11}"}),
+      makeStripe({"{1: null}", "{2: null, 7: 72}"}),
       makeStripe(manyMaps),
   };
 
@@ -5164,7 +5173,8 @@ void BatchReaderTest::verifyHybridFlatMapNullAndEmptyMaps() {
       reader->schema()->asRow().childAt(0)->asHybridFlatMap();
   ASSERT_EQ(hybridMap.groupCount(), 2);
   EXPECT_THAT(hybridMap.groupAt(0).groupKeys, testing::ElementsAre("1", "2"));
-  EXPECT_THAT(hybridMap.defaultGroup().groupKeys, testing::ElementsAre("7"));
+  EXPECT_THAT(
+      hybridMap.defaultGroup().groupKeys, testing::ElementsAre("7", "9", "11"));
 
   velox::VectorPtr result;
   for (const auto& expected : stripes) {
@@ -5205,6 +5215,153 @@ TEST_P(BatchReaderTest, hybridFlatMapNullAndEmptyMaps) {
 
 TEST_P(BatchReaderChunkedTest, hybridFlatMapNullAndEmptyMaps) {
   verifyHybridFlatMapNullAndEmptyMaps();
+}
+
+// A ROW value whose fields are all null is not null. Neither the value nor its
+// fields, the nested ROW `c` included, write a stream, so the group has no
+// value stream in the first stripe. The value reads back as written.
+TEST_P(BatchReaderTest, hybridFlatMapRowValuesWithNullFields) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  // Returns the map {1: {a: a, b: b, c: {d: d}}}.
+  const auto makeStripe = [&](const velox::VectorPtr& a,
+                              const velox::VectorPtr& b,
+                              const velox::VectorPtr& d) {
+    return vectorMaker.rowVector(
+        {"hybrid_map"},
+        {vectorMaker.mapVector(
+            {0},
+            vectorMaker.flatVector<int32_t>({1}),
+            vectorMaker.rowVector(
+                {"a", "b", "c"}, {a, b, vectorMaker.rowVector({"d"}, {d})}))});
+  };
+  const std::vector<velox::VectorPtr> stripes{
+      makeStripe(
+          vectorMaker.flatVectorNullable<int64_t>({std::nullopt}),
+          vectorMaker.flatVectorNullable<velox::StringView>({std::nullopt}),
+          vectorMaker.flatVectorNullable<int64_t>({std::nullopt})),
+      makeStripe(
+          vectorMaker.flatVector<int64_t>({5}),
+          vectorMaker.flatVector<velox::StringView>({"x"}),
+          vectorMaker.flatVector<int64_t>({7})),
+  };
+
+  auto writerOptions = createFlatMapWriterOptions();
+  writerOptions.hybridFlatMapColumns.emplace(
+      "hybrid_map",
+      nimble::test::makeHybridFlatMap(
+          nimble::ScalarKind::Int32,
+          {{"1"}},
+          nimble::HybridFlatMap::KeyPresenceMode::kBitmap));
+  const auto file = nimble::test::createNimbleFile(
+      *rootPool_, stripes, std::move(writerOptions));
+
+  auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+  auto reader = createBatchReader(readFile, *leafPool_);
+  velox::VectorPtr result;
+  for (const auto& expected : stripes) {
+    ASSERT_TRUE(reader->next(expected->size(), result));
+    ASSERT_EQ(result->size(), expected->size());
+    for (velox::vector_size_t row = 0; row < expected->size(); ++row) {
+      EXPECT_TRUE(vectorEquals(expected, result, row))
+          << "Mismatch at row " << row << ": expected "
+          << expected->toString(row) << " got " << result->toString(row);
+    }
+  }
+  EXPECT_FALSE(reader->next(1, result));
+}
+
+TEST_P(BatchReaderTest, hybridFlatMapRejectsNestedProjection) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  const auto input = vectorMaker.rowVector(
+      {"hybrid_map"},
+      {vectorMaker.mapVector(
+          {0},
+          vectorMaker.flatVector<int32_t>({1}),
+          vectorMaker.rowVector(
+              {"a", "b"},
+              {vectorMaker.flatVector<int64_t>({6}),
+               vectorMaker.flatVector<int64_t>({7})}))});
+  auto writerOptions = createFlatMapWriterOptions();
+  writerOptions.hybridFlatMapColumns.emplace(
+      "hybrid_map",
+      nimble::test::makeHybridFlatMap(
+          nimble::ScalarKind::Int32,
+          {{"1"}},
+          nimble::HybridFlatMap::KeyPresenceMode::kBitmap));
+  const auto file = nimble::test::createNimbleFile(
+      *rootPool_, input, std::move(writerOptions));
+  auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+
+  for (const auto* column : {"hybrid_map.[VALUE].b", "hybrid_map.[KEY]"}) {
+    SCOPED_TRACE(column);
+    NIMBLE_ASSERT_USER_THROW(
+        createBatchReader(
+            readFile,
+            *leafPool_,
+            std::make_shared<velox::dwio::common::ColumnSelector>(
+                velox::asRowType(input->type()),
+                std::vector<std::string>{column})),
+        "Nested projection inside a Hybrid FlatMap value is not supported: hybrid_map");
+  }
+}
+
+// The file's values are ROW(a, b) and the reader requests ROW(a), so it never
+// loads the streams of `b`. In the second stripe, `a` holds only nulls, so the
+// group's only value stream there is `b`'s. The value is still a non-null row.
+TEST_P(BatchReaderTest, hybridFlatMapReadsNarrowerRowValues) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  // Returns the map {1: value}, where value is a row of the given fields.
+  const auto makeStripe = [&](const std::vector<std::string>& names,
+                              const std::vector<velox::VectorPtr>& fields) {
+    return vectorMaker.rowVector(
+        {"hybrid_map"},
+        {vectorMaker.mapVector(
+            {0},
+            vectorMaker.flatVector<int32_t>({1}),
+            vectorMaker.rowVector(names, fields))});
+  };
+  const auto makeBigint = [&](int64_t value) {
+    return vectorMaker.flatVector<int64_t>({value});
+  };
+  const auto makeNullBigint = [&]() {
+    return vectorMaker.flatVectorNullable<int64_t>({std::nullopt});
+  };
+  const std::vector<velox::VectorPtr> stripes{
+      makeStripe({"a", "b"}, {makeBigint(5), makeBigint(6)}),
+      makeStripe({"a", "b"}, {makeNullBigint(), makeBigint(7)}),
+  };
+  const std::vector<velox::VectorPtr> expectedStripes{
+      makeStripe({"a"}, {makeBigint(5)}),
+      makeStripe({"a"}, {makeNullBigint()}),
+  };
+
+  auto writerOptions = createFlatMapWriterOptions();
+  writerOptions.hybridFlatMapColumns.emplace(
+      "hybrid_map",
+      nimble::test::makeHybridFlatMap(
+          nimble::ScalarKind::Int32,
+          {{"1"}},
+          nimble::HybridFlatMap::KeyPresenceMode::kBitmap));
+  const auto file = nimble::test::createNimbleFile(
+      *rootPool_, stripes, std::move(writerOptions));
+
+  auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+  auto reader = createBatchReader(
+      readFile,
+      *leafPool_,
+      std::make_shared<velox::dwio::common::ColumnSelector>(
+          velox::asRowType(expectedStripes[0]->type())));
+  velox::VectorPtr result;
+  for (const auto& expected : expectedStripes) {
+    ASSERT_TRUE(reader->next(expected->size(), result));
+    ASSERT_EQ(result->size(), expected->size());
+    for (velox::vector_size_t row = 0; row < expected->size(); ++row) {
+      EXPECT_TRUE(vectorEquals(expected, result, row))
+          << "Mismatch at row " << row << ": expected "
+          << expected->toString(row) << " got " << result->toString(row);
+    }
+  }
+  EXPECT_FALSE(reader->next(1, result));
 }
 
 // Verify mixed in-map streams: some keys present in all rows (all-true,
@@ -6283,9 +6440,14 @@ class TestNimbleReaderFactory {
   velox::memory::MemoryPool* const pool_;
 };
 
+// With `withMap`, appends a MAP(INTEGER, BIGINT) column "m" whose rows cycle
+// through null, empty and non-empty maps, and some of whose values are null.
+// Its values are drawn from the rng only when it is appended, so a seed yields
+// the same vectors for callers without it.
 std::vector<velox::VectorPtr> createSkipSeekVectors(
     velox::memory::MemoryPool& pool,
-    const std::vector<int>& rowsPerStripe) {
+    const std::vector<int>& rowsPerStripe,
+    bool withMap) {
   uint32_t seed = FLAGS_reader_tests_seed > 0 ? FLAGS_reader_tests_seed
                                               : folly::Random::rand32();
   LOG(INFO) << "seed: " << seed;
@@ -6296,30 +6458,44 @@ std::vector<velox::VectorPtr> createSkipSeekVectors(
 
   for (auto i = 0; i < rowsPerStripe.size(); ++i) {
     std::string s;
-    vectors[i] = vectorMaker.rowVector(
-        {"a", "b", "dictionaryArray"},
-        {vectorMaker.flatVector<int32_t>(
-             rowsPerStripe[i],
-             /* valueAt */
-             [&rng](auto /* row */) { return folly::Random::rand32(rng); },
-             /* isNullAt */ [](auto row) { return row % 2 == 1; }),
-         vectorMaker.flatVector<velox::StringView>(
-             rowsPerStripe[i],
-             /* valueAt */
-             [&s, &rng](auto /* row */) {
-               s = "arf_" + folly::to<std::string>(folly::Random::rand32(rng));
-               return velox::StringView(s.data(), s.size());
-             },
-             /* isNullAt */ [](auto row) { return row % 2 == 1; }),
-         vectorMaker.arrayVector<int32_t>(
-             rowsPerStripe[i],
-             /* sizeAt */
-             [](auto /* row */) { return 1; },
-             /* valueAt */
-             [](auto row) {
-               /* duplicated values to check cache usage */
-               return row / 4;
-             })});
+    std::vector<std::string> names{"a", "b", "dictionaryArray"};
+    std::vector<velox::VectorPtr> children{
+        vectorMaker.flatVector<int32_t>(
+            rowsPerStripe[i],
+            /* valueAt */
+            [&rng](auto /* row */) { return folly::Random::rand32(rng); },
+            /* isNullAt */ [](auto row) { return row % 2 == 1; }),
+        vectorMaker.flatVector<velox::StringView>(
+            rowsPerStripe[i],
+            /* valueAt */
+            [&s, &rng](auto /* row */) {
+              s = "arf_" + folly::to<std::string>(folly::Random::rand32(rng));
+              return velox::StringView(s.data(), s.size());
+            },
+            /* isNullAt */ [](auto row) { return row % 2 == 1; }),
+        vectorMaker.arrayVector<int32_t>(
+            rowsPerStripe[i],
+            /* sizeAt */
+            [](auto /* row */) { return 1; },
+            /* valueAt */
+            [](auto row) {
+              /* duplicated values to check cache usage */
+              return row / 4;
+            })};
+    if (withMap) {
+      names.push_back("m");
+      // A map holds at most three consecutive elements, so keying elements by
+      // index modulo 5 keeps each map's keys distinct.
+      children.push_back(vectorMaker.mapVector<int32_t, int64_t>(
+          rowsPerStripe[i],
+          /* sizeAt */ [](auto row) { return row % 4; },
+          /* keyAt */ [](auto index) { return index % 5 + 1; },
+          /* valueAt */
+          [&rng](auto /* index */) { return folly::Random::rand32(rng); },
+          /* isNullAt */ [](auto row) { return row % 3 == 2; },
+          /* valueIsNullAt */ [](auto index) { return index % 7 == 3; }));
+    }
+    vectors[i] = vectorMaker.rowVector(names, children);
   }
 
   return vectors;
@@ -6357,7 +6533,8 @@ void readAndVerifyContent(
 
 TEST_P(BatchReaderTest, readerSeekTest) {
   // Generate an Nimble file with 3 stripes and 10 rows each
-  auto vectors = createSkipSeekVectors(*leafPool_, {10, 10, 10});
+  auto vectors =
+      createSkipSeekVectors(*leafPool_, {10, 10, 10}, /*withMap=*/false);
   nimble::WriterOptions writerOptions;
   writerOptions.dictionaryArrayColumns.insert("dictionaryArray");
 
@@ -6456,7 +6633,8 @@ TEST_P(BatchReaderTest, readerSeekTest) {
 
 TEST_P(BatchReaderTest, readerSkipTest) {
   // Generate an Nimble file with 3 stripes and 10 rows each
-  auto vectors = createSkipSeekVectors(*leafPool_, {10, 10, 10});
+  auto vectors =
+      createSkipSeekVectors(*leafPool_, {10, 10, 10}, /*withMap=*/false);
   nimble::WriterOptions writerOptions;
   writerOptions.dictionaryArrayColumns.insert("dictionaryArray");
 
@@ -6679,7 +6857,7 @@ TEST_P(BatchReaderTest, readerSkipTest) {
 
 TEST_P(BatchReaderTest, readerSkipSingleStripeTest) {
   // Generate an Nimble file with 1 stripe and 12 rows
-  auto vectors = createSkipSeekVectors(*leafPool_, {12});
+  auto vectors = createSkipSeekVectors(*leafPool_, {12}, /*withMap=*/false);
   nimble::WriterOptions writerOptions;
   writerOptions.dictionaryArrayColumns.insert("dictionaryArray");
 
@@ -6732,7 +6910,7 @@ TEST_P(BatchReaderTest, readerSkipSingleStripeTest) {
 
 TEST_P(BatchReaderTest, readerSeekSingleStripeTest) {
   // Generate an Nimble file with 1 stripes and 11 rows
-  auto vectors = createSkipSeekVectors(*leafPool_, {11});
+  auto vectors = createSkipSeekVectors(*leafPool_, {11}, /*withMap=*/false);
   nimble::WriterOptions writerOptions;
   writerOptions.dictionaryArrayColumns.insert("dictionaryArray");
 
@@ -6766,7 +6944,8 @@ TEST_P(BatchReaderTest, readerSeekSingleStripeTest) {
 
 TEST_P(BatchReaderTest, readerSkipUnevenStripesTest) {
   // Generate an Nimble file with 4 stripes
-  auto vectors = createSkipSeekVectors(*leafPool_, {12, 15, 25, 18});
+  auto vectors =
+      createSkipSeekVectors(*leafPool_, {12, 15, 25, 18}, /*withMap=*/false);
   nimble::WriterOptions writerOptions;
   writerOptions.dictionaryArrayColumns.insert("dictionaryArray");
 
@@ -6793,6 +6972,80 @@ TEST_P(BatchReaderTest, readerSkipUnevenStripesTest) {
     velox::VectorPtr result;
     EXPECT_FALSE(reader.next(1, result));
   }
+}
+
+TEST_P(BatchReaderTest, hybridFlatMapSkipsAndSeeksAcrossStripes) {
+  auto vectors =
+      createSkipSeekVectors(*leafPool_, {12, 15, 25, 18}, /*withMap=*/true);
+  nimble::WriterOptions writerOptions;
+  writerOptions.dictionaryArrayColumns.insert("dictionaryArray");
+  writerOptions.hybridFlatMapColumns.emplace(
+      "m",
+      nimble::test::makeHybridFlatMap(
+          nimble::ScalarKind::Int32,
+          {{"1", "2"}, {"4"}},
+          nimble::HybridFlatMap::KeyPresenceMode::kBitmap));
+  // Splits the group value streams into several chunks, so skips cross chunk
+  // boundaries. Key-presence and in-map streams are never chunked.
+  writerOptions.minStreamChunkRawSize = 0;
+  writerOptions.maxStreamChunkRawSize = 32;
+
+  TestNimbleReaderFactory readerFactory(
+      *leafPool_, *rootPool_, vectors, writerOptions);
+  auto reader = readerFactory.createReader();
+
+  // [Stripe# 0, Current Pos: 0], After skip [Stripe# 0, Current Pos: 5]
+  EXPECT_EQ(reader.skipRows(5), 5);
+  readAndVerifyContent(
+      reader,
+      vectors,
+      /* rowsToRead */ 4,
+      /* expectedNumberOfRows */ 4,
+      /* expectedStripe */ 0,
+      /* expectedRowInStripe */ 5);
+
+  // [Stripe# 0, Current Pos: 9], After skip [Stripe# 2, Current Pos: 7]
+  EXPECT_EQ(reader.skipRows(25), 25);
+  readAndVerifyContent(
+      reader,
+      vectors,
+      /* rowsToRead */ 10,
+      /* expectedNumberOfRows */ 10,
+      /* expectedStripe */ 2,
+      /* expectedRowInStripe */ 7);
+
+  // [Stripe# 2, Current Pos: 17], After skip [Stripe# 2, Current Pos: 20]
+  EXPECT_EQ(reader.skipRows(3), 3);
+  readAndVerifyContent(
+      reader,
+      vectors,
+      /* rowsToRead */ 10,
+      /* expectedNumberOfRows */ 5,
+      /* expectedStripe */ 2,
+      /* expectedRowInStripe */ 20);
+
+  // [Stripe# 3, Current Pos: 0], After seek [Stripe# 1, Current Pos: 8]
+  EXPECT_EQ(reader.seekToRow(20), 20);
+  readAndVerifyContent(
+      reader,
+      vectors,
+      /* rowsToRead */ 10,
+      /* expectedNumberOfRows */ 7,
+      /* expectedStripe */ 1,
+      /* expectedRowInStripe */ 8);
+
+  // [Stripe# 2, Current Pos: 0], After seek [Stripe# 3, Current Pos: 8]
+  EXPECT_EQ(reader.seekToRow(60), 60);
+  readAndVerifyContent(
+      reader,
+      vectors,
+      /* rowsToRead */ 20,
+      /* expectedNumberOfRows */ 10,
+      /* expectedStripe */ 3,
+      /* expectedRowInStripe */ 8);
+
+  velox::VectorPtr result;
+  EXPECT_FALSE(reader.next(1, result));
 }
 
 // this test is created to keep an eye on the default value for T() for
@@ -6834,7 +7087,8 @@ struct RangeTestParams {
 
 TEST_P(BatchReaderTest, rangeReads) {
   // Generate an Nimble file with 4 stripes
-  auto vectors = createSkipSeekVectors(*leafPool_, {10, 15, 25, 9});
+  auto vectors =
+      createSkipSeekVectors(*leafPool_, {10, 15, 25, 9}, /*withMap=*/false);
   nimble::WriterOptions writerOptions;
   writerOptions.dictionaryArrayColumns.insert("dictionaryArray");
 
@@ -9362,7 +9616,8 @@ class RecordingUnitLoaderFactory : public Factory {
 } // namespace
 
 TEST_P(BatchReaderTest, projectedStripePrefetchMatchesOnDemand) {
-  auto vectors = createSkipSeekVectors(*leafPool_, {80, 83, 81, 73});
+  auto vectors =
+      createSkipSeekVectors(*leafPool_, {80, 83, 81, 73}, /*withMap=*/false);
   auto file = std::make_shared<velox::InMemoryReadFile>(
       nimble::test::createNimbleFile(*rootPool_, vectors));
   auto executor = std::make_shared<folly::ManualExecutor>();
