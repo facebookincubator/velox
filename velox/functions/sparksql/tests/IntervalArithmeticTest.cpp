@@ -21,6 +21,7 @@
 #include <fmt/format.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 namespace facebook::velox::functions::sparksql::test {
@@ -95,8 +96,9 @@ class IntervalArithmeticTest : public SparkFunctionBaseTest {
       EXPECT_EQ(unaryminus<T>(type, value), -value);
       EXPECT_EQ(unaryminus<T>(type, -value), value);
       EXPECT_EQ(unaryminus<T>(type, 0), 0);
-      VELOX_ASSERT_THROW(
+      VELOX_ASSERT_USER_THROW_CODE(
           unaryminus<T>(type, std::numeric_limits<T>::min()),
+          spark_error_code::kIntervalArithmeticOverflowWithoutSuggestion,
           "Arithmetic overflow");
     }
   }

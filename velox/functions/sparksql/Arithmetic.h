@@ -281,6 +281,9 @@ struct UnaryMinusFunction {
   }
 
  private:
+  // True for DAY TO SECOND and YEAR TO MONTH intervals. Their overflow always
+  // fails, and Spark reports it as INTERVAL_ARITHMETIC_OVERFLOW instead of
+  // ARITHMETIC_OVERFLOW.
   bool isInterval_ = false;
   bool failOnError_ = false;
 };
@@ -347,8 +350,8 @@ FOLLY_ALWAYS_INLINE Status doubleToInt64(
     if (threadSkipErrorDetails()) {
       return Status::UserError();
     }
-    return Status::UserError(
-        "Arithmetic overflow: {}({})", functionName, value);
+    return Status::UserError("Arithmetic overflow: {}({})", functionName, value)
+        .withErrorCode(std::string(spark_error_code::kArithmeticOverflow));
   }
   result = safeDoubleToInt64(value);
   return Status::OK();

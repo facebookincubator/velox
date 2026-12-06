@@ -467,23 +467,6 @@ TEST_F(ArithmeticTest, unaryMinusAnsi) {
       "Arithmetic overflow");
 }
 
-TEST_F(ArithmeticTest, unaryMinusIntervalOverflow) {
-  // Negating the minimum interval always fails, even with ANSI off.
-  const auto dayTime = makeRowVector({makeFlatVector<int64_t>(
-      std::vector<int64_t>{INT64_MIN}, INTERVAL_DAY_TIME())});
-  VELOX_ASSERT_USER_THROW_CODE(
-      evaluate("unaryminus(c0)", dayTime),
-      spark_error_code::kIntervalArithmeticOverflowWithoutSuggestion,
-      "Arithmetic overflow");
-
-  const auto yearMonth = makeRowVector({makeFlatVector<int32_t>(
-      std::vector<int32_t>{INT32_MIN}, INTERVAL_YEAR_MONTH())});
-  VELOX_ASSERT_USER_THROW_CODE(
-      evaluate("unaryminus(c0)", yearMonth),
-      spark_error_code::kIntervalArithmeticOverflowWithoutSuggestion,
-      "Arithmetic overflow");
-}
-
 TEST_F(ArithmeticTest, divide) {
   // Null cases.
   EXPECT_EQ(divide(std::nullopt, std::nullopt), std::nullopt);
@@ -717,25 +700,39 @@ TEST_F(CeilFloorTest, ansiOverflow) {
   EXPECT_EQ(0, floor<double>(std::numeric_limits<double>::quiet_NaN()));
 
   // Values outside the BIGINT range throw instead of saturating.
-  VELOX_ASSERT_USER_THROW(
-      ceil<double>(1e30), "Arithmetic overflow: ceil(1e+30)");
-  VELOX_ASSERT_USER_THROW(
-      floor<double>(1e30), "Arithmetic overflow: floor(1e+30)");
-  VELOX_ASSERT_USER_THROW(
-      ceil<double>(-1e30), "Arithmetic overflow: ceil(-1e+30)");
-  VELOX_ASSERT_USER_THROW(
-      floor<double>(-1e30), "Arithmetic overflow: floor(-1e+30)");
-  VELOX_ASSERT_USER_THROW(
-      ceil<double>(kInfinity), "Arithmetic overflow: ceil(inf)");
-  VELOX_ASSERT_USER_THROW(
-      floor<double>(-kInfinity), "Arithmetic overflow: floor(-inf)");
+  VELOX_ASSERT_USER_THROW_CODE(
+      ceil<double>(1e30),
+      spark_error_code::kArithmeticOverflow,
+      "Arithmetic overflow: ceil(1e+30)");
+  VELOX_ASSERT_USER_THROW_CODE(
+      floor<double>(1e30),
+      spark_error_code::kArithmeticOverflow,
+      "Arithmetic overflow: floor(1e+30)");
+  VELOX_ASSERT_USER_THROW_CODE(
+      ceil<double>(-1e30),
+      spark_error_code::kArithmeticOverflow,
+      "Arithmetic overflow: ceil(-1e+30)");
+  VELOX_ASSERT_USER_THROW_CODE(
+      floor<double>(-1e30),
+      spark_error_code::kArithmeticOverflow,
+      "Arithmetic overflow: floor(-1e+30)");
+  VELOX_ASSERT_USER_THROW_CODE(
+      ceil<double>(kInfinity),
+      spark_error_code::kArithmeticOverflow,
+      "Arithmetic overflow: ceil(inf)");
+  VELOX_ASSERT_USER_THROW_CODE(
+      floor<double>(-kInfinity),
+      spark_error_code::kArithmeticOverflow,
+      "Arithmetic overflow: floor(-inf)");
   // 2^63 is the smallest double above the BIGINT range, like Spark's
   // `value >= Long.MaxValue.toDouble`.
-  VELOX_ASSERT_USER_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       ceil<double>(9223372036854775808.0),
+      spark_error_code::kArithmeticOverflow,
       "Arithmetic overflow: ceil(9.223372036854776e+18)");
-  VELOX_ASSERT_USER_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       floor<double>(9223372036854775808.0),
+      spark_error_code::kArithmeticOverflow,
       "Arithmetic overflow: floor(9.223372036854776e+18)");
 
   // try() turns the error into NULL.
