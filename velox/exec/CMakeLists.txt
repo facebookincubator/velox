@@ -163,6 +163,7 @@ velox_add_library(
   FixedPointLoop.h
   FixedPointOperators.h
   FixedPointSplit.h
+  FixedPointStatNames.h
   FixedPointOptions.h
   FixedPointVerdicts.h
   GroupId.h

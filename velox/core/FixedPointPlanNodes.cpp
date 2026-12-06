@@ -410,6 +410,38 @@ std::vector<PlanNodePtr> FixedPointNode::nestedPlans() const {
   return result;
 }
 
+std::vector<PlanNode::LabeledNestedPlan> FixedPointNode::labeledNestedPlans()
+    const {
+  std::vector<LabeledNestedPlan> labeled;
+  auto addStageLabels = [&](const MultiStagePlan& plan, std::string_view name) {
+    for (const auto& stage : plan.stages()) {
+      if (plan.stages().size() == 1) {
+        labeled.push_back({std::string(name), stage.plan});
+      } else {
+        labeled.push_back(
+            {fmt::format(
+                 "{} stage {}{}",
+                 name,
+                 stage.id,
+                 stage.id == plan.root().id ? ", root" : ""),
+             stage.plan});
+      }
+    }
+  };
+  for (const auto& declaration : stateDeclarations_) {
+    if (declaration->initialPlan() != nullptr) {
+      labeled.push_back(
+          {fmt::format("Initial plan of \"{}\"", declaration->name()),
+           declaration->initialPlan()});
+    }
+  }
+  addStageLabels(body_, "Body");
+  if (convergenceConfig_.plan.has_value()) {
+    addStageLabels(*convergenceConfig_.plan, "Convergence");
+  }
+  return labeled;
+}
+
 bool FixedPointNode::requiresSingleWorker() const {
   if (body_.root().type == StageType::kSingle) {
     return true;
