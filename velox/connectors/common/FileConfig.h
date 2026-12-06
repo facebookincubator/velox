@@ -143,6 +143,15 @@ class FileConfig {
       false,
       "Route Nimble encodings through the scan fast path.")
   VELOX_FILE_CONFIG_LEGACY(
+      kNimbleIndexLookupEncodingViewSession,
+      kNimbleIndexLookupEncodingView,
+      nimbleIndexLookupEncodingView,
+      "nimble_index_lookup_encoding_view",
+      "nimble.index-lookup-encoding-view",
+      bool,
+      false,
+      "Decode Nimble index lookups without filters through encoding views.")
+  VELOX_FILE_CONFIG_LEGACY(
       kNimbleLazyColumnIoSession,
       kNimbleLazyColumnIo,
       nimbleLazyColumnIo,

@@ -24,6 +24,7 @@ add_executable(
   FlatMapColumnReaderTest.cpp
   FlatMapKeyNodeTest.cpp
   FloatingPointColumnReaderTest.cpp
+  LoadedStripeStreamsTest.cpp
   NimbleDataTest.cpp
   NullColumnReaderTest.cpp
   ReadWithVisitorTest.cpp

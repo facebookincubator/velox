@@ -202,7 +202,45 @@ class LazyInput {
   bool loaded_{false};
 };
 
-class StripeStreams {
+/// Supplies one stripe's streams to the selective column readers. A stream id
+/// is a stream descriptor offset in the Nimble schema the readers are built
+/// from.
+class StripeStreamSource {
+ public:
+  virtual ~StripeStreamSource() = default;
+
+  /// Returns true if the stream is present and non-empty in the stripe.
+  virtual bool hasStream(int streamId) const = 0;
+
+  /// Returns an input over the stream's bytes, or nullptr if the stream is
+  /// absent. When 'lazyColumnIo' is true, the read goes to the lazy input
+  /// clone instead of the main input.
+  virtual std::unique_ptr<velox::dwio::common::SeekableInputStream> enqueue(
+      int streamId,
+      bool lazyColumnIo) = 0;
+
+  /// Returns the chunk index of the stream, or nullptr if the stripe has none
+  /// for it. Readers use it to seek to a chunk instead of decoding the chunks
+  /// before it.
+  virtual std::shared_ptr<index::StreamIndex> streamIndex(
+      int streamId) const = 0;
+
+  /// Returns a lazy alphabet loader for a value stream, or nullptr if it has no
+  /// dictionary binding in the stripe.
+  virtual DictionaryAlphabetLoader dictionaryAlphabetLoader(
+      uint32_t valueStreamId) = 0;
+
+  /// Creates the lazy input clone for lazy column I/O. This object owns the
+  /// clone, which stays valid until the stripe changes.
+  virtual LazyInput* createLazyInput() = 0;
+
+  /// Loads the lazy input clone, if one exists. Idempotent.
+  virtual void loadLazyInput() = 0;
+};
+
+/// Reads a stripe's streams through the reader's BufferedInput. Streams
+/// enqueued for the stripe are fetched together by load().
+class StripeStreams : public StripeStreamSource {
  public:
   explicit StripeStreams(const std::shared_ptr<ReaderBase>& readerBase)
       : readerBase_(readerBase) {}
@@ -219,7 +257,7 @@ class StripeStreams {
     stripeIdentifier_ = readerBase_->tablet().stripeIdentifier(stripe_);
   }
 
-  bool hasStream(int streamId) const {
+  bool hasStream(int streamId) const override {
     return streamRegion(streamId).has_value();
   }
 
@@ -227,7 +265,7 @@ class StripeStreams {
   /// lazy input clone; otherwise to the main (eager) input.
   std::unique_ptr<velox::dwio::common::SeekableInputStream> enqueue(
       int streamId,
-      bool lazyColumnIo = false);
+      bool lazyColumnIo) override;
 
   /// Returns the physical file location of each requested stream in the
   /// current stripe. Streams that do not exist or have zero size return
@@ -241,10 +279,10 @@ class StripeStreams {
 
   /// Create a lazy input clone for lazy column I/O. Ownership is held
   /// by StripeStreams; the clone is valid until the next setStripe() call.
-  LazyInput* createLazyInput();
+  LazyInput* createLazyInput() override;
 
   /// Loads the lazy input clone, if one exists. Idempotent.
-  void loadLazyInput() {
+  void loadLazyInput() override {
     if (lazyInput_) {
       lazyInput_->load();
     }
@@ -258,11 +296,12 @@ class StripeStreams {
     return readerBase_->tablet().clusterIndex();
   }
 
-  std::shared_ptr<index::StreamIndex> streamIndex(int streamId) const;
+  std::shared_ptr<index::StreamIndex> streamIndex(int streamId) const override;
 
   /// Returns a lazy alphabet loader for a value stream, or nullptr if it has
   /// no dictionary binding in the current stripe.
-  DictionaryAlphabetLoader dictionaryAlphabetLoader(uint32_t valueStreamId);
+  DictionaryAlphabetLoader dictionaryAlphabetLoader(
+      uint32_t valueStreamId) override;
 
  private:
   struct DictionaryInput {

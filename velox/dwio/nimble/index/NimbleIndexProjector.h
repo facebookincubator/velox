@@ -43,6 +43,7 @@
 #include "velox/dwio/nimble/tablet/TabletReader.h"
 #include "velox/dwio/nimble/tablet/TabletReaderCache.h"
 #include "velox/serializers/KeyEncoder.h"
+#include "velox/type/Filter.h"
 #include "velox/type/Subfield.h"
 #include "velox/vector/ComplexVector.h"
 
@@ -50,6 +51,7 @@ namespace facebook::nimble {
 
 class BlockCache;
 class StreamReader;
+class StripeRowSelector;
 class TabletReaderCache;
 namespace serde {
 class StreamSlicer;
@@ -151,6 +153,29 @@ class NimbleIndexProjector {
       TabletReaderCache& tabletReaderCache,
       const velox::FileHandle& fileHandle,
       const std::vector<Subfield>& projectedSubfields,
+      folly::F14FastSet<std::string> readFlatMapFieldAsStruct,
+      BlockCache* blockCache,
+      const velox::dwio::common::ReaderOptions& options);
+
+  /// Creates a projector that returns only the rows passing every filter in
+  /// 'filters'. 'outputSubfields' lists the returned columns. Filtered
+  /// subfields that are not returned are read to evaluate the filters only.
+  /// A filter targets a column, a struct field at any depth, or a flat map key
+  /// such as 'm["k"]'; StripeRowSelector lists the filters it rejects.
+  ///
+  /// Options::maxRows, maxBytes and maxRowsPerRequest keep bounding the rows
+  /// scanned before filtering, and a resume key keeps naming the first row not
+  /// scanned. A response can therefore return fewer rows than it scanned,
+  /// including none while carrying a resume key. loadStripeStreams() throws
+  /// for a filtered projector.
+  ///
+  /// `readFlatMapFieldAsStruct` selects the struct output as create() above
+  /// describes.
+  static std::unique_ptr<NimbleIndexProjector> create(
+      TabletReaderCache& tabletReaderCache,
+      const velox::FileHandle& fileHandle,
+      const std::vector<Subfield>& outputSubfields,
+      const velox::common::SubfieldFilters& filters,
       folly::F14FastSet<std::string> readFlatMapFieldAsStruct,
       BlockCache* blockCache,
       const velox::dwio::common::ReaderOptions& options);
@@ -307,9 +332,14 @@ class NimbleIndexProjector {
   /// Projects rows directly into a Velox vector. Flat scalar projections use
   /// random-access EncodingView reads when supported. Nested projections use
   /// the general FieldReader path without serializing an intermediate kTablet
-  /// payload. 'request' must be a range scan. The request and options must
-  /// remain alive until the returned task completes. Returns the FlatMap
-  /// columns that create() names in `readFlatMapFieldAsStruct` as structs.
+  /// payload. 'request' must be a range scan. A filtered projector reads the
+  /// returned columns together with the filtered ones in one selective pass,
+  /// or in a second selective pass over the selected rows when a key of a
+  /// returned flat map is filtered. It decodes the returned columns with the
+  /// stream reader instead when it returns FlatMap columns as structs or reads
+  /// Hybrid FlatMaps. The request and options must remain alive until the
+  /// returned task completes. Returns the FlatMap columns that create() names
+  /// in `readFlatMapFieldAsStruct` as structs.
   folly::coro::Task<RowProjectionResult> co_projectRows(
       const index::IndexLookup::LookupRequest& request,
       const Options& options);
@@ -363,7 +393,7 @@ class NimbleIndexProjector {
   /// (ArrayWithOffsets, SlidingWindowMap, FlatMap) from the file schema.
   /// Clients need this to build a Deserializer for the output data.
   const std::shared_ptr<const Type>& projectedNimbleType() const {
-    return projection_->nimbleType;
+    return outputProjection_->nimbleType;
   }
 
   /// Returns the cluster index used to resolve projected key ranges.
@@ -418,6 +448,9 @@ class NimbleIndexProjector {
     /// Number of FlatMap key nodes, the readers of one key, that row
     /// projections reused from an earlier stripe instead of building them.
     uint64_t numReusedFlatMapKeyNodes{0};
+    /// Rows a filtered projector evaluated its filters on. Counts each row of
+    /// a stripe once, however many requests cover it.
+    uint64_t numFilterInputRows{0};
 
     /// Time spent looking up stripes and row ranges via the tablet index.
     velox::CpuWallTiming lookupTiming;
@@ -427,6 +460,10 @@ class NimbleIndexProjector {
     velox::CpuWallTiming scanTiming;
     /// Time spent serializing projected streams into kTablet format.
     velox::CpuWallTiming projectionTiming;
+    /// Time a filtered projector spent selecting the rows that pass its
+    /// filters, including reading the returned columns when co_projectRows()
+    /// reads them in the same pass.
+    velox::CpuWallTiming filterTiming;
 
     /// Returns a readable summary of counters and timings.
     std::string toString() const;
@@ -458,11 +495,16 @@ class NimbleIndexProjector {
       velox::CpuWallTiming Stats::* field,
       const velox::CpuWallTiming& timing);
 
+  // 'projection' drives the stream loads. 'outputProjection' covers the
+  // returned columns and is 'projection' itself unless 'rowSelector' is set,
+  // in which case 'projection' adds the filter-only subfields.
   NimbleIndexProjector(
       std::shared_ptr<TabletReader> tablet,
       std::shared_ptr<velox::ReadFile> file,
       std::unique_ptr<DataInput> dataInput,
       std::shared_ptr<const NimbleTypeProjection> projection,
+      std::shared_ptr<const NimbleTypeProjection> outputProjection,
+      std::unique_ptr<StripeRowSelector> rowSelector,
       folly::F14FastSet<std::string> readFlatMapFieldAsStruct,
       velox::memory::MemoryPool* pool,
       std::shared_ptr<velox::io::IoStatistics> ioStats,
@@ -655,6 +697,9 @@ class NimbleIndexProjector {
   // before the stripe is known to be worth keeping.
   struct StripeStreams {
     uint32_t numStreams{0};
+    // Present streams of the returned columns. Equal to 'numStreams' for an
+    // unfiltered projector.
+    uint32_t numOutputStreams{0};
     uint64_t projectedBytes{0};
     bool requiredBarrier{false};
   };
@@ -815,6 +860,54 @@ class NimbleIndexProjector {
       size_t stripeOffset,
       bool resolveCanonicalStreams);
 
+  // Returns the loaded stream views of planned stripe 'stripeOffset' in
+  // output projection order. For a filtered projector, picks the returned
+  // streams out of the loaded ones and, when 'resolveCanonicalStreams' is set,
+  // maps each duplicate to the first returned stream with the same bytes.
+  StripeStreamViews& collectOutputStreamViews(
+      size_t stripeOffset,
+      bool resolveCanonicalStreams);
+
+  // Returns the loaded stream views of planned stripe 'stripeOffset' in the
+  // order of the row selector's projection.
+  std::span<const std::string_view> collectSelectorStreamViews(
+      size_t stripeOffset);
+
+  // Selects the rows of every planned stripe that pass the filters into
+  // ctx_.selectedRows and, when 'readValues' is set, reads their returned
+  // columns into ctx_.selectedValues. Does nothing for an unfiltered
+  // projector.
+  void selectRows(bool readValues);
+
+  // Projects the rows of a filtered projector whose row selector reads the
+  // returned columns in the same pass.
+  RowProjectionResult projectSelectedRows(
+      const index::IndexLookup::LookupRequest& request,
+      const Options& options);
+
+  // Sizes each response by the rows it returns, gives the responses
+  // consecutive ranges in request order, and allocates the vector of
+  // 'outputType' they share.
+  RowProjectionResult makeRowProjectionResult(const velox::TypePtr& outputType);
+
+  // Copies the returned columns that selectRows() read into the range of
+  // each response in 'result'.
+  void copySelectedValues(RowProjectionResult& result);
+
+  // Returns the selected rows of planned stripe 'stripeOffset'.
+  std::span<const uint32_t> selectedStripeRows(size_t stripeOffset) const;
+
+  // Returns the number of selected rows within 'range' of planned stripe
+  // 'stripeOffset'. For an unfiltered projector that is every row of 'range'.
+  uint32_t numSelectedRows(size_t stripeOffset, const RowRange& range) const;
+
+  // Returns the runs, maximal ranges of consecutive selected rows, within
+  // 'range' of planned stripe 'stripeOffset'. For an unfiltered projector the
+  // only run is 'range' itself. The span stays valid until the next call.
+  std::span<const RowRange> collectRuns(
+      size_t stripeOffset,
+      const RowRange& range);
+
   // Serialized stripe body and metadata computed while packing.
   struct PackedStripe {
     folly::IOBuf body;
@@ -872,6 +965,10 @@ class NimbleIndexProjector {
   const bool coLoadKeyStreams_{false};
 
   const std::shared_ptr<const NimbleTypeProjection> projection_;
+  // Projection of the returned columns. The same object as 'projection_' for
+  // an unfiltered projector. For a filtered one, 'projection_' also holds the
+  // filter-only subfields.
+  const std::shared_ptr<const NimbleTypeProjection> outputProjection_;
   // True when every emitted slice must preserve a native HFM batch boundary,
   // even if the selected group has no physical stream in a stripe.
   const bool hasProjectedHybridFlatMaps_{false};
@@ -882,6 +979,15 @@ class NimbleIndexProjector {
   // FlatMap columns of the projection that co_projectRows() returns as
   // structs. See create().
   const folly::F14FastSet<std::string> readFlatMapFieldAsStruct_;
+  // Position in 'projection_' of each stream of 'outputProjection_', or -1
+  // for a stream the source lacks. Empty when both projections are the same.
+  const std::vector<int32_t> outputStreamPositions_;
+  // Selects the rows that pass the filters. Null for an unfiltered projector.
+  const std::unique_ptr<StripeRowSelector> rowSelector_;
+  // Position in 'projection_' of each stream of the row selector's
+  // projection, or -1 for a stream the source lacks. Empty when the row
+  // selector reads 'projection_' itself.
+  const std::vector<int32_t> selectorStreamPositions_;
 
   std::unique_ptr<DataInput> dataInput_;
   // Verifies a stream read from storage against the checksum in its stream
@@ -978,6 +1084,25 @@ class NimbleIndexProjector {
     std::vector<RowRange> stripePackRanges;
     // Reusable per-request vectors.
     std::vector<uint64_t> rowsPerRequest;
+    // Rows each request returns, after filtering.
+    std::vector<uint64_t> outputRowsPerRequest;
+    // For a filtered projector, the selected stripe-relative rows of every
+    // planned stripe, in stripe order. selectedRowOffsets[i] is where planned
+    // stripe i's rows begin, and the last entry is the total.
+    std::vector<uint32_t> selectedRows;
+    std::vector<size_t> selectedRowOffsets;
+    // Returned columns of 'selectedRows' when the row selector reads them, one
+    // vector per selective read. selectedValueOffsets[i] is the index in
+    // 'selectedRows' of the first row of selectedValues[i], and the last entry
+    // is the total.
+    std::vector<velox::RowVectorPtr> selectedValues;
+    std::vector<size_t> selectedValueOffsets;
+    // Reusable ranges to copy out of each vector of 'selectedValues'.
+    std::vector<std::vector<velox::BaseVector::CopyRange>> valueCopyRanges;
+    // Reusable union of one stripe's request ranges, for row selection.
+    std::vector<RowRange> unionRanges;
+    // Reusable runs of one request range, returned by collectRuns().
+    std::vector<RowRange> runs;
     // Stripes resolved from the cluster index, collected before grouping into
     // StripeRanges and reused across projection calls to keep the build
     // alloc-free. Holds one entry per (request, stripe) pair, so a stripe
@@ -1023,6 +1148,12 @@ class NimbleIndexProjector {
     PackScratch packScratch;
     // Reusable loaded-stream views filled while packing one stripe.
     StripeStreamViews streamViewsScratch;
+    // Reusable output-order stream views of one stripe of a filtered
+    // projector.
+    StripeStreamViews outputViewsScratch;
+    // Reusable stream views of one stripe in the order of the row selector's
+    // projection, when it differs from the loaded one.
+    std::vector<std::string_view> selectorViewsScratch;
   };
   ProjectionContext ctx_;
 

@@ -156,6 +156,7 @@ target_link_libraries(
   nimble_index_projector
   nimble_data_input
   nimble_index
+  nimble_velox_selective
   nimble_stream_data_writer
   nimble_stream_slicer
   nimble_tablet_reader

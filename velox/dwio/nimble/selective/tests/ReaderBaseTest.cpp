@@ -663,7 +663,7 @@ TEST_P(ReaderBaseTest, stripeDictionaryAlphabetLoader) {
   ASSERT_TRUE(streams.hasStream(
       static_cast<int32_t>(stripeDictionaryStreamId.value())));
 
-  auto valueInput = streams.enqueue(sharedStreamId);
+  auto valueInput = streams.enqueue(sharedStreamId, /*lazyColumnIo=*/false);
   ASSERT_NE(valueInput, nullptr);
   streams.load();
 
@@ -858,7 +858,7 @@ TEST_P(StripeStreamsMultiStripeTest, preloadCollapsesStripeReads) {
           enqueued;
       for (uint32_t streamId = 0; streamId < numStreams; ++streamId) {
         if (streams.hasStream(streamId)) {
-          enqueued.push_back(streams.enqueue(streamId));
+          enqueued.push_back(streams.enqueue(streamId, /*lazyColumnIo=*/false));
         }
       }
       streams.load();
