@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include "velox/exec/Aggregate.h"
+#include "velox/exec/RowContainer.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/functions/lib/aggregates/tests/utils/AggregationTestBase.h"
 #include "velox/functions/sparksql/aggregates/Register.h"
@@ -511,6 +513,56 @@ TEST_F(LastAggregateTest, varcharGlobal) {
       makeRowVector({makeNullableFlatVector<StringView>({std::nullopt})})};
 
   testGlobalAggregate(vectors, ignoreNullData, hasNullData);
+}
+
+TEST_F(LastAggregateTest, releasesValueOnNullIntermediate) {
+  const auto intermediate = makeRowVector({
+      makeFlatVector<std::string>({std::string(256, 'x')}),
+      makeFlatVector<bool>({false}),
+  });
+  const auto nullIntermediate =
+      makeRowVector(intermediate->children(), [](auto) { return true; });
+  const SelectivityVector rows(1);
+  const std::vector<vector_size_t> indices{0};
+  const core::QueryConfig queryConfig({});
+
+  for (const bool singleGroup : {false, true}) {
+    SCOPED_TRACE(singleGroup ? "single group" : "grouped");
+    auto aggregate = exec::Aggregate::create(
+        "spark_last",
+        core::AggregationNode::Step::kSingle,
+        {VARCHAR()},
+        VARCHAR(),
+        queryConfig,
+        {});
+    exec::RowContainer groupRows(
+        /*keyTypes=*/{},
+        {exec::Accumulator{aggregate.get(), intermediate->type()}},
+        /*dependentTypes=*/{},
+        pool(),
+        exec::RowContainer::Options{});
+    aggregate->setAllocator(&groupRows.stringAllocator());
+    aggregate->setOffsets(groupRows.columnAt(0), groupRows.rowSizeOffset());
+
+    auto* group = groupRows.newRow();
+    aggregate->initializeNewGroups(&group, indices);
+    auto addIntermediate = [&](const VectorPtr& input) {
+      if (singleGroup) {
+        aggregate->addSingleGroupIntermediateResults(
+            group, rows, {input}, false);
+      } else {
+        aggregate->addIntermediateResults(&group, rows, {input}, false);
+      }
+    };
+
+    addIntermediate(intermediate);
+    ASSERT_GT(groupRows.stringAllocator().currentBytes(), 0);
+    addIntermediate(nullIntermediate);
+    EXPECT_EQ(groupRows.stringAllocator().currentBytes(), 0);
+    auto result = BaseVector::create(VARCHAR(), 1, pool());
+    aggregate->extractValues(&group, 1, &result);
+    EXPECT_TRUE(result->isNullAt(0));
+  }
 }
 
 TEST_F(LastAggregateTest, arrayGroupBy) {
