@@ -162,6 +162,12 @@ TEST_F(HashTest, double) {
   EXPECT_EQ(hash<double>(0), -1670924195);
   EXPECT_EQ(hash<double>(1), -460888942);
   EXPECT_EQ(hash<double>(limits::quiet_NaN()), -1281358385);
+  EXPECT_EQ(
+      hash<double>(std::bit_cast<double>(uint64_t{0x7ff8000000000001})),
+      -1281358385);
+  EXPECT_EQ(
+      hash<double>(std::bit_cast<double>(uint64_t{0xfff0000000000001})),
+      -1281358385);
   EXPECT_EQ(hash<double>(limits::infinity()), 833680482);
   EXPECT_EQ(hash<double>(-limits::infinity()), 461104036);
 }
@@ -174,6 +180,10 @@ TEST_F(HashTest, float) {
   EXPECT_EQ(hash<float>(0), 933211791);
   EXPECT_EQ(hash<float>(1), -466301895);
   EXPECT_EQ(hash<float>(limits::quiet_NaN()), -349261430);
+  EXPECT_EQ(
+      hash<float>(std::bit_cast<float>(uint32_t{0x7fc00001})), -349261430);
+  EXPECT_EQ(
+      hash<float>(std::bit_cast<float>(uint32_t{0xff800001})), -349261430);
   EXPECT_EQ(hash<float>(limits::infinity()), 2026854605);
   EXPECT_EQ(hash<float>(-limits::infinity()), 427440766);
 }
