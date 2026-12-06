@@ -250,7 +250,22 @@ void SsdFile::read(
     uint64_t offset,
     const std::vector<folly::Range<char*>>& buffers) {
   process::TraceContext trace("SsdFile::read");
-  readFile_->preadv(offset, buffers);
+  // Both 'requestedBytes' and ReadFile::preadv() count the bytes of gaps. A
+  // gap is a buffer with nullptr data and a non-zero size.
+  uint64_t requestedBytes = 0;
+  for (const auto& buffer : buffers) {
+    requestedBytes += buffer.size();
+  }
+  const auto readBytes = readFile_->preadv(offset, buffers);
+  if (readBytes != requestedBytes) [[unlikely]] {
+    ++stats_.readSsdErrors;
+    VELOX_FAIL(
+        "IOERR: Short SSD cache read - File: {}, Offset: {}, Requested: {}, Read: {}",
+        fileName_,
+        offset,
+        requestedBytes,
+        readBytes);
+  }
 }
 
 std::optional<std::pair<uint64_t, int32_t>> SsdFile::getSpace(

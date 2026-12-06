@@ -471,7 +471,8 @@ class SsdFile {
   // added to 'writableRegions_'. Returns true if regions could be cleared.
   bool growOrEvictLocked();
 
-  // Reads the backing file with ReadFile::preadv().
+  // Reads the backing file with ReadFile::preadv(). Throws unless it reads
+  // precisely the bytes that 'buffers' cover.
   void read(uint64_t offset, const std::vector<folly::Range<char*>>& buffers);
 
   // Verifies that 'entry' has the data at 'run'.
