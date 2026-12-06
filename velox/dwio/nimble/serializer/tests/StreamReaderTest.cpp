@@ -3688,7 +3688,7 @@ TEST_F(StreamReaderTest, readsSlidingWindowArraysWithStringElements) {
   }
 }
 
-TEST_F(StreamReaderTest, readsSelectedSlidingWindowMaps) {
+TEST_F(StreamReaderTest, readsSelectedMapWithOffsetss) {
   const auto offsets = encodeNullableChunk<uint32_t>(
       {0, 0, std::nullopt, 2, 2}, EncodingType::Trivial);
   const auto lengths = encodeChunk<uint32_t>(
@@ -3697,7 +3697,7 @@ TEST_F(StreamReaderTest, readsSelectedSlidingWindowMaps) {
       std::array<std::string_view, 3>{"a", "b", "c"}, EncodingType::Trivial);
   const auto values = encodeChunk<int64_t>(
       std::array<int64_t, 3>{10, 20, 30}, EncodingType::Trivial);
-  const auto type = std::make_shared<const SlidingWindowMapType>(
+  const auto type = std::make_shared<const MapWithOffsetsType>(
       StreamDescriptor{0, ScalarKind::UInt32},
       StreamDescriptor{1, ScalarKind::UInt32},
       std::make_shared<const ScalarType>(
@@ -3855,7 +3855,7 @@ TEST_F(StreamReaderTest, readsSelectedDeduplicatedArraysAtOutputOffset) {
 // Skipping a whole window leaves a gap between the element ranges handed to
 // the key and value readers, which only a selection that drops a middle row
 // produces.
-TEST_F(StreamReaderTest, readsSelectedSlidingWindowMapsSkippingAWindow) {
+TEST_F(StreamReaderTest, readsSelectedMapWithOffsetssSkippingAWindow) {
   const auto offsets =
       encodeNullableChunk<uint32_t>({0, 2, 4, 6}, EncodingType::Trivial);
   const auto lengths = encodeChunk<uint32_t>(
@@ -3866,7 +3866,7 @@ TEST_F(StreamReaderTest, readsSelectedSlidingWindowMapsSkippingAWindow) {
   const auto values = encodeChunk<int64_t>(
       std::array<int64_t, 8>{10, 20, 30, 40, 50, 60, 70, 80},
       EncodingType::Trivial);
-  const auto type = std::make_shared<const SlidingWindowMapType>(
+  const auto type = std::make_shared<const MapWithOffsetsType>(
       StreamDescriptor{0, ScalarKind::UInt32},
       StreamDescriptor{1, ScalarKind::UInt32},
       std::make_shared<const ScalarType>(
@@ -3893,7 +3893,7 @@ TEST_F(StreamReaderTest, readsSelectedSlidingWindowMapsSkippingAWindow) {
 
 // Sliding-window map rows are written straight into the caller's vector, so a
 // second read has to land past the rows and entries the first one placed.
-TEST_F(StreamReaderTest, readsSelectedSlidingWindowMapsAtOutputOffset) {
+TEST_F(StreamReaderTest, readsSelectedMapWithOffsetssAtOutputOffset) {
   const auto offsets = encodeNullableChunk<uint32_t>(
       {0, 0, std::nullopt, 2, 2}, EncodingType::Trivial);
   const auto lengths = encodeChunk<uint32_t>(
@@ -3902,7 +3902,7 @@ TEST_F(StreamReaderTest, readsSelectedSlidingWindowMapsAtOutputOffset) {
       std::array<std::string_view, 3>{"a", "b", "c"}, EncodingType::Trivial);
   const auto values = encodeChunk<int64_t>(
       std::array<int64_t, 3>{10, 20, 30}, EncodingType::Trivial);
-  const auto type = std::make_shared<const SlidingWindowMapType>(
+  const auto type = std::make_shared<const MapWithOffsetsType>(
       StreamDescriptor{0, ScalarKind::UInt32},
       StreamDescriptor{1, ScalarKind::UInt32},
       std::make_shared<const ScalarType>(
@@ -3933,7 +3933,7 @@ TEST_F(StreamReaderTest, readsSelectedSlidingWindowMapsAtOutputOffset) {
 // A non-null empty map keeps an offset but consumes no entry, which is the
 // shape that corrupted sliding-window map reads in S505299. Covers one inside
 // a selected range and one inside a skipped gap.
-TEST_F(StreamReaderTest, readsSelectedSlidingWindowMapsWithEmptyMaps) {
+TEST_F(StreamReaderTest, readsSelectedMapWithOffsetssWithEmptyMaps) {
   const auto offsets = encodeNullableChunk<uint32_t>(
       {0, 2, 2, 3, std::nullopt, 3}, EncodingType::Trivial);
   const auto lengths = encodeChunk<uint32_t>(
@@ -3943,7 +3943,7 @@ TEST_F(StreamReaderTest, readsSelectedSlidingWindowMapsWithEmptyMaps) {
       EncodingType::Trivial);
   const auto values = encodeChunk<int64_t>(
       std::array<int64_t, 4>{10, 20, 30, 40}, EncodingType::Trivial);
-  const auto type = std::make_shared<const SlidingWindowMapType>(
+  const auto type = std::make_shared<const MapWithOffsetsType>(
       StreamDescriptor{0, ScalarKind::UInt32},
       StreamDescriptor{1, ScalarKind::UInt32},
       std::make_shared<const ScalarType>(

@@ -512,8 +512,8 @@ void NimbleDslLib::describe() {
             ",l:" + std::to_string(array.lengthsDescriptor().offset());
         break;
       }
-      case Kind::SlidingWindowMap: {
-        const auto& s = childType->asSlidingWindowMap();
+      case Kind::MapWithOffsets: {
+        const auto& s = childType->asMapWithOffsets();
         offsets = "o:" + std::to_string(s.offsetsDescriptor().offset()) +
             ",l:" + std::to_string(s.lengthsDescriptor().offset());
         break;

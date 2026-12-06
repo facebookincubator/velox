@@ -1175,7 +1175,7 @@ TEST_P(FieldWriterStatsTests, flatMapPassThroughVarbinaryKeyFieldWriterStats) {
       velox::ROW({{"c0", velox::MAP(velox::VARBINARY(), velox::INTEGER())}}));
 }
 
-TEST_P(FieldWriterStatsTests, slidingWindowMapFieldWriterStats) {
+TEST_P(FieldWriterStatsTests, mapWithOffsetsFieldWriterStats) {
   uint64_t columnSize = 6;
   auto mapVector = vectorMaker_->mapVector<int8_t, int32_t>(
       {{{0, 1}, {2, 3}},
@@ -1187,9 +1187,9 @@ TEST_P(FieldWriterStatsTests, slidingWindowMapFieldWriterStats) {
   mapVector->setNull(3, true);
   mapVector->setNull(4, true);
 
-  // With Map Deduplication (SlidingWindowMap).
+  // With Map Deduplication (MapWithOffsets).
   // The schema is: Root (0) -> Map (1) -> Key (2), Value (3)
-  // Note: The offsets/lengths are internal to the SlidingWindowMap encoding,
+  // Note: The offsets/lengths are internal to the MapWithOffsets encoding,
   // not separate TypeWithId nodes.
 
   // Key statistics: child elements see the deduplicated ranges only
@@ -1231,11 +1231,11 @@ TEST_P(FieldWriterStatsTests, slidingWindowMapFieldWriterStats) {
 
   // Stats are organized by TypeWithId tree structure:
   // Node 0: ROW (root)
-  // Node 1: MAP (sliding window map with deduplication)
+  // Node 1: MAP (map with offsets with deduplication)
   // Node 2: Key type (int8_t)
   // Node 3: Value type (int32_t)
   //
-  // For SlidingWindowMap (deduplicatedMapColumns), the stats get wrapped in
+  // For MapWithOffsets (deduplicatedMapColumns), the stats get wrapped in
   // DeduplicatedStatisticsBuilder which properly delegates to the base builder.
   //
   // Data breakdown:
@@ -1350,7 +1350,7 @@ TEST_P(FieldWriterStatsTests, slidingWindowArrayFieldWriterStats) {
 TEST_P(FieldWriterStatsTests, mixedColumnsFieldWriterStats) {
   // Create test data with scalar columns + array + map (all non-deduped).
   // Data uses similar patterns to arrayWithOffsetFieldWriterStats and
-  // slidingWindowMapFieldWriterStats tests.
+  // mapWithOffsetsFieldWriterStats tests.
   uint64_t columnSize = 6;
 
   // Scalar columns: int32, float, string
@@ -1434,7 +1434,7 @@ TEST_P(FieldWriterStatsTests, mixedColumnsFieldWriterStats) {
       .valueCount = 4, // nonNullCount (actual from test)
   };
 
-  // Deduplicated map stats (SlidingWindowMap):
+  // Deduplicated map stats (MapWithOffsets):
   // Data: {{{0,1},{2,3}}, {{0,1},{2,3}}, {{8,9},{10,11}}, null, null,
   // {{4,5},{6,7}}}
   // 4 non-null maps × 2 keys/values = 8 total child elements
@@ -1503,7 +1503,7 @@ TEST_P(FieldWriterStatsTests, mixedColumnsFieldWriterStats) {
       {.dictionaryArrayColumns = {"c5"}, .deduplicatedMapColumns = {"c6"}});
 }
 
-// Test for deduplicated types (array with offset and sliding window map) nested
+// Test for deduplicated types (array with offset and map with offsets) nested
 // inside a flatmap column. Uses MAP input vectors with a stable set of 3 keys.
 TEST_P(FieldWriterStatsTests, flatmapWithDeduplicatedValuesStats) {
   // Schema: MAP(INTEGER, ARRAY(INT8)) - flatmap with array values
@@ -1599,8 +1599,8 @@ TEST_P(FieldWriterStatsTests, flatmapWithDeduplicatedValuesStats) {
       << "Raw size should match stats logical size";
 }
 
-// Test for sliding window map (deduplicatedMapColumns) nested inside a flatmap.
-TEST_P(FieldWriterStatsTests, flatmapWithSlidingWindowMapStats) {
+// Test for map with offsets (deduplicatedMapColumns) nested inside a flatmap.
+TEST_P(FieldWriterStatsTests, flatmapWithMapWithOffsetsStats) {
   // Schema: MAP(INTEGER, MAP(INT8, INT32)) - flatmap with nested map values
   // We'll use 3 stable keys: 1, 2, 3
   // The inner maps will use sliding window deduplication
@@ -1664,7 +1664,7 @@ TEST_P(FieldWriterStatsTests, flatmapWithSlidingWindowMapStats) {
   options.enableChunking = true;
 
   // This should work without crashing - we're testing the stats collection
-  // for flatmap with sliding window map values
+  // for flatmap with map with offsets values
   nimble::Writer writer(
       vector->type(), std::move(writeFile), *rootPool_, options);
   writer.write(vector);

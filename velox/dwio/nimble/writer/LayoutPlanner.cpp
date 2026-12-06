@@ -72,8 +72,8 @@ void appendAllNestedStreams(
       appendAllNestedStreams(map.values(), childrenOffsets);
       break;
     }
-    case Kind::SlidingWindowMap: {
-      auto& map = type.asSlidingWindowMap();
+    case Kind::MapWithOffsets: {
+      auto& map = type.asMapWithOffsets();
       childrenOffsets.push_back(map.offsetsDescriptor().offset());
       childrenOffsets.push_back(map.lengthsDescriptor().offset());
       appendAllNestedStreams(map.keys(), childrenOffsets);

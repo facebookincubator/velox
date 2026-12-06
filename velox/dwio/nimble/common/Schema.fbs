@@ -34,7 +34,7 @@ enum Kind:uint8 {
   Array,
   Map,
   ArrayWithOffsets,
-  SlidingWindowMap,
+  MapWithOffsets,
   SlidingWindowArray = 55,
   FlatMapInt8 = 100,
   FlatMapUInt8,

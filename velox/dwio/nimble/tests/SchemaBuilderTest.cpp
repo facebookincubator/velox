@@ -111,7 +111,7 @@ std::shared_ptr<TypeBuilder> makeComplexValue(SchemaBuilder& builder) {
       builder.createScalarTypeBuilder(ScalarKind::String),
       builder.createScalarTypeBuilder(ScalarKind::Double));
 
-  auto slidingMap = builder.createSlidingWindowMapTypeBuilder();
+  auto slidingMap = builder.createMapWithOffsetsTypeBuilder();
   slidingMap->setChildren(
       builder.createScalarTypeBuilder(ScalarKind::Int16),
       builder.createScalarTypeBuilder(ScalarKind::Bool));
@@ -429,7 +429,7 @@ TEST(SchemaBuilderTest, hybridFlatMapSupportsComplexGroupValueTypes) {
   EXPECT_TRUE(value.childAt(1)->isArray());
   EXPECT_TRUE(value.childAt(2)->isArrayWithOffsets());
   EXPECT_TRUE(value.childAt(3)->isMap());
-  EXPECT_TRUE(value.childAt(4)->isSlidingWindowMap());
+  EXPECT_TRUE(value.childAt(4)->isMapWithOffsets());
   EXPECT_TRUE(value.childAt(5)->isFlatMap());
 }
 

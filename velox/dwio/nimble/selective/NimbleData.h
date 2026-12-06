@@ -150,7 +150,7 @@ class NimbleData : public velox::dwio::common::FormatData {
   }
 
   /// Makes a decoder for the lengths stream of an ArrayWithOffsets,
-  /// SlidingWindowArray or SlidingWindowMap column. Their nulls stream is their
+  /// SlidingWindowArray or MapWithOffsets column. Their nulls stream is their
   /// offsets stream, so getPreloadedValues() returns offsets, and the lengths
   /// come from this separate non-nullable stream. An Array or Map column needs
   /// none: its nulls stream is its lengths stream, so getPreloadedValues()

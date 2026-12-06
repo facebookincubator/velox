@@ -49,7 +49,7 @@ class ArrayWithOffsetsType;
 class MapType;
 class FlatMapType;
 class HybridFlatMapType;
-class SlidingWindowMapType;
+class MapWithOffsetsType;
 class SlidingWindowArrayType;
 
 class Type {
@@ -64,7 +64,7 @@ class Type {
   bool isMap() const;
   bool isFlatMap() const;
   bool isHybridFlatMap() const;
-  bool isSlidingWindowMap() const;
+  bool isMapWithOffsets() const;
   bool isSlidingWindowArray() const;
 
   const ScalarType& asScalar() const;
@@ -75,7 +75,7 @@ class Type {
   const MapType& asMap() const;
   const FlatMapType& asFlatMap() const;
   const HybridFlatMapType& asHybridFlatMap() const;
-  const SlidingWindowMapType& asSlidingWindowMap() const;
+  const MapWithOffsetsType& asMapWithOffsets() const;
   const SlidingWindowArrayType& asSlidingWindowArray() const;
 
   /// Returns the per-type string-keyed attribute bag. Insertion order
@@ -161,9 +161,9 @@ class MapType : public Type {
   std::shared_ptr<const Type> values_;
 };
 
-class SlidingWindowMapType : public virtual Type {
+class MapWithOffsetsType : public virtual Type {
  public:
-  SlidingWindowMapType(
+  MapWithOffsetsType(
       StreamDescriptor offsetsDescriptor,
       StreamDescriptor lengthsDescriptor,
       std::shared_ptr<const Type> keys,
@@ -498,8 +498,8 @@ bool visitValueStreamLeaves(const TypeT& type, Visitor& visit) {
       return visit(type.asSlidingWindowArray().offsetsDescriptor().offset());
     case Kind::Map:
       return visit(type.asMap().lengthsDescriptor().offset());
-    case Kind::SlidingWindowMap:
-      return visit(type.asSlidingWindowMap().offsetsDescriptor().offset());
+    case Kind::MapWithOffsets:
+      return visit(type.asMapWithOffsets().offsetsDescriptor().offset());
     case Kind::Row: {
       const auto& row = type.asRow();
       NIMBLE_CHECK_GT(
@@ -596,8 +596,8 @@ bool visitPresenceStreamOffsets(
           visitPresenceStreamOffsets(
                  *map.values(), level + 1, visitType, visitStream);
     }
-    case Kind::SlidingWindowMap: {
-      const auto& map = type.asSlidingWindowMap();
+    case Kind::MapWithOffsets: {
+      const auto& map = type.asMapWithOffsets();
       return visitStream(map.offsetsDescriptor().offset()) ||
           visitStream(map.lengthsDescriptor().offset()) ||
           visitPresenceStreamOffsets(

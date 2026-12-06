@@ -132,8 +132,8 @@ void compareSchema(
 
       break;
     }
-    case nimble::Kind::SlidingWindowMap: {
-      auto& map = type->asSlidingWindowMap();
+    case nimble::Kind::MapWithOffsets: {
+      auto& map = type->asMapWithOffsets();
       EXPECT_EQ(map.offsetsDescriptor().offset(), node.offset());
       EXPECT_EQ(nimble::ScalarKind::UInt32, node.scalarKind());
       EXPECT_EQ(0, node.childrenCount());
@@ -227,11 +227,11 @@ std::shared_ptr<nimble::MapTypeBuilder> map(
   return map;
 }
 
-std::shared_ptr<nimble::SlidingWindowMapTypeBuilder> slidingWindowMap(
+std::shared_ptr<nimble::MapWithOffsetsTypeBuilder> mapWithOffsets(
     nimble::SchemaBuilder& builder,
     std::shared_ptr<nimble::TypeBuilder> keys,
     std::shared_ptr<nimble::TypeBuilder> values) {
-  auto map = builder.createSlidingWindowMapTypeBuilder();
+  auto map = builder.createMapWithOffsetsTypeBuilder();
   map->setChildren(std::move(keys), std::move(values));
   return map;
 }

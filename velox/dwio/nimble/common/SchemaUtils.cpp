@@ -255,10 +255,10 @@ void appendProjectionStreams(
           stringStreams);
       return;
     }
-    case Kind::SlidingWindowMap: {
+    case Kind::MapWithOffsets: {
       // The offsets index the distinct maps of their own stripe, so a batch
       // holding them is decoded on its own.
-      const auto& map = type.asSlidingWindowMap();
+      const auto& map = type.asMapWithOffsets();
       append(map.offsetsDescriptor(), /*isBarrierStream=*/true);
       append(map.lengthsDescriptor(), /*isBarrierStream=*/true);
       appendProjectionStreams(
@@ -372,8 +372,8 @@ const TypeBuilder& allSubscriptValueType(
       return type.asSlidingWindowArray().elements();
     case Kind::Map:
       return type.asMap().values();
-    case Kind::SlidingWindowMap:
-      return type.asSlidingWindowMap().values();
+    case Kind::MapWithOffsets:
+      return type.asMapWithOffsets().values();
     case Kind::Scalar:
     case Kind::TimestampMicroNano:
     case Kind::Row:
@@ -480,8 +480,8 @@ velox::TypePtr convertToVeloxType(const Type& type) {
           convertToVeloxType(*mapType.keys()),
           convertToVeloxType(*mapType.values()));
     }
-    case Kind::SlidingWindowMap: {
-      const auto& mapType = type.asSlidingWindowMap();
+    case Kind::MapWithOffsets: {
+      const auto& mapType = type.asMapWithOffsets();
       return std::make_shared<const velox::MapType>(
           convertToVeloxType(*mapType.keys()),
           convertToVeloxType(*mapType.values()));
@@ -712,7 +712,7 @@ void resolveVeloxSubfields(
 // - If the node is NOT in selectedChildren: converts the full subtree.
 //   Encoding hints (useDictionaryArray, useSlidingWindowArray,
 //   useDeduplicatedMap, useFlatMap) create ArrayWithOffsets,
-//   SlidingWindowArray, SlidingWindowMap, or FlatMap respectively. These flags
+//   SlidingWindowArray, MapWithOffsets, or FlatMap respectively. These flags
 //   are only set for top-level children by the caller. A FlatMap passes
 //   useDictionaryArray, useSlidingWindowArray and useDeduplicatedMap on to the
 //   value of every key, because the writer applies dictionaryArrayColumns,
@@ -825,7 +825,7 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
           "nimble-schema-based buildProjectedNimbleType overload instead.");
 
       if (useDeduplicatedMap) {
-        auto nimbleType = builder.createSlidingWindowMapTypeBuilder();
+        auto nimbleType = builder.createMapWithOffsetsTypeBuilder();
         auto key = buildProjectedNimbleType(
             builder,
             *mapType.keyType(),
@@ -967,9 +967,9 @@ std::shared_ptr<TypeBuilder> buildHybridFlatMapValueType(
       result->setChildren(std::move(keys), std::move(values));
       return withAttributes(std::move(result));
     }
-    case Kind::SlidingWindowMap: {
-      const auto& map = source.asSlidingWindowMap();
-      auto result = builder.createSlidingWindowMapTypeBuilder();
+    case Kind::MapWithOffsets: {
+      const auto& map = source.asMapWithOffsets();
+      auto result = builder.createMapWithOffsetsTypeBuilder();
       auto keys = buildHybridFlatMapValueType(builder, *map.keys());
       auto values = buildHybridFlatMapValueType(builder, *map.values());
       result->setChildren(std::move(keys), std::move(values));
@@ -1372,8 +1372,8 @@ void emitPlaceholderStreamOffsets(
           map.values().get(), projectedStreamOffsets, barrierStreams);
       return;
     }
-    case Kind::SlidingWindowMap: {
-      const auto& map = valueType->asSlidingWindowMap();
+    case Kind::MapWithOffsets: {
+      const auto& map = valueType->asMapWithOffsets();
       appendProjectedStream(
           projectedStreamOffsets,
           barrierStreams,
@@ -1579,7 +1579,7 @@ void projectHybridFlatMapStreamOffsets(
 }
 
 // Returns true if 'column' holds an ArrayWithOffsets, SlidingWindowArray or
-// SlidingWindowMap below the column itself or, in a FlatMap column, below its
+// MapWithOffsets below the column itself or, in a FlatMap column, below its
 // values. The writer encodes every array or map of a listed column, but the
 // velox-source builder encodes only the column itself or a FlatMap value, so
 // it would rebuild the others as a plain Array or Map.
@@ -1595,7 +1595,7 @@ bool holdsNestedEncodedType(const std::shared_ptr<const Type>& column) {
           const SchemaReader::NodeInfo& /*info*/) {
         found |= level > 0 &&
             (node.isArrayWithOffsets() || node.isSlidingWindowArray() ||
-             node.isSlidingWindowMap());
+             node.isMapWithOffsets());
       });
   return found;
 }
@@ -1604,9 +1604,9 @@ bool holdsNestedEncodedType(const std::shared_ptr<const Type>& column) {
 // `Kind` to build the encoding hints the velox-source
 // `buildProjectedNimbleType` overload requires: FlatMap → flatMapColumns,
 // ArrayWithOffsets → dictionaryArrayColumns, SlidingWindowArray →
-// slidingWindowArrayColumns, SlidingWindowMap → deduplicatedMapColumns. Other
+// slidingWindowArrayColumns, MapWithOffsets → deduplicatedMapColumns. Other
 // kinds produce no entry (plain encoding). A FlatMap whose values are
-// ArrayWithOffsets, SlidingWindowArray or SlidingWindowMap also lands in
+// ArrayWithOffsets, SlidingWindowArray or MapWithOffsets also lands in
 // dictionaryArrayColumns, slidingWindowArrayColumns or deduplicatedMapColumns,
 // so that its projected keys keep the value kind of the source streams.
 // Columns outside the projection need no entry, since the velox-source builder
@@ -1626,7 +1626,7 @@ ColumnEncodings getColumnEncodings(
     if (!column->isHybridFlatMap() && holdsNestedEncodedType(column)) {
       NIMBLE_NOT_IMPLEMENTED(
           "Projection of a nested ArrayWithOffsets, SlidingWindowArray or "
-          "SlidingWindowMap is not supported: {}",
+          "MapWithOffsets is not supported: {}",
           name);
     }
     switch (column->kind()) {
@@ -1640,7 +1640,7 @@ ColumnEncodings getColumnEncodings(
           encodings.dictionaryArrayColumns.insert(std::string(name));
         } else if (valueKind == Kind::SlidingWindowArray) {
           encodings.slidingWindowArrayColumns.insert(std::string(name));
-        } else if (valueKind == Kind::SlidingWindowMap) {
+        } else if (valueKind == Kind::MapWithOffsets) {
           encodings.deduplicatedMapColumns.insert(std::string(name));
         }
         break;
@@ -1651,7 +1651,7 @@ ColumnEncodings getColumnEncodings(
       case Kind::SlidingWindowArray:
         encodings.slidingWindowArrayColumns.insert(std::string(name));
         break;
-      case Kind::SlidingWindowMap:
+      case Kind::MapWithOffsets:
         encodings.deduplicatedMapColumns.insert(std::string(name));
         break;
       default:

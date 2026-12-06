@@ -898,7 +898,7 @@ class SelectiveNimbleReaderTest
         converted, filter, readSizes, maxArrayElementsCount, filterAfterRead);
   }
 
-  void checkSlidingWindowMap(
+  void checkMapWithOffsets(
       const std::vector<std::optional<
           std::vector<std::pair<int64_t, std::optional<int64_t>>>>>& data,
       const std::vector<bool>& rowFilter,
@@ -1012,7 +1012,7 @@ class SelectiveNimbleReaderTest
     ASSERT_EQ(readers.rowReader->next(1, result), 0);
   }
 
-  void checkSlidingWindowMap(
+  void checkMapWithOffsets(
       std::initializer_list<NullableMapData> data,
       const std::vector<bool>& rowFilter,
       const common::Filter* keyFilter,
@@ -1025,7 +1025,7 @@ class SelectiveNimbleReaderTest
     for (const auto& item : data) {
       converted.push_back(item);
     }
-    checkSlidingWindowMap(
+    checkMapWithOffsets(
         converted, rowFilter, keyFilter, readSizes, filterAfterRead);
   }
 
@@ -3045,9 +3045,9 @@ TEST_P(SelectiveNimbleReaderTest, arrayWithOffsetsLastRowSetLifeCycle) {
 }
 */
 
-TEST_P(SelectiveNimbleReaderTest, slidingWindowMapSubfieldPruning) {
+TEST_P(SelectiveNimbleReaderTest, mapWithOffsetsSubfieldPruning) {
   common::BigintRange keyFilter(2, 2, false);
-  checkSlidingWindowMap(
+  checkMapWithOffsets(
       {
           {{{1, {1}}, {2, {2}}}},
           {{{1, {1}}, {2, {2}}}},
@@ -3061,8 +3061,8 @@ TEST_P(SelectiveNimbleReaderTest, slidingWindowMapSubfieldPruning) {
       {1, 1, 2, 2});
 }
 
-TEST_P(SelectiveNimbleReaderTest, slidingWindowMapLengthDedup) {
-  checkSlidingWindowMap(
+TEST_P(SelectiveNimbleReaderTest, mapWithOffsetsLengthDedup) {
+  checkMapWithOffsets(
       {
           {{{1, {2}}}},
           std::vector<std::pair<int64_t, std::optional<int64_t>>>{},
@@ -3076,8 +3076,8 @@ TEST_P(SelectiveNimbleReaderTest, slidingWindowMapLengthDedup) {
 }
 
 // Dense path for deduplicated maps: all rows selected, no filter, single batch.
-TEST_P(SelectiveNimbleReaderTest, slidingWindowMapDenseAllSelected) {
-  checkSlidingWindowMap(
+TEST_P(SelectiveNimbleReaderTest, mapWithOffsetsDenseAllSelected) {
+  checkMapWithOffsets(
       {
           {{{1, {10}}, {2, {20}}}},
           {{{3, {30}}}},
@@ -3089,8 +3089,8 @@ TEST_P(SelectiveNimbleReaderTest, slidingWindowMapDenseAllSelected) {
 }
 
 // Dense path for deduplicated maps across multiple batches.
-TEST_P(SelectiveNimbleReaderTest, slidingWindowMapDenseMultiBatch) {
-  checkSlidingWindowMap(
+TEST_P(SelectiveNimbleReaderTest, mapWithOffsetsDenseMultiBatch) {
+  checkMapWithOffsets(
       {
           {{{1, {10}}}},
           {{{2, {20}}}},
@@ -3103,8 +3103,8 @@ TEST_P(SelectiveNimbleReaderTest, slidingWindowMapDenseMultiBatch) {
 }
 
 // Dense path with nulls: selectedIndices_ stays dense for non-null entries.
-TEST_P(SelectiveNimbleReaderTest, slidingWindowMapDenseWithNulls) {
-  checkSlidingWindowMap(
+TEST_P(SelectiveNimbleReaderTest, mapWithOffsetsDenseWithNulls) {
+  checkMapWithOffsets(
       {
           {{{1, {10}}}},
           std::nullopt,
@@ -3118,8 +3118,8 @@ TEST_P(SelectiveNimbleReaderTest, slidingWindowMapDenseWithNulls) {
 }
 
 // Sparse filter on deduplicated maps: exercises the non-dense fallback.
-TEST_P(SelectiveNimbleReaderTest, slidingWindowMapSparseFilter) {
-  checkSlidingWindowMap(
+TEST_P(SelectiveNimbleReaderTest, mapWithOffsetsSparseFilter) {
+  checkMapWithOffsets(
       {
           {{{1, {10}}}},
           {{{2, {20}}}},
@@ -3131,8 +3131,8 @@ TEST_P(SelectiveNimbleReaderTest, slidingWindowMapSparseFilter) {
       {2, 2});
 }
 
-TEST_P(SelectiveNimbleReaderTest, slidingWindowMapLastRunFilteredOutAfterRead) {
-  checkSlidingWindowMap(
+TEST_P(SelectiveNimbleReaderTest, mapWithOffsetsLastRunFilteredOutAfterRead) {
+  checkMapWithOffsets(
       {{{{1, {2}}}}, {{{1, {2}}}}}, {false, true}, nullptr, {1, 1}, true);
 }
 
@@ -4941,7 +4941,7 @@ TEST_P(SelectiveNimbleReaderTest, extractionDeduplicatedArraySize) {
 
 TEST_P(SelectiveNimbleReaderTest, extractionDeduplicatedMapSize) {
   // Write a MAP(BIGINT, BIGINT) column using the deduplicated
-  // (SlidingWindowMap) encoding path, then verify Size extraction works.
+  // (MapWithOffsets) encoding path, then verify Size extraction works.
   auto keys = makeFlatVector<int64_t>({1, 2, 3, 4});
   auto values = makeFlatVector<int64_t>({10, 20, 30, 40});
   auto mapVector = makeMapVector({0, 3}, keys, values);

@@ -596,7 +596,7 @@ class FieldWriterContext {
                 "Expected DeduplicatedStatisticsCollector for DEDUPLICATED type");
             // Only add children's logical sizes for flatmaps, which don't
             // include children's sizes in their own collectStatistics.
-            // Sliding window maps and array with offsets use
+            // Maps with offsets and array with offsets use
             // getRawSizeFromVector which already includes children's sizes.
             // TODO(huamengjiang): fix the behavior of deduplicated stats for
             // flatmaps when properly supporting them.

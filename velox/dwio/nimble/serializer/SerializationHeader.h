@@ -40,7 +40,7 @@ namespace facebook::nimble::serde {
 struct HeaderFlags {
   /// The batch must be decoded independently. This is required by native
   /// Hybrid FlatMap layout, by Row/FlatMap null streams with real nulls, and
-  /// by ArrayWithOffsets and SlidingWindowMap streams.
+  /// by ArrayWithOffsets and MapWithOffsets streams.
   bool requiredBarrier{false};
   /// Encoding stream prefixes store row counts as varints instead of fixed u32.
   bool streamEncodingUsesVarintRowCount{true};

@@ -54,7 +54,7 @@ std::shared_ptr<nimble::MapTypeBuilder> map(
     std::shared_ptr<nimble::TypeBuilder> keys,
     std::shared_ptr<nimble::TypeBuilder> values);
 
-std::shared_ptr<nimble::SlidingWindowMapTypeBuilder> slidingWindowMap(
+std::shared_ptr<nimble::MapWithOffsetsTypeBuilder> mapWithOffsets(
     nimble::SchemaBuilder& builder,
     std::shared_ptr<nimble::TypeBuilder> keys,
     std::shared_ptr<nimble::TypeBuilder> values);
@@ -146,7 +146,7 @@ void schema(
   [&]() {                                                                     \
     auto nimbleWindowKeys = (keys);                                           \
     auto nimbleWindowValues = (values);                                       \
-    return facebook::nimble::test::slidingWindowMap(                          \
+    return facebook::nimble::test::mapWithOffsets(                            \
         builder, std::move(nimbleWindowKeys), std::move(nimbleWindowValues)); \
   }()
 #define NIMBLE_FLATMAP(keyKind, values, adder)                \
