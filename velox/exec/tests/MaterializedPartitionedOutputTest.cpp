@@ -268,6 +268,80 @@ TEST_F(MaterializedPartitionedOutputTest, outputBufferDescription) {
   manager->removeTask(task->taskId());
 }
 
+TEST_F(MaterializedPartitionedOutputTest, sinkPoolSupportsMemoryArbitration) {
+  auto data = makeRowVector({makeFlatVector<int32_t>({1})});
+  auto sinkState = std::make_shared<RecordingSinkState>(1);
+  memory::MemoryPool* sinkPool{nullptr};
+  auto manager = std::make_shared<MaterializedOutputBufferManager>(
+      [&sinkPool, sinkState](
+          const std::string&,
+          const std::string&,
+          memory::MemoryPool* pool) -> std::shared_ptr<ExchangeSink> {
+        sinkPool = pool;
+        return std::make_shared<RecordingExchangeSink>(sinkState);
+      },
+      64L << 20);
+  auto queryCtx = core::QueryCtx::create(driverExecutor_.get());
+  auto plan = PlanBuilder()
+                  .values({data})
+                  .partitionedOutput(
+                      {}, 1, false, {}, "CompactRow", std::string(kTransport))
+                  .planNode();
+  auto task = Task::create(
+      "materialized-output-arbitration-test",
+      core::PlanFragment{std::move(plan)},
+      0,
+      std::move(queryCtx),
+      Task::ExecutionMode::kParallel,
+      Consumer{});
+
+  manager->initializeTask(
+      task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+
+  ASSERT_NE(sinkPool, nullptr);
+  EXPECT_NE(sinkPool->reclaimer(), nullptr);
+  manager->removeTask(task->taskId());
+}
+
+TEST_F(
+    MaterializedPartitionedOutputTest,
+    sinkPoolOmitsReclaimerWithoutParentReclaimer) {
+  auto data = makeRowVector({makeFlatVector<int32_t>({1})});
+  auto sinkState = std::make_shared<RecordingSinkState>(1);
+  memory::MemoryPool* sinkPool{nullptr};
+  auto manager = std::make_shared<MaterializedOutputBufferManager>(
+      [&sinkPool, sinkState](
+          const std::string&,
+          const std::string&,
+          memory::MemoryPool* pool) -> std::shared_ptr<ExchangeSink> {
+        sinkPool = pool;
+        return std::make_shared<RecordingExchangeSink>(sinkState);
+      },
+      64L << 20);
+  auto queryCtx = core::QueryCtx::create(driverExecutor_.get());
+  queryCtx->testingOverrideMemoryPool(
+      memory::memoryManager()->addRootPool("materialized-output-no-reclaimer"));
+  auto plan = PlanBuilder()
+                  .values({data})
+                  .partitionedOutput(
+                      {}, 1, false, {}, "CompactRow", std::string(kTransport))
+                  .planNode();
+  auto task = Task::create(
+      "materialized-output-no-reclaimer-test",
+      core::PlanFragment{std::move(plan)},
+      0,
+      std::move(queryCtx),
+      Task::ExecutionMode::kParallel,
+      Consumer{});
+
+  manager->initializeTask(
+      task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+
+  ASSERT_NE(sinkPool, nullptr);
+  EXPECT_EQ(sinkPool->reclaimer(), nullptr);
+  manager->removeTask(task->taskId());
+}
+
 TEST_F(MaterializedPartitionedOutputTest, largeDataEndToEnd) {
   constexpr int32_t kNumRows = 10'000;
   auto data = makeRowVector({
