@@ -304,7 +304,7 @@ std::unique_ptr<cudf::column> computeFullPartitionDecimalAverage(
       "DECIMAL AVG input must be widened to DECIMAL128 (type is {})",
       cudf::type_to_name(inputColumn.type()));
 
-  auto const tempMr = get_temp_mr();
+  auto const tempResources = tempMrs();
   auto sumAggregation = cudf::make_sum_aggregation<cudf::rolling_aggregation>();
   auto const unbounded = cudf::window_bounds::unbounded();
   auto sum = cudf::grouped_rolling_window(
@@ -315,7 +315,7 @@ std::unique_ptr<cudf::column> computeFullPartitionDecimalAverage(
       /*min_periods=*/1,
       *sumAggregation,
       stream,
-      tempMr);
+      tempResources);
   auto countAggregation =
       cudf::make_count_aggregation<cudf::rolling_aggregation>(
           cudf::null_policy::EXCLUDE);
@@ -327,7 +327,7 @@ std::unique_ptr<cudf::column> computeFullPartitionDecimalAverage(
       /*min_periods=*/1,
       *countAggregation,
       stream,
-      tempMr);
+      tempResources);
   return finalizeDecimalAverage(
       std::move(sum), std::move(count), resultType, stream, mr);
 }
