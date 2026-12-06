@@ -23,6 +23,7 @@
 #include "velox/common/testutil/TempDirectoryPath.h"
 #include "velox/common/vectorindex/FaissLocalVectorIndex.h"
 #include "velox/core/FixedPointPlanNodes.h"
+#include "velox/exec/tests/VectorSearchTestAccelerator.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
@@ -48,11 +49,13 @@ class VectorSearchTest : public HiveConnectorTestBase {
   //  - the codec table: a codec per partition, trained on its points, with a
   //    new codec id;
   //  - the index table: each point assigned to the nearest cluster of its
-  //    partition's codec, then a local index per group of a cluster's points.
+  //    partition's codec, then a local index of 'indexType' per group of a
+  //    cluster's points.
   VectorIndex createVectorIndex(
       const std::vector<std::string>& ds,
       const std::vector<int64_t>& ids,
-      const std::vector<std::vector<float>>& embeddings) {
+      const std::vector<std::vector<float>>& embeddings,
+      std::string_view indexType = "flat") {
     const auto points = makeNamedRowVector({
         {"ds", makeFlatVector(ds)},
         {"id", makeFlatVector(ids)},
@@ -98,8 +101,10 @@ class VectorSearchTest : public HiveConnectorTestBase {
                 .singleAggregation(
                     {"ds", "codec_id", "cluster_id", "group_id"},
                     {
-                        "vector_index_build(embedding, id, 'flat', 'cosine', "
-                        "map()::map(varchar, varchar)) AS local_index",
+                        fmt::format(
+                            "vector_index_build(embedding, id, '{}', 'cosine', "
+                            "map()::map(varchar, varchar)) AS local_index",
+                            indexType),
                     }));
     return {std::move(codecs), std::move(indexes)};
   }
@@ -259,6 +264,7 @@ class VectorSearchTest : public HiveConnectorTestBase {
     auto queryCtx = core::QueryCtx::create(driverExecutor_.get());
     queryCtx->setRegistry(
         common::vectorindex::LocalVectorIndexFormat::kRegistryKey, formats);
+    addVectorSearchTestAccelerator(*queryCtx);
     return queryCtx;
   }
 
@@ -312,6 +318,21 @@ TEST_F(VectorSearchTest, endToEnd) {
   assertEqualResults(
       {nearestByBruteForce(points, queries, /*k=*/3)},
       {vectorSearch(index, queries, /*k=*/3, /*numProbes=*/1)});
+}
+
+// Local indexes of every type that searches all of a group of 4 points give
+// the brute-force result.
+TEST_F(VectorSearchTest, localIndexTypes) {
+  const auto points = makePoints();
+  const auto queries = makeQueries();
+  for (const auto* indexType : {"ivf_flat", "cagra"}) {
+    SCOPED_TRACE(indexType);
+    const auto index =
+        createVectorIndex(points.ds, points.ids, points.embeddings, indexType);
+    assertEqualResults(
+        {nearestByBruteForce(points, queries, /*k=*/3)},
+        {vectorSearch(index, queries, /*k=*/3, /*numProbes=*/1)});
+  }
 }
 
 // Runs the search of local indexes as a bucketed join. The queries assigned
