@@ -71,21 +71,14 @@ class BitwiseXorAggregate {
 void registerBitwiseXorAggregate(
     const std::vector<std::string>& names,
     bool withCompanionFunctions,
-    bool onlyPrestoSignatures,
     bool overwrite) {
-  std::vector<std::shared_ptr<exec::AggregateFunctionSignature>> signatures;
-  std::vector<std::string> typeList{"tinyint", "smallint", "integer", "bigint"};
-  if (onlyPrestoSignatures) {
-    typeList = {"bigint"};
-  }
-  for (const auto& inputType : typeList) {
-    signatures.push_back(
-        exec::AggregateFunctionSignatureBuilder()
-            .returnType(inputType)
-            .intermediateType(inputType)
-            .argumentType(inputType)
-            .build());
-  }
+  std::vector<std::shared_ptr<exec::AggregateFunctionSignature>> signatures{
+      exec::AggregateFunctionSignatureBuilder()
+          .returnType("bigint")
+          .intermediateType("bigint")
+          .argumentType("bigint")
+          .build(),
+  };
 
   exec::registerAggregateFunction(
       names,
@@ -98,30 +91,9 @@ void registerBitwiseXorAggregate(
           -> std::unique_ptr<exec::Aggregate> {
         const std::string& name = names.front();
         VELOX_USER_CHECK_EQ(argTypes.size(), 1, "{} takes one argument", name);
-        auto inputType = argTypes[0];
-        switch (inputType->kind()) {
-          case TypeKind::TINYINT:
-            return std::make_unique<
-                SimpleAggregateAdapter<BitwiseXorAggregate<int8_t>>>(
-                step, argTypes, resultType);
-          case TypeKind::SMALLINT:
-            return std::make_unique<
-                SimpleAggregateAdapter<BitwiseXorAggregate<int16_t>>>(
-                step, argTypes, resultType);
-          case TypeKind::INTEGER:
-            return std::make_unique<
-                SimpleAggregateAdapter<BitwiseXorAggregate<int32_t>>>(
-                step, argTypes, resultType);
-          case TypeKind::BIGINT:
-            return std::make_unique<
-                SimpleAggregateAdapter<BitwiseXorAggregate<int64_t>>>(
-                step, argTypes, resultType);
-          default:
-            VELOX_USER_FAIL(
-                "Unknown input type for {} aggregation {}",
-                name,
-                inputType->toString());
-        }
+        return std::make_unique<
+            SimpleAggregateAdapter<BitwiseXorAggregate<int64_t>>>(
+            step, argTypes, resultType);
       },
       {.ignoreNullInputs = true},
       withCompanionFunctions,

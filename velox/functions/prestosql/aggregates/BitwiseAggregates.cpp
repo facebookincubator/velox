@@ -21,25 +21,13 @@ using namespace facebook::velox::functions::aggregate;
 
 namespace facebook::velox::aggregate::prestosql {
 
-namespace {
-
-std::vector<std::string> inputTypes(bool onlyPrestoSignatures) {
-  if (onlyPrestoSignatures) {
-    return {"bigint"};
-  }
-  return {"tinyint", "smallint", "integer", "bigint"};
-}
-
-} // namespace
-
 void registerBitwiseAndAggregate(
     const std::vector<std::string>& names,
     bool withCompanionFunctions,
-    bool onlyPrestoSignatures,
     bool overwrite) {
   registerBitwise<BitwiseAndAggregate>(
       names,
-      inputTypes(onlyPrestoSignatures),
+      {"bigint"},
       /*ignoreDuplicates=*/true,
       withCompanionFunctions,
       overwrite);
@@ -48,11 +36,10 @@ void registerBitwiseAndAggregate(
 void registerBitwiseOrAggregate(
     const std::vector<std::string>& names,
     bool withCompanionFunctions,
-    bool onlyPrestoSignatures,
     bool overwrite) {
   registerBitwise<BitwiseOrAggregate>(
       names,
-      inputTypes(onlyPrestoSignatures),
+      {"bigint"},
       /*ignoreDuplicates=*/true,
       withCompanionFunctions,
       overwrite);

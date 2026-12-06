@@ -23,8 +23,9 @@ namespace facebook::velox::aggregate::prestosql {
 /// @param prefix Prefix for the aggregate functions.
 /// @param withCompanionFunctions Also register companion functions, defaults
 /// to true.
-/// @param onlyPrestoSignatures Register only function signatures
-/// that are compatible with Presto.
+/// @param onlyPrestoSignatures Deprecated and ignored. Removing it would bind
+/// the flag of a caller passing three arguments to 'overwrite'.
+/// TODO: Remove once callers stop passing it.
 void registerAllAggregateFunctions(
     const std::string& prefix = "",
     bool withCompanionFunctions = true,
