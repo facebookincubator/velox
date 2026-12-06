@@ -15,9 +15,12 @@
  */
 #include <folly/Benchmark.h>
 #include <folly/init/Init.h>
+#include "velox/expression/SpecialFormRegistry.h"
 #include "velox/expression/VectorFunction.h"
 #include "velox/functions/lib/benchmarks/FunctionBenchmarkBase.h"
+#include "velox/functions/prestosql/AtTimeZone.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/type/tz/TimeZoneMap.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 
@@ -94,6 +97,12 @@ class DateTimeBenchmark : public functions::test::FunctionBenchmarkBase {
         "hour_vector",
         HourFunction::signatures(),
         std::make_unique<HourFunction>());
+    // AT TIME ZONE with TIMESTAMP results, as registered when
+    // legacy_timestamp_with_timezone is false.
+    exec::registerFunctionCallToSpecialForm(
+        "at_timezone_to_timestamp",
+        std::make_unique<functions::prestosql::AtTimeZoneCallToSpecialForm>(
+            "at_timezone_to_timestamp", /*ignoreTimeZoneLabel=*/true, ""));
   }
 
   void run(const std::string& functionName) {
@@ -118,6 +127,41 @@ class DateTimeBenchmark : public functions::test::FunctionBenchmarkBase {
         {VectorFuzzer(opts, pool()).fuzzFlat(TIMESTAMP())});
     auto exprSet = compileExpression(
         fmt::format("date_trunc('{}', c0)", unit), data->type());
+    suspender.dismiss();
+
+    doRun(exprSet, data);
+  }
+
+  // Evaluates 'expression' with the session zone set to America/Los_Angeles.
+  // c0 is a TIMESTAMP WITH TIME ZONE in that zone and c1 a TIMESTAMP holding
+  // the same instants, spread over 2026 so the DST transitions are included.
+  void runInSessionZone(
+      const std::string& expression,
+      bool adjustTimestampToTimezone) {
+    folly::BenchmarkSuspender suspender;
+    // Each override replaces the whole config, so set both keys at once.
+    queryCtx_->testingOverrideConfigUnsafe({
+        {core::QueryConfig::kSessionTimezone, "America/Los_Angeles"},
+        {core::QueryConfig::kAdjustTimestampToTimezone,
+         adjustTimestampToTimezone ? "true" : "false"},
+    });
+
+    constexpr int64_t kStartSeconds{1'767'225'600}; // 2026-01-01 00:00:00 UTC
+    constexpr int64_t kStepSeconds{3'153}; // 10'000 steps span a year.
+    const auto zone = tz::getTimeZoneID("America/Los_Angeles");
+    std::vector<int64_t> timestampsWithTimeZone;
+    std::vector<Timestamp> timestamps;
+    for (auto i = 0; i < 10'000; ++i) {
+      const Timestamp timestamp{kStartSeconds + i * kStepSeconds, 0};
+      timestampsWithTimeZone.push_back(pack(timestamp, zone));
+      timestamps.push_back(timestamp);
+    }
+    auto data = vectorMaker_.rowVector({
+        vectorMaker_.flatVector(
+            timestampsWithTimeZone, TIMESTAMP_WITH_TIME_ZONE()),
+        vectorMaker_.flatVector(timestamps),
+    });
+    auto exprSet = compileExpression(expression, data->type());
     suspender.dismiss();
 
     doRun(exprSet, data);
@@ -196,10 +240,44 @@ BENCHMARK(second) {
   DateTimeBenchmark benchmark;
   benchmark.run("second");
 }
+
+BENCHMARK_DRAW_LINE();
+
+BENCHMARK(atTimeZone) {
+  DateTimeBenchmark benchmark;
+  benchmark.runInSessionZone("at_timezone(c0, 'UTC')", true);
+}
+
+BENCHMARK_RELATIVE(atTimeZoneToTimestampUtc) {
+  DateTimeBenchmark benchmark;
+  benchmark.runInSessionZone("at_timezone_to_timestamp(c0, 'UTC')", true);
+}
+
+BENCHMARK_RELATIVE(atTimeZoneToTimestampLosAngeles) {
+  DateTimeBenchmark benchmark;
+  benchmark.runInSessionZone(
+      "at_timezone_to_timestamp(c0, 'America/Los_Angeles')", true);
+}
+
+BENCHMARK_RELATIVE(atTimeZoneToTimestampUtcNotAdjusted) {
+  DateTimeBenchmark benchmark;
+  benchmark.runInSessionZone("at_timezone_to_timestamp(c0, 'UTC')", false);
+}
+
+BENCHMARK(dateAddDay) {
+  DateTimeBenchmark benchmark;
+  benchmark.runInSessionZone("date_add('day', 1, c1)", true);
+}
+
+BENCHMARK(dateAddDayWithTimeZone) {
+  DateTimeBenchmark benchmark;
+  benchmark.runInSessionZone("date_add('day', 1, c0)", true);
+}
 } // namespace
 
 int main(int argc, char** argv) {
   folly::Init init{&argc, &argv};
+  memory::MemoryManager::initialize(memory::MemoryManager::Options{});
 
   folly::runBenchmarks();
   return 0;
