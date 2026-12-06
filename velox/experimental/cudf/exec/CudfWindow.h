@@ -62,6 +62,7 @@ namespace facebook::velox::cudf_velox {
 /// every ORDER BY key to cudf::grouped_range_rolling_window for peer matching.
 /// Full-partition AVG(DOUBLE) is computed once per partition and copied back to
 /// its rows.
+/// Full-partition DECIMAL AVG uses unbounded rolling SUM and non-null COUNT.
 class CudfWindow : public CudfOperatorBase {
  public:
   CudfWindow(
