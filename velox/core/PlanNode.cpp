@@ -4391,6 +4391,10 @@ void PlanNode::toString(
     for (auto& source : sources()) {
       source->toString(stream, detailed, true, indentationSize + 2, addContext);
     }
+    for (const auto& [label, plan] : labeledNestedPlans()) {
+      stream << indentation << "  " << label << ":" << std::endl;
+      plan->toString(stream, detailed, true, indentationSize + 2, addContext);
+    }
   }
 }
 

@@ -1427,6 +1427,18 @@ TEST_F(PlanNodeToStringTest, fixedPointDistributed) {
   ASSERT_EQ(
       "-- FixedPoint[6][outputStateEntry: frontier, states: [frontier (vector, replace, initialized)], stages: 2, maxIterations: 3] -> key:BIGINT, val:BIGINT\n",
       plan->toString(true, false));
+  ASSERT_EQ(
+      "-- FixedPoint[6]\n"
+      "  Initial plan of \"frontier\":\n"
+      "  -- Values[0]\n"
+      "  Body stage 1:\n"
+      "  -- PartitionedOutput[2]\n"
+      "    -- StateSource[1]\n"
+      "  Body stage 2, root:\n"
+      "  -- Project[5]\n"
+      "    -- Aggregation[4]\n"
+      "      -- Exchange[3]\n",
+      plan->toString(false, true));
 }
 
 // A replicated state: every worker sums every worker's values, worker 0 decides
