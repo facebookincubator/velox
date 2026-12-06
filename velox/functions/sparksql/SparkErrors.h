@@ -32,6 +32,9 @@
 /// Use them instead of VELOX_USER_RETURN* when Spark raises the error with a
 /// condition, and document the code in the function's entry in
 /// velox/docs/functions/spark. Other user errors keep using VELOX_USER_RETURN*.
+/// Functions that throw instead of returning a Status use SPARK_USER_FAIL in
+/// place of VELOX_USER_FAIL. Functions that build the Status themselves attach
+/// the code with Status::withErrorCode().
 ///
 /// To add a code, add a constant k<Condition> with the value
 /// "SPARK:<CONDITION>" to SparkErrorCodes.h. The macros take the constant's
@@ -87,3 +90,14 @@ struct SparkUserError {
   _SPARK_USER_RETURN_OP(errorCode, e1, e2, <, ##__VA_ARGS__)
 #define SPARK_USER_RETURN_LE(errorCode, e1, e2, ...) \
   _SPARK_USER_RETURN_OP(errorCode, e1, e2, <=, ##__VA_ARGS__)
+
+/// Same as VELOX_USER_FAIL(...), but sets the error code 'errorCode', the name
+/// of a constant in SparkErrorCodes.h.
+#define SPARK_USER_FAIL(errorCode, ...)                                   \
+  _VELOX_THROW(                                                           \
+      ::facebook::velox::VeloxUserError,                                  \
+      ::facebook::velox::error_source::kErrorSourceUser.c_str(),          \
+      ::facebook::velox::functions::sparksql::spark_error_code::errorCode \
+          .data(),                                                        \
+      /* isRetriable */ false,                                            \
+      ##__VA_ARGS__)
