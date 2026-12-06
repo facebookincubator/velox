@@ -73,9 +73,15 @@ std::shared_ptr<HiveBucketProperty> buildHiveBucketProperty(
 
 PlanBuilder PlanBuilder::newPlan() const {
   PlanBuilder builder(planNodeIdGenerator_, pool_);
+  builder.setComplexConstants(complexConstants_);
   builder.options_ = options_;
   builder.filtersAsNode_ = filtersAsNode_;
   return builder;
+}
+
+PlanBuilder& PlanBuilder::setComplexConstants(RowVectorPtr complexConstants) {
+  complexConstants_ = std::move(complexConstants);
+  return *this;
 }
 
 PlanBuilder& PlanBuilder::tableScan(
@@ -3293,7 +3299,7 @@ core::TypedExprPtr PlanBuilder::inferTypes(
     const std::shared_ptr<const core::IExpr>& untypedExpr) {
   VELOX_CHECK_NOT_NULL(planNode_);
   return core::Expressions::inferTypes(
-      untypedExpr, planNode_->outputType(), pool_);
+      untypedExpr, planNode_->outputType(), pool_, complexConstants_);
 }
 
 core::PlanNodePtr PlanBuilder::IndexLookupJoinBuilder::build(
