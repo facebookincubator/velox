@@ -24,6 +24,7 @@
 #include "velox/experimental/cudf/exec/OperatorAdapters.h"
 #include "velox/experimental/cudf/exec/PrestoAggregateFunctions.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
+#include "velox/experimental/cudf/exec/Validation.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/AstExpression.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
@@ -93,6 +94,22 @@ bool CompileState::compile(bool allowCpuFallback) {
   bool replacementsMade = false;
   auto ctx = driver_.driverCtx();
 
+  // Plan-time task-level check (P2): if the task contains a statically known
+  // source of unrepresentable TIMESTAMPs, keep every non-TableScan operator on
+  // CPU (GPU TableScans still get CudfToVelox).
+  std::optional<std::string> taskTimestampFallbackReason;
+  if (ctx && ctx->task) {
+    taskTimestampFallbackReason = findTaskTimestampFallbackReason(
+        ctx->task->planFragment().planNode, ctx->task->queryCtx().get());
+    if (taskTimestampFallbackReason.has_value()) {
+      LOG_FALLBACK("Task-level CPU fallback: {}", *taskTimestampFallbackReason);
+      VELOX_CHECK(
+          allowCpuFallback,
+          "Replacement with cuDF operator failed: {}",
+          *taskTimestampFallbackReason);
+    }
+  }
+
   // Use adapter registry for GPU Operator Replacement
   auto& registry = OperatorAdapterRegistry::getInstance();
 
@@ -121,29 +138,34 @@ bool CompileState::compile(bool allowCpuFallback) {
     }
   };
 
-  auto getOperatorProperties =
-      [&registry, this, ctx](const exec::Operator* op) {
-        OperatorProperties props;
-        auto adapter = registry.findAdapter(op);
-        props.adapter = adapter;
-        props.planNode = resolveOperatorPlanNode(op);
-        if (adapter && props.planNode) {
-          static_cast<OperatorAdapter::Properties&>(props) =
-              adapter->properties(op, props.planNode, ctx);
-          props.customComparisonKey = adapter->findCustomComparisonKey(
-              props.planNode, ctx->task->queryCtx().get(), op->pool());
-        }
-        if (isAnyOf<CudfOperator>(op)) {
-          // CudfOperator is always fully GPU compatible
-          // (runs on GPU, accepts GPU input, produces GPU output).
-          props.canRunOnGPU = true;
-          props.acceptsGpuInput = true;
-          props.producesGpuOutput = true;
-        }
-        props.outputTypesConvertible = !props.planNode ||
-            isTypeSupportedByCudf(props.planNode->outputType());
-        return props;
-      };
+  auto getOperatorProperties = [&registry,
+                                &taskTimestampFallbackReason,
+                                this,
+                                ctx](const exec::Operator* op) {
+    OperatorProperties props;
+    auto adapter = registry.findAdapter(op);
+    props.adapter = adapter;
+    props.planNode = resolveOperatorPlanNode(op);
+    props.outputTypesConvertible =
+        !props.planNode || isTypeSupportedByCudf(props.planNode->outputType());
+    if (taskTimestampFallbackReason && !op->is<exec::TableScan>()) {
+      return props;
+    }
+    if (adapter && props.planNode) {
+      static_cast<OperatorAdapter::Properties&>(props) =
+          adapter->properties(op, props.planNode, ctx);
+      props.customComparisonKey = adapter->findCustomComparisonKey(
+          props.planNode, ctx->task->queryCtx().get(), op->pool());
+    }
+    if (isAnyOf<CudfOperator>(op)) {
+      // CudfOperator is always fully GPU compatible
+      // (runs on GPU, accepts GPU input, produces GPU output).
+      props.canRunOnGPU = true;
+      props.acceptsGpuInput = true;
+      props.producesGpuOutput = true;
+    }
+    return props;
+  };
 
   // caching operator properties
   std::vector<OperatorProperties> opProps(operators.size());
@@ -306,7 +328,9 @@ bool CompileState::compile(bool allowCpuFallback) {
     }
     std::string reason;
     if (isPureCpuOperator) {
-      if (!adapter) {
+      if (taskTimestampFallbackReason.has_value()) {
+        reason = *taskTimestampFallbackReason;
+      } else if (!adapter) {
         reason = "no cuDF adapter";
       } else if (!planNode) {
         reason = "the operator has no plan node";
@@ -336,6 +360,13 @@ bool CompileState::compile(bool allowCpuFallback) {
       LOG(WARNING) << "Replacement Failed Reason: " << reason;
     }
     if (!allowCpuFallback) {
+      if (!thisOpProps.canRunOnGPU) {
+        if (const auto tsReason =
+                tableScanTimestampFallbackReason(oper, planNode)) {
+          VELOX_CHECK(
+              false, "Replacement with cuDF operator failed: {}", *tsReason);
+        }
+      }
       // condition is if GPU replacement success or if CPU operators itself is
       // GPU compatible. or if specific CPU operator is allowed even when
       // fallback is disabled.

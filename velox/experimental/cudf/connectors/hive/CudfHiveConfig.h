@@ -18,8 +18,6 @@
 
 #include "velox/common/config/Config.h"
 
-#include <cudf/types.hpp>
-
 #include <optional>
 
 namespace facebook::velox::config {
@@ -68,11 +66,6 @@ class CudfHiveConfig {
       "parquet.reader.allow-mismatched-parquet-schemas";
   static constexpr const char* kAllowMismatchedCudfHiveSchemasSession =
       "parquet.reader.allow_mismatched_parquet_schemas";
-
-  // Cast timestamp columns to a specific type
-  static constexpr const char* kTimestampType = "parquet.reader.timestamp-type";
-  static constexpr const char* kTimestampTypeSession =
-      "parquet.reader.timestamp_type";
 
   // Whether to use the BufferedInput source for CudfHiveDataSource. The
   // buffered source takes advantage of the `AsyncDataCache` if available. The
@@ -156,9 +149,6 @@ class CudfHiveConfig {
   bool isAllowMismatchedCudfHiveSchemas() const;
   bool isAllowMismatchedCudfHiveSchemasSession(
       const config::ConfigBase* session) const;
-
-  cudf::data_type timestampType() const;
-  cudf::data_type timestampTypeSession(const config::ConfigBase* session) const;
 
   bool useBufferedInput() const;
   bool useBufferedInputSession(const config::ConfigBase* session) const;

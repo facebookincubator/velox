@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Validation.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
@@ -22,6 +23,7 @@
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluatorRegistry.h"
 #include "velox/experimental/cudf/expression/NullMask.h"
+#include "velox/experimental/cudf/expression/TimestampValidation.h"
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/memory/Memory.h"
@@ -4213,6 +4215,14 @@ const core::QueryConfig& sessionConfigOrDefault(core::QueryCtx* queryCtx) {
 bool canOptimizedExprRunOnGpu(
     const core::TypedExprPtr& checked,
     core::QueryCtx* queryCtx) {
+  const TimestampValidator validator(CudfConfig::getInstance().timestampUnit);
+  if (const auto bad = validator.findUnrepresentableConstant(checked)) {
+    LOG_FALLBACK(
+        "TIMESTAMP constant ({}) is not representable in cudf.timestamp_unit={}",
+        *bad,
+        validator.name());
+    return false;
+  }
   return !requiresCpuForTimezone(checked, queryCtx) &&
       !requiresCpuForCastConfig(checked, queryCtx) &&
       canBeEvaluatedByCudf(checked, sessionConfigOrDefault(queryCtx));

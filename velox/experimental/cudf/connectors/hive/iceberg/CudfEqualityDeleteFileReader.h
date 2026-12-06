@@ -111,14 +111,17 @@ class CudfEqualityDeleteFileReader {
   ///   resolve equality column indices.
   /// @param rowMask Mutable view of row mask column.
   /// @param stream CUDA stream for kernel launches.
-  /// @param timestampType The session timestamp type to match the timestamp
-  ///   keys of 'table' at, as they may have been read at another unit.
+  /// @param timestampType The configured cuDF timestamp type to match the
+  ///   timestamp keys of 'table' at.
+  /// @param readTimestampPrecision The CPU reader timestamp precision (3=ms,
+  ///   6=us, 9=ns) applied to data keys before comparing with delete keys.
   void applyDeletes(
       cudf::table_view table,
       const std::vector<std::string>& inputColumnNames,
       cudf::mutable_column_view const& rowMask,
       cuda::stream_ref stream,
-      cudf::data_type timestampType);
+      cudf::data_type timestampType,
+      uint8_t readTimestampPrecision = 3);
 
   /// Returns the number of delete key tuples loaded from the file.
   size_t numDeleteKeys() const {

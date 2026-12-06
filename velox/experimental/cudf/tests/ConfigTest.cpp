@@ -78,4 +78,24 @@ TEST(ConfigTest, rejectsNonPositiveBatchConcatTargets) {
       "cuDF BatchConcat minimum byte target must be a positive integer: -1");
 }
 
+TEST(ConfigTest, timestampUnit) {
+  CudfConfig defaultConfig;
+  EXPECT_EQ(defaultConfig.timestampUnit, cudf::type_id::TIMESTAMP_MICROSECONDS);
+
+  for (const auto& [name, expected] :
+       {std::pair{"s", cudf::type_id::TIMESTAMP_SECONDS},
+        std::pair{"ms", cudf::type_id::TIMESTAMP_MILLISECONDS},
+        std::pair{"us", cudf::type_id::TIMESTAMP_MICROSECONDS},
+        std::pair{"ns", cudf::type_id::TIMESTAMP_NANOSECONDS}}) {
+    CudfConfig config;
+    config.initialize({{CudfConfig::kCudfTimestampUnit, name}});
+    EXPECT_EQ(config.timestampUnit, expected);
+  }
+
+  CudfConfig invalidConfig;
+  VELOX_ASSERT_THROW(
+      invalidConfig.initialize({{CudfConfig::kCudfTimestampUnit, "days"}}),
+      "Invalid timestamp unit: days. Valid values are: s, ms, us, ns");
+}
+
 } // namespace facebook::velox::cudf_velox::test

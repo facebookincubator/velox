@@ -42,6 +42,7 @@
 #include "velox/experimental/cudf/exec/Validation.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
+#include "velox/experimental/cudf/expression/TimestampValidation.h"
 #ifdef VELOX_ENABLE_UCX_EXCHANGE
 #include "velox/experimental/ucx-exchange/UcxExchange.h"
 #include "velox/experimental/ucx-exchange/UcxPartitionedOutput.h"
@@ -49,6 +50,8 @@
 
 #include "velox/common/memory/Memory.h"
 #include "velox/connectors/ConnectorRegistry.h"
+#include "velox/connectors/common/FileConnector.h"
+#include "velox/connectors/hive/HiveConfig.h"
 #include "velox/connectors/hive/TableHandle.h"
 #include "velox/exec/AssignUniqueId.h"
 #include "velox/exec/CallbackSink.h"
@@ -222,6 +225,176 @@ bool containsLegacyCastDependentCast(const core::TypedExprPtr& expr) {
 
 } // namespace
 
+namespace {
+
+std::optional<std::string> checkTableScanTimestampFallback(
+    const core::TableScanNode& scan,
+    core::QueryCtx* queryCtx,
+    const TimestampValidator& validator) {
+  if (queryCtx == nullptr) {
+    return std::nullopt;
+  }
+  const auto& connectorId = scan.tableHandle()->connectorId();
+  const auto connector =
+      velox::connector::ConnectorRegistry::tryGet(*queryCtx, connectorId);
+  if (dynamic_cast<const velox::connector::FileConnector*>(connector.get()) ==
+      nullptr) {
+    return std::nullopt;
+  }
+  const auto hiveHandle =
+      std::dynamic_pointer_cast<const velox::connector::hive::HiveTableHandle>(
+          scan.tableHandle());
+  const bool isIceberg =
+      dynamic_cast<const connector::hive::iceberg::CudfIcebergConnector*>(
+          connector.get()) != nullptr;
+  const bool scanUsesTimestamp = typeContainsTimestamp(scan.outputType()) ||
+      (hiveHandle &&
+       (exprContainsTimestamp(hiveHandle->remainingFilter()) ||
+        subfieldFiltersReferenceTimestamp(
+            hiveHandle->subfieldFilters(), hiveHandle->dataColumns()) ||
+        (isIceberg && typeContainsTimestamp(hiveHandle->dataColumns()))));
+  if (!scanUsesTimestamp) {
+    return std::nullopt;
+  }
+  static const auto kEmptyConfig = std::make_shared<const config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{});
+  const auto connectorCfg = connector->connectorConfig();
+  const velox::connector::hive::HiveConfig hiveConfig(
+      connectorCfg ? connectorCfg : kEmptyConfig);
+  const auto* sessionProps = queryCtx->connectorSessionProperties(connectorId);
+  const auto readerPrecision = hiveConfig.readTimestampUnit(
+      sessionProps ? sessionProps : kEmptyConfig.get());
+  if (!validator.isReaderPrecisionFiner(readerPrecision)) {
+    return std::nullopt;
+  }
+  return fmt::format(
+      "TableScan {} reads TIMESTAMP with reader.timestamp_unit={} "
+      "finer than cudf.timestamp_unit={}",
+      scan.id(),
+      readerPrecision,
+      validator.name());
+}
+
+std::optional<std::string> checkValuesTimestampFallback(
+    const core::ValuesNode& values,
+    const TimestampValidator& validator) {
+  for (const auto& vec : values.values()) {
+    if (!vec) {
+      continue;
+    }
+    if (const auto bad = validator.findUnrepresentable(*vec)) {
+      return fmt::format(
+          "ValuesNode {} contains TIMESTAMP ({}) not representable in "
+          "cudf.timestamp_unit={}",
+          values.id(),
+          *bad,
+          validator.name());
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> checkExprsTimestampFallback(
+    std::string_view nodeKind,
+    const core::PlanNodeId& nodeId,
+    const std::vector<core::TypedExprPtr>& exprs,
+    const TimestampValidator& validator) {
+  for (const auto& expr : exprs) {
+    if (const auto bad = validator.findUnrepresentableConstant(expr)) {
+      return fmt::format(
+          "{} {} has TIMESTAMP constant ({}) not representable in "
+          "cudf.timestamp_unit={}",
+          nodeKind,
+          nodeId,
+          *bad,
+          validator.name());
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> checkNodeTimestampFallback(
+    const core::PlanNode& node,
+    core::QueryCtx* queryCtx,
+    const TimestampValidator& validator) {
+  if (const auto* scan = dynamic_cast<const core::TableScanNode*>(&node)) {
+    return checkTableScanTimestampFallback(*scan, queryCtx, validator);
+  }
+  if (const auto* values = dynamic_cast<const core::ValuesNode*>(&node)) {
+    return checkValuesTimestampFallback(*values, validator);
+  }
+  if (const auto* project =
+          dynamic_cast<const core::AbstractProjectNode*>(&node)) {
+    return checkExprsTimestampFallback(
+        "Project", project->id(), project->projections(), validator);
+  }
+  if (const auto* expand = dynamic_cast<const core::ExpandNode*>(&node)) {
+    for (const auto& row : expand->projections()) {
+      if (auto reason = checkExprsTimestampFallback(
+              "Expand", expand->id(), row, validator)) {
+        return reason;
+      }
+    }
+    return std::nullopt;
+  }
+  if (const auto* agg = dynamic_cast<const core::AggregationNode*>(&node)) {
+    for (const auto& aggregate : agg->aggregates()) {
+      if (aggregate.call) {
+        if (auto reason = checkExprsTimestampFallback(
+                "Aggregation",
+                agg->id(),
+                aggregate.call->inputs(),
+                validator)) {
+          return reason;
+        }
+      }
+    }
+    return std::nullopt;
+  }
+  if (const auto* window = dynamic_cast<const core::WindowNode*>(&node)) {
+    for (const auto& wf : window->windowFunctions()) {
+      if (wf.functionCall) {
+        if (auto reason = checkExprsTimestampFallback(
+                "Window", window->id(), wf.functionCall->inputs(), validator)) {
+          return reason;
+        }
+      }
+    }
+    return std::nullopt;
+  }
+  if (const auto* arrowStream =
+          dynamic_cast<const core::ArrowStreamNode*>(&node)) {
+    if (typeContainsTimestamp(arrowStream->outputType())) {
+      return fmt::format(
+          "ArrowStreamNode {} produces TIMESTAMP output which may contain "
+          "values not representable in cudf.timestamp_unit={}",
+          arrowStream->id(),
+          validator.name());
+    }
+  }
+  return std::nullopt;
+}
+
+} // namespace
+
+std::optional<std::string> findTaskTimestampFallbackReason(
+    const core::PlanNodePtr& root,
+    core::QueryCtx* queryCtx) {
+  if (!root) {
+    return std::nullopt;
+  }
+  const TimestampValidator validator(CudfConfig::getInstance().timestampUnit);
+  if (auto reason = checkNodeTimestampFallback(*root, queryCtx, validator)) {
+    return reason;
+  }
+  for (const auto& source : root->sources()) {
+    if (auto reason = findTaskTimestampFallbackReason(source, queryCtx)) {
+      return reason;
+    }
+  }
+  return std::nullopt;
+}
+
 std::optional<std::string> tableScanCannotReadReason(
     const exec::Operator* op,
     const core::TableScanNode& tableScanNode) {
@@ -230,10 +403,12 @@ std::optional<std::string> tableScanCannotReadReason(
   // override the catalog's connector.
   const auto scanConnector = velox::connector::ConnectorRegistry::tryGet(
       *op->operatorCtx()->task()->queryCtx(), connectorId);
+  const bool isIcebergConnector =
+      std::dynamic_pointer_cast<connector::hive::iceberg::CudfIcebergConnector>(
+          scanConnector) != nullptr;
   if (!std::dynamic_pointer_cast<connector::hive::CudfHiveConnector>(
           scanConnector) &&
-      !std::dynamic_pointer_cast<
-          connector::hive::iceberg::CudfIcebergConnector>(scanConnector)) {
+      !isIcebergConnector) {
     return fmt::format(
         "Connector is not CudfHiveConnector or CudfIcebergConnector: {}",
         connectorId);
@@ -245,7 +420,41 @@ std::optional<std::string> tableScanCannotReadReason(
   return connector::hive::CudfHiveDataSource::cannotReadReason(
       tableScanNode.outputType(),
       tableScanNode.tableHandle(),
-      *connectorQueryCtx);
+      *connectorQueryCtx,
+      scanConnector->connectorConfig(),
+      /*mayHaveHiddenDeleteKeys=*/isIcebergConnector);
+}
+
+std::optional<std::string> tableScanTimestampFallbackReason(
+    const exec::Operator* op,
+    const core::PlanNodePtr& planNode) {
+  if (!op || !op->is<exec::TableScan>() || !planNode) {
+    return std::nullopt;
+  }
+  const auto tableScanNode =
+      std::dynamic_pointer_cast<const core::TableScanNode>(planNode);
+  if (!tableScanNode) {
+    return std::nullopt;
+  }
+  const auto& connectorId = tableScanNode->tableHandle()->connectorId();
+  const auto scanConnector = velox::connector::ConnectorRegistry::tryGet(
+      *op->operatorCtx()->task()->queryCtx(), connectorId);
+  const bool isIcebergConnector =
+      std::dynamic_pointer_cast<connector::hive::iceberg::CudfIcebergConnector>(
+          scanConnector) != nullptr;
+  if (!std::dynamic_pointer_cast<connector::hive::CudfHiveConnector>(
+          scanConnector) &&
+      !isIcebergConnector) {
+    return std::nullopt;
+  }
+  const auto connectorQueryCtx = op->operatorCtx()->createConnectorQueryCtx(
+      connectorId, tableScanNode->id(), /*connectorPool=*/nullptr);
+  return connector::hive::CudfHiveDataSource::timestampFallbackReason(
+      tableScanNode->outputType(),
+      tableScanNode->tableHandle(),
+      *connectorQueryCtx,
+      scanConnector->connectorConfig(),
+      /*mayHaveHiddenDeleteKeys=*/isIcebergConnector);
 }
 
 /// TableScanAdapter - Keeps original operator (produces GPU output)

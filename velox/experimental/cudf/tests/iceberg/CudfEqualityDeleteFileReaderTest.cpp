@@ -14,14 +14,21 @@
  * limitations under the License.
  */
 
+#include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/tests/iceberg/CudfIcebergTestBase.h"
 
 #include "velox/common/file/FileSystems.h"
 #include "velox/common/testutil/TempFilePath.h"
+#include "velox/connectors/hive/HiveConfig.h"
 #include "velox/connectors/hive/iceberg/IcebergDeleteFile.h"
+#include "velox/connectors/hive/iceberg/tests/utils/IcebergPlanBuilder.h"
+#include "velox/dwio/parquet/RegisterParquetReader.h"
+#include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 
 using namespace facebook::velox::exec::test;
@@ -682,6 +689,154 @@ TEST_P(CudfEqualityDeleteFileReaderTest, mixedCaseFileColumnNames) {
           "true")
       .splits(makeIcebergSplits(dataFile->getPath(), {icebergDeleteFile}))
       .assertResults({expected});
+}
+
+/// Verifies TIMESTAMP equality-delete keys with sub-millisecond digits match
+/// Velox CPU execution at the default cuDF unit for both DWRF and Parquet
+/// delete files (#20807).
+TEST_P(CudfEqualityDeleteFileReaderTest, timestampKeyDelete) {
+  // The CPU baseline scan reads Parquet through the Velox reader.
+  parquet::registerParquetReaderFactory();
+  SCOPE_EXIT {
+    parquet::unregisterParquetReaderFactory();
+  };
+  auto rowType = ROW({"ts", "id"}, {TIMESTAMP(), BIGINT()});
+  auto baseData = makeRowVector(
+      {"ts", "id"},
+      {
+          makeFlatVector<Timestamp>(
+              {Timestamp(1'700'000'000, 123'456'000),
+               Timestamp(1'700'000'001, 456'789'000),
+               Timestamp(1'700'000'002, 789'012'000)}),
+          makeFlatVector<int64_t>({1, 2, 3}),
+      });
+  auto dataFile = TempFilePath::create();
+  writeToFile(dataFile->getPath(), baseData);
+
+  // Delete keys have sub-ms (and sub-us) digits; CPU reads delete keys at ms
+  // precision and compares against data values floored to reader precision.
+  auto deleteData = makeRowVector(
+      {"ts"},
+      {makeFlatVector<Timestamp>(
+          {Timestamp(1'700'000'000, 123'999'500),
+           Timestamp(1'700'000'002, 789'000'123)})});
+  auto eqDeleteFile = TempFilePath::create();
+  const auto eqDeleteFileFormat = GetParam();
+  writeDeleteFile(eqDeleteFileFormat, eqDeleteFile->getPath(), {deleteData});
+
+  IcebergDeleteFile icebergDeleteFile(
+      FileContent::kEqualityDeletes,
+      eqDeleteFile->getPath(),
+      toDwioFormat(eqDeleteFileFormat),
+      2,
+      getFileSize(eqDeleteFile->getPath()),
+      /*equalityFieldIds=*/{1});
+
+  // The CPU Iceberg data source requires an IcebergTableHandle.
+  auto plan =
+      facebook::velox::connector::hive::iceberg::test::IcebergPlanBuilder()
+          .startTableScan(kCudfIcebergConnectorId)
+          .outputType(rowType)
+          .dataColumns(rowType)
+          .assignments(makeAssignments(rowType, {}))
+          .endTableScan()
+          .planNode();
+  auto run = [&](std::shared_ptr<facebook::velox::exec::Task>& task) {
+    return AssertQueryBuilder(plan)
+        .splits(makeIcebergSplits(dataFile->getPath(), {icebergDeleteFile}))
+        .copyResults(pool(), task);
+  };
+
+  std::shared_ptr<facebook::velox::exec::Task> gpuTask;
+  auto gpuResult = run(gpuTask);
+  EXPECT_TRUE(toPlanStats(gpuTask->taskStats())
+                  .at(plan->id())
+                  .operatorStats.contains("CudfToVelox"));
+  unregisterCudf();
+  SCOPE_EXIT {
+    registerCudf();
+  };
+  std::shared_ptr<facebook::velox::exec::Task> cpuTask;
+  auto cpuResult = run(cpuTask);
+  assertEqualResults({cpuResult}, {gpuResult});
+  // Only row id=2 survives (ids 1 and 3 match the floored delete keys).
+  EXPECT_EQ(gpuResult->size(), 1);
+  EXPECT_EQ(gpuResult->childAt(1)->asFlatVector<int64_t>()->valueAt(0), 2);
+}
+
+/// Verifies an ID-only Iceberg scan with a hidden TIMESTAMP equality-delete key
+/// falls back to CPU when reader.timestamp_unit=9 under cudf.timestamp_unit=us,
+/// so distinct nanosecond keys do not collapse and falsely delete a row.
+TEST_P(CudfEqualityDeleteFileReaderTest, timestampHiddenKeyPrecisionFallsBack) {
+  parquet::registerParquetReaderFactory();
+  SCOPE_EXIT {
+    parquet::unregisterParquetReaderFactory();
+  };
+  auto fullType = ROW({"ts", "id"}, {TIMESTAMP(), BIGINT()});
+  auto outputType = ROW({"id"}, {BIGINT()});
+  auto baseData = makeRowVector(
+      {"ts", "id"},
+      {makeFlatVector<Timestamp>(
+           {Timestamp(1'700'000'000, 0), Timestamp(1'700'000'000, 1)}),
+       makeFlatVector<int64_t>({1, 2})});
+  auto dataFile = TempFilePath::create();
+  {
+    auto& config = CudfConfig::getInstance();
+    const auto savedUnit = config.timestampUnit;
+    SCOPE_EXIT {
+      config.timestampUnit = savedUnit;
+    };
+    config.timestampUnit = cudf::type_id::TIMESTAMP_NANOSECONDS;
+    writeToFile(dataFile->getPath(), baseData);
+  }
+
+  auto deleteData = makeRowVector(
+      {"ts"}, {makeFlatVector<Timestamp>({Timestamp(1'700'000'000, 0)})});
+  auto eqDeleteFile = TempFilePath::create();
+  const auto eqDeleteFileFormat = GetParam();
+  writeDeleteFile(eqDeleteFileFormat, eqDeleteFile->getPath(), {deleteData});
+
+  IcebergDeleteFile icebergDeleteFile(
+      FileContent::kEqualityDeletes,
+      eqDeleteFile->getPath(),
+      toDwioFormat(eqDeleteFileFormat),
+      1,
+      getFileSize(eqDeleteFile->getPath()),
+      /*equalityFieldIds=*/{1});
+
+  auto plan =
+      facebook::velox::connector::hive::iceberg::test::IcebergPlanBuilder()
+          .startTableScan(kCudfIcebergConnectorId)
+          .outputType(outputType)
+          .dataColumns(fullType)
+          .assignments(makeAssignments(fullType, {}))
+          .endTableScan()
+          .planNode();
+  auto run = [&](std::shared_ptr<facebook::velox::exec::Task>& task) {
+    return AssertQueryBuilder(plan)
+        .config(CudfConfig::kCudfAllowCpuFallback, "true")
+        .connectorSessionProperty(
+            kCudfIcebergConnectorId,
+            facebook::velox::connector::hive::HiveConfig::
+                kReadTimestampUnitSession,
+            "9")
+        .splits(makeIcebergSplits(dataFile->getPath(), {icebergDeleteFile}))
+        .copyResults(pool(), task);
+  };
+
+  std::shared_ptr<facebook::velox::exec::Task> gpuTask;
+  auto gpuResult = run(gpuTask);
+  EXPECT_FALSE(toPlanStats(gpuTask->taskStats())
+                   .at(plan->id())
+                   .operatorStats.contains("CudfToVelox"));
+
+  unregisterCudf();
+  SCOPE_EXIT {
+    registerCudf();
+  };
+  std::shared_ptr<facebook::velox::exec::Task> cpuTask;
+  auto cpuResult = run(cpuTask);
+  assertEqualResults({cpuResult}, {gpuResult});
 }
 
 INSTANTIATE_TEST_SUITE_P(

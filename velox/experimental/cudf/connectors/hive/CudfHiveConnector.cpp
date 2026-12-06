@@ -44,7 +44,7 @@ std::unique_ptr<DataSource> CudfHiveConnector::createDataSource(
   // Problem: this information is in split, not table handle
 
   if (CudfHiveDataSource::cannotReadReason(
-          outputType, tableHandle, *connectorQueryCtx)
+          outputType, tableHandle, *connectorQueryCtx, connectorConfig())
           .has_value()) {
     return std::make_unique<::facebook::velox::connector::hive::HiveDataSource>(
         outputType,
