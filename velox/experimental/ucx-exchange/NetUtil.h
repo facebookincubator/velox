@@ -24,9 +24,10 @@
 // The hostnames can be domain names, IPv4 or IPv6 addresses.
 bool isSameHost(std::string_view h1, std::string_view h2);
 
-/// @brief Get all IP addresses assigned to local network interfaces.
-/// Used for server-side intra-node detection by checking if a peer's IP
-/// is in this set. Includes both IPv4 and IPv6 addresses, as well as
+/// @brief Get all IP addresses assigned to local network interfaces. Not used
+/// in production or by tests: comparing IP addresses cannot detect an
+/// intra-node transfer when containers share a host IP address, so the Acceptor
+/// compares worker IDs. Includes both IPv4 and IPv6 addresses, as well as
 /// loopback addresses (127.0.0.1, ::1).
 /// @return Set of IP address strings for all local interfaces.
 std::unordered_set<std::string> getLocalIpAddresses();

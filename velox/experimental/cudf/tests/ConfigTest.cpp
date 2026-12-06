@@ -78,4 +78,20 @@ TEST(ConfigTest, rejectsNonPositiveBatchConcatTargets) {
       "cuDF BatchConcat minimum byte target must be a positive integer: -1");
 }
 
+TEST(ConfigTest, rejectsNonPositiveHandshakeTimeout) {
+  auto initialize = [](const char* value) {
+    CudfConfig config;
+    config.initialize({{CudfConfig::kExchangeHandshakeTimeoutMs, value}});
+    return config.exchangeHandshakeTimeoutMs;
+  };
+
+  EXPECT_EQ(initialize("200"), 200);
+  VELOX_ASSERT_USER_THROW(
+      initialize("0"),
+      "cudf.exchange_handshake_timeout_ms must be positive: 0");
+  VELOX_ASSERT_USER_THROW(
+      initialize("-1"),
+      "cudf.exchange_handshake_timeout_ms must be positive: -1");
+}
+
 } // namespace facebook::velox::cudf_velox::test

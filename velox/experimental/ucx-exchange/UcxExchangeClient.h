@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <map>
+
 #include "velox/exec/ExchangeClient.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeQueue.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeSource.h"
@@ -26,11 +28,11 @@ namespace facebook::velox::ucx_exchange {
 /// multiple UcxExchange operators, one per consumer thread.
 ///
 /// This is the client of the UCX transport (core::TransportKind::kUcx). Its
-/// data plane -- next() and queue() -- is deliberately not part of the
-/// exec::ExchangeClient interface: the payloads are GPU buffers rather than
-/// serialized pages. The UcxExchange operator is registered together with this
-/// client in exec::ExchangeTransportRegistry, so it always knows the concrete
-/// client type and reaches the data plane directly.
+/// data plane, next(), is deliberately not part of the exec::ExchangeClient
+/// interface: the payloads are GPU buffers rather than serialized pages. The
+/// UcxExchange operator is registered together with this client in
+/// exec::ExchangeTransportRegistry, so it always knows the concrete client type
+/// and reaches the data plane directly.
 class UcxExchangeClient : public exec::ExchangeClient {
  public:
   /// Flow control limit on the number of elements buffered in the queue.
@@ -65,8 +67,8 @@ class UcxExchangeClient : public exec::ExchangeClient {
 
   folly::dynamic toJson() const override;
 
-  /// Returns the queue the received packed tables are buffered in. Part of the
-  /// UCX data plane, used by the UcxExchange operator and by UcxExchangeSource.
+  /// Returns the queue the received packed tables are buffered in. Used by
+  /// tests only.
   const std::shared_ptr<UcxExchangeQueue>& queue() const {
     return queue_;
   }
@@ -87,9 +89,12 @@ class UcxExchangeClient : public exec::ExchangeClient {
   const std::shared_ptr<UcxExchangeQueue> queue_;
 
   std::unordered_set<std::string> remoteTaskIds_;
-  std::vector<std::shared_ptr<UcxExchangeSource>> sources_;
-  // Guarded by queue_->mutex().
-  bool closed_{false};
+  // The sources added before close(), by the id of their entry in 'queue_'.
+  // close() removes the sources it closes. Guarded by queue_->mutex(). Ordered
+  // by source ID, so that toString() and toJson() list the sources in a stable
+  // order.
+  std::map<UcxExchangeQueue::SourceId, std::shared_ptr<UcxExchangeSource>>
+      sources_;
 
   // Diagnostic counters for progress and flow control.
   int64_t totalDequeued_{0};

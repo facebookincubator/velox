@@ -16,11 +16,12 @@
 #pragma once
 
 #include <cudf/contiguous_split.hpp>
+#include <folly/container/F14Map.h>
 #include <velox/exec/OutputBufferManager.h>
 #include <velox/exec/Task.h>
+#include <chrono>
 #include <functional>
 #include <string_view>
-#include <unordered_set>
 #include "velox/experimental/ucx-exchange/UcxQueues.h"
 
 namespace facebook::velox::ucx_exchange {
@@ -31,22 +32,41 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   /// exchange servers.
   static const std::shared_ptr<UcxOutputQueueManager>& getInstanceRef();
 
+  /// How long a Pending output queue that no server waits on lives, after it
+  /// was created, its last server left or a destination was Released, before
+  /// the sweep of initializeTask() drops it.
+  static constexpr std::chrono::milliseconds kPendingTimeout{60'000};
+
   // Public to match DefaultOutputBufferManager and support direct unit tests.
   // Production UcxPartitionedOutput operators require getInstanceRef().
-  UcxOutputQueueManager() = default;
+  UcxOutputQueueManager() : UcxOutputQueueManager(kPendingTimeout) {}
+
+  /// Creates a manager whose sweep drops Pending output queues idle for longer
+  /// than 'pendingTimeout'. Tests shorten it.
+  explicit UcxOutputQueueManager(std::chrono::milliseconds pendingTimeout)
+      : pendingTimeout_(pendingTimeout) {}
+
   // no copy constructor.
   UcxOutputQueueManager(const UcxOutputQueueManager&) = delete;
   // no copy assignment.
   UcxOutputQueueManager& operator=(const UcxOutputQueueManager&) = delete;
 
-  /// @brief Initializes a task and creates the corresponding output queues that
-  /// are associated with this task.
+  /// @brief Initializes a task and creates the output queue associated with
+  /// it. Initializes the task's Pending output queue in place, of any age, or a
+  /// new one if the task ID is absent or Removed. If the initialization throws,
+  /// the output queue stays Pending and, once removed, lives as long as 'task'.
+  /// First sweeps the output queues of other tasks: drops each Removed one
+  /// whose Task is gone and that has no bound server, together with the task's
+  /// cancellation in IntraNodeTransferRegistry, and each Pending one that has
+  /// no bound server and has been idle for longer than the pending timeout
+  /// (see kPendingTimeout), unless its initialization failed and its Task
+  /// lives.
   /// @param task The task.
   /// @param kind The output mode (partitioned, broadcast, etc.)
-  /// @param numDestinations The number of queues (destinations or partitions)
-  /// associated with this task.
-  /// @param numDrivers The number of drivers that contribute data to these
-  /// queues. Used to recognize when the queues are complete.
+  /// @param numDestinations The number of destinations (partitions) of this
+  /// task.
+  /// @param numDrivers The number of drivers that contribute data to the output
+  /// queue. Used to recognize when the output is complete.
   /// @param transportOptions Opaque per-node transport configuration carried on
   /// the PartitionedOutputNode. Unused: UCX takes its settings from CudfConfig
   /// and the communicator, so there is nothing node-scoped to apply yet.
@@ -93,33 +113,83 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   /// have been fetched and acknowledged.
   bool isFinished(std::string_view taskId);
 
-  /// @brief
+  /// Releases 'destination' without its consumer: a producer that discards its
+  /// output, as UcxPartitionedOutput does on rmm::bad_alloc, decides a
+  /// producer error for an Open or Unpublished destination, which its reader
+  /// gets; the server calls it once the send of the end message completed,
+  /// which leaves the Ended destination's clean end. Unlike
+  /// OutputBuffer::deleteResults(), it is not how a consumer that is done
+  /// leaves: that is consumerGone().
   void deleteResults(std::string_view taskId, int destination);
 
-  /// @brief Asynchronously returns data through 'notify', immediately if
-  /// available. Keeps unpublished readers pending until task initialization or
-  /// a buffer update publishes their destination. Published broadcast readers
-  /// receive earlier data and the end marker. Invokes 'notify' with nullptr
-  /// when the final destination count excludes the reader, results have been
-  /// deleted, or the task has terminated. Negative destinations also receive
-  /// nullptr.
+  /// @brief bindReader() followed by UcxOutputQueue::getData() for a remote
+  /// reader. Never releases the reader it binds. Used by tests only.
   /// @param taskId The unique taskId.
   /// @param destination The destination.
   /// @param notify The callback function.
-  void getData(
+  void getData(std::string_view taskId, int destination, ReaderCallback notify);
+
+  /// Finds or creates the output queue for 'taskId' and counts a bound reader.
+  /// Never returns null: a Removed output queue is returned as is. A server
+  /// binds once and sends every later call to that output queue, so that it
+  /// never reaches a task that reuses the ID. Registers 'onReleased', if not
+  /// null, with
+  /// UcxOutputQueue::setOnReleased(). Does not throw, since it runs inside a
+  /// UCX callback.
+  std::shared_ptr<UcxOutputQueue> bindReader(
       std::string_view taskId,
       int destination,
-      UcxDataAvailableCallback notify);
+      std::function<void()> onReleased);
+
+  /// Releases 'destination' of task 'taskId' because its consumer sent the
+  /// close message or its endpoint closed. The close can arrive before the
+  /// handshake and before the task initializes, so for an unknown task it
+  /// creates a Pending output queue with 'destination' Released. The task
+  /// claims it when it initializes, a task that reuses the ID of a removed and
+  /// swept task included; otherwise the sweep of initializeTask() drops it.
+  void consumerGone(std::string_view taskId, int destination);
+
+  /// Unbinds a reader. Erases a Pending output queue that has no bound reader
+  /// left and no Released destination. A Pending output queue that must stay
+  /// is dropped by a later sweep, once it has no bound reader and has been idle
+  /// for longer than the pending timeout. Does not throw.
+  void releaseReader(
+      const std::shared_ptr<UcxOutputQueue>& outputQueue,
+      int destination);
+
+  /// Returns the number of servers bound to the output queue of 'taskId', or 0
+  /// if the task has none. Used by tests only.
+  int32_t numBoundReaders(std::string_view taskId);
 
   /// Returns true if the given task can use intra-node transfer.
-  /// Returns false if the task is not yet initialized (placeholder queue
-  /// from early sink connections) or if the task uses broadcast mode
+  /// Returns false if the task is not yet initialized (a Pending output queue
+  /// created by early sink connections) or if the task uses broadcast mode
   /// (broadcast shares packed_columns across destinations — the intra-node
   /// source's destructive move would corrupt data for other servers).
   bool canUseIntraNode(std::string_view taskId);
 
-  /// @brief Removes the queue for the given task from the queue manager.
-  /// Calls "terminate" on the queue to awake waiting producers.
+  /// Fails the producer task 'taskId' with 'error' if its output queue is
+  /// Active on this worker; otherwise only logs 'error'. Calls
+  /// failTaskOnExecutor() with no lock held.
+  void failTask(std::string_view taskId, std::string_view error);
+
+  /// Posts Task::setError(error) to the executor of the task's query and
+  /// returns, so that the task's teardown, which Task::setError() runs
+  /// synchronously, does not run on the caller's thread, such as the
+  /// Communicator thread. The posted function holds 'task'. A producer
+  /// task runs in parallel mode, so its query has an executor; without one this
+  /// only logs 'error', and so does an executor that rejects the post: this
+  /// must not throw inside a UCX callback.
+  static void failTaskOnExecutor(
+      std::shared_ptr<exec::Task> task,
+      std::string error);
+
+  /// @brief Makes the task's output queue Removed, creating it if absent, so
+  /// that a later reader finds the removal. Reads the task's final state and
+  /// error and passes them to UcxOutputQueue::remove(), which decides every
+  /// destination's end, and then cancels the task in IntraNodeTransferRegistry
+  /// with that outcome. Erases no other output queue: the sweep of
+  /// initializeTask() does.
   void removeTask(const std::string& taskId) override;
 
   /// @brief Returns the queue statistics of the queue associated with the given
@@ -137,22 +207,35 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   std::string toString(const std::string& taskId) override;
 
  private:
-  // Retrieves the queue for a task if it exists.
-  // Returns NULL if task not found.
+  // Returns the Pending or Active output queue of a task, or null. Every method
+  // that Velox calls looks up through it, so that a Removed task is absent to
+  // Velox.
   std::shared_ptr<UcxOutputQueue> getQueueIfExists(std::string_view taskId);
 
-  // Throws an exception if queue doesn't exist.
+  // Same as getQueueIfExists(), but throws if there is no such output queue.
   std::shared_ptr<UcxOutputQueue> getQueue(std::string_view taskId);
 
-  folly::Synchronized<
-      std::unordered_map<std::string, std::shared_ptr<UcxOutputQueue>>,
-      std::mutex>
-      queues_;
+  using OutputQueueMap =
+      folly::F14FastMap<std::string, std::shared_ptr<UcxOutputQueue>>;
 
-  // Tracks removed tasks so late readers receive EOS instead of waiting on
-  // a recreated placeholder.
-  folly::Synchronized<std::unordered_set<std::string>, std::mutex>
-      removedTasks_;
+  // Erases from 'outputQueues' the Removed output queues whose Task is gone and
+  // that have no bound server, and the Pending ones with no bound server that
+  // have been idle for longer than 'pendingTimeout_', except the output queue
+  // of 'initializingTaskId'. Moves them to 'dropped' for the caller to destroy
+  // after the manager's lock is released. Requires the manager's lock; checks
+  // the state lock-free first, so that live output queues are never locked.
+  void sweepLocked(
+      OutputQueueMap& outputQueues,
+      const std::string& initializingTaskId,
+      std::vector<std::shared_ptr<UcxOutputQueue>>& dropped);
+
+  // How long a Pending output queue with no bound server lives.
+  const std::chrono::milliseconds pendingTimeout_;
+
+  // One output queue per task ID, from the first contact to its erasure. The
+  // lock only adds and erases output queues; it is taken before an output
+  // queue's lock.
+  folly::Synchronized<OutputQueueMap, std::mutex> outputQueues_;
 };
 
 } // namespace facebook::velox::ucx_exchange

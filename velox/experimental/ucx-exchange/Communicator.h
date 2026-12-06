@@ -15,12 +15,18 @@
  */
 #pragma once
 
+#include <folly/container/F14Map.h>
+#include <folly/container/F14Set.h>
+#include <folly/hash/Hash.h>
 #include <ucxx/api.h>
 #include <chrono>
 #include <cstdint>
+#include <functional>
+#include <mutex>
 #include <random>
 #include <string>
 #include <string_view>
+#include <vector>
 #include "velox/common/future/VeloxPromise.h"
 #include "velox/experimental/ucx-exchange/Acceptor.h"
 #include "velox/experimental/ucx-exchange/CommElement.h"
@@ -36,22 +42,25 @@ struct HostPort {
   HostPort() = default;
   HostPort(std::string h, uint16_t p) : hostname(std::move(h)), port(p) {}
 
-  // Strict weak ordering for std::map
-  bool operator<(HostPort const& other) const noexcept {
-    if (hostname < other.hostname) {
-      return true;
-    }
-    if (other.hostname < hostname) {
-      return false;
-    }
-    return port < other.port;
+  bool operator==(HostPort const& other) const noexcept = default;
+};
+
+/// Hash of HostPort, for the F14 map of endpoints.
+struct HostPortHash {
+  size_t operator()(HostPort const& hostPort) const noexcept {
+    return folly::hash::hash_combine(hostPort.hostname, hostPort.port);
   }
 };
 
 class Communicator {
  public:
   const ucxx::AmReceiverCallbackOwnerType kAmCallbackOwner = "velox";
-  const ucxx::AmReceiverCallbackIdType kAmCallbackId = 123;
+  /// The active-message ID of the handshake from protocol version 1 on. A
+  /// worker of version 0 does not know it and drops the handshake.
+  static constexpr ucxx::AmReceiverCallbackIdType kAmCallbackId{124};
+  /// The active-message ID of the handshake of protocol version 0, whose
+  /// handler only rejects.
+  static constexpr ucxx::AmReceiverCallbackIdType kLegacyAmCallbackId{123};
 
   /// @brief Method to initialize the communicator and get a reference to it.
   /// @param port The port to listen on.
@@ -103,6 +112,8 @@ class Communicator {
 
   /// @brief Removes an endpoint from the communicator. This is required when
   /// the endpoint has become stale since the other side has disappeared.
+  /// Must be called on the Communicator thread, which owns the Acceptor's
+  /// handle map.
   /// NOTE: This should NOT be called from within a UCX callback. Use
   /// deferEndpointCleanup() instead.
   void removeEndpointRef(std::shared_ptr<EndpointRef> ep);
@@ -114,23 +125,59 @@ class Communicator {
   /// @param ep The endpoint to be cleaned up later.
   void deferEndpointCleanup(std::shared_ptr<EndpointRef> ep);
 
-  /// @brief Defers cleanup of a cancelled UCXX request to the main loop.
-  /// The request (and the GPU buffers it references via its arg) will be
-  /// held alive until UCX has fully processed the cancellation.
-  /// Must only be called from the Communicator thread.
+  /// @brief Defers cleanup of a replaced or abandoned UCXX request to the
+  /// main loop. Holds the request, and the buffers it references via its arg,
+  /// until it completed, and then drops it in the loop, outside every UCX
+  /// callback. Safe to call from a request's own completion callback. Must
+  /// only be called from the Communicator thread.
+  ///
+  /// Never cancel a send that is handed here: UCP cannot cancel a send, and
+  /// UCXX reports a cancelled active-message send complete while UCP still
+  /// holds its header and data. A send stays here until UCP completes it: once
+  /// sent, or once its endpoint failed or closed. A receive may be cancelled
+  /// first: UCP then completes it at once, unless a message matched it already
+  /// or the transport offloads tag matching.
   void deferRequestCleanup(std::shared_ptr<ucxx::Request> request);
 
-  /// Returns the URL of the coordinator.
+  /// Runs 'action' on the Communicator thread, at the top of a later
+  /// iteration of run(), outside every UCX callback. Safe to call from any
+  /// thread, including from a UCX callback. Use it for work that must not run
+  /// inside UCX progress.
+  void postToLoop(std::function<void()> action);
+
+  /// Fails 'element' with 'error' through onElementFailed(), so that its query
+  /// fails. Ends the worker process if that throws too: an element that is
+  /// neither ended nor failed would hang its query until the query's time
+  /// limit, since none of the query's tasks reports a failure to the
+  /// coordinator. Called on the Communicator thread.
+  static void failElement(
+      CommElement& element,
+      std::string_view error) noexcept;
+
+  /// Returns a channel ID that no live source on this worker uses, for the
+  /// tags of a new source's channel. IDs come from a 32-bit counter that skips
+  /// the IDs in use and 0, so an ID returns only after 2^32 allocations, and a
+  /// stale message for a closed source does not reach a new one. Safe to call
+  /// from any thread.
+  uint32_t allocateChannelId();
+
+  /// Makes 'channelId', which allocateChannelId() returned, free for reuse.
+  /// Safe to call from any thread.
+  void releaseChannelId(uint32_t channelId);
+
+  /// Returns the URL of the coordinator, as given to initAndGet(). Not used in
+  /// production or by tests.
   [[nodiscard]] const std::string& getCoordinatorUrl();
 
-  /// @brief Get the listener's bound IP address.
-  /// Used for same-node detection in intra-node transfer optimization.
+  /// @brief Get the listener's bound IP address. Not used in production or by
+  /// tests: the Acceptor detects an intra-node transfer by comparing worker
+  /// IDs, see getWorkerId().
   /// @returns The IP address string from the UCXX listener, or empty if not
   /// initialized.
   [[nodiscard]] std::string getListenerIp() const;
 
-  /// @brief Get the listener's bound port.
-  /// Used for same-node detection in intra-node transfer optimization.
+  /// @brief Get the listener's bound port. Used by tests only, to connect to
+  /// this worker.
   /// @returns The port number from the UCXX listener.
   [[nodiscard]] uint16_t getListenerPort() const;
 
@@ -141,6 +188,12 @@ class Communicator {
   uint64_t getWorkerId() const {
     return workerId_;
   }
+
+  /// Returns true if the receive of close messages is posted and has not
+  /// completed. Used by tests only: the test environment calls it after run()
+  /// returned to check that the receive was cancelled before the worker is
+  /// destroyed.
+  bool hasPendingCloseReceive() const;
 
   /// Looks up the EndpointRef associated with a raw UCP endpoint handle.
   /// Used by the Acceptor's active-message callback to resolve the endpoint
@@ -204,7 +257,8 @@ class Communicator {
   std::recursive_mutex endpointsMutex_;
 
   // Shared endpoints keyed by remote host:port.
-  std::map<HostPort, std::shared_ptr<EndpointRef>> endpoints_;
+  folly::F14FastMap<HostPort, std::shared_ptr<EndpointRef>, HostPortHash>
+      endpoints_;
 
   // Signals the UCXX worker to wake up from a blocking
   // progressWorkerEvent() call. Thread-safe. No-op if worker_ is null
@@ -221,16 +275,60 @@ class Communicator {
   // so they defer cleanup to the main loop via this queue.
   WorkQueue<EndpointRef> deferredEndpointCleanup_;
 
-  // Cancelled UCXX requests whose GPU buffers may still be referenced by
-  // UCX internals. Held alive here until isCompleted() returns true,
-  // ensuring the GPU buffers (owned via the request's arg shared_ptr)
-  // are not freed prematurely.
+  // The requests that deferRequestCleanup() holds until isCompleted() returns
+  // true, so that the buffers they own via their arg shared_ptr are not freed
+  // while UCX still uses them.
   std::vector<std::shared_ptr<ucxx::Request>> deferredRequests_;
 
-  // Heartbeat state for diagnostic logging.
-  std::chrono::steady_clock::time_point lastHeartbeat_{
-      std::chrono::steady_clock::now()};
-  uint64_t workItemsProcessed_{0};
+  // Runs the actions that postToLoop() added. Called by run() only.
+  void runPostedActions();
+
+  // Posts 'closeReceive_', which matches the close message of every channel
+  // on this worker. A post that fails leaves 'closeReceive_' null, and
+  // handleCloseReceives() posts it again after a pause. Called by run() only.
+  void postCloseReceive();
+
+  // Hands each close message that 'closeReceive_' received to the output queue
+  // of its task, and posts the receive again unless the Communicator is
+  // stopping, also when an earlier post failed. Called by run() only, outside
+  // every UCX callback.
+  void handleCloseReceives();
+
+  // Cancels 'closeReceive_' and progresses the worker until the receive
+  // completes, for at most 3 seconds, so that UCX does not write into
+  // 'closeBuffer_' after the worker is gone. Called by run() on every exit,
+  // so it does not throw.
+  void cancelCloseReceive() noexcept;
+
+  // Protects postedActions_.
+  std::mutex postedActionsMutex_;
+
+  // Actions that postToLoop() added and run() has not run yet, in order. A
+  // vector, which unlike a std::deque allocates nothing while empty: run()
+  // swaps it out on every pass of the loop.
+  std::vector<std::function<void()>> postedActions_;
+
+  // The buffer 'closeReceive_' receives into, of kMaxControlMessageSize bytes.
+  // The request owns it too, as its callback data. Declared before
+  // 'closeReceive_', so that it is destroyed after it.
+  std::shared_ptr<std::vector<uint8_t>> closeBuffer_;
+
+  // The one receive of every close message on this worker. Used only on the
+  // Communicator thread.
+  std::shared_ptr<ucxx::Request> closeReceive_;
+
+  // When handleCloseReceives() may post 'closeReceive_' again after a post
+  // failed. Used only on the Communicator thread.
+  std::chrono::steady_clock::time_point closeReceiveRetryTime_;
+
+  // Protects nextChannelId_ and channelIdsInUse_.
+  std::mutex channelIdMutex_;
+
+  // The next channel ID to try.
+  uint32_t nextChannelId_{1};
+
+  // The channel IDs of the live sources on this worker.
+  folly::F14FastSet<uint32_t> channelIdsInUse_;
 };
 
 } // namespace facebook::velox::ucx_exchange

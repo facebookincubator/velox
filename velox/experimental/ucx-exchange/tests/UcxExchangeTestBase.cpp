@@ -20,6 +20,7 @@
 #include "velox/common/memory/Memory.h"
 #include "velox/exec/Exchange.h"
 #include "velox/exec/tests/utils/Ports.h"
+#include "velox/exec/tests/utils/TaskMonitor.h"
 
 namespace facebook::velox::ucx_exchange {
 
@@ -35,11 +36,11 @@ void UcxExchangeTestEnvironment::initializeExchangeState() {
   VLOG(0) << "setting up UCX exchange test environment";
   memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
 
-  // UcxExchangeSource derives the UCX port as the split URL's port + 3, and
-  // remoteSplit() advertises splitUrlPort() to match, so the offset must stay
-  // below the chosen port.
+  // UcxExchangeSource derives the UCX port as the split URL's port plus
+  // kListenerPortOffset, and remoteSplit() advertises splitUrlPort() to match,
+  // so the offset must stay below the chosen port.
   communicatorPort_ = exec::test::Ports::findFreePort();
-  ASSERT_GT(communicatorPort_, kSplitUrlPortOffset);
+  ASSERT_GT(communicatorPort_, UcxExchangeSource::kListenerPortOffset);
 
   queueManager_ = UcxOutputQueueManager::getInstanceRef();
   ContinueFuture future;
@@ -62,6 +63,9 @@ void UcxExchangeTestEnvironment::destroyExchangeState() {
   if (communicatorThread_ != nullptr && communicatorThread_->joinable()) {
     communicatorThread_->join();
   }
+  // run() cancels the close receive before it returns, so that UCX does not
+  // write into the buffer after the worker is gone.
+  EXPECT_FALSE(communicator_->hasPendingCloseReceive());
   communicatorThread_.reset();
   communicator_.reset();
 }
@@ -84,6 +88,10 @@ void UcxExchangeTestBase::SetUp() {
   VLOG(0) << "creating pool";
   pool_ = facebook::velox::memory::memoryManager()->addLeafPool(
       "UcxTestMemoryPool");
+}
+
+void UcxExchangeTestBase::TearDown() {
+  exec::test::TaskMonitor::waitForAllTasksDeleted();
 }
 
 exec::Split UcxExchangeTestBase::remoteSplit(

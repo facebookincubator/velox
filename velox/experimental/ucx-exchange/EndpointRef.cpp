@@ -14,7 +14,12 @@
  * limitations under the License.
  */
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
+#include <fmt/format.h>
+#include <glog/logging.h>
+#include "velox/common/base/Exceptions.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
+#include "velox/experimental/ucx-exchange/ExceptionMessage.h"
 
 namespace facebook::velox::ucx_exchange {
 
@@ -26,6 +31,7 @@ void EndpointRef::onClose(ucs_status_t status, std::shared_ptr<void> arg) {
   // Communicator loop via deferEndpointCleanup().
 
   std::shared_ptr<EndpointRef> ep = std::static_pointer_cast<EndpointRef>(arg);
+  ep->closeStatus_ = status;
 
   // Defer ALL cleanup to the main progress loop.
   // The main loop will:
@@ -57,7 +63,7 @@ void EndpointRef::closeAndDrainCommunicators() {
   // Swap communicators_ to a local copy under the lock, then iterate
   // the local copy without holding the lock. This prevents:
   // - Data races with concurrent addCommElem/removeCommElem
-  // - Re-entrancy: close() may eventually trigger removeCommElem on
+  // - Re-entrancy: onEndpointClosed() may trigger removeCommElem on
   //   this same EndpointRef, but communicators_ is already empty
   //   so removeCommElem will be a no-op.
   std::set<
@@ -70,10 +76,29 @@ void EndpointRef::closeAndDrainCommunicators() {
   }
 
   // Now iterate the local copy -- no lock held, no contention.
+  const auto reason =
+      fmt::format("UCX endpoint closed: {}", ucs_status_string(closeStatus_));
   for (auto& weakElem : localCopy) {
-    if (std::shared_ptr<CommElement> spt = weakElem.lock()) {
-      spt->close();
+    std::shared_ptr<CommElement> spt = weakElem.lock();
+    if (spt == nullptr) {
+      continue;
     }
+    // An element that throws is failed, so that its query fails, and the
+    // others still learn that the endpoint closed.
+    std::string error;
+    try {
+      common::testutil::TestValue::adjust(
+          "facebook::velox::ucx_exchange::EndpointRef::closeAndDrainCommunicators",
+          spt.get());
+      spt->onEndpointClosed(reason);
+      continue;
+    } catch (...) {
+      error = exceptionMessage(std::current_exception());
+    }
+    LOG(ERROR) << "Cannot tell a UCX exchange element that its endpoint "
+                  "closed: "
+               << error;
+    Communicator::failElement(*spt, error);
   }
   // localCopy is destroyed here, releasing all weak_ptrs.
 }

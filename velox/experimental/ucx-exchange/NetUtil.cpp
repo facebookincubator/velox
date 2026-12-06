@@ -77,8 +77,6 @@ bool isSameHost(std::string_view h1, std::string_view h2) {
   return false;
 }
 
-// Get all IP addresses assigned to local network interfaces.
-// Used for server-side intra-node detection.
 std::unordered_set<std::string> getLocalIpAddresses() {
   std::unordered_set<std::string> localIps;
   struct ifaddrs* ifaddr = nullptr;
