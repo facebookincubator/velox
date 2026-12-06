@@ -175,6 +175,18 @@ class SplitsStore {
   }
 
  protected:
+  // For a store with its own source of splits: preloads 'split' with
+  // 'preload' and has the task close its data source if the task ends before
+  // a driver takes the split.
+  void preloadSplit(
+      const ConnectorSplitPreloadFunc& preload,
+      const std::shared_ptr<connector::ConnectorSplit>& split);
+
+  // Stops tracking a split preloaded by preloadSplit() once a driver takes
+  // it.
+  void untrackPreloadedSplit(
+      const std::shared_ptr<connector::ConnectorSplit>& split);
+
   // Removes a queued split and records its count and weight for 'driverId'.
   Split getSplit(
       uint32_t driverId,

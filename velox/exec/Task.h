@@ -357,6 +357,17 @@ class Task : public std::enable_shared_from_this<Task> {
       const core::PlanNodeId& planNodeId,
       std::unique_ptr<SplitsStore> splitsStore);
 
+  /// Like setSplitsStore() above, for split group 'splitGroupId' of a task
+  /// that runs grouped execution, with a store for each grouped leaf node in
+  /// 'stores'. The group is then known to the task as if a split of it had
+  /// been added, and may start at once, so the stores of all its nodes come
+  /// in one call. A store ends its node's part of the group by returning an
+  /// empty split; noMoreSplitsForGroup() does not reach a custom store.
+  void setSplitsStores(
+      uint32_t splitGroupId,
+      std::vector<std::pair<core::PlanNodeId, std::unique_ptr<SplitsStore>>>
+          stores);
+
   /// Updates the total number of output buffers to broadcast or arbitrarily
   /// distribute the results of the execution to. Used when plan tree ends with
   /// a PartitionedOutputNode with broadcast of arbitrary output type.

@@ -42,6 +42,18 @@ void SplitsStore::addSplit(
   }
 }
 
+void SplitsStore::preloadSplit(
+    const ConnectorSplitPreloadFunc& preload,
+    const std::shared_ptr<connector::ConnectorSplit>& split) {
+  preload(split);
+  preloadingSplits_->insert(split);
+}
+
+void SplitsStore::untrackPreloadedSplit(
+    const std::shared_ptr<connector::ConnectorSplit>& split) {
+  preloadingSplits_->erase(split);
+}
+
 ContinueFuture SplitsStore::makeFuture() {
   auto [promise, future] =
       makeVeloxContinuePromiseContract("SplitsStore::makeFuture");
