@@ -169,8 +169,8 @@ void selectiveReadFile(bool slidingWindow, bool sparse) {
     scanSpec->childByName("keep")->setFilter(
         std::make_unique<velox::common::BoolValue>(true, false));
   }
-  velox::dwio::common::ReaderOptions readerOptions(fixture->leafPool.get());
-  readerOptions.setScanSpec(scanSpec);
+  velox::dwio::common::ReaderOptions readerOptions(
+      fixture->leafPool.get(), scanSpec);
   auto reader =
       velox::dwio::common::getReaderFactory(
           velox::dwio::common::FileFormat::NIMBLE)
@@ -179,7 +179,6 @@ void selectiveReadFile(bool slidingWindow, bool sparse) {
                   file, velox::FileIoContext{.pool = fixture->leafPool.get()}),
               readerOptions);
   velox::dwio::common::RowReaderOptions rowReaderOptions;
-  rowReaderOptions.setScanSpec(scanSpec);
   auto rowReader = reader->createRowReader(rowReaderOptions);
   velox::VectorPtr result = velox::BaseVector::create(
       fixture->filteredType, 0, fixture->leafPool.get());

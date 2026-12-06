@@ -955,7 +955,7 @@ class NimbleScanTest : public HiveConnectorTestBase {
         std::make_unique<dwio::common::BufferedInput>(
             std::make_shared<LocalReadFile>(files_.back()->getPath()),
             FileIoContext{.pool = pool_.get()}),
-        dwio::common::ReaderOptions(pool_.get()));
+        dwio::common::ReaderOptions(pool_.get(), nullptr));
   }
 
   // Returns true if stripe 'stripe' of the last written file has stream
