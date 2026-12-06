@@ -261,10 +261,11 @@ class PageReader {
       uint32_t compressedSize,
       uint32_t uncompressedSize);
 
-  // Copies 'numBytes' of the current dictionary page into 'dest', from the
-  // decompressed page if the column is compressed, otherwise from the input
-  // stream.
-  void readDictionaryBytes(char* dest, int32_t numBytes);
+  void decompressDataInto(
+      const char* pageData,
+      uint32_t compressedSize,
+      uint32_t uncompressedSize,
+      char* dest);
 
   template <typename T>
   T readField(const char* FOLLY_NONNULL& ptr) {

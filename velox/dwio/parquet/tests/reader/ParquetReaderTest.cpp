@@ -126,6 +126,41 @@ TEST_F(ParquetReaderTest, createFormatOptions) {
   EXPECT_EQ(parquetOptions->footerMemoryTrackingThreshold(), 1);
 }
 
+TEST_F(ParquetReaderTest, compressedDictionaryValues) {
+  constexpr int32_t kRows = 4'096;
+  const auto data = makeRowVector({
+      makeFlatVector<int64_t>(kRows, [](auto i) { return i % 17 - 8; }),
+      makeFlatVector<float>(kRows, [](auto i) { return (i % 11 - 5) * 0.25f; }),
+      makeFlatVector<double>(
+          kRows, [](auto i) { return (i % 13 - 6) * 0.125; }),
+      makeFlatVector<std::string>(
+          kRows,
+          [](auto i) {
+            return i % 2 == 0 ? std::string()
+                              : fmt::format("long dictionary value {}", i % 19);
+          }),
+  });
+  ParquetWriterOptions formatOptions;
+  formatOptions.enableDictionary = true;
+  for (auto codec :
+       {CompressionKind::CompressionKind_SNAPPY,
+        CompressionKind::CompressionKind_ZSTD,
+        CompressionKind::CompressionKind_GZIP}) {
+    SCOPED_TRACE(static_cast<int>(codec));
+    dwio::common::WriterOptions options;
+    options.compressionKind = codec;
+    auto* sink = write(data, options, formatOptions);
+    auto reader = createReaderInMemory(*sink);
+    for (int32_t i = 0; i < data->childrenSize(); ++i) {
+      const auto column = reader->fileMetaData().rowGroup(0).columnChunk(i);
+      ASSERT_TRUE(column.hasDictionaryPageOffset());
+      ASSERT_EQ(codec, column.compression());
+    }
+    auto rows = createRowReaderFromReader(*reader, data->rowType());
+    assertReadWithReaderAndExpected(data->rowType(), *rows, data, *leafPool_);
+  }
+}
+
 TEST_F(ParquetReaderTest, parseSample) {
   // sample.parquet holds two columns (a: BIGINT, b: DOUBLE) and
   // 20 rows (10 rows per group). Group offsets are 153 and 614.
