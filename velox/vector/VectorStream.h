@@ -15,6 +15,9 @@
  */
 #pragma once
 
+#include <functional>
+#include <string_view>
+
 #include <folly/Range.h>
 
 #include "velox/common/base/RuntimeMetrics.h"
@@ -210,6 +213,7 @@ class VectorSerde {
     kPresto,
     kCompactRow,
     kUnsafeRow,
+    kArrowIpc,
   };
 
   static std::string kindName(Kind type);
@@ -354,6 +358,16 @@ class VectorSerde {
     VELOX_NYI();
   }
 
+  /// Deserializes data from an IOBuf into 'result'. Subclasses can override
+  /// this to wrap contiguous IOBuf memory directly. The default implementation
+  /// adapts 'source' into a ByteInputStream and delegates to deserialize().
+  virtual void deserialize(
+      const folly::IOBuf& source,
+      velox::memory::MemoryPool* pool,
+      RowTypePtr type,
+      RowVectorPtr* result,
+      const Options* options = nullptr);
+
  protected:
   explicit VectorSerde(std::string kind) : kind_(std::move(kind)) {}
 
@@ -375,16 +389,36 @@ VectorSerde* getVectorSerde();
 /// Register/deregister a named vector serde. `serdeName` is a handle that
 /// allows users to register multiple serde formats.
 void registerNamedVectorSerde(
-    const std::string& kind,
+    const std::string& serdeName,
     std::unique_ptr<VectorSerde> serdeToRegister);
-void deregisterNamedVectorSerde(const std::string& kind);
+void deregisterNamedVectorSerde(const std::string& serdeName);
 
 /// Check if a named vector serde has been registered with `serdeName` as a
 /// handle.
-bool isRegisteredNamedVectorSerde(const std::string& kind);
+bool isRegisteredNamedVectorSerde(const std::string& serdeName);
 
 /// Get the vector serde identified by `serdeName`. Throws if not found.
-VectorSerde* getNamedVectorSerde(const std::string& kind);
+VectorSerde* getNamedVectorSerde(const std::string& serdeName);
+
+/// Factory function type for creating new VectorSerde instances by name.
+using VectorSerdeFactory = std::function<std::unique_ptr<VectorSerde>()>;
+
+/// Registers a factory that creates new VectorSerde instances under
+/// 'serdeName'. 'serdeName' is an arbitrary identifier chosen by the caller
+/// and does not need to correspond to a VectorSerde::Kind.
+void registerVectorSerdeFactory(
+    std::string_view serdeName,
+    VectorSerdeFactory factory);
+
+/// Removes the factory registered under 'serdeName', if any.
+void deregisterVectorSerdeFactory(std::string_view serdeName);
+
+/// Returns true if a factory has been registered under 'serdeName'.
+bool isRegisteredVectorSerdeFactory(std::string_view serdeName);
+
+/// Creates a new VectorSerde instance using the factory registered under
+/// 'serdeName'. Throws if no factory is registered for 'serdeName'.
+std::unique_ptr<VectorSerde> createVectorSerde(std::string_view serdeName);
 
 class VectorStreamGroup : public StreamArena {
  public:
