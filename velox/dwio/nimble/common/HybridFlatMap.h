@@ -64,10 +64,8 @@ class HybridFlatMap {
   /// Describes one group in logical schema order.
   struct Group {
     uint32_t groupId{0};
-    /// Keys in key-presence bitmap order. A writer configuration sorts
-    /// explicit groups, by value for integer keys and as strings for String
-    /// keys. A schema keeps the order it records: one written before integer
-    /// keys sorted by value lists them as strings, e.g. "10" before "9".
+    /// Keys in key-presence bitmap order. A writer configuration keeps the
+    /// order its caller gives, and a schema keeps the order it records.
     /// Default preserves first-seen order, and lists no keys with
     /// KeyPresenceMode::kKeyList.
     std::vector<std::string> groupKeys;
@@ -92,17 +90,16 @@ class HybridFlatMap {
   }
 
   /// A writer configuration for keys of `keyKind`, whose batches record their
-  /// Default keys with `defaultGroupKeyPresenceMode`. Checked with user errors
-  /// and normalized: every key canonical (canonicalKey()), group IDs
-  /// ascending, no key repeated within or across groups, every explicit
-  /// group non-empty, and exactly one Default group, without keys. groups()
-  /// then holds each group's keys sorted, by value for integer keys and as
-  /// strings for String keys, the schema and key-presence bitmap order. Builds
-  /// the key index of findGroup(), which copies share.
+  /// Default keys with `defaultGroupKeyPresenceMode`. Checked with user
+  /// errors: every key canonical (canonicalKey()), group IDs ascending, no
+  /// key repeated within or across groups, every explicit group non-empty,
+  /// and exactly one Default group, without keys. groups() keeps each group's
+  /// keys in the order given, the schema and key-presence bitmap order.
+  /// Builds the key index of findGroup(), which copies share.
   ///
-  /// Example: for Int64 keys, groups {0: ["10", "9"], Default: []} hold
-  /// {0: ["9", "10"], Default: []}; {0: ["07"], Default: []} and
-  /// {1: ["1"], 0: ["2"], Default: []} are rejected.
+  /// Example: for Int64 keys, groups {0: ["10", "9"], Default: []} keep that
+  /// order; {0: ["07"], Default: []} and {1: ["1"], 0: ["2"], Default: []}
+  /// are rejected.
   HybridFlatMap(
       ScalarKind keyKind,
       std::vector<Group> groups,
@@ -112,9 +109,8 @@ class HybridFlatMap {
   /// `serialized`, as serialize() writes them. Checked as a written schema:
   /// group IDs ascending, explicit groups non-empty, no key listed twice, and
   /// no Default keys with KeyPresenceMode::kKeyList. Keys keep the order the
-  /// schema records, their key-presence bitmap order, so schemas written
-  /// before integer keys sorted by value read with their keys sorted as
-  /// strings. A bitmap Default lists the keys found while writing, in
+  /// schema records, their key-presence bitmap order, whatever order its
+  /// writer was given. A bitmap Default lists the keys found while writing, in
   /// first-seen order, and a projection may leave groups out, Default
   /// included. Decodes `encoded_group_keys` back to the keys' canonical
   /// strings, allocating from `pool`, which must not be null.
@@ -226,9 +222,9 @@ class HybridFlatMap {
   // See groups(). Const and shared by every copy, on any thread.
   std::shared_ptr<const std::vector<Group>> groups_;
   // The index in groups_ of the group of each key a group lists, viewing the
-  // keys of groups_. Built once groups_ holds the keys, since sorting or moving
-  // them moves them. Const and shared by every copy, on any thread. Declared
-  // after groups_, so it is destroyed first.
+  // keys of groups_. Built once groups_ holds the keys, so the views stay
+  // valid. Const and shared by every copy, on any thread. Declared after
+  // groups_, so it is destroyed first.
   std::shared_ptr<const folly::F14FastMap<std::string_view, size_t>>
       groupedKeyIndex_;
   // See defaultGroupKeyPresenceMode().
@@ -264,10 +260,9 @@ namespace detail {
 // Checks the rules for one group's own keys, used only by whole-schema
 // validation (validateHybridFlatMapGroups()): an explicit group must list a
 // key, and no key may be empty. Keys may come in any order, which is their
-// key-presence bitmap order. A writer configuration sorts explicit groups, but
-// schemas written before integer keys sorted by value list them as strings,
-// e.g. "10" before "9", and Default keeps its first-seen order. Callers check
-// that every key is unique across all groups.
+// key-presence bitmap order: a writer configuration keeps the order its caller
+// gives, and Default keeps its first-seen order. Callers check that every key
+// is unique across all groups.
 void checkHybridFlatMapGroupKeys(
     uint32_t groupId,
     const std::vector<std::string>& groupKeys);

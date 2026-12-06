@@ -53,6 +53,7 @@ struct OperatorType {
       "NestedLoopJoinBuild";
   static constexpr std::string_view kNestedLoopJoinProbe =
       "NestedLoopJoinProbe";
+  static constexpr std::string_view kObserve = "Observe";
   static constexpr std::string_view kOperatorTraceScan = "OperatorTraceScan";
   static constexpr std::string_view kOrderBy = "OrderBy";
   static constexpr std::string_view kParallelProject = "ParallelProject";

@@ -326,6 +326,15 @@ TYPED_TEST(DictionaryEncodingTest, sortDictionaryAlphabet) {
           this->encodeAndReadAlphabet(values, options),
           testing::ElementsAre(10, 20, 30, 40));
     }
+
+    // An alphabet sorted already in first-occurrence order, as of increasing
+    // timestamps, keeps its order and its indices.
+    {
+      const std::vector<uint32_t> input{10, 20, 10, 30, 30, 40};
+      EXPECT_THAT(
+          this->encodeAndReadAlphabet(input, options),
+          testing::ElementsAre(10, 20, 30, 40));
+    }
   }
 }
 

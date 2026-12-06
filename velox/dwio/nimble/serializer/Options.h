@@ -228,10 +228,10 @@ struct SerializerOptions {
   /// every nested encoding, and its compression is ignored, so readers need no
   /// codec. It applies to the keys of every Hybrid FlatMap column, so it must
   /// suit each of their key kinds: writing the schema throws when the layout
-  /// cannot encode a group's keys, e.g. EliasFano for String keys or for a
-  /// bitmap Default's keys out of order. Readers built before this option
-  /// reject the encoded keys, so set it only once every reader of the schema
-  /// is newer.
+  /// cannot encode a group's keys, e.g. EliasFano for String keys or for keys
+  /// out of order, such as a bitmap Default's first-seen keys. Readers built
+  /// before this option reject the encoded keys, so set it only once every
+  /// reader of the schema is newer.
   std::optional<EncodingLayout> hybridFlatMapGroupKeysLayout{};
 
   /// Omits all-false Hybrid FlatMap in-map and key-presence streams from

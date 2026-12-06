@@ -146,6 +146,53 @@ TEST_F(ScanSpecTest, setFilterEnabled) {
   EXPECT_TRUE(scanSpec.hasFilter());
 }
 
+TEST_F(ScanSpecTest, deltaUpdateKeepsMapKeysFilter) {
+  class Update : public dwio::common::DeltaColumnUpdater {
+   public:
+    explicit Update(bool keepsMapKeysFilter)
+        : keepsMapKeysFilter_(keepsMapKeysFilter) {}
+
+    void update(const RowSet& /*baseRows*/, VectorPtr& /*result*/) override {}
+
+    bool keepsMapKeysFilter() const override {
+      return keepsMapKeysFilter_;
+    }
+
+   private:
+    const bool keepsMapKeysFilter_;
+  };
+
+  ScanSpec scanSpec("<root>");
+  scanSpec.addAllChildFields(*ROW({"c0"}, {MAP(BIGINT(), BIGINT())}));
+  auto* column = scanSpec.childByName("c0");
+  auto* keys = column->childByName(ScanSpec::kMapKeysFieldName);
+  auto* values = column->childByName(ScanSpec::kMapValuesFieldName);
+  column->setFilter(std::make_shared<IsNotNull>());
+  keys->setFilter(std::make_shared<BigintRange>(10, 20, false));
+  values->setFilter(std::make_shared<BigintRange>(0, 5, false));
+
+  // Only the map keys filter stays.
+  Update keepsKeys(true);
+  column->setDeltaUpdate(&keepsKeys);
+  EXPECT_EQ(column->filter(), nullptr);
+  EXPECT_NE(keys->filter(), nullptr);
+  EXPECT_EQ(values->filter(), nullptr);
+
+  // All filters are disabled.
+  scanSpec.resetDeltaUpdates();
+  Update other(false);
+  column->setDeltaUpdate(&other);
+  EXPECT_EQ(column->filter(), nullptr);
+  EXPECT_EQ(keys->filter(), nullptr);
+  EXPECT_EQ(values->filter(), nullptr);
+
+  // All filters are re-enabled.
+  scanSpec.resetDeltaUpdates();
+  EXPECT_NE(column->filter(), nullptr);
+  EXPECT_NE(keys->filter(), nullptr);
+  EXPECT_NE(values->filter(), nullptr);
+}
+
 TEST_F(ScanSpecTest, testFilterOnConstant) {
   auto test = [&](auto&& setup, bool expected) {
     ScanSpec scanSpec("<root>");

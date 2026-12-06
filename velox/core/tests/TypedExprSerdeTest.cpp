@@ -19,6 +19,35 @@
 #include <gtest/gtest.h>
 
 namespace facebook::velox::core::test {
+namespace {
+
+// Returns a constant of type 'type' with value 'value'.
+ConstantTypedExprPtr makeConstantExpr(TypePtr type, Variant value) {
+  return std::make_shared<ConstantTypedExpr>(std::move(type), std::move(value));
+}
+
+// Returns a constant with the value at index zero of 'vector'.
+ConstantTypedExprPtr makeConstantExpr(const VectorPtr& vector) {
+  return std::make_shared<ConstantTypedExpr>(vector);
+}
+
+// Returns a reference to the input column 'name'.
+FieldAccessTypedExprPtr makeFieldExpr(TypePtr type, std::string name) {
+  return std::make_shared<FieldAccessTypedExpr>(
+      std::move(type), std::move(name));
+}
+
+// Returns plus(x, x) of plus(x, x) ... of c0, 'depth' levels deep: an
+// expression of 'depth' + 1 nodes with 2^depth paths to c0.
+TypedExprPtr makeDeepDag(int depth) {
+  TypedExprPtr sum = makeFieldExpr(BIGINT(), "c0");
+  for (auto i = 0; i < depth; ++i) {
+    sum = std::make_shared<CallTypedExpr>(BIGINT(), "plus", sum, sum);
+  }
+  return sum;
+}
+
+} // namespace
 
 class TypedExprSerDeTest : public testing::Test,
                            public velox::test::VectorTestBase {
@@ -33,11 +62,14 @@ class TypedExprSerDeTest : public testing::Test,
     ITypedExpr::registerSerDe();
   }
 
-  void testSerde(const TypedExprPtr& expression) {
-    auto serialized = expression->serialize();
+  // Returns a copy of 'expression' made by serializing and deserializing it.
+  template <typename T>
+  std::shared_ptr<const T> roundTrip(const T& expression) {
+    return velox::ISerializable::deserialize<T>(expression.serialize(), pool());
+  }
 
-    auto copy =
-        velox::ISerializable::deserialize<ITypedExpr>(serialized, pool());
+  void testSerde(const TypedExprPtr& expression) {
+    auto copy = roundTrip(*expression);
 
     ASSERT_EQ(expression->toString(), copy->toString());
     ASSERT_EQ(*expression->type(), *copy->type());
@@ -55,43 +87,37 @@ TEST_F(TypedExprSerDeTest, input) {
 }
 
 TEST_F(TypedExprSerDeTest, fieldAccess) {
-  std::shared_ptr<ITypedExpr> expression =
-      std::make_shared<FieldAccessTypedExpr>(BIGINT(), "a");
+  TypedExprPtr expression = makeFieldExpr(BIGINT(), "a");
   testSerde(expression);
   ASSERT_EQ(expression->toString(), "\"a\"");
 
   expression = std::make_shared<DereferenceTypedExpr>(
       VARCHAR(),
-      std::make_shared<FieldAccessTypedExpr>(
-          ROW({"a", "b"}, {VARCHAR(), BOOLEAN()}), "ab"),
+      makeFieldExpr(ROW({"a", "b"}, {VARCHAR(), BOOLEAN()}), "ab"),
       0);
   testSerde(expression);
   ASSERT_EQ(expression->toString(), "\"ab\"[a]");
 
   expression = std::make_shared<DereferenceTypedExpr>(
-      INTEGER(),
-      std::make_shared<FieldAccessTypedExpr>(ROW({INTEGER(), VARCHAR()}), "x"),
-      0);
+      INTEGER(), makeFieldExpr(ROW({INTEGER(), VARCHAR()}), "x"), 0);
   ASSERT_EQ(expression->toString(), "\"x\"[0]");
 
   expression = std::make_shared<DereferenceTypedExpr>(
-      VARCHAR(),
-      std::make_shared<FieldAccessTypedExpr>(ROW({INTEGER(), VARCHAR()}), "x"),
-      1);
+      VARCHAR(), makeFieldExpr(ROW({INTEGER(), VARCHAR()}), "x"), 1);
   ASSERT_EQ(expression->toString(), "\"x\"[1]");
 }
 
 TEST_F(TypedExprSerDeTest, constant) {
-  auto expression = std::make_shared<ConstantTypedExpr>(BIGINT(), 127LL);
+  auto expression = makeConstantExpr(BIGINT(), 127LL);
   testSerde(expression);
 
-  expression =
-      std::make_shared<ConstantTypedExpr>(makeFlatVector<int32_t>({123, 234}));
+  expression = makeConstantExpr(makeFlatVector<int32_t>({123, 234}));
   testSerde(expression);
 
-  expression = std::make_shared<ConstantTypedExpr>(makeArrayVector<int64_t>({
-      {1, 2, 3, 4, 5},
-  }));
+  expression = makeConstantExpr(
+      makeArrayVector<int64_t>({
+          {1, 2, 3, 4, 5},
+      }));
   testSerde(expression);
 }
 
@@ -100,8 +126,8 @@ TEST_F(TypedExprSerDeTest, call) {
   auto expression = std::make_shared<CallTypedExpr>(
       BIGINT(),
       "plus",
-      std::make_shared<FieldAccessTypedExpr>(BIGINT(), "a"),
-      std::make_shared<FieldAccessTypedExpr>(BIGINT(), "b"));
+      makeFieldExpr(BIGINT(), "a"),
+      makeFieldExpr(BIGINT(), "b"));
 
   testSerde(expression);
 
@@ -115,19 +141,19 @@ TEST_F(TypedExprSerDeTest, call) {
           std::make_shared<CallTypedExpr>(
               BIGINT(),
               "h",
-              std::make_shared<FieldAccessTypedExpr>(BIGINT(), "a"),
-              std::make_shared<FieldAccessTypedExpr>(BIGINT(), "b")),
-          std::make_shared<FieldAccessTypedExpr>(BIGINT(), "c")));
+              makeFieldExpr(BIGINT(), "a"),
+              makeFieldExpr(BIGINT(), "b")),
+          makeFieldExpr(BIGINT(), "c")));
   testSerde(expression);
 }
 
 TEST_F(TypedExprSerDeTest, cast) {
   auto expression = std::make_shared<CastTypedExpr>(
-      BIGINT(), std::make_shared<FieldAccessTypedExpr>(VARCHAR(), "a"), false);
+      BIGINT(), makeFieldExpr(VARCHAR(), "a"), false);
   testSerde(expression);
 
   expression = std::make_shared<CastTypedExpr>(
-      VARCHAR(), std::make_shared<FieldAccessTypedExpr>(BIGINT(), "a"), true);
+      VARCHAR(), makeFieldExpr(BIGINT(), "a"), true);
   testSerde(expression);
 }
 
@@ -135,9 +161,9 @@ TEST_F(TypedExprSerDeTest, concat) {
   auto expression = std::make_shared<ConcatTypedExpr>(
       std::vector<std::string>{"x", "y", "z"},
       std::vector<TypedExprPtr>{
-          std::make_shared<FieldAccessTypedExpr>(BIGINT(), "a"),
-          std::make_shared<FieldAccessTypedExpr>(DOUBLE(), "b"),
-          std::make_shared<FieldAccessTypedExpr>(VARBINARY(), "c"),
+          makeFieldExpr(BIGINT(), "a"),
+          makeFieldExpr(DOUBLE(), "b"),
+          makeFieldExpr(VARBINARY(), "c"),
       });
   testSerde(expression);
 }
@@ -149,37 +175,55 @@ TEST_F(TypedExprSerDeTest, lambda) {
       std::make_shared<CallTypedExpr>(
           BOOLEAN(),
           "in",
-          std::make_shared<FieldAccessTypedExpr>(BIGINT(), "x"),
-          std::make_shared<ConstantTypedExpr>(makeArrayVector<int64_t>({
-              {1, 2, 3, 4, 5},
-          }))));
+          makeFieldExpr(BIGINT(), "x"),
+          makeConstantExpr(
+              makeArrayVector<int64_t>({
+                  {1, 2, 3, 4, 5},
+              }))));
   testSerde(expression);
 }
 
+TEST_F(TypedExprSerDeTest, sharedSubexpressions) {
+  auto expression = makeDeepDag(30);
+  testSerde(expression);
+
+  const auto copy = roundTrip(*expression);
+  ASSERT_EQ(copy->inputs()[0], copy->inputs()[1]);
+}
+
+TEST_F(TypedExprSerDeTest, sharedLeaf) {
+  // A leaf is cheap to write again, so a shared one is written in full each
+  // time, without an id.
+  TypedExprPtr a = makeFieldExpr(BIGINT(), "a");
+  auto expression = std::make_shared<CallTypedExpr>(BIGINT(), "plus", a, a);
+  testSerde(expression);
+
+  const auto serialized = expression->serialize();
+  ASSERT_EQ(serialized["inputs"][0], a->serialize());
+  ASSERT_EQ(serialized["inputs"][1], a->serialize());
+}
+
+TEST_F(TypedExprSerDeTest, sharedSubexpressionsInLambda) {
+  // x -> negate(x) + negate(x), with one negate(x) node.
+  TypedExprPtr negate = std::make_shared<CallTypedExpr>(
+      BIGINT(), "negate", makeFieldExpr(BIGINT(), "x"));
+  auto expression = std::make_shared<LambdaTypedExpr>(
+      ROW("x", BIGINT()),
+      std::make_shared<CallTypedExpr>(BIGINT(), "plus", negate, negate));
+  testSerde(expression);
+
+  const auto copy = roundTrip(*expression);
+  ASSERT_EQ(copy->body()->inputs()[0], copy->body()->inputs()[1]);
+}
+
 TEST_F(TypedExprSerDeTest, nullIf) {
-  TypedExprPtr expression = std::make_shared<NullIfTypedExpr>(
-      std::make_shared<FieldAccessTypedExpr>(INTERVAL_DAY_TIME(), "a"),
-      std::make_shared<FieldAccessTypedExpr>(INTERVAL_DAY_TIME(), "b"),
-      INTERVAL_DAY_TIME());
-  testSerde(expression);
-
-  expression = std::make_shared<NullIfTypedExpr>(
-      std::make_shared<FieldAccessTypedExpr>(DATE(), "a"),
-      std::make_shared<FieldAccessTypedExpr>(DATE(), "b"),
-      DATE());
-  testSerde(expression);
-
-  expression = std::make_shared<NullIfTypedExpr>(
-      std::make_shared<FieldAccessTypedExpr>(TIME(), "a"),
-      std::make_shared<FieldAccessTypedExpr>(TIME(), "b"),
-      TIME());
-  testSerde(expression);
-
-  expression = std::make_shared<NullIfTypedExpr>(
-      std::make_shared<FieldAccessTypedExpr>(TIME_MICRO_UTC(), "a"),
-      std::make_shared<FieldAccessTypedExpr>(TIME_MICRO_UTC(), "b"),
-      TIME_MICRO_UTC());
-  testSerde(expression);
+  for (const auto& type : std::vector<TypePtr>{
+           INTERVAL_DAY_TIME(), DATE(), TIME(), TIME_MICRO_UTC()}) {
+    SCOPED_TRACE(type->toString());
+    testSerde(
+        std::make_shared<NullIfTypedExpr>(
+            makeFieldExpr(type, "a"), makeFieldExpr(type, "b"), type));
+  }
 }
 
 } // namespace facebook::velox::core::test

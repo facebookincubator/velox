@@ -1099,6 +1099,17 @@ TEST_F(PlanNodeToStringTest, topNDenseRank) {
   topNRankPlanNodeToStringTest("dense_rank");
 }
 
+TEST_F(PlanNodeToStringTest, observe) {
+  auto op = PlanBuilder()
+                .tableScan(ROW({"a", "b"}, {VARCHAR(), BIGINT()}))
+                .observe({"count(b)", "max(b)"}, {"a"})
+                .planNode();
+  ASSERT_EQ("-- Observe[1]\n", op->toString());
+  ASSERT_EQ(
+      "-- Observe[1][a0 := count(ROW[\"b\"]), a1 := max(ROW[\"b\"])] -> a:VARCHAR\n",
+      op->toString(true, false));
+}
+
 TEST_F(PlanNodeToStringTest, markDistinct) {
   {
     SCOPED_TRACE("single-marker");
@@ -1416,6 +1427,18 @@ TEST_F(PlanNodeToStringTest, fixedPointDistributed) {
   ASSERT_EQ(
       "-- FixedPoint[6][outputStateEntry: frontier, states: [frontier (vector, replace, initialized)], stages: 2, maxIterations: 3] -> key:BIGINT, val:BIGINT\n",
       plan->toString(true, false));
+  ASSERT_EQ(
+      "-- FixedPoint[6]\n"
+      "  Initial plan of \"frontier\":\n"
+      "  -- Values[0]\n"
+      "  Body stage 1:\n"
+      "  -- PartitionedOutput[2]\n"
+      "    -- StateSource[1]\n"
+      "  Body stage 2, root:\n"
+      "  -- Project[5]\n"
+      "    -- Aggregation[4]\n"
+      "      -- Exchange[3]\n",
+      plan->toString(false, true));
 }
 
 // A replicated state: every worker sums every worker's values, worker 0 decides

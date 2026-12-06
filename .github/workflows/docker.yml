@@ -36,8 +36,8 @@ permissions:
   contents: read
 
 env:
-  BASE_NAME: ghcr.io/facebookincubator
-  DOCKER_UPLOAD_CACHE: ${{ github.repository == 'facebookincubator/velox' && github.event_name != 'pull_request'}}
+  BASE_NAME: ghcr.io/velox-foundation
+  DOCKER_UPLOAD_CACHE: ${{ github.repository == 'velox-foundation/velox' && github.event_name != 'pull_request'}}
 
 jobs:
   multi-arch-base:
@@ -122,7 +122,7 @@ jobs:
         uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
         with:
           targets: ${{ matrix.target }}-${{ matrix.os.platform }}
-          push: ${{ github.repository == 'facebookincubator/velox' && github.event_name != 'pull_request'}}
+          push: ${{ github.repository == 'velox-foundation/velox' && github.event_name != 'pull_request'}}
           # loads the image into the local image store, this allows us to export it in the next step
           load: ${{  github.event_name == 'pull_request' && matrix.target == 'ci' && matrix.os.platform == 'amd64' }}
 
@@ -171,7 +171,7 @@ jobs:
           retention-days: 1
 
   merge:
-    if: ${{ github.repository == 'facebookincubator/velox' && github.event_name != 'pull_request'}}
+    if: ${{ github.repository == 'velox-foundation/velox' && github.event_name != 'pull_request'}}
     needs: multi-arch-base
     runs-on: ubuntu-latest
     permissions:
@@ -246,4 +246,4 @@ jobs:
         uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
         with:
           targets: ${{ matrix.target }}
-          push: ${{ github.repository == 'facebookincubator/velox' && github.event_name != 'pull_request'}}
+          push: ${{ github.repository == 'velox-foundation/velox' && github.event_name != 'pull_request'}}

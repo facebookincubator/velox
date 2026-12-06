@@ -233,6 +233,14 @@ TEST_F(PlanNodeSerdeTest, enforceDistinct) {
   testSerde(plan);
 }
 
+TEST_F(PlanNodeSerdeTest, observe) {
+  auto plan = PlanBuilder()
+                  .values(data_)
+                  .observe({"count(c0)", "approx_percentile(c1, 0.5)"}, {"c2"})
+                  .planNode();
+  testSerde(plan);
+}
+
 TEST_F(PlanNodeSerdeTest, nestedLoopJoin) {
   auto left = makeRowVector(
       {"t0", "t1", "t2"},
@@ -601,6 +609,29 @@ TEST_F(PlanNodeSerdeTest, project) {
   auto plan = PlanBuilder()
                   .values(data_)
                   .project({"c0 * 10", "c0 + c1", "c1 > 0"})
+                  .planNode();
+
+  testSerde(plan);
+}
+
+TEST_F(PlanNodeSerdeTest, projectSharedSubexpressions) {
+  // Each level is plus(x, x) of the level below, so the expression has 30
+  // nodes but 2^30 paths to c0.
+  core::TypedExprPtr sum =
+      std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "c0");
+  for (auto i = 0; i < 30; ++i) {
+    sum = std::make_shared<core::CallTypedExpr>(BIGINT(), "plus", sum, sum);
+  }
+
+  auto plan = PlanBuilder()
+                  .values(data_)
+                  .addNode([&](const auto& id, const auto& source) {
+                    return std::make_shared<core::ProjectNode>(
+                        id,
+                        std::vector<std::string>{"sum"},
+                        std::vector<core::TypedExprPtr>{sum},
+                        source);
+                  })
                   .planNode();
 
   testSerde(plan);

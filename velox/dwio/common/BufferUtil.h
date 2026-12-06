@@ -20,6 +20,7 @@
 
 namespace facebook::velox::dwio::common {
 
+// When "clearBits" is true, everything that is not preserved is zeroed.
 template <typename T>
 inline void ensureCapacity(
     BufferPtr& data,
@@ -32,14 +33,16 @@ inline void ensureCapacity(
   if (!data) {
     data = AlignedBuffer::allocate<T>(numElements, pool);
   } else {
-    oldSize = data->size();
+    if (preserveOldData) {
+      oldSize = data->size();
+    }
     if (!data->isMutable() || data->capacity() < newCapacity) {
       auto newData = AlignedBuffer::allocate<T>(numElements, pool);
       if (preserveOldData) {
         std::memcpy(
             newData->template asMutable<uint8_t>(),
             data->as<uint8_t>(),
-            oldSize);
+            std::min(oldSize, newCapacity));
       }
       data = newData;
     }

@@ -64,6 +64,11 @@ std::string ConstantExpr::toString(bool /*recursive*/) const {
       "{}:{}", sharedConstantValue_->toString(0), type()->toString());
 }
 
+void ConstantExpr::appendToString(std::string& out, ToStringContext& /*ctx*/)
+    const {
+  out += toString();
+}
+
 namespace {
 void appendSqlLiteral(
     const BaseVector& vector,

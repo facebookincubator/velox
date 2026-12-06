@@ -53,6 +53,15 @@ struct AggregateInfo {
 
   /// Type of intermediate results. Used for spilling.
   TypePtr intermediateType;
+
+  /// Returns an AggregateInfo with 'inputs' and 'constantInputs' set from the
+  /// inputs of 'aggregate' over 'inputType': a field maps to its column, a
+  /// constant to kConstantChannel with its value allocated from 'pool', and a
+  /// lambda to the columns it captures.
+  static AggregateInfo withInputs(
+      const core::AggregationNode::Aggregate& aggregate,
+      const RowTypePtr& inputType,
+      memory::MemoryPool* pool);
 };
 
 class OperatorCtx;

@@ -354,6 +354,18 @@ TEST_F(ExprOptimizerTest, idempotent) {
   }
 }
 
+// A shared input is optimized once, so the optimized expression shares it too.
+TEST_F(ExprOptimizerTest, sharedInput) {
+  const auto queryCtx = core::QueryCtx::create();
+  const auto shared = makeTypedExpr("a + (1 + 1)", ROW("a", BIGINT()));
+  const auto expr = std::make_shared<core::CallTypedExpr>(
+      BIGINT(), "multiply", shared, shared);
+
+  const auto optimized = expression::optimize(expr, queryCtx.get(), pool());
+  ASSERT_NE(optimized->inputs()[0].get(), shared.get());
+  EXPECT_EQ(optimized->inputs()[0].get(), optimized->inputs()[1].get());
+}
+
 /// Test to ensure session queryCtx is used during expression optimization.
 TEST_F(ExprOptimizerTest, queryCtx) {
   auto testFromUnixtime = [&](const std::string& function,

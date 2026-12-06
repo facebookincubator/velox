@@ -109,6 +109,9 @@ class CastExpr : public SpecialForm {
       const TypePtr& toType,
       VectorPtr& result);
 
+ protected:
+  void appendToString(std::string& out, ToStringContext& ctx) const override;
+
  private:
   VectorPtr applyMap(
       const SelectivityVector& rows,
