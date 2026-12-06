@@ -15,8 +15,11 @@
  */
 #pragma once
 
+#include <type_traits>
+
 #include "folly/CPortability.h"
 
+#include "velox/buffer/Buffer.h"
 #include "velox/expression/FunctionSignature.h"
 #include "velox/functions/lib/CheckedArithmeticImpl.h"
 #include "velox/functions/lib/aggregates/DecimalAggregate.h"
@@ -123,6 +126,10 @@ class SumAggregateBase
       const SelectivityVector& rows,
       const std::vector<VectorPtr>& args,
       bool mayPushdown) override {
+    if constexpr (std::is_floating_point_v<TAccumulator>) {
+      updateSingleGroupFloatingPoint<TInput>(group, rows, args[0]);
+      return;
+    }
     BaseAggregate::template updateOneGroup<TAccumulator>(
         group,
         rows,
@@ -138,6 +145,10 @@ class SumAggregateBase
       const SelectivityVector& rows,
       const std::vector<VectorPtr>& args,
       bool mayPushdown) override {
+    if constexpr (std::is_floating_point_v<TAccumulator>) {
+      updateSingleGroupFloatingPoint<TAccumulator>(group, rows, args[0]);
+      return;
+    }
     BaseAggregate::template updateOneGroup<TAccumulator, TAccumulator>(
         group,
         rows,
@@ -149,6 +160,11 @@ class SumAggregateBase
   }
 
  protected:
+  void clearInternal() override {
+    BaseAggregate::clearInternal();
+    scratchValues_.reset();
+  }
+
   // TData is used to store the updated sum state. It can be either
   // TAccumulator or TResult, which in most cases are the same, but for
   // sum(real) can differ. TValue is used to decode the sum input 'args'.
@@ -189,6 +205,94 @@ class SumAggregateBase
   }
 
  private:
+  // TValue is the raw input type or the accumulator type for partial results.
+  // Merge one batch subtotal into the group instead of adding each input value
+  // to the persistent accumulator.
+  template <typename TValue>
+  void updateSingleGroupFloatingPoint(
+      char* group,
+      const SelectivityVector& rows,
+      const VectorPtr& arg) {
+    static_assert(std::is_floating_point_v<TValue>);
+    static_assert(std::is_floating_point_v<TAccumulator>);
+
+    const auto numSelected = rows.countSelected();
+    if (numSelected == 0) {
+      return;
+    }
+
+    DecodedVector decoded(*arg, rows);
+    TAccumulator batchSum = 0;
+    if (decoded.isConstantMapping()) {
+      if (decoded.isNullAt(0)) {
+        return;
+      }
+      // Preserve the constant-input multiplication shortcut without allocating.
+      updateDuplicateValues(
+          batchSum,
+          static_cast<TAccumulator>(decoded.valueAt<TValue>(0)),
+          numSelected);
+    } else {
+      TAccumulator* values = nullptr;
+      vector_size_t numValues = 0;
+      rows.applyToSelected([&](vector_size_t row) {
+        if (decoded.isNullAt(row)) {
+          return;
+        }
+        if (values == nullptr) {
+          values = getScratchValues(numSelected);
+        }
+        values[numValues++] =
+            static_cast<TAccumulator>(decoded.valueAt<TValue>(row));
+      });
+      // All-null batches neither allocate scratch space nor change group state.
+      if (numValues == 0) {
+        return;
+      }
+      batchSum = pairwiseSum(values, 0, numValues);
+    }
+
+    exec::Aggregate::clearNull(group);
+    updateSingleValue(*exec::Aggregate::value<TAccumulator>(group), batchSum);
+  }
+
+  // Provides storage for at least size of the current batch. The caller
+  // overwrites the values for each batch and tracks their count separately from
+  // buffer size. Empty batches retain the allocation without accessing its
+  // contents.
+  TAccumulator* getScratchValues(vector_size_t size) {
+    if (size == 0) {
+      return nullptr;
+    }
+    if (scratchValues_ == nullptr) {
+      scratchValues_ =
+          AlignedBuffer::allocate<TAccumulator>(size, this->allocator_->pool());
+    } else if (scratchValues_->size() / sizeof(TAccumulator) < size) {
+      AlignedBuffer::reallocate<TAccumulator>(&scratchValues_, size);
+    }
+    return scratchValues_->asMutable<TAccumulator>();
+  }
+
+  // Sums the half-open range [begin, end) without copying values or updating
+  // group state. The caller supplies decoded, non-null values and valid bounds.
+  static TAccumulator pairwiseSum(
+      const TAccumulator* values,
+      vector_size_t begin,
+      vector_size_t end) {
+    const auto size = end - begin;
+    if (size == 0) {
+      return TAccumulator(0);
+    }
+    if (size == 1) {
+      return values[begin];
+    }
+
+    const auto mid = begin + size / 2;
+    const auto left = pairwiseSum(values, begin, mid);
+    const auto right = pairwiseSum(values, mid, end);
+    return left + right;
+  }
+
   template <typename TData>
   static void updateSingleValue(TData& result, TData value) {
     velox::aggregate::SumHook<TData, Overflow>::add(result, value);
@@ -210,6 +314,10 @@ class SumAggregateBase
           result, functions::checkedMultiply<TData>(TData(n), value));
     }
   }
+
+  // Shared across input batches for this aggregate instance.
+  // Allocated lazily through the aggregate's memory pool.
+  BufferPtr scratchValues_;
 };
 
 template <typename TInputType>

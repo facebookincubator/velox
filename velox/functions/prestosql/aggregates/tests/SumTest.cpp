@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+#include <cmath>
+#include <limits>
+
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
@@ -30,6 +33,45 @@ namespace {
 
 class SumTest : public SumTestBase {
  public:
+  // Keep input batch boundaries and aggregation order explicit. The generic
+  // approximate result comparison can hide the small errors tested here.
+  template <typename T>
+  void assertFloatingPointSum(
+      const std::vector<RowVectorPtr>& inputs,
+      std::optional<T> expected,
+      core::AggregationNode::Step step = core::AggregationNode::Step::kSingle,
+      const std::vector<std::string>& masks = {},
+      double maxError = 0) {
+    PlanBuilder builder;
+    builder.values(inputs);
+    if (step == core::AggregationNode::Step::kFinal) {
+      ASSERT_TRUE(masks.empty());
+      builder.finalAggregation({}, {"sum(c0)"}, {{CppToType<T>::create()}});
+    } else {
+      ASSERT_EQ(step, core::AggregationNode::Step::kSingle);
+      builder.singleAggregation({}, {"sum(c0)"}, masks);
+    }
+    auto result = AssertQueryBuilder(builder.planNode())
+                      .maxDrivers(1)
+                      .copyResults(pool());
+    ASSERT_EQ(result->size(), 1);
+    ASSERT_EQ(result->childrenSize(), 1);
+    ASSERT_EQ(result->childAt(0)->typeKind(), CppToType<T>::typeKind);
+    DecodedVector decoded(*result->childAt(0));
+    ASSERT_EQ(decoded.isNullAt(0), !expected.has_value());
+    if (!expected.has_value()) {
+      return;
+    }
+    const auto actual = decoded.valueAt<T>(0);
+    if (std::isnan(*expected)) {
+      EXPECT_TRUE(std::isnan(actual));
+    } else if (maxError == 0) {
+      EXPECT_EQ(actual, *expected);
+    } else {
+      EXPECT_LE(std::abs(actual - *expected), maxError);
+    }
+  }
+
   template <
       typename InputType,
       typename ResultType,
@@ -134,6 +176,141 @@ TEST_F(SumTest, sumDoubleAndFloat) {
         .withCompanion()
         .assertResults("SELECT sum(c0), sum(c1) FROM tmp");
   }
+}
+
+TEST_F(SumTest, sumFloatingPointAcrossBatchesAccuracy) {
+  // At 2^60, adjacent doubles are 256 apart. Adding each one to the running
+  // total loses it, whereas adding the batch subtotal of 1024 is exact.
+  const double large = 0x1p60;
+  const std::vector<RowVectorPtr> inputs{
+      makeRowVector({makeFlatVector<double>({large})}),
+      // A flat vector is intentional: constant encoding uses multiplication
+      // and would pass even with the current sequential implementation.
+      makeRowVector({makeFlatVector<double>(1024, [](auto) { return 1.0; })})};
+
+  for (auto step :
+       {core::AggregationNode::Step::kSingle,
+        core::AggregationNode::Step::kFinal}) {
+    SCOPED_TRACE(
+        step == core::AggregationNode::Step::kSingle ? "raw" : "final");
+    // DOUBLE is also SUM's intermediate type, so the same vectors can model
+    // batches of partial sums and exercise addSingleGroupIntermediateResults.
+    assertFloatingPointSum<double>(inputs, large + 1024, step);
+  }
+
+  // REAL has DOUBLE intermediate values and a REAL result. Cancel the large
+  // value in a third batch so the recovered subtotal survives conversion to
+  // REAL; large + 1024 alone would round back to large.
+  auto realInputs = inputs;
+  realInputs.push_back(makeRowVector({makeFlatVector<double>({-large})}));
+  assertFloatingPointSum<float>(
+      realInputs, 1'024.0f, core::AggregationNode::Step::kFinal);
+}
+
+TEST_F(SumTest, sumDoubleWithinBatchAccuracy) {
+  const double large = 0x1p60;
+  auto input = makeRowVector({makeFlatVector<double>(
+      1025, [&](auto row) { return row == 0 ? large : 1.0; })});
+
+  // The exact sum is representable. Allow one ULP at this magnitude rather
+  // than requiring pairwise summation to be correctly rounded. Sequential
+  // accumulation loses all 1024 ones, exceeding this absolute error bound.
+  assertFloatingPointSum<double>(
+      {input}, large + 1024, core::AggregationNode::Step::kSingle, {}, 256);
+}
+
+TEST_F(SumTest, sumFloatingPointBatchSizes) {
+  auto test = [&]<typename T>() {
+    // Exercise empty, singleton, odd and power-of-two boundary sizes. Values
+    // are small integers, so every expected sum is exactly representable.
+    for (vector_size_t size : {0, 1, 2, 3, 7, 8, 9, 1023, 1024, 1025}) {
+      SCOPED_TRACE(fmt::format("type: {}, size: {}", sizeof(T), size));
+      auto input = makeRowVector({makeFlatVector<T>(
+          size, [](auto row) { return static_cast<T>(row + 1); })});
+      const std::optional<T> expected = size == 0
+          ? std::nullopt
+          : std::optional<T>(static_cast<T>(size * (size + 1) / 2));
+      assertFloatingPointSum<T>({input}, expected);
+    }
+
+    // Growing and shrinking batches must not include values from earlier
+    // batches when scratch storage is reused.
+    std::vector<RowVectorPtr> inputs;
+    T expected = 0;
+    for (vector_size_t size : {1024, 1, 0, 3, 2049, 2}) {
+      inputs.push_back(
+          makeRowVector({makeFlatVector<T>(size, [](auto) { return T(1); })}));
+      expected += size;
+    }
+    assertFloatingPointSum<T>(inputs, expected);
+  };
+  test.operator()<float>();
+  test.operator()<double>();
+}
+
+TEST_F(SumTest, sumFloatingPointNullsAndMasks) {
+  auto test = [&]<typename T>() {
+    SCOPED_TRACE(fmt::format("type size: {}", sizeof(T)));
+    auto nulls = makeRowVector(
+        {makeNullableFlatVector<T>({std::nullopt, std::nullopt})});
+    auto values =
+        makeRowVector({makeNullableFlatVector<T>({T(2), std::nullopt, T(3)})});
+    assertFloatingPointSum<T>({nulls, nulls}, std::nullopt);
+    assertFloatingPointSum<T>({nulls, values, nulls}, T(5));
+
+    auto input = makeRowVector({
+        makeNullableFlatVector<T>(
+            {T(1), T(999999), std::nullopt, T(2), T(999999), T(3)}),
+        makeFlatVector<bool>({true, false, true, true, false, true}),
+        makeFlatVector<bool>({false, false, false, false, false, false}),
+        makeFlatVector<bool>({false, false, true, false, false, false}),
+    });
+    const auto step = core::AggregationNode::Step::kSingle;
+    assertFloatingPointSum<T>({input}, T(6), step, {"c1"});
+    assertFloatingPointSum<T>({input}, std::nullopt, step, {"c2"});
+    assertFloatingPointSum<T>({input}, std::nullopt, step, {"c3"});
+  };
+  test.operator()<float>();
+  test.operator()<double>();
+}
+
+TEST_F(SumTest, sumFloatingPointEncodings) {
+  auto test = [&]<typename T>() {
+    SCOPED_TRACE(fmt::format("type size: {}", sizeof(T)));
+    auto base =
+        makeNullableFlatVector<T>({T(999999), T(2), std::nullopt, T(5)});
+    auto dictionary = wrapInDictionary(makeIndices({3, 1, 2, 1}), 4, base);
+    auto flat = makeNullableFlatVector<T>({T(5), T(2), std::nullopt, T(2)});
+    for (const auto& input : {VectorPtr(flat), dictionary}) {
+      assertFloatingPointSum<T>({makeRowVector({input})}, T(9));
+    }
+    auto constant = BaseVector::wrapInConstant(4, 1, base);
+    assertFloatingPointSum<T>({makeRowVector({constant})}, T(8));
+    auto nullConstant = BaseVector::wrapInConstant(4, 2, base);
+    assertFloatingPointSum<T>({makeRowVector({nullConstant})}, std::nullopt);
+  };
+  test.operator()<float>();
+  test.operator()<double>();
+}
+
+TEST_F(SumTest, sumFloatingPointSpecialValues) {
+  auto test = [&]<typename T>() {
+    SCOPED_TRACE(fmt::format("type size: {}", sizeof(T)));
+    const auto inf = std::numeric_limits<T>::infinity();
+    const auto nan = std::numeric_limits<T>::quiet_NaN();
+    for (const auto& [values, expected] :
+         std::vector<std::pair<std::vector<T>, T>>{
+             {{T(1), inf, T(2)}, inf},
+             {{T(1), -inf, T(2)}, -inf},
+             {{inf, -inf}, nan},
+             {{T(1), nan, T(2)}, nan},
+             {{T(-0.0), T(0.0)}, T(0)}}) {
+      assertFloatingPointSum<T>(
+          {makeRowVector({makeFlatVector<T>(values)})}, expected);
+    }
+  };
+  test.operator()<float>();
+  test.operator()<double>();
 }
 
 TEST_F(SumTest, sumDecimal) {
