@@ -543,6 +543,11 @@ class FixedPointNode : public PlanNode {
  private:
   static inline const std::vector<PlanNodePtr> kEmptySources{};
 
+  // The plans of nestedPlans(), labeled "Initial plan of "<state>"", "Body" and
+  // "Convergence". A body or convergence of several stages labels each stage
+  // with its id, and its root with ", root".
+  std::vector<LabeledNestedPlan> labeledNestedPlans() const override;
+
   // Validates the body's stages (see body()).  Throws a VeloxUserError
   // if violated.  Defined in the .cpp, which sees the complete node types it
   // inspects.

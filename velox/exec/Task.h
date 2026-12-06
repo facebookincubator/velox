@@ -18,6 +18,7 @@
 #include <folly/container/IntrusiveList.h>
 #include <folly/stop_watch.h>
 
+#include "velox/common/EnumDeclare.h"
 #include "velox/common/base/SkewedPartitionBalancer.h"
 #include "velox/core/PlanFragment.h"
 #include "velox/core/QueryCtx.h"
@@ -45,7 +46,6 @@ class VectorSearchJoinBridge;
 class SplitListener;
 
 class FixedPointLoop;
-struct FixedPointExecutionStats;
 struct FixedPointOptions;
 struct NestedFixedPoint;
 class PersistentState;
@@ -95,6 +95,8 @@ class Task : public std::enable_shared_from_this<Task> {
     /// multiple driver threads and manages their lifecycle.
     kParallel,
   };
+
+  VELOX_DECLARE_EMBEDDED_ENUM_NAME(ExecutionMode);
 
   /// Creates a task to execute a plan fragment, but doesn't start execution
   /// until Task::start() method is called.
@@ -423,13 +425,6 @@ class Task : public std::enable_shared_from_this<Task> {
   /// Returns Task Stats by copy as other threads might be updating the
   /// structure.
   TaskStats taskStats() const;
-
-  /// Experimental: the returned struct may change without notice, so projects
-  /// outside Velox should not depend on it yet.  Returns a snapshot of the
-  /// execution statistics of the fixed point this task runs, or std::nullopt
-  /// when it runs none.  Callable at any time, including while the fixed point
-  /// runs and after it fails.
-  std::optional<FixedPointExecutionStats> fixedPointExecutionStats() const;
 
   /// Information about an operator call that helps debugging stuck calls.
   struct OpCallInfo {
@@ -787,9 +782,9 @@ class Task : public std::enable_shared_from_this<Task> {
   /// will transition the state.
   void setAllOutputConsumed();
 
-  /// Adds 'stats' to the cumulative total stats for the operator in the Task
-  /// stats. Called from Drivers upon their closure.
-  void addOperatorStats(OperatorStats& stats);
+  /// Moves the stats of 'op' into the cumulative total stats for the operator
+  /// in the Task stats. Called from Drivers upon their closure.
+  void addOperatorStats(Operator& op);
 
   /// Adds per driver statistics.  Called from Drivers upon their closure.
   void addDriverStats(int pipelineId, DriverStats stats);
@@ -1877,18 +1872,8 @@ bool registerSplitListenerFactory(
 bool unregisterSplitListenerFactory(
     const std::shared_ptr<SplitListenerFactory>& factory);
 
-std::string executionModeString(Task::ExecutionMode mode);
-
 std::ostream& operator<<(std::ostream& out, Task::ExecutionMode mode);
 
 } // namespace facebook::velox::exec
 
-template <>
-struct fmt::formatter<facebook::velox::exec::Task::ExecutionMode>
-    : formatter<std::string> {
-  auto format(facebook::velox::exec::Task::ExecutionMode m, format_context& ctx)
-      const {
-    return formatter<std::string>::format(
-        facebook::velox::exec::executionModeString(m), ctx);
-  }
-};
+VELOX_EMBEDDED_ENUM_FORMATTER(facebook::velox::exec::Task, ExecutionMode);

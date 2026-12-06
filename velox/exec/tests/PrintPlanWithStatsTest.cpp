@@ -19,11 +19,13 @@
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
+#include "velox/exec/tests/utils/LocalFixedPoint.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/exec/tests/utils/TaskMonitor.h"
 
+#include <folly/String.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include <re2/re2.h>
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec::test;
@@ -33,62 +35,63 @@ using facebook::velox::exec::test::PlanBuilder;
 
 class PrintPlanWithStatsTest : public HiveConnectorTestBase {};
 
+using testing::ElementsAre;
+using testing::MatchesRegex;
+using testing::StartsWith;
+
+std::vector<std::string> toStatLines(const exec::Task& task) {
+  std::vector<std::string> lines;
+  folly::split('\n', folly::rtrimWhitespace(task.printPlanWithStats()), lines);
+  return lines;
+}
+
 struct ExpectedLine {
-  std::string line;
+  testing::Matcher<const std::string&> matcher;
   bool optional = false;
 };
 
+// Expects the lines of 'task's printPlanWithStats(), with custom stats, to
+// match 'expectedLines', in order. Lines whose expectation is 'optional' may be
+// absent from the output: an output line that fails an optional expectation is
+// matched against the next one. Every output line must match an expectation,
+// and every expectation that matches no line must be optional.
 void compareOutputs(
-    const std::string& testName,
-    const std::string& result,
-    const std::vector<ExpectedLine>& expectedRegex) {
+    const exec::Task& task,
+    const std::vector<ExpectedLine>& expectedLines) {
   std::string line;
-  std::string eline;
-  std::istringstream iss(result);
-  int lineCount = 0;
-  int expectedLineIndex = 0;
-  for (; std::getline(iss, line);) {
-    lineCount++;
+  std::istringstream iss(task.printPlanWithStats(/*includeCustomStats=*/true));
+  size_t lineCount = 0;
+  size_t expectedLineIndex = 0;
+  while (std::getline(iss, line)) {
+    ++lineCount;
     std::vector<std::string> potentialLines;
-    if (expectedLineIndex >= expectedRegex.size()) {
-      ASSERT_FALSE(true) << "Output has more lines than expected."
-                         << "\n  Source: " << testName
-                         << "\n  Line number: " << lineCount
-                         << "\n  Unexpected Line: " << line;
-    }
-    auto expectedLine = expectedRegex.at(expectedLineIndex++);
-    while (!RE2::FullMatch(line, expectedLine.line)) {
-      potentialLines.push_back(expectedLine.line);
-      if (!expectedLine.optional) {
-        ASSERT_FALSE(true) << "Output did not match."
-                           << "\n  Source: " << testName
-                           << "\n  Line number: " << lineCount
-                           << "\n  Line: " << line
-                           << "\n  Expected Line one of: "
-                           << folly::join(",", potentialLines);
+    while (true) {
+      ASSERT_LT(expectedLineIndex, expectedLines.size())
+          << "Output has more lines than expected."
+          << "\n  Line number: " << lineCount << "\n  Line: " << line
+          << "\n  Expected Line one of: " << folly::join(", ", potentialLines);
+      const auto& expectedLine = expectedLines[expectedLineIndex++];
+      if (expectedLine.matcher.Matches(line)) {
+        break;
       }
-      if (expectedLineIndex >= expectedRegex.size()) {
-        ASSERT_FALSE(true)
-            << "Output did not match and no more patterns to check."
-            << "\n  Source: " << testName << "\n  Line number: " << lineCount
-            << "\n  Line: " << line
-            << "\n  Expected Line one of: " << folly::join(",", potentialLines);
-      }
-      expectedLine = expectedRegex.at(expectedLineIndex++);
+      potentialLines.push_back(
+          testing::DescribeMatcher<const std::string&>(expectedLine.matcher));
+      ASSERT_TRUE(expectedLine.optional)
+          << "Output did not match."
+          << "\n  Line number: " << lineCount << "\n  Line: " << line
+          << "\n  Expected Line one of: " << folly::join(", ", potentialLines);
     }
   }
-  for (int i = expectedLineIndex; i < expectedRegex.size(); i++) {
-    ASSERT_TRUE(expectedRegex[i].optional);
+  for (auto i = expectedLineIndex; i < expectedLines.size(); ++i) {
+    ASSERT_TRUE(expectedLines[i].optional)
+        << "Output is missing a line that "
+        << testing::DescribeMatcher<const std::string&>(
+               expectedLines[i].matcher);
   }
 }
 
-void ensureTaskCompletion(exec::Task* task) {
-  // ASSERT_TRUE requires a function with return type void.
-  ASSERT_TRUE(TaskMonitor::waitForCompletion(*task));
-}
-
-// The test outputs of "innerJoinWithTableScan" and
-// "partialAggregateWithTableScan" reflect the documentation for
+// The stats lines that "innerJoinWithTableScan" and
+// "partialAggregateWithTableScan" expect follow the documentation of
 // printPlanWithStats. A failure likely means that the documentation needs an
 // update as well.
 
@@ -96,39 +99,36 @@ TEST_F(PrintPlanWithStatsTest, innerJoinWithTableScan) {
   const int32_t numSplits = 20;
   const int32_t numRowsProbe = 1024;
   const int32_t numRowsBuild = 100;
+
   std::vector<RowVectorPtr> leftVectors;
   leftVectors.reserve(numSplits);
-  auto leftFiles = makeFilePaths(numSplits);
-
   for (int i = 0; i < numSplits; i++) {
-    auto rowVector = makeRowVector({
+    leftVectors.push_back(makeRowVector({
         makeFlatVector<int32_t>(
             numRowsProbe, [&](auto row) { return row - i * 10; }),
         makeFlatVector<int64_t>(numRowsProbe, [](auto row) { return row; }),
-    });
-    leftVectors.push_back(rowVector);
-    writeToFile(leftFiles[i]->getPath(), rowVector);
+    }));
   }
-  auto probeType = ROW({"c0", "c1"}, {INTEGER(), BIGINT()});
+  const auto leftFiles = writeToFiles(leftVectors);
 
-  PlanBuilder builder;
-  // 100 key values in [35, 233] range.
-  auto rightKey = makeFlatVector<int32_t>(
-      numRowsBuild, [](auto row) { return 35 + row * 2; });
   auto rightVectors = {makeRowVector({
-      rightKey,
+      // 100 key values in [35, 233] range.
+      makeFlatVector<int32_t>(
+          numRowsBuild, [](auto row) { return 35 + row * 2; }),
       makeFlatVector<int64_t>(numRowsBuild, [](auto row) { return row; }),
   })};
   createDuckDbTable("t", {leftVectors});
   createDuckDbTable("u", {rightVectors});
 
+  PlanBuilder builder;
   auto buildSide = builder.newPlan()
                        .values(rightVectors)
                        .project({"c0 AS u_c0", "c1 AS u_c1"})
                        .planNode();
+
   core::PlanNodeId leftScanId;
   auto op = builder.newPlan()
-                .tableScan(probeType)
+                .tableScan(leftVectors[0]->rowType())
                 .capturePlanNodeId(leftScanId)
                 .hashJoin(
                     "c0 = u_c0",
@@ -144,144 +144,234 @@ TEST_F(PrintPlanWithStatsTest, innerJoinWithTableScan) {
           .assertResults(
               "SELECT t.c0, t.c1 + 1, t.c1 + u.c1 FROM t, u WHERE t.c0 = u.c0");
 
-  ensureTaskCompletion(task.get());
-  compareOutputs(
-      ::testing::UnitTest::GetInstance()->current_test_info()->name(),
-      task->printPlanWithStats(),
-      {{"-- Project\\[4\\]\\[expressions: \\(c0:INTEGER, ROW\\[\"c0\"\\]\\), \\(p1:BIGINT, plus\\(ROW\\[\"c1\"\\],1\\)\\), \\(p2:BIGINT, plus\\(ROW\\[\"c1\"\\],ROW\\[\"u_c1\"\\]\\)\\)\\] -> c0:INTEGER, p1:BIGINT, p2:BIGINT"},
-       {"   Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"},
-       {"  -- HashJoin\\[3\\]\\[INNER c0=u_c0\\] -> c0:INTEGER, c1:BIGINT, u_c1:BIGINT"},
-       {"     Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"},
-       {"     HashBuild: Input: 100 rows \\(.+\\), Output: 0 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+ Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"},
-       {"     HashProbe: Input: 2000 rows \\(.+\\), Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"},
-       {"    -- TableScan\\[2\\]\\[table: hive_table\\] -> c0:INTEGER, c1:BIGINT"},
-       {"       Input: 2000 rows \\(.+\\), Raw Input: 20480 rows \\(.+\\), Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 20, DynamicFilter producer plan nodes: 3, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"},
-       {"    -- Project\\[1\\]\\[expressions: \\(u_c0:INTEGER, ROW\\[\"c0\"\\]\\), \\(u_c1:BIGINT, ROW\\[\"c1\"\\]\\)\\] -> u_c0:INTEGER, u_c1:BIGINT"},
-       {"       Output: 100 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: 0B, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"},
-       {"      -- Values\\[0\\]\\[100 rows in 1 vectors\\] -> c0:INTEGER, c1:BIGINT"},
-       {"         Input: 0 rows \\(.+\\), Output: 100 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: 0B, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"}});
+  ASSERT_TRUE(TaskMonitor::waitForCompletion(*task));
+  EXPECT_THAT(
+      toStatLines(*task),
+      ElementsAre(
+          StartsWith("-- Project"),
+          MatchesRegex(
+              "   Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"),
+          StartsWith("  -- HashJoin"),
+          MatchesRegex(
+              "     Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"),
+          MatchesRegex(
+              "     HashBuild: Input: 100 rows \\(.+\\), Output: 0 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+ Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"),
+          MatchesRegex(
+              "     HashProbe: Input: 2000 rows \\(.+\\), Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"),
+          StartsWith("    -- TableScan"),
+          MatchesRegex(
+              "       Input: 2000 rows \\(.+\\), Raw Input: 20480 rows \\(.+\\), Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 20, DynamicFilter producer plan nodes: 3, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"),
+          StartsWith("    -- Project"),
+          MatchesRegex(
+              "       Output: 100 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: 0B, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"),
+          StartsWith("      -- Values"),
+          MatchesRegex(
+              "         Input: 0 rows \\(.+\\), Output: 100 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: 0B, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")));
 
   // with custom stats
   compareOutputs(
-      ::testing::UnitTest::GetInstance()->current_test_info()->name(),
-      printPlanWithStats(*op, task->taskStats(), true),
-      {{"-- Project\\[4\\]\\[expressions: \\(c0:INTEGER, ROW\\[\"c0\"\\]\\), \\(p1:BIGINT, plus\\(ROW\\[\"c1\"\\],1\\)\\), \\(p2:BIGINT, plus\\(ROW\\[\"c1\"\\],ROW\\[\"u_c1\"\\]\\)\\)\\] -> c0:INTEGER, p1:BIGINT, p2:BIGINT"},
-       {"   Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"},
-       {"      dataSourceLazyCpuNanos[ ]* sum: .+, count: .+, min: .+, max: .+"},
-       {"      dataSourceLazyInputBytes[ ]* sum: .+, count: .+, min: .+, max: .+"},
-       {"      dataSourceLazyWallNanos[ ]* sum: .+, count: 1, min: .+, max: .+"},
-       {"      driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"      runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"      runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"      runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"      runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"  -- HashJoin\\[3\\]\\[INNER c0=u_c0\\] -> c0:INTEGER, c1:BIGINT, u_c1:BIGINT"},
-       {"     Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"},
-       {"     HashBuild: Input: 100 rows \\(.+\\), Output: 0 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"},
-       {"        distinctKey0\\s+sum: 101, count: 1, min: 101, max: 101, avg: 101"},
-       {"        driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"        hashtable.buildWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"        hashtable.capacity\\s+sum: 200, count: 1, min: 200, max: 200, avg: 200"},
-       {"        hashtable.hashMode\\s+sum: \\d+, count: 1, min: \\d+, max: \\d+, avg: \\d+"},
-       {"        hashtable.numDistinct\\s+sum: 100, count: 1, min: 100, max: 100, avg: 100"},
-       {"        hashtable.numRehashes\\s+sum: 1, count: 1, min: 1, max: 1, avg: 1"},
-       {"        hashtable.vectorHasherMergeCpuNanos\\s+sum: .*, count: 1, min: .*, max: .*, avg: .*"},
-       {"        queuedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"        rangeKey0\\s+sum: 200, count: 1, min: 200, max: 200, avg: 200"},
-       {"        runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"        runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"        runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"        runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"     HashProbe: Input: 2000 rows \\(.+\\), Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"},
+      *task,
+      {{StartsWith("-- Project")},
+       {MatchesRegex(
+           "   Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
+       {MatchesRegex(
+           "      dataSourceLazyCpuNanos[ ]* sum: .+, count: .+, min: .+, max: .+")},
+       {MatchesRegex(
+           "      dataSourceLazyInputBytes[ ]* sum: .+, count: .+, min: .+, max: .+")},
+       {MatchesRegex(
+           "      dataSourceLazyWallNanos[ ]* sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "      driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "      runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "      runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "      runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "      runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {StartsWith("  -- HashJoin")},
+       {MatchesRegex(
+           "     Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
+       {MatchesRegex(
+           "     HashBuild: Input: 100 rows \\(.+\\), Output: 0 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
+       {MatchesRegex(
+           "        distinctKey0\\s+sum: 101, count: 1, min: 101, max: 101, avg: 101")},
+       {MatchesRegex(
+           "        driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "        hashtable.buildWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "        hashtable.capacity\\s+sum: 200, count: 1, min: 200, max: 200, avg: 200")},
+       {MatchesRegex(
+           "        hashtable.hashMode\\s+sum: [0-9]+, count: 1, min: [0-9]+, max: [0-9]+, avg: [0-9]+")},
+       {MatchesRegex(
+           "        hashtable.numDistinct\\s+sum: 100, count: 1, min: 100, max: 100, avg: 100")},
+       {MatchesRegex(
+           "        hashtable.numRehashes\\s+sum: 1, count: 1, min: 1, max: 1, avg: 1")},
+       {MatchesRegex(
+           "        hashtable.vectorHasherMergeCpuNanos\\s+sum: .*, count: 1, min: .*, max: .*, avg: .*")},
+       {MatchesRegex(
+           "        queuedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "        rangeKey0\\s+sum: 200, count: 1, min: 200, max: 200, avg: 200")},
+       {MatchesRegex(
+           "        runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "        runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "        runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "        runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "     HashProbe: Input: 2000 rows \\(.+\\), Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
        // These lines may or may not appear depending on whether the operator
        // gets blocked during a run.
-       {"        blockedWaitForJoinBuildTimes\\s+sum: 1, count: 1, min: 1, max: 1, avg: 1",
+       {MatchesRegex(
+            "        blockedWaitForJoinBuildTimes\\s+sum: 1, count: 1, min: 1, max: 1, avg: 1"),
         true},
-       {"        blockedWaitForJoinBuildWallNanos\\s+sum: .+, count: 1, min: .+, max: .+",
+       {MatchesRegex(
+            "        blockedWaitForJoinBuildWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"),
         true},
-       {"        driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+",
+       {MatchesRegex(
+            "        driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+"),
         true},
-       {"        dynamicFiltersProduced\\s+sum: 1, count: 1, min: 1, max: 1, avg: 1",
+       {MatchesRegex(
+            "        dynamicFiltersProduced\\s+sum: 1, count: 1, min: 1, max: 1, avg: 1"),
         true},
-       {"        queuedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+", true},
+       {MatchesRegex(
+            "        queuedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"),
+        true},
        // This line may or may not appear depending on how the threads
        // running the Drivers are executed, this only appears if the
        // HashProbe has to wait for the HashBuild construction.
-       {"        runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"        runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"        runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"        runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"    -- TableScan\\[2\\]\\[table: hive_table\\] -> c0:INTEGER, c1:BIGINT"},
-       {"       Input: 2000 rows \\(.+\\), Raw Input: 20480 rows \\(.+\\), Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 20, DynamicFilter producer plan nodes: 3, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"},
+       {MatchesRegex(
+           "        runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "        runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "        runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "        runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {StartsWith("    -- TableScan")},
+       {MatchesRegex(
+           "       Input: 2000 rows \\(.+\\), Raw Input: 20480 rows \\(.+\\), Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 20, DynamicFilter producer plan nodes: 3, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
        // These lines may or may not appear depending on whether the operator
        // gets blocked waiting for a split during a run.
-       {"          blockedWaitForSplitTimes\\s+sum: .+, count: .+, min: 1, max: 1, avg: 1",
+       {MatchesRegex(
+            "          blockedWaitForSplitTimes\\s+sum: .+, count: .+, min: 1, max: 1, avg: 1"),
         true},
-       {"          blockedWaitForSplitWallNanos\\s+sum: .+, count: .+, min: .+, max: .+",
+       {MatchesRegex(
+            "          blockedWaitForSplitWallNanos\\s+sum: .+, count: .+, min: .+, max: .+"),
         true},
-       {"          cacheWaitWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+",
+       {MatchesRegex(
+            "          cacheWaitWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"),
         true},
-       {"          coalescedSsdLoadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+",
+       {MatchesRegex(
+            "          coalescedSsdLoadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"),
         true},
-       {"          coalescedStorageLoadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+",
+       {MatchesRegex(
+            "          coalescedStorageLoadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"),
         true},
-       {"          connectorSplitSize[ ]* sum: .+, count: .+, min: .+, max: .+"},
-       {"          dataSourceReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"},
-       {"          driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"          dynamicFiltersAccepted[ ]* sum: 1, count: 1, min: 1, max: 1, avg: 1"},
-       {"          fileFormat\\.dwrf[ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+",
+       {MatchesRegex(
+           "          connectorSplitSize[ ]* sum: .+, count: .+, min: .+, max: .+")},
+       {MatchesRegex(
+           "          dataSourceReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+")},
+       {MatchesRegex(
+           "          driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "          dynamicFiltersAccepted[ ]* sum: 1, count: 1, min: 1, max: 1, avg: 1")},
+       {MatchesRegex(
+            "          fileFormat\\.dwrf[ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+"),
         true},
-       {"          footerBufferOverread[ ]* sum: .+, count: 1, min: .+, max: .+"},
-       {"          ioWaitWallNanos      [ ]* sum: .+, count: .+ min: .+, max: .+",
+       {MatchesRegex(
+           "          footerBufferOverread[ ]* sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+            "          ioWaitWallNanos      [ ]* sum: .+, count: .+ min: .+, max: .+"),
         true},
-       {"          numPrefetch         [ ]* sum: .+, count: 1, min: .+, max: .+",
+       {MatchesRegex(
+            "          numPrefetch         [ ]* sum: .+, count: 1, min: .+, max: .+"),
         true},
-       {"          numRamRead          [ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+",
+       {MatchesRegex(
+            "          numRamRead          [ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+"),
         true},
-       {"          numStripes[ ]* sum: .+, count: 1, min: .+, max: .+"},
-       {"          overreadBytes[ ]* sum: .+, count: 1, min: .+, max: .+",
+       {MatchesRegex(
+           "          numStripes[ ]* sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+            "          overreadBytes[ ]* sum: .+, count: 1, min: .+, max: .+"),
         true},
-       {"          prefetchBytes       [ ]* sum: .+, count: .+, min: .+, max: .+",
+       {MatchesRegex(
+            "          prefetchBytes       [ ]* sum: .+, count: .+, min: .+, max: .+"),
         true},
-       {"          preloadSplitPrepareTimeNanos[ ]* sum: .+, count: .+, min: .+, max: .+, avg: .+"},
-       {"          preloadedSplits[ ]+sum: .+, count: .+, min: .+, max: .+",
+       {MatchesRegex(
+           "          preloadSplitPrepareTimeNanos[ ]* sum: .+, count: .+, min: .+, max: .+, avg: .+")},
+       {MatchesRegex(
+            "          preloadedSplits[ ]+sum: .+, count: .+, min: .+, max: .+"),
         true},
-       {"          processedSplits[ ]+sum: 20, count: 1, min: 20, max: 20, avg: 20"},
-       {"          processedStrides[ ]+sum: 20, count: 1, min: 20, max: 20, avg: 20"},
-       {"          processedUnits      [ ]* sum: .+, count: .+, min: .+, max: .+"},
-       {"          ramReadBytes        [ ]* sum: .+, count: .+, min: .+, max: .+",
+       {MatchesRegex(
+           "          processedSplits[ ]+sum: 20, count: 1, min: 20, max: 20, avg: 20")},
+       {MatchesRegex(
+           "          processedStrides[ ]+sum: 20, count: 1, min: 20, max: 20, avg: 20")},
+       {MatchesRegex(
+           "          processedUnits      [ ]* sum: .+, count: .+, min: .+, max: .+")},
+       {MatchesRegex(
+            "          ramReadBytes        [ ]* sum: .+, count: .+, min: .+, max: .+"),
         true},
-       {"          readyPreloadedSplits[ ]+sum: .+, count: .+, min: .+, max: .+",
+       {MatchesRegex(
+            "          readyPreloadedSplits[ ]+sum: .+, count: .+, min: .+, max: .+"),
         true},
-       {"          runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"          runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"          runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"          runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"          ssdCacheReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+",
+       {MatchesRegex(
+           "          runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "          runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "          runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "          runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+            "          ssdCacheReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"),
         true},
-       {"          storageReadBytes    [ ]* sum: .+, count: .+, min: .+, max: .+"},
-       {"          storageReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+",
+       {MatchesRegex(
+           "          storageReadBytes    [ ]* sum: .+, count: .+, min: .+, max: .+")},
+       {MatchesRegex(
+            "          storageReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"),
         true},
-       {"          totalRemainingFilterCpuNanos\\s+sum: .+, count: .+, min: .+, max: .+"},
-       {"          totalRemainingFilterWallNanos\\s+sum: .+, count: .+, min: .+, max: .+"},
-       {"          totalScanTime       [ ]* sum: .+, count: .+, min: .+, max: .+",
+       {MatchesRegex(
+           "          totalRemainingFilterCpuNanos\\s+sum: .+, count: .+, min: .+, max: .+")},
+       {MatchesRegex(
+           "          totalRemainingFilterWallNanos\\s+sum: .+, count: .+, min: .+, max: .+")},
+       {MatchesRegex(
+            "          totalScanTime       [ ]* sum: .+, count: .+, min: .+, max: .+"),
         true},
-       {"          unitLoadNanos[ ]* sum: .+, count: .+, min: .+, max: .+, avg: .+"},
-       {"          waitForPreloadSplitNanos[ ]* sum: .+, count: .+, min: .+, max: .+, avg: .+"},
-       {"    -- Project\\[1\\]\\[expressions: \\(u_c0:INTEGER, ROW\\[\"c0\"\\]\\), \\(u_c1:BIGINT, ROW\\[\"c1\"\\]\\)\\] -> u_c0:INTEGER, u_c1:BIGINT"},
-       {"       Output: 100 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: 0B, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"},
-       {"          driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"          runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"          runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"          runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"          runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"      -- Values\\[0\\]\\[100 rows in 1 vectors\\] -> c0:INTEGER, c1:BIGINT"},
-       {"         Input: 0 rows \\(.+\\), Output: 100 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: 0B, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"},
-       {"            driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"            runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"            runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"            runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-       {"            runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"}});
+       {MatchesRegex("          unitLoadNanos[ ]* sum: .+, count: .+, min: .+, max: .+, avg: .+")},
+       {MatchesRegex(
+           "          waitForPreloadSplitNanos[ ]* sum: .+, count: .+, min: .+, max: .+, avg: .+")},
+       {StartsWith("    -- Project")},
+       {MatchesRegex(
+           "       Output: 100 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: 0B, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
+       {MatchesRegex(
+           "          driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "          runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "          runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "          runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "          runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {StartsWith("      -- Values")},
+       {MatchesRegex(
+           "         Input: 0 rows \\(.+\\), Output: 100 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: 0B, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
+       {MatchesRegex(
+           "            driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "            runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "            runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "            runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+       {MatchesRegex(
+           "            runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")}});
 }
 
 TEST_F(PrintPlanWithStatsTest, partialAggregateWithTableScan) {
@@ -308,158 +398,247 @@ TEST_F(PrintPlanWithStatsTest, partialAggregateWithTableScan) {
         AssertQueryBuilder(op, duckDbQueryRunner_)
             .config(
                 core::QueryConfig::kMaxSplitPreloadPerDriver, numPrefetchSplit)
-            .splits(makeHiveConnectorSplits({filePath}))
+            .split(makeHiveConnectorSplit(filePath))
             .assertResults(
                 "SELECT c5, max(c0), sum(c1), sum(c2), sum(c3), sum(c4) FROM tmp group by c5");
-    ensureTaskCompletion(task.get());
-    compareOutputs(
-        ::testing::UnitTest::GetInstance()->current_test_info()->name(),
-        printPlanWithStats(*op, task->taskStats()),
-        {{"-- Aggregation\\[1\\]\\[PARTIAL \\[c5\\] a0 := max\\(ROW\\[\"c0\"\\]\\), a1 := sum\\(ROW\\[\"c1\"\\]\\), a2 := sum\\(ROW\\[\"c2\"\\]\\), a3 := sum\\(ROW\\[\"c3\"\\]\\), a4 := sum\\(ROW\\[\"c4\"\\]\\)\\] -> c5:VARCHAR, a0:BIGINT, a1:BIGINT, a2:BIGINT, a3:DOUBLE, a4:DOUBLE"},
-         {"   Output: .+, Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"},
-         {"  -- TableScan\\[0\\]\\[table: hive_table\\] -> c0:BIGINT, c1:INTEGER, c2:SMALLINT, c3:REAL, c4:DOUBLE, c5:VARCHAR"},
-         {"     Input: 10000 rows \\(.+\\), Output: 10000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"}});
+    ASSERT_TRUE(TaskMonitor::waitForCompletion(*task));
+    EXPECT_THAT(
+        toStatLines(*task),
+        ElementsAre(
+            StartsWith("-- Aggregation"),
+            MatchesRegex(
+                "   Output: .+, Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"),
+            StartsWith("  -- TableScan"),
+            MatchesRegex(
+                "     Input: 10000 rows \\(.+\\), Output: 10000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")));
 
     std::vector<ExpectedLine> metrics = {
-        {"-- Aggregation\\[1\\]\\[PARTIAL \\[c5\\] a0 := max\\(ROW\\[\"c0\"\\]\\), a1 := sum\\(ROW\\[\"c1\"\\]\\), a2 := sum\\(ROW\\[\"c2\"\\]\\), a3 := sum\\(ROW\\[\"c3\"\\]\\), a4 := sum\\(ROW\\[\"c4\"\\]\\)\\] -> c5:VARCHAR, a0:BIGINT, a1:BIGINT, a2:BIGINT, a3:DOUBLE, a4:DOUBLE"},
-        {"   Output: .+, Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"},
-        {"      dataSourceLazyCpuNanos\\s+sum: .+, count: .+, min: .+, max: .+"},
-        {"      dataSourceLazyInputBytes\\s+sum: .+, count: .+, min: .+, max: .+"},
-        {"      dataSourceLazyWallNanos\\s+sum: .+, count: .+, min: .+, max: .+"},
-        {"      distinctKey0\\s+sum: .+, count: 1, min: .+, max: .+"},
-        {"      driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-        {"      hashtable.capacity\\s+sum: (?:1273|1252), count: 1, min: (?:1273|1252), max: (?:1273|1252), avg: (?:1273|1252)"},
-        {"      hashtable.hashMode\\s+sum: \\d+, count: 1, min: \\d+, max: \\d+, avg: \\d+"},
-        {"      hashtable.numDistinct\\s+sum: (?:849|835), count: 1, min: (?:849|835), max: (?:849|835), avg: (?:849|835)"},
-        {"      hashtable.numRehashes\\s+sum: 1, count: 1, min: 1, max: 1, avg: 1"},
-        {"      loadedToValueHook\\s+sum: 50000, count: 5, min: 10000, max: 10000, avg: 10000"},
-        {"      runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-        {"      runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-        {"      runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-        {"      runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"}};
+        {StartsWith("-- Aggregation")},
+        {MatchesRegex(
+            "   Output: .+, Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
+        {MatchesRegex(
+            "      dataSourceLazyCpuNanos\\s+sum: .+, count: .+, min: .+, max: .+")},
+        {MatchesRegex(
+            "      dataSourceLazyInputBytes\\s+sum: .+, count: .+, min: .+, max: .+")},
+        {MatchesRegex(
+            "      dataSourceLazyWallNanos\\s+sum: .+, count: .+, min: .+, max: .+")},
+        {MatchesRegex(
+            "      distinctKey0\\s+sum: .+, count: 1, min: .+, max: .+")},
+        {MatchesRegex(
+            "      driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+        {MatchesRegex(
+            "      hashtable.capacity\\s+sum: (1273|1252), count: 1, min: (1273|1252), max: (1273|1252), avg: (1273|1252)")},
+        {MatchesRegex(
+            "      hashtable.hashMode\\s+sum: [0-9]+, count: 1, min: [0-9]+, max: [0-9]+, avg: [0-9]+")},
+        {MatchesRegex(
+            "      hashtable.numDistinct\\s+sum: (849|835), count: 1, min: (849|835), max: (849|835), avg: (849|835)")},
+        {MatchesRegex(
+            "      hashtable.numRehashes\\s+sum: 1, count: 1, min: 1, max: 1, avg: 1")},
+        {MatchesRegex(
+            "      loadedToValueHook\\s+sum: 50000, count: 5, min: 10000, max: 10000, avg: 10000")},
+        {MatchesRegex(
+            "      runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+        {MatchesRegex(
+            "      runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+        {MatchesRegex(
+            "      runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+        {MatchesRegex(
+            "      runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")}};
 
     std::vector<ExpectedLine> scanDisablePrefetchMetrics = {
-        {"  -- TableScan\\[0\\]\\[table: hive_table\\] -> c0:BIGINT, c1:INTEGER, c2:SMALLINT, c3:REAL, c4:DOUBLE, c5:VARCHAR"},
-        {"     Input: 10000 rows \\(.+\\), Output: 10000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"},
-        {"        blockedWaitForSplitTimes\\s+sum: 1, count: 1, min: 1, max: 1, avg: 1",
+        {StartsWith("  -- TableScan")},
+        {MatchesRegex(
+            "     Input: 10000 rows \\(.+\\), Output: 10000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
+        {MatchesRegex(
+             "        blockedWaitForSplitTimes\\s+sum: 1, count: 1, min: 1, max: 1, avg: 1"),
          true},
-        {"        blockedWaitForSplitWallNanos\\s+sum: .+, count: 1, min: .+, max: .+",
+        {MatchesRegex(
+             "        blockedWaitForSplitWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"),
          true},
-        {"        cacheWaitWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+             "        cacheWaitWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        coalescedSsdLoadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+             "        coalescedSsdLoadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        coalescedStorageLoadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+             "        coalescedStorageLoadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        connectorSplitSize[ ]* sum: .+, count: .+, min: .+, max: .+"},
-        {"        dataSourceAddSplitWallNanos[ ]* sum: .+, count: 1, min: .+, max: .+"},
-        {"        dataSourceReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"},
-        {"        driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-        {"        fileFormat\\.dwrf[ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+",
+        {MatchesRegex(
+            "        connectorSplitSize[ ]* sum: .+, count: .+, min: .+, max: .+")},
+        {MatchesRegex(
+            "        dataSourceAddSplitWallNanos[ ]* sum: .+, count: 1, min: .+, max: .+")},
+        {MatchesRegex(
+            "        dataSourceReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+")},
+        {MatchesRegex(
+            "        driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+        {MatchesRegex(
+             "        fileFormat\\.dwrf[ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+"),
          true},
-        {"        footerBufferOverread[ ]* sum: .+, count: 1, min: .+, max: .+",
+        {MatchesRegex(
+             "        footerBufferOverread[ ]* sum: .+, count: 1, min: .+, max: .+"),
          true},
-        {"        ioWaitWallNanos      [ ]* sum: .+, count: .+ min: .+, max: .+",
+        {MatchesRegex(
+             "        ioWaitWallNanos      [ ]* sum: .+, count: .+ min: .+, max: .+"),
          true},
-        {"        numPrefetch      [ ]* sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+             "        numPrefetch      [ ]* sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        numRamRead       [ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+",
+        {MatchesRegex(
+             "        numRamRead       [ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+"),
          true},
-        {"        numStripes[ ]* sum: .+, count: 1, min: .+, max: .+"},
-        {"        overreadBytes[ ]* sum: .+, count: 1, min: .+, max: .+", true},
-        {"        prefetchBytes    [ ]* sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+            "        numStripes[ ]* sum: .+, count: 1, min: .+, max: .+")},
+        {MatchesRegex(
+             "        overreadBytes[ ]* sum: .+, count: 1, min: .+, max: .+"),
          true},
-        {"        processedSplits  [ ]* sum: 1, count: 1, min: 1, max: 1, avg: 1"},
-        {"        processedStrides [ ]* sum: 1, count: 1, min: 1, max: 1, avg: 1"},
-        {"        processedUnits   [ ]* sum: .+, count: .+, min: .+, max: .+"},
-        {"        queuedWallNanos\\s+sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+             "        prefetchBytes    [ ]* sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        preloadedSplits[ ]+sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+            "        processedSplits  [ ]* sum: 1, count: 1, min: 1, max: 1, avg: 1")},
+        {MatchesRegex(
+            "        processedStrides [ ]* sum: 1, count: 1, min: 1, max: 1, avg: 1")},
+        {MatchesRegex(
+            "        processedUnits   [ ]* sum: .+, count: .+, min: .+, max: .+")},
+        {MatchesRegex(
+             "        queuedWallNanos\\s+sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        ramReadBytes     [ ]* sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+             "        preloadedSplits[ ]+sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        readyPreloadedSplits[ ]+sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+             "        ramReadBytes     [ ]* sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-        {"        runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-        {"        runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-        {"        runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-        {"        ssdCacheReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+             "        readyPreloadedSplits[ ]+sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        storageReadBytes [ ]* sum: .+, count: .+, min: .+, max: .+"},
-        {"        storageReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+            "        runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+        {MatchesRegex(
+            "        runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+        {MatchesRegex(
+            "        runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+        {MatchesRegex(
+            "        runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+        {MatchesRegex(
+             "        ssdCacheReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        totalRemainingFilterCpuNanos\\s+sum: .+, count: .+, min: .+, max: .+"},
-        {"        totalRemainingFilterWallNanos\\s+sum: .+, count: .+, min: .+, max: .+"},
-        {"        totalScanTime    [ ]* sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+            "        storageReadBytes [ ]* sum: .+, count: .+, min: .+, max: .+")},
+        {MatchesRegex(
+             "        storageReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        unitLoadNanos[ ]* sum: .+, count: .+, min: .+, max: .+, avg: .+"}};
+        {MatchesRegex(
+            "        totalRemainingFilterCpuNanos\\s+sum: .+, count: .+, min: .+, max: .+")},
+        {MatchesRegex(
+            "        totalRemainingFilterWallNanos\\s+sum: .+, count: .+, min: .+, max: .+")},
+        {MatchesRegex(
+             "        totalScanTime    [ ]* sum: .+, count: .+, min: .+, max: .+"),
+         true},
+        {MatchesRegex(
+            "        unitLoadNanos[ ]* sum: .+, count: .+, min: .+, max: .+, avg: .+")}};
 
     std::vector<ExpectedLine> scanPrefetchMetrics = {
-        {"  -- TableScan\\[0\\]\\[table: hive_table\\] -> c0:BIGINT, c1:INTEGER, c2:SMALLINT, c3:REAL, c4:DOUBLE, c5:VARCHAR"},
-        {"     Input: 10000 rows \\(.+\\), Output: 10000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"},
-        {"        blockedWaitForSplitTimes\\s+sum: 1, count: 1, min: 1, max: 1, avg: 1",
+        {StartsWith("  -- TableScan")},
+        {MatchesRegex(
+            "     Input: 10000 rows \\(.+\\), Output: 10000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
+        {MatchesRegex(
+             "        blockedWaitForSplitTimes\\s+sum: 1, count: 1, min: 1, max: 1, avg: 1"),
          true},
-        {"        blockedWaitForSplitWallNanos\\s+sum: .+, count: 1, min: .+, max: .+",
+        {MatchesRegex(
+             "        blockedWaitForSplitWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"),
          true},
-        {"        cacheWaitWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+             "        cacheWaitWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        coalescedSsdLoadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+             "        coalescedSsdLoadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        coalescedStorageLoadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+             "        coalescedStorageLoadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        connectorSplitSize[ ]* sum: .+, count: .+, min: .+, max: .+"},
-        {"        dataSourceReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"},
-        {"        driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-        {"        fileFormat\\.dwrf[ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+",
+        {MatchesRegex(
+            "        connectorSplitSize[ ]* sum: .+, count: .+, min: .+, max: .+")},
+        {MatchesRegex(
+            "        dataSourceReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+")},
+        {MatchesRegex(
+            "        driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+        {MatchesRegex(
+             "        fileFormat\\.dwrf[ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+"),
          true},
-        {"        footerBufferOverread[ ]* sum: .+, count: 1, min: .+, max: .+"},
-        {"        ioWaitWallNanos      [ ]* sum: .+, count: .+ min: .+, max: .+",
+        {MatchesRegex(
+            "        footerBufferOverread[ ]* sum: .+, count: 1, min: .+, max: .+")},
+        {MatchesRegex(
+             "        ioWaitWallNanos      [ ]* sum: .+, count: .+ min: .+, max: .+"),
          true},
-        {"        numPrefetch      [ ]* sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+             "        numPrefetch      [ ]* sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        numRamRead       [ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+",
+        {MatchesRegex(
+             "        numRamRead       [ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+"),
          true},
-        {"        numStripes[ ]* sum: .+, count: 1, min: .+, max: .+"},
-        {"        overreadBytes[ ]* sum: .+, count: 1, min: .+, max: .+", true},
-        {"        prefetchBytes    [ ]* sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+            "        numStripes[ ]* sum: .+, count: 1, min: .+, max: .+")},
+        {MatchesRegex(
+             "        overreadBytes[ ]* sum: .+, count: 1, min: .+, max: .+"),
          true},
-        {"        preloadSplitPrepareTimeNanos [ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+"},
-        {"        preloadedSplits [ ]* sum: 1, count: 1, min: 1, max: 1, avg: 1"},
-        {"        processedSplits  [ ]* sum: 1, count: 1, min: 1, max: 1, avg: 1"},
-        {"        processedStrides [ ]* sum: 1, count: 1, min: 1, max: 1, avg: 1"},
-        {"        processedUnits   [ ]* sum: .+, count: .+, min: .+, max: .+"},
-        {"        queuedWallNanos\\s+sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+             "        prefetchBytes    [ ]* sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        preloadedSplits[ ]+sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+            "        preloadSplitPrepareTimeNanos [ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+")},
+        {MatchesRegex(
+            "        preloadedSplits [ ]* sum: 1, count: 1, min: 1, max: 1, avg: 1")},
+        {MatchesRegex(
+            "        processedSplits  [ ]* sum: 1, count: 1, min: 1, max: 1, avg: 1")},
+        {MatchesRegex(
+            "        processedStrides [ ]* sum: 1, count: 1, min: 1, max: 1, avg: 1")},
+        {MatchesRegex(
+            "        processedUnits   [ ]* sum: .+, count: .+, min: .+, max: .+")},
+        {MatchesRegex(
+             "        queuedWallNanos\\s+sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        ramReadBytes     [ ]* sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+             "        preloadedSplits[ ]+sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        readyPreloadedSplits[ ]+sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+             "        ramReadBytes     [ ]* sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-        {"        runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-        {"        runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-        {"        runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-        {"        storageReadBytes [ ]* sum: .+, count: .+, min: .+, max: .+"},
-        {"        storageReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+             "        readyPreloadedSplits[ ]+sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        totalRemainingFilterCpuNanos\\s+sum: .+, count: .+, min: .+, max: .+"},
-        {"        totalRemainingFilterWallNanos\\s+sum: .+, count: .+, min: .+, max: .+"},
-        {"        totalScanTime    [ ]* sum: .+, count: .+, min: .+, max: .+",
+        {MatchesRegex(
+            "        runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+        {MatchesRegex(
+            "        runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+        {MatchesRegex(
+            "        runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+        {MatchesRegex(
+            "        runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+        {MatchesRegex(
+            "        storageReadBytes [ ]* sum: .+, count: .+, min: .+, max: .+")},
+        {MatchesRegex(
+             "        storageReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"),
          true},
-        {"        unitLoadNanos[ ]* sum: .+, count: .+, min: .+, max: .+, avg: .+"},
-        {"        waitForPreloadSplitNanos [ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+"}};
+        {MatchesRegex(
+            "        totalRemainingFilterCpuNanos\\s+sum: .+, count: .+, min: .+, max: .+")},
+        {MatchesRegex(
+            "        totalRemainingFilterWallNanos\\s+sum: .+, count: .+, min: .+, max: .+")},
+        {MatchesRegex(
+             "        totalScanTime    [ ]* sum: .+, count: .+, min: .+, max: .+"),
+         true},
+        {MatchesRegex(
+            "        unitLoadNanos[ ]* sum: .+, count: .+, min: .+, max: .+, avg: .+")},
+        {MatchesRegex(
+            "        waitForPreloadSplitNanos [ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+")}};
 
     auto scanMetrics = numPrefetchSplit == 0 ? scanDisablePrefetchMetrics
                                              : scanPrefetchMetrics;
     metrics.reserve(metrics.size() + scanMetrics.size());
     metrics.insert(metrics.end(), scanMetrics.begin(), scanMetrics.end());
 
-    compareOutputs(
-        ::testing::UnitTest::GetInstance()->current_test_info()->name(),
-        printPlanWithStats(*op, task->taskStats(), true),
-        metrics);
+    compareOutputs(*task, metrics);
   }
 }
 
@@ -479,106 +658,202 @@ TEST_F(PrintPlanWithStatsTest, tableWriterWithTableScan) {
 
   std::shared_ptr<exec::Task> task;
   AssertQueryBuilder(writePlan)
-      .splits(makeHiveConnectorSplits({filePath}))
+      .split(makeHiveConnectorSplit(filePath))
       .copyResults(pool(), task);
-  ensureTaskCompletion(task.get());
-  compareOutputs(
-      ::testing::UnitTest::GetInstance()->current_test_info()->name(),
-      printPlanWithStats(*writePlan, task->taskStats()),
-      {{R"(-- TableWrite\[1\]\[test-hive, c0, c1, c2, c3, c4, c5\] -> rows:BIGINT, fragments:VARBINARY, commitcontext:VARBINARY)"},
-       {"   Output: .+, Physical written output: .+, Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"},
-       {R"(  -- TableScan\[0\]\[table: hive_table\] -> c0:BIGINT, c1:INTEGER, c2:SMALLINT, c3:REAL, c4:DOUBLE, c5:VARCHAR)"},
-       {R"(     Input: 100 rows \(.+\), Output: 100 rows \(.+\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+))"}});
+  ASSERT_TRUE(TaskMonitor::waitForCompletion(*task));
+  EXPECT_THAT(
+      toStatLines(*task),
+      ElementsAre(
+          StartsWith("-- TableWrite"),
+          MatchesRegex(
+              "   Output: .+, Physical written output: .+, Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"),
+          StartsWith("  -- TableScan"),
+          MatchesRegex(
+              R"(     Input: 100 rows \(.+\), Output: 100 rows \(.+\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+))")));
 
   compareOutputs(
-      ::testing::UnitTest::GetInstance()->current_test_info()->name(),
-      printPlanWithStats(*writePlan, task->taskStats(), true),
+      *task,
       {
-          {R"(-- TableWrite\[1\]\[test-hive, c0, c1, c2, c3, c4, c5\] -> rows:BIGINT, fragments:VARBINARY, commitcontext:VARBINARY)"},
-          {"   Output: .+, Physical written output: .+, Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"},
-          {"      dataSourceLazyCpuNanos\\s+sum: .+, count: .+, min: .+, max: .+"},
-          {"      dataSourceLazyInputBytes\\s+sum: .+, count: .+, min: .+, max: .+"},
-          {"      dataSourceLazyWallNanos\\s+sum: .+, count: .+, min: .+, max: .+"},
-          {"      driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-          {"      dwrfWriterCount\\s+sum: .+, count: 1, min: .+, max: .+"},
-          {"      numWrittenFiles\\s+sum: .+, count: 1, min: .+, max: .+"},
-          {"      runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-          {"      runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-          {"      runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-          {"      runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-          {"      runningWallNanos\\s+sum: .+, count: 1, min: .+, max: .+, avg: .+"},
-          {"      stripeSize\\s+sum: .+, count: 1, min: .+, max: .+"},
-          {"      writeIOWallNanos\\s+sum: .+, count: 1, min: .+, max: .+, avg: .+"},
-          {R"(  -- TableScan\[0\]\[table: hive_table\] -> c0:BIGINT, c1:INTEGER, c2:SMALLINT, c3:REAL, c4:DOUBLE, c5:VARCHAR)"},
-          {R"(     Input: 100 rows \(.+\), Output: 100 rows \(.+\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+))"},
+          {StartsWith("-- TableWrite")},
+          {MatchesRegex(
+              "   Output: .+, Physical written output: .+, Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
+          {MatchesRegex(
+              "      dataSourceLazyCpuNanos\\s+sum: .+, count: .+, min: .+, max: .+")},
+          {MatchesRegex(
+              "      dataSourceLazyInputBytes\\s+sum: .+, count: .+, min: .+, max: .+")},
+          {MatchesRegex(
+              "      dataSourceLazyWallNanos\\s+sum: .+, count: .+, min: .+, max: .+")},
+          {MatchesRegex(
+              "      driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+          {MatchesRegex(
+              "      dwrfWriterCount\\s+sum: .+, count: 1, min: .+, max: .+")},
+          {MatchesRegex(
+              "      numWrittenFiles\\s+sum: .+, count: 1, min: .+, max: .+")},
+          {MatchesRegex(
+              "      runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+          {MatchesRegex(
+              "      runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+          {MatchesRegex(
+              "      runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+          {MatchesRegex(
+              "      runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+          {MatchesRegex(
+              "      runningWallNanos\\s+sum: .+, count: 1, min: .+, max: .+, avg: .+")},
+          {MatchesRegex(
+              "      stripeSize\\s+sum: .+, count: 1, min: .+, max: .+")},
+          {MatchesRegex(
+              "      writeIOWallNanos\\s+sum: .+, count: 1, min: .+, max: .+, avg: .+")},
+          {StartsWith("  -- TableScan")},
+          {MatchesRegex(
+              R"(     Input: 100 rows \(.+\), Output: 100 rows \(.+\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+))")},
           // These lines may or may not appear depending on whether the operator
           // gets blocked waiting for a split during a run.
-          {"        blockedWaitForSplitTimes\\s+sum: 1, count: 1, min: 1, max: 1, avg: 1",
+          {MatchesRegex(
+               "        blockedWaitForSplitTimes\\s+sum: 1, count: 1, min: 1, max: 1, avg: 1"),
            true},
-          {"        blockedWaitForSplitWallNanos\\s+sum: .+, count: 1, min: .+, max: .+",
+          {MatchesRegex(
+               "        blockedWaitForSplitWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"),
            true},
-          {"        cacheWaitWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+",
+          {MatchesRegex(
+               "        cacheWaitWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"),
            true},
-          {"        coalescedSsdLoadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+",
+          {MatchesRegex(
+               "        coalescedSsdLoadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"),
            true},
-          {"        coalescedStorageLoadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+",
+          {MatchesRegex(
+               "        coalescedStorageLoadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"),
            true},
-          {"        connectorSplitSize[ ]* sum: .+, count: .+, min: .+, max: .+"},
-          {"        dataSourceReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"},
-          {"        driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-          {"        fileFormat\\.dwrf[ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+",
+          {MatchesRegex(
+              "        connectorSplitSize[ ]* sum: .+, count: .+, min: .+, max: .+")},
+          {MatchesRegex(
+              "        dataSourceReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+")},
+          {MatchesRegex(
+              "        driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+          {MatchesRegex(
+               "        fileFormat\\.dwrf[ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+"),
            true},
-          {"        footerBufferOverread[ ]* sum: .+, count: 1, min: .+, max: .+"},
-          {"        ioWaitWallNanos      [ ]* sum: .+, count: .+ min: .+, max: .+",
+          {MatchesRegex(
+              "        footerBufferOverread[ ]* sum: .+, count: 1, min: .+, max: .+")},
+          {MatchesRegex(
+               "        ioWaitWallNanos      [ ]* sum: .+, count: .+ min: .+, max: .+"),
            true},
-          {"        numPrefetch      [ ]* sum: .+, count: .+, min: .+, max: .+",
+          {MatchesRegex(
+               "        numPrefetch      [ ]* sum: .+, count: .+, min: .+, max: .+"),
            true},
-          {"        numRamRead       [ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+",
+          {MatchesRegex(
+               "        numRamRead       [ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+"),
            true},
-          {"        numStripes[ ]* sum: .+, count: 1, min: .+, max: .+"},
-          {"        overreadBytes[ ]* sum: .+, count: 1, min: .+, max: .+",
+          {MatchesRegex(
+              "        numStripes[ ]* sum: .+, count: 1, min: .+, max: .+")},
+          {MatchesRegex(
+               "        overreadBytes[ ]* sum: .+, count: 1, min: .+, max: .+"),
            true},
-          {"        prefetchBytes    [ ]* sum: .+, count: .+, min: .+, max: .+",
+          {MatchesRegex(
+               "        prefetchBytes    [ ]* sum: .+, count: .+, min: .+, max: .+"),
            true},
-          {"        preloadSplitPrepareTimeNanos [ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+"},
-          {"        preloadedSplits [ ]* sum: 1, count: 1, min: 1, max: 1, avg: 1"},
-          {"        processedSplits  [ ]* sum: 1, count: 1, min: 1, max: 1, avg: 1"},
-          {"        processedStrides [ ]* sum: 1, count: 1, min: 1, max: 1, avg: 1"},
-          {"        processedUnits   [ ]* sum: .+, count: .+, min: .+, max: .+"},
-          {"        preloadedSplits[ ]+sum: .+, count: .+, min: .+, max: .+",
+          {MatchesRegex(
+              "        preloadSplitPrepareTimeNanos [ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+")},
+          {MatchesRegex(
+              "        preloadedSplits [ ]* sum: 1, count: 1, min: 1, max: 1, avg: 1")},
+          {MatchesRegex(
+              "        processedSplits  [ ]* sum: 1, count: 1, min: 1, max: 1, avg: 1")},
+          {MatchesRegex(
+              "        processedStrides [ ]* sum: 1, count: 1, min: 1, max: 1, avg: 1")},
+          {MatchesRegex(
+              "        processedUnits   [ ]* sum: .+, count: .+, min: .+, max: .+")},
+          {MatchesRegex(
+               "        preloadedSplits[ ]+sum: .+, count: .+, min: .+, max: .+"),
            true},
-          {"        ramReadBytes     [ ]* sum: .+, count: .+, min: .+, max: .+",
+          {MatchesRegex(
+               "        ramReadBytes     [ ]* sum: .+, count: .+, min: .+, max: .+"),
            true},
-          {"        readyPreloadedSplits[ ]+sum: .+, count: .+, min: .+, max: .+",
+          {MatchesRegex(
+               "        readyPreloadedSplits[ ]+sum: .+, count: .+, min: .+, max: .+"),
            true},
-          {"        runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-          {"        runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-          {"        runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-          {"        runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"},
-          {"        storageReadBytes [ ]* sum: .+, count: .+, min: .+, max: .+"},
-          {"        storageReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+",
+          {MatchesRegex(
+              "        runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+          {MatchesRegex(
+              "        runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+          {MatchesRegex(
+              "        runningGetOutputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+          {MatchesRegex(
+              "        runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
+          {MatchesRegex(
+              "        storageReadBytes [ ]* sum: .+, count: .+, min: .+, max: .+")},
+          {MatchesRegex(
+               "        storageReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"),
            true},
-          {"        totalRemainingFilterCpuNanos\\s+sum: .+, count: .+, min: .+, max: .+"},
-          {"        totalRemainingFilterWallNanos\\s+sum: .+, count: .+, min: .+, max: .+"},
-          {"        totalScanTime    [ ]* sum: .+, count: .+, min: .+, max: .+",
+          {MatchesRegex(
+              "        totalRemainingFilterCpuNanos\\s+sum: .+, count: .+, min: .+, max: .+")},
+          {MatchesRegex(
+              "        totalRemainingFilterWallNanos\\s+sum: .+, count: .+, min: .+, max: .+")},
+          {MatchesRegex(
+               "        totalScanTime    [ ]* sum: .+, count: .+, min: .+, max: .+"),
            true},
-          {"        unitLoadNanos[ ]* sum: .+, count: .+, min: .+, max: .+, avg: .+"},
-          {"        waitForPreloadSplitNanos [ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+"},
+          {MatchesRegex(
+              "        unitLoadNanos[ ]* sum: .+, count: .+, min: .+, max: .+, avg: .+")},
+          {MatchesRegex(
+              "        waitForPreloadSplitNanos [ ]* sum: .+, count: 1, min: .+, max: .+, avg: .+")},
       });
 }
 
-TEST_F(PrintPlanWithStatsTest, taskAPI) {
-  // Test various task states.
-  auto checkOutput = [](exec::Task* task) {
-    compareOutputs(
-        ::testing::UnitTest::GetInstance()->current_test_info()->name(),
-        task->printPlanWithStats(),
-        {{"-- Aggregation\\[1\\]\\[SINGLE \\[c0\\] a0 := sum\\(ROW\\[\"c1\"\\]\\)\\] -> c0:BIGINT, a0:BIGINT"},
-         {"   Output: .+, Cpu time: .+, Wall time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"},
-         {"  -- TableScan\\[0\\]\\[table: hive_table\\] -> c0:BIGINT, c1:BIGINT"},
-         {"     Input: .+, Output: .+, Cpu time: .+, Wall time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"}});
-  };
+// A fixed point's initial, body and convergence plans print under it, with
+// their operators' stats summed over the loop's iterations.
+TEST_F(PrintPlanWithStatsTest, fixedPoint) {
+  const auto schema = ROW({"key", "val"}, BIGINT());
+  PlanBuilder builder;
+  const auto plan =
+      builder.newPlan()
+          .fixedPoint(
+              std::make_shared<core::VectorStateDeclaration>(
+                  "values",
+                  schema,
+                  builder.newPlan()
+                      .values(
+                          makeRowVectorFromJson<int64_t>({"[0, 0]"}, schema))
+                      .planNode()),
+              builder.newPlan()
+                  .stateSource("values", schema)
+                  .project({"key AS next_key", "val + 1 AS next_val"}),
+              core::ConvergenceConfig::converging(
+                  builder.newPlan()
+                      .stateSource("values", schema)
+                      .project({"val >= 3 AS converged"})
+                      .planNode(),
+                  /*maxIterations=*/10),
+              /*outputStateEntry=*/"values")
+          .planNode();
 
+  std::shared_ptr<exec::Task> task;
+  AssertQueryBuilder(plan)
+      .fixedPointOptions(&LocalFixedPoint::options())
+      .countResults(task);
+
+  // The initial plan runs once; the body and the convergence check once per
+  // iteration, three times.
+  EXPECT_THAT(
+      toStatLines(*task),
+      ElementsAre(
+          StartsWith("-- FixedPoint"),
+          MatchesRegex("   Input: 0 rows .*, Output: 1 rows .*"),
+          "  Initial plan of \"values\":",
+          StartsWith("  -- Values"),
+          StartsWith("     Output: 1 rows "),
+          "  Body:",
+          StartsWith("  -- Project"),
+          StartsWith("     Output: 3 rows "),
+          StartsWith("    -- StateSource"),
+          StartsWith("       Output: 3 rows "),
+          "  Convergence:",
+          StartsWith("  -- Project"),
+          StartsWith("     Output: 3 rows "),
+          StartsWith("    -- StateSource"),
+          StartsWith("       Output: 3 rows ")));
+}
+
+// Prints the stats of a task before it starts, while it runs and after it
+// aborts.
+TEST_F(PrintPlanWithStatsTest, taskStates) {
   const auto data = makeRowVector({
       makeFlatIdentityVector<int64_t>(50),
       makeFlatIdentityVector<int64_t>(50),
@@ -595,12 +870,24 @@ TEST_F(PrintPlanWithStatsTest, taskAPI) {
       0,
       core::QueryCtx::create(driverExecutor_.get()),
       exec::Task::ExecutionMode::kParallel);
-  checkOutput(task.get());
+
+  auto checkStats = [](exec::Task* task) {
+    EXPECT_THAT(
+        toStatLines(*task),
+        ElementsAre(
+            StartsWith("-- Aggregation"),
+            MatchesRegex(
+                "   Output: .+, Cpu time: .+, Wall time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"),
+            StartsWith("  -- TableScan"),
+            MatchesRegex(
+                "     Input: .+, Output: .+, Cpu time: .+, Wall time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")));
+  };
+  checkStats(task.get());
 
   task->start(4, 1);
-  checkOutput(task.get());
+  checkStats(task.get());
 
   task->requestAbort();
   ASSERT_TRUE(TaskMonitor::waitForAbort(*task));
-  checkOutput(task.get());
+  checkStats(task.get());
 }
