@@ -330,8 +330,9 @@ TEST_F(MakeTimestampTest, ansiErrors) {
       kOutOfBounds,
       "Date out of range");
 
-  // With more than one invalid argument, the error follows Spark's order:
-  // 60 seconds with a fraction, then the date, hour, minute and seconds.
+  // With more than one invalid argument, 60 seconds with a fraction is checked
+  // first (INVALID_FRACTION_OF_SECOND), then the date, hour, minute and
+  // seconds (DATETIME_FIELD_OUT_OF_BOUNDS).
   VELOX_ASSERT_USER_THROW_CODE(
       eval(2021, 13, 11, 24, 60, 60'500'000),
       spark_error_code::kInvalidFractionOfSecond,
@@ -349,9 +350,9 @@ TEST_F(MakeTimestampTest, ansiErrors) {
 }
 
 TEST_F(MakeTimestampTest, invalidTimezone) {
-  // Use valid datetime fields so the timezone is the only invalid argument,
-  // except in the last check, where the timezone is checked first as in
-  // Spark.
+  // Use valid datetime fields so the time zone is the only invalid argument,
+  // except in the last check: the time zone is checked before the other
+  // fields, so an invalid time zone raises INVALID_TIMEZONE.
   const auto microsType = DECIMAL(16, 6);
   const auto year = makeFlatVector<int32_t>({2021, 2021, 2021});
   const auto month = makeFlatVector<int32_t>({7, 7, 7});
@@ -488,6 +489,38 @@ TEST_F(MakeTimestampTest, makeTimestampNtzErrors) {
       "Scalar function signature is not supported: "
       "make_timestamp_ntz(INTEGER, INTEGER, INTEGER, INTEGER, INTEGER, "
       "DECIMAL(20, 6)).");
+
+  // Under ANSI mode, invalid arguments throw with the same error codes as
+  // make_timestamp.
+  queryCtx_->testingOverrideConfigUnsafe(
+      {{SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled), "true"}});
+  const auto eval = [&](int32_t month, int32_t hour, int64_t micros) {
+    return evalMakeTimestamp(
+        "make_timestamp_ntz",
+        std::optional<int32_t>(2021),
+        std::optional<int32_t>(month),
+        std::optional<int32_t>(11),
+        std::optional<int32_t>(hour),
+        std::optional<int32_t>(30),
+        std::optional<int64_t>(micros),
+        microsType);
+  };
+  constexpr auto kOutOfBounds =
+      spark_error_code::kDatetimeFieldOutOfBoundsWithoutSuggestion;
+  VELOX_ASSERT_USER_THROW_CODE(
+      eval(7, 6, 61'000'000),
+      kOutOfBounds,
+      "Invalid value for second, must be in [0, 60] with 0 microseconds at 60: 61.000000");
+  VELOX_ASSERT_USER_THROW_CODE(
+      eval(7, 24, 0),
+      kOutOfBounds,
+      "Invalid value for hour, must be in [0, 24): 24");
+  VELOX_ASSERT_USER_THROW_CODE(
+      eval(13, 6, 0), kOutOfBounds, "Date out of range");
+  VELOX_ASSERT_USER_THROW_CODE(
+      eval(7, 6, 60'007'000),
+      spark_error_code::kInvalidFractionOfSecond,
+      "Invalid value for second, must be in [0, 60] with 0 microseconds at 60: 60.007000");
 }
 
 TEST_F(MakeTimestampTest, tryMakeTimestampNtz) {

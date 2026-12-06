@@ -34,9 +34,11 @@ inline std::optional<Timestamp> buildTimestampFromFields(
     int32_t minute,
     int64_t micros,
     bool ansiEnabled) {
-  // Checks run in Spark's order so a row with more than one invalid argument
-  // gets the same error code: negative seconds, then 60 seconds with a
-  // fraction, then the date, hour, minute and second fields.
+  // Check 60 seconds with a fraction before the date, hour, minute and other
+  // seconds: it raises INVALID_FRACTION_OF_SECOND, and the others raise
+  // DATETIME_FIELD_OUT_OF_BOUNDS. Negative seconds raise
+  // DATETIME_FIELD_OUT_OF_BOUNDS too, so checking them first does not change
+  // the error code.
   if (micros < 0) {
     if (ansiEnabled) {
       SPARK_USER_FAIL(
@@ -195,7 +197,9 @@ struct MakeTimestampFunction {
       int32_t minute,
       int64_t micros,
       const arg_type<Varchar>& timezone) {
-    // Spark resolves the time zone before it checks the other fields.
+    // Check the time zone before the other fields: Spark resolves it before it
+    // builds the timestamp, so an invalid time zone raises INVALID_TIMEZONE
+    // even when other fields are invalid too.
     const tz::TimeZone* zone;
     std::string_view zoneName;
     if (hasConstantTimeZone_) {
