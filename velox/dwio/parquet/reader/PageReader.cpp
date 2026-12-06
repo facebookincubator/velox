@@ -214,8 +214,19 @@ const char* PageReader::decompressData(
     uint32_t uncompressedSize) {
   dwio::common::ensureCapacity<char>(
       decompressedData_, uncompressedSize, &pool_);
-  auto* dest = decompressedData_->asMutable<char>();
+  decompressDataInto(
+      pageData,
+      compressedSize,
+      uncompressedSize,
+      decompressedData_->asMutable<char>());
+  return decompressedData_->as<char>();
+}
 
+void PageReader::decompressDataInto(
+    const char* pageData,
+    uint32_t compressedSize,
+    uint32_t uncompressedSize,
+    char* dest) {
   switch (codec_) {
     case common::CompressionKind::CompressionKind_SNAPPY: {
       size_t actualUncompressedSize;
@@ -288,8 +299,6 @@ const char* PageReader::decompressData(
       break;
     }
   }
-
-  return decompressedData_->as<char>();
 }
 
 void PageReader::setPageRowInfo(bool forRepDef) {
@@ -518,20 +527,6 @@ void PageReader::prepareDataPageV2(const PageHeader& pageHeader, int64_t row) {
   }
 }
 
-void PageReader::readDictionaryBytes(char* dest, int32_t numBytes) {
-  if (pageData_) {
-    memcpy(dest, pageData_, numBytes);
-    return;
-  }
-  uint64_t readNs{0};
-  {
-    NanosecondWallTimer timer(&readNs);
-    dwio::common::readBytes(
-        numBytes, inputStream_.get(), dest, bufferStart_, bufferEnd_);
-  }
-  stats_.accumulateStat(ParquetRuntimeStats::kPageLoadTimeNsMetric, readNs);
-}
-
 void PageReader::prepareDictionary(const PageHeader& pageHeader) {
   dictionary_.numValues = *pageHeader.dictionary_page_header()->num_values();
   VELOX_CHECK_GE(
@@ -548,14 +543,23 @@ void PageReader::prepareDictionary(const PageHeader& pageHeader) {
 
   const uint32_t uncompressedPageSize = checkedPageSize(
       *pageHeader.uncompressed_page_size(), "uncompressed page size");
-  if (codec_ != common::CompressionKind::CompressionKind_NONE) {
-    const uint32_t compressedPageSize = checkedPageSize(
-        *pageHeader.compressed_page_size(), "compressed page size");
-    pageData_ =
-        readBytes(static_cast<int32_t>(compressedPageSize), pageBuffer_);
-    pageData_ =
-        decompressData(pageData_, compressedPageSize, uncompressedPageSize);
-  }
+  auto readDictionaryBytes = [&](char* dest, int32_t numBytes) {
+    if (codec_ != common::CompressionKind::CompressionKind_NONE) {
+      const auto compressedSize = checkedPageSize(
+          *pageHeader.compressed_page_size(), "compressed page size");
+      const auto* source =
+          readBytes(static_cast<int32_t>(compressedSize), pageBuffer_);
+      decompressDataInto(source, compressedSize, numBytes, dest);
+      return;
+    }
+    uint64_t readNs{0};
+    {
+      NanosecondWallTimer timer(&readNs);
+      dwio::common::readBytes(
+          numBytes, inputStream_.get(), dest, bufferStart_, bufferEnd_);
+    }
+    stats_.accumulateStat(ParquetRuntimeStats::kPageLoadTimeNsMetric, readNs);
+  };
 
   auto parquetType = type_->parquetType_.value();
   switch (parquetType) {
