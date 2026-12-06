@@ -392,8 +392,7 @@ TEST_F(PaimonGoldenTableTest, javaTables) {
   };
   for (const auto& name : cases) {
 #ifdef DISABLE_META_INTERNAL_COMPRESSOR
-    // These golden files contain streams compressed with the MetaInternal
-    // codec.
+    // These golden files contain streams compressed with the MetaInternal codec.
     if (name == "deletion_vectors" || name == "aggregation_lookup" ||
         name == "aggregation_bitmaps" || name == "aggregation_sketches") {
       continue;
