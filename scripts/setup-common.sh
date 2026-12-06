@@ -47,6 +47,31 @@ function install_fmt {
   cmake_install_dir fmt -DFMT_TEST=OFF
 }
 
+function patch_fb_oss_gflags {
+  local dependency="$1"
+  case "$dependency" in
+  fizz | wangle | fbthrift) ;;
+  *)
+    echo "Unsupported FBOSS gflags patch target: $dependency" >&2
+    return 1
+    ;;
+  esac
+  local patch_file
+  patch_file=$(realpath "$SCRIPT_DIR/setup-fbos-$dependency-gflags.patch") || return 1
+  (
+    cd -P "$DEPENDENCY_DIR/$dependency" || exit 1
+    # Apply to the extracted dependency, not an enclosing Velox checkout.
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+    GIT_CEILING_DIRECTORIES=$(dirname "$PWD")
+    export GIT_CEILING_DIRECTORIES
+    # Sources may be reused when the setup script is run again.
+    if git apply --reverse --check "$patch_file" >/dev/null 2>&1; then
+      exit 0
+    fi
+    git apply "$patch_file"
+  ) || exit 1
+}
+
 function install_folly {
   wget_and_untar https://github.com/facebook/folly/archive/refs/tags/"${FB_OS_VERSION}".tar.gz folly
   local FOLLY_FLAGS=(-DBUILD_SHARED_LIBS="$VELOX_BUILD_SHARED" -DBUILD_TESTS=OFF -DFOLLY_HAVE_INT128_T=ON -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE}")
@@ -61,6 +86,7 @@ function install_folly {
 
 function install_fizz {
   wget_and_untar https://github.com/facebookincubator/fizz/archive/refs/tags/"${FB_OS_VERSION}".tar.gz fizz
+  patch_fb_oss_gflags fizz
   cmake_install_dir fizz/fizz -DBUILD_TESTS=OFF
 }
 
@@ -112,6 +138,7 @@ function install_openzl {
 
 function install_wangle {
   wget_and_untar https://github.com/facebook/wangle/archive/refs/tags/"${FB_OS_VERSION}".tar.gz wangle
+  patch_fb_oss_gflags wangle
   cmake_install_dir wangle/wangle -DBUILD_TESTS=OFF
 }
 
@@ -122,6 +149,7 @@ function install_mvfst {
 
 function install_fbthrift {
   wget_and_untar https://github.com/facebook/fbthrift/archive/refs/tags/"${FB_OS_VERSION}".tar.gz fbthrift
+  patch_fb_oss_gflags fbthrift
   cmake_install_dir fbthrift -Denable_tests=OFF -DBUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF
 }
 
