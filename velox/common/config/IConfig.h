@@ -17,11 +17,28 @@
 #pragma once
 
 #include <folly/Conv.h>
+#include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
+
+#include "velox/common/base/Exceptions.h"
+#include "velox/common/base/Status.h"
 
 namespace facebook::velox::config {
+
+namespace detail {
+
+[[noreturn]] inline void failInvalidConfigValue(
+    std::string_view key,
+    std::string_view value,
+    std::string_view reason) {
+  VELOX_USER_FAIL("Invalid value for config {}: {} - {}", key, value, reason);
+}
+
+} // namespace detail
 
 /// IConfig - Read-only config interface
 /// for accessing key-value parameters.
@@ -29,17 +46,21 @@ namespace facebook::velox::config {
 /// duplication of the raw configuration data.
 /// Can be used by velox::QueryConfig to access
 /// externally managed system configuration.
+/// Converters return a value or an error status. Invalid values are reported
+/// with the key, supplied value, and conversion reason.
 class IConfig {
  public:
   template <typename T>
   std::optional<T> get(
       const std::string& key,
-      const std::function<T(std::string, std::string)>& toT =
-          [](auto /* unused */, auto value) {
-            return folly::to<T>(value);
-          }) const {
-    if (auto val = access(key)) {
-      return toT(key, *val);
+      const std::function<Expected<T>(std::string, std::string)>& toT =
+          DefaultConverter<T>{}) const {
+    if (auto value = access(key)) {
+      auto result = toT(key, *value);
+      if (result.hasError()) {
+        detail::failInvalidConfigValue(key, *value, result.error().message());
+      }
+      return std::move(result).value();
     }
     return std::nullopt;
   }
@@ -48,20 +69,30 @@ class IConfig {
   T get(
       const std::string& key,
       const T& defaultValue,
-      const std::function<T(std::string, std::string)>& toT =
-          [](auto /* unused */, auto value) {
-            return folly::to<T>(value);
-          }) const {
-    if (auto val = access(key)) {
-      return toT(key, *val);
-    }
-    return defaultValue;
+      const std::function<Expected<T>(std::string, std::string)>& toT =
+          DefaultConverter<T>{}) const {
+    return get<T>(key, toT).value_or(defaultValue);
   }
 
   virtual std::unordered_map<std::string, std::string> rawConfigsCopy()
       const = 0;
 
   virtual ~IConfig() = default;
+
+ protected:
+  template <typename T>
+  struct DefaultConverter {
+    Expected<T> operator()(const std::string&, const std::string& value) const {
+      using folly::makeConversionError;
+      auto result = folly::tryTo<T>(value);
+      if (result.hasError()) {
+        return folly::makeUnexpected(
+            Status::UserError(
+                "{}", makeConversionError(result.error(), value).what()));
+      }
+      return std::move(result).value();
+    }
+  };
 
  private:
   virtual std::optional<std::string> access(const std::string& key) const = 0;
