@@ -56,6 +56,12 @@ struct CudfConfig {
       "cudf.streaming_groupby_enabled"};
   static constexpr const char* kCudfStreamingGroupbyCapacityMultiplier{
       "cudf.streaming_groupby_capacity_multiplier"};
+  static constexpr const char* kCudfStreamingGroupbyMaxPartitionKeys{
+      "cudf.streaming_groupby_max_partition_keys"};
+  static constexpr const char* kCudfGroupbyMaxPartitionRows{
+      "cudf.groupby_max_partition_rows"};
+  static constexpr const char* kCudfGroupbyMaxPartitionBytes{
+      "cudf.groupby_max_partition_bytes"};
   static constexpr const char* kCudfTimestampUnit{"cudf.timestamp_unit"};
   static constexpr const char* kUcxExchange{"cudf.exchange"};
   static constexpr const char* kUcxxErrorHandling{"ucxx.error_handling"};
@@ -177,6 +183,50 @@ struct CudfConfig {
   /// Multiplier used to derive streaming_groupby's initial logical capacity
   /// from the first batch and to grow capacity when it is exhausted.
   double streamingGroupbyCapacityMultiplier{2.0};
+
+  /// Most distinct keys that one streaming_groupby table holds before it is
+  /// split into tables for parts of its keys, chosen by a hash of the keys. A
+  /// final aggregation starts with one table. Splitting keeps the steps in
+  /// which the state grows small. Once there is more than one table, every
+  /// batch is hash partitioned once, and every table adds a fixed cost per
+  /// batch, so keep the number of tables in the tens. When not set, a table is
+  /// split only when it reaches the most keys that libcudf can hold in one.
+  std::optional<int32_t> streamingGroupbyMaxPartitionKeys;
+
+  /// Most rows in one table of the state that a grouped aggregation buffers
+  /// on the regular groupby path, and that a distinct buffers: a table of
+  /// merged groups, or a table of keys. A final or single step splits a hash
+  /// partition that would hold more rows into partitions for parts of its
+  /// keys, chosen by a hash of the keys. A partial or intermediate step sends
+  /// its table downstream.
+  ///
+  /// The limit is compared with the rows of the table plus the rows of the
+  /// batch that is added to it, before the two are merged. A final step and a
+  /// distinct add a batch as it arrives, so a limit near the size of a batch
+  /// splits or sends on a table that holds few groups. Once the state of a
+  /// final or single step has split, every batch is hash partitioned once.
+  ///
+  /// When not set, the limit is the most rows that one cuDF table holds. The
+  /// streaming path has its own limit, streamingGroupbyMaxPartitionKeys. An
+  /// aggregation that takes all of its input at once, because it has
+  /// companion aggregates or an aggregate whose state grows with every input
+  /// row, has no row limit.
+  std::optional<int32_t> groupbyMaxPartitionRows;
+
+  /// Target size in bytes of one hash partition of the state that a final or
+  /// single grouped aggregation buffers: one table of merged groups on the
+  /// regular groupby path, one streaming_groupby table on the streaming path,
+  /// one table of keys for a distinct.
+  /// A partition that would grow beyond it is split into partitions for parts
+  /// of its keys, chosen by a hash of the keys.
+  ///
+  /// This is a target, not a bound. Sizes are estimates, a partition that
+  /// cannot be split any further keeps growing, and merging a batch into a
+  /// partition or growing a streaming_groupby table briefly needs two to three
+  /// times the partition. On the streaming path every table adds a fixed cost
+  /// per batch, so keep the number of tables in the tens. When not set, only
+  /// the row and key limits split a partition.
+  std::optional<uint64_t> groupbyMaxPartitionBytes;
 
   /// Minimum rows to accumulate before GPU-side concatenation (default 100k).
   /// Applies when batchSizeMinBytes is unset, and always to zero-column
