@@ -89,6 +89,9 @@ std::shared_ptr<facebook::velox::exec::Task> createExchangeTask(
 /// @return Shared pointer to the created Task
 /// @param replicateNullsAndAny Whether rows with a null partition key, plus one
 /// arbitrary row, must reach every destination
+/// @param partitionFunctionSpec Partition function to use instead of the one
+/// PlanBuilder derives from 'partitionKeys', which is gather when there are no
+/// keys
 std::shared_ptr<facebook::velox::exec::Task> createPartitionedOutputTask(
     std::string_view taskId,
     std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
@@ -97,7 +100,8 @@ std::shared_ptr<facebook::velox::exec::Task> createPartitionedOutputTask(
     const std::vector<std::string>& partitionKeys = {},
     uint64_t kMaxOutputBufferSize = FOUR_GBYTES,
     const std::unordered_map<std::string, std::string>& extraConfig = {},
-    bool replicateNullsAndAny = false);
+    bool replicateNullsAndAny = false,
+    core::PartitionFunctionSpecPtr partitionFunctionSpec = nullptr);
 
 /// @brief Helper function to create a CudfVector for testing.
 /// Uses makeTable when tableGenerator is null, or tableGenerator->makeTable()
